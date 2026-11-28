@@ -996,6 +996,12 @@ mod tests {
     /// 2026-10-20 09:00 in Copenhagen (07:00 UTC).
     const NINE: i64 = 1_792_479_600;
 
+    /// A morning a week from now. A resource only checks bookings from
+    /// yesterday on, so the room tests cannot use a fixed date.
+    fn next_week() -> i64 {
+        (chrono::Utc::now().timestamp() / 86_400 + 7) * 86_400 + 8 * 3_600
+    }
+
     fn fields() -> EventFields {
         EventFields {
             summary: "Review; Q4, budget".into(),
@@ -1274,6 +1280,7 @@ mod tests {
 
     #[tokio::test]
     async fn rooms_accept_free_times_and_decline_clashes() {
+        let soon = next_week();
         let td = tempfile::tempdir().unwrap();
         let state = state(&td);
         db::add_mailbox(
@@ -1338,12 +1345,12 @@ mod tests {
                         .map(|a| a["status"].clone())
                 })
         };
-        assert_eq!(book("First", NINE).await.0, 204);
-        assert_eq!(book("Clash", NINE + 1_800).await.0, 204);
-        assert_eq!(book("Later", NINE + 7_200).await.0, 204);
+        assert_eq!(book("First", soon).await.0, 204);
+        assert_eq!(book("Clash", soon + 1_800).await.0, 204);
+        assert_eq!(book("Later", soon + 7_200).await.0, 204);
         let (_, listing) = call(
             "GET",
-            format!("/api/events?from={}&to={}", NINE - 3_600, NINE + 86_400),
+            format!("/api/events?from={}&to={}", soon - 3_600, soon + 86_400),
             Value::Null,
         )
         .await;
@@ -1365,6 +1372,7 @@ mod tests {
     }
     #[tokio::test]
     async fn a_rooms_approver_approves_bookings_that_fit() {
+        let soon = next_week();
         let td = tempfile::tempdir().unwrap();
         let state = state(&td);
         for address in ["room2@example.test", "facilities@example.test"] {
@@ -1429,11 +1437,11 @@ mod tests {
             call(
                 ME,
                 "GET",
-                format!("/api/events?from={}&to={}", NINE - 3_600, NINE + 86_400),
+                format!("/api/events?from={}&to={}", soon - 3_600, soon + 86_400),
                 Value::Null,
             )
         };
-        assert_eq!(book("Board", NINE).await.0, 204);
+        assert_eq!(book("Board", soon).await.0, 204);
         let (_, events) = listing().await;
         assert_eq!(
             room_status(&events, "Board"),
@@ -1506,7 +1514,7 @@ mod tests {
         );
 
         // A clash is still declined at once, without asking.
-        assert_eq!(book("Overlap", NINE + 600).await.0, 204);
+        assert_eq!(book("Overlap", soon + 600).await.0, 204);
         let (_, events) = listing().await;
         assert_eq!(room_status(&events, "Overlap"), Some(json!("declined")));
         let (_, inbox) = call(
@@ -1520,7 +1528,7 @@ mod tests {
 
         // Declined, then the time taken by another booking: no longer
         // approvable, so the room is never double-booked.
-        assert_eq!(book("Offsite, Q4", NINE + 7_200).await.0, 204);
+        assert_eq!(book("Offsite, Q4", soon + 7_200).await.0, 204);
         let card_of = |subject: &'static str| async move {
             let (_, inbox) = call(
                 "facilities@example.test",
@@ -1553,7 +1561,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, 200);
-        assert_eq!(book("Training", NINE + 7_200).await.0, 204);
+        assert_eq!(book("Training", soon + 7_200).await.0, 204);
         let (_, events) = listing().await;
         assert_eq!(room_status(&events, "Training"), Some(json!("tentative")));
         let (status, refused) = call(

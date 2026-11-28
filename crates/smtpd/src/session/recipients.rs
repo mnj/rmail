@@ -3,7 +3,7 @@
 
 use anyhow::Result;
 use rmail_common::db;
-use rmail_common::outbound::DsnOptions;
+use rmail_common::outbound::{DsnNotify, DsnOptions};
 
 use super::{Flow, Session, SmtpReader, reply, session_log};
 use crate::SmtpService;
@@ -11,6 +11,17 @@ use crate::protocol::{self, parse_rcpt_to_args};
 
 const TEMPORARY_ERROR: &[u8] = b"451 4.3.0 Temporary local error\r\n";
 const TOO_MANY_RECIPIENTS: &[u8] = b"452 4.5.3 Too many recipients\r\n";
+
+/// NOTIFY as honored for a client that did not authenticate. A success report
+/// goes to the envelope sender, which such a client can set to anyone, so
+/// SUCCESS is dropped: it would make this server send mail to an address of
+/// the client's choosing. Failure and delay reports are kept.
+fn unverified_notify(mut notify: DsnNotify) -> DsnNotify {
+    notify.success = false;
+    // Nothing left to report is NEVER (the queue refuses an empty NOTIFY).
+    notify.never = !(notify.failure || notify.delay);
+    notify
+}
 
 /// Outcome of resolving one RCPT address.
 enum Decision {
@@ -37,10 +48,15 @@ impl Session {
             }
         };
         let address = parsed.recipient;
+        let notify = if self.authenticated_user.is_some() {
+            parsed.dsn_notify
+        } else {
+            parsed.dsn_notify.map(unverified_notify)
+        };
         let dsn = DsnOptions {
             envelope_id: self.tx.dsn.envelope_id.clone(),
             return_content: self.tx.dsn.return_content,
-            notify: parsed.dsn_notify,
+            notify,
             original_recipient: parsed.original_recipient,
         };
         let (targets, forwarded) = match self.resolve_recipient(&address).await {

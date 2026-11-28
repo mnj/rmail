@@ -167,7 +167,7 @@ certification results.
 | RFC 9422 | `LIMITS` | 100% | `RCPTMAX` advertises the per-transaction recipient limit already enforced at RCPT; the relay honors a next hop's `MAILMAX` by closing pooled sessions that reached it. rMail sets no `MAILMAX` or `RCPTDOMAINMAX` of its own. |
 | RFC 3848 | Received trace protocol identifiers | 100% | Generated trace fields distinguish SMTP, ESMTP, TLS, and authenticated submission with the appropriate protocol token. |
 | SRS (draft) | Sender Rewriting Scheme | 100% | With `security.srs_domain`, forwarded mail gets an `SRS0`/`SRS1` envelope sender keyed with a generated secret; bounces to it within 21 days are verified and returned to the original sender. Hosted and null senders are not rewritten. |
-| RFC 3461 | Delivery Status Notifications | 100% | `DSN`, `RET`, `ENVID`, `NOTIFY`, and `ORCPT` are implemented with private queue metadata and loop-safe success/failure reports. |
+| RFC 3461 | Delivery Status Notifications | 95% | `DSN`, `RET`, `ENVID`, `NOTIFY`, and `ORCPT` are implemented with private queue metadata and loop-safe success/failure reports. For clients that did not authenticate, whose envelope sender may be forged, `NOTIFY=SUCCESS` is not honored and reports return headers only whatever `RET` asked for. |
 | RFC 8689 | `REQUIRETLS` | 100% | Advertised and accepted only on TLS sessions; submission, durable queue metadata, relay advertisement checks, and downgrade-resistant TLS enforcement are implemented. |
 | RFC 4865 | `FUTURERELEASE` | 90% | Offered on submission when a loopback submission listener exists. `HOLDFOR`/`HOLDUNTIL` (up to 30 days) hold the message; the outbound worker submits it again as the sender at the release time, so recipients, limits, signing and filters apply then. A refusal at release leaves a notice in the sender's inbox. Cannot be combined with `REQUIRETLS`; DSN parameters are not carried to the release. |
 | RFC 6710 | `MT-PRIORITY` | 90% | Advertised as `MT-PRIORITY MIXER` on the inbound and submission services. Values are mapped onto the MIXER levels (-4 non-urgent, 0 normal, 4 urgent, rounding up) and a changed value is answered with `250 2.3.6 <new>`. Only authenticated clients may raise priority; unauthenticated inbound clients may only lower it. The priority orders the outbound queue, is kept through aliases, forwarding and Sieve redirects, applies to generated DSNs, is recorded in a Received `PRIORITY` clause and relayed to next hops that advertise the extension. Held (`FUTURERELEASE`) messages are released at normal priority; the `MT-Priority` header tunneling of RFC 6758 is not implemented. |
@@ -185,6 +185,10 @@ certification results.
 
 Greylisting (RFC 6647 practice, persisted to SQLite) and rspamd greylist verdicts defer unknown
 senders with `451 4.7.1`; it is not an RFC requirement and has no compliance figure.
+
+Without authentication, port 25 accepts mail only for local mailboxes, aliases and catchalls.
+A client that authenticates there is held to the submission rules (its own envelope sender,
+From alignment when required, and the sending caps).
 
 SMTP AUTH mechanisms are configured independently with
 `security.smtp_sasl_mechanisms`. `OAUTHBEARER` and `XOAUTH2` can be enabled when

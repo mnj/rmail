@@ -363,6 +363,123 @@ async fn submission_requires_tls_authentication_and_sender_ownership() {
     );
 }
 
+/// Mail for anywhere but a local mailbox, alias or catchall is refused unless
+/// the client authenticated. Source routes and the percent hack name no other
+/// destination, and TLS alone grants nothing.
+#[tokio::test]
+async fn unauthenticated_clients_cannot_relay() {
+    let input = b"EHLO localhost\r\nMAIL FROM:<sender@remote.test>\r\nRCPT TO:<victim@elsewhere.test>\r\nRCPT TO:<@example.test:victim@elsewhere.test>\r\nRCPT TO:<victim%elsewhere.test@example.test>\r\nDATA\r\nQUIT\r\n";
+    for encrypted in [false, true] {
+        let (responses, td) = run_session_with_policy(
+            input.to_vec(),
+            16 * 1024,
+            SecurityConfig::default(),
+            encrypted,
+            SmtpService::Mta,
+        )
+        .await;
+        assert_eq!(
+            responses
+                .iter()
+                .filter(|line| line.starts_with("550 5.1.1 No such user"))
+                .count(),
+            3,
+            "{responses:?}"
+        );
+        assert!(
+            responses
+                .iter()
+                .any(|line| line.starts_with("503 5.5.1 RCPT required before DATA"))
+        );
+        assert!(!td.path().join("mail/outbound").exists());
+    }
+
+    let (lmtp, td) = run_session_with_policy(
+        b"LHLO localhost\r\nMAIL FROM:<sender@remote.test>\r\nRCPT TO:<victim@elsewhere.test>\r\nQUIT\r\n".to_vec(),
+        16 * 1024,
+        SecurityConfig::default(),
+        false,
+        SmtpService::Lmtp,
+    )
+    .await;
+    assert!(
+        lmtp.iter()
+            .any(|line| line.starts_with("550 5.1.1 No such user")),
+        "{lmtp:?}"
+    );
+    assert!(!td.path().join("mail/outbound").exists());
+}
+
+/// AUTH is offered on port 25 after STARTTLS. Signing in there allows relaying
+/// as on the submission ports and is held to the same rules: the account's own
+/// envelope sender and, when required, its own From address.
+#[tokio::test]
+async fn authenticating_on_port_25_keeps_the_submission_rules() {
+    let input = String::from(
+        "EHLO localhost\r\nAUTH PLAIN AHVzZXJAZXhhbXBsZS50ZXN0AHBhc3N3b3Jk\r\nMAIL FROM:<ceo@elsewhere.test>\r\nMAIL FROM:<postmaster@example.test>\r\nMAIL FROM:<user@example.test>\r\nRCPT TO:<someone@elsewhere.test>\r\nDATA\r\nFrom: ceo@elsewhere.test\r\nSubject: spoof\r\n\r\nbody\r\n.\r\nQUIT\r\n",
+    );
+    let (responses, td) = run_session_with_policy(
+        input.into_bytes(),
+        16 * 1024,
+        SecurityConfig {
+            submission_require_from_alignment: true,
+            ..SecurityConfig::default()
+        },
+        true,
+        SmtpService::Mta,
+    )
+    .await;
+    assert!(responses.iter().any(|line| line.starts_with("235 2.7.0")));
+    assert_eq!(
+        responses
+            .iter()
+            .filter(|line| line.starts_with("553 5.7.1 Sender address not owned"))
+            .count(),
+        2,
+        "{responses:?}"
+    );
+    assert!(
+        responses
+            .iter()
+            .any(|line| line.starts_with("250 2.1.5 Recipient OK"))
+    );
+    assert!(
+        responses
+            .iter()
+            .any(|line| line.starts_with("553 5.7.1 From address not owned")),
+        "{responses:?}"
+    );
+    assert!(!td.path().join("mail/outbound").exists());
+}
+
+/// RFC 3030 section 4.2: the octets of a refused BDAT chunk are discarded.
+/// Left on the wire they would be read as commands.
+#[tokio::test]
+async fn refused_bdat_chunks_are_discarded() {
+    let (responses, _td) = run_session(
+        b"EHLO localhost\r\nBDAT 15 LAST\r\nVRFY smuggled\r\nMAIL FROM:<sender@remote.test>\r\nRCPT TO:<victim@elsewhere.test>\r\nBDAT 15 LAST\r\nVRFY smuggled\r\nQUIT\r\n".to_vec(),
+        16 * 1024,
+    )
+    .await;
+    assert!(
+        responses
+            .iter()
+            .any(|line| line.starts_with("503 5.5.1 MAIL required before BDAT")),
+        "{responses:?}"
+    );
+    assert!(
+        responses
+            .iter()
+            .any(|line| line.starts_with("503 5.5.1 RCPT required before BDAT")),
+        "{responses:?}"
+    );
+    assert!(
+        !responses.iter().any(|line| line.starts_with("252 ")),
+        "{responses:?}"
+    );
+    assert!(responses.last().unwrap().starts_with("221 2.0.0 Bye"));
+}
+
 #[tokio::test]
 async fn submission_xoauth2_authenticates_through_the_configured_authority() {
     let (introspection_url, introspection) =
@@ -971,10 +1088,13 @@ async fn envelope_extensions_accept_dsn_and_classify_other_errors() {
 
 #[tokio::test]
 async fn local_delivery_honors_requested_success_dsn_with_null_reverse_path() {
-    let (responses, td) = run_session(
-            b"EHLO localhost\r\nMAIL FROM:<sender@remote.test> ENVID=job+207 RET=HDRS\r\nRCPT TO:<user@example.test> NOTIFY=SUCCESS ORCPT=rfc822;alias+40example.test\r\nDATA\r\nSubject: delivered\r\n\r\nmessage\r\n.\r\nQUIT\r\n"
+    let (responses, td) = run_session_with_policy(
+            b"EHLO localhost\r\nAUTH PLAIN AHVzZXJAZXhhbXBsZS50ZXN0AHBhc3N3b3Jk\r\nMAIL FROM:<user@example.test> ENVID=job+207 RET=HDRS\r\nRCPT TO:<postmaster@example.test> NOTIFY=SUCCESS ORCPT=rfc822;alias+40example.test\r\nDATA\r\nSubject: delivered\r\n\r\nmessage\r\n.\r\nQUIT\r\n"
                 .to_vec(),
             16 * 1024,
+            SecurityConfig::default(),
+            true,
+            SmtpService::Submission,
         )
         .await;
     assert!(
@@ -991,11 +1111,115 @@ async fn local_delivery_honors_requested_success_dsn_with_null_reverse_path() {
         })
         .expect("success DSN queued");
     let dsn = std::fs::read_to_string(dsn_path).unwrap();
-    assert!(dsn.starts_with("X-RMail-Envelope-To: sender@remote.test\r\n\r\n"));
+    assert!(dsn.starts_with("X-RMail-Envelope-To: user@example.test\r\n\r\n"));
     assert!(dsn.contains("Subject: Delivery Status Notification (Success)\r\n"));
     assert!(dsn.contains("Original-Envelope-Id: job 7\r\n"));
     assert!(dsn.contains("Original-Recipient: rfc822; alias@example.test\r\n"));
     assert!(dsn.contains("Action: delivered\r\nStatus: 2.0.0\r\n"));
+}
+
+/// Every queued message addressed to `recipient`, metadata included.
+fn queued_for(td: &tempfile::TempDir, recipient: &str) -> Vec<String> {
+    let Ok(queue) = std::fs::read_dir(td.path().join("mail/outbound/maildrop/queue")) else {
+        return Vec::new();
+    };
+    queue
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| path.extension().is_some_and(|ext| ext == "eml"))
+        .filter_map(|path| std::fs::read_to_string(path).ok())
+        .filter(|message| message.contains(&format!("X-RMail-Envelope-To: {recipient}\r\n")))
+        .collect()
+}
+
+/// An unauthenticated client can write any address into MAIL FROM, so it gets
+/// no success report (it would be mail sent to an address of its choosing),
+/// and what it has forwarded is marked so a bounce returns headers only.
+#[tokio::test]
+async fn unauthenticated_senders_get_no_success_dsn_and_are_marked_unverified() {
+    let (responses, td) = run_session(
+            b"EHLO localhost\r\nMAIL FROM:<victim@remote.test> ENVID=job+207 RET=FULL\r\nRCPT TO:<user@example.test> NOTIFY=SUCCESS ORCPT=rfc822;alias+40example.test\r\nDATA\r\nSubject: delivered\r\n\r\nmessage\r\n.\r\nQUIT\r\n"
+                .to_vec(),
+            16 * 1024,
+        )
+        .await;
+    assert!(
+        responses
+            .iter()
+            .any(|response| response.starts_with("250 2.0.0 Message accepted")),
+        "{responses:?}"
+    );
+    assert!(queued_for(&td, "victim@remote.test").is_empty());
+
+    let (td, mail_root, db_path) = setup_mailbox();
+    rmail_common::db::add_alias(&db_path, "forward@example.test", &["one@example.net"]).unwrap();
+    rmail_common::db::add_alias(&db_path, "onward@example.test", &["two@example.net"]).unwrap();
+    let (responses, td) = run_prepared_session(
+            b"EHLO localhost\r\nMAIL FROM:<victim@remote.test> RET=FULL\r\nRCPT TO:<forward@example.test> NOTIFY=SUCCESS,FAILURE\r\nRCPT TO:<onward@example.test> NOTIFY=SUCCESS\r\nDATA\r\nFrom: victim@remote.test\r\nSubject: forwarded\r\n\r\nmessage\r\n.\r\nQUIT\r\n"
+                .to_vec(),
+            32 * 1024,
+            SecurityConfig::default(),
+            false,
+            SmtpService::Mta,
+            td,
+            mail_root,
+            db_path,
+        )
+        .await;
+    assert!(
+        responses
+            .iter()
+            .any(|response| response.starts_with("250 2.0.0 Message accepted")),
+        "{responses:?}"
+    );
+    let one = queued_for(&td, "one@example.net");
+    assert_eq!(one.len(), 1);
+    assert!(
+        one[0].contains("X-RMail-Unverified-Sender: yes\r\n"),
+        "{}",
+        one[0]
+    );
+    assert!(
+        one[0].contains("X-RMail-DSN-Notify: FAILURE\r\n"),
+        "{}",
+        one[0]
+    );
+    // SUCCESS alone leaves nothing to report.
+    let two = queued_for(&td, "two@example.net");
+    assert_eq!(two.len(), 1);
+    assert!(
+        two[0].contains("X-RMail-DSN-Notify: NEVER\r\n"),
+        "{}",
+        two[0]
+    );
+
+    // An authenticated sender's mail is not marked.
+    let (responses, td) = run_session_with_policy(
+            b"EHLO localhost\r\nAUTH PLAIN AHVzZXJAZXhhbXBsZS50ZXN0AHBhc3N3b3Jk\r\nMAIL FROM:<user@example.test>\r\nRCPT TO:<friend@example.net> NOTIFY=SUCCESS\r\nDATA\r\nFrom: user@example.test\r\nSubject: relayed\r\n\r\nmessage\r\n.\r\nQUIT\r\n"
+                .to_vec(),
+            32 * 1024,
+            SecurityConfig::default(),
+            true,
+            SmtpService::Submission,
+        )
+        .await;
+    assert!(
+        responses
+            .iter()
+            .any(|response| response.starts_with("250 2.0.0 Message accepted")),
+        "{responses:?}"
+    );
+    let relayed = queued_for(&td, "friend@example.net");
+    assert_eq!(relayed.len(), 1);
+    assert!(
+        !relayed[0].contains("X-RMail-Unverified-Sender"),
+        "{}",
+        relayed[0]
+    );
+    assert!(
+        relayed[0].contains("X-RMail-DSN-Notify: SUCCESS\r\n"),
+        "{}",
+        relayed[0]
+    );
 }
 
 #[tokio::test]
@@ -1215,6 +1439,53 @@ async fn scanner_size_limit_accept_policy_delivers() {
         std::fs::read_dir(delivered_dir).expect("maildir").count(),
         1
     );
+}
+
+/// Mail the scanner quarantines is filed in the recipient's Junk folder, where
+/// mail clients show it, not set aside outside the account.
+#[tokio::test]
+async fn quarantined_mail_is_delivered_to_the_junk_folder() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let address = listener.local_addr().expect("addr");
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("accept");
+        let mut request = vec![0u8; 4096];
+        let _ = stream.read(&mut request).await.expect("read");
+        let body = br#"{"action":"add header","score":7.1,"required_score":6.0}"#;
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(head.as_bytes()).await.expect("head");
+        stream.write_all(body).await.expect("body");
+    });
+    let (responses, td) = run_session_with_security(
+            b"EHLO localhost\r\nMAIL FROM:<sender@remote.test>\r\nRCPT TO:<user@example.test>\r\nDATA\r\nSubject: spam\r\n\r\nbody\r\n.\r\nQUIT\r\n".to_vec(),
+            16 * 1024,
+            SecurityConfig {
+                rspamd_enabled: true,
+                rspamd_url: format!("http://{address}/checkv2"),
+                ..SecurityConfig::default()
+            },
+        )
+        .await;
+    server.await.expect("server");
+    assert!(
+        responses
+            .iter()
+            .any(|response| response.starts_with("250 2.0.0 Message accepted")),
+        "{responses:?}"
+    );
+    let mail_root = td.path().join("mail");
+    let (_, junk) =
+        rmail_common::imap_state::load_folder(&mail_root, "example.test", "user", "Junk").unwrap();
+    assert_eq!(junk.len(), 1);
+    let (_, inbox) =
+        rmail_common::imap_state::load_folder(&mail_root, "example.test", "user", "INBOX").unwrap();
+    assert!(inbox.is_empty());
+    assert!(!mail_root.join("quarantine").exists());
 }
 
 #[tokio::test]

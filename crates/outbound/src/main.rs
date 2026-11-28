@@ -114,6 +114,9 @@ struct QueuedMessage {
     require_tls: bool,
     dsn: rmail_common::outbound::DsnOptions,
     relay: RelayParameters,
+    /// The sender was not authenticated when the message was accepted, so
+    /// reports about it never return the body.
+    unverified_sender: bool,
 }
 
 /// Envelope parameters passed on to next hops that advertise them.
@@ -946,7 +949,8 @@ async fn inspect_queued_message(path: &Path) -> anyhow::Result<QueuedMessage> {
     if body_offset > file_len {
         anyhow::bail!("queued message metadata extends beyond the file");
     }
-    let (envelope_from, envelope_to, require_tls, dsn, relay) = parse_queue_metadata(&metadata)?;
+    let (envelope_from, envelope_to, require_tls, dsn, relay, unverified_sender) =
+        parse_queue_metadata(&metadata)?;
     let body_len = file_len - body_offset;
     let requirements =
         scan_message_requirements(path, body_offset, envelope_from.as_deref(), &envelope_to)
@@ -960,6 +964,7 @@ async fn inspect_queued_message(path: &Path) -> anyhow::Result<QueuedMessage> {
         require_tls,
         dsn,
         relay,
+        unverified_sender,
     })
 }
 
@@ -1005,6 +1010,7 @@ fn parse_queue_metadata(
     bool,
     rmail_common::outbound::DsnOptions,
     RelayParameters,
+    bool,
 )> {
     let metadata =
         std::str::from_utf8(metadata).context("queued message metadata is not valid UTF-8")?;
@@ -1013,6 +1019,7 @@ fn parse_queue_metadata(
     let mut require_tls = false;
     let mut dsn = rmail_common::outbound::DsnOptions::default();
     let mut relay = RelayParameters::default();
+    let mut unverified_sender = false;
     for raw_line in metadata.split('\n') {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         if line.is_empty() {
@@ -1044,6 +1051,11 @@ fn parse_queue_metadata(
                 anyhow::bail!("invalid or duplicate REQUIRETLS queue metadata");
             }
             require_tls = true;
+        } else if let Some(value) = line.strip_prefix("X-RMail-Unverified-Sender:") {
+            if unverified_sender || !value.trim().eq_ignore_ascii_case("yes") {
+                anyhow::bail!("invalid or duplicate unverified-sender queue metadata");
+            }
+            unverified_sender = true;
         } else if let Some(value) = line.strip_prefix("X-RMail-DSN-Envelope-ID:") {
             if dsn.envelope_id.is_some() {
                 anyhow::bail!("duplicate DSN envelope ID queue metadata");
@@ -1120,7 +1132,14 @@ fn parse_queue_metadata(
     }
     let envelope_to = envelope_to
         .ok_or_else(|| anyhow::anyhow!("no envelope recipient found in queued message"))?;
-    Ok((envelope_from, envelope_to, require_tls, dsn, relay))
+    Ok((
+        envelope_from,
+        envelope_to,
+        require_tls,
+        dsn,
+        relay,
+        unverified_sender,
+    ))
 }
 
 struct MessageAnalyzer {
@@ -1305,8 +1324,7 @@ async fn queue_delivery_notification(
     if !requested {
         return Ok(());
     }
-    let return_full =
-        message.dsn.return_content != Some(rmail_common::outbound::DsnReturn::Headers);
+    let return_full = returns_full_content(&message.dsn, message.unverified_sender);
     let returned_content =
         match read_returned_content(queued_message, message.body_offset, return_full).await {
             Ok(content) => content,
@@ -1349,6 +1367,14 @@ async fn queue_delivery_notification(
     .await
     .context("joining delivery-notification queue operation")??;
     Ok(())
+}
+
+/// Whether a report carries the whole message or only its headers. RET=HDRS
+/// asks for headers; a message from an unauthenticated sender gets headers
+/// regardless, because the report goes to an address anyone could have
+/// written into MAIL FROM.
+fn returns_full_content(dsn: &rmail_common::outbound::DsnOptions, unverified_sender: bool) -> bool {
+    !unverified_sender && dsn.return_content != Some(rmail_common::outbound::DsnReturn::Headers)
 }
 
 async fn read_returned_content(
@@ -4298,8 +4324,44 @@ mod tests {
     }
 
     #[test]
+    fn reports_about_unverified_senders_return_headers_only() {
+        use rmail_common::outbound::{DsnOptions, DsnReturn};
+        let (.., unverified) = parse_queue_metadata(
+            b"X-RMail-Envelope-From: forged@example.net\r\nX-RMail-Unverified-Sender: yes\r\nX-RMail-Envelope-To: user@example.test\r\n\r\n",
+        )
+        .unwrap();
+        assert!(unverified);
+        // Messages queued before the marker existed carry none.
+        let (.., unverified) =
+            parse_queue_metadata(b"X-RMail-Envelope-To: user@example.test\r\n\r\n").unwrap();
+        assert!(!unverified);
+        for invalid in [
+            b"X-RMail-Unverified-Sender: no\r\nX-RMail-Envelope-To: user@example.test\r\n\r\n".as_slice(),
+            b"X-RMail-Unverified-Sender: yes\r\nX-RMail-Unverified-Sender: yes\r\nX-RMail-Envelope-To: user@example.test\r\n\r\n",
+        ] {
+            assert!(parse_queue_metadata(invalid).is_err());
+        }
+
+        let unset = DsnOptions::default();
+        let full = DsnOptions {
+            return_content: Some(DsnReturn::Full),
+            ..DsnOptions::default()
+        };
+        let headers = DsnOptions {
+            return_content: Some(DsnReturn::Headers),
+            ..DsnOptions::default()
+        };
+        assert!(returns_full_content(&unset, false));
+        assert!(returns_full_content(&full, false));
+        assert!(!returns_full_content(&headers, false));
+        // RET=FULL from a client that did not authenticate is not honored.
+        assert!(!returns_full_content(&unset, true));
+        assert!(!returns_full_content(&full, true));
+    }
+
+    #[test]
     fn queue_metadata_carries_priority_and_deadline() {
-        let (_, _, _, _, relay) = parse_queue_metadata(
+        let (_, _, _, _, relay, _) = parse_queue_metadata(
             b"X-RMail-MT-Priority: -4\r\nX-RMail-Deliver-By: 1700000000;RT\r\nX-RMail-Envelope-To: user@example.test\r\n\r\n",
         )
         .unwrap();

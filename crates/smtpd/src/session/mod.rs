@@ -385,6 +385,11 @@ impl Session {
         }
         self.record_command(&command, cmd);
         if let Some(rejection) = self.policy_rejection(&command) {
+            if let SmtpCommand::Bdat(args) = command
+                && !self.discard_refused_chunk(reader, args).await?
+            {
+                return Ok(Flow::Close);
+            }
             return reply(reader, rejection).await;
         }
 
@@ -593,6 +598,14 @@ impl Session {
                 .split_ascii_whitespace()
                 .next()
                 .is_some_and(|mechanism| mechanism.eq_ignore_ascii_case(authenticate::WEBMAIL_MECHANISM)))
+    }
+
+    /// The session is held to the submission rules (own sender address,
+    /// From alignment, sending caps): the submission service, and any session
+    /// that authenticated. AUTH is also offered on port 25 after STARTTLS, and
+    /// signing in there must not be a way around them.
+    fn submitting(&self) -> bool {
+        self.service == SmtpService::Submission || self.authenticated_user.is_some()
     }
 
     /// The AUTH extension is offered on this session (EHLO lists it until
@@ -1000,7 +1013,7 @@ impl Session {
         };
         self.generation = self.generation.wrapping_add(1);
         self.tx.mail_from = parsed.sender;
-        if self.service == SmtpService::Submission {
+        if self.submitting() {
             let user = self.authenticated_user.as_deref();
             let sender_matches_identity = self.tx.mail_from.as_deref().is_some_and(|sender| {
                 user.is_some()

@@ -107,6 +107,11 @@ pub struct QueueOptions {
     pub mt_priority: Option<i8>,
     /// RFC 2852 DELIVERBY deadline.
     pub deliver_by: Option<DeliverBy>,
+    /// The envelope sender was not authenticated (mail that arrived on the
+    /// inbound service and is forwarded). A report about this message returns
+    /// only its headers, whatever RET asked for: the sender may be forged, and
+    /// the body would reach someone who never sent it.
+    pub unverified_sender: bool,
 }
 
 /// The smallest BY time accepted with the R (return) mode, advertised as
@@ -290,6 +295,9 @@ pub fn queue_outbound_with_options(
     if options.require_tls {
         write!(f, "X-RMail-Require-TLS: yes\r\n")?;
     }
+    if options.unverified_sender {
+        write!(f, "X-RMail-Unverified-Sender: yes\r\n")?;
+    }
     if let Some(envelope_id) = options.dsn.envelope_id.as_deref() {
         writeln!(
             f,
@@ -461,6 +469,7 @@ mod tests {
             Some("from@example.test"),
             QueueOptions {
                 require_tls: false,
+                unverified_sender: false,
                 tracking_id: None,
                 dsn: DsnOptions {
                     envelope_id: Some("job + 7".into()),
@@ -528,5 +537,25 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn queue_marks_mail_from_an_unverified_sender() {
+        let td = tempfile::tempdir().unwrap();
+        let queued = super::queue_outbound_with_options(
+            td.path(),
+            "to@example.test",
+            b"Subject: test\r\n\r\nbody\r\n",
+            Some("from@example.test"),
+            QueueOptions {
+                unverified_sender: true,
+                ..QueueOptions::default()
+            },
+        )
+        .unwrap();
+        let data = std::fs::read_to_string(queued).unwrap();
+        assert!(data.starts_with(
+            "X-RMail-Envelope-From: from@example.test\r\nX-RMail-Unverified-Sender: yes\r\nX-RMail-Envelope-To: to@example.test\r\n\r\n"
+        ));
     }
 }

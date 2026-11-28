@@ -94,6 +94,14 @@ Important:
   credentials exist
 - port 25 listeners use MTA policy; port 587 and implicit-TLS port 465 use submission policy
 - submission requires TLS, authentication, and an envelope sender matching the authenticated mailbox
+- a client that authenticates on port 25 (AUTH is offered there after STARTTLS) may relay as on the
+  submission ports and is held to the same rules: its own envelope sender, From alignment when
+  `security.submission_require_from_alignment` is on, and the submission sending caps
+- without authentication, port 25 accepts mail only for local mailboxes, aliases and catchalls
+- mail the scanners or a sender's DMARC policy quarantine is delivered to the recipient's Junk
+  folder. Earlier versions set it aside under `<mail_root>/quarantine/`, where no mail app could
+  see it; `rmail_smtpd` moves what is still there into the Junk folders when it starts and logs
+  `quarantine_recovered`
 - optional `global.listeners.lmtp` endpoints provide RFC 2033 local delivery; bind them only to
   loopback or a private service network because LMTP deliberately has no authentication or relay
 
@@ -525,7 +533,7 @@ cleanup. Setting either retention limit to zero disables that individual limit.
 Outbound transport security:
 
 - rMail advertises and relays RFC 8689 `REQUIRETLS`; such messages are never sent over plaintext, and the next hop must advertise `REQUIRETLS`
-- rMail advertises RFC 3461 `DSN`, validates `ENVID`, `RET`, `NOTIFY`, and `ORCPT`, preserves those parameters through aliases and the private queue, and relays them to DSN-capable next hops. Requested success, delayed-delivery, and terminal-failure notifications use a null reverse path and `multipart/report; report-type=delivery-status`; `NOTIFY=NEVER` suppresses local bounces.
+- rMail advertises RFC 3461 `DSN`, validates `ENVID`, `RET`, `NOTIFY`, and `ORCPT`, preserves those parameters through aliases and the private queue, and relays them to DSN-capable next hops. Requested success, delayed-delivery, and terminal-failure notifications use a null reverse path and `multipart/report; report-type=delivery-status`; `NOTIFY=NEVER` suppresses local bounces. A client that did not authenticate can write any address into `MAIL FROM`, so for its mail `NOTIFY=SUCCESS` is not honored (no success or relayed report is sent, and the request is not passed on) and failure or delay reports return the message headers only, whatever `RET` asked for.
 - RFC 6710 `MT-PRIORITY` (MIXER policy) orders the outbound queue: urgent mail is claimed before normal and non-urgent mail. Only authenticated senders can raise a message's priority; mail from unauthenticated inbound clients can only be lowered. The priority is relayed to next hops that advertise the extension.
 - RFC 2852 `DELIVERBY` deadlines are kept in the queue. When a `BY=...;R` deadline passes the message is returned with a 5.4.7 failure DSN and not tried again; a `BY=...;N` deadline sends one 4.4.7 delay DSN and delivery continues. `R` mail is only relayed to next hops that advertise `DELIVERBY`.
 - RFC 1985 `ETRN` is offered on the inbound (port 25) service: `ETRN example.org` or `ETRN @example.org` makes mail queued for that domain due now. Requests are written to `<mail_root>/outbound/etrn/` and picked up by `rmail_outbound` within a few seconds. Each client may send 5 per minute and each domain gets at most one run per 5 minutes; unauthenticated clients are never told whether mail is waiting. Nothing needs configuring.
