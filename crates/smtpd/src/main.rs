@@ -156,6 +156,21 @@ async fn main() -> Result<()> {
         std::process::exit(1);
     }
 
+    // Earlier versions set quarantined mail aside where no client could see
+    // it; file what is still there in the recipients' Junk folders.
+    let quarantine_root = std::path::PathBuf::from(&mail_root);
+    tokio::task::spawn_blocking(move || {
+        match rmail_common::imap_state::recover_quarantined(&quarantine_root) {
+            Ok((0, 0)) => {}
+            Ok((moved, left)) => {
+                smtp_log!("info", "quarantine_recovered", { "moved_to_junk": moved, "left": left });
+            }
+            Err(error) => {
+                smtp_log!("warn", "quarantine_recovery_failed", { "error": format!("{error:#}") });
+            }
+        }
+    });
+
     // TLS context (acceptor and channel-binding data), reloaded on SIGHUP.
     let tls_context = match (&cfg.global.tls_cert, &cfg.global.tls_key) {
         (Some(cert), Some(key)) => Some(

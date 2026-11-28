@@ -1931,6 +1931,72 @@ pub fn deliver_message_to(
     )
 }
 
+/// Move mail that earlier versions set aside under
+/// `<mail root>/quarantine/<domain>/<user>/Maildir` into each account's Junk
+/// folder. Nothing ever read that tree, so the messages were invisible to
+/// their recipients. A message keeps the time it arrived. One that cannot be
+/// filed (the account is gone, or over quota) stays where it is and is
+/// tried again at the next start. Returns `(moved, left)`.
+pub fn recover_quarantined(maildir_root: &Path) -> Result<(usize, usize)> {
+    let quarantine = maildir_root.join("quarantine");
+    let (mut moved, mut left) = (0, 0);
+    let subdirs = |dir: &Path| -> Vec<(String, PathBuf)> {
+        fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+            .filter_map(|entry| Some((entry.file_name().into_string().ok()?, entry.path())))
+            .collect()
+    };
+    for (domain, domain_dir) in subdirs(&quarantine) {
+        for (localpart, account_dir) in subdirs(&domain_dir) {
+            // Only into accounts that still exist: delivering would create one.
+            let exists = maildir_root.join(&domain).join(&localpart).is_dir();
+            for sub in ["new", "cur"] {
+                let Ok(entries) = fs::read_dir(account_dir.join("Maildir").join(sub)) else {
+                    continue;
+                };
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+                        continue;
+                    }
+                    let filed = exists
+                        && fs::read(&path)
+                            .map_err(anyhow::Error::from)
+                            .and_then(|data| {
+                                let arrived = entry
+                                    .metadata()
+                                    .and_then(|metadata| metadata.modified())
+                                    .ok()
+                                    .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+                                    .and_then(|age| i64::try_from(age.as_secs()).ok());
+                                append_message_internal(
+                                    maildir_root,
+                                    &domain,
+                                    &localpart,
+                                    "Junk",
+                                    &data,
+                                    Vec::new(),
+                                    arrived.map(|seconds| (seconds, 0)),
+                                    true,
+                                )
+                            })
+                            .is_ok();
+                    // The copy in Junk is committed before the original goes.
+                    if filed && fs::remove_file(&path).is_ok() {
+                        moved += 1;
+                    } else {
+                        left += 1;
+                    }
+                }
+            }
+        }
+    }
+    Ok((moved, left))
+}
+
 fn append_message_internal(
     maildir_root: &Path,
     domain: &str,
@@ -3422,6 +3488,52 @@ mod tests {
         );
         assert_eq!(
             load_folder(td.path(), "example.test", "user", "INBOX")
+                .unwrap()
+                .1
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn quarantined_mail_from_earlier_versions_is_moved_to_junk() {
+        let td = tempfile::tempdir().unwrap();
+        let root = td.path();
+        init_account(root, "example.test", "user").unwrap();
+        // No quarantine directory: nothing to do.
+        assert_eq!(recover_quarantined(root).unwrap(), (0, 0));
+
+        let stranded = root.join("quarantine/example.test/user/Maildir");
+        let message = write_msg(&stranded, "1.2.3", b"Subject: held\r\n\r\nbody\r\n");
+        let arrived = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        fs::File::options()
+            .write(true)
+            .open(&message)
+            .unwrap()
+            .set_modified(arrived)
+            .unwrap();
+        // The account of this one no longer exists.
+        let orphan = write_msg(
+            &root.join("quarantine/example.test/gone/Maildir"),
+            "4.5.6",
+            b"Subject: orphan\r\n\r\nbody\r\n",
+        );
+
+        assert_eq!(recover_quarantined(root).unwrap(), (1, 1));
+        assert!(!message.exists());
+        assert!(orphan.exists());
+        assert!(!root.join("example.test/gone").exists());
+        let (_, junk) = load_folder(root, "example.test", "user", "Junk").unwrap();
+        assert_eq!(junk.len(), 1);
+        assert_eq!(junk[0].internaldate, 1_700_000_000);
+        assert_eq!(
+            fs::read(&junk[0].path).unwrap(),
+            b"Subject: held\r\n\r\nbody\r\n"
+        );
+        // A second start finds only the orphan.
+        assert_eq!(recover_quarantined(root).unwrap(), (0, 1));
+        assert_eq!(
+            load_folder(root, "example.test", "user", "Junk")
                 .unwrap()
                 .1
                 .len(),

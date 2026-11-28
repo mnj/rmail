@@ -9,7 +9,7 @@ use std::time::Instant;
 use anyhow::Result;
 use bytes::Bytes;
 use rmail_common::dav::imip::Verified;
-use rmail_common::{imap_state, maildir, metrics};
+use rmail_common::{imap_state, metrics};
 
 use super::{Session, session_log};
 use crate::SmtpService;
@@ -263,19 +263,14 @@ impl Session {
             return outcome.stored;
         }
         let started = Instant::now();
-        let (folder, result) = if quarantine {
-            (
-                "Junk",
-                maildir::deliver_quarantine(mail_root, domain, local, data).map(|_| None),
-            )
-        } else {
-            (
-                "INBOX",
-                imap_state::set_storage_quota(mail_root, domain, local, quota_bytes)
-                    .and_then(|()| imap_state::deliver_message(mail_root, domain, local, data))
-                    .map(|(_uidvalidity, uid)| Some(uid)),
-            )
-        };
+        // Quarantined mail (a DMARC quarantine policy, a scanner verdict) is
+        // filed in the account's Junk folder, where every client shows it.
+        let folder = if quarantine { "Junk" } else { "INBOX" };
+        let result = imap_state::set_storage_quota(mail_root, domain, local, quota_bytes)
+            .and_then(|()| {
+                imap_state::deliver_message_to(mail_root, domain, local, folder, data, Vec::new())
+            })
+            .map(|(_uidvalidity, uid)| Some(uid));
         let stored = self
             .finish_local(
                 mail_root,
@@ -743,6 +738,7 @@ impl Session {
                 .unwrap_or_default(),
             mt_priority: self.tx.mt_priority,
             deliver_by: self.tx.deliver_by,
+            unverified_sender: self.authenticated_user.is_none(),
         };
         let mail_root = mail_root.to_path_buf();
         let recipient = rcpt.to_string();
