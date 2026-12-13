@@ -26,7 +26,7 @@ use serde::Serialize;
 use std::sync::Arc;
 
 use super::AppState;
-use crate::dav::{Dav, schedule};
+use crate::dav::schedule::{self, Notify};
 use crate::jmap::User;
 
 /// Attendees listed on the card; a large meeting shows a count beyond.
@@ -510,8 +510,7 @@ pub(crate) fn act(
     };
     let conn = rmail_common::jmap::store::open(&app.mail_root, &user.domain, &user.localpart)?;
     let own = db::calendar_addresses(&app.db_path, &user.address)?;
-    let dav = Dav { user, conn, app };
-    let found = store::find_by_uid(&dav.conn, &uid)?;
+    let found = store::find_by_uid(&conn, &uid)?;
     match (method, action) {
         (Method::Request, "accepted" | "tentative" | "declined") => {
             let Some(me) = itip::own_address(&calendar, &own)
@@ -524,15 +523,14 @@ pub(crate) fn act(
             let (collection, name) = match found {
                 Some((collection, object)) => (collection, object.name),
                 None => (
-                    store::default_calendar(&dav.conn)?,
+                    store::default_calendar(&conn)?,
                     format!("{}.ics", schedule::random_name()),
                 ),
             };
-            let mut outgoing = Vec::new();
             // Built on the copy the write transaction holds, like a
             // client's PUT, so the reply is judged against it.
-            let stored = store::put_with(&dav.conn, &collection, &name, &mut |current| {
-                let copy = current.and_then(|object: &Object| text::parse(&object.data).ok());
+            let mut step = |current: Option<&Object>| {
+                let copy = current.and_then(|object| text::parse(&object.data).ok());
                 if copy
                     .as_ref()
                     .is_some_and(|copy| sequence(copy) > sequence(&calendar))
@@ -541,16 +539,19 @@ pub(crate) fn act(
                 }
                 let mut answered = itip::apply_request(copy.as_ref(), &calendar);
                 set_answer(&mut answered, &me, &partstat);
-                let (prepared, messages) =
-                    schedule::prepare_put(&dav, &dav.user, current, &answered.to_text());
-                outgoing = messages;
-                Ok(prepared)
-            })?;
-            match stored {
-                Ok(_) => {
-                    schedule::deliver(&dav, outgoing);
-                    Ok(Ok(()))
-                }
+                Ok(answered.to_text())
+            };
+            let written = schedule::write(
+                &app,
+                &user,
+                &conn,
+                &collection,
+                &name,
+                Notify::Send,
+                &mut step,
+            )?;
+            match written {
+                Ok(_) => Ok(Ok(())),
                 Err(PutError::PreconditionFailed) => Ok(Err(Refused::Outdated)),
                 Err(error) => anyhow::bail!("storing the event: {error:?}"),
             }
@@ -559,7 +560,7 @@ pub(crate) fn act(
             let Some((collection, object)) = found else {
                 return Ok(Err(Refused::NotAllowed));
             };
-            let stored = store::put_with(&dav.conn, &collection, &object.name, &mut |current| {
+            let stored = store::put_with(&conn, &collection, &object.name, &mut |current| {
                 let copy = current
                     .and_then(|object| text::parse(&object.data).ok())
                     .filter(|copy| itip::organizer(copy) == itip::organizer(&calendar))
@@ -588,7 +589,7 @@ pub(crate) fn act(
             ) else {
                 return Ok(Err(Refused::NotAllowed));
             };
-            let stored = store::put_with(&dav.conn, &collection, &object.name, &mut |current| {
+            let stored = store::put_with(&conn, &collection, &object.name, &mut |current| {
                 let copy = current
                     .and_then(|object| text::parse(&object.data).ok())
                     .filter(|copy| {
@@ -658,7 +659,7 @@ pub(crate) fn act(
             ) else {
                 return Ok(Err(Refused::NotAllowed));
             };
-            schedule::send(&dav, &dav.user.clone(), &me, vec![counter]);
+            schedule::send(&app, &user, &me, vec![counter]);
             Ok(Ok(()))
         }
         (Method::Counter, "accept_counter") => {
@@ -668,8 +669,7 @@ pub(crate) fn act(
             ) else {
                 return Ok(Err(Refused::NotAllowed));
             };
-            let mut outgoing = Vec::new();
-            let stored = store::put_with(&dav.conn, &collection, &object.name, &mut |current| {
+            let mut step = |current: Option<&Object>| {
                 let copy = current
                     .and_then(|object| text::parse(&object.data).ok())
                     .filter(|copy| proposal_fits(copy, &calendar, &proposer, &own))
@@ -679,17 +679,20 @@ pub(crate) fn act(
                 }
                 let moved = itip::apply_counter(&copy, &calendar)
                     .ok_or(PutError::InvalidData(String::new()))?;
-                // Every attendee hears of the new time, as from a client.
-                let (prepared, messages) =
-                    schedule::prepare_put(&dav, &dav.user, current, &moved.to_text());
-                outgoing = messages;
-                Ok(prepared)
-            })?;
-            match stored {
-                Ok(_) => {
-                    schedule::deliver(&dav, outgoing);
-                    Ok(Ok(()))
-                }
+                Ok(moved.to_text())
+            };
+            // Every attendee hears of the new time, as from a client.
+            let written = schedule::write(
+                &app,
+                &user,
+                &conn,
+                &collection,
+                &object.name,
+                Notify::Send,
+                &mut step,
+            )?;
+            match written {
+                Ok(_) => Ok(Ok(())),
                 Err(PutError::PreconditionFailed) => Ok(Err(Refused::Outdated)),
                 Err(PutError::InvalidData(_)) => Ok(Err(Refused::NotAllowed)),
                 Err(error) => anyhow::bail!("storing the event: {error:?}"),
@@ -712,7 +715,7 @@ pub(crate) fn act(
             ) else {
                 return Ok(Err(Refused::NotAllowed));
             };
-            schedule::send(&dav, &dav.user.clone(), &from, vec![decline]);
+            schedule::send(&app, &user, &from, vec![decline]);
             Ok(Ok(()))
         }
         _ => Ok(Err(Refused::NotAllowed)),

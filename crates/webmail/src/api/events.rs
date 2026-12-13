@@ -4,8 +4,8 @@
 //!
 //! - Events live in the store CalDAV clients sync, so they show up on the
 //!   user's phone and the other way round.
-//! - Saving goes through CalDAV scheduling (`dav::schedule::prepare_put`
-//!   and `prepare_delete`): inviting people, moving a meeting or deleting
+//! - Saving goes through CalDAV scheduling (`dav::schedule::write` and
+//!   `delete`): inviting people, moving a meeting or deleting
 //!   it sends the invitations, updates and cancellations a calendar client's
 //!   change would. Events in a calendar shared with write access are
 //!   scheduled as its owner (RFC 6638 3.2).
@@ -32,7 +32,7 @@ use rmail_common::dav::text::{self, Component, Property};
 use serde::{Deserialize, Serialize};
 
 use super::{AppState, Session, Shared, blocking, internal_error};
-use crate::dav::{Dav, schedule};
+use crate::dav::schedule::{self, Notify};
 use crate::jmap::User;
 
 /// The longest range listed at once.
@@ -725,19 +725,6 @@ type Outcome = Result<(), (StatusCode, &'static str)>;
 /// What saving an event came to: the resource name it is stored under.
 pub(crate) type Saved = Result<String, (StatusCode, &'static str)>;
 
-fn dav_for(state: &std::sync::Arc<AppState>, session: &Session) -> anyhow::Result<Dav> {
-    let user = User {
-        address: session.address.clone(),
-        domain: session.domain.clone(),
-        localpart: session.localpart.clone(),
-    };
-    Ok(Dav {
-        conn: open(&state.mail_root, &user)?,
-        user,
-        app: state.clone(),
-    })
-}
-
 /// Store `fields` in `calendar` (a place id, `own:<name>` or
 /// `shared:<owner>:<name>`), as a new event or over `name` when the
 /// stored version is still `etag`. With `schedule`, guests hear of the
@@ -776,7 +763,6 @@ pub(crate) fn save(
             "This calendar is shared with you read-only.",
         )));
     }
-    let dav = dav_for(state, session)?;
     let owner_addresses =
         rmail_common::db::calendar_addresses(&state.db_path, &place.owner.address)
             .unwrap_or_else(|_| vec![place.owner.address.clone()]);
@@ -799,8 +785,12 @@ pub(crate) fn save(
         },
         str::to_string,
     );
-    let mut outgoing = Vec::new();
-    let stored = store::put_with(&place.conn, &place.collection, &name, &mut |current| {
+    let notify = if schedule {
+        Notify::Send
+    } else {
+        Notify::Quiet
+    };
+    let mut step = |current: Option<&store::Object>| {
         match (current, &etag) {
             (None, None) => {}
             (Some(object), Some(etag)) if &object.etag == etag => {}
@@ -816,28 +806,25 @@ pub(crate) fn save(
         }) {
             return Err(PutError::InvalidData("attendee".into()));
         }
-        let data = calendar_text(
+        Ok(calendar_text(
             existing.as_ref(),
             &fields,
             &uid,
             &place.owner.address,
             &resource_types,
-        );
-        if !schedule {
-            return Ok(store::Prepared {
-                data,
-                schedule_tag: store::ScheduleTag::Keep,
-            });
-        }
-        let (prepared, messages) = schedule::prepare_put(&dav, &place.owner, current, &data);
-        outgoing = messages;
-        Ok(prepared)
-    })?;
-    Ok(match stored {
-        Ok(_) => {
-            schedule::deliver(&dav, outgoing);
-            Ok(name)
-        }
+        ))
+    };
+    let written = schedule::write(
+        state,
+        &place.owner,
+        &place.conn,
+        &place.collection,
+        &name,
+        notify,
+        &mut step,
+    )?;
+    Ok(match written {
+        Ok(_) => Ok(name),
         Err(PutError::PreconditionFailed) => Err((
             StatusCode::CONFLICT,
             "This event was changed elsewhere. Reload and try again.",
@@ -964,24 +951,28 @@ pub(crate) fn remove_event(
     let precondition = |current: Option<&store::Object>| {
         current.is_some_and(|o| etag.as_ref().is_none_or(|etag| &o.etag == etag))
     };
-    Ok(
-        match store::delete(&place.conn, &place.collection, name, &precondition)? {
-            store::Deleted::Deleted(previous) => {
-                // Cancellations from the organizer, a decline from a guest.
-                if schedule {
-                    let dav = dav_for(state, session)?;
-                    let messages = schedule::prepare_delete(&dav, &place.owner, &previous);
-                    schedule::deliver(&dav, messages);
-                }
-                Ok(())
-            }
-            store::Deleted::NotFound => Err((StatusCode::NOT_FOUND, "The event is gone.")),
-            store::Deleted::PreconditionFailed => Err((
-                StatusCode::CONFLICT,
-                "This event was changed elsewhere. Reload and try again.",
-            )),
+    // Cancellations from the organizer, a decline from a guest.
+    let deleted = schedule::delete(
+        state,
+        &place.owner,
+        &place.conn,
+        &place.collection,
+        name,
+        if schedule {
+            Notify::Send
+        } else {
+            Notify::Quiet
         },
-    )
+        &precondition,
+    )?;
+    Ok(match deleted {
+        store::Deleted::Deleted(_) => Ok(()),
+        store::Deleted::NotFound => Err((StatusCode::NOT_FOUND, "The event is gone.")),
+        store::Deleted::PreconditionFailed => Err((
+            StatusCode::CONFLICT,
+            "This event was changed elsewhere. Reload and try again.",
+        )),
+    })
 }
 
 #[cfg(test)]

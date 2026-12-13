@@ -664,24 +664,23 @@ fn put(dav: &Dav, target: Target, headers: &HeaderMap, body: &[u8]) -> anyhow::R
     // The preconditions are checked against the object as it is inside the
     // store's write transaction, so concurrent writers cannot both pass;
     // scheduling compares against that same version.
-    let mut outgoing = Vec::new();
-    let mut prepare = |current: Option<&Object>| {
+    let mut step = |current: Option<&Object>| {
         if preconditions_fail(headers, current) {
             return Err(PutError::PreconditionFailed);
         }
-        if collection.kind != Kind::Calendar {
-            return Ok(store::Prepared {
-                data: text.to_string(),
-                schedule_tag: store::ScheduleTag::None,
-            });
-        }
-        let (prepared, messages) = schedule::prepare_put(dav, place.owner(dav), current, text);
-        outgoing = messages;
-        Ok(prepared)
+        Ok(text.to_string())
     };
-    match store::put_with(conn, collection, &name, &mut prepare)? {
-        Ok(stored) => {
-            schedule::deliver(dav, outgoing);
+    let written = schedule::write(
+        &dav.app,
+        place.owner(dav),
+        conn,
+        collection,
+        &name,
+        schedule::Notify::Send,
+        &mut step,
+    )?;
+    match written {
+        Ok(schedule::Written { stored, as_given }) => {
             let mut response = status(if stored.created {
                 StatusCode::CREATED
             } else {
@@ -690,9 +689,7 @@ fn put(dav: &Dav, target: Target, headers: &HeaderMap, body: &[u8]) -> anyhow::R
             with_schedule_tag(&mut response, stored.schedule_tag.as_deref());
             // An ETag only when the object is stored as sent (RFC 4791
             // 5.3.4); scheduling may have added statuses.
-            let as_sent = store::object(conn, collection, &name)?
-                .is_some_and(|object| object.etag == stored.etag && object.data == text);
-            Ok(if as_sent {
+            Ok(if as_given {
                 with_etag(response, &stored.etag)
             } else {
                 response
@@ -726,24 +723,28 @@ fn delete(dav: &Dav, target: Target, headers: &HeaderMap) -> anyhow::Result<Resp
         Target::Object(place, Some(_), name) => {
             let collection = &place.collection;
             let precondition = |current: Option<&Object>| !preconditions_fail(headers, current);
-            Ok(status(
-                match store::delete(dav.conn_of(&place), collection, &name, &precondition)? {
-                    store::Deleted::Deleted(previous) => {
-                        // RFC 6638 8.1: `Schedule-Reply: F` deletes quietly.
-                        let quiet = headers
-                            .get("schedule-reply")
-                            .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"F"));
-                        if collection.kind == Kind::Calendar && !collection.inbox && !quiet {
-                            let messages =
-                                schedule::prepare_delete(dav, place.owner(dav), &previous);
-                            schedule::deliver(dav, messages);
-                        }
-                        StatusCode::NO_CONTENT
-                    }
-                    store::Deleted::NotFound => StatusCode::NOT_FOUND,
-                    store::Deleted::PreconditionFailed => StatusCode::PRECONDITION_FAILED,
+            // RFC 6638 8.1: `Schedule-Reply: F` deletes quietly.
+            let quiet = headers
+                .get("schedule-reply")
+                .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"F"));
+            let deleted = schedule::delete(
+                &dav.app,
+                place.owner(dav),
+                dav.conn_of(&place),
+                collection,
+                &name,
+                if quiet {
+                    schedule::Notify::Quiet
+                } else {
+                    schedule::Notify::Send
                 },
-            ))
+                &precondition,
+            )?;
+            Ok(status(match deleted {
+                store::Deleted::Deleted(_) => StatusCode::NO_CONTENT,
+                store::Deleted::NotFound => StatusCode::NOT_FOUND,
+                store::Deleted::PreconditionFailed => StatusCode::PRECONDITION_FAILED,
+            }))
         }
         Target::Collection(place) if place.collection.inbox => Ok(status(StatusCode::FORBIDDEN)),
         Target::Collection(Place {
