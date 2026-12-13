@@ -45,6 +45,11 @@ impl Session {
             .await;
         }
         if self.tx.rcpts.is_empty() {
+            if let Chunk::Bdat(args) = chunk
+                && !self.discard_refused_chunk(reader, args).await?
+            {
+                return Ok(Flow::Close);
+            }
             return reply(reader, b"503 5.5.1 RCPT required before DATA\r\n").await;
         }
         let incoming = match chunk {
@@ -119,7 +124,7 @@ impl Session {
         event.detail = Some(format!("{} recipients", self.tx.rcpts.len()));
         emit_tracking(event);
 
-        if self.service == SmtpService::Submission
+        if self.submitting()
             && self.security.submission_require_from_alignment
             && !(self.authenticated_user.is_some()
                 && rmail_common::mail_auth::submission_from_matches(&data, &self.sender_addresses))
@@ -177,6 +182,29 @@ impl Session {
         self.finish_message(reader, &report).await?;
         self.reset_transaction();
         Ok(Flow::Continue)
+    }
+
+    /// RFC 3030 section 4.2: the octets of a refused BDAT chunk are already
+    /// on the wire, so they are read past before the reply and never parsed
+    /// as commands. False when the client stopped sending; the session ends.
+    pub(super) async fn discard_refused_chunk(
+        &mut self,
+        reader: &mut SmtpReader,
+        args: &str,
+    ) -> Result<bool> {
+        // Without a valid size there is no chunk to skip.
+        let Some(chunk) = protocol::parse_bdat_args(args) else {
+            return Ok(true);
+        };
+        if read_exact_chunk(reader, chunk.size, false).await?.is_some() {
+            return Ok(true);
+        }
+        let writer = reader.get_mut();
+        let _ = writer
+            .write_all(b"421 4.4.2 Timeout while reading BDAT chunk\r\n")
+            .await;
+        let _ = writer.flush().await;
+        Ok(false)
     }
 
     /// Read one BDAT chunk; the message is complete after the LAST chunk.
@@ -591,9 +619,7 @@ impl Session {
                 self.encrypted,
                 self.extended_smtp,
             );
-            if self.service == SmtpService::Submission
-                && let Some(user) = self.authenticated_user.as_deref()
-            {
+            if let Some(user) = self.authenticated_user.as_deref() {
                 record_submission_message(
                     user,
                     self.security.submission_max_messages_per_user_per_day,
