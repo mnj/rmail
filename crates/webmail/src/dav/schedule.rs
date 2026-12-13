@@ -29,13 +29,18 @@
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use rmail_common::dav::itip::{self, Message, Method, Role};
-use rmail_common::dav::store::{self, Object, Prepared, ScheduleTag};
+use rmail_common::dav::store::{
+    self, Collection, Deleted, Kind, Object, Precondition, Prepared, PutError, ScheduleTag, Stored,
+};
 use rmail_common::dav::{recur, text};
 use rmail_common::db;
+use rusqlite::Connection;
 
 use super::xml::{self, ROOT_NAMESPACES};
 use super::{Dav, Target, status, xml_response};
 use crate::jmap::User;
+
+type App = std::sync::Arc<crate::api::AppState>;
 
 /// The most recipients one change schedules for; the rest are refused.
 const MAX_RECIPIENTS: usize = 100;
@@ -75,8 +80,8 @@ pub(crate) struct Outgoing {
 }
 
 /// The calendar addresses of `user`, its own first.
-pub(super) fn addresses(dav: &Dav, user: &User) -> Vec<String> {
-    db::calendar_addresses(&dav.app.db_path, &user.address)
+pub(super) fn addresses(app: &App, user: &User) -> Vec<String> {
+    db::calendar_addresses(&app.db_path, &user.address)
         .unwrap_or_else(|_| vec![user.address.clone()])
 }
 
@@ -103,22 +108,22 @@ fn same_domain(user: &User, domain: &str) -> bool {
 
 /// The account in `sender`'s domain an address reaches, directly or as an
 /// alias with one target.
-fn local_account(dav: &Dav, sender: &User, address: &str) -> Option<User> {
-    account_here(dav, address).filter(|user| same_domain(sender, &user.domain))
+fn local_account(app: &App, sender: &User, address: &str) -> Option<User> {
+    account_here(app, address).filter(|user| same_domain(sender, &user.domain))
 }
 
 /// The account `address` (or its single-target alias) reaches on this
 /// server, in any domain.
-fn account_here(dav: &Dav, address: &str) -> Option<User> {
+fn account_here(app: &App, address: &str) -> Option<User> {
     let canonical = rmail_common::domain::canonicalize_mailbox_address(address).ok()?;
-    let target = if db::mailbox_exists(&dav.app.db_path, &canonical).ok()? {
+    let target = if db::mailbox_exists(&app.db_path, &canonical).ok()? {
         canonical
     } else {
-        match db::get_alias_targets(&dav.app.db_path, &canonical).ok()?? {
+        match db::get_alias_targets(&app.db_path, &canonical).ok()?? {
             targets if targets.len() == 1 => {
                 let target =
                     rmail_common::domain::canonicalize_mailbox_address(&targets[0]).ok()?;
-                db::mailbox_exists(&dav.app.db_path, &target)
+                db::mailbox_exists(&app.db_path, &target)
                     .ok()?
                     .then_some(target)?
             }
@@ -136,22 +141,23 @@ fn account_here(dav: &Dav, address: &str) -> Option<User> {
 /// An account whose free-busy times `sender` may see: in its domain, or
 /// in a domain that shares them with the whole server.
 fn freebusy_account(dav: &Dav, sender: &User, address: &str) -> anyhow::Result<Option<User>> {
-    let Some(user) = account_here(dav, address) else {
+    let app = &dav.app;
+    let Some(user) = account_here(app, address) else {
         return Ok(None);
     };
     if same_domain(sender, &user.domain)
-        || rmail_common::directory::freebusy_shared(&dav.app.db_path, &user.domain)?
+        || rmail_common::directory::freebusy_shared(&app.db_path, &user.domain)?
     {
         return Ok(Some(user));
     }
     Ok(None)
 }
 
-fn route(dav: &Dav, sender: &User, address: &str) -> Route {
-    if let Some(user) = local_account(dav, sender, address) {
+fn route(app: &App, sender: &User, address: &str) -> Route {
+    if let Some(user) = local_account(app, sender, address) {
         return Route::Local(user);
     }
-    if dav.app.submission.is_some() {
+    if app.submission.is_some() {
         Route::Email
     } else {
         // Sending is off on this server.
@@ -161,13 +167,13 @@ fn route(dav: &Dav, sender: &User, address: &str) -> Route {
 
 /// Send scheduling messages (a proposal, a declined proposal) as `owner`,
 /// from whichever of its addresses the event names.
-pub(crate) fn send(dav: &Dav, owner: &User, from: &str, messages: Vec<Message>) {
-    let own = addresses(dav, owner);
-    deliver(dav, plan(dav, owner, from, &own, messages));
+pub(crate) fn send(app: &App, owner: &User, from: &str, messages: Vec<Message>) {
+    let own = addresses(app, owner);
+    deliver(app, plan(app, owner, from, &own, messages));
 }
 
 fn plan(
-    dav: &Dav,
+    app: &App,
     sender: &User,
     from: &str,
     own: &[String],
@@ -190,14 +196,14 @@ fn plan(
                         // shows them as a card), and delivery also files
                         // them in the schedule inbox for calendar apps.
                         budget -= 1;
-                        if dav.app.submission.is_some() {
+                        if app.submission.is_some() {
                             Route::Email
                         } else {
                             Route::Refused("5.1")
                         }
                     } else {
                         budget -= 1;
-                        route(dav, sender, recipient)
+                        route(app, sender, recipient)
                     };
                     (recipient.clone(), route)
                 })
@@ -215,8 +221,8 @@ fn plan(
 /// What a PUT of calendar data stores and which messages it sends as
 /// `owner`, the calendar's owner, given the version it replaces (inside
 /// the write transaction).
-pub(crate) fn prepare_put(
-    dav: &Dav,
+fn prepare_put(
+    app: &App,
     owner: &User,
     current: Option<&Object>,
     data: &str,
@@ -230,7 +236,7 @@ pub(crate) fn prepare_put(
         return (unchanged(ScheduleTag::None), Vec::new());
     };
     let previous = current.and_then(|object| text::parse(&object.data).ok());
-    let own = addresses(dav, owner);
+    let own = addresses(app, owner);
     let user = acting_address(&own, &calendar, previous.as_ref());
     let role_now = itip::role(&calendar, user);
     let role_before = previous
@@ -253,7 +259,7 @@ pub(crate) fn prepare_put(
             "ORGANIZER",
         )
     };
-    let outgoing = plan(dav, owner, user, &own, messages);
+    let outgoing = plan(app, owner, user, &own, messages);
     let statuses = outgoing
         .iter()
         .flat_map(|outgoing| &outgoing.routes)
@@ -281,11 +287,11 @@ pub(crate) fn prepare_put(
 
 /// The messages deleting an event sends: cancellations from the organizer,
 /// a decline from an attendee; `owner` is the calendar's owner.
-pub(crate) fn prepare_delete(dav: &Dav, owner: &User, previous: &Object) -> Vec<Outgoing> {
+fn prepare_delete(app: &App, owner: &User, previous: &Object) -> Vec<Outgoing> {
     let Ok(previous) = text::parse(&previous.data) else {
         return Vec::new();
     };
-    let own = addresses(dav, owner);
+    let own = addresses(app, owner);
     let user = acting_address(&own, &previous, None);
     let messages = match itip::role(&previous, user) {
         Role::Organizer => itip::organizer_messages(Some(&previous), None, user),
@@ -294,12 +300,12 @@ pub(crate) fn prepare_delete(dav: &Dav, owner: &User, previous: &Object) -> Vec<
             .collect(),
         Role::None => Vec::new(),
     };
-    plan(dav, owner, user, &own, messages)
+    plan(app, owner, user, &own, messages)
 }
 
 /// Send what a stored change implies. Failures are logged: the change is
 /// stored either way.
-pub(crate) fn deliver(dav: &Dav, outgoing: Vec<Outgoing>) {
+fn deliver(app: &App, outgoing: Vec<Outgoing>) {
     for Outgoing {
         sender,
         from,
@@ -311,7 +317,7 @@ pub(crate) fn deliver(dav: &Dav, outgoing: Vec<Outgoing>) {
         for (recipient, route) in routes {
             match route {
                 Route::Local(account) => {
-                    if let Err(error) = deliver_local(dav, &from, &account, &message) {
+                    if let Err(error) = deliver_local(app, &from, &account, &message) {
                         webmail_log!("warn", "scheduling_delivery_failed", {
                             "recipient": account.address,
                             "error": format!("{error:#}")
@@ -323,7 +329,7 @@ pub(crate) fn deliver(dav: &Dav, outgoing: Vec<Outgoing>) {
             }
         }
         if !by_email.is_empty()
-            && let Err(error) = send_email(dav, &sender, &from, &message, &by_email)
+            && let Err(error) = send_email(app, &sender, &from, &message, &by_email)
         {
             webmail_log!("warn", "scheduling_mail_failed", {
                 "sender": sender.address,
@@ -331,6 +337,93 @@ pub(crate) fn deliver(dav: &Dav, outgoing: Vec<Outgoing>) {
             });
         }
     }
+}
+
+/// Whether a change tells the people the event involves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Notify {
+    /// Invitations, updates, cancellations and replies go out.
+    Send,
+    /// The change is stored and nobody hears of it.
+    Quiet,
+}
+
+/// What [`write`] stored, and whether that is the data exactly as the
+/// caller's step gave it: scheduling may have added delivery statuses.
+#[derive(Debug)]
+pub(crate) struct Written {
+    pub stored: Stored,
+    pub as_given: bool,
+}
+
+/// Scheduling concerns the user's calendars: not address books, and not
+/// the schedule inbox, which only the server fills.
+fn schedules(collection: &Collection) -> bool {
+    collection.kind == Kind::Calendar && !collection.inbox
+}
+
+/// Store the object `step` makes from the version it replaces, and send
+/// the scheduling messages the change implies as `owner`, the calendar's
+/// owner. `step` runs inside the write transaction, so its preconditions
+/// and merges see exactly that version, and so does scheduling. Messages
+/// go out once, and only when the change is stored; a refusal from `step`
+/// or the store sends nothing.
+pub(crate) fn write(
+    app: &App,
+    owner: &User,
+    conn: &Connection,
+    collection: &Collection,
+    name: &str,
+    notify: Notify,
+    step: &mut dyn FnMut(Option<&Object>) -> Result<String, PutError>,
+) -> anyhow::Result<Result<Written, PutError>> {
+    let mut outgoing = Vec::new();
+    let mut as_given = true;
+    let stored = store::put_with(conn, collection, name, &mut |current| {
+        let data = step(current)?;
+        if !schedules(collection) {
+            return Ok(Prepared {
+                data,
+                schedule_tag: ScheduleTag::None,
+            });
+        }
+        if notify == Notify::Quiet {
+            return Ok(Prepared {
+                data,
+                schedule_tag: ScheduleTag::Keep,
+            });
+        }
+        let (prepared, messages) = prepare_put(app, owner, current, &data);
+        as_given = prepared.data == data;
+        outgoing = messages;
+        Ok(prepared)
+    })?;
+    Ok(stored.map(|stored| {
+        deliver(app, outgoing);
+        Written { stored, as_given }
+    }))
+}
+
+/// Delete an object and send what that implies as `owner`: cancellations
+/// from the organizer, a decline from an attendee. Nothing goes out
+/// unless the object was deleted.
+pub(crate) fn delete(
+    app: &App,
+    owner: &User,
+    conn: &Connection,
+    collection: &Collection,
+    name: &str,
+    notify: Notify,
+    precondition: Precondition<'_>,
+) -> anyhow::Result<Deleted> {
+    let deleted = store::delete(conn, collection, name, precondition)?;
+    if let Deleted::Deleted(previous) = &deleted
+        && notify == Notify::Send
+        && schedules(collection)
+    {
+        deliver(app, prepare_delete(app, owner, previous));
+    }
+    Ok(deleted)
 }
 
 fn uid_of(calendar: &text::Component) -> Option<String> {
@@ -361,14 +454,14 @@ fn resource_lock(address: &str) -> std::sync::Arc<std::sync::Mutex<()>> {
 }
 
 pub(super) fn deliver_local(
-    dav: &Dav,
+    app: &App,
     sender: &str,
     account: &User,
     message: &Message,
 ) -> anyhow::Result<()> {
     // A room or piece of equipment answers for itself.
     let resource = message.method == Method::Request
-        && match rmail_common::resources::kind_of(&dav.app.db_path, &account.address) {
+        && match rmail_common::resources::kind_of(&app.db_path, &account.address) {
             Ok(kind) => kind.is_some(),
             Err(error) => {
                 webmail_log!("warn", "resource_lookup_failed", { "account": account.address, "error": format!("{error:#}") });
@@ -380,12 +473,12 @@ pub(super) fn deliver_local(
         .as_ref()
         .map(|lock| lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
     let conn =
-        rmail_common::jmap::store::open(&dav.app.mail_root, &account.domain, &account.localpart)?;
+        rmail_common::jmap::store::open(&app.mail_root, &account.domain, &account.localpart)?;
     store::inbox_add(&conn, &message.calendar.to_text())?;
     let Some(uid) = uid_of(&message.calendar) else {
         return Ok(());
     };
-    let recipient = addresses(dav, account);
+    let recipient = addresses(app, account);
     // The lookup only picks where the copy is; the message is applied to
     // the version the write transaction holds, so concurrent replies or
     // the recipient's own edits are not lost.
@@ -397,23 +490,21 @@ pub(super) fn deliver_local(
         ),
         None => return Ok(()),
     };
-    // The resource's copy before the change, to tell a new time from an
-    // edit that leaves an approved booking as it was.
-    let before = if resource {
-        store::object(&conn, &collection, &name)?.and_then(|object| text::parse(&object.data).ok())
-    } else {
-        None
-    };
     let stored = store::put_with(&conn, &collection, &name, &mut |current| {
         let copy = current.and_then(|object| text::parse(&object.data).ok());
         apply(message, copy.as_ref(), sender, &recipient).ok_or(store::PutError::PreconditionFailed)
     })?;
     match stored {
-        Ok(_) => {
+        Ok(stored) => {
+            // The resource's copy before the change, to tell a new time
+            // from an edit that leaves an approved booking as it was.
+            let before = stored
+                .previous
+                .and_then(|object| text::parse(&object.data).ok());
             // The invitation is stored whatever becomes of the answer.
             if resource
                 && let Err(error) =
-                    answer_as_resource(dav, account, &collection, &name, before.as_ref())
+                    answer_as_resource(app, account, &collection, &name, before.as_ref())
             {
                 webmail_log!("warn", "resource_answer_failed", { "account": account.address, "error": format!("{error:#}") });
             }
@@ -434,13 +525,13 @@ const RESOURCE_HORIZON: i64 = 400 * 86_400;
 /// with an approver holds a booking that fits as tentative, and the
 /// approver gets a booking request to answer in webmail.
 fn answer_as_resource(
-    dav: &Dav,
+    app: &App,
     resource: &User,
     collection: &store::Collection,
     name: &str,
     before: Option<&text::Component>,
 ) -> anyhow::Result<()> {
-    let resource_dav = resource_dav(&dav.app, resource)?;
+    let resource_dav = resource_dav(app, resource)?;
     let Some(object) = store::object(&resource_dav.conn, collection, name)? else {
         return Ok(());
     };
@@ -449,10 +540,10 @@ fn answer_as_resource(
     let approver = if clash {
         None
     } else {
-        rmail_common::resources::approver_of(&dav.app.db_path, &resource.address)?
+        rmail_common::resources::approver_of(&app.db_path, &resource.address)?
     };
     // An approved booking stays approved through edits that keep its times.
-    let own = addresses(&resource_dav, resource);
+    let own = addresses(app, resource);
     let kept = before.is_some_and(|before| {
         own_answer(before, &own).as_deref() == Some("ACCEPTED") && times(before) == times(&calendar)
     });
@@ -465,7 +556,7 @@ fn answer_as_resource(
         && partstat == "TENTATIVE"
         && let Some(approver) = approver
     {
-        request_approval(&dav.app, resource, &approver, &calendar)?;
+        request_approval(app, resource, &approver, &calendar)?;
     }
     Ok(())
 }
@@ -546,42 +637,46 @@ fn set_resource_answer(
     name: &str,
     partstat: &str,
 ) -> anyhow::Result<bool> {
-    let own = addresses(resource_dav, resource);
-    let mut outgoing = Vec::new();
+    let own = addresses(&resource_dav.app, resource);
     let mut invited = false;
-    let stored = store::put_with(&resource_dav.conn, collection, name, &mut |current| {
-        let Some(mut copy) = current.and_then(|object| text::parse(&object.data).ok()) else {
-            return Err(store::PutError::PreconditionFailed);
-        };
-        let Some(me) = own
-            .iter()
-            .find(|address| itip::role(&copy, address) == Role::Attendee)
-            .cloned()
-        else {
-            return Err(store::PutError::PreconditionFailed);
-        };
-        invited = true;
-        for component in copy.components.iter_mut().filter(|c| c.name != "VTIMEZONE") {
-            for attendee in component
-                .properties
-                .iter_mut()
-                .filter(|property| property.name == "ATTENDEE")
-            {
-                if itip::address(&attendee.value)
-                    .is_some_and(|found| found.eq_ignore_ascii_case(&me))
+    let written = write(
+        &resource_dav.app,
+        resource,
+        &resource_dav.conn,
+        collection,
+        name,
+        Notify::Send,
+        &mut |current| {
+            let Some(mut copy) = current.and_then(|object| text::parse(&object.data).ok()) else {
+                return Err(PutError::PreconditionFailed);
+            };
+            let Some(me) = own
+                .iter()
+                .find(|address| itip::role(&copy, address) == Role::Attendee)
+                .cloned()
+            else {
+                return Err(PutError::PreconditionFailed);
+            };
+            invited = true;
+            for component in copy.components.iter_mut().filter(|c| c.name != "VTIMEZONE") {
+                for attendee in component
+                    .properties
+                    .iter_mut()
+                    .filter(|property| property.name == "ATTENDEE")
                 {
-                    attendee.set_param("PARTSTAT", Some(partstat));
-                    attendee.set_param("RSVP", None);
+                    if itip::address(&attendee.value)
+                        .is_some_and(|found| found.eq_ignore_ascii_case(&me))
+                    {
+                        attendee.set_param("PARTSTAT", Some(partstat));
+                        attendee.set_param("RSVP", None);
+                    }
                 }
             }
-        }
-        let (prepared, messages) = prepare_put(resource_dav, resource, current, &copy.to_text());
-        outgoing = messages;
-        Ok(prepared)
-    })?;
-    if invited && stored.is_ok() {
+            Ok(copy.to_text())
+        },
+    )?;
+    if invited && written.is_ok() {
         webmail_log!("info", "resource_answered", { "resource": resource.address, "answer": partstat });
-        deliver(resource_dav, outgoing);
         return Ok(true);
     }
     Ok(false)
@@ -740,13 +835,13 @@ pub(crate) fn random_name() -> String {
 
 /// An iMIP email (RFC 6047) with the message as a `text/calendar` part.
 fn send_email(
-    dav: &Dav,
+    app: &App,
     account: &User,
     sender: &str,
     message: &Message,
     recipients: &[String],
 ) -> anyhow::Result<()> {
-    let Some(submission) = dav.app.submission else {
+    let Some(submission) = app.submission else {
         anyhow::bail!("sending is off");
     };
     let (summary, details) = itip::summary_text(&message.calendar);
@@ -807,7 +902,7 @@ fn send_email(
     let built = rmail_common::compose::build(&outgoing, false, None)?;
     tokio::runtime::Handle::current().block_on(crate::submit::submit_as(
         submission,
-        &dav.app.mail_root,
+        &app.mail_root,
         &account.address,
         sender,
         recipients,
@@ -825,6 +920,7 @@ pub(crate) fn post(
     headers: &HeaderMap,
     body: &[u8],
 ) -> anyhow::Result<Response> {
+    let app = &dav.app;
     if !matches!(target, Target::Outbox) {
         return Ok(status(StatusCode::METHOD_NOT_ALLOWED));
     }
@@ -868,7 +964,7 @@ pub(crate) fn post(
         ));
     };
     let organizer = query.property("ORGANIZER");
-    let own = addresses(dav, &dav.user);
+    let own = addresses(app, &dav.user);
     if organizer
         .and_then(|organizer| itip::address(&organizer.value))
         .is_none_or(|address| !own.iter().any(|own| own.eq_ignore_ascii_case(&address)))
@@ -928,17 +1024,18 @@ fn busy_except(
     end: i64,
     skip: Option<&str>,
 ) -> anyhow::Result<Vec<(i64, i64, bool)>> {
+    let app = &dav.app;
     let conn = if account.address == dav.user.address {
         None
     } else {
         Some(rmail_common::jmap::store::open(
-            &dav.app.mail_root,
+            &app.mail_root,
             &account.domain,
             &account.localpart,
         )?)
     };
     let conn = conn.as_deref().unwrap_or(&dav.conn);
-    let own = addresses(dav, account);
+    let own = addresses(app, account);
     let mut periods = Vec::new();
     for collection in store::collections(conn, store::Kind::Calendar)? {
         for object in store::objects(conn, &collection)? {
@@ -1053,4 +1150,218 @@ fn freebusy_reply(
     calendar.set_property("METHOD", "REPLY");
     calendar.components.push(reply);
     Ok(calendar.to_text())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dav::tests::{USER, meeting, state};
+
+    const GUEST: &str = "other@example.test";
+
+    fn account(address: &str) -> User {
+        let (localpart, domain) = address.rsplit_once('@').unwrap();
+        User {
+            address: address.to_string(),
+            domain: domain.to_string(),
+            localpart: localpart.to_string(),
+        }
+    }
+
+    fn open(app: &App, address: &str) -> rmail_common::sqlite_pool::SqliteConnection {
+        let user = account(address);
+        rmail_common::jmap::store::open(&app.mail_root, &user.domain, &user.localpart).unwrap()
+    }
+
+    /// The guest's copy of the meeting and how many messages its schedule
+    /// inbox holds.
+    fn heard(app: &App) -> (Option<String>, usize) {
+        let conn = open(app, GUEST);
+        let copy = store::find_by_uid(&conn, "meet-1")
+            .unwrap()
+            .map(|(_, object)| object.data);
+        let inbox = store::inbox(&conn).unwrap();
+        (copy, store::objects(&conn, &inbox).unwrap().len())
+    }
+
+    fn invitation() -> String {
+        meeting(&[(GUEST, "NEEDS-ACTION")], "Review", "")
+    }
+
+    /// Store the invitation in the organizer's default calendar as `name`.
+    fn invite(app: &App, name: &str, notify: Notify) -> Result<Written, PutError> {
+        let conn = open(app, USER);
+        let calendar = store::default_calendar(&conn).unwrap();
+        write(
+            app,
+            &account(USER),
+            &conn,
+            &calendar,
+            name,
+            notify,
+            &mut |_| Ok(invitation()),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_stored_change_reaches_the_guest_once() {
+        let td = tempfile::tempdir().unwrap();
+        let app = state(&td);
+        let written = invite(&app, "meet.ics", Notify::Send).unwrap();
+        // The organizer's copy says how the invitation went out.
+        assert!(!written.as_given);
+        assert!(written.stored.created);
+        assert!(written.stored.schedule_tag.is_some());
+        let conn = open(&app, USER);
+        let calendar = store::default_calendar(&conn).unwrap();
+        let stored = store::object(&conn, &calendar, "meet.ics")
+            .unwrap()
+            .unwrap();
+        assert!(stored.data.contains("SCHEDULE-STATUS=1.2"));
+        let (copy, messages) = heard(&app);
+        assert!(copy.is_some_and(|copy| copy.contains("SUMMARY:Review")));
+        assert_eq!(messages, 1);
+    }
+
+    #[test]
+    fn a_change_that_is_not_stored_reaches_nobody() {
+        let td = tempfile::tempdir().unwrap();
+        let app = state(&td);
+        let conn = open(&app, USER);
+        let calendar = store::default_calendar(&conn).unwrap();
+        let organizer = account(USER);
+        // The caller's step refuses.
+        let refused = write(
+            &app,
+            &organizer,
+            &conn,
+            &calendar,
+            "meet.ics",
+            Notify::Send,
+            &mut |_| Err(PutError::PreconditionFailed),
+        )
+        .unwrap();
+        assert_eq!(refused.unwrap_err(), PutError::PreconditionFailed);
+        // The store refuses what the step made.
+        let invalid = write(
+            &app,
+            &organizer,
+            &conn,
+            &calendar,
+            "meet.ics",
+            Notify::Send,
+            &mut |_| Ok("not a calendar".to_string()),
+        )
+        .unwrap();
+        assert!(matches!(invalid, Err(PutError::InvalidData(_))));
+        // The store refuses after scheduling has prepared the invitation:
+        // the UID is already taken by another object.
+        invite(&app, "first.ics", Notify::Quiet).unwrap();
+        let conflict = invite(&app, "second.ics", Notify::Send);
+        assert_eq!(
+            conflict.unwrap_err(),
+            PutError::UidConflict("first.ics".to_string())
+        );
+        assert_eq!(heard(&app), (None, 0));
+    }
+
+    #[test]
+    fn a_quiet_change_is_stored_as_given_and_reaches_nobody() {
+        let td = tempfile::tempdir().unwrap();
+        let app = state(&td);
+        let written = invite(&app, "meet.ics", Notify::Quiet).unwrap();
+        assert!(written.as_given);
+        assert_eq!(written.stored.schedule_tag, None);
+        assert_eq!(heard(&app), (None, 0));
+    }
+
+    #[test]
+    fn the_schedule_inbox_never_schedules() {
+        let td = tempfile::tempdir().unwrap();
+        let app = state(&td);
+        let conn = open(&app, USER);
+        let inbox = store::inbox(&conn).unwrap();
+        let written = write(
+            &app,
+            &account(USER),
+            &conn,
+            &inbox,
+            "meet.ics",
+            Notify::Send,
+            &mut |_| Ok(invitation()),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(written.as_given);
+        assert_eq!(written.stored.schedule_tag, None);
+        assert_eq!(heard(&app), (None, 0));
+        let deleted = delete(
+            &app,
+            &account(USER),
+            &conn,
+            &inbox,
+            "meet.ics",
+            Notify::Send,
+            &|_| true,
+        )
+        .unwrap();
+        assert!(matches!(deleted, Deleted::Deleted(_)));
+        assert_eq!(heard(&app), (None, 0));
+    }
+
+    #[test]
+    fn deleting_cancels_only_when_deleted_and_not_quiet() {
+        let cancelled = |app: &App| {
+            heard(app)
+                .0
+                .is_some_and(|copy| copy.contains("STATUS:CANCELLED"))
+        };
+        let remove = |app: &App, notify, precondition: Precondition<'_>| {
+            let conn = open(app, USER);
+            let calendar = store::default_calendar(&conn).unwrap();
+            delete(
+                app,
+                &account(USER),
+                &conn,
+                &calendar,
+                "meet.ics",
+                notify,
+                precondition,
+            )
+            .unwrap()
+        };
+
+        let td = tempfile::tempdir().unwrap();
+        let app = state(&td);
+        invite(&app, "meet.ics", Notify::Send).unwrap();
+        // A refused delete tells nobody.
+        let refused = remove(&app, Notify::Send, &|_| false);
+        assert!(matches!(refused, Deleted::PreconditionFailed));
+        assert!(!cancelled(&app));
+        assert_eq!(heard(&app).1, 1);
+        // A delete cancels, once.
+        assert!(matches!(
+            remove(&app, Notify::Send, &|_| true),
+            Deleted::Deleted(_)
+        ));
+        assert!(cancelled(&app));
+        assert_eq!(heard(&app).1, 2);
+        assert!(matches!(
+            remove(&app, Notify::Send, &|_| true),
+            Deleted::NotFound
+        ));
+        assert_eq!(heard(&app).1, 2);
+
+        // A quiet delete leaves the guest's copy as it was.
+        let td = tempfile::tempdir().unwrap();
+        let app = state(&td);
+        invite(&app, "meet.ics", Notify::Send).unwrap();
+        assert!(matches!(
+            remove(&app, Notify::Quiet, &|_| true),
+            Deleted::Deleted(_)
+        ));
+        assert!(!cancelled(&app));
+        assert_eq!(heard(&app).1, 1);
+    }
 }

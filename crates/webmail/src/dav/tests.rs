@@ -12,9 +12,9 @@ use tower::ServiceExt;
 
 use crate::api::{AppState, router};
 
-const USER: &str = "user@example.test";
+pub(super) const USER: &str = "user@example.test";
 
-fn state(td: &tempfile::TempDir) -> Arc<AppState> {
+pub(super) fn state(td: &tempfile::TempDir) -> Arc<AppState> {
     state_with(td, None)
 }
 
@@ -553,7 +553,7 @@ fn unfolded(text: &str) -> String {
     text.replace("\r\n", "\n").replace("\n ", "")
 }
 
-fn meeting(attendees: &[(&str, &str)], summary: &str, extra: &str) -> String {
+pub(super) fn meeting(attendees: &[(&str, &str)], summary: &str, extra: &str) -> String {
     let lines = attendees
         .iter()
         .map(|(who, status)| format!("ATTENDEE;CN=Guest;PARTSTAT={status}:mailto:{who}\r\n"))
@@ -1045,7 +1045,7 @@ async fn simultaneous_answers_both_reach_the_organizer() {
                     app: state,
                 };
                 barrier.wait();
-                super::schedule::deliver_local(&dav, &dav.user.address, &account(USER), &reply)
+                super::schedule::deliver_local(&dav.app, &dav.user.address, &account(USER), &reply)
                     .unwrap();
             })
         });

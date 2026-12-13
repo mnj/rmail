@@ -179,7 +179,7 @@ pub(crate) fn value(dav: &Dav, resource: &Resource<'_>, name: &Name) -> Option<S
             (CALDAV, "calendar-user-address-set") => {
                 // Clients recognize the user in invitations to an alias by
                 // these, and answer as that address.
-                let mut set = super::schedule::addresses(dav, &dav.user)
+                let mut set = super::schedule::addresses(&dav.app, &dav.user)
                     .into_iter()
                     .map(|address| format!("mailto:{address}"))
                     .collect::<Vec<_>>();
