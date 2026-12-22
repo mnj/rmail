@@ -656,7 +656,7 @@ fn retry_backoff_seconds(attempts: u32, enhanced_status: Option<&str>, longest: 
     delay.min(longest)
 }
 
-/// When a message whose control record has no arrival time was queued: its
+/// When a message whose control record has no usable arrival time was queued: its
 /// file's modification time. Without this, a lost or damaged record would
 /// read as a message from 1970 and expire at once.
 async fn arrival_from_file(path: &Path) -> i64 {
@@ -741,17 +741,16 @@ async fn process_claim(
             .unwrap_or_else(|_| rmail_common::outbound::QueueControl::default_with_timestamp(0)),
         Err(_) => rmail_common::outbound::QueueControl::default_with_timestamp(0),
     };
-    if control.created_at > 0 {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        rmail_common::metrics::observe_queue_delay(Duration::from_secs(
-            now.saturating_sub(control.queued_since() as u64),
-        ));
+    // Neither time can be in the future, unless the clock was wrong when it
+    // was written. Left alone, it would put off expiry until then.
+    let now = Utc::now().timestamp();
+    if (1..=now).contains(&control.created_at) {
+        let waited = now.saturating_sub(control.queued_since());
+        rmail_common::metrics::observe_queue_delay(Duration::from_secs(waited.max(0) as u64));
     } else {
         control.created_at = arrival_from_file(&inflight_eml).await;
     }
+    control.requeued_at = control.requeued_at.map(|at| at.min(now));
     control.attempts = control.attempts.saturating_add(1);
     let connection_id = new_tracking_id("outbound");
     let tracking_message_id = control.tracking_id.clone();
@@ -1893,6 +1892,26 @@ fn is_definitive(error: &anyhow::Error) -> bool {
     })
 }
 
+/// The connection failed after the whole message was sent, so the server may
+/// have accepted it (RFC 1047). Trying again at once would often deliver a
+/// second copy; the message waits for its next retry instead.
+#[derive(Debug)]
+struct OutcomeUnknown(anyhow::Error);
+
+impl fmt::Display for OutcomeUnknown {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
+
+impl Error for OutcomeUnknown {}
+
+/// Whether an attempt stops at this error instead of going on to another
+/// server or policy.
+fn ends_attempt(error: &anyhow::Error) -> bool {
+    is_definitive(error) || error.downcast_ref::<OutcomeUnknown>().is_some()
+}
+
 fn permanent_delivery_error(
     message: impl Into<String>,
     enhanced_status: Option<&str>,
@@ -2234,12 +2253,17 @@ async fn stream_bdat_file(
         }
         if chunk_len != 0 {
             file.read_exact(&mut buffer[..chunk_len]).await?;
-            send(
+            let sent = send(
                 reader,
                 &buffer[..chunk_len],
                 deadline.cap(phase::DATA_BLOCK),
             )
-            .await?;
+            .await;
+            if last {
+                sent.map_err(OutcomeUnknown)?;
+            } else {
+                sent?;
+            }
             if let Some(trace) = trace.as_deref_mut() {
                 trace.bytes_out = trace.bytes_out.saturating_add(chunk_len as u64);
             }
@@ -2249,7 +2273,12 @@ async fn stream_bdat_file(
         } else {
             deadline.cap(phase::DATA_BLOCK)
         };
-        let (code, response) = read_response(&mut *reader, limit).await?;
+        let reply = read_response(&mut *reader, limit).await;
+        let (code, response) = if last {
+            reply.map_err(OutcomeUnknown)?
+        } else {
+            reply?
+        };
         if let Some(trace) = trace.as_deref_mut() {
             trace.reply("bdat", code, &response);
         }
@@ -2315,11 +2344,15 @@ async fn stream_data_file(
         }
     }
     block.extend_from_slice(b".\r\n");
-    send(reader, &block, deadline.cap(phase::DATA_BLOCK)).await?;
+    send(reader, &block, deadline.cap(phase::DATA_BLOCK))
+        .await
+        .map_err(OutcomeUnknown)?;
     if let Some(trace) = trace.as_deref_mut() {
         trace.bytes_out = trace.bytes_out.saturating_add(block.len() as u64);
     }
-    let (code, response) = read_response(&mut *reader, phase::DATA_DONE).await?;
+    let (code, response) = read_response(&mut *reader, phase::DATA_DONE)
+        .await
+        .map_err(OutcomeUnknown)?;
     if let Some(trace) = trace {
         trace.reply("data_complete", code, &response);
     }
@@ -2732,7 +2765,7 @@ where
         .as_ref()
         .is_some_and(|policy| policy.mode == MtaStsMode::Enforce);
     let error = match attempt(policy).await {
-        Err(error) if enforced && !is_definitive(&error) => error,
+        Err(error) if enforced && !ends_attempt(&error) => error,
         result => return result,
     };
     match newer.await {
@@ -3523,7 +3556,7 @@ async fn attempt_delivery(
                 // must not be hidden by trying a lower-priority MX. Transient
                 // replies and transport failures should fall through to the
                 // remaining MX hosts before the message is queued for retry.
-                if is_definitive(&error) {
+                if ends_attempt(&error) {
                     return Err(error);
                 }
                 last_delivery_error = Some(error);
@@ -4264,6 +4297,24 @@ mod tests {
             let claimed =
                 Claimed::run(&format!("{sender}{extra}{to}"), &old_sidecar(9, 5 * 3600)).await;
             assert_eq!(claimed.reports().len(), reports, "{extra}");
+        }
+    }
+
+    #[tokio::test]
+    async fn times_in_the_future_do_not_put_off_expiry() {
+        route_to_loopback("future.test", closed_port().await).await;
+        let headers =
+            "X-RMail-Envelope-From: a@example.test\r\nX-RMail-Envelope-To: user@future.test\r\n";
+        const YEAR: i64 = 365 * 86_400;
+        let mut requeued: serde_json::Value =
+            serde_json::from_str(&old_sidecar(3, 86_400)).unwrap();
+        requeued["requeued_at"] = (Utc::now().timestamp() + YEAR).into();
+        for sidecar in [old_sidecar(3, -YEAR), requeued.to_string()] {
+            let claimed = Claimed::run(headers, &sidecar).await;
+            let control = claimed.control("maildrop/queue").expect("still queued");
+            // Kept, so that the time to live runs from now on.
+            let now = Utc::now().timestamp();
+            assert!((now - 60..=now).contains(&control.queued_since()));
         }
     }
 
@@ -5621,6 +5672,64 @@ mod tests {
             assert_eq!(pooled.await.unwrap(), "");
             let commands = commands.lock().unwrap();
             assert!(!commands.iter().any(|line| line.starts_with("MAIL")));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_message_sent_whole_is_not_sent_again_at_once() {
+        let working = |special| smtp_server(TlsTrouble::BreaksHandshake, special);
+        fn hangs_up_after_data(line: &str) -> Option<&'static str> {
+            match line.split(' ').next().unwrap() {
+                "EHLO" => Some("250 server\r\n"),
+                "." => Some(""),
+                _ => None,
+            }
+        }
+        fn hangs_up_after_bdat(line: &str) -> Option<&'static str> {
+            match line.split(' ').next().unwrap() {
+                "EHLO" => Some("250-server\r\n250 CHUNKING\r\n"),
+                "BDAT" => Some(""),
+                _ => None,
+            }
+        }
+        fn defers_after_data(line: &str) -> Option<&'static str> {
+            match line.split(' ').next().unwrap() {
+                "EHLO" => Some("250 server\r\n"),
+                "." => Some("451 4.3.0 try later\r\n"),
+                _ => None,
+            }
+        }
+        fn hangs_up_before_data(line: &str) -> Option<&'static str> {
+            match line.split(' ').next().unwrap() {
+                "EHLO" => Some("250 server\r\n"),
+                "DATA" => Some(""),
+                _ => None,
+            }
+        }
+        for (first, uncertain) in [
+            (hangs_up_after_data as fn(&str) -> _, true),
+            (hangs_up_after_bdat, true),
+            // Here the first server certainly did not take the message.
+            (defers_after_data, false),
+            (hangs_up_before_data, false),
+        ] {
+            let (first, _) = working(first).await;
+            let (second, commands) =
+                working(|line| line.starts_with("EHLO").then_some("250 server\r\n")).await;
+            let result = attempt(&[first, second], None, &ConnectionPool::new(1, 1)).await;
+            assert_eq!(result.is_err(), uncertain);
+            assert_eq!(commands.lock().unwrap().is_empty(), uncertain);
+            if let Err(error) = result {
+                // Queued for a later retry, and not tried under another policy.
+                assert!(!is_definitive(&error), "{error:#}");
+                let error = Mutex::new(Some(error));
+                let again = attempt_with_current_policy(
+                    Some(enforced_policy("127.0.0.1")),
+                    |_| async { Err::<(), _>(error.lock().await.take().unwrap()) },
+                    async { panic!("policy checked without need") },
+                );
+                assert!(again.await.is_err());
+            }
         }
     }
 
