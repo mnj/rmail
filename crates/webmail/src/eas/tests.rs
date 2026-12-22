@@ -1293,3 +1293,133 @@ async fn a_waiting_ping_notices_mail_that_arrives_later() {
         .unwrap();
     assert_eq!(answer.value("Ping:Status").as_deref(), Some("2"));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_request_cannot_ask_for_everything_over_and_over() {
+    let td = tempfile::tempdir().unwrap();
+    let state = std::sync::Arc::new(state(&td));
+    enable(&state);
+    let mut request = Element::new("ItemOperations:ItemOperations");
+    for _ in 0..600 {
+        request.push(
+            Element::new("ItemOperations:Fetch")
+                .with(Element::text("AirSyncBase:FileReference", "1:1:1")),
+        );
+    }
+    let answer = call(&state, "ItemOperations", Some(&request)).await;
+    let statuses: Vec<_> = answer
+        .child("ItemOperations:Response")
+        .unwrap()
+        .children_named("ItemOperations:Fetch")
+        .filter_map(|fetch| fetch.value("ItemOperations:Status"))
+        .collect();
+    assert_eq!(statuses.iter().filter(|status| *status == "6").count(), 512);
+    assert_eq!(statuses.iter().filter(|status| *status == "3").count(), 88);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_mail_being_sent_may_be_large() {
+    let td = tempfile::tempdir().unwrap();
+    let state = std::sync::Arc::new(state(&td));
+    enable(&state);
+    let large = |command: &str| {
+        let mut request = request(command, None);
+        *request.body_mut() = Body::from(vec![0u8; super::MAX_REQUEST_BYTES + 1]);
+        request
+    };
+    assert_eq!(route(large("Sync"), &state).await.status, 413);
+    // Not a message, but read in full to find that out.
+    assert_ne!(route(large("SendMail"), &state).await.status, 413);
+}
+
+fn enable(state: &crate::api::AppState) {
+    let mut settings = rmail_common::settings::open(&state.db_path).unwrap();
+    rmail_common::settings::write_raw(
+        &mut settings,
+        &[("activesync.enabled".to_string(), Some(json!(true)))]
+            .into_iter()
+            .collect(),
+    )
+    .unwrap();
+    imap_state::init_account(&state.mail_root, "example.test", "user").unwrap();
+}
+
+/// The id of the first folder of a kind (2 is the inbox).
+async fn folder(state: &std::sync::Arc<crate::api::AppState>, kind: &str) -> String {
+    let request = Element::new("FolderHierarchy:FolderSync")
+        .with(Element::text("FolderHierarchy:SyncKey", "0"));
+    let folders = call(state, "FolderSync", Some(&request)).await;
+    folders
+        .child("FolderHierarchy:Changes")
+        .unwrap()
+        .children_named("FolderHierarchy:Add")
+        .find(|add| add.value("FolderHierarchy:Type").as_deref() == Some(kind))
+        .and_then(|add| add.value("FolderHierarchy:ServerId"))
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn inline_images_are_fetched_apart_from_the_text() {
+    let td = tempfile::tempdir().unwrap();
+    let state = std::sync::Arc::new(state(&td));
+    enable(&state);
+    let message = "From: ann@remote.test\r\nTo: user@example.test\r\nSubject: Logo\r\nContent-Type: multipart/related; boundary=b\r\n\r\n--b\r\nContent-Type: text/html\r\n\r\n<p>Look <img src=\"cid:logo@x\"></p>\r\n--b\r\nContent-Type: image/png\r\nContent-ID: <logo@x>\r\nContent-Transfer-Encoding: base64\r\n\r\niVBORw0KGgo=\r\n--b--\r\n";
+    imap_state::deliver_message(&state.mail_root, "example.test", "user", message.as_bytes())
+        .unwrap();
+    let inbox = folder(&state, "2").await;
+    call(&state, "Sync", Some(&sync_request(&inbox, "0", None, None))).await;
+    let synced = call(&state, "Sync", Some(&sync_request(&inbox, "1", None, None))).await;
+    let data = collection(&synced)
+        .child("AirSync:Commands")
+        .and_then(|commands| commands.child("AirSync:Add"))
+        .and_then(|add| add.child("AirSync:ApplicationData"))
+        .unwrap();
+    let body = data
+        .child("AirSyncBase:Body")
+        .and_then(|body| body.value("AirSyncBase:Data"))
+        .unwrap();
+    assert!(body.contains("cid:logo@x"), "{body}");
+    assert!(!body.contains("data:"), "{body}");
+    let image = data
+        .child("AirSyncBase:Attachments")
+        .and_then(|list| list.child("AirSyncBase:Attachment"))
+        .unwrap();
+    assert_eq!(
+        image.value("AirSyncBase:ContentId").as_deref(),
+        Some("logo@x")
+    );
+    assert_eq!(image.value("AirSyncBase:IsInline").as_deref(), Some("1"));
+    let fetch = Element::new("ItemOperations:ItemOperations").with(
+        Element::new("ItemOperations:Fetch").with(Element::text(
+            "AirSyncBase:FileReference",
+            image.value("AirSyncBase:FileReference").unwrap(),
+        )),
+    );
+    let fetched = call(&state, "ItemOperations", Some(&fetch)).await;
+    let status = fetched
+        .child("ItemOperations:Response")
+        .and_then(|response| response.child("ItemOperations:Fetch"))
+        .and_then(|fetch| fetch.value("ItemOperations:Status"));
+    assert_eq!(status.as_deref(), Some("1"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_waiting_ping_ends_when_the_sign_in_changes() {
+    let td = tempfile::tempdir().unwrap();
+    let state = std::sync::Arc::new(state(&td));
+    enable(&state);
+    let inbox = folder(&state, "2").await;
+    call(&state, "Sync", Some(&sync_request(&inbox, "0", None, None))).await;
+    let ping = Element::new("Ping:Ping")
+        .with(Element::text("Ping:HeartbeatInterval", "480"))
+        .with(
+            Element::new("Ping:Folders").with(
+                Element::new("Ping:Folder")
+                    .with(Element::text("Ping:Id", inbox))
+                    .with(Element::text("Ping:Class", "Email")),
+            ),
+        );
+    let waiting = route(request("Ping", Some(&ping)), &state);
+    let ended = crate::api::tests::while_sign_in_changes(&state, waiting).await;
+    assert_eq!(ended.status, 401);
+}

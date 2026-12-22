@@ -40,6 +40,16 @@ const PREFIX: &str = "/webdav";
 const REQUEST_DEADLINE: Duration = Duration::from_secs(4 * 3600);
 /// Largest PROPPATCH or LOCK body read.
 const MAX_XML_BYTES: usize = 64 * 1024;
+/// What a file or folder counts for besides its content, so that empty ones
+/// use up the quota too.
+const ENTRY_BYTES: u64 = 4096;
+/// Files and folders directly in one folder. Listing reads them all.
+const MAX_FOLDER_ENTRIES: usize = 10_000;
+/// Properties clients may keep on one file or folder, and the length of a
+/// property's namespace or name and of its value.
+const MAX_PROPS: i64 = 100;
+const MAX_PROP_NAME: usize = 256;
+const MAX_PROP_VALUE: usize = 4096;
 
 pub(crate) fn routes(state: Arc<AppState>) -> Router {
     Router::new()
@@ -82,8 +92,8 @@ fn key(path: &[String]) -> String {
 }
 
 /// The properties stored for `path`: (namespace, name, value).
-fn props_of(root: &Path, path: &[String]) -> Vec<(String, String, String)> {
-    let Ok(conn) = props(root) else {
+fn props_of(conn: Option<&rusqlite::Connection>, path: &[String]) -> Vec<(String, String, String)> {
+    let Some(conn) = conn else {
         return Vec::new();
     };
     let Ok(mut statement) =
@@ -97,6 +107,21 @@ fn props_of(root: &Path, path: &[String]) -> Vec<(String, String, String)> {
         })
         .map(|rows| rows.flatten().collect())
         .unwrap_or_default()
+}
+
+/// Bytes the properties of `path` and everything below it take.
+fn props_usage(conn: &rusqlite::Connection, path: &[String]) -> rusqlite::Result<u64> {
+    let (path, prefix) = match path {
+        [] => (String::new(), String::new()),
+        path => (key(path), format!("{}/", key(path))),
+    };
+    conn.query_row(
+        "SELECT COALESCE(SUM(length(CAST(path || ns || name || value AS BLOB))), 0) FROM props
+         WHERE path = ?1 OR substr(path, 1, length(?2)) = ?2",
+        [&path, &prefix],
+        |row| row.get::<_, i64>(0),
+    )
+    .map(|bytes| bytes as u64)
 }
 
 /// `from`'s properties (and its descendants') moved or copied to `to`, or
@@ -237,19 +262,45 @@ fn http_date(time: SystemTime) -> String {
         .to_string()
 }
 
-/// Bytes stored under `dir`.
-fn usage(dir: &Path) -> u64 {
+/// Bytes stored under `dir`, each entry counting [`ENTRY_BYTES`] more.
+fn tree_usage(dir: &Path) -> u64 {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return 0;
     };
     entries
         .flatten()
         .map(|entry| match entry.metadata() {
-            Ok(meta) if meta.is_dir() => usage(&entry.path()),
-            Ok(meta) => meta.len(),
+            Ok(meta) if meta.is_dir() => ENTRY_BYTES + tree_usage(&entry.path()),
+            Ok(meta) => ENTRY_BYTES + meta.len(),
             Err(_) => 0,
         })
         .sum()
+}
+
+/// What the file or folder at `path` counts for by itself.
+fn entry_usage(path: &Path) -> u64 {
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.is_dir() => ENTRY_BYTES + tree_usage(path),
+        Ok(meta) => ENTRY_BYTES + meta.len(),
+        Err(_) => 0,
+    }
+}
+
+/// What counts toward the user's quota: files, folders and properties.
+fn usage(root: &Path) -> u64 {
+    let props = props(root).and_then(|conn| props_usage(&conn, &[]));
+    tree_usage(root) + props.unwrap_or(0)
+}
+
+/// The refusal when no new entry fits at `target`. Call it holding the
+/// user's [`writer`] lock.
+fn no_room_for(root: &Path, target: &Path, quota: u64) -> Option<Response> {
+    let siblings = target
+        .parent()
+        .and_then(|parent| std::fs::read_dir(parent).ok())
+        .map_or(0, |entries| entries.take(MAX_FOLDER_ENTRIES).count());
+    (siblings >= MAX_FOLDER_ENTRIES || usage(root) + ENTRY_BYTES > quota)
+        .then(|| status(StatusCode::INSUFFICIENT_STORAGE))
 }
 
 fn options() -> Response {
@@ -279,6 +330,10 @@ async fn user_of(
         if (reads || headers.contains_key("x-rmail-webmail"))
             && let Ok(session) = crate::api::Session::signed_in(state, headers).await
         {
+            if let Some(refusal) = crate::api::needs_two_factor_setup(state, &session.address).await
+            {
+                return Err(Box::new(refusal));
+            }
             return Ok(User {
                 address: session.address,
                 domain: session.domain,
@@ -320,6 +375,7 @@ async fn handle(
         return jmap::internal_response(error);
     }
     let target = path.iter().fold(root.clone(), |dir, name| dir.join(name));
+    let quota = config.quota_mb * 1024 * 1024;
     match method.as_str() {
         "GET" | "HEAD" => get(&target, method == Method::HEAD).await,
         "PUT" => {
@@ -333,7 +389,6 @@ async fn handle(
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("1")
                 .to_string();
-            let quota = config.quota_mb * 1024 * 1024;
             blocking(move || propfind(&root, &path, &target, &depth, quota)).await
         }
         "PROPPATCH" => {
@@ -343,7 +398,9 @@ async fn handle(
             if !target.exists() {
                 return status(StatusCode::NOT_FOUND);
             }
-            blocking(move || proppatch(&root, &path, target.is_dir(), &bytes)).await
+            let writer = writer(&root);
+            let _writing = writer.lock().await;
+            blocking(move || proppatch(&root, &path, target.is_dir(), &bytes, quota)).await
         }
         "MKCOL" => {
             let Ok(bytes) = read_small(body).await else {
@@ -352,7 +409,9 @@ async fn handle(
             if !bytes.is_empty() {
                 return status(StatusCode::UNSUPPORTED_MEDIA_TYPE);
             }
-            blocking(move || mkcol(&target)).await
+            let writer = writer(&root);
+            let _writing = writer.lock().await;
+            blocking(move || mkcol(&root, &target, quota)).await
         }
         "DELETE" => {
             if path.is_empty() {
@@ -381,11 +440,10 @@ async fn handle(
                 .iter()
                 .fold(root.clone(), |dir, name| dir.join(name));
             let overwrite = headers.get("overwrite").and_then(|v| v.to_str().ok()) != Some("F");
-            let quota = config.quota_mb * 1024 * 1024;
             let writer = writer(&root);
             let _writing = writer.lock().await;
             blocking(move || {
-                let response = copy_or_move(&root, &target, &to, moving, overwrite, quota);
+                let response = copy_or_move(&root, &path, &target, &to, moving, overwrite, quota);
                 if response.status().is_success() {
                     let _ = carry_props(&root, &path, Some(&destination), !moving);
                 }
@@ -395,7 +453,9 @@ async fn handle(
         }
         "LOCK" => {
             let _ = read_small(body).await;
-            lock(&path, &target, &headers).await
+            let writer = writer(&root);
+            let _writing = writer.lock().await;
+            blocking(move || lock(&root, &path, &target, &headers, quota)).await
         }
         "UNLOCK" => status(StatusCode::NO_CONTENT),
         _ => status(StatusCode::METHOD_NOT_ALLOWED),
@@ -510,14 +570,24 @@ async fn put(
         return status(StatusCode::CONFLICT);
     };
     let existed = target.exists();
-    let replaced = std::fs::metadata(target)
-        .map(|meta| meta.len())
-        .unwrap_or(0);
-    let (root_owned, max_file) = (root.to_path_buf(), config.max_file_mb * 1024 * 1024);
-    let used = tokio::task::spawn_blocking(move || usage(&root_owned))
-        .await
-        .unwrap_or(0);
-    let room = (config.quota_mb * 1024 * 1024).saturating_sub(used.saturating_sub(replaced));
+    let (quota, max_file) = (
+        config.quota_mb * 1024 * 1024,
+        config.max_file_mb * 1024 * 1024,
+    );
+    let (root_owned, target_owned) = (root.to_path_buf(), target.to_path_buf());
+    let room = tokio::task::spawn_blocking(move || {
+        if !existed && let Some(refusal) = no_room_for(&root_owned, &target_owned, quota) {
+            return Err(Box::new(refusal));
+        }
+        let others = usage(&root_owned).saturating_sub(entry_usage(&target_owned));
+        Ok(quota.saturating_sub(others + ENTRY_BYTES))
+    })
+    .await;
+    let room = match room {
+        Ok(Ok(room)) => room,
+        Ok(Err(refusal)) => return *refusal,
+        Err(error) => return jmap::internal_response(error),
+    };
     let limit = max_file.min(room);
     let declared = headers
         .get(header::CONTENT_LENGTH)
@@ -645,7 +715,8 @@ fn propfind(root: &Path, path: &[String], target: &Path, depth: &str, quota: u64
     };
     let used = if meta.is_dir() { usage(root) } else { 0 };
     let quota_info = meta.is_dir().then(|| (used, quota.saturating_sub(used)));
-    let mut body = entry_xml(path, &meta, quota_info, &props_of(root, path));
+    let props = props(root).ok();
+    let mut body = entry_xml(path, &meta, quota_info, &props_of(props.as_ref(), path));
     if meta.is_dir() && depth != "0" {
         let mut children: Vec<(String, std::fs::Metadata)> = std::fs::read_dir(target)
             .map(|entries| {
@@ -664,7 +735,7 @@ fn propfind(root: &Path, path: &[String], target: &Path, depth: &str, quota: u64
         for (name, child) in children {
             let mut segments = path.to_vec();
             segments.push(name);
-            let dead = props_of(root, &segments);
+            let dead = props_of(props.as_ref(), &segments);
             body.push_str(&entry_xml(&segments, &child, None, &dead));
         }
     }
@@ -673,14 +744,18 @@ fn propfind(root: &Path, path: &[String], target: &Path, depth: &str, quota: u64
 
 /// Set or remove properties (Windows timestamps, macOS tags...); they are
 /// kept and listed by PROPFIND (RFC 4918 9.2).
-fn proppatch(root: &Path, path: &[String], collection: bool, body: &[u8]) -> Response {
+fn proppatch(root: &Path, path: &[String], collection: bool, body: &[u8], quota: u64) -> Response {
     let Ok(text) = std::str::from_utf8(body) else {
         return status(StatusCode::BAD_REQUEST);
     };
     let Ok(doc) = roxmltree::Document::parse(text) else {
         return status(StatusCode::BAD_REQUEST);
     };
-    let Ok(conn) = props(root) else {
+    let Ok(mut store) = props(root) else {
+        return jmap::internal_response("could not open the property store");
+    };
+    // All of the request's changes or none (RFC 4918 9.2).
+    let Ok(conn) = store.transaction() else {
         return jmap::internal_response("could not open the property store");
     };
     let mut names = String::new();
@@ -694,15 +769,20 @@ fn proppatch(root: &Path, path: &[String], collection: bool, body: &[u8]) -> Res
             for element in prop.children().filter(|n| n.is_element()) {
                 let ns = element.tag_name().namespace().unwrap_or("").to_string();
                 let name = element.tag_name().name().to_string();
+                if ns.len() > MAX_PROP_NAME || name.len() > MAX_PROP_NAME {
+                    return status(StatusCode::INSUFFICIENT_STORAGE);
+                }
                 let value: String = element
                     .descendants()
                     .filter(|n| n.is_text())
                     .filter_map(|n| n.text())
+                    .flat_map(str::chars)
+                    .take(MAX_PROP_VALUE)
                     .collect();
                 let stored = if setting {
                     conn.execute(
                         "INSERT OR REPLACE INTO props (path, ns, name, value) VALUES (?1, ?2, ?3, ?4)",
-                        [&key(path), &ns, &name, &value.chars().take(4096).collect::<String>()],
+                        [&key(path), &ns, &name, &value],
                     )
                 } else {
                     conn.execute(
@@ -717,18 +797,35 @@ fn proppatch(root: &Path, path: &[String], collection: bool, body: &[u8]) -> Res
             }
         }
     }
+    let count = conn.query_row(
+        "SELECT COUNT(*) FROM props WHERE path = ?1",
+        [key(path)],
+        |row| row.get::<_, i64>(0),
+    );
+    let (Ok(count), Ok(used)) = (count, props_usage(&conn, &[])) else {
+        return jmap::internal_response("could not read the property store");
+    };
+    if count > MAX_PROPS || tree_usage(root) + used > quota {
+        return status(StatusCode::INSUFFICIENT_STORAGE);
+    }
+    if conn.commit().is_err() {
+        return jmap::internal_response("could not store the properties");
+    }
     multistatus(format!(
         "<D:response><D:href>{}</D:href><D:propstat><D:prop>{names}</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>",
         xml_escape(&href(path, collection))
     ))
 }
 
-fn mkcol(target: &Path) -> Response {
+fn mkcol(root: &Path, target: &Path, quota: u64) -> Response {
     if target.exists() {
         return status(StatusCode::METHOD_NOT_ALLOWED);
     }
     if !target.parent().is_some_and(Path::is_dir) {
         return status(StatusCode::CONFLICT);
+    }
+    if let Some(refusal) = no_room_for(root, target, quota) {
+        return refusal;
     }
     match std::fs::create_dir(target) {
         Ok(()) => status(StatusCode::CREATED),
@@ -765,6 +862,7 @@ fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
 
 fn copy_or_move(
     root: &Path,
+    path: &[String],
     from: &Path,
     to: &Path,
     moving: bool,
@@ -785,22 +883,13 @@ fn copy_or_move(
     if existed && !overwrite {
         return status(StatusCode::PRECONDITION_FAILED);
     }
+    if !existed && let Some(refusal) = no_room_for(root, to, u64::MAX) {
+        return refusal;
+    }
     if !moving {
-        let size = if from.is_dir() {
-            usage(from)
-        } else {
-            std::fs::metadata(from).map(|m| m.len()).unwrap_or(0)
-        };
-        let replaced = if existed {
-            if to.is_dir() {
-                usage(to)
-            } else {
-                std::fs::metadata(to).map(|m| m.len()).unwrap_or(0)
-            }
-        } else {
-            0
-        };
-        if usage(root).saturating_sub(replaced) + size > quota {
+        let props = props(root).and_then(|conn| props_usage(&conn, path));
+        let size = entry_usage(from) + props.unwrap_or(0);
+        if usage(root).saturating_sub(entry_usage(to)) + size > quota {
             return status(StatusCode::INSUFFICIENT_STORAGE);
         }
     }
@@ -848,13 +937,16 @@ fn copy_or_move(
 
 /// A lock that is granted but not enforced; locking a name that does not
 /// exist creates an empty file there (RFC 4918 9.10.4).
-async fn lock(path: &[String], target: &Path, headers: &HeaderMap) -> Response {
+fn lock(root: &Path, path: &[String], target: &Path, headers: &HeaderMap, quota: u64) -> Response {
     let mut created = false;
     if !target.exists() {
         if !target.parent().is_some_and(Path::is_dir) {
             return status(StatusCode::CONFLICT);
         }
-        if tokio::fs::File::create(target).await.is_err() {
+        if let Some(refusal) = no_room_for(root, target, quota) {
+            return refusal;
+        }
+        if std::fs::File::create(target).is_err() {
             return jmap::internal_response("could not create the file");
         }
         created = true;
@@ -1014,7 +1106,10 @@ mod tests {
         )
         .unwrap();
         assert!(
-            root.contains("<D:quota-used-bytes>11</D:quota-used-bytes>"),
+            root.contains(&format!(
+                "<D:quota-used-bytes>{}</D:quota-used-bytes>",
+                11 + 2 * super::ENTRY_BYTES
+            )),
             "{root}"
         );
 
@@ -1279,5 +1374,109 @@ mod tests {
             .headers_mut()
             .insert("authorization", format!("Basic {bad}").parse().unwrap());
         assert_eq!(route(wrong, &state).await.status, 401);
+    }
+
+    fn enable(state: &crate::api::AppState) {
+        let mut settings = rmail_common::settings::open(&state.db_path).unwrap();
+        rmail_common::settings::write_raw(
+            &mut settings,
+            &[
+                ("files.enabled".to_string(), Some(json!(true))),
+                ("files.quota_mb".to_string(), Some(json!(1))),
+            ]
+            .into_iter()
+            .collect(),
+        )
+        .unwrap();
+        rmail_common::imap_state::init_account(&state.mail_root, "example.test", "user").unwrap();
+    }
+
+    #[tokio::test]
+    async fn empty_files_folders_and_properties_use_up_the_quota() {
+        let td = tempfile::tempdir().unwrap();
+        let state = state(&td);
+        enable(&state);
+        let properties = |count: usize, length: usize| {
+            let props: String = (0..count)
+                .map(|n| format!("<x:p{n}>{}</x:p{n}>", "v".repeat(length)))
+                .collect();
+            format!(
+                r#"<D:propertyupdate xmlns:D="DAV:" xmlns:x="urn:x"><D:set><D:prop>{props}</D:prop></D:set></D:propertyupdate>"#
+            )
+        };
+        let patch = |path: &str, body: String| dav("PROPPATCH", path, body.as_bytes(), &[]);
+        assert_eq!(
+            route(dav("MKCOL", "/webdav/a", b"", &[]), &state)
+                .await
+                .status,
+            201
+        );
+        assert_eq!(
+            route(patch("/webdav/a", properties(100, 1)), &state)
+                .await
+                .status,
+            207
+        );
+        // One too many leaves what was there.
+        let too_many = route(patch("/webdav/a", properties(101, 2)), &state).await;
+        assert_eq!(too_many.status, 507);
+        let listed = route(dav("PROPFIND", "/webdav/a", b"", &[("depth", "0")]), &state).await;
+        let listed = String::from_utf8(listed.body).unwrap();
+        assert_eq!(listed.matches(">v</x:p").count(), 100, "{listed}");
+        assert!(!listed.contains(">vv<"), "{listed}");
+
+        // 1 MB is 256 entries of nothing, whichever way they are made.
+        let mut made = 1;
+        let refused = loop {
+            assert!(made < 300, "no limit");
+            let (method, path) = match made % 3 {
+                0 => ("PUT", format!("/webdav/{made}.txt")),
+                1 => ("LOCK", format!("/webdav/{made}.txt")),
+                _ => ("MKCOL", format!("/webdav/{made}")),
+            };
+            let status = route(dav(method, &path, b"", &[]), &state).await.status;
+            if status != 201 {
+                break status;
+            }
+            made += 1;
+        };
+        assert_eq!(refused, 507);
+        assert!(made > 200, "{made}");
+        for method in ["PUT", "LOCK", "MKCOL"] {
+            let more = route(dav(method, "/webdav/more", b"", &[]), &state).await;
+            assert_eq!(more.status, 507, "{method}");
+        }
+        // Replacing a file with one of the same size still works.
+        assert_eq!(
+            route(dav("PUT", "/webdav/3.txt", b"", &[]), &state)
+                .await
+                .status,
+            204
+        );
+        let full = route(patch("/webdav/a", properties(15, 4000)), &state).await;
+        assert_eq!(full.status, 507);
+    }
+
+    #[tokio::test]
+    async fn required_two_factor_setup_applies_to_the_session_cookie_here_too() {
+        let td = tempfile::tempdir().unwrap();
+        let state = state(&td);
+        enable(&state);
+        let with_cookie = || {
+            let token = crate::api::sign_session(&state, "user@example.test");
+            let mut request = dav("PROPFIND", "/webdav/", b"", &[("depth", "0")]);
+            request.headers_mut().remove("authorization");
+            let cookie = format!("{}={token}", crate::api::SESSION_COOKIE);
+            request
+                .headers_mut()
+                .insert("cookie", cookie.parse().unwrap());
+            request
+        };
+        assert_eq!(route(with_cookie(), &state).await.status, 207);
+        rmail_common::two_factor::set_required(&state.db_path, "example.test", true).unwrap();
+        assert_eq!(route(with_cookie(), &state).await.status, 403);
+        // Mail apps and file clients go on until it is set up.
+        let app = route(dav("PROPFIND", "/webdav/", b"", &[("depth", "0")]), &state).await;
+        assert_eq!(app.status, 207);
     }
 }

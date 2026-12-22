@@ -46,7 +46,7 @@ mod security;
 mod subscriptions;
 pub(crate) mod tasks;
 
-const SESSION_COOKIE: &str = "rmail_webmail";
+pub(crate) const SESSION_COOKIE: &str = "rmail_webmail";
 pub(crate) const SESSION_TTL_SECS: u64 = 12 * 60 * 60;
 /// For everything but whole messages, which `message_body` reads.
 pub(crate) const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
@@ -267,6 +267,9 @@ async fn security_headers(request: Request, next: Next) -> Response {
 /// In a domain that requires two-factor sign-in, a user without it may only
 /// set it up (and sign out) until they do; webmail shows the setup instead
 /// of the mailbox. Mail apps are not affected (JMAP and DAV are not `/api/`).
+///
+/// This covers `/api/`; WebDAV, the other place that takes the session
+/// cookie, asks [`needs_two_factor_setup`] itself.
 async fn require_two_factor_setup(
     State(state): State<Shared>,
     request: Request,
@@ -276,24 +279,32 @@ async fn require_two_factor_setup(
     let exempt = !path.starts_with("/api/")
         || matches!(path, "/api/login" | "/api/logout" | "/api/session")
         || path.starts_with("/api/security");
-    if !exempt && let Ok(session) = Session::signed_in(&state, request.headers()).await {
-        let (db_path, address) = (state.db_path.clone(), session.address);
-        let required =
-            blocking(move || rmail_common::two_factor::setup_required(&db_path, &address))
-                .await
-                .unwrap_or(false);
-        if required {
-            return (
-                StatusCode::FORBIDDEN,
-                Json(serde_json::json!({
-                    "error": "Set up two-factor sign-in to continue.",
-                    "two_factor_setup": true,
-                })),
-            )
-                .into_response();
-        }
+    if !exempt
+        && let Ok(session) = Session::signed_in(&state, request.headers()).await
+        && let Some(refusal) = needs_two_factor_setup(&state, &session.address).await
+    {
+        return refusal;
     }
     next.run(request).await
+}
+
+/// The refusal for a session whose user must set up two-factor sign-in
+/// first. If that cannot be told, the answer is no.
+pub(crate) async fn needs_two_factor_setup(state: &AppState, address: &str) -> Option<Response> {
+    let (db_path, address) = (state.db_path.clone(), address.to_string());
+    let required = blocking(move || rmail_common::two_factor::setup_required(&db_path, &address))
+        .await
+        .unwrap_or(true);
+    required.then(|| {
+        (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": "Set up two-factor sign-in to continue.",
+                "two_factor_setup": true,
+            })),
+        )
+            .into_response()
+    })
 }
 
 async fn reject_cross_site(request: Request, next: Next) -> Response {

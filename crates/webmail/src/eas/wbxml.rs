@@ -460,6 +460,13 @@ impl Element {
         self.children.push(child);
     }
 
+    /// About how many bytes the element takes when sent.
+    pub fn size(&self) -> usize {
+        2 + self.text.as_ref().map_or(0, String::len)
+            + self.opaque.as_ref().map_or(0, Vec::len)
+            + self.children.iter().map(Element::size).sum::<usize>()
+    }
+
     pub fn is(&self, tag: &str) -> bool {
         tag.split_once(':')
             .is_some_and(|(ns, name)| self.ns == ns && self.name == name)
@@ -564,13 +571,26 @@ fn encode_element(element: &Element, out: &mut Vec<u8>, page: &mut u8) {
     out.push(END);
 }
 
+/// Elements and strings one document may have. In memory each is many times
+/// the byte or two it can take in the request.
+const MAX_ITEMS: usize = 50_000;
+
 struct Reader<'a> {
     data: &'a [u8],
     at: usize,
     page: u8,
+    items: usize,
 }
 
 impl Reader<'_> {
+    fn count(&mut self) -> Result<()> {
+        self.items += 1;
+        if self.items > MAX_ITEMS {
+            bail!("too many elements in the WBXML document");
+        }
+        Ok(())
+    }
+
     fn byte(&mut self) -> Result<u8> {
         let byte = *self
             .data
@@ -604,6 +624,7 @@ impl Reader<'_> {
         if tag == END {
             return Ok(None);
         }
+        self.count()?;
         let token = tag & 0x3F;
         let (ns, name) = PAGES
             .iter()
@@ -639,6 +660,7 @@ impl Reader<'_> {
                     return Ok(Some(element));
                 }
                 STR_I => {
+                    self.count()?;
                     self.at += 1;
                     let end = self.data[self.at..]
                         .iter()
@@ -650,11 +672,13 @@ impl Reader<'_> {
                     element.text = Some(element.text.take().unwrap_or_default() + &text);
                 }
                 OPAQUE => {
+                    self.count()?;
                     self.at += 1;
                     let length = self.mb_u32()? as usize;
                     let data = self
                         .data
-                        .get(self.at..self.at + length)
+                        .get(self.at..)
+                        .and_then(|rest| rest.get(..length))
                         .ok_or_else(|| anyhow::anyhow!("WBXML opaque data ends early"))?;
                     element.opaque = Some(data.to_vec());
                     self.at += length;
@@ -675,12 +699,13 @@ pub fn decode(data: &[u8]) -> Result<Element> {
         data,
         at: 0,
         page: 0,
+        items: 0,
     };
     let _version = reader.byte()?;
     let _public_id = reader.mb_u32()?;
     let _charset = reader.mb_u32()?;
     let table = reader.mb_u32()? as usize;
-    reader.at += table;
+    reader.at = reader.at.saturating_add(table);
     reader
         .element(0)?
         .ok_or_else(|| anyhow::anyhow!("empty WBXML document"))
@@ -712,5 +737,32 @@ mod tests {
         let root = decode(&bytes).unwrap();
         assert!(root.is("FolderHierarchy:FolderSync"));
         assert_eq!(root.value("FolderHierarchy:SyncKey").as_deref(), Some("0"));
+    }
+
+    #[test]
+    fn documents_with_too_many_elements_are_refused() {
+        let document = |elements: usize| {
+            // An AirSync:Sync holding empty elements of one byte each.
+            let mut data = vec![0x03, 0x01, 0x6A, 0x00, 0x45];
+            data.extend(std::iter::repeat_n(0x07, elements));
+            data.push(END);
+            data
+        };
+        let read = decode(&document(MAX_ITEMS - 1)).unwrap();
+        assert_eq!(read.children.len(), MAX_ITEMS - 1);
+        assert!(decode(&document(MAX_ITEMS)).is_err());
+        // Nor strings: each STR_I here is empty.
+        let mut strings = vec![0x03, 0x01, 0x6A, 0x00, 0x45];
+        strings.extend([STR_I, 0].repeat(MAX_ITEMS));
+        strings.push(END);
+        assert!(decode(&strings).is_err());
+        // A string table or opaque length past the end is an error.
+        assert!(decode(&[0x03, 0x01, 0x6A, 0x8F, 0xFF, 0xFF, 0xFF, 0x7F, 0x45]).is_err());
+        assert!(
+            decode(&[
+                0x03, 0x01, 0x6A, 0x00, 0x45, OPAQUE, 0x8F, 0xFF, 0xFF, 0xFF, 0x7F
+            ])
+            .is_err()
+        );
     }
 }

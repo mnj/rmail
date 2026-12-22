@@ -2,6 +2,8 @@
 //! addressbook-query and addressbook-multiget (RFC 6352 8.6, 8.7), and
 //! sync-collection (RFC 6578).
 
+use std::collections::HashSet;
+
 use axum::http::StatusCode;
 use axum::response::Response;
 use rmail_common::dav::store::{self, Change, Kind, Object};
@@ -98,11 +100,36 @@ pub(crate) fn report(
     ))
 }
 
+/// The most objects one multiget may name, and about how much of their data
+/// one answer carries.
+const MAX_MULTIGET_HREFS: usize = 10_000;
+const MAX_MULTIGET_BYTES: usize = 32 * 1024 * 1024;
+
 fn multiget(dav: &Dav, root: roxmltree::Node<'_, '_>, wanted: &Wanted) -> anyhow::Result<Response> {
     let mut responses = Vec::new();
+    let mut seen = HashSet::new();
+    let mut size = 0;
     for href in xml::children(root, DAV, "href") {
         let text = href.text().unwrap_or_default().trim().to_string();
-        let found = match href_segments(&text) {
+        // Each object once, however often and in whatever spelling.
+        let segments = href_segments(&text);
+        if !seen.insert(segments.clone().ok_or_else(|| text.clone())) {
+            continue;
+        }
+        if seen.len() > MAX_MULTIGET_HREFS {
+            return Ok(xml_response(
+                StatusCode::FORBIDDEN,
+                xml::error("<d:number-of-matches-within-limits/>"),
+            ));
+        }
+        if size > MAX_MULTIGET_BYTES {
+            // The client asks for the rest again (RFC 6578 3.6 does the same).
+            let mut left = xml::Response::new(&text);
+            left.status = Some(507);
+            responses.push(left);
+            continue;
+        }
+        let found = match segments {
             Some(segments) => match dav.resolve(&segments)? {
                 Target::Object(collection, Some(object), _) => Some((collection, object)),
                 _ => None,
@@ -110,11 +137,14 @@ fn multiget(dav: &Dav, root: roxmltree::Node<'_, '_>, wanted: &Wanted) -> anyhow
             None => None,
         };
         match found {
-            Some((collection, object)) => responses.push(props::describe(
-                dav,
-                &Resource::Object(&collection, &object),
-                wanted,
-            )),
+            Some((collection, object)) => {
+                size += object.data.len();
+                responses.push(props::describe(
+                    dav,
+                    &Resource::Object(&collection, &object),
+                    wanted,
+                ));
+            }
             None => {
                 let mut missing = xml::Response::new(&text);
                 missing.status = Some(404);

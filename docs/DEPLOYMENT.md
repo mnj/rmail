@@ -1480,6 +1480,8 @@ password when two-factor sign-in is on) and the webmail host as the server.
   rMail does not manage or wipe devices.
 - What each device has been sent is kept per account (`rmail-eas.sqlite` in the account's
   directory), so each sync sends only what changed.
+- Requests may be 40 MB when they send a message and 4 MB otherwise. One answer carries about
+  48 MB of messages and attachments; the rest follows in the next sync.
 - A reverse proxy must pass `/Microsoft-Server-ActiveSync` through with request bodies up to
   40 MB and a read timeout above 30 minutes: push holds a request open until mail arrives.
 
@@ -1494,9 +1496,10 @@ password when two-factor sign-in is on.
 
 - Files live in the account's directory under `rmail-drive/`, outside the mail folders, within
   `files.quota_mb` per user (1024) and `files.max_file_mb` per file (1024). Uploads stream to disk
-  and stop when they would go over either.
+  and stop when they would go over either. Every file and folder counts 4 KB besides its content,
+  and properties count too; a folder holds up to 10,000 entries.
 - WebDAV class 1, plus locks that are granted but not enforced (Finder and Windows ask for them
-  before writing). Properties clients set are accepted and not kept. Quota is reported (RFC 4331).
+  before writing). Properties clients set are kept (up to 100 per file or folder). Quota is reported (RFC 4331).
 - Downloads are always offered as files to save, never shown in the browser.
 - A reverse proxy must pass `/webdav/` through with request bodies up to the largest file and a
   long enough timeout; webmail itself allows four hours per request there.
