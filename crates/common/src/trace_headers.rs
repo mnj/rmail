@@ -1,5 +1,5 @@
 //! The trace headers around a message: counting `Received` hops, the
-//! `Delivered-To` loop marker, the `Return-Path` and `Authentication-Results`
+//! loop marker on forwarded copies, the `Return-Path` and `Authentication-Results`
 //! written at final delivery, and removing forged copies of those two from
 //! mail that arrives (RFC 5321 section 4.4, RFC 8601 section 5).
 //!
@@ -80,21 +80,72 @@ pub fn received_hops(data: &[u8]) -> usize {
     count(data, "Received")
 }
 
-/// The message was already forwarded on behalf of `address`: seeing it here
-/// again means the forward leads back.
-pub fn forwarded_before(data: &[u8], address: &str) -> bool {
-    fields(data)
-        .filter_map(|field| value_of(field, "Delivered-To"))
-        .any(|value| {
-            let value = String::from_utf8_lossy(value);
-            let value = value.trim().trim_start_matches('<').trim_end_matches('>');
-            value.eq_ignore_ascii_case(address)
-        })
+/// The start of the header section, for a report that returns only headers:
+/// up to the first line that is not a header, whether or not an empty line
+/// marks the end, and only whole headers, `max` bytes in all.
+pub fn excerpt(data: &[u8], max: usize) -> &[u8] {
+    let mut len = 0;
+    for field in fields(data) {
+        let named = field
+            .iter()
+            .position(|byte| *byte == b':')
+            .is_some_and(|colon| {
+                let name = field[..colon].trim_ascii_end();
+                !name.is_empty() && name.iter().all(u8::is_ascii_graphic)
+            });
+        if !named || len + field.len() > max {
+            break;
+        }
+        len += field.len();
+    }
+    &data[..len]
 }
 
-/// The loop marker for a copy forwarded on behalf of `address`.
-pub fn forwarded_marker(address: &str) -> String {
-    format!("Delivered-To: {}\r\n", one_line(address))
+const FORWARDED: &str = "X-RMail-Forwarded";
+
+/// What marks a copy of this message as forwarded on behalf of `address`. It
+/// is keyed, so that a sender cannot write one and have the forward skipped,
+/// and made for one Message-ID, so that one seen on another message is of no
+/// use. The Message-ID is what servers a loop leads through leave alone; when
+/// one of them has to add it, the next round is caught.
+fn forwarded_token(data: &[u8], address: &str, key: &[u8]) -> String {
+    use hmac::{Hmac, Mac};
+    let id = fields(data)
+        .find_map(|field| value_of(field, "Message-ID"))
+        .unwrap_or_default();
+    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(key).expect("HMAC accepts any key length");
+    // The key also signs SRS addresses; nothing hashed there starts so.
+    mac.update(b"\0forwarded\0");
+    mac.update(address.to_ascii_lowercase().as_bytes());
+    mac.update(b"\0");
+    mac.update(
+        &id.iter()
+            .copied()
+            .filter(|b| !b.is_ascii_whitespace())
+            .collect::<Vec<_>>(),
+    );
+    mac.finalize().into_bytes()[..16]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// This server already forwarded the message on behalf of `address`: seeing
+/// it here again means the forward leads back.
+pub fn forwarded_before(data: &[u8], address: &str, key: &[u8]) -> bool {
+    let mut markers = fields(data)
+        .filter_map(|field| value_of(field, FORWARDED))
+        .peekable();
+    if markers.peek().is_none() {
+        return false;
+    }
+    let token = forwarded_token(data, address, key);
+    markers.any(|value| value.trim_ascii().eq_ignore_ascii_case(token.as_bytes()))
+}
+
+/// The loop marker for a copy of `data` forwarded on behalf of `address`.
+pub fn forwarded_marker(data: &[u8], address: &str, key: &[u8]) -> String {
+    format!("{FORWARDED}: {}\r\n", forwarded_token(data, address, key))
 }
 
 /// The envelope sender as final delivery records it; `<>` for the null one.
@@ -215,21 +266,54 @@ mod tests {
 
     #[test]
     fn a_forward_is_recognised_by_its_marker() {
-        let marked = [
-            forwarded_marker("A@us.test").as_bytes(),
-            b"Subject: hi\r\n\r\nbody\r\n",
-        ]
-        .concat();
-        assert!(forwarded_before(&marked, "a@us.test"));
-        assert!(!forwarded_before(&marked, "b@us.test"));
+        let message = b"Message-ID: <1@them.test>\r\nSubject: hi\r\n\r\nbody\r\n";
+        let marker = forwarded_marker(message, "A@us.test", b"key");
+        let marked = [marker.as_bytes(), message].concat();
+        assert!(forwarded_before(&marked, "a@us.test", b"key"));
+        // It survives refolding, and headers added above it.
+        let refolded = String::from_utf8(marked.clone())
+            .unwrap()
+            .replace(": ", ":\r\n\t");
         assert!(forwarded_before(
-            b"Delivered-To:\r\n <a@us.test>\r\n\r\n",
-            "a@us.test"
+            format!("Received: from x\r\n{refolded}").as_bytes(),
+            "a@us.test",
+            b"key"
         ));
+        assert!(!forwarded_before(message, "a@us.test", b"key"));
+        assert!(!forwarded_before(&marked, "b@us.test", b"key"));
+        // Neither guessed nor taken from another message.
+        assert!(!forwarded_before(&marked, "a@us.test", b"other"));
+        let other = String::from_utf8(marked).unwrap().replace("<1@", "<2@");
+        assert!(!forwarded_before(other.as_bytes(), "a@us.test", b"key"));
         assert!(!forwarded_before(
-            b"Subject: x\r\n\r\nDelivered-To: a@us.test\r\n",
-            "a@us.test"
+            format!("Subject: x\r\n\r\n{marker}").as_bytes(),
+            "a@us.test",
+            b"key"
         ));
+    }
+
+    #[test]
+    fn an_excerpt_holds_headers_only() {
+        let headers = "Received: from a\r\n by b\r\nSubject: hi\r\n";
+        for rest in [
+            "\r\nbody: x\r\n",
+            "body\r\nX: y\r\n",
+            "buy now: x\r\n",
+            ": x\r\n",
+            "",
+        ] {
+            let message = format!("{headers}{rest}");
+            assert_eq!(
+                excerpt(message.as_bytes(), 1000),
+                headers.as_bytes(),
+                "{rest:?}"
+            );
+        }
+        assert_eq!(
+            excerpt(headers.as_bytes(), 30),
+            b"Received: from a\r\n by b\r\n"
+        );
+        assert_eq!(excerpt(b"no header at all", 1000), b"");
     }
 
     #[test]

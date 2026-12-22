@@ -371,6 +371,101 @@ async fn senders_that_cannot_be_told_keep_the_message() {
     }
 }
 
+/// An alias that reaches someone does not wait for the member whose mailbox
+/// is full, even when that cannot be reported.
+#[tokio::test]
+async fn a_full_mailbox_behind_an_alias_does_not_stop_the_others() {
+    let forged = "forged@sender.test";
+    let fixture = Fixture::new()
+        .quota("user@example.test", 50)
+        .alias("staff@example.test", TWO)
+        .alias("away@example.test", &["user@example.test"]);
+    fixture.results(
+        forged,
+        AuthenticationResults {
+            spf: Some("fail".into()),
+            ..Default::default()
+        },
+    );
+    let received = || fixture.folder("postmaster@example.test", "INBOX").len();
+    for (count, from) in ["", forged].into_iter().enumerate() {
+        let reply = fixture.send(from, &["staff@example.test"], MESSAGE).await;
+        assert_eq!(reply, ACCEPTED, "{from:?}");
+        assert_eq!(received(), count + 1);
+    }
+    // One that reaches nobody still keeps the message with the client.
+    let to = ["staff@example.test", "away@example.test"];
+    let reply = fixture.send("", &to, MESSAGE).await;
+    assert!(reply.starts_with("452 4.2.2 "), "{reply}");
+    assert_eq!(received(), 2);
+    assert!(queued_messages(&fixture.td).is_empty());
+}
+
+#[tokio::test]
+async fn a_partly_reached_alias_is_reported_as_such() {
+    let fixture = Fixture::new()
+        .quota("user@example.test", 50)
+        .alias("staff@example.test", TWO);
+    let to = ["staff@example.test"];
+    assert_eq!(fixture.send("a@sender.test", &to, MESSAGE).await, ACCEPTED);
+    let report = fixture.queued_for("a@sender.test").remove(0);
+    assert!(
+        report.contains("Subject: Mail not delivered to everyone\r\n"),
+        "{report}"
+    );
+    assert!(
+        report.contains("<staff@example.test>: Delivered to some, but not all, of the people"),
+        "{report}"
+    );
+    assert!(report.contains("\r\nStatus: 5.0.0\r\n"), "{report}");
+    // Neither who they are nor what is wrong.
+    for hidden in ["user@example.test", "postmaster@", "storage limit"] {
+        assert!(!report.contains(hidden), "{hidden}: {report}");
+    }
+}
+
+/// Mail forwarded with its envelope sender unchanged fails SPF, but the
+/// signature shows that it is the sender's.
+#[tokio::test]
+async fn a_dmarc_pass_makes_the_sender_known() {
+    let results = AuthenticationResults {
+        spf: Some("fail".into()),
+        dkim: Some("pass".into()),
+        dmarc: Some("pass".into()),
+        dmarc_from: Some("sender.test".into()),
+        ..Default::default()
+    };
+    let fixture = Fixture::new().quota("user@example.test", 50);
+    for from in ["signed@sender.test", "bystander@other.test"] {
+        fixture.results(from, results.clone());
+    }
+    let reply = fixture.send("signed@sender.test", TWO, MESSAGE).await;
+    assert_eq!(reply, ACCEPTED);
+    assert_eq!(fixture.queued_for("signed@sender.test").len(), 1);
+    // It says nothing about an envelope sender elsewhere.
+    let reply = fixture.send("bystander@other.test", TWO, MESSAGE).await;
+    assert!(reply.starts_with("452 4.2.2 "), "{reply}");
+    assert!(fixture.queued_for("bystander@other.test").is_empty());
+}
+
+/// Only headers go back to a sender who did not sign in, wherever they end.
+#[tokio::test]
+async fn a_report_returns_no_content_as_headers() {
+    let fixture = Fixture::new().quota("user@example.test", 50);
+    let many = "X-Filler: some text to repeat\r\n".repeat(4000);
+    let messages = [
+        format!("Subject: one\r\nbuy things at http://spam.test/\r\n{MESSAGE}"),
+        format!("Subject: two\r\n{many}\r\nbody\r\n"),
+    ];
+    for (from, message) in ["one@sender.test", "two@sender.test"].iter().zip(messages) {
+        assert_eq!(fixture.send(from, TWO, message).await, ACCEPTED);
+        let report = fixture.queued_for(from).remove(0);
+        assert!(!report.contains("spam.test"), "{report}");
+        assert!(!report.contains("\r\nbody\r\n"));
+        assert!(report.len() < 40 * 1024, "{}", report.len());
+    }
+}
+
 #[tokio::test]
 async fn signed_in_senders_get_their_message_back() {
     let fixture = Fixture::submission().quota("postmaster@example.test", 50);
@@ -442,10 +537,8 @@ async fn a_forward_that_comes_back_stops() {
     let copies = fixture.queued_for("b@them.test");
     assert_eq!(copies.len(), 1);
     let message = returned(&copies[0]);
-    assert!(
-        message.starts_with("Delivered-To: a@example.test\r\n"),
-        "{message}"
-    );
+    assert!(message.starts_with("X-RMail-Forwarded: "), "{message}");
+    assert!(!message.contains("a@example.test"), "{message}");
 
     let reply = fixture
         .send("x@sender.test", &["a@example.test"], &message)
@@ -470,13 +563,48 @@ async fn a_forward_that_comes_back_stops() {
 #[tokio::test]
 async fn a_returning_forward_with_a_local_copy_is_no_failure() {
     let fixture = Fixture::new().alias("list@example.test", &["user@example.test", "b@them.test"]);
-    let message = format!("Delivered-To: list@example.test\r\n{MESSAGE}");
-    let reply = fixture
-        .send("x@sender.test", &["list@example.test"], message)
-        .await;
-    assert_eq!(reply, ACCEPTED);
+    let to = ["list@example.test"];
+    assert_eq!(fixture.send("x@sender.test", &to, MESSAGE).await, ACCEPTED);
+    let copy = returned(&fixture.queued_for("b@them.test").remove(0));
+    assert_eq!(fixture.send("x@sender.test", &to, copy).await, ACCEPTED);
+    assert_eq!(fixture.inbox().len(), 2);
+    assert_eq!(queued_messages(&fixture.td).len(), 1);
+}
+
+/// Senders cannot mark a message as forwarded already, which would keep it
+/// from the remote members of a list.
+#[tokio::test]
+async fn a_made_up_loop_marker_changes_nothing() {
+    let fixture = Fixture::new().alias("list@example.test", &["user@example.test", "b@them.test"]);
+    let message = format!(
+        "Delivered-To: list@example.test\r\nX-RMail-Forwarded: 0123456789abcdef0123456789abcdef\r\nX-RMail-Forwarded: list@example.test\r\n{MESSAGE}"
+    );
+    let to = ["list@example.test"];
+    assert_eq!(fixture.send("x@sender.test", &to, message).await, ACCEPTED);
     assert_eq!(fixture.inbox().len(), 1);
-    assert!(queued_messages(&fixture.td).is_empty());
+    assert_eq!(fixture.queued_for("b@them.test").len(), 1);
+}
+
+/// The sender cannot do anything about a loop, and may not have sent it.
+#[tokio::test]
+async fn loops_are_reported_to_signed_in_senders_only() {
+    let outside = Fixture::new().alias("a@example.test", &["b@them.test"]);
+    let to = ["user@example.test", "a@example.test"];
+    outside.send("x@sender.test", &to, MESSAGE).await;
+    let looped = returned(&outside.queued_for("b@them.test").remove(0));
+    let reply = outside.send("x@sender.test", &to, &looped).await;
+    assert_eq!(reply, ACCEPTED);
+    assert_eq!(outside.inbox().len(), 2);
+    assert!(outside.queued_for("x@sender.test").is_empty());
+
+    let inside = Fixture::submission().alias("a@example.test", &["b@them.test"]);
+    let own = MESSAGE.replace("a@sender.test", "user@example.test");
+    inside.send("user@example.test", &to, &own).await;
+    let looped = returned(&inside.queued_for("b@them.test").remove(0));
+    let reply = inside.send("user@example.test", &to, &looped).await;
+    assert_eq!(reply, ACCEPTED);
+    let report = inside.queued_for("user@example.test").remove(0);
+    assert!(report.contains("Status: 5.4.6\r\n"), "{report}");
 }
 
 #[tokio::test]
@@ -487,10 +615,7 @@ async fn a_redirect_that_comes_back_is_kept() {
     let copies = fixture.queued_for("b@them.test");
     assert_eq!((copies.len(), fixture.inbox().len()), (1, 0));
     let message = returned(&copies[0]);
-    assert!(
-        message.starts_with("Delivered-To: user@example.test\r\n"),
-        "{message}"
-    );
+    assert!(message.starts_with("X-RMail-Forwarded: "), "{message}");
     assert_eq!(fixture.send("x@sender.test", &to, message).await, ACCEPTED);
     assert_eq!(fixture.queued_for("b@them.test").len(), 1);
     assert_eq!(fixture.inbox().len(), 1);
@@ -605,7 +730,8 @@ async fn submission_refuses_unknown_users_of_hosted_domains() {
     };
     let last = |replies: Vec<String>| replies[replies.len() - 2].trim_end().to_string();
     let reply = last(fixture.run(rcpt("nobody@example.test")).await);
-    assert_eq!(reply, "550 5.1.1 No such user");
+    assert!(reply.starts_with("550 5.1.1 No such user"), "{reply}");
+    assert!(reply.contains("add a delivery route"), "{reply}");
     let reply = last(fixture.run(rcpt("anyone@them.test")).await);
     assert_eq!(reply, "250 2.1.5 Recipient OK");
 
@@ -651,6 +777,44 @@ async fn the_largest_message_is_a_setting() {
         "{replies:?}"
     );
     assert_eq!(fixture.inbox().len(), 1);
+}
+
+/// Commands between the chunks do not buy time for a message that never ends.
+#[tokio::test(start_paused = true)]
+async fn an_unfinished_bdat_message_does_not_wait_forever() {
+    let fixture = Fixture::new();
+    let (client, server) = duplex(64 * 1024);
+    let server = tokio::spawn(process_stream(
+        Box::new(server),
+        fixture.mail_root.to_string_lossy().to_string(),
+        None,
+        Some(fixture.db_path.to_string_lossy().to_string()),
+        None,
+        false,
+        false,
+        true,
+        Arc::new(fixture.security.clone()),
+        SmtpService::Mta,
+        None,
+    ));
+    let (mut read, mut write) = tokio::io::split(client);
+    write
+        .write_all(b"EHLO client.test\r\nMAIL FROM:<a@sender.test>\r\nRCPT TO:<user@example.test>\r\nBDAT 4\r\nX: y")
+        .await
+        .unwrap();
+    let started = tokio::time::Instant::now();
+    let noops = tokio::spawn(async move {
+        while write.write_all(b"NOOP\r\n").await.is_ok() {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        }
+    });
+    let mut replies = String::new();
+    read.read_to_string(&mut replies).await.unwrap();
+    server.await.unwrap().unwrap();
+    assert!(replies.ends_with("421 4.4.2 Timeout\r\n"), "{replies}");
+    let after = started.elapsed().as_secs();
+    assert!((290..=310).contains(&after), "{after}");
+    noops.abort();
 }
 
 /// Other servers accept these, so refusing them loses mail.
@@ -779,44 +943,6 @@ async fn sloppy_mail_is_put_right_when_forwarded() {
 #[tokio::test]
 async fn a_message_has_one_from_field() {
     let two = "From: user@example.test\r\nfrom : user@example.test\r\nSubject: hi\r\n\r\nFrom: in the body\r\n";
-/// Commands between the chunks do not buy time for a message that never ends.
-#[tokio::test(start_paused = true)]
-async fn an_unfinished_bdat_message_does_not_wait_forever() {
-    let fixture = Fixture::new();
-    let (client, server) = duplex(64 * 1024);
-    let server = tokio::spawn(process_stream(
-        Box::new(server),
-        fixture.mail_root.to_string_lossy().to_string(),
-        None,
-        Some(fixture.db_path.to_string_lossy().to_string()),
-        None,
-        false,
-        false,
-        true,
-        Arc::new(fixture.security.clone()),
-        SmtpService::Mta,
-        None,
-    ));
-    let (mut read, mut write) = tokio::io::split(client);
-    write
-        .write_all(b"EHLO client.test\r\nMAIL FROM:<a@sender.test>\r\nRCPT TO:<user@example.test>\r\nBDAT 4\r\nX: y")
-        .await
-        .unwrap();
-    let started = tokio::time::Instant::now();
-    let noops = tokio::spawn(async move {
-        while write.write_all(b"NOOP\r\n").await.is_ok() {
-            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
-        }
-    });
-    let mut replies = String::new();
-    read.read_to_string(&mut replies).await.unwrap();
-    server.await.unwrap().unwrap();
-    assert!(replies.ends_with("421 4.4.2 Timeout\r\n"), "{replies}");
-    let after = started.elapsed().as_secs();
-    assert!((290..=310).contains(&after), "{after}");
-    noops.abort();
-}
-
     let one = "From: user@example.test\r\nSubject: hi\r\n\r\nFrom: in the body\r\n";
     let to = ["user@example.test"];
     for fixture in [Fixture::new(), Fixture::submission()] {

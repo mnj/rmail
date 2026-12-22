@@ -32,6 +32,10 @@ fn hosted_here(db_path: &str, domain: &str) -> Result<bool> {
 }
 
 /// Outcome of resolving one RCPT address.
+/// For signed-in senders, who may be colleagues of the recipient and of the
+/// administrator who can fix it.
+const UNKNOWN_HERE: &[u8] = b"550 5.1.1 No such user. Administrator: create the mailbox, or if another server also has users of this domain, add a delivery route to it\r\n";
+
 enum Decision {
     Accept {
         targets: Vec<String>,
@@ -255,7 +259,7 @@ impl Session {
                 match hosted {
                     Err(()) => Decision::Reject(TEMPORARY_ERROR),
                     // Relayed, it would only come back to be refused.
-                    Ok(true) => Decision::Reject(b"550 5.1.1 No such user\r\n"),
+                    Ok(true) => Decision::Reject(UNKNOWN_HERE),
                     Ok(false) if room == 0 => Decision::Reject(TOO_MANY_RECIPIENTS),
                     Ok(false) => Decision::Accept {
                         targets: vec![address.to_string()],

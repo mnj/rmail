@@ -99,8 +99,8 @@ Important:
   `security.submission_require_from_alignment` is on, and the submission sending caps
 - without authentication, port 25 accepts mail only for local mailboxes, aliases and catchalls
 - a submitted message without a `Date` or `Message-ID` gets one before it is signed, and a recipient
-  that does not exist in a hosted domain is refused at `RCPT` with `550 5.1.1`. A domain that has a
-  delivery route of its own is taken to be split over two servers: its unknown addresses are relayed
+  that does not exist in a hosted domain is refused at `RCPT` with `550 5.1.1`. If another server
+  still has users of the domain, [add a delivery route first](#domains-shared-with-another-server)
 - mail the scanners or a sender's DMARC policy quarantine is delivered to the recipient's Junk
   folder. So is mail that fails a `p=reject` policy while `global.enforce_dmarc` is off. Earlier versions set it aside under `<mail_root>/quarantine/`, where no mail app could
   see it; `rmail_smtpd` moves what is still there into the Junk folders when it starts and logs
@@ -176,6 +176,24 @@ The console lists the relay under **Needs attention** and marks the route on the
 and `rmail_outbound` logs `relay_login_refused`. Correct the route and the waiting messages go out
 at their next retry, or at once with **Retry now** on the **Delivery** page.
 
+### Domains shared with another server
+
+A domain counts as hosted here as soon as it has one mailbox, alias or catchall. Mail that signed-in
+users send to any other address in it is refused with `550 5.1.1 No such user`. While mailboxes are
+moving here one by one, or when a domain is split for good, tell rMail where the others are:
+
+```bash
+rmail_ctl transport relay example.com old-server.example.com:25
+```
+
+Mail to addresses that do not exist here then goes to that server. Its mailbox names are not known
+here, so a mistyped address is accepted and bounces from there. Remove the route after the last
+mailbox has moved (`rmail_ctl transport remove example.com`).
+
+**Upgrading:** earlier versions relayed such mail by the domain's MX records. If the MX still points
+at the other server, add the route before you upgrade, or your users cannot write to colleagues who
+have no mailbox here yet.
+
 ## Outbound queue
 
 A message that cannot be delivered yet is tried again after growing pauses until it is too old,
@@ -216,11 +234,13 @@ first start and kept in the settings database.
 ### Mail loops
 
 A message with more than 100 `Received` headers is refused with `554 5.4.6`. To stop most loops
-long before that, a forwarded copy (alias, catchall or Sieve `redirect`) carries a `Delivered-To`
-header with the address it was forwarded for. When such a copy comes back to the same address it is
-not forwarded again: a `redirect` keeps it in the inbox, and an alias refuses it with `554 5.4.6`,
-unless the alias also delivers to someone here. Delivery to a mailbox never looks at the header, so
-resent mail and mailing list copies arrive as usual.
+long before that, a forwarded copy (alias, catchall or Sieve `redirect`) carries an
+`X-RMail-Forwarded` header. It is computed from the address the copy was forwarded for and the
+message's `Message-ID` with the server's own key, so senders cannot make one up. When such a copy
+comes back to the same address it is not forwarded again: a `redirect` keeps it in the inbox, and an
+alias refuses it with `554 5.4.6`, unless the alias also delivers to someone here. Loops are logged
+as `forwarding_loop`. Delivery to a mailbox never looks at the header, so resent mail and mailing
+list copies arrive as usual.
 
 ### When some recipients fail
 
@@ -228,15 +248,18 @@ A full mailbox is refused at `RCPT` with `452 4.2.2` when the message size is de
 fits any more, so the other recipients are not affected. (Accounts with a Sieve script that
 redirects are not judged until the message is there.) If a message reaches some recipients and then
 fails for others, it is accepted, and the envelope sender gets one failure report that names the
-addresses they wrote to. Who gets a report follows the rules for outbound mail:
+addresses they wrote to. When an alias reached some of its members, the report says only that, not
+who they are or what went wrong. Who gets a report follows the rules for outbound mail:
 
 - a sender who signed in gets the message back, or only its headers with `RET=HDRS`;
-- any other sender gets the headers only;
+- any other sender gets the headers only (32 KiB at most), and no report of a mail loop;
 - a null sender, and one whose domain disowns the message (SPF `fail`, or a failed DMARC policy of
-  quarantine or reject), gets no report, since it would go to a bystander. For these, the space in
-  every mailbox is checked before anything is delivered, and a full one makes the server answer
-  `452 4.2.2` for the whole message, so the client keeps it. A disk error in the middle of
-  delivery is only logged, as `delivery_failure_unreported`.
+  quarantine or reject), gets no report, since it would go to a bystander. SPF `fail` does not count
+  when the message passes DMARC and the envelope sender is in the `From` domain. For these senders,
+  the space in every mailbox is checked before anything is delivered, and when an address they wrote
+  to has no room at all, the server answers `452 4.2.2` for the whole message, so the client keeps
+  it. Other failures, such as one full mailbox behind an alias or a disk error in the middle of
+  delivery, are only logged, as `delivery_failure_unreported`.
 
 ### Malformed mail from other servers
 

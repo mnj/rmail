@@ -197,18 +197,27 @@ impl Session {
         let verified = self.itip_sender(&data, &auth);
         // With several recipients the message may reach some and not others.
         // The sender is told about those, but one that must not be told
-        // would lose the message: then a full mailbox is found out first,
-        // while the client can still keep it.
+        // would lose the message: then a recipient with no room is found out
+        // first, while the client can still keep it. An alias that reaches
+        // someone is no reason to hold everyone's mail back.
         if self.service != SmtpService::Lmtp
             && self.tx.rcpts.len() > 1
             && !self.sender_can_be_told(&auth)
-            && self
-                .full_mailboxes(&self.tx.rcpts, data.len() as u64)
-                .await
-                .iter()
-                .any(|(_, full)| *full)
         {
-            return self.fail_message(reader, OVER_QUOTA).await;
+            let mailboxes = self.full_mailboxes(&self.tx.rcpts, data.len() as u64).await;
+            let full = |target: &String| {
+                mailboxes
+                    .iter()
+                    .any(|(mailbox, full)| *full && mailbox == target)
+            };
+            if self
+                .tx
+                .groups
+                .iter()
+                .any(|group| group.targets.iter().all(full))
+            {
+                return self.fail_message(reader, OVER_QUOTA).await;
+            }
         }
         let report = self.deliver(&data, quarantine, &auth, &verified).await;
         // Feedback loop reports are recorded only once delivered, and not
@@ -268,6 +277,7 @@ impl Session {
                 chunk.size,
                 &mut self.tx.bdat_buffer,
                 &mut self.tx.memory,
+                self.tx.pace.get_or_insert_with(Pace::start),
             )
             .await?
         } else if discard_chunk(reader, chunk.size).await? {
@@ -277,7 +287,6 @@ impl Session {
         };
         if matches!(read, ChunkRead::Timeout) {
             let writer = reader.get_mut();
-                self.tx.pace.get_or_insert_with(Pace::start),
             let _ = writer
                 .write_all(b"421 4.4.2 Timeout while reading BDAT chunk\r\n")
                 .await;
@@ -315,6 +324,7 @@ impl Session {
             ));
         };
         self.tx.bdat_started = true;
+        self.tx.pace.get_or_insert_with(Pace::start);
         let remaining = self
             .security
             .max_message_bytes
@@ -324,7 +334,6 @@ impl Session {
         let user = self.authenticated_user.clone().unwrap_or_default();
         let url = chunk.url.to_string();
         let fetched = tokio::task::spawn_blocking(move || {
-        self.tx.pace.get_or_insert_with(Pace::start);
             urlauth::fetch(
                 std::path::Path::new(&mail_root),
                 db_path.as_deref().map(std::path::Path::new),

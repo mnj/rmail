@@ -81,10 +81,14 @@ pub(crate) struct FailedRecipient {
     /// The address the sender used, not what an alias expands to.
     pub address: String,
     /// The reply the client would have got, for example `452 4.2.2 Mailbox
-    /// storage limit exceeded`.
-    pub status: &'static str,
+    /// storage limit exceeded`. `None` when the address stands for several
+    /// people and some of them got the message.
+    pub status: Option<&'static str>,
     pub dsn: rmail_common::outbound::DsnOptions,
 }
+
+/// How much of the header section a report without the content returns.
+const MAX_RETURNED_HEADERS: usize = 32 * 1024;
 
 /// Queue one failure report about `failed` to the envelope sender, with the
 /// null reverse-path so it can never bounce itself. Recipients the sender
@@ -122,11 +126,27 @@ pub(crate) fn queue_failure_notification(
         .unwrap_or_default();
     let mut summary = String::new();
     let mut fields = String::new();
+    let (subject, intro) = if failed.iter().any(|recipient| recipient.status.is_some()) {
+        (
+            "Undelivered mail returned to sender",
+            "Your message could not be delivered to these recipients, and will not\r\n\
+             be tried again. Any others received it.\r\n",
+        )
+    } else {
+        (
+            "Mail not delivered to everyone",
+            "Your message was delivered, but not to everyone these addresses stand\r\n\
+             for. It will not be tried again.\r\n",
+        )
+    };
     for recipient in failed {
         let address = dsn_header_value(&recipient.address);
         // "452 4.2.2 text". The enhanced code becomes permanent: nobody will
         // try again.
-        let mut parts = recipient.status.splitn(3, ' ');
+        let reply = recipient.status.unwrap_or(
+            "550 5.0.0 Delivered to some, but not all, of the people this address stands for",
+        );
+        let mut parts = reply.splitn(3, ' ');
         let _ = parts.next();
         let code = parts.next().unwrap_or("5.0.0");
         let code = format!("5{}", &code[1..]);
@@ -143,14 +163,15 @@ pub(crate) fn queue_failure_notification(
         fields.push_str(&format!(
             "Final-Recipient: rfc822; {address}\r\n\
              Action: failed\r\n\
-             Status: {code}\r\n\
-             Diagnostic-Code: smtp; {}\r\n",
-            recipient.status
+             Status: {code}\r\n"
         ));
+        if let Some(status) = recipient.status {
+            fields.push_str(&format!("Diagnostic-Code: smtp; {status}\r\n"));
+        }
     }
     // Returned content has to be fit to send as well.
     let returned = if headers_only {
-        &message[..rmail_common::trace_headers::header_len(message)]
+        rmail_common::trace_headers::excerpt(message, MAX_RETURNED_HEADERS)
     } else {
         message
     };
@@ -163,7 +184,7 @@ pub(crate) fn queue_failure_notification(
     let mut notification = format!(
         "From: Mail Delivery Subsystem <MAILER-DAEMON@{reporting_mta}>\r\n\
          To: <{sender}>\r\n\
-         Subject: Undelivered mail returned to sender\r\n\
+         Subject: {subject}\r\n\
          Date: {date}\r\n\
          Message-ID: <{boundary}@{reporting_mta}>\r\n\
          Auto-Submitted: auto-replied\r\n\
@@ -173,8 +194,7 @@ pub(crate) fn queue_failure_notification(
          --{boundary}\r\n\
          Content-Type: text/plain; charset=utf-8\r\n\
          \r\n\
-         Your message could not be delivered to these recipients, and will not\r\n\
-         be tried again. Any others received it.\r\n\
+         {intro}\
          \r\n\
          {summary}\
          \r\n\

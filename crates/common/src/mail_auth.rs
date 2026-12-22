@@ -48,6 +48,25 @@ pub enum AuthenticationScope {
 }
 
 impl AuthenticationResults {
+    /// The domain of the envelope sender says the message is not from it, so
+    /// the address is probably a bystander's. SPF fails for forwarded mail as
+    /// well; a DMARC pass (by DKIM) then vouches for the sender, but only
+    /// for one in the From domain. The envelope sender of a message that
+    /// passes for some other domain may still be anyone.
+    pub fn disowns_sender(&self, mail_from: &str) -> bool {
+        match self.dmarc.as_deref() {
+            Some("reject" | "quarantine") => true,
+            Some("pass") if self.spf.as_deref() == Some("fail") => {
+                let sender = mail_from.rsplit_once('@').map_or("", |(_, domain)| domain);
+                !self
+                    .dmarc_from
+                    .as_deref()
+                    .is_some_and(|from| same_or_subdomain(sender, from))
+            }
+            _ => self.spf.as_deref() == Some("fail"),
+        }
+    }
+
     /// The `Authentication-Results` header (RFC 8601) for these results.
     /// Everything the sender controls is reduced to characters that cannot
     /// end a value, so it cannot add a result of its own.
@@ -461,6 +480,20 @@ fn policy_name(policy: Policy) -> &'static str {
         Policy::Quarantine => "quarantine",
         Policy::None | Policy::Unspecified => "none",
     }
+}
+
+/// One of the domains is the other, or lies below it.
+fn same_or_subdomain(a: &str, b: &str) -> bool {
+    let labels = |domain: &str| {
+        domain
+            .trim_end_matches('.')
+            .to_ascii_lowercase()
+            .rsplit('.')
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    };
+    let (a, b) = (labels(a), labels(b));
+    a.len().min(b.len()) > 1 && a.iter().zip(&b).all(|(a, b)| a == b)
 }
 
 /// Whether two domains could be in relaxed alignment. Without a public
@@ -1410,6 +1443,27 @@ mod result_tests {
         assert_eq!(results.spf.as_deref(), Some("temperror"), "{results:?}");
         assert_eq!(results.dmarc.as_deref(), Some("reject"));
         assert!(!results.dmarc_undecided);
+    }
+
+    #[test]
+    fn a_dmarc_pass_vouches_for_senders_in_the_from_domain() {
+        let results = |spf: &str, dmarc: &str| AuthenticationResults {
+            spf: Some(spf.into()),
+            dmarc: Some(dmarc.into()),
+            dmarc_from: Some("sender.test".into()),
+            ..Default::default()
+        };
+        // Forwarded by a server that kept the envelope sender.
+        for sender in ["a@sender.test", "b@Bounces.Sender.test"] {
+            assert!(!results("fail", "pass").disowns_sender(sender));
+        }
+        // Someone else's address on a message the author did sign.
+        for sender in ["a@victim.test", "a@notsender.test", "a@test", "a"] {
+            assert!(results("fail", "pass").disowns_sender(sender), "{sender}");
+        }
+        assert!(results("fail", "none").disowns_sender("a@sender.test"));
+        assert!(results("pass", "reject").disowns_sender("a@sender.test"));
+        assert!(!results("softfail", "none").disowns_sender("a@sender.test"));
     }
 
     #[tokio::test]

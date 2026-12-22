@@ -76,6 +76,12 @@ impl DeliveryReport {
             .unwrap_or(DELIVERED)
     }
 
+    /// The message reached some of the targets behind an address, not all.
+    fn partly_reached(&self, group: &RecipientGroup) -> bool {
+        group.targets.iter().any(|target| self.reached(target))
+            && self.group_status(group) != DELIVERED
+    }
+
     /// The reply when the message reached nobody: temporary while any target
     /// might still be reached.
     pub(super) fn refusal(&self) -> &'static str {
@@ -226,32 +232,26 @@ impl Session {
             if !group.given.eq_ignore_ascii_case(target)
                 && group.targets.iter().any(|entry| entry == target)
             {
-                if trace_headers::forwarded_before(data, &group.given) {
+                if trace_headers::forwarded_before(data, &group.given, crate::srs_key()) {
                     return None;
                 }
-                marker.push_str(&trace_headers::forwarded_marker(&group.given));
+                marker.push_str(&trace_headers::forwarded_marker(
+                    data,
+                    &group.given,
+                    crate::srs_key(),
+                ));
             }
         }
         Some(marker)
     }
 
     /// Whether the envelope sender may be told about a failure. A null
-    /// sender has no address, and one whose domain disowns the message (SPF
-    /// or DMARC failed) is most likely a bystander: a report would be
-    /// backscatter. Anyone else gets one, which returns only the headers
-    /// unless the sender signed in.
+    /// sender has no address, and one whose domain disowns the message is
+    /// most likely a bystander: a report would be backscatter. Anyone else
+    /// gets one, which returns only the headers unless the sender signed in.
     pub(super) fn sender_can_be_told(&self, auth: &AuthenticationResults) -> bool {
-        if self
-            .tx
-            .mail_from
-            .as_deref()
-            .is_none_or(|sender| sender.is_empty())
-        {
-            return false;
-        }
-        self.authenticated_user.is_some()
-            || !(auth.spf.as_deref() == Some("fail")
-                || matches!(auth.dmarc.as_deref(), Some("reject" | "quarantine")))
+        let sender = self.tx.mail_from.as_deref().unwrap_or_default();
+        !sender.is_empty() && (self.authenticated_user.is_some() || !auth.disowns_sender(sender))
     }
 
     /// The client is about to hear that the message was accepted, so nobody
@@ -269,9 +269,16 @@ impl Session {
             .iter()
             .filter_map(|group| {
                 let status = report.group_status(group);
+                // A loop is for the administrator to end. The log has it; a
+                // stranger who writes to the address did nothing wrong.
+                if status == MAIL_LOOP && self.authenticated_user.is_none() {
+                    return None;
+                }
                 (status != DELIVERED).then(|| FailedRecipient {
                     address: group.given.clone(),
-                    status,
+                    // Who is behind an alias, and what became of each, is
+                    // not for the sender.
+                    status: (!report.partly_reached(group)).then_some(status),
                     dsn: group.dsn.clone(),
                 })
             })
@@ -774,7 +781,7 @@ impl Session {
                     stored = true;
                 }
                 Action::Redirect { address } => {
-                    if trace_headers::forwarded_before(data, rcpt) {
+                    if trace_headers::forwarded_before(data, rcpt, crate::srs_key()) {
                         session_log!(self, "warn", "forwarding_loop", { "message_id": self.message_id, "rcpt": rcpt, "to": address });
                         undone = true;
                         continue;
@@ -782,7 +789,8 @@ impl Session {
                     // Redirected mail is forwarded mail: ARC-seal it like an alias.
                     let body = match self.arc_seal(data).await {
                         Ok(sealed) => [
-                            trace_headers::forwarded_marker(rcpt).as_bytes(),
+                            trace_headers::forwarded_marker(data, rcpt, crate::srs_key())
+                                .as_bytes(),
                             sealed.as_slice(),
                         ]
                         .concat(),
