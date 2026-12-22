@@ -262,12 +262,41 @@ pub fn decode_xtext(value: &str) -> anyhow::Result<String> {
     String::from_utf8(decoded).context("DSN xtext is not valid UTF-8")
 }
 
+/// A Message-ID for a message this server writes itself.
+pub fn new_message_id(host: &str) -> String {
+    format!("<{:032x}@{host}>", rand::random::<u128>())
+}
+
 pub fn queue_outbound_with_options(
     maildir_root: &Path,
     recipient: &str,
     data: &[u8],
     envelope_from: Option<&str>,
     options: QueueOptions,
+) -> anyhow::Result<PathBuf> {
+    enqueue(maildir_root, recipient, data, envelope_from, options, false)
+}
+
+/// Queue a bounce or report that this server wrote. It gets a null envelope
+/// sender, so that it can never bounce, and is signed for the domain in its
+/// From header. Never pass a message, or a From address, that came from
+/// anyone else: this would sign it.
+pub fn queue_generated(
+    maildir_root: &Path,
+    recipient: &str,
+    data: &[u8],
+    options: QueueOptions,
+) -> anyhow::Result<PathBuf> {
+    enqueue(maildir_root, recipient, data, None, options, true)
+}
+
+fn enqueue(
+    maildir_root: &Path,
+    recipient: &str,
+    data: &[u8],
+    envelope_from: Option<&str>,
+    options: QueueOptions,
+    generated: bool,
 ) -> anyhow::Result<PathBuf> {
     let recipient = crate::domain::canonicalize_mailbox_address(recipient)?;
     let envelope_from = envelope_from
@@ -280,7 +309,11 @@ pub fn queue_outbound_with_options(
     {
         anyhow::bail!("envelope addresses must not contain line breaks");
     }
-    let data = crate::mail_auth::sign_outbound(data, envelope_from.as_deref())?;
+    let data = if generated {
+        crate::mail_auth::sign_generated(data)?
+    } else {
+        crate::mail_auth::sign_outbound(data, envelope_from.as_deref())?
+    };
     let outbound_dir = maildir_root.join("outbound").join("maildrop");
     let tmp_dir = outbound_dir.join("tmp");
     let queue_dir = outbound_dir.join("queue");
@@ -568,6 +601,41 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn null_sender_mail_is_signed_only_when_this_server_wrote_it() {
+        // Signing keys are looked up in one database per process. Other tests
+        // use other domains, which have no key here.
+        static KEYS: std::sync::LazyLock<tempfile::TempDir> =
+            std::sync::LazyLock::new(|| tempfile::tempdir().unwrap());
+        let db = KEYS.path().join("rmail.db");
+        crate::db::init_db(&db).unwrap();
+        crate::dkim::add_key(
+            &db,
+            "generated.test",
+            "s1",
+            crate::dkim::Algorithm::Ed25519,
+            None,
+        )
+        .unwrap();
+        crate::dkim::use_database(&db);
+
+        let temp = tempfile::tempdir().unwrap();
+        let message = b"From: MAILER-DAEMON@mail.generated.test\r\n\r\nbody\r\n";
+        let options = QueueOptions::default;
+        let report =
+            super::queue_generated(temp.path(), "a@example.test", message, options()).unwrap();
+        let report = std::fs::read_to_string(report).unwrap();
+        assert!(report.contains("d=generated.test"), "{report}");
+        assert!(!report.contains("X-RMail-Envelope-From"), "{report}");
+
+        // A client that sends with MAIL FROM:<> chose the From header itself.
+        let submitted =
+            queue_outbound_with_options(temp.path(), "a@example.test", message, None, options())
+                .unwrap();
+        let submitted = std::fs::read_to_string(submitted).unwrap();
+        assert!(!submitted.contains("DKIM-Signature"), "{submitted}");
     }
 
     #[test]

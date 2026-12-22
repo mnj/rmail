@@ -1449,11 +1449,10 @@ async fn queue_delivery_notification(
         ..Default::default()
     };
     tokio::task::spawn_blocking(move || {
-        rmail_common::outbound::queue_outbound_with_options(
+        rmail_common::outbound::queue_generated(
             &mail_root,
             &original_sender,
             &notification,
-            None,
             options,
         )
     })
@@ -1508,6 +1507,7 @@ fn build_failure_notification(
         .unwrap_or_default()
         .as_nanos();
     let boundary = format!("rmail-dsn-{}-{nonce}", std::process::id());
+    let message_id = rmail_common::outbound::new_message_id(&reporting_mta);
     let status = match kind {
         DeliveryNotificationKind::Relayed { .. } => "2.0.0",
         DeliveryNotificationKind::Delay => {
@@ -1600,13 +1600,15 @@ fn build_failure_notification(
     let returned_type = if return_full {
         "message/rfc822"
     } else {
-        "message/rfc822-headers"
+        // RFC 6522 section 4.
+        "text/rfc822-headers"
     };
     let mut notification = format!(
         "From: Mail Delivery Subsystem <MAILER-DAEMON@{reporting_mta}>\r\n\
          To: <{sender}>\r\n\
          Subject: {subject}\r\n\
          Date: {date}\r\n\
+         Message-ID: {message_id}\r\n\
          Auto-Submitted: auto-replied\r\n\
          MIME-Version: 1.0\r\n\
          Content-Type: multipart/report; report-type=delivery-status; boundary=\"{boundary}\"\r\n\
@@ -2999,7 +3001,12 @@ async fn send_due_tls_reports(base: &Path, db_path: &Path, hostname: &str) {
                 );
                 let base = base.to_path_buf();
                 let queued = tokio::task::spawn_blocking(move || {
-                    rmail_common::outbound::queue_outbound(&base, &recipient, &message, None)
+                    rmail_common::outbound::queue_generated(
+                        &base,
+                        &recipient,
+                        &message,
+                        Default::default(),
+                    )
                 })
                 .await;
                 if matches!(queued, Ok(Ok(_))) {
@@ -3937,6 +3944,16 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("rmail.db");
             rmail_common::db::init_db(&path).unwrap();
+            // Reports come from this host and are signed with its key.
+            rmail_common::dkim::add_key(
+                &path,
+                helo_name(),
+                "test",
+                rmail_common::dkim::Algorithm::Ed25519,
+                None,
+            )
+            .unwrap();
+            rmail_common::dkim::use_database(&path);
             dir
         });
         DB_PATH.get_or_init(|| DATABASE.path().join("rmail.db"))
@@ -4083,6 +4100,11 @@ mod tests {
         let reports = claimed.reports();
         assert_eq!(reports.len(), 1);
         assert!(reports[0].contains("Action: failed\r\n"), "{}", reports[0]);
+        assert!(
+            reports[0].contains("\r\n\r\nDKIM-Signature: "),
+            "{}",
+            reports[0]
+        );
 
         // Bounces are given up on earlier, without a further report.
         let claimed = Claimed::run(to, &old_sidecar(10, 47 * HOUR)).await;
@@ -4449,7 +4471,12 @@ mod tests {
         );
         assert!(notification.contains("Final-Recipient: rfc822; missing@example.test\r\n"));
         assert!(notification.contains("Action: failed\r\nStatus: 5.1.1\r\n"));
-        assert!(notification.contains("Content-Type: message/rfc822-headers\r\n"));
+        assert!(notification.contains("Content-Type: text/rfc822-headers\r\n"));
+        let message_id = notification
+            .lines()
+            .find_map(|line| line.strip_prefix("Message-ID: "))
+            .expect("the report has its own Message-ID");
+        assert!(message_id.ends_with(&format!("@{}>", helo_name())));
         assert!(notification.contains("Subject: original\r\n"));
     }
 

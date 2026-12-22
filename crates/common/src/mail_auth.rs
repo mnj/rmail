@@ -343,6 +343,48 @@ pub fn sign_outbound<'a>(data: &'a [u8], envelope_from: Option<&str>) -> Result<
     sign_with_keys(&db_path, data, sender_domain)
 }
 
+/// Sign a message this server wrote itself and sends with a null envelope
+/// sender: a bounce or a report. There is no envelope domain to go by, so the
+/// domain in its From header says which keys to use.
+///
+/// Only for messages whose From header this server chose. Anything else with
+/// a null sender goes through [`sign_outbound`] and stays unsigned, or a
+/// client could have mail signed for any domain hosted here.
+pub(crate) fn sign_generated(data: &[u8]) -> Result<Cow<'_, [u8]>> {
+    match crate::dkim::database() {
+        Some(db_path) => sign_generated_with_keys(&db_path, data),
+        None => Ok(Cow::Borrowed(data)),
+    }
+}
+
+fn sign_generated_with_keys<'a>(
+    db_path: &std::path::Path,
+    data: &'a [u8],
+) -> Result<Cow<'a, [u8]>> {
+    let from = AuthenticatedMessage::parse(data)
+        .map(|message| message.from)
+        .unwrap_or_default();
+    let [from] = from.as_slice() else {
+        bail!("a generated message must have exactly one From address");
+    };
+    let Some((_, mut domain)) = from.rsplit_once('@') else {
+        return Ok(Cow::Borrowed(data));
+    };
+    // The address is at the server's host name (mail.example.com), while
+    // keys are usually kept for the mail domain (example.com). A signature
+    // by a parent domain is aligned under DMARC's relaxed mode.
+    loop {
+        let signed = sign_with_keys(db_path, data, domain)?;
+        if matches!(signed, Cow::Owned(_)) {
+            return Ok(signed);
+        }
+        match domain.split_once('.') {
+            Some((_, parent)) if parent.contains('.') => domain = parent,
+            _ => return Ok(signed),
+        }
+    }
+}
+
 /// A message as `domain` would send it, signed with the domain's keys the
 /// way outbound mail is. The flag says whether there was a key to sign with.
 pub fn test_message(
@@ -555,6 +597,39 @@ mod tests {
         // Other domains stay unsigned.
         let other = sign_with_keys(&db, message, "other.test").unwrap();
         assert!(matches!(other, Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn generated_mail_is_signed_for_its_from_domain_or_a_parent() {
+        use crate::dkim::Algorithm;
+        let (_dir, db) = key_db();
+        crate::dkim::add_key(&db, "example.test", "org", Algorithm::Ed25519, None).unwrap();
+        let sign = |from: &str| {
+            let message = format!("From: Mailer <{from}>\r\nTo: b@example.net\r\n\r\nbody\r\n");
+            let signed = sign_generated_with_keys(&db, message.as_bytes()).unwrap();
+            String::from_utf8(signed.into_owned()).unwrap()
+        };
+        for from in [
+            "MAILER-DAEMON@example.test",
+            "MAILER-DAEMON@mail.example.test",
+        ] {
+            assert!(sign(from).contains("d=example.test"), "{from}");
+        }
+        for from in [
+            "MAILER-DAEMON@other.test",
+            "MAILER-DAEMON@notexample.test",
+            "MAILER-DAEMON@localhost",
+        ] {
+            assert!(!sign(from).contains("DKIM-Signature"), "{from}");
+        }
+        // A key of the host itself comes first.
+        crate::dkim::add_key(&db, "mail.example.test", "host", Algorithm::Ed25519, None).unwrap();
+        let signed = sign("MAILER-DAEMON@mail.example.test");
+        assert!(signed.contains("d=mail.example.test"), "{signed}");
+        assert_eq!(signed.matches("DKIM-Signature:").count(), 1, "{signed}");
+
+        let ambiguous = b"From: a@example.test, b@example.test\r\n\r\nbody\r\n";
+        assert!(sign_generated_with_keys(&db, ambiguous).is_err());
     }
 
     const TEST_RSA_KEY: &str = r#"-----BEGIN RSA PRIVATE KEY-----

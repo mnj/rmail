@@ -250,8 +250,10 @@ pub fn build_message(
         .map(|c| std::str::from_utf8(c).unwrap_or(""))
         .collect::<Vec<_>>()
         .join("\r\n");
+    let date = Utc::now().to_rfc2822();
+    let message_id = crate::outbound::new_message_id(submitter);
     format!(
-        "From: <{from}>\r\nTo: <{to}>\r\nSubject: Report Domain: {domain} Submitter: {submitter} Report-ID: <{report_id}>\r\nTLS-Report-Domain: {domain}\r\nTLS-Report-Submitter: {submitter}\r\nAuto-Submitted: auto-generated\r\nMIME-Version: 1.0\r\nContent-Type: multipart/report; report-type=\"tlsrpt\"; boundary=\"{boundary}\"\r\n\r\n--{boundary}\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nThis is an aggregate TLS report from {submitter}.\r\n\r\n--{boundary}\r\nContent-Type: application/tlsrpt+gzip\r\nContent-Transfer-Encoding: base64\r\nContent-Disposition: attachment; filename=\"{filename}\"\r\n\r\n{wrapped}\r\n--{boundary}--\r\n"
+        "From: <{from}>\r\nTo: <{to}>\r\nSubject: Report Domain: {domain} Submitter: {submitter} Report-ID: <{report_id}>\r\nDate: {date}\r\nMessage-ID: {message_id}\r\nTLS-Report-Domain: {domain}\r\nTLS-Report-Submitter: {submitter}\r\nAuto-Submitted: auto-generated\r\nMIME-Version: 1.0\r\nContent-Type: multipart/report; report-type=\"tlsrpt\"; boundary=\"{boundary}\"\r\n\r\n--{boundary}\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nThis is an aggregate TLS report from {submitter}.\r\n\r\n--{boundary}\r\nContent-Type: application/tlsrpt+gzip\r\nContent-Transfer-Encoding: base64\r\nContent-Disposition: attachment; filename=\"{filename}\"\r\n\r\n{wrapped}\r\n--{boundary}--\r\n"
     )
     .into_bytes()
 }
@@ -367,6 +369,8 @@ mod tests {
         .unwrap();
         assert!(msg.contains("Content-Type: multipart/report; report-type=\"tlsrpt\""));
         assert!(msg.contains("Content-Type: application/tlsrpt+gzip"));
+        assert!(msg.contains("\r\nMessage-ID: <") && msg.contains("@mail.test>\r\n"));
+        assert!(msg.contains("\r\nDate: "));
         assert!(
             msg.contains(
                 "Subject: Report Domain: example.com Submitter: mail.test Report-ID: <rid>"

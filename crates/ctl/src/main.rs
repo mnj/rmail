@@ -874,9 +874,12 @@ async fn main() -> Result<()> {
                     }
                     for rua in ruas.iter() {
                         // Build a simple email with XML body
-                        let email = format!(
-                            "From: {}\r\nTo: {}\r\nSubject: DMARC aggregate report for {}\r\nMIME-Version: 1.0\r\nContent-Type: application/xml; charset=utf-8\r\n\r\n{}",
-                            org_email, rua, domain, xml
+                        let email = dmarc_report_email(
+                            org_email,
+                            rua,
+                            &domain,
+                            &cfg.global.server_hostname(),
+                            &xml,
                         );
                         // enqueue via on-disk queue (avoid SQLite for queues)
                         let mail_root = cfg.global.mail_root.clone();
@@ -1466,6 +1469,15 @@ fn share_collection(
         ),
     }
     Ok(())
+}
+
+/// The message that carries an aggregate report to a `rua` address.
+fn dmarc_report_email(from: &str, to: &str, domain: &str, host: &str, xml: &str) -> String {
+    format!(
+        "From: {from}\r\nTo: {to}\r\nSubject: DMARC aggregate report for {domain}\r\nDate: {date}\r\nMessage-ID: {message_id}\r\nMIME-Version: 1.0\r\nContent-Type: application/xml; charset=utf-8\r\n\r\n{xml}",
+        date = chrono::Utc::now().to_rfc2822(),
+        message_id = rmail_common::outbound::new_message_id(host),
+    )
 }
 
 fn run_transport(action: TransportAction, db_path: &std::path::Path) -> Result<()> {
@@ -2189,6 +2201,22 @@ mod tests {
         assert!(set_mailbox_password(&cfg, "ann@example.test", "").is_err());
         assert!(set_mailbox_password(&cfg, "bob@example.test", "x").is_err());
         assert!(add_mailbox(&cfg, "no-domain", &first, None, None).is_err());
+    }
+
+    #[test]
+    fn dmarc_report_mail_identifies_itself() {
+        let mail = super::dmarc_report_email(
+            "dmarc@mail.example.test",
+            "rua@example.net",
+            "example.net",
+            "mail.example.test",
+            "<feedback/>",
+        );
+        let (headers, body) = mail.split_once("\r\n\r\n").unwrap();
+        assert!(headers.contains("\r\nDate: "), "{headers}");
+        assert!(headers.contains("\r\nMessage-ID: <"), "{headers}");
+        assert!(headers.contains("@mail.example.test>\r\n"), "{headers}");
+        assert_eq!(body, "<feedback/>");
     }
 
     #[test]
