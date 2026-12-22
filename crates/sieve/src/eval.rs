@@ -1,6 +1,6 @@
 //! Runs a compiled script against a message and collects the resulting actions.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, FixedOffset};
 
@@ -407,6 +407,15 @@ impl Run<'_, '_> {
                     }
                 }
                 Cmd::Vacation(vacation) => {
+                    // Replies with a handle each would otherwise multiply one
+                    // message, whose sender may be forged (RFC 5230 section 4).
+                    if self
+                        .actions
+                        .iter()
+                        .any(|a| matches!(a, Action::Vacation(_)))
+                    {
+                        return Err(Error::Runtime("a second vacation action".to_string()));
+                    }
                     let vacation = self.vacation(vacation)?;
                     self.push(Action::Vacation(vacation))?;
                 }
@@ -416,8 +425,8 @@ impl Run<'_, '_> {
     }
 
     fn mailboxes_for(&mut self, special_use: &str) -> Result<Vec<String>, Error> {
-        // A query of the account's database.
-        self.work.spend(1 << 20)?;
+        // Reads all the account's folders.
+        self.work.spend(1 << 22)?;
         self.host.mailboxes_for(special_use)
     }
 
@@ -499,10 +508,16 @@ impl Run<'_, '_> {
         let names = self.expand_all(names)?;
         self.work.spend(names.len() * self.msg.header_count())?;
         let mut found: Vec<&str> = match index {
-            FieldIndex::All => names
-                .iter()
-                .flat_map(|name| self.msg.header_values(name))
-                .collect(),
+            // A name given twice adds nothing, and must not make copies of a
+            // header that may be as large as the message.
+            FieldIndex::All => {
+                let mut asked = HashSet::new();
+                names
+                    .iter()
+                    .filter(|name| asked.insert(name.to_ascii_lowercase()))
+                    .flat_map(|name| self.msg.header_values(name))
+                    .collect()
+            }
             FieldIndex::Nth { number, from_end } => {
                 let found = self.msg.header_values_of(&names);
                 let index = usize::try_from(number - 1).unwrap_or(usize::MAX);

@@ -48,8 +48,17 @@ fn ensure_folder_within(
             .iter()
             .any(|known| known.eq_ignore_ascii_case(attribute))
     });
-    imap_state::create_folder_with_special_use(root, domain, local, name, special_use)
+    match imap_state::create_folder_with_special_use(root, domain, local, name, special_use) {
+        // Another delivery made it first.
+        Err(_) if imap_state::folder_exists(root, domain, local, name)? => Ok(()),
+        created => created,
+    }
 }
+
+/// Scripts that may run at once. One can keep a thread busy for a while, and
+/// tokio's blocking threads also serve DNS, files and the mail store.
+const MAX_CONCURRENT_RUNS: usize = 16;
+static RUNS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(MAX_CONCURRENT_RUNS);
 
 /// Remember the message IDs a script asked about, once its actions are done.
 pub(super) async fn remember(db: String, account: String, ids: Vec<TrackedId>) -> Result<()> {
@@ -75,7 +84,10 @@ impl Filter {
     /// Parse and run the script. An error means the message is delivered as
     /// if there were none.
     pub(super) async fn run(self, data: Bytes) -> Result<Outcome, Error> {
+        let permit = RUNS.acquire().await;
         tokio::task::spawn_blocking(move || {
+            // Held by the run itself: it goes on when the session is dropped.
+            let _permit = permit;
             let message = Message::new(&data, &self.mail_from, &self.rcpt)
                 .with_given_recipients(self.given.clone());
             Script::parse(&self.source)?.run_for(&message, &self)

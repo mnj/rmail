@@ -7,6 +7,10 @@ use rmail_common::jmap::mime::{self, BodyPart};
 
 /// Attached messages followed into one another.
 const MAX_NESTED: usize = 5;
+/// Bytes of attached messages held at once. Each level is a copy, so a large
+/// message would otherwise be there [`MAX_NESTED`] times; what is over the
+/// limit counts as a part without parts of its own.
+const MAX_ATTACHED_BYTES: usize = 64 << 20;
 /// Parts looked at; a message with more has the rest left out.
 const MAX_PARTS: usize = 1000;
 
@@ -87,7 +91,9 @@ impl<'a> Body<'a> {
             part.content_type.as_str(),
             "message/rfc822" | "message/global"
         );
-        if is_message && nested < MAX_NESTED {
+        // Decoding never makes a part longer.
+        let held = self.attached.iter().map(Vec::len).sum::<usize>() + part.body.len();
+        if is_message && nested < MAX_NESTED && held <= MAX_ATTACHED_BYTES {
             let message = part.decoded(self.bytes(source));
             let (head, _) = split_message(&message);
             let head = String::from_utf8_lossy(head).into_owned();
@@ -298,6 +304,23 @@ fn entity(name: &str) -> Option<char> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each attached message is a copy of all that is in it.
+    #[test]
+    fn copies_of_attached_messages_are_limited() {
+        let mut message = "Content-Type: message/rfc822\r\n\r\n"
+            .repeat(MAX_NESTED)
+            .into_bytes();
+        message.extend_from_slice(b"Subject: x\r\n\r\n");
+        message.resize(message.len() + (24 << 20), b'a');
+        let raw = split_message(&message).1;
+        let body = Body::new(&message, Some(raw));
+        let held: usize = body.attached.iter().map(Vec::len).sum();
+        assert_eq!(body.attached.len(), 2);
+        assert!(held <= MAX_ATTACHED_BYTES);
+        // The rest is still there, as a part that was not opened.
+        assert_eq!(body.content(&["message/rfc822".to_string()]).len(), 3);
+    }
 
     #[test]
     fn html_as_displayed() {

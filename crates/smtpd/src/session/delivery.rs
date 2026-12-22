@@ -79,8 +79,10 @@ impl DeliveryReport {
         });
         let refused = statuses.clone().any(|status| status == REFUSED);
         statuses
-            .find(|status| {
-                ![DELIVERED, REFUSED].contains(status) && !(reached && *status == MAIL_LOOP)
+            .find(|status| match *status {
+                DELIVERED | REFUSED => false,
+                MAIL_LOOP => !reached,
+                _ => true,
             })
             .unwrap_or(if refused { REFUSED } else { DELIVERED })
     }
@@ -128,7 +130,6 @@ impl Session {
         auth: &AuthenticationResults,
         verified: &Verified,
     ) -> DeliveryReport {
-        let dmarc = &auth.dmarc;
         let mut report = DeliveryReport::new(&self.tx.rcpts);
         // Mailboxes get the trace headers of final delivery; what is sent on
         // or parsed here is the message as it came.
@@ -151,7 +152,7 @@ impl Session {
                         data,
                         &stored,
                         quarantine,
-                        dmarc,
+                        auth,
                         verified,
                         &mut report,
                     )
@@ -474,10 +475,11 @@ impl Session {
         data: &Bytes,
         stored: &Bytes,
         quarantine: bool,
-        dmarc: &Option<String>,
+        auth: &AuthenticationResults,
         verified: &Verified,
         report: &mut DeliveryReport,
     ) -> bool {
+        let dmarc = &auth.dmarc;
         if !quarantine
             && let Some(outcome) = self
                 .deliver_with_sieve(
@@ -488,7 +490,7 @@ impl Session {
                     quota_bytes,
                     data,
                     stored,
-                    dmarc,
+                    auth,
                     report,
                 )
                 .await
@@ -498,7 +500,7 @@ impl Session {
             if outcome.kept {
                 self.receive_itip(mail_root, rcpt, local, domain, data, verified)
                     .await;
-                self.jmap_vacation(mail_root, rcpt, data).await;
+                self.jmap_vacation(mail_root, rcpt, data, auth).await;
             }
             return outcome.stored;
         }
@@ -532,7 +534,7 @@ impl Session {
         if stored && !quarantine {
             self.receive_itip(mail_root, rcpt, local, domain, data, verified)
                 .await;
-            self.jmap_vacation(mail_root, rcpt, data).await;
+            self.jmap_vacation(mail_root, rcpt, data, auth).await;
         }
         stored
     }
@@ -541,7 +543,13 @@ impl Session {
     /// 8) when it is on. It runs next to the account's own Sieve script and
     /// follows Sieve vacation's rules (RFC 5230): one reply per sender per
     /// week, none to lists, automated mail or the account itself.
-    async fn jmap_vacation(&self, mail_root: &Path, rcpt: &str, data: &Bytes) {
+    async fn jmap_vacation(
+        &self,
+        mail_root: &Path,
+        rcpt: &str,
+        data: &Bytes,
+        auth: &AuthenticationResults,
+    ) {
         let Some(db_path) = self.db_path.clone() else {
             return;
         };
@@ -601,7 +609,7 @@ impl Session {
         };
         let message =
             rmail_sieve::Message::new(data, self.tx.mail_from.as_deref().unwrap_or(""), rcpt);
-        self.sieve_vacation(mail_root, rcpt, &vacation, &message)
+        self.sieve_vacation(mail_root, rcpt, &vacation, &message, auth)
             .await;
     }
 
@@ -657,9 +665,10 @@ impl Session {
         quota_bytes: Option<u64>,
         data: &Bytes,
         filed: &Bytes,
-        dmarc: &Option<String>,
+        auth: &AuthenticationResults,
         report: &mut DeliveryReport,
     ) -> Option<SieveOutcome> {
+        let dmarc = &auth.dmarc;
         use rmail_sieve::{Action, Message};
 
         let db_path = self.db_path.clone()?;
@@ -864,7 +873,7 @@ impl Session {
                     }
                 }
                 Action::Vacation(vacation) => {
-                    self.sieve_vacation(mail_root, rcpt, &vacation, &message)
+                    self.sieve_vacation(mail_root, rcpt, &vacation, &message, auth)
                         .await;
                 }
             }
@@ -968,7 +977,12 @@ impl Session {
         rcpt: &str,
         vacation: &rmail_sieve::Vacation,
         message: &rmail_sieve::Message<'_>,
+        auth: &AuthenticationResults,
     ) {
+        // The reply goes to the envelope sender, like a failure report.
+        if !self.sender_can_be_told(auth) {
+            return;
+        }
         let Some(db_path) = self.db_path.clone() else {
             return;
         };

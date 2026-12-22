@@ -679,6 +679,62 @@ fn work_is_bounded() {
     ));
 }
 
+/// Fails, and with it the whole script, so that the message is kept.
+fn fails(script: &str) -> Error {
+    Script::parse(script)
+        .unwrap()
+        .run(&Message::new(MSG, "a@b.test", "c@d.test"))
+        .unwrap_err()
+}
+
+/// Each would be a reply of its own to a sender that may be forged.
+#[test]
+fn a_script_replies_once() {
+    let two = "vacation :handle \"a\" \"x\"; vacation :handle \"b\" \"x\";";
+    let error = fails(&format!("require \"vacation\"; {two}"));
+    assert!(matches!(error, Error::Runtime(_)), "{error}");
+    // Two in one script are fine when only one is carried out.
+    let either = "if true { vacation \"x\"; } else { vacation \"y\"; }";
+    assert_eq!(
+        run(&format!("require \"vacation\"; {either}")).len(),
+        2,
+        "the reply and the implicit keep"
+    );
+}
+
+/// The regex extension is not offered, so its match type is not either.
+#[test]
+fn regular_expressions_are_refused() {
+    assert!(err("require \"regex\"; keep;").contains("regex"));
+    err("if header :regex \"subject\" \"(a+)+$\" { discard; }");
+}
+
+/// Asking for a header again does not copy it again.
+#[test]
+fn repeated_header_names_count_once() {
+    let names = "\"subject\",\"Subject\",".repeat(10_000);
+    let test = format!("header :count \"eq\" [{names}\"x\"] \"1\"");
+    let require = "\"relational\", \"comparator-i;ascii-numeric\"";
+    assert!(holds(require, &test, b"Subject: x\r\n\r\nb"));
+}
+
+/// Patterns that make simple matchers go back and forth.
+#[test]
+fn wildcards_are_bounded() {
+    let mut raw = b"Subject: ".to_vec();
+    raw.resize(2 << 20, b'a');
+    raw.extend_from_slice(b"\r\n\r\n");
+    let script = Script::parse(&format!(
+        "if header :matches \"subject\" \"*{}b\" {{ discard; }}",
+        "a".repeat(2000)
+    ))
+    .unwrap();
+    assert!(matches!(
+        script.run(&Message::new(&raw, "a@b.test", "c@d.test")),
+        Err(Error::Limit(_))
+    ));
+}
+
 /// Input nobody would write on purpose does not panic.
 #[test]
 fn malformed_messages_do_not_panic() {

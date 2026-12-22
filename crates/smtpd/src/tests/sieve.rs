@@ -311,6 +311,74 @@ async fn sieve_reject_with_another_action_keeps_the_message() {
     assert_eq!(server.stored(ACCOUNT, "INBOX"), 1);
 }
 
+/// An automatic reply goes to the envelope sender like a report, so one whose
+/// domain disowns the message gets none. The message arrives all the same.
+#[tokio::test]
+async fn vacation_does_not_answer_a_disowned_sender() {
+    use rmail_common::mail_auth::AuthenticationResults;
+    let body = format!("To: {ACCOUNT}\r\nSubject: x\r\n\r\nb");
+    for (spf, dmarc, replies) in [
+        ("fail", None, 0),
+        ("pass", Some("quarantine"), 0),
+        ("none", None, 1),
+    ] {
+        for sieve in [true, false] {
+            let mut server = Server::new();
+            if sieve {
+                server = server.script(ACCOUNT, "require \"vacation\"; vacation \"away\";");
+            } else {
+                let response = rmail_common::db::VacationResponse {
+                    enabled: true,
+                    text_body: Some("away".to_string()),
+                    ..Default::default()
+                };
+                rmail_common::db::set_vacation_response(&server.db, ACCOUNT, &response).unwrap();
+            }
+            let results = AuthenticationResults {
+                spf: Some(spf.to_string()),
+                dmarc: dmarc.map(str::to_string),
+                ..Default::default()
+            };
+            let from = "victim@remote.test";
+            crate::session::test_results::set(&server.mail_root, from, results);
+            let (responses, server) = server.session(&message(from, &[ACCOUNT], &body)).await;
+            assert_eq!(accepted(&responses), 1, "{responses:?}");
+            // A quarantine policy files the message in Junk, unanswered.
+            let kept = server.stored(ACCOUNT, "INBOX") + server.stored(ACCOUNT, "Junk");
+            assert_eq!(kept, 1);
+            assert_eq!(queued_for(&server.td, from).len(), replies, "{spf} {sieve}");
+        }
+    }
+}
+
+/// A script over a limit does nothing at all, and the message is kept.
+#[tokio::test]
+async fn sieve_scripts_over_a_limit_keep_the_message() {
+    let redirects: String = (0..5)
+        .map(|n| format!("redirect \"r{n}@remote.test\";"))
+        .collect();
+    let replies = "vacation :handle \"a\" \"x\"; vacation :handle \"b\" \"x\";";
+    let work = "header :matches \"subject\" \"*a*a*a*b\",".repeat(20_000);
+    for script in [
+        redirects,
+        format!("require \"vacation\"; {replies}"),
+        format!("if anyof({work} true) {{ discard; }}"),
+    ] {
+        let mail = message(
+            "a@remote.test",
+            &[ACCOUNT],
+            &format!(
+                "To: {ACCOUNT}\r\nSubject: {}\r\n\r\nb",
+                format!("{}\r\n ", "a".repeat(900)).repeat(20)
+            ),
+        );
+        let (responses, server) = Server::new().script(ACCOUNT, &script).session(&mail).await;
+        assert_eq!(accepted(&responses), 1, "{responses:?}");
+        assert_eq!(server.stored(ACCOUNT, "INBOX"), 1);
+        assert!(queued_eml(&server.td).is_empty());
+    }
+}
+
 #[tokio::test]
 async fn sieve_duplicate_drops_the_second_copy() {
     let script = "require \"duplicate\"; if duplicate { discard; }";
