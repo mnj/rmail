@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Activity, FolderTree, Gauge, Globe, LockKeyhole, LogOut, Menu, Monitor, Moon, Network, Send, Server, SlidersHorizontal, Sun, Users, X } from 'lucide-react';
 import { api, DnsChecks, errorMessage, failingRequired, onUnauthorized, QueueSummary, Service, Session, SettingsView, stoppedServices } from './api';
-import { confirmLeave, FeedbackProvider, Field, useResource } from './ui';
+import { confirmLeave, FeedbackProvider, Field, ignoreHeldEnter, useResource } from './ui';
 import { OverviewPage } from './pages/Overview';
 import { AccountsPage } from './pages/Accounts';
 import { RoutingPage } from './pages/Routing';
@@ -276,4 +276,5 @@ function App() {
   return <Console session={session} setSession={(next) => (next ? setSession(next) : setSession({ ...session, authenticated: false, user: null }))} />;
 }
 
+document.addEventListener('keydown', ignoreHeldEnter, true);
 createRoot(document.getElementById('root')!).render(<FeedbackProvider><App /></FeedbackProvider>);
