@@ -622,6 +622,9 @@ pub(crate) struct MessageListItem {
 /// A page of a folder's messages, newest first.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct MessagePage {
+    /// The folder's UIDVALIDITY: UIDs only mean anything together with it.
+    #[serde(default)]
+    pub uidvalidity: u64,
     /// Messages in the folder, or matching the search.
     pub total: usize,
     pub messages: Vec<MessageListItem>,
@@ -629,6 +632,7 @@ pub(crate) struct MessagePage {
 
 #[derive(Serialize)]
 struct MessageDetail {
+    uidvalidity: u64,
     uid: u64,
     flags: Vec<String>,
     size: u64,
@@ -897,6 +901,9 @@ struct DetailQuery {
 
 #[derive(Deserialize)]
 struct PatchMessage {
+    /// As in [`BulkRequest`].
+    #[serde(default)]
+    uidvalidity: Option<u64>,
     seen: Option<bool>,
     /// Keywords (labels) to add (`true`) or remove (`false`). System flags
     /// and `$` keywords are not accepted.
@@ -919,10 +926,45 @@ pub(crate) fn is_user_keyword(keyword: &str) -> bool {
 struct BulkRequest {
     action: String,
     uids: Vec<u64>,
+    /// The UIDVALIDITY the UIDs were listed under. When the folder has been
+    /// replaced since, they name other messages and the request is refused.
+    #[serde(default)]
+    uidvalidity: Option<u64>,
     /// Folder for `move`.
     #[serde(default)]
     target: Option<String>,
 }
+
+/// What a bulk archive, delete, junk or move did.
+#[derive(Serialize, Deserialize, Debug, Default, PartialEq)]
+struct BulkMoved {
+    /// The requested messages that were there and are gone from the folder.
+    done: Vec<u64>,
+    /// Where they are now, for undo. `None` when they cannot be brought back:
+    /// deleted for good, or in the Trash of the account that shares the folder.
+    moved_to: Option<MovedTo>,
+}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq)]
+struct MovedTo {
+    folder: String,
+    uidvalidity: u64,
+    /// The messages' UIDs there, in the order of `done`.
+    uids: Vec<u64>,
+}
+
+/// Why a bulk action was not carried out.
+#[derive(Debug)]
+enum BulkRefusal {
+    /// `uidvalidity` no longer matches.
+    FolderReplaced,
+    Other(&'static str),
+}
+
+/// A bulk action's result: `None` for flag changes.
+type BulkOutcome = std::result::Result<Option<BulkMoved>, BulkRefusal>;
+
+const FOLDER_REPLACED: &str = "This folder was replaced by another one. Refresh and try again.";
 
 /// Most messages one bulk request may touch.
 const MAX_BULK: usize = 1000;
@@ -1301,7 +1343,11 @@ async fn message_list(
                 }
             })
             .collect();
-        Ok(MessagePage { total, messages })
+        Ok(MessagePage {
+            uidvalidity: info.uidvalidity,
+            total,
+            messages,
+        })
     })
     .await;
     match result {
@@ -1389,32 +1435,99 @@ pub(crate) fn locate(state: &AppState, session: &Session, requested: &str) -> Re
 
 /// Bulk actions in a shared folder: flags as the rights allow, and delete
 /// (into the owner's Trash) with the delete and expunge rights. Messages
-/// are not moved between accounts here.
+/// are not moved between accounts here, so a delete cannot be undone from
+/// webmail: the user has no way into the owner's Trash.
 fn bulk_shared(
     root: &std::path::Path,
     location: &Location,
     input: &BulkRequest,
-) -> Result<Result<(), &'static str>> {
+) -> Result<BulkOutcome> {
     let needed = match input.action.as_str() {
         "mark_read" | "mark_unread" => Rights::SEEN,
         "flag" | "unflag" => Rights::WRITE,
         "delete" => Rights::DELETE_MESSAGES.union(Rights::EXPUNGE),
-        _ => return Ok(Err("not possible in a shared folder")),
+        _ => return Ok(Err(BulkRefusal::Other("not possible in a shared folder"))),
     };
     if !location.rights.contains(needed) {
-        return Ok(Err("not allowed in this shared folder"));
+        return Ok(Err(BulkRefusal::Other("not allowed in this shared folder")));
     }
     let (domain, local, folder) = (&location.domain, &location.localpart, &location.folder);
-    for uid in &input.uids {
-        match input.action.as_str() {
-            "mark_read" => update_flag(root, domain, local, folder, *uid, "\\Seen", true)?,
-            "mark_unread" => update_flag(root, domain, local, folder, *uid, "\\Seen", false)?,
-            "flag" => update_flag(root, domain, local, folder, *uid, "\\Flagged", true)?,
-            "unflag" => update_flag(root, domain, local, folder, *uid, "\\Flagged", false)?,
-            _ => imap_state::delete_or_trash_message_by_uid(root, domain, local, folder, *uid)?,
-        }
+    if input.action == "delete" {
+        let moved = delete_or_trash(root, domain, local, folder, &input.uids)?;
+        return Ok(Ok(Some(BulkMoved {
+            moved_to: None,
+            ..moved
+        })));
     }
-    Ok(Ok(()))
+    set_flags(root, domain, local, folder, input)?;
+    Ok(Ok(None))
+}
+
+/// The flag change of a `mark_read`, `mark_unread`, `flag` or `unflag`.
+fn set_flags(
+    root: &std::path::Path,
+    domain: &str,
+    local: &str,
+    folder: &str,
+    input: &BulkRequest,
+) -> Result<()> {
+    let (flag, present) = match input.action.as_str() {
+        "mark_read" => ("\\Seen", true),
+        "mark_unread" => ("\\Seen", false),
+        "flag" => ("\\Flagged", true),
+        "unflag" => ("\\Flagged", false),
+        other => anyhow::bail!("not a flag change: {other}"),
+    };
+    for uid in &input.uids {
+        update_flag(root, domain, local, folder, *uid, flag, present)?;
+    }
+    Ok(())
+}
+
+/// Delete for good in Trash, and move to Trash anywhere else.
+fn delete_or_trash(
+    root: &std::path::Path,
+    domain: &str,
+    local: &str,
+    folder: &str,
+    uids: &[u64],
+) -> Result<BulkMoved> {
+    if folder.eq_ignore_ascii_case("Trash") {
+        return Ok(BulkMoved {
+            done: imap_state::delete_messages_by_uid(root, domain, local, folder, uids)?,
+            moved_to: None,
+        });
+    }
+    transfer(root, domain, local, folder, uids, "Trash")
+}
+
+/// Move messages within an account, all or none; UIDs that are gone already
+/// are left out of the result.
+fn transfer(
+    root: &std::path::Path,
+    domain: &str,
+    local: &str,
+    folder: &str,
+    uids: &[u64],
+    target: &str,
+) -> Result<BulkMoved> {
+    // Moving a folder's messages onto itself changes nothing.
+    let moved = if folder == target {
+        Vec::new()
+    } else {
+        imap_state::transfer_messages_by_uid(root, domain, local, folder, uids, target, true)?
+    };
+    let (done, new_uids) = moved.into_iter().unzip();
+    let target = imap_state::find_folder(root, domain, local, target)?
+        .ok_or_else(|| anyhow::anyhow!("no such folder"))?;
+    Ok(BulkMoved {
+        done,
+        moved_to: Some(MovedTo {
+            folder: target.name,
+            uidvalidity: target.uidvalidity,
+            uids: new_uids,
+        }),
+    })
 }
 
 /// The labels among `labels` whose keyword is in `flags`.
@@ -1451,7 +1564,7 @@ async fn message_detail(
     let result = blocking(move || {
         let location = locate(&state, &session, &folder)?;
         let folder = location.folder.clone();
-        let (_, messages) = imap_state::load_folder(
+        let (info, messages) = imap_state::load_folder(
             &state.mail_root,
             &location.domain,
             &location.localpart,
@@ -1475,6 +1588,7 @@ async fn message_detail(
             &message.flags,
         );
         Ok(MessageDetail {
+            uidvalidity: info.uidvalidity,
             uid: message.uid,
             flags: message.flags,
             size: message.size,
@@ -1628,12 +1742,15 @@ async fn patch_message(
     let result = blocking(move || {
         let location = locate(&state, &session, &folder)?;
         let folder = location.folder.clone();
-        let (_, messages) = imap_state::load_folder(
+        let (info, messages) = imap_state::load_folder(
             &state.mail_root,
             &location.domain,
             &location.localpart,
             &folder,
         )?;
+        if input.uidvalidity.is_some_and(|v| v != info.uidvalidity) {
+            return Ok(Some(StatusCode::CONFLICT));
+        }
         if (input.seen.is_some() && !location.rights.contains(Rights::SEEN))
             || (!input.keywords.is_empty() && !location.rights.contains(Rights::WRITE))
         {
@@ -1662,6 +1779,7 @@ async fn patch_message(
     .await;
     match result {
         Ok(None) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Some(StatusCode::CONFLICT)) => (StatusCode::CONFLICT, FOLDER_REPLACED).into_response(),
         Ok(Some(status)) => status.into_response(),
         Err(error) => internal_error(error),
     }
@@ -1693,6 +1811,17 @@ async fn bulk(
     let result = blocking(move || {
         let location = locate(&state, &session, &folder)?;
         let folder = location.folder.clone();
+        // UIDVALIDITY only changes when the folder is deleted and made again.
+        let current = imap_state::find_folder(
+            &state.mail_root,
+            &location.domain,
+            &location.localpart,
+            &folder,
+        )?
+        .map(|info| info.uidvalidity);
+        if input.uidvalidity.is_some() && input.uidvalidity != current {
+            return Ok(Err(BulkRefusal::FolderReplaced));
+        }
         if location.is_shared() {
             return bulk_shared(&state.mail_root, &location, &input);
         }
@@ -1721,7 +1850,7 @@ async fn bulk(
                     .as_deref()
                     .and_then(|target| folders.iter().find(|f| f.name == target))
                 else {
-                    return Ok(Err("no such folder"));
+                    return Ok(Err(BulkRefusal::Other("no such folder")));
                 };
                 Some(found.name.clone())
             }
@@ -1731,34 +1860,26 @@ async fn bulk(
             if !folders.iter().any(|f| &f.name == target) {
                 imap_state::create_folder(root, domain, local, target)?;
             }
-            if target != &folder {
-                imap_state::transfer_messages_by_uid(
-                    root,
-                    domain,
-                    local,
-                    &folder,
-                    &input.uids,
-                    target,
-                    true,
-                )?;
-            }
-            return Ok(Ok(()));
+            let moved = transfer(root, domain, local, &folder, &input.uids, target)?;
+            return Ok(Ok(Some(moved)));
         }
-        for uid in input.uids {
-            match input.action.as_str() {
-                "mark_read" => update_flag(root, domain, local, &folder, uid, "\\Seen", true)?,
-                "mark_unread" => update_flag(root, domain, local, &folder, uid, "\\Seen", false)?,
-                "flag" => update_flag(root, domain, local, &folder, uid, "\\Flagged", true)?,
-                "unflag" => update_flag(root, domain, local, &folder, uid, "\\Flagged", false)?,
-                _ => imap_state::delete_or_trash_message_by_uid(root, domain, local, &folder, uid)?,
-            }
+        if input.action == "delete" {
+            let moved = delete_or_trash(root, domain, local, &folder, &input.uids)?;
+            return Ok(Ok(Some(moved)));
         }
-        Ok(Ok(()))
+        set_flags(root, domain, local, &folder, &input)?;
+        Ok(Ok(None))
     })
     .await;
     match result {
-        Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
-        Ok(Err(message)) => (StatusCode::UNPROCESSABLE_ENTITY, message).into_response(),
+        Ok(Ok(Some(moved))) => Json(moved).into_response(),
+        Ok(Ok(None)) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Err(BulkRefusal::FolderReplaced)) => {
+            (StatusCode::CONFLICT, FOLDER_REPLACED).into_response()
+        }
+        Ok(Err(BulkRefusal::Other(message))) => {
+            (StatusCode::UNPROCESSABLE_ENTITY, message).into_response()
+        }
         Err(error) => internal_error(error),
     }
 }
@@ -2437,6 +2558,26 @@ pub(crate) mod tests {
         let (_, messages) =
             imap_state::load_folder(&state.mail_root, "example.test", "user", "Projects").unwrap();
         assert!(messages[0].flags.iter().any(|flag| flag == "\\Seen"));
+        // A delete goes to the owner's Trash, out of the user's reach: the
+        // answer offers nothing to undo.
+        let deleted = call(
+            "POST",
+            &format!("{shared}/messages/bulk"),
+            &bulk("delete"),
+            &friend,
+        )
+        .await;
+        assert_eq!(deleted.status, 200);
+        assert_eq!(
+            serde_json::from_slice::<BulkMoved>(&deleted.body).unwrap(),
+            BulkMoved {
+                done: vec![uid],
+                moved_to: None
+            }
+        );
+        let (_, trash) =
+            imap_state::load_folder(&state.mail_root, "example.test", "user", "Trash").unwrap();
+        assert_eq!(trash.len(), 1);
 
         assert_eq!(
             call(
@@ -2514,7 +2655,7 @@ pub(crate) mod tests {
             &state,
         )
         .await;
-        assert_eq!(bulk.status, 204);
+        assert_eq!(bulk.status, 200);
         assert_eq!(
             imap_state::load_folder(&state.mail_root, "example.test", "user", "INBOX")
                 .unwrap()
@@ -2529,6 +2670,125 @@ pub(crate) mod tests {
                 .len(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn moves_say_where_messages_went_so_they_can_be_undone() {
+        let td = tempfile::tempdir().unwrap();
+        let state = state(&td);
+        let folder = |name: &str| {
+            imap_state::load_folder(&state.mail_root, "example.test", "user", name).unwrap()
+        };
+        for subject in ["one", "two", "three"] {
+            let raw = format!("From: a@example.test\r\nSubject: {subject}\r\n\r\nbody");
+            maildir::deliver(&state.mail_root, "example.test", "user", raw.as_bytes()).unwrap();
+        }
+        let token = sign_session(&state, "user@example.test");
+        let cookie = Some(format!("{SESSION_COOKIE}={token}"));
+        let bulk = |folder: &str, body: serde_json::Value| {
+            let path = format!("/api/folders/{folder}/messages/bulk");
+            let request = req("POST", &path, body.to_string().as_bytes(), cookie.clone());
+            let state = state.clone();
+            async move { route(request, &state).await }
+        };
+        let moved = |response: &TestResponse| {
+            assert_eq!(response.status, 200);
+            serde_json::from_slice::<BulkMoved>(&response.body).unwrap()
+        };
+        let (inbox, messages) = folder("INBOX");
+        let uids: Vec<u64> = messages.iter().map(|m| m.uid).collect();
+        imap_state::set_uid_flags(
+            &state.mail_root,
+            "example.test",
+            "user",
+            "INBOX",
+            uids[0],
+            vec!["\\Flagged".into()],
+        )
+        .unwrap();
+
+        // One of the UIDs is gone already; the rest still move.
+        for (action, target) in [
+            ("archive", "Archive"),
+            ("junk", "Junk"),
+            ("delete", "Trash"),
+        ] {
+            let (inbox, before) = folder("INBOX");
+            let wanted: Vec<u64> = before.iter().map(|m| m.uid).take(2).collect();
+            let gone = moved(
+                &bulk(
+                    "INBOX",
+                    serde_json::json!({"action": action, "uidvalidity": inbox.uidvalidity,
+                        "uids": [wanted[0], 9999, wanted[1]]}),
+                )
+                .await,
+            );
+            assert_eq!(gone.done, wanted);
+            let to = gone.moved_to.unwrap();
+            assert_eq!(to.folder, target);
+            assert_eq!(folder(target).0.uidvalidity, to.uidvalidity);
+            assert_eq!(folder("INBOX").1.len(), 1);
+
+            // Undo is a move back, with the UIDs and UIDVALIDITY it answered.
+            let back = moved(
+                &bulk(
+                    target,
+                    serde_json::json!({"action": "move", "target": "INBOX",
+                        "uids": to.uids, "uidvalidity": to.uidvalidity}),
+                )
+                .await,
+            );
+            assert_eq!(back.done, to.uids);
+            assert_eq!(folder(target).1.len(), 0);
+            assert_eq!(folder("INBOX").1.len(), 3);
+        }
+        let restored = folder("INBOX").1;
+        assert!(restored.iter().any(|m| m.flags == ["\\Flagged"]));
+
+        // Moving a folder's messages onto itself is not a move.
+        let same = moved(
+            &bulk(
+                "INBOX",
+                serde_json::json!({"action": "move", "target": "INBOX", "uids": [restored[0].uid]}),
+            )
+            .await,
+        );
+        assert_eq!(same.done, Vec::<u64>::new());
+        assert_eq!(folder("INBOX").1.len(), 3);
+
+        // UIDs listed under another UIDVALIDITY name other messages.
+        let stale = serde_json::json!({"action": "delete", "uids": [restored[0].uid],
+            "uidvalidity": inbox.uidvalidity + 1});
+        assert_eq!(bulk("INBOX", stale).await.status, 409);
+        let patch = req(
+            "PATCH",
+            &format!("/api/folders/INBOX/messages/{}", restored[0].uid),
+            format!(r#"{{"seen":true,"uidvalidity":{}}}"#, inbox.uidvalidity + 1).as_bytes(),
+            cookie.clone(),
+        );
+        assert_eq!(route(patch, &state).await.status, 409);
+        assert_eq!(folder("INBOX").1, restored);
+
+        // Deleting in Trash is for good, so there is nowhere to undo from.
+        let trashed = moved(
+            &bulk(
+                "INBOX",
+                serde_json::json!({"action": "delete", "uids": [restored[0].uid]}),
+            )
+            .await,
+        )
+        .moved_to
+        .unwrap();
+        let deleted = moved(
+            &bulk(
+                "Trash",
+                serde_json::json!({"action": "delete", "uids": trashed.uids}),
+            )
+            .await,
+        );
+        assert_eq!(deleted.done, trashed.uids);
+        assert_eq!(deleted.moved_to, None);
+        assert_eq!(folder("Trash").1.len(), 0);
     }
 
     #[tokio::test]
@@ -3520,7 +3780,7 @@ pub(crate) mod tests {
             ))
             .await
             .status,
-            204
+            200
         );
         assert_eq!(
             imap_state::load_folder(root, d, l, "Projects")
@@ -3533,7 +3793,7 @@ pub(crate) mod tests {
             bulk(format!(r#"{{"action":"junk","uids":[{}]}}"#, uids[1]))
                 .await
                 .status,
-            204
+            200
         );
         assert_eq!(
             imap_state::load_folder(root, d, l, "Junk").unwrap().1.len(),

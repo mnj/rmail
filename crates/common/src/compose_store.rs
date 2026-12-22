@@ -63,11 +63,14 @@ impl Default for Prefs {
         Prefs {
             format: "html".to_string(),
             language: String::new(),
-            undo_seconds: 0,
+            undo_seconds: DEFAULT_UNDO_SECONDS,
             ai_suggestions: false,
         }
     }
 }
+
+/// The undo window of users who have not chosen one. A saved 0 is kept.
+pub const DEFAULT_UNDO_SECONDS: u32 = 10;
 
 /// The longest undo window offered.
 pub const MAX_UNDO_SECONDS: u32 = 60;
@@ -330,6 +333,20 @@ mod tests {
         .unwrap();
         assert_eq!(cleared.language, "");
         assert_eq!(cleared.format, "text");
+    }
+
+    #[test]
+    fn undo_send_is_on_until_the_user_chooses() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let untouched = prefs(root, "example.test", "ann").unwrap();
+        assert_eq!(untouched.undo_seconds, 10);
+        let off = Prefs {
+            undo_seconds: 0,
+            ..untouched
+        };
+        set_prefs(root, "example.test", "ann", off).unwrap();
+        assert_eq!(prefs(root, "example.test", "ann").unwrap().undo_seconds, 0);
     }
 
     #[test]
