@@ -640,6 +640,27 @@ The admin console uses dedicated browser routes for its main operating areas: `/
 served through the same single-page frontend, so a reverse proxy should pass unknown non-API paths to
 `rmail_web` rather than returning its own 404 page.
 
+### The outbound queue
+
+The console's **Delivery** page and `rmail_queuectl` show the queue, the messages being delivered, the
+failed ones and copies of sent ones. Every action applies to exactly the messages you chose in one of
+these, never to messages being delivered:
+
+```bash
+rmail_queuectl list --spool failed --domain example.org
+rmail_queuectl requeue --name 1712345678.12.ab.user_example.org     # one message, wherever it is
+rmail_queuectl requeue --spool failed --domain example.org          # asks, with the count
+rmail_queuectl delete --spool failed --sender news@example.com --yes
+rmail_queuectl delete --spool queue --pattern '1712*'
+```
+
+- `--pattern` has to match the whole file name, with `*` for any characters, and needs `--spool`.
+  `--sender` and `--recipient` match part of the address, `--domain` the whole recipient domain.
+- Requeueing a failed message gives it a fresh set of attempts and a new age. Requeueing a sent message
+  sends it again; that works for one named message at a time, never in bulk.
+- Deleting removes the message and its control record for good. Nobody is notified, not even the sender
+  of a message that was still queued.
+
 ### Settings and admin access
 
 The configuration file only bootstraps `mail_root` and `db_path`. Every other setting lives in the

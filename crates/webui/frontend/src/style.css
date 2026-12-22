@@ -440,14 +440,23 @@ a.button { text-decoration: none; }
 .checkDetail code { display: block; margin-top: 2px; }
 
 /* ---- Delivery -------------------------------------------------------------- */
-.queueTools { padding: 14px 16px; display: grid; grid-template-columns: minmax(0, 1fr) auto auto auto; gap: 8px; }
-.queueTable { table-layout: fixed; min-width: 760px; }
-.queueTable col.queueName { width: 30%; }
-.queueTable col.queueNum { width: 96px; }
-.queueTable col.queueNext { width: 140px; }
-.queueTable col.queueError { width: auto; }
-.queueTable col.queueActions { width: 148px; }
-.queueNameCell code { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.queueFilter { padding: 14px 16px; display: flex; flex-wrap: wrap; gap: 8px; border-bottom: 1px solid var(--border); }
+.queueFilter input { flex: 1 1 160px; max-width: 280px; }
+.queueFilter .button.danger { margin-left: auto; }
+.selectionBar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; padding: 10px 16px; background: var(--accent-soft); border-bottom: 1px solid var(--border); }
+.selectionActions { display: flex; flex-wrap: wrap; gap: 8px; margin-left: auto; }
+.selectCell { width: 44px; padding-right: 0; }
+.selectCell input { width: 18px; height: 18px; margin: 0; display: block; cursor: pointer; }
+.queueTable { min-width: 760px; }
+.queueTable tr.selected td { background: var(--surface-2); }
+.queueMessage { width: 34%; overflow-wrap: anywhere; }
+.queueMessage strong { font-weight: 600; }
+.queueProblem { width: 28%; font-size: 14px; color: var(--text-3); overflow-wrap: anywhere; }
+.rawError { margin-top: 4px; font-size: 12px; }
+.rawError summary { color: var(--accent-text); cursor: pointer; width: max-content; }
+.rawError code { display: block; margin-top: 4px; }
+.pager { display: flex; align-items: center; justify-content: flex-end; gap: 8px; padding: 12px 16px; border-top: 1px solid var(--border); }
+.pager .muted { margin-right: auto; font-size: 13px; }
 .metricList { padding: 6px 16px 14px; display: grid; gap: 2px; }
 .metric span small { display: block; margin-top: 2px; color: var(--muted); white-space: normal; overflow-wrap: anywhere; }
 .outboundTable { min-width: 720px; border-top: 1px solid var(--border); }
@@ -565,8 +574,6 @@ div.logView pre { margin: 0; padding: 6px 14px; white-space: pre-wrap; word-brea
   .content { padding: 0 20px 30px; }
   .menuButton { display: grid; place-items: center; min-width: 40px; height: 40px; border: 1px solid var(--border-strong); border-radius: 8px; color: var(--text-2); flex: none; }
   .topbar { padding: 16px 0; }
-  .queueTools { grid-template-columns: 1fr 1fr 1fr; }
-  .queueTools input { grid-column: 1 / -1; }
   .barList.twoCol { grid-template-columns: 1fr; }
   .systemHero { align-items: flex-start; flex-direction: column; }
   .settingsNav { position: static; display: flex; overflow-x: auto; }
@@ -587,6 +594,24 @@ div.logView pre { margin: 0; padding: 6px 14px; white-space: pre-wrap; word-brea
   h1 { font-size: 23px; }
   th, td { padding: 10px 12px; }
   .panel { overflow-x: auto; }
+  /* One card per row: nothing, least of all the actions, sits off-screen. */
+  .cardTable { min-width: 0; display: block; }
+  .cardTable thead { display: none; }
+  .cardTable tbody { display: block; }
+  .cardTable tr { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px 10px; padding: 12px; border-bottom: 1px solid var(--border); }
+  .cardTable.selectable tr { grid-template-columns: auto minmax(0, 1fr) auto; }
+  .cardTable tr:last-child { border-bottom: 0; }
+  .cardTable td, .cardTable td.num { grid-column: 1 / -1; padding: 0; border: 0; width: auto; text-align: left; overflow-wrap: anywhere; }
+  .cardTable td[data-label]::before { content: attr(data-label) ": "; color: var(--muted); font-size: 13px; }
+  .cardTable td.cardTitle, .cardTable td.selectCell, .cardTable td.rowActions { grid-row: 1; grid-column: auto; }
+  .cardTable td.selectCell { padding: 3px 4px 0 0; }
+  .cardTable td.rowActions { text-align: right; }
+  .cardTable .iconButton { width: 40px; height: 40px; }
+  .cardTable .usageBar { margin-left: 0 !important; }
+  .queueTable tr.selected { background: var(--surface-2); }
+  .queueFilter input { flex-basis: 130px; max-width: none; }
+  .queueFilter .button { flex: 1; }
+  .selectionActions { margin-left: 0; }
   .logLine { grid-template-columns: 70px 1fr; }
   .logLine .logFields { grid-column: 1 / -1; }
   .endpointList > div { flex-direction: column; align-items: flex-start; gap: 2px; padding: 10px 0; }

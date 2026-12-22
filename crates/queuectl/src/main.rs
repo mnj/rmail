@@ -1,13 +1,13 @@
 #![allow(clippy::ptr_arg, clippy::type_complexity)]
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use rmail_common::config::Config;
 use rmail_common::db;
-use rmail_common::outbound::QueueControl;
+use rmail_queue_manager::spool::{self, Action, Entry, Filter, Outcome, Spool};
 use serde_json::json;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
 #[cfg(unix)]
@@ -27,8 +27,16 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// List queued messages (default)
+    /// List the messages in a spool, newest first (default: the queue)
     List {
+        /// queue, inflight, failed or sent
+        #[arg(long, default_value = "queue")]
+        spool: String,
+        #[command(flatten)]
+        filter: FilterArgs,
+        /// Most messages to show
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
         /// Output JSON
         #[arg(long)]
         json: bool,
@@ -41,43 +49,25 @@ enum Commands {
         #[arg(long)]
         lines: Option<usize>,
     },
-    /// Requeue a message by name or pattern
+    /// Try to deliver messages now, with a fresh set of attempts. From
+    /// `failed` they return to the queue; a message from `sent`, named with
+    /// --name, is sent again
     Requeue {
-        /// message filename or name (without .eml)
-        #[arg(short, long)]
-        name: Option<String>,
-        /// pattern (supports '*' wildcard)
-        #[arg(short, long)]
-        pattern: Option<String>,
-        /// Assume yes to all prompts
-        #[arg(short = 'y', long, default_value_t = false)]
-        yes: bool,
+        #[command(flatten)]
+        target: Target,
     },
-    /// Promote a message by setting a higher priority (moves to queue)
+    /// Deliver queued messages before those of a lower priority
     Promote {
-        /// message filename or name (without .eml)
-        #[arg(short, long)]
-        name: Option<String>,
-        /// pattern (supports '*' wildcard)
-        #[arg(short, long)]
-        pattern: Option<String>,
+        #[command(flatten)]
+        target: Target,
         /// priority value
         #[arg(long)]
         priority: i32,
-        /// Assume yes to all prompts
-        #[arg(short = 'y', long, default_value_t = false)]
-        yes: bool,
     },
-    /// Delete a message (move to failed and mark as administratively deleted)
+    /// Delete messages permanently
     Delete {
-        #[arg(short, long)]
-        name: Option<String>,
-        /// pattern (supports '*' wildcard)
-        #[arg(short, long)]
-        pattern: Option<String>,
-        /// Assume yes to all prompts
-        #[arg(short = 'y', long, default_value_t = false)]
-        yes: bool,
+        #[command(flatten)]
+        target: Target,
     },
     /// Manage alias mappings (requires configured DB)
     Alias {
@@ -99,6 +89,46 @@ enum Commands {
         #[arg(long, default_value_t = 500)]
         limit: usize,
     },
+}
+
+#[derive(clap::Args, Default)]
+struct FilterArgs {
+    /// Only messages whose envelope sender contains this
+    #[arg(long, default_value = "")]
+    sender: String,
+    /// Only messages whose recipient contains this
+    #[arg(long, default_value = "")]
+    recipient: String,
+    /// Only messages to exactly this recipient domain
+    #[arg(long, default_value = "")]
+    domain: String,
+}
+
+impl FilterArgs {
+    fn filter(&self) -> Filter {
+        Filter::new(&self.sender, &self.recipient, &self.domain)
+    }
+}
+
+/// The messages an action is about. Messages being delivered cannot be
+/// changed.
+#[derive(clap::Args, Default)]
+struct Target {
+    /// Message filename, with or without .eml (can be repeated)
+    #[arg(short, long = "name", value_name = "NAME")]
+    names: Vec<String>,
+    /// The spool to look in: queue, failed or sent. Needed unless every
+    /// message is named
+    #[arg(long)]
+    spool: Option<String>,
+    /// Messages whose whole filename matches, with `*` for any characters
+    #[arg(short, long)]
+    pattern: Option<String>,
+    #[command(flatten)]
+    filter: FilterArgs,
+    /// Do not ask for confirmation
+    #[arg(short = 'y', long)]
+    yes: bool,
 }
 
 #[derive(Subcommand)]
@@ -125,21 +155,19 @@ fn main() -> Result<()> {
     let root = PathBuf::from(mail_root);
 
     match cli.command {
-        None => cmd_list(&root, false)?,
-        Some(Commands::List { json }) => cmd_list(&root, json)?,
+        None => cmd_list(&root, Spool::Queue, &Filter::default(), 50, false)?,
+        Some(Commands::List {
+            spool,
+            filter,
+            limit,
+            json,
+        }) => cmd_list(&root, Spool::parse(&spool)?, &filter.filter(), limit, json)?,
         Some(Commands::Show { name, lines }) => cmd_show(&root, &name, lines.unwrap_or(20))?,
-        Some(Commands::Requeue { name, pattern, yes }) => {
-            cmd_requeue(&root, name.as_deref(), pattern.as_deref(), yes)?
+        Some(Commands::Requeue { target }) => cmd_change(&root, &target, Action::Retry)?,
+        Some(Commands::Promote { target, priority }) => {
+            cmd_change(&root, &target, Action::Promote { priority })?
         }
-        Some(Commands::Promote {
-            name,
-            pattern,
-            priority,
-            yes,
-        }) => cmd_promote(&root, name.as_deref(), pattern.as_deref(), priority, yes)?,
-        Some(Commands::Delete { name, pattern, yes }) => {
-            cmd_delete(&root, name.as_deref(), pattern.as_deref(), yes)?
-        }
+        Some(Commands::Delete { target }) => cmd_change(&root, &target, Action::Delete)?,
         Some(Commands::Alias { action }) => match action {
             AliasAction::Add { address, targets } => cmd_alias_add(&root, &address, &targets)?,
             AliasAction::Remove { address } => cmd_alias_remove(&root, &address)?,
@@ -194,45 +222,6 @@ fn cmd_alias_list(_root: &PathBuf) -> Result<()> {
     Ok(())
 }
 
-fn spool_dirs(base: &Path) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
-    let base = base.join("outbound");
-    (
-        base.join("maildrop").join("queue"),
-        base.join("maildrop").join("inflight"),
-        base.join("sent"),
-        base.join("failed"),
-    )
-}
-
-fn read_entries(dir: &PathBuf) -> Result<Vec<(String, Option<QueueControl>)>> {
-    let mut out = Vec::new();
-    if !dir.exists() {
-        return Ok(out);
-    }
-    for e in fs::read_dir(dir)? {
-        let ent = e?;
-        if !ent.file_type()?.is_file() {
-            continue;
-        }
-        let fname = ent.file_name().into_string().unwrap_or_default();
-        if !fname.ends_with(".eml") {
-            continue;
-        }
-        let jsonp = rmail_common::outbound::control_path_for_eml(&dir.join(&fname));
-        let control = if jsonp.exists() {
-            match fs::read_to_string(&jsonp) {
-                Ok(s) => serde_json::from_str::<QueueControl>(&s).ok(),
-                Err(_) => None,
-            }
-        } else {
-            None
-        };
-        out.push((fname, control));
-    }
-    out.sort_by(|a, b| a.0.cmp(&b.0));
-    Ok(out)
-}
-
 fn ensure_ext(name: &str) -> String {
     if name.ends_with(".eml") {
         name.to_string()
@@ -241,164 +230,99 @@ fn ensure_ext(name: &str) -> String {
     }
 }
 
-fn find_message(root: &PathBuf, name: &str) -> Result<Option<(String, PathBuf, Option<PathBuf>)>> {
+fn find_message(root: &Path, name: &str) -> Result<Spool> {
     let fname = ensure_ext(name);
-    let (queue, inflight, sent, failed) = spool_dirs(root);
-    let candidates = vec![
-        ("queue", queue),
-        ("inflight", inflight),
-        ("sent", sent),
-        ("failed", failed),
-    ];
-    for (spool, dir) in candidates {
-        let eml = dir.join(&fname);
-        if eml.exists() && eml.is_file() {
-            let jsonp = rmail_common::outbound::control_path_for_eml(&eml);
-            let j = if jsonp.exists() { Some(jsonp) } else { None };
-            return Ok(Some((spool.to_string(), eml, j)));
-        }
+    if !spool::valid_name(&fname) {
+        anyhow::bail!("invalid message name {name:?}");
     }
-    Ok(None)
+    [Spool::Queue, Spool::Inflight, Spool::Failed, Spool::Sent]
+        .into_iter()
+        .find(|spool| spool.dir(root).join(&fname).is_file())
+        .with_context(|| format!("message {name} not found"))
 }
 
-fn read_control_opt(jsonp: &Option<PathBuf>) -> Option<QueueControl> {
-    if let Some(p) = jsonp {
-        match fs::read_to_string(p) {
-            Ok(s) => serde_json::from_str::<QueueControl>(&s).ok(),
-            Err(_) => None,
-        }
-    } else {
-        None
-    }
-}
-
-fn write_control(path: &PathBuf, ctrl: &QueueControl) -> Result<()> {
-    let j = serde_json::to_string_pretty(ctrl)?;
-    fs::write(path, j)?;
-    Ok(())
-}
-
-fn move_with_json(
-    src_eml: &Path,
-    dst_dir: &PathBuf,
-    _json_opt: &Option<PathBuf>,
-) -> Result<(PathBuf, Option<PathBuf>)> {
-    fs::create_dir_all(dst_dir)?;
-    let fname = src_eml
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| anyhow::anyhow!("invalid filename"))?
-        .to_string();
-    let dst_eml = dst_dir.join(&fname);
-    let dst_json = rmail_queue_manager::move_message_and_control(src_eml, &dst_eml)?;
-    Ok((dst_eml, Some(dst_json)))
-}
-
+/// Whether the whole of `name` matches `pattern`, where `*` stands for any
+/// characters. Nothing is implied: `17` does not match `1712.eml`.
 fn matches_pattern(name: &str, pattern: &str) -> bool {
-    if pattern.contains('*') {
-        let parts: Vec<&str> = pattern.split('*').collect();
-        let mut rem = name;
-        for (i, p) in parts.iter().enumerate() {
-            if p.is_empty() {
-                continue;
-            }
-            if let Some(pos) = rem.find(p) {
-                if i == 0 && !pattern.starts_with('*') && pos != 0 {
-                    return false;
-                }
-                rem = &rem[pos + p.len()..];
-            } else {
-                return false;
-            }
-        }
-        if !pattern.ends_with('*')
-            && let Some(last) = parts.iter().rev().find(|s| !s.is_empty())
-            && !name.ends_with(last)
-        {
-            return false;
-        }
-        true
-    } else {
-        name == pattern || name == format!("{}.eml", pattern) || name.contains(pattern)
-    }
-}
-
-fn find_messages_matching(
-    root: &PathBuf,
-    pattern: &str,
-) -> Result<Vec<(String, PathBuf, Option<PathBuf>, String)>> {
-    let (queue, inflight, sent, failed) = spool_dirs(root);
-    let mut out = Vec::new();
-    let dirs = vec![
-        ("queue", queue),
-        ("inflight", inflight),
-        ("sent", sent),
-        ("failed", failed),
-    ];
-    for (spool, dir) in dirs {
-        if !dir.exists() {
-            continue;
-        }
-        for e in fs::read_dir(&dir)? {
-            let ent = e?;
-            if !ent.file_type()?.is_file() {
-                continue;
-            }
-            let fname = ent.file_name().into_string().unwrap_or_default();
-            if !fname.ends_with(".eml") {
-                continue;
-            }
-            if matches_pattern(&fname, pattern)
-                || matches_pattern(&fname, &format!("{}.eml", pattern))
-                || matches_pattern(&fname, pattern.trim_matches('*'))
-            {
-                let eml = dir.join(&fname);
-                let jsonp = rmail_common::outbound::control_path_for_eml(&eml);
-                let j = if jsonp.exists() { Some(jsonp) } else { None };
-                out.push((spool.to_string(), eml, j, fname));
-            }
+    let mut parts = pattern.split('*');
+    let first = parts.next().unwrap_or_default();
+    let Some(mut rest) = name.strip_prefix(first) else {
+        return false;
+    };
+    let mut parts = parts.collect::<Vec<_>>();
+    let Some(last) = parts.pop() else {
+        // No `*`: the name itself, with or without its extension.
+        return rest.is_empty() || rest == ".eml";
+    };
+    for part in parts {
+        match rest.find(part) {
+            Some(at) => rest = &rest[at + part.len()..],
+            None => return false,
         }
     }
-    Ok(out)
+    rest.ends_with(last)
 }
 
-fn confirm(prompt: &str, auto_yes: bool) -> bool {
+fn confirm(prompt: &str, auto_yes: bool) -> Result<bool> {
     if auto_yes {
-        return true;
+        return Ok(true);
+    }
+    if !io::stdin().is_terminal() {
+        anyhow::bail!("not changing anything without confirmation; pass --yes");
     }
     print!("{} [y/N]: ", prompt);
     io::stdout().flush().ok();
     let mut line = String::new();
-    match io::stdin().read_line(&mut line) {
-        Ok(_) => {
-            let t = line.trim().to_lowercase();
-            t == "y" || t == "yes"
-        }
-        Err(_) => false,
-    }
+    io::stdin().read_line(&mut line)?;
+    Ok(matches!(line.trim().to_lowercase().as_str(), "y" | "yes"))
 }
 
-fn cmd_list(root: &PathBuf, as_json: bool) -> Result<()> {
-    let (queue, inflight, sent, failed) = spool_dirs(root);
-    let q = read_entries(&queue).unwrap_or_default();
-    let i = read_entries(&inflight).unwrap_or_default();
-    let s = read_entries(&sent).unwrap_or_default();
-    let f = read_entries(&failed).unwrap_or_default();
+fn count_messages(dir: &Path) -> usize {
+    fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .filter_map(|entry| entry.ok())
+                .filter(|entry| entry.file_name().to_str().is_some_and(spool::valid_name))
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+fn cmd_list(root: &Path, spool: Spool, filter: &Filter, limit: usize, as_json: bool) -> Result<()> {
+    let count = |spool: Spool| count_messages(&spool.dir(root));
+    let (queued, inflight, sent, failed) = (
+        count(Spool::Queue),
+        count(Spool::Inflight),
+        count(Spool::Sent),
+        count(Spool::Failed),
+    );
+    // Follow the pages up to `limit`.
+    let mut entries: Vec<Entry> = Vec::new();
+    let mut before = None;
+    let more = loop {
+        let page = spool::list(
+            root,
+            spool,
+            filter,
+            before.as_deref(),
+            limit.saturating_sub(entries.len()),
+        )?;
+        entries.extend(page.entries);
+        before = page.next;
+        if before.is_none() || entries.len() >= limit {
+            break before.is_some();
+        }
+    };
 
     if as_json {
-        let mut arr = Vec::new();
-        for (name, ctrl) in q.iter() {
-            let mut obj = json!({"name": name});
-            if let Some(c) = ctrl {
-                obj["control"] = serde_json::to_value(c).unwrap_or(json!(null));
-            }
-            arr.push(obj);
-        }
         println!(
             "{}",
-            serde_json::to_string_pretty(
-                &json!({"summary": {"queued": q.len(), "inflight": i.len(), "sent": s.len(), "failed": f.len()}, "queued_items": arr})
-            )?
+            serde_json::to_string_pretty(&json!({
+                "summary": {"queued": queued, "inflight": inflight, "sent": sent, "failed": failed},
+                "spool": spool,
+                "items": entries,
+                "more": more,
+            }))?
         );
         return Ok(());
     }
@@ -407,254 +331,227 @@ fn cmd_list(root: &PathBuf, as_json: bool) -> Result<()> {
         "Outbound queue root: {}",
         root.join("outbound").join("maildrop").display()
     );
-    println!(
-        "summary: queued={}, inflight={}, sent={}, failed={}",
-        q.len(),
-        i.len(),
-        s.len(),
-        f.len()
-    );
-    if !q.is_empty() {
-        println!("\nTop queued items:");
-        for (idx, (name, control)) in q.iter().take(10).enumerate() {
-            if let Some(c) = control {
-                println!(
-                    "{}. {} attempts={} max_attempts={} priority={} next_try={:?}",
-                    idx + 1,
-                    name,
-                    c.attempts,
-                    c.max_attempts,
-                    c.priority,
-                    c.next_try
-                );
-            } else {
-                println!("{}. {} (no control)", idx + 1, name);
+    println!("summary: queued={queued}, inflight={inflight}, sent={sent}, failed={failed}");
+    for entry in &entries {
+        println!(
+            "\n{}\n  {} -> {}  {}",
+            entry.name,
+            entry.sender.as_deref().unwrap_or("<>"),
+            entry.recipient.as_deref().unwrap_or("?"),
+            entry.subject.as_deref().unwrap_or("(no subject)"),
+        );
+        if let Some(control) = &entry.control {
+            println!(
+                "  attempts={}/{} priority={} next_try={}",
+                control.attempts,
+                control.max_attempts,
+                control.priority,
+                control
+                    .next_try
+                    .and_then(|at| chrono::DateTime::from_timestamp(at, 0))
+                    .map_or("now".to_string(), |at| at
+                        .with_timezone(&chrono::Local)
+                        .format("%Y-%m-%d %H:%M")
+                        .to_string()),
+            );
+            if let (Some(problem), Some(error)) = (&entry.problem, &control.last_error) {
+                println!("  {problem} [{error}]");
             }
         }
+    }
+    if more {
+        println!("\nThere are more; use --limit or a filter to see them.");
     }
     Ok(())
 }
 
-fn cmd_show(root: &PathBuf, name: &str, body_lines: usize) -> Result<()> {
-    if let Some((_spool, eml, jsonp)) = find_message(root, name)? {
-        let data = fs::read(&eml)?;
-        let s = String::from_utf8_lossy(&data);
-        // split headers/body
-        let split = if let Some(pos) = s.find("\r\n\r\n") {
-            pos + 4
-        } else if let Some(pos) = s.find("\n\n") {
-            pos + 2
-        } else {
-            0
-        };
-        let header = &s[..split];
-        let body = &s[split..];
-        println!("Message: {}\n", eml.display());
-        println!("== Headers ==");
-        println!("{}", header);
-        println!("== Body (first {} lines) ==", body_lines);
-        for (i, line) in body.lines().take(body_lines).enumerate() {
-            println!("{:3}: {}", i + 1, line);
-        }
-        if let Some(c) = read_control_opt(&jsonp) {
-            println!("\n== Control ==\n{:?}", c);
-        } else {
-            println!("\n== Control ==\n(none)");
-        }
-        Ok(())
+fn cmd_show(root: &Path, name: &str, body_lines: usize) -> Result<()> {
+    let spool = find_message(root, name)?;
+    let eml = spool.dir(root).join(ensure_ext(name));
+    let data = fs::read(&eml)?;
+    let s = String::from_utf8_lossy(&data);
+    // split headers/body
+    let split = if let Some(pos) = s.find("\r\n\r\n") {
+        pos + 4
+    } else if let Some(pos) = s.find("\n\n") {
+        pos + 2
     } else {
-        Err(anyhow::anyhow!("message not found"))
+        0
+    };
+    let header = &s[..split];
+    let body = &s[split..];
+    println!("Message: {}\n", eml.display());
+    println!("== Headers ==");
+    println!("{}", header);
+    println!("== Body (first {} lines) ==", body_lines);
+    for (i, line) in body.lines().take(body_lines).enumerate() {
+        println!("{:3}: {}", i + 1, line);
     }
-}
-
-fn requeue_single(
-    spool: &str,
-    eml: &PathBuf,
-    jsonp: &Option<PathBuf>,
-    root: &PathBuf,
-) -> Result<()> {
-    let (queue, _inflight, _sent, _failed) = spool_dirs(root);
-    if spool == "queue" {
-        let fname = eml.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        let ctrl =
-            read_control_opt(jsonp).unwrap_or_else(|| QueueControl::default_with_timestamp(0));
-        let mut c = ctrl;
-        c.attempts = 0;
-        c.next_try = None;
-        let jpath = queue.join(format!("{}.json", fname));
-        write_control(&jpath, &c)?;
-        println!("Reset attempts for {} in queue", fname);
-        return Ok(());
+    println!("\n== Control ==");
+    match fs::read_to_string(rmail_common::outbound::control_path_for_eml(&eml)) {
+        Ok(control) => println!("{control}"),
+        Err(_) => println!("(none)"),
     }
-    let (dst_eml, dst_json) = move_with_json(eml, &queue, jsonp)?;
-    let mut ctrl =
-        read_control_opt(&dst_json).unwrap_or_else(|| QueueControl::default_with_timestamp(0));
-    ctrl.attempts = 0;
-    ctrl.next_try = None;
-    ctrl.last_error = None;
-    let fname = dst_eml.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    let jpath = queue.join(format!("{}.json", fname));
-    write_control(&jpath, &ctrl)?;
-    println!("Requeued {} (from {})", fname, spool);
     Ok(())
 }
 
-fn cmd_requeue(root: &PathBuf, name: Option<&str>, pattern: Option<&str>, yes: bool) -> Result<()> {
-    if let Some(n) = name {
-        let fname = ensure_ext(n);
-        if let Some((spool, eml, jsonp)) = find_message(root, &fname)? {
-            if !confirm(&format!("Requeue {} from {}?", fname, spool), yes) {
-                println!("aborted");
-                return Ok(());
+/// The spool and exact messages a command line selects.
+fn resolve(root: &Path, target: &Target) -> Result<(Spool, Vec<String>)> {
+    let filter = target.filter.filter();
+    let mut spool = target.spool.as_deref().map(Spool::parse).transpose()?;
+    if !target.names.is_empty() {
+        if target.pattern.is_some() || !filter.is_empty() {
+            anyhow::bail!("give either names, or a pattern and filters");
+        }
+        for name in &target.names {
+            let found = find_message(root, name)?;
+            if *spool.get_or_insert(found) != found {
+                anyhow::bail!("{name} is in {}", found.as_str());
             }
-            return requeue_single(&spool, &eml, &jsonp, root);
-        } else {
-            return Err(anyhow::anyhow!("message not found"));
         }
+        let names = target.names.iter().map(|name| ensure_ext(name)).collect();
+        return Ok((spool.expect("set by the first name"), names));
     }
-    if let Some(pat) = pattern {
-        let matches = find_messages_matching(root, pat)?;
-        if matches.is_empty() {
-            println!("No matches for pattern {}", pat);
-            return Ok(());
-        }
-        println!("Found {} matches for pattern {}", matches.len(), pat);
-        for (spool, eml, jsonp, fname) in matches {
-            if !confirm(&format!("Requeue {} from {}?", fname, spool), yes) {
-                println!("skipping {}", fname);
-                continue;
-            }
-            requeue_single(&spool, &eml, &jsonp, root)?;
-        }
-        return Ok(());
+    if target.pattern.is_none() && filter.is_empty() {
+        anyhow::bail!("say which messages: --name, --pattern, --sender, --recipient or --domain");
     }
-    Err(anyhow::anyhow!("Provide --name or --pattern"))
+    let spool = spool.context("add --spool queue, --spool failed or --spool sent")?;
+    let selection = spool::select(root, spool, &filter)?;
+    if !selection.complete {
+        println!(
+            "The spool is large; only its newest messages were looked at. Run this again for the rest."
+        );
+    }
+    let mut names = selection.names;
+    if let Some(pattern) = &target.pattern {
+        names.retain(|name| matches_pattern(name, pattern));
+    }
+    Ok((spool, names))
 }
 
-fn cmd_promote(
-    root: &PathBuf,
-    name: Option<&str>,
-    pattern: Option<&str>,
-    priority: i32,
-    yes: bool,
-) -> Result<()> {
-    if let Some(n) = name {
-        let fname = ensure_ext(n);
-        if let Some((spool, eml, jsonp)) = find_message(root, &fname)? {
-            if !confirm(
-                &format!("Promote {} from {} to priority {}?", fname, spool, priority),
-                yes,
-            ) {
-                println!("aborted");
-                return Ok(());
-            }
-            let (queue, _i, _s, _f) = spool_dirs(root);
-            let (_dst_eml, dst_json) = if spool == "queue" {
-                (eml.clone(), jsonp.clone())
-            } else {
-                move_with_json(&eml, &queue, &jsonp)?
-            };
-            let mut ctrl = read_control_opt(&dst_json)
-                .unwrap_or_else(|| QueueControl::default_with_timestamp(0));
-            ctrl.priority = priority;
-            let jpath = queue.join(format!("{}.json", ensure_ext(&fname)));
-            write_control(&jpath, &ctrl)?;
-            println!("Promoted {} to priority {}", fname, priority);
-            return Ok(());
-        } else {
-            return Err(anyhow::anyhow!("message not found"));
-        }
+fn cmd_change(root: &Path, target: &Target, action: Action) -> Result<()> {
+    const SHOWN: usize = 10;
+    let (spool, names) = resolve(root, target)?;
+    if spool == Spool::Inflight {
+        anyhow::bail!("messages that are being delivered cannot be changed");
     }
-    if let Some(pat) = pattern {
-        let matches = find_messages_matching(root, pat)?;
-        if matches.is_empty() {
-            println!("No matches for pattern {}", pat);
-            return Ok(());
-        }
-        println!("Found {} matches for pattern {}", matches.len(), pat);
-        for (spool, eml, jsonp, fname) in matches {
-            if !confirm(
-                &format!("Promote {} from {} to priority {}?", fname, spool, priority),
-                yes,
-            ) {
-                println!("skipping {}", fname);
-                continue;
-            }
-            let (queue, _i, _s, _f) = spool_dirs(root);
-            let (_dst_eml, dst_json) = if spool == "queue" {
-                (eml.clone(), jsonp.clone())
-            } else {
-                move_with_json(&eml, &queue, &jsonp)?
-            };
-            let mut ctrl = read_control_opt(&dst_json)
-                .unwrap_or_else(|| QueueControl::default_with_timestamp(0));
-            ctrl.priority = priority;
-            let jpath = queue.join(format!("{}.json", fname));
-            write_control(&jpath, &ctrl)?;
-            println!("Promoted {} to priority {}", fname, priority);
-        }
+    if spool == Spool::Sent && action == Action::Retry && target.names.len() != 1 {
+        anyhow::bail!("sent messages can only be sent again one at a time, with --name");
+    }
+    if names.is_empty() {
+        println!("No matching messages in {}", spool.as_str());
         return Ok(());
     }
-    Err(anyhow::anyhow!("Provide --name or --pattern"))
+    let (verb, done) = match (action, spool) {
+        (Action::Retry, Spool::Sent) => ("Send again", "Queued again"),
+        (Action::Retry, _) => ("Retry", "Requeued"),
+        (Action::Promote { .. }, _) => ("Deliver first", "Promoted"),
+        (Action::Delete, _) => ("Permanently delete", "Deleted"),
+    };
+    let count = match names.len() {
+        1 => "1 message".to_string(),
+        count => format!("{count} messages"),
+    };
+    for name in names.iter().take(SHOWN) {
+        println!("  {name}");
+    }
+    if names.len() > SHOWN {
+        println!("  ... and {} more", names.len() - SHOWN);
+    }
+    if !confirm(
+        &format!("{verb} {count} from {}?", spool.as_str()),
+        target.yes,
+    )? {
+        println!("aborted");
+        return Ok(());
+    }
+    let mut total = Outcome::default();
+    for chunk in names.chunks(spool::MAX_ACTION) {
+        let outcome = spool::apply(root, spool, chunk, action)?;
+        total.affected += outcome.affected;
+        total.skipped.extend(outcome.skipped);
+    }
+    println!("{done}: {}", total.affected);
+    for skipped in &total.skipped {
+        println!("skipped {}: {}", skipped.name, skipped.reason);
+    }
+    Ok(())
 }
 
-fn cmd_delete(root: &PathBuf, name: Option<&str>, pattern: Option<&str>, yes: bool) -> Result<()> {
-    if let Some(n) = name {
-        let fname = ensure_ext(n);
-        if let Some((spool, eml, jsonp)) = find_message(root, &fname)? {
-            if !confirm(
-                &format!("Delete {} from {}? (move to failed)", fname, spool),
-                yes,
-            ) {
-                println!("aborted");
-                return Ok(());
-            }
-            let (_q, _i, _s, failed) = spool_dirs(root);
-            let (_dst_eml, dst_json) = if spool == "failed" {
-                (eml.clone(), jsonp.clone())
-            } else {
-                move_with_json(&eml, &failed, &jsonp)?
-            };
-            let mut ctrl = read_control_opt(&dst_json)
-                .unwrap_or_else(|| QueueControl::default_with_timestamp(0));
-            ctrl.attempts = ctrl.max_attempts;
-            ctrl.last_error = Some("deleted by admin".to_string());
-            let jpath = failed.join(format!("{}.json", fname));
-            write_control(&jpath, &ctrl)?;
-            println!("Deleted (moved to failed) {}", fname);
-            return Ok(());
-        } else {
-            return Err(anyhow::anyhow!("message not found"));
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn patterns_match_whole_names() {
+        for (pattern, matches) in [
+            ("1712.9.eml", true),
+            ("1712.9", true),
+            ("1712*", true),
+            ("*.eml", true),
+            ("17*9*", true),
+            ("*", true),
+            ("1712", false),
+            ("712*", false),
+            ("*.9", false),
+            ("", false),
+            ("17*17*", false),
+        ] {
+            assert_eq!(matches_pattern("1712.9.eml", pattern), matches, "{pattern}");
         }
+        // Overlapping ends do not count twice.
+        assert!(!matches_pattern("ab.eml", "ab.e*b.eml"));
     }
-    if let Some(pat) = pattern {
-        let matches = find_messages_matching(root, pat)?;
-        if matches.is_empty() {
-            println!("No matches for pattern {}", pat);
-            return Ok(());
-        }
-        println!("Found {} matches for pattern {}", matches.len(), pat);
-        for (spool, eml, jsonp, fname) in matches {
-            if !confirm(
-                &format!("Delete {} from {}? (move to failed)", fname, spool),
-                yes,
-            ) {
-                println!("skipping {}", fname);
-                continue;
-            }
-            let (_dst_eml, _dst_json) = (eml.clone(), jsonp.clone());
-            // move_with_json above is a bit awkward for batch; simpler: move to failed directly
-            let (_q, _i, _s, failed) = spool_dirs(root);
-            let (_dst_eml2, dst_json2) = move_with_json(&eml, &failed, &jsonp)?;
-            let mut ctrl = read_control_opt(&dst_json2)
-                .unwrap_or_else(|| QueueControl::default_with_timestamp(0));
-            ctrl.attempts = ctrl.max_attempts;
-            ctrl.last_error = Some("deleted by admin".to_string());
-            let jpath = failed.join(format!("{}.json", fname));
-            write_control(&jpath, &ctrl)?;
-            println!("Deleted (moved to failed) {}", fname);
-        }
-        return Ok(());
+
+    fn put(root: &Path, spool: Spool, name: &str) {
+        let dir = spool.dir(root);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join(name),
+            b"X-RMail-Envelope-To: bob@far.test\r\n\r\nSubject: x\r\n\r\n",
+        )
+        .unwrap();
     }
-    Err(anyhow::anyhow!("Provide --name or --pattern"))
+
+    #[test]
+    fn a_pattern_stays_in_its_spool_and_never_reaches_messages_in_flight() {
+        let td = tempfile::tempdir().unwrap();
+        let root = td.path();
+        for spool in [Spool::Queue, Spool::Inflight, Spool::Failed, Spool::Sent] {
+            put(root, spool, &format!("17-{}.eml", spool.as_str()));
+        }
+        let bulk = |spool: Option<&str>, pattern: Option<&str>| Target {
+            spool: spool.map(str::to_string),
+            pattern: pattern.map(str::to_string),
+            yes: true,
+            ..Target::default()
+        };
+        // Mail that was delivered is never sent again in bulk.
+        assert!(cmd_change(root, &bulk(Some("sent"), Some("17*")), Action::Retry).is_err());
+        // Every spool at once, or everything in one, has to be asked for.
+        assert!(cmd_change(root, &bulk(None, Some("17*")), Action::Retry).is_err());
+        assert!(cmd_change(root, &bulk(Some("failed"), None), Action::Delete).is_err());
+        assert!(cmd_change(root, &bulk(Some("inflight"), Some("*")), Action::Delete).is_err());
+
+        cmd_change(root, &bulk(Some("failed"), Some("17*")), Action::Delete).unwrap();
+        for (spool, left) in [
+            (Spool::Queue, 1),
+            (Spool::Inflight, 1),
+            (Spool::Failed, 0),
+            (Spool::Sent, 1),
+        ] {
+            assert_eq!(count_messages(&spool.dir(root)), left, "{spool:?}");
+        }
+
+        let named = |name: &str| Target {
+            names: vec![name.to_string()],
+            yes: true,
+            ..Target::default()
+        };
+        assert!(cmd_change(root, &named("17-inflight"), Action::Retry).is_err());
+        assert!(cmd_change(root, &named("17"), Action::Retry).is_err());
+        cmd_change(root, &named("17-sent"), Action::Retry).unwrap();
+        assert_eq!(count_messages(&Spool::Queue.dir(root)), 2);
+        assert_eq!(count_messages(&Spool::Sent.dir(root)), 0);
+    }
 }

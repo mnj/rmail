@@ -9,6 +9,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use rmail_common::outbound::QueueControl;
 
+pub mod spool;
+use spool::lock_spool;
+
 /// Exponential backoff base in seconds (60s * 2^(attempts-1))
 pub fn next_backoff_seconds(attempts: u32) -> i64 {
     let base: i64 = 60;
@@ -314,6 +317,9 @@ fn recover_pending_queue_publications(tmp_dir: &Path, queue_dir: &Path) -> Resul
 /// This covers terminal moves (`inflight` -> `sent`/`failed`), administrative
 /// queuectl moves, and failed -> dead-letter cleanup. The inflight destination
 /// itself is intentionally left to its dedicated claim recovery below.
+///
+/// A sidecar whose message is in no spool at all is what an interrupted
+/// deletion leaves behind; it is removed.
 fn recover_sidecar_only_destinations(
     destinations: &[PathBuf],
     all_spools: &[PathBuf],
@@ -343,6 +349,13 @@ fn recover_sidecar_only_destinations(
                 .map(|source_dir| source_dir.join(&eml_name))
                 .filter(|source_eml| source_eml.exists())
                 .collect::<Vec<_>>();
+            // Looked at again: a producer may have moved the message here
+            // from `tmp` since the first check.
+            if sources.is_empty() && !destination_eml.exists() {
+                fs::remove_file(&sidecar)
+                    .with_context(|| format!("removing stray control sidecar {sidecar:?}"))?;
+                continue;
+            }
             if sources.len() != 1 {
                 continue;
             }
@@ -379,6 +392,7 @@ pub fn recover_abandoned_inflight(maildrop_dir: &Path) -> Result<usize> {
     let dead_dir = outbound_root.join("dead");
     fs::create_dir_all(&queue_dir)?;
     fs::create_dir_all(&inflight_dir)?;
+    let _lock = lock_spool(maildrop_dir)?;
     let mut recovered = recover_pending_queue_publications(&tmp_dir, &queue_dir)?;
     let all_spools = vec![
         tmp_dir.clone(),
@@ -508,9 +522,12 @@ pub fn claim_one_with_limit(
         let eml_src = ent.eml_path.clone();
         let eml_dst = inflight_dir.join(eml_src.file_name().unwrap());
 
+        let _lock = lock_spool(maildrop_dir)?;
+        if !eml_src.exists() {
+            continue; // deleted since it was listed
+        }
         // determine json src (if any) and destination name
-        let json_src_opt = ent.json_path.clone();
-
+        let json_src_opt = find_json_for_eml(&eml_src);
         let inflight_json_dst = match move_pair(&eml_src, json_src_opt.as_deref(), &eml_dst, false)
         {
             Ok(path) => path,
@@ -550,6 +567,10 @@ pub fn start_queue_runs(maildrop_dir: &Path, nodes: &[rmail_common::etrn::Node])
             || !nodes.iter().any(|node| node.matches(domain))
         {
             continue;
+        }
+        let _lock = lock_spool(maildrop_dir)?;
+        if !entry.eml_path.exists() {
+            continue; // deleted since it was listed
         }
         entry.control.next_try = None;
         write_control_atomic(json_path, &entry.control)?;
@@ -672,6 +693,10 @@ pub fn dead_letter_cleanup(maildrop_dir: &Path, older_than_secs: i64) -> Result<
         };
         if age >= older_than_secs {
             let dst_eml = dead_dir.join(p.file_name().unwrap());
+            let _lock = lock_spool(maildrop_dir)?;
+            if !p.exists() {
+                continue; // deleted or queued again since it was listed
+            }
             if let Err(e) = move_message_and_control(&p, &dst_eml) {
                 rmail_common::structured_log!("warn", "outbound", "dead_letter_move_failed", { "message": p.file_name().map(|name| name.to_string_lossy().into_owned()), "error": e.to_string() });
                 continue;

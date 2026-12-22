@@ -93,7 +93,12 @@ export type Overview = {
   near_quota: { address: string; used_bytes: number; quota_bytes: number }[];
 };
 export type QueueControl = { attempts?: number; max_attempts?: number; priority?: number; next_try?: number | null; last_error?: string | null };
-export type QueueItem = { name: string; control?: QueueControl | null };
+/** One spooled message; `name` identifies it in an action, `problem` is the last error in plain words. */
+export type QueueItem = { name: string; sender: string | null; recipient: string | null; subject: string | null; size: number; queued_at: number | null; control: QueueControl | null; problem: string | null };
+/** `total` ignores the filter; `next` goes into `before` for the page after this one. */
+export type QueuePage = { entries: QueueItem[]; total: number; next: string | null };
+export type QueueSelection = { names: string[]; complete: boolean };
+export type QueueOutcome = { affected: number; skipped: { name: string; reason: string }[] };
 export type Spool = 'queue' | 'inflight' | 'failed' | 'sent';
 export type DmarcRow = { domain: string; events: number };
 export type FeedbackReport = {

@@ -3534,6 +3534,7 @@ dependencies = [
  "rand 0.8.8",
  "reqwest",
  "rmail_common",
+ "rmail_queue_manager",
  "rustls-pemfile",
  "serde",
  "serde_json",
