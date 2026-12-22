@@ -291,12 +291,29 @@ sudo rmail_ctl service restart
 
 `service paths` reads both files and writes a drop-in for each unit
 (`/etc/systemd/system/rmail_*.service.d/50-rmail-paths.conf`) that names the directories outside
-`/opt/rmail`, following symbolic links (a domain's directory moved to another disk, say). Only
-directories that belong to `rmail` are opened up, in a place that only root can change: the services
-own the mail root and the database, and a compromised one must not get into the rest of the system by
-planting a link or changing a setting there. When only a parent such as `/srv/rmail` is in such a
-place, the parent is opened up. System directories, the backups and what belongs to someone else are
-refused; the command says so, and how to allow it with a drop-in of your own.
+`/opt/rmail`. Only directories that belong to `rmail` are opened up, in a place that only root can
+change; when only a parent such as `/srv/rmail` is in such a place, the parent is opened up. System
+directories, the backups and what belongs to someone else are refused, and the command says why. A
+drop-in of your own with `ReadWritePaths=` allows one all the same.
+
+What a **symbolic link** leads to, or a certificate setting, is only printed: the services own the
+mail root and the settings, and a compromised one must not get into the rest of the system by
+planting a link there. If it is your doing, a domain moved to another disk, say, approve the
+directory by name:
+
+```bash
+sudo rmail_ctl service stop
+sudo mkdir -p /mnt/disk2/example.org
+sudo cp -a /opt/rmail/mail/example.org/. /mnt/disk2/example.org/
+sudo mv /opt/rmail/mail/example.org /opt/rmail/example.org.old      # delete it once all is well
+sudo ln -s /mnt/disk2/example.org /opt/rmail/mail/example.org
+sudo rmail_ctl service paths --allow /mnt/disk2/example.org
+sudo rmail_ctl service restart
+```
+
+Approvals are kept in the drop-ins (`# Allowed:`) for later runs; to take one back, delete that line
+and run `sudo rmail_ctl service paths` again. After an upgrade from a version without this, mail for
+a domain behind a link waits with the senders until you have approved it.
 
 `service paths` leaves other drop-ins alone, removes its own when they are
 no longer needed, and is run by the package at every installation and upgrade. For the console's
@@ -304,8 +321,8 @@ restart button, also change `/opt/rmail/mail/restart-request` in `rmail_restart.
 `rmail_restart.service` (`systemctl edit --full`). `/opt/rmail` itself must continue to exist.
 
 **Certificates** outside the mail root only need to be readable by `rmail`, and not under `/home`
-or `/root`. When rMail itself renews them there, and the directory belongs to `rmail`,
-`service paths` includes it for `rmail_web`.
+or `/root`. When rMail itself is to renew them there, give the directory to `rmail` (`chown`)
+and approve it for `rmail_web`: `sudo rmail_ctl service paths --allow <directory>`.
 
 **GPU models**: a classifier built with the `cuda` or `vulkan` feature needs the GPU's devices, so
 give `rmail_classifier.service` a drop-in with `PrivateDevices=false`. The packaged build uses the
@@ -523,10 +540,11 @@ cannot read, such as `/root`. That is harmless; `/tmp` avoids it.
 
 ## Removing the package
 
-`sudo apt remove rmail` stops the services and leaves everything else. `sudo apt purge rmail` also
-deletes the files in `/etc/rmail` and `/etc/default/rmail` that came with the package. The mail and
-the database under `/opt/rmail` (or where you moved them), the backups in `/var/backups/rmail` and the
-`rmail` user who owns them are kept on purpose, even then; delete them yourself once you are sure.
+`sudo apt remove rmail` stops and disables the services and leaves everything else; installing the
+package again enables the same ones. `sudo apt purge rmail` also deletes the files in `/etc/rmail` and
+`/etc/default/rmail` that came with the package. The mail and the database under `/opt/rmail` (or
+where you moved them), the backups in `/var/backups/rmail` and the `rmail` user who owns them are kept
+on purpose, even then; delete them yourself once you are sure.
 
 ## Listeners, limits and sign-in
 
@@ -1031,14 +1049,14 @@ Restoring:
 The command prints where the previous data is: `<database>.before-restore-<time>` and
 `.before-restore-<time>` inside the mail root for a server, `Maildir.before-restore-<time>` beside the
 new `Maildir` for an account. **Mail that arrived after the backup was made is only there.** Delete it
-once you are sure that you need nothing from it. (Backups of the server leave out its own two, but not
-those of accounts.)
+once you are sure that you need nothing from it. (Backups of the server leave out the first two, but not
+those beside an account.)
 
 ### After a restore that was killed
 
 A restore that was killed, or cut short by a power failure, can leave more. The names are the same
-beside the database, in the mail root (where they start with the dot) and beside an account's
-`Maildir`:
+beside the database, the configuration and the certificates, in the mail root (where they start with
+the dot) and beside an account's `Maildir`:
 
 - `….restoring-…` is an unpacked part of the backup. Nothing uses it, and it can be deleted.
 - `….before-restore-<time>` is previous data whose replacement is complete, as above.
@@ -1233,7 +1251,7 @@ The services run sandboxed and can only write under their mail root, so certific
 (for example a leftover certbot path under `/etc/letsencrypt`), issuing installs into `<mail_root>/tls`
 instead and points both settings there; the old certificate keeps serving until the services are
 restarted once. To keep a custom directory, give it to the `rmail` user (`chown`) and run
-`sudo rmail_ctl service paths`, which lets `rmail_web` write there. The directory is checked before the CA is
+`sudo rmail_ctl service paths --allow <directory>`, which lets `rmail_web` write there. The directory is checked before the CA is
 asked for a certificate, so a failure never wastes an issuance.
 
 `rmail_web` checks hourly and renews when the CA's ACME Renewal Information (RFC 9773) window opens,

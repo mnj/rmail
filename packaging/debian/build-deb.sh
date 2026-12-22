@@ -116,10 +116,15 @@ fi
 if ! id -u rmail >/dev/null 2>&1; then
   adduser --system --ingroup rmail --home /opt/rmail --no-create-home --disabled-login rmail
 fi
-mkdir -p /opt/rmail/mail /opt/rmail/config /etc/rmail
-chown -R rmail:rmail /opt/rmail
+mkdir -p /opt/rmail /etc/rmail
+# The services own what is in /opt/rmail and could put a link anywhere there:
+# root changes the links themselves, never what they lead to, and leaves the
+# rest to a process without root's rights.
+chown -R -h -P rmail:rmail /opt/rmail
 # The database holds password hashes, DKIM keys and relay passwords.
-chmod 0700 /opt/rmail/config
+setpriv --reuid=rmail --regid=rmail --init-groups sh -c \
+  'cd / && mkdir -p /opt/rmail/mail /opt/rmail/config && chmod 0700 /opt/rmail/config' </dev/null ||
+  echo "rmail: could not prepare /opt/rmail/mail and /opt/rmail/config; are they links?" >&2
 # Nightly backups (rmail_backup.timer, off until enabled) go here.
 mkdir -p /var/backups/rmail
 chown rmail:rmail /var/backups/rmail
@@ -130,6 +135,15 @@ if [ "$1" = "configure" ]; then
   /usr/bin/rmail_ctl service paths || echo "rmail: could not check where the data is; if it is outside /opt/rmail, see \"Where the services may write\" in the deployment guide" >&2
 fi
 systemctl daemon-reload || true
+# Installed again after a removal, which noted what was enabled.
+if [ "$1" = "configure" ] && [ -f /var/lib/rmail.enabled-units ]; then
+  for unit in rmail_smtpd.service rmail_imapd.service rmail_web.service rmail_webmail.service rmail_outbound.service rmail_classifier.service rmail_restart.path rmail_backup.timer; do
+    if grep -qx "$unit" /var/lib/rmail.enabled-units; then
+      systemctl enable "$unit" >/dev/null 2>&1 || true
+    fi
+  done
+  rm -f /var/lib/rmail.enabled-units
+fi
 if [ "$1" = "configure" ] && [ -z "${2:-}" ]; then
   # Lets the admin console restart services after settings changes.
   systemctl enable --now rmail_restart.path >/dev/null 2>&1 || true
@@ -188,6 +202,14 @@ set -e
 # An upgrade keeps mail flowing; postinst restarts the services afterwards.
 if [ "$1" = "remove" ]; then
   systemctl stop rmail_restart.path rmail_backup.timer rmail_classifier.service rmail_outbound.service rmail_webmail.service rmail_web.service rmail_imapd.service rmail_smtpd.service >/dev/null 2>&1 || true
+  # No links to units that are gone; postinst enables the same ones again.
+  : > /var/lib/rmail.enabled-units
+  for unit in rmail_smtpd.service rmail_imapd.service rmail_web.service rmail_webmail.service rmail_outbound.service rmail_classifier.service rmail_restart.path rmail_backup.timer; do
+    if systemctl is-enabled --quiet "$unit" 2>/dev/null; then
+      echo "$unit" >> /var/lib/rmail.enabled-units
+      systemctl disable "$unit" >/dev/null 2>&1 || true
+    fi
+  done
 fi
 EOF
 chmod 0755 "${PKG_ROOT}/DEBIAN/prerm"
@@ -205,6 +227,7 @@ if [ "$1" = "purge" ]; then
   done
   rm -f /etc/systemd/system/multi-user.target.wants/rmail_restart.path
   rm -f /etc/systemd/system/timers.target.wants/rmail_backup.timer
+  rm -f /var/lib/rmail.enabled-units
   # /opt/rmail (mail, database, keys), /var/backups/rmail and the user who
   # owns them stay: removing a package should not delete anyone's mail.
 fi

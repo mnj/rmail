@@ -548,6 +548,11 @@ enum ServiceAction {
     /// the database out of /opt/rmail, and once when upgrading such a server
     /// (the package does it)
     Paths {
+        /// Also a directory that a link in the mail root or a certificate
+        /// setting leads to. These are not opened up by themselves, because
+        /// the services can change them; the approval is remembered
+        #[arg(long, value_name = "DIRECTORY")]
+        allow: Vec<PathBuf>,
         /// Print the certificate directories outside the mail root that
         /// renewals write to, instead
         #[arg(long, hide = true)]
@@ -714,7 +719,10 @@ impl Commands {
     fn data(&self) -> Result<Option<Data>> {
         let config = match self {
             Commands::Service {
-                action: ServiceAction::Paths { certificates: true },
+                action:
+                    ServiceAction::Paths {
+                        certificates: true, ..
+                    },
             } => &None,
             Commands::Hash { .. } | Commands::Service { .. } => return Ok(None),
             Commands::InitDb {
@@ -1108,7 +1116,9 @@ async fn run(command: Commands, import: Option<String>) -> Result<()> {
             ServiceAction::Reload(opts) => reload_services(opts)?,
             ServiceAction::Status(opts) => run_service_action("status", opts)?,
             ServiceAction::ApplyRequest { file } => apply_restart_request(&file)?,
-            ServiceAction::Paths { certificates: true } => {
+            ServiceAction::Paths {
+                certificates: true, ..
+            } => {
                 let db_path = StoragePaths::read(&default_config_path())?.db_path;
                 use std::io::Write;
                 use std::os::unix::ffi::OsStrExt;
@@ -1119,7 +1129,7 @@ async fn run(command: Commands, import: Option<String>) -> Result<()> {
                     out.write_all(b"\0")?;
                 }
             }
-            ServiceAction::Paths { .. } => allow_data_paths()?,
+            ServiceAction::Paths { allow, .. } => allow_data_paths(&allow)?,
         },
         Commands::Transport { action, config } => {
             let cfg_path = config.unwrap_or_else(default_config_path);
@@ -2266,7 +2276,7 @@ fn not_running(units: &[&str], active: impl Fn(&str) -> bool) -> Option<String> 
     ))
 }
 
-fn allow_data_paths() -> Result<()> {
+fn allow_data_paths(allow: &[PathBuf]) -> Result<()> {
     // The services' configuration, which is not always this process's.
     let environment = std::fs::read_to_string("/etc/default/rmail").unwrap_or_default();
     let config = unit_paths::environment_value(&environment, "RMAIL_CONFIG")
@@ -2313,14 +2323,15 @@ fn allow_data_paths() -> Result<()> {
     let outcome = unit_paths::apply(
         Path::new("/etc/systemd/system"),
         RMAIL_SYSTEMD_UNITS,
-        &unit_paths::data_directories(&mail_roots, db_path),
+        &unit_paths::Data::of(&mail_roots, db_path),
         &certificates,
+        allow,
         &rules,
     )?;
     if outcome.changed {
         let _ = Command::new("systemctl").arg("daemon-reload").status();
         println!("Restart the services to apply this: sudo rmail_ctl service restart");
-    } else if outcome.refused.is_empty() {
+    } else if outcome.closed.is_empty() {
         println!("The services can write where the data is; nothing to change");
     }
     Ok(())

@@ -345,23 +345,49 @@ mod hidden {
 
         #[test]
         fn a_signal_at_the_prompt_restores_the_terminal() {
-            use std::os::unix::process::ExitStatusExt;
+            use std::os::unix::process::{CommandExt, ExitStatusExt};
+            use std::time::{Duration, Instant};
             for signal in [libc::SIGTERM, libc::SIGHUP] {
                 let (_master, terminal) = pseudo_terminal();
-                let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+                command
                     .args(["--exact", "terminal::hidden::tests::prompt_child"])
                     .env(CHILD, "1")
                     .stdin(terminal.try_clone().unwrap())
                     .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .spawn()
-                    .unwrap();
+                    .stderr(std::process::Stdio::null());
+                // An ignored signal is inherited, as from nohup, and would
+                // never end the child.
+                // SAFETY: signal() may be called between fork and exec.
+                unsafe {
+                    command.pre_exec(|| {
+                        libc::signal(libc::SIGTERM, libc::SIG_DFL);
+                        libc::signal(libc::SIGHUP, libc::SIG_DFL);
+                        Ok(())
+                    });
+                }
+                let mut child = command.spawn().unwrap();
+                let deadline = Instant::now() + Duration::from_secs(60);
+                let wait_a_little = |child: &mut std::process::Child, what: &str| {
+                    if Instant::now() > deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        panic!("{what} within a minute");
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                };
                 while echoes(&terminal) {
                     assert!(child.try_wait().unwrap().is_none(), "never asked");
-                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    wait_a_little(&mut child, "did not ask");
                 }
                 assert_eq!(unsafe { libc::kill(child.id() as i32, signal) }, 0);
-                assert_eq!(child.wait().unwrap().signal(), Some(signal));
+                let status = loop {
+                    match child.try_wait().unwrap() {
+                        Some(status) => break status,
+                        None => wait_a_little(&mut child, "did not end"),
+                    }
+                };
+                assert_eq!(status.signal(), Some(signal));
                 assert!(echoes(&terminal), "the echo is back on after {signal}");
             }
         }

@@ -6,8 +6,14 @@
 //! each unit, without which every service stops with "Read-only file
 //! system". The package runs this at each installation, so a server set up
 //! before the units were sandboxed keeps working.
+//!
+//! It runs as root, while the mail root with the links in it and the database
+//! with the certificate settings are the services' to change. So only the
+//! directories the configuration file names are opened up without asking; what
+//! a link or a setting leads to has to be approved by name.
 
 use anyhow::{Context, Result};
+use rmail_common::terminal::printable;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -19,6 +25,8 @@ const WORKING_DIRECTORY: &str = "/opt/rmail";
 const BACKUP_UNIT: &str = "rmail_backup.service";
 const CERTIFICATE_UNIT: &str = "rmail_web.service";
 const DROP_IN: &str = "50-rmail-paths.conf";
+/// Starts a line of the drop-in that keeps an approval for later runs.
+const ALLOWED: &str = "# Allowed: ";
 /// The first line of a drop-in made here. One without it is someone else's.
 const MARK: &str = "# Written by `rmail_ctl service paths`; run it again after moving the data.";
 
@@ -30,9 +38,17 @@ pub fn environment_value(file: &str, name: &str) -> Option<String> {
         .rfind(|value| !value.is_empty())
 }
 
+/// `path` as it is written, without superfluous slashes.
+fn absolute(path: &Path) -> PathBuf {
+    Path::new(WORKING_DIRECTORY)
+        .join(path)
+        .components()
+        .collect()
+}
+
 /// `path` with symbolic links resolved, as far as it exists.
 fn resolved(path: &Path) -> PathBuf {
-    let path = Path::new(WORKING_DIRECTORY).join(path);
+    let path = absolute(path);
     for existing in path.ancestors() {
         if let Ok(real) = existing.canonicalize() {
             return match path.strip_prefix(existing) {
@@ -44,21 +60,34 @@ fn resolved(path: &Path) -> PathBuf {
     path
 }
 
-/// The directories to be made writable for data in `mail_roots` and `db_path`.
-pub fn data_directories(mail_roots: &[PathBuf], db_path: &Path) -> Vec<PathBuf> {
-    let mut directories: Vec<PathBuf> = mail_roots.to_vec();
-    // SQLite creates files beside the database.
-    directories.extend(db_path.parent().map(Path::to_path_buf));
-    for mail_root in mail_roots {
-        // A domain, say, moved to another disk and linked to.
-        let entries = std::fs::read_dir(Path::new(WORKING_DIRECTORY).join(mail_root));
-        for entry in entries.into_iter().flatten().flatten() {
-            if entry.file_type().is_ok_and(|kind| kind.is_symlink()) && entry.path().is_dir() {
-                directories.push(entry.path());
+/// Where the configuration file puts data, and what links in it lead to.
+pub struct Data {
+    named: Vec<PathBuf>,
+    links: Vec<PathBuf>,
+}
+
+impl Data {
+    pub fn of(mail_roots: &[PathBuf], db_path: &Path) -> Self {
+        let mut named = mail_roots.to_vec();
+        // SQLite creates files beside the database.
+        named.extend(db_path.parent().map(Path::to_path_buf));
+        let mut links = Vec::new();
+        for mail_root in mail_roots {
+            // A domain, say, moved to another disk and linked to.
+            let entries = std::fs::read_dir(absolute(mail_root));
+            for entry in entries.into_iter().flatten().flatten() {
+                if entry.file_type().is_ok_and(|kind| kind.is_symlink()) && entry.path().is_dir() {
+                    links.push(entry.path());
+                }
             }
         }
+        // The two files often name the same mail root.
+        for list in [&mut named, &mut links] {
+            list.sort();
+            list.dedup();
+        }
+        Self { named, links }
     }
-    directories
 }
 
 /// Those of `directories` that are not writable in the units as packaged,
@@ -126,12 +155,7 @@ pub fn owner(path: &Path) -> std::io::Result<Owner> {
     })
 }
 
-/// What decides whether a directory may be opened up.
-///
-/// The services can change where most of it is said to be: they own the mail
-/// root with the links in it, and the database with the certificate settings.
-/// This runs as root at the next upgrade, so without rules a compromised
-/// service could have its own sandbox opened, say by a link to `/etc`.
+/// What decides whether a directory may be opened up, whoever asks for it.
 pub struct Rules {
     /// The services' user and group.
     pub uid: u32,
@@ -145,13 +169,15 @@ pub struct Rules {
 
 impl Rules {
     /// The directory to open up for `path`, whose links are resolved, or why
-    /// there is none.
+    /// there is none. An `approved` one was such a directory before, and is
+    /// taken as well when nothing or an empty mount point is there, as while
+    /// its disk is not mounted.
     ///
     /// It is the first one on the way that not only root controls, and it has
     /// to be the services' own. What is above it cannot be changed by them,
     /// so neither can what the name stands for when systemd reads it, whereas
     /// something further down could be swapped for a link by then.
-    fn grant(&self, path: &Path) -> std::result::Result<PathBuf, String> {
+    fn grant(&self, path: &Path, approved: bool) -> std::result::Result<PathBuf, String> {
         let text = path.to_str().unwrap_or("\n");
         // systemd takes a backslash there literally, so there is no escaping.
         if text.contains(|c: char| c.is_control() || matches!(c, '"' | '\\')) {
@@ -160,7 +186,12 @@ impl Rules {
         let mut ways: Vec<&Path> = path.ancestors().collect();
         ways.reverse();
         for dir in ways {
-            let owner = (self.owner)(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
+            let owner = match (self.owner)(dir) {
+                Err(error) if approved && error.kind() == std::io::ErrorKind::NotFound => {
+                    return self.not_reserved(path).map(|()| path.to_path_buf());
+                }
+                owner => owner.map_err(|error| format!("{}: {error}", dir.display()))?,
+            };
             let shared =
                 owner.mode & 0o002 != 0 || (owner.mode & 0o020 != 0 && owner.gid == self.gid);
             if owner.uid == 0 && !shared {
@@ -176,6 +207,9 @@ impl Rules {
                 });
             }
             return self.not_reserved(dir).map(|()| dir.to_path_buf());
+        }
+        if approved {
+            return self.not_reserved(path).map(|()| path.to_path_buf());
         }
         Err("it belongs to root, not to the services' user".into())
     }
@@ -198,26 +232,66 @@ impl Rules {
         Ok(())
     }
 
-    /// The directories to open up for `wanted`, and those refused, with why.
-    fn sort(
-        &self,
-        wanted: &[PathBuf],
-        packaged: &[PathBuf],
-    ) -> (Vec<PathBuf>, Vec<(PathBuf, String)>) {
-        let (mut granted, mut refused) = (Vec::new(), Vec::new());
-        let wanted: BTreeSet<PathBuf> = wanted.iter().map(|dir| resolved(dir)).collect();
-        // Each on its own: a refused one must not take those inside with it.
-        for path in wanted {
-            if packaged.iter().any(|top| path.starts_with(top)) {
-                continue;
-            }
-            match self.grant(&path) {
+    /// What to open up in one unit, and what is left closed, with why.
+    fn sort(&self, asked: &Asked, packaged: &[PathBuf]) -> (Vec<PathBuf>, Vec<(PathBuf, String)>) {
+        let (mut granted, mut closed) = (Vec::new(), Vec::new());
+        for path in &asked.allowed {
+            match self.grant(path, true) {
                 Ok(dir) => granted.push(dir),
-                Err(why) => refused.push((path, why)),
+                Err(why) => closed.push((path.clone(), why)),
             }
         }
-        (outside(&granted, packaged), refused)
+        // Each on its own: a refused one must not take those inside with it.
+        for (path, direct) in asked
+            .named
+            .iter()
+            .map(|path| (path, true))
+            .chain(asked.found.iter().map(|path| (path, false)))
+        {
+            let real = resolved(path);
+            let inside = |tops: &[PathBuf]| tops.iter().any(|top| real.starts_with(top));
+            if inside(packaged) || inside(&granted) {
+                continue;
+            }
+            let direct = direct && real == absolute(path);
+            match self.grant(&real, false) {
+                Ok(dir) if direct => granted.push(dir),
+                Ok(_) => closed.push((
+                    path.clone(),
+                    format!(
+                        "it leads to {real:?}, and a compromised service could have made it do \
+                         so; if it is your doing: sudo rmail_ctl service paths --allow {}",
+                        quoted(&real)
+                    ),
+                )),
+                Err(why) => closed.push((path.clone(), format!("{real:?}: {why}"))),
+            }
+        }
+        (outside(&granted, packaged), closed)
     }
+}
+
+/// What the data of one unit asks for.
+#[derive(Clone, Default)]
+struct Asked {
+    /// Directories the configuration file names.
+    named: Vec<PathBuf>,
+    /// Those that links in the mail root and settings lead to.
+    found: Vec<PathBuf>,
+    /// Those the administrator approved.
+    allowed: BTreeSet<PathBuf>,
+}
+
+/// `path` as a word for a shell.
+fn quoted(path: &Path) -> String {
+    let text = path.display().to_string();
+    if text
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || "/._-".contains(c))
+    {
+        return text;
+    }
+    format!("'{}'", text.replace('\'', "'\\''"))
 }
 
 /// `path` as a word of `ReadWritePaths=`. The `-` lets the unit start while
@@ -250,57 +324,47 @@ fn allowed_by_admin(units: &Path, unit: &str, path: &Path) -> bool {
 #[derive(Debug, PartialEq)]
 pub struct Outcome {
     pub changed: bool,
-    /// The directories it did not open up although data is said to be there.
-    pub refused: Vec<PathBuf>,
+    /// What it did not open up although data is said to be there.
+    pub closed: Vec<PathBuf>,
 }
 
 /// Bring the drop-ins under `units` (`/etc/systemd/system`) in line with where
 /// the data is, as far as `rules` allow. `certificates` are directories only
-/// the console writes to, when it renews. Prints what it does.
+/// the console writes to, when it renews. `allow` is what the administrator
+/// approves now, in addition to earlier approvals. Prints what it does.
 pub fn apply(
     units: &Path,
     services: &[&str],
-    data: &[PathBuf],
+    data: &Data,
     certificates: &[PathBuf],
+    allow: &[PathBuf],
     rules: &Rules,
 ) -> Result<Outcome> {
     let packaged: Vec<PathBuf> = PACKAGED.iter().map(|dir| resolved(dir.as_ref())).collect();
-    let mut changed = false;
-    let all: Vec<&str> = services.iter().copied().chain([BACKUP_UNIT]).collect();
-    let (data, refused_data) = rules.sort(data, &packaged);
-    let (certificates, refused_certificates) = rules.sort(certificates, &packaged);
-    let mut refused = Vec::new();
-    for (list, concerned) in [
-        (refused_data, all.as_slice()),
-        (refused_certificates, &[CERTIFICATE_UNIT][..]),
-    ] {
-        for (path, why) in list {
-            let missing: Vec<&str> = concerned
-                .iter()
-                .copied()
-                .filter(|unit| !allowed_by_admin(units, unit, &path))
-                .collect();
-            if missing.is_empty() {
-                continue;
-            }
-            // Quoted, as the services can choose the name.
-            eprintln!(
-                "Not opened up for the services: {path:?} ({why}). If you did not put rMail's \
-                 data there, someone may have tampered with the mail root or the settings. If \
-                 you did, allow it with \"[Service]\" and \"ReadWritePaths=<directory>\" in: \
-                 sudo systemctl edit {}",
-                missing.join(" ")
+    let leads_to = |found: &[PathBuf], dir: &Path| found.iter().any(|p| resolved(p) == dir);
+    let mut approved = Vec::new();
+    for dir in allow {
+        let real = resolved(dir);
+        if !dir.is_absolute() || real != absolute(dir) {
+            anyhow::bail!("{dir:?} is not where the data is but leads to {real:?}; name that");
+        }
+        match rules.grant(dir, false) {
+            Ok(top) => approved.push((dir, top)),
+            Err(why) => anyhow::bail!("{dir:?} cannot be opened up: {why}"),
+        }
+        if ![&data.named, &data.links, certificates]
+            .iter()
+            .any(|found| leads_to(found, dir))
+        {
+            anyhow::bail!(
+                "no link in the mail root and no certificate setting leads to {dir:?}; \
+                 nothing was changed"
             );
-            refused.push(path);
         }
     }
-    for unit in all {
-        let mut wanted = data.to_vec();
-        if unit == CERTIFICATE_UNIT {
-            wanted.extend_from_slice(&certificates);
-        }
-        let mut wanted = outside(&wanted, &packaged);
-        wanted.retain(|path| !allowed_by_admin(units, unit, path));
+    let mut changed = false;
+    let mut closed: Vec<(PathBuf, String, Vec<&str>)> = Vec::new();
+    for unit in services.iter().copied().chain([BACKUP_UNIT]) {
         let directory = units.join(format!("{unit}.d"));
         let file = directory.join(DROP_IN);
         let current = match std::fs::read_to_string(&file) {
@@ -310,11 +374,43 @@ pub fn apply(
                 return Err(error).with_context(|| format!("reading {}", file.display()));
             }
         };
+        let ours = current.as_ref().is_none_or(|text| text.starts_with(MARK));
+        let mut asked = Asked {
+            named: data.named.clone(),
+            found: data.links.clone(),
+            allowed: current
+                .iter()
+                .filter(|_| ours)
+                .flat_map(|text| text.lines())
+                .filter_map(|line| line.strip_prefix(ALLOWED))
+                .map(PathBuf::from)
+                .collect(),
+        };
+        if unit == CERTIFICATE_UNIT {
+            asked.found.extend_from_slice(certificates);
+        }
+        for (dir, top) in &approved {
+            // A certificate directory is for one unit only.
+            if leads_to(&asked.named, dir) || leads_to(&asked.found, dir) {
+                asked.allowed.insert(top.clone());
+            }
+        }
+        let (mut wanted, not_opened) = rules.sort(&asked, &packaged);
+        for (path, why) in not_opened {
+            if allowed_by_admin(units, unit, &resolved(&path)) {
+                continue;
+            }
+            match closed.iter_mut().find(|(other, ..)| *other == path) {
+                Some((.., units)) => units.push(unit),
+                None => closed.push((path, why, vec![unit])),
+            }
+        }
+        wanted.retain(|path| !allowed_by_admin(units, unit, path));
         let names = || {
             let names: Vec<String> = wanted.iter().map(|p| p.display().to_string()).collect();
             names.join(", ")
         };
-        if current.as_ref().is_some_and(|text| !text.starts_with(MARK)) {
+        if !ours {
             if !wanted.is_empty() {
                 println!(
                     "{} is not this program's and stays as it is; {unit} also has to write to {}",
@@ -337,8 +433,12 @@ pub fn apply(
             }
             continue;
         }
+        let mut text = format!("{MARK}\n");
+        for dir in &asked.allowed {
+            text.push_str(&format!("{ALLOWED}{}\n", dir.display()));
+        }
         let words: Vec<String> = wanted.iter().map(|p| word(p)).collect();
-        let text = format!("{MARK}\n[Service]\nReadWritePaths={}\n", words.join(" "));
+        text.push_str(&format!("[Service]\nReadWritePaths={}\n", words.join(" ")));
         if current.as_ref() == Some(&text) {
             continue;
         }
@@ -346,7 +446,25 @@ pub fn apply(
         println!("{unit}: may write to {} ({})", names(), file.display());
         changed = true;
     }
-    Ok(Outcome { changed, refused })
+    for (path, why, units) in &closed {
+        let who = match units.len() > services.len() {
+            true => "The services".to_string(),
+            false => units.join(", "),
+        };
+        // Quoted, as the services can choose the name.
+        eprintln!("{who} may not write to {path:?}: {}", printable(why));
+    }
+    if !closed.is_empty() {
+        eprintln!(
+            "What you did not put there may be a sign of tampering. To allow a directory in \
+             spite of this, add \"[Service]\" and \"ReadWritePaths=<directory>\" with: \
+             sudo systemctl edit <unit>"
+        );
+    }
+    Ok(Outcome {
+        changed,
+        closed: closed.into_iter().map(|(path, ..)| path).collect(),
+    })
 }
 
 fn write(directory: &Path, file: &Path, text: &str) -> std::io::Result<()> {
@@ -412,7 +530,7 @@ mod tests {
 
     #[test]
     fn only_the_services_own_directories_are_opened_up() {
-        let grant = |path: &str| rules().grant(Path::new(path));
+        let grant = |path: &str| rules().grant(Path::new(path), false);
         for own in ["/srv/mail", "/disk"] {
             assert_eq!(grant(own).unwrap(), Path::new(own));
         }
@@ -478,26 +596,152 @@ mod tests {
         }
     }
 
+    /// The configuration names these; nothing links anywhere.
+    fn named(directories: &[&str]) -> Data {
+        Data {
+            named: directories.iter().map(PathBuf::from).collect(),
+            links: Vec::new(),
+        }
+    }
+
     #[test]
-    fn a_link_the_services_planted_opens_nothing() {
+    fn a_link_opens_nothing_until_its_target_is_approved_by_name() {
         let units = tempfile::tempdir().unwrap();
         let td = tempfile::tempdir().unwrap();
         let root = td.path().canonicalize().unwrap();
-        for (name, target) in [("x", "/etc"), ("y", "/usr"), ("z", "/")] {
+        // `resolved` leaves what does not exist, such as these, as it is.
+        let links = [("a", "/etc"), ("b", "/usr/lib"), ("c", "/")];
+        for (name, target) in links {
             std::os::unix::fs::symlink(target, root.join(name)).unwrap();
         }
-        let mut data = data_directories(std::slice::from_ref(&root), &root.join("rmail.db"));
-        assert_eq!(data.len(), 5);
-        // The mail root itself would be allowed.
-        data.retain(|dir| *dir != root);
-        data.push("/srv/mail".into());
-        let outcome = apply(units.path(), SERVICES, &data, &["/etc".into()], &rules()).unwrap();
-        assert!(outcome.changed);
-        assert!(outcome.refused.contains(&"/etc".into()), "{outcome:?}");
-        for unit in ["rmail_smtpd.service", "rmail_web.service", BACKUP_UNIT] {
-            let text = drop_in(units.path(), unit).unwrap();
-            assert!(text.ends_with("ReadWritePaths=\"-/srv/mail\"\n"), "{text}");
+        let paths =
+            |names: &[&str]| -> Vec<PathBuf> { names.iter().map(|n| root.join(n)).collect() };
+        let data = Data {
+            named: vec!["/nowhere/mail".into()],
+            links: paths(&["a", "b", "c", "disk"]),
+        };
+        std::os::unix::fs::symlink("/disk/example.org", root.join("disk")).unwrap();
+        let run = |allow: &[&str]| {
+            let allow: Vec<PathBuf> = allow.iter().map(PathBuf::from).collect();
+            apply(units.path(), SERVICES, &data, &[], &allow, &rules())
+        };
+        let text = || drop_in(units.path(), "rmail_smtpd.service").unwrap();
+        let outcome = run(&[]).unwrap();
+        assert!(
+            outcome.closed.starts_with(&paths(&["a", "b", "c"])),
+            "{outcome:?}"
+        );
+        assert!(
+            text().ends_with("ReadWritePaths=\"-/nowhere/mail\"\n"),
+            "{}",
+            text()
+        );
+        // What is not said to hold data, or is not the services', is refused
+        // however it is asked for.
+        for bad in [
+            "/etc",
+            "/srv/mail",
+            "/usr/lib",
+            "relative",
+            "/var/backups/rmail",
+        ] {
+            assert!(run(&[bad]).is_err(), "{bad}");
         }
+        assert!(run(&[root.join("a").to_str().unwrap()]).is_err());
+        assert!(!text().contains("/etc"));
+    }
+
+    #[test]
+    fn an_approval_lasts_and_covers_nothing_else() {
+        let units = tempfile::tempdir().unwrap();
+        let found = |links: &[&str]| Data {
+            named: vec!["/nowhere/mail".into()],
+            links: links.iter().map(PathBuf::from).collect(),
+        };
+        let data = found(&["/disk/example.org"]);
+        let run = |data: &Data, certificates: &[PathBuf], allow: &[PathBuf]| {
+            apply(units.path(), SERVICES, data, certificates, allow, &rules()).unwrap()
+        };
+        let certificates = ["/srv/mail".into()];
+        let outcome = run(&data, &certificates, &[]);
+        assert_eq!(
+            outcome.closed,
+            [PathBuf::from("/disk/example.org"), "/srv/mail".into()]
+        );
+        let allow = ["/disk/example.org".into(), "/srv/mail".into()];
+        assert_eq!(
+            run(&data, &certificates, &allow).closed,
+            Vec::<PathBuf>::new()
+        );
+        let smtpd = drop_in(units.path(), "rmail_smtpd.service").unwrap();
+        let web = drop_in(units.path(), "rmail_web.service").unwrap();
+        assert!(
+            smtpd.ends_with("=\"-/disk\" \"-/nowhere/mail\"\n"),
+            "{smtpd}"
+        );
+        assert!(
+            web.contains("\"-/srv/mail\""),
+            "the certificates are its alone: {web}"
+        );
+
+        // The next upgrade, with a link planted since.
+        let outcome = run(
+            &found(&["/disk/example.org", "/srv/rmail"]),
+            &certificates,
+            &[],
+        );
+        assert_eq!(
+            outcome,
+            Outcome {
+                changed: false,
+                closed: vec!["/srv/rmail".into()]
+            }
+        );
+        // And one while the disk is not mounted.
+        let unmounted = Rules {
+            owner: |path| match path.starts_with("/disk") {
+                true => owner(Path::new("/")),
+                false => fake_owner(path),
+            },
+            ..rules()
+        };
+        let outcome = apply(
+            units.path(),
+            SERVICES,
+            &found(&[]),
+            &certificates,
+            &[],
+            &unmounted,
+        );
+        assert!(!outcome.unwrap().changed);
+    }
+
+    #[test]
+    fn a_name_that_cannot_be_written_closes_only_itself() {
+        let units = tempfile::tempdir().unwrap();
+        let data = Data {
+            named: vec!["/nowhere/mail".into()],
+            links: ["/disk/a\"b", "/disk/a\\b", "/disk/a\n/etc"]
+                .map(PathBuf::from)
+                .to_vec(),
+        };
+        let certificates = ["/srv/rmail/a\n/etc".into()];
+        let outcome = apply(units.path(), SERVICES, &data, &certificates, &[], &rules()).unwrap();
+        assert!(outcome.changed);
+        assert_eq!(outcome.closed.len(), 4);
+        for unit in SERVICES {
+            let text = drop_in(units.path(), unit).unwrap();
+            assert!(
+                text.ends_with("[Service]\nReadWritePaths=\"-/nowhere/mail\"\n"),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn commands_to_copy_are_quoted() {
+        assert_eq!(quoted(Path::new("/srv/a-b_c.d")), "/srv/a-b_c.d");
+        assert_eq!(quoted(Path::new("/srv/$(x) 'y")), "'/srv/$(x) '\\''y'");
     }
 
     #[test]
@@ -518,31 +762,35 @@ mod tests {
     #[test]
     fn data_where_the_package_puts_it_takes_no_drop_in() {
         let units = tempfile::tempdir().unwrap();
-        let data = [
+        let data = named(&[
             "/opt/rmail/mail",
             "/opt/rmail/config",
             "/var/lib/rmail",
             "mail",
-        ];
-        let data = data.map(PathBuf::from);
-        let outcome = apply(units.path(), SERVICES, &data, &[], &rules()).unwrap();
-        assert!(
-            !outcome.changed && outcome.refused.is_empty(),
-            "{outcome:?}"
-        );
+        ]);
+        let outcome = apply(units.path(), SERVICES, &data, &[], &[], &rules()).unwrap();
+        assert!(!outcome.changed && outcome.closed.is_empty(), "{outcome:?}");
         assert_eq!(std::fs::read_dir(units.path()).unwrap().count(), 0);
     }
 
     #[test]
     fn data_elsewhere_is_made_writable_for_every_unit_and_no_longer_once_moved_back() {
         let units = tempfile::tempdir().unwrap();
-        let data = data_directories(
+        let data = Data::of(
             &["/nowhere/mail".into(), "/opt/rmail/mail".into()],
             Path::new("/nowhere/mail/db/rmail.db"),
         );
         let certificates = ["/nowhere/tls 100%".into()];
-        let run = |data: &[PathBuf], certificates: &[PathBuf]| {
-            apply(units.path(), SERVICES, data, certificates, &rules()).unwrap()
+        let run = |data: &Data, certificates: &[PathBuf]| {
+            apply(
+                units.path(),
+                SERVICES,
+                data,
+                certificates,
+                certificates,
+                &rules(),
+            )
+            .unwrap()
         };
         assert!(run(&data, &certificates).changed);
         for unit in ["rmail_smtpd.service", BACKUP_UNIT] {
@@ -559,8 +807,11 @@ mod tests {
         );
         assert!(!run(&data, &certificates).changed);
 
-        assert!(run(&["/opt/rmail/mail".into()], &[]).changed);
-        assert_eq!(std::fs::read_dir(units.path()).unwrap().count(), 0);
+        assert!(run(&named(&["/opt/rmail/mail"]), &[]).changed);
+        assert_eq!(drop_in(units.path(), "rmail_smtpd.service"), None);
+        // An approval stays until the administrator takes it back.
+        let web = drop_in(units.path(), "rmail_web.service").unwrap();
+        assert!(web.ends_with("=\"-/nowhere/tls 100%%\"\n"), "{web}");
     }
 
     #[test]
@@ -578,9 +829,9 @@ mod tests {
         )
         .unwrap();
         std::fs::write(web.join(DROP_IN), "[Service]\nNice=5\n").unwrap();
-        let data = ["/nowhere/mail".into(), "/nowhere/roots".into()];
-        let outcome = apply(units.path(), SERVICES, &data, &[], &rules()).unwrap();
-        assert_eq!(outcome.refused, [PathBuf::from("/nowhere/roots")]);
+        let data = named(&["/nowhere/mail", "/nowhere/roots"]);
+        let outcome = apply(units.path(), SERVICES, &data, &[], &[], &rules()).unwrap();
+        assert_eq!(outcome.closed, [PathBuf::from("/nowhere/roots")]);
         assert_eq!(drop_in(units.path(), "rmail_smtpd.service"), None);
         assert_eq!(
             drop_in(units.path(), "rmail_web.service").unwrap(),
@@ -589,7 +840,7 @@ mod tests {
     }
 
     #[test]
-    fn links_are_followed_to_where_the_data_is() {
+    fn links_in_the_mail_root_are_found_and_resolved() {
         let td = tempfile::tempdir().unwrap();
         let real = td.path().canonicalize().unwrap();
         let (root, disk) = (real.join("mail"), real.join("disk"));
@@ -597,9 +848,16 @@ mod tests {
         std::fs::create_dir(&disk).unwrap();
         std::os::unix::fs::symlink(&disk, root.join("example.com")).unwrap();
         std::os::unix::fs::symlink(&root, real.join("link")).unwrap();
-        let data = data_directories(&[real.join("link")], &real.join("link/new/rmail.db"));
-        assert_eq!(outside(&data, &[]), [disk.clone(), root.clone()]);
-        assert_eq!(outside(&data, &[root]), [disk]);
+        let link = real.join("link");
+        let data = Data::of(&[link.clone(), link.clone()], &link.join("new/rmail.db"));
+        assert_eq!(data.links, [real.join("link/example.com")]);
+        assert_eq!(resolved(&data.links[0]), disk);
+        // The configuration's own directories count as links as well.
+        assert_eq!(data.named.len(), 2);
+        for dir in &data.named {
+            assert!(resolved(dir).starts_with(&root) && resolved(dir) != absolute(dir));
+        }
+        assert_eq!(absolute(Path::new("/srv//mail/")), Path::new("/srv/mail"));
     }
 
     #[test]

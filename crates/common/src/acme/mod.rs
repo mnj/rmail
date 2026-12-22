@@ -1003,7 +1003,7 @@ fn write_temporary(path: &Path, contents: &[u8], private: bool) -> Result<PathBu
             // mail root, so a certificate directory elsewhere (such as /etc/letsencrypt) is refused.
             Some(30) | Some(13) => format!(
                 "; the rMail services may only write under their mail root. Unset global.tls_cert and global.tls_key to \
-                 keep certificates in <mail_root>/tls, or give {} to the rmail user (chown) and run: sudo rmail_ctl service paths",
+                 keep certificates in <mail_root>/tls, or give {0} to the rmail user (chown) and run: sudo rmail_ctl service paths --allow {0}",
                 parent.display()
             ),
             _ => String::new(),

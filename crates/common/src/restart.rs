@@ -60,11 +60,22 @@ pub fn queue_pending(db_path: &str, mail_root: &Path) -> Result<Vec<String>> {
 
 /// Read a queued request, rejecting anything but a small regular file of known service names.
 pub fn read_request(path: &Path) -> Result<Vec<String>> {
-    let meta = fs::symlink_metadata(path).with_context(|| format!("reading {path:?}"))?;
-    if !meta.is_file() || meta.len() > 1024 {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    // Root reads it from a directory of the services: what was checked has to
+    // be what is read, and neither a link nor a pipe may be waiting there.
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .with_context(|| format!("reading {path:?}"))?;
+    let mut text = String::new();
+    if file.metadata()?.is_file() {
+        file.take(1025).read_to_string(&mut text)?;
+    }
+    if text.is_empty() || text.len() > 1024 {
         bail!("{path:?} is not a restart request");
     }
-    let text = fs::read_to_string(path)?;
     validate(text.lines())
 }
 
@@ -114,6 +125,12 @@ mod tests {
         std::os::unix::fs::symlink(&target, &link).unwrap();
         assert!(read_request(&link).is_err());
         assert!(read_request(&dir.path().join("missing")).is_err());
+        // Opening a pipe to read it would wait for a writer.
+        let pipe = dir.path().join("pipe");
+        let name = std::ffi::CString::new(pipe.to_str().unwrap()).unwrap();
+        // SAFETY: `name` is a C string that lives through the call.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        assert!(read_request(&pipe).is_err());
         assert_eq!(read_request(&target).unwrap(), ["smtpd"]);
     }
 
