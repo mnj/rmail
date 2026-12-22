@@ -39,10 +39,15 @@ impl Peer {
 /// Content-Length before reading) and requests that take longer than
 /// [`REQUEST_TIMEOUT`] (408).
 pub fn harden(router: Router, max_body_bytes: usize) -> Router {
+    harden_with(router, max_body_bytes, REQUEST_TIMEOUT)
+}
+
+/// [`harden`] with a deadline of its own, for routes that take large uploads.
+pub fn harden_with(router: Router, max_body_bytes: usize, timeout: Duration) -> Router {
     router
         .layer(TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,
-            REQUEST_TIMEOUT,
+            timeout,
         ))
         .layer(RequestBodyLimitLayer::new(max_body_bytes))
 }

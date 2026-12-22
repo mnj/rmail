@@ -115,7 +115,7 @@ fn capability_advertises_starttls_and_login_policy() {
             "NOTIFY",
             "UIDONLY",
             "REPLACE",
-            "APPENDLIMIT=104857600",
+            "APPENDLIMIT=36765696",
         ])
     );
     assert!(

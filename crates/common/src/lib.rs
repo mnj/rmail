@@ -39,6 +39,7 @@ pub mod journal;
 pub mod local_submit;
 pub mod mail_auth;
 pub mod maildir;
+pub mod message_size;
 pub mod metrics;
 pub mod mime;
 pub mod mime_section;

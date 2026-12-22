@@ -287,7 +287,7 @@ async fn failed_replace_keeps_the_old_message() {
         .command(
             &format!(
                 "A10 REPLACE 1 Drafts {{{}}}",
-                crate::MAX_APPEND_LITERAL_BYTES + 1
+                rmail_common::message_size::max_stored_bytes() + 1
             ),
             "A10 ",
         )

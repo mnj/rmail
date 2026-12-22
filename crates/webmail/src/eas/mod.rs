@@ -21,6 +21,7 @@ pub(crate) mod wbxml;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::message_body;
 use axum::Extension;
 use axum::Router;
 use axum::body::Body;
@@ -38,7 +39,6 @@ pub(crate) const PATH: &str = "/Microsoft-Server-ActiveSync";
 /// The longest a Ping may wait (MS-ASCMD allows up to 59 minutes; phones
 /// ask for 8 to 30).
 const MAX_HEARTBEAT: u64 = 30 * 60;
-const MAX_REQUEST_BYTES: usize = 40 * 1024 * 1024;
 const VERSIONS: &str = "14.0,14.1";
 const COMMANDS: &str = "Sync,SendMail,SmartForward,SmartReply,GetAttachment,GetHierarchy,CreateCollection,DeleteCollection,MoveCollection,FolderSync,FolderCreate,FolderDelete,FolderUpdate,MoveItems,GetItemEstimate,MeetingResponse,Search,Settings,Ping,ItemOperations,Provision,ResolveRecipients,ValidateCert";
 
@@ -256,14 +256,15 @@ async fn handle(
     if !valid_device(&params.device) {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    let Ok(bytes) = axum::body::to_bytes(body, MAX_REQUEST_BYTES).await else {
-        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    let body = match message_body::read(body, message_body::max_body_bytes()).await {
+        Ok(body) => body,
+        Err(response) => return *response,
     };
     let raw_mime = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.to_ascii_lowercase().starts_with("message/rfc822"));
-    commands::run(state, user, params, bytes, raw_mime).await
+    commands::run(state, user, params, body.bytes.clone(), raw_mime).await
 }
 
 #[cfg(test)]

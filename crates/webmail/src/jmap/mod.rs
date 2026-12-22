@@ -62,13 +62,24 @@ const MAX_CALLS_IN_REQUEST: usize = 64;
 pub(crate) const MAX_OBJECTS_IN_GET: usize = 1000;
 pub(crate) const MAX_OBJECTS_IN_SET: usize = 1000;
 const MAX_SIZE_REQUEST: usize = 10 * 1024 * 1024;
-/// Uploads share webmail's request body limit.
-pub(crate) const MAX_SIZE_UPLOAD: usize = crate::api::MAX_BODY_BYTES;
+
+/// The largest upload: a whole message, or any other request's body.
+pub(crate) fn max_size_upload() -> usize {
+    rmail_common::message_size::max_message_bytes().max(crate::api::MAX_BODY_BYTES)
+}
+
 /// How long a verified password is trusted without running the password
 /// hash again. Every request still checks the stored hash is unchanged.
 const LOGIN_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
 
 type Shared = Arc<AppState>;
+
+/// Uploads, which may be whole messages (`crate::message_body`).
+pub(crate) fn upload_routes() -> Router<Shared> {
+    Router::new()
+        .route("/jmap/upload/{account}", post(blob::upload))
+        .route("/jmap/upload/{account}/", post(blob::upload))
+}
 
 pub(crate) fn routes() -> Router<Shared> {
     Router::new()
@@ -76,8 +87,6 @@ pub(crate) fn routes() -> Router<Shared> {
         .route("/jmap/session", get(session_resource))
         .route("/jmap/api", post(api))
         .route("/jmap/api/", post(api))
-        .route("/jmap/upload/{account}", post(blob::upload))
-        .route("/jmap/upload/{account}/", post(blob::upload))
         .route(
             "/jmap/download/{account}/{blob}/{name}",
             get(blob::download),
@@ -454,7 +463,7 @@ pub(crate) fn mail_account_capabilities(account: &Account) -> Value {
         "maxMailboxesPerEmail": null,
         "maxMailboxDepth": null,
         "maxSizeMailboxName": 255,
-        "maxSizeAttachmentsPerEmail": MAX_SIZE_UPLOAD,
+        "maxSizeAttachmentsPerEmail": rmail_common::message_size::max_attachment_bytes(),
         "emailQuerySortOptions": query::EMAIL_SORT_OPTIONS,
         "mayCreateTopLevelMailbox": account.is_personal(),
     })
@@ -515,7 +524,7 @@ fn session_object(state: &AppState, user: &User, accounts: &[Account], base: &st
     capabilities.insert(
         CORE.to_string(),
         json!({
-            "maxSizeUpload": MAX_SIZE_UPLOAD,
+            "maxSizeUpload": max_size_upload(),
             "maxConcurrentUpload": 4,
             "maxSizeRequest": MAX_SIZE_REQUEST,
             "maxConcurrentRequests": 8,

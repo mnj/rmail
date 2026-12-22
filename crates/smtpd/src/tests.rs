@@ -2,9 +2,8 @@
 mod inbound;
 
 use super::{
-    ConnectionTrace, MAX_MESSAGE_BYTES, ReplyTraceState, ReplyTrackingStream, SmtpService,
-    TRACKING_TEST_EVENTS, is_forwarded_recipient, parse_mail_from_arg, process_stream,
-    received_header,
+    ConnectionTrace, ReplyTraceState, ReplyTrackingStream, SmtpService, TRACKING_TEST_EVENTS,
+    is_forwarded_recipient, parse_mail_from_arg, process_stream, received_header,
 };
 use crate::protocol;
 use base64::Engine;
@@ -918,10 +917,15 @@ async fn smtp_data_preserves_non_utf8_bytes() {
 
 #[tokio::test]
 async fn data_enforces_8bitmime_smtputf8_and_binarymime_declarations() {
-    let (seven_bit, seven_bit_td) = run_session(
-            b"EHLO localhost\r\nMAIL FROM:<>\r\nRCPT TO:<user@example.test>\r\nDATA\r\nSubject: hi\r\n\r\nbody:\xff\r\n.\r\nQUIT\r\n"
+    // Undeclared 8-bit content is refused from this server's own users; what
+    // other servers send is in `inbound`.
+    let (seven_bit, seven_bit_td) = run_session_with_policy(
+            b"EHLO localhost\r\nAUTH PLAIN AHVzZXJAZXhhbXBsZS50ZXN0AHBhc3N3b3Jk\r\nMAIL FROM:<user@example.test>\r\nRCPT TO:<user@example.test>\r\nDATA\r\nSubject: hi\r\n\r\nbody:\xff\r\n.\r\nQUIT\r\n"
                 .to_vec(),
             16 * 1024,
+            SecurityConfig::default(),
+            true,
+            SmtpService::Submission,
         )
         .await;
     assert!(
@@ -936,10 +940,13 @@ async fn data_enforces_8bitmime_smtputf8_and_binarymime_declarations() {
             .exists()
     );
 
-    let (utf8_header, utf8_header_td) = run_session(
-            b"EHLO localhost\r\nMAIL FROM:<> BODY=8BITMIME\r\nRCPT TO:<user@example.test>\r\nDATA\r\nSubject: h\xff\r\n\r\nbody\r\n.\r\nQUIT\r\n"
+    let (utf8_header, utf8_header_td) = run_session_with_policy(
+            b"EHLO localhost\r\nAUTH PLAIN AHVzZXJAZXhhbXBsZS50ZXN0AHBhc3N3b3Jk\r\nMAIL FROM:<user@example.test> BODY=8BITMIME\r\nRCPT TO:<user@example.test>\r\nDATA\r\nSubject: h\xff\r\n\r\nbody\r\n.\r\nQUIT\r\n"
                 .to_vec(),
             16 * 1024,
+            SecurityConfig::default(),
+            true,
+            SmtpService::Submission,
         )
         .await;
     assert!(
@@ -1526,14 +1533,24 @@ async fn clamav_infected_rejects_data_and_does_not_deliver() {
 
 #[tokio::test]
 async fn oversized_data_is_drained_before_next_command() {
+    const LIMIT: usize = 1024 * 1024;
     let mut input =
         b"EHLO localhost\r\nMAIL FROM:<>\r\nRCPT TO:<user@example.test>\r\nDATA\r\n".to_vec();
-    while input.len() < MAX_MESSAGE_BYTES + 4096 {
+    while input.len() < LIMIT + 4096 {
         input.extend(std::iter::repeat_n(b'a', 900));
         input.extend_from_slice(b"\r\n");
     }
     input.extend_from_slice(b".\r\nQUIT\r\n");
-    let (responses, _td) = run_session(input, MAX_MESSAGE_BYTES + 4096).await;
+    let security = SecurityConfig {
+        max_message_bytes: LIMIT,
+        ..SecurityConfig::default()
+    };
+    let (responses, _td) = run_session_with_security(input, LIMIT + 8192, security).await;
+    assert!(
+        responses
+            .iter()
+            .any(|r| r == &format!("250-SIZE {LIMIT}\r\n"))
+    );
     let oversized = responses
         .iter()
         .filter(|r| r.starts_with("552 5.3.4"))
@@ -1545,10 +1562,17 @@ async fn oversized_data_is_drained_before_next_command() {
 #[tokio::test]
 async fn overlong_data_line_is_drained_before_next_command() {
     let mut input =
-        b"EHLO localhost\r\nMAIL FROM:<>\r\nRCPT TO:<user@example.test>\r\nDATA\r\n".to_vec();
+        b"EHLO localhost\r\nAUTH PLAIN AHVzZXJAZXhhbXBsZS50ZXN0AHBhc3N3b3Jk\r\nMAIL FROM:<user@example.test>\r\nRCPT TO:<user@example.test>\r\nDATA\r\n".to_vec();
     input.extend(std::iter::repeat_n(b'a', 1001));
     input.extend_from_slice(b"\r\nQUIT\r\n.\r\nQUIT\r\n");
-    let (responses, _td) = run_session(input, 16 * 1024).await;
+    let (responses, _td) = run_session_with_policy(
+        input,
+        16 * 1024,
+        SecurityConfig::default(),
+        true,
+        SmtpService::Submission,
+    )
+    .await;
     let line_too_long = responses
         .iter()
         .filter(|r| r.starts_with("500 5.5.2"))
@@ -2561,7 +2585,7 @@ async fn overlong_auth_continuation_is_drained_before_next_command() {
 async fn declared_mail_size_over_limit_is_rejected_before_data() {
     let input = format!(
         "EHLO localhost\r\nMAIL FROM:<user@example.test> SIZE={}\r\nQUIT\r\n",
-        MAX_MESSAGE_BYTES + 1
+        SecurityConfig::default().max_message_bytes + 1
     );
     let (responses, _td) = run_session(input.into_bytes(), 16 * 1024).await;
     assert!(responses.iter().any(|r| r.starts_with("552 5.3.4")));

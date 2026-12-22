@@ -44,6 +44,7 @@ const EXPECTABLE_SERVICES: &[&str] = &["smtpd", "imapd", "outbound", "webmail", 
 const SMTP: &[&str] = &["smtpd"];
 const IMAP: &[&str] = &["imapd"];
 const MAIL: &[&str] = &["smtpd", "imapd"];
+const MESSAGE_SIZE: &[&str] = &["smtpd", "imapd", "webmail"];
 const ALL_TLS: &[&str] = &["smtpd", "imapd", "web", "webmail"];
 const ALL_LISTENERS: &[&str] = &["smtpd", "imapd", "web", "webmail"];
 const TRACKING: &[&str] = &["smtpd", "outbound"];
@@ -124,8 +125,8 @@ pub const GROUPS: &[SettingGroup] = &[
     },
     SettingGroup {
         id: "limits",
-        label: "Rate limits",
-        description: "Resource-exhaustion controls for IMAP and SMTP listeners.",
+        label: "Limits",
+        description: "The largest message, and resource-exhaustion controls for IMAP and SMTP listeners.",
     },
     SettingGroup {
         id: "filtering",
@@ -666,6 +667,14 @@ pub const SETTINGS: &[SettingSpec] = &[
         LIVE,
     ),
     spec(
+        "security.max_message_bytes",
+        "limits",
+        "Largest message (bytes)",
+        "For mail received, submitted and appended over IMAP, and for webmail, JMAP and ActiveSync. Attachments grow by 37% on the way: the default of 35 MiB carries 25 MiB of files.",
+        int(1024 * 1024, 1024 * 1024 * 1024),
+        MESSAGE_SIZE,
+    ),
+    spec(
         "security.imap_max_concurrent_sessions",
         "limits",
         "IMAP concurrent sessions",
@@ -985,8 +994,8 @@ pub const SETTINGS: &[SettingSpec] = &[
         "security.scanner_max_message_bytes",
         "filtering",
         "Max scanned size (bytes)",
-        "Larger messages skip scanning.",
-        int(1, i64::MAX),
+        "Larger messages count as a scanner failure and get the action set for that. 0 follows the largest message the server accepts.",
+        int(0, i64::MAX),
         SMTP,
     ),
     spec(

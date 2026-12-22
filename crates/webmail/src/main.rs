@@ -23,6 +23,7 @@ mod assets;
 mod dav;
 mod eas;
 mod jmap;
+mod message_body;
 mod notes;
 mod webdav;
 use rmail_common::local_submit as submit;
@@ -36,6 +37,7 @@ async fn main() -> Result<()> {
     rmail_common::runtime::redirect_stdio_to_log(&mail_root, "webmail")
         .context("redirecting logs")?;
     let db_path = PathBuf::from(&cfg.global.db_path);
+    rmail_common::message_size::set_max_message_bytes(cfg.security.max_message_bytes);
     if let Err(error) = rmail_common::settings::record_service_start(&cfg, "webmail") {
         webmail_log!("warn", "service_state_failed", { "error": format!("{error:#}") });
     }

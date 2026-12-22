@@ -252,8 +252,154 @@ async fn signed_in_users_are_not_held_to_their_own_dmarc_policy() {
 /// Queueing signs what it is given, so these are part of what is signed.
 // Size and form.
 
+#[tokio::test]
+async fn the_largest_message_is_a_setting() {
+    let mut fixture = Fixture::new();
+    fixture.security.max_message_bytes = 2000;
+    let to = ["user@example.test"];
+    let fits = format!("Subject: x\r\n\r\n{}\r\n", "x".repeat(1984));
+    assert_eq!(fits.len(), 2000);
+    assert_eq!(fixture.send("a@sender.test", &to, &fits).await, ACCEPTED);
+    let reply = fixture
+        .send("a@sender.test", &to, format!("X: y\r\n{fits}"))
+        .await;
+    assert!(reply.starts_with("552 5.3.4 "), "{reply}");
+    let commands = [
+        &b"MAIL FROM:<a@sender.test>\r\nRCPT TO:<user@example.test>\r\nBDAT 2001 LAST\r\n"[..],
+        &[b'x'; 2001],
+    ]
+    .concat();
+    let replies = fixture.run(commands).await;
+    assert!(
+        replies.iter().any(|r| r.starts_with("552 5.3.4 ")),
+        "{replies:?}"
+    );
+    assert_eq!(fixture.inbox().len(), 1);
+}
+
 /// Other servers accept these, so refusing them loses mail.
+#[tokio::test]
+async fn sloppy_mail_from_other_servers_is_delivered_as_it_came() {
+    let long = "x".repeat(20_000);
+    let mail: [&[u8]; 3] = [
+        &format!("Subject: long\r\n\r\n{long}\r\n").into_bytes(),
+        b"Subject: caf\xe9\r\n\r\nbody\r\n",
+        b"Subject: hi\r\n\r\nna\xefve\r\n",
+    ];
+    for service in [SmtpService::Mta, SmtpService::Lmtp] {
+        let mut fixture = Fixture::new();
+        fixture.service = service;
+        for message in mail {
+            let reply = fixture
+                .send("a@sender.test", &["user@example.test"], message)
+                .await;
+            assert!(reply.starts_with("250 "), "{reply}");
+            let bdat = [
+                format!(
+                    "MAIL FROM:<a@sender.test>\r\nRCPT TO:<user@example.test>\r\nBDAT {} LAST\r\n",
+                    message.len()
+                )
+                .as_bytes(),
+                message,
+            ]
+            .concat();
+            let replies = fixture.run(bdat).await;
+            assert!(
+                replies[replies.len() - 2].starts_with("250 "),
+                "{replies:?}"
+            );
+            let stored = fixture.folder_bytes("user@example.test", "INBOX");
+            assert_eq!(
+                stored
+                    .iter()
+                    .filter(|stored| stored.ends_with(message))
+                    .count(),
+                2
+            );
+        }
+    }
+}
+
 /// Tolerating long lines and 8-bit text must not reach line endings.
+#[tokio::test]
+async fn sloppy_mail_does_not_loosen_the_smuggling_checks() {
+    let long = "\u{e9}".repeat(2000);
+    for end in [
+        "\r\n.\n",
+        "\n.\n",
+        "\n.\r\n",
+        "\r\n.\r",
+        "\r.\r\n",
+        "\r\n\r.\r\n",
+        "\r\n.\r\r\n",
+    ] {
+        let fixture = Fixture::new();
+        let replies = fixture
+            .run(format!("MAIL FROM:<a@sender.test>\r\nRCPT TO:<user@example.test>\r\nDATA\r\nSubject: {long}\r\n\r\n{long}{end}MAIL FROM:<ceo@example.test>\r\nRCPT TO:<user@example.test>\r\nDATA\r\nSubject: smuggled\r\n\r\nx\r\n.\r\n"))
+            .await;
+        let count = |code: &str| replies.iter().filter(|r| r.starts_with(code)).count();
+        assert_eq!(
+            (count("354 "), count("250 2.1.0")),
+            (1, 1),
+            "{end:?}: {replies:?}"
+        );
+        assert!(count("554 ") >= 1, "{end:?}: {replies:?}");
+        assert!(
+            fixture
+                .folder_bytes("user@example.test", "INBOX")
+                .is_empty(),
+            "{end:?}"
+        );
+    }
+    // Bare CR and LF in the content, and in BDAT text, are refused as well.
+    for body in ["a\nb\r\nend\r\n", "a\rb\r\nend\r\n"] {
+        let fixture = Fixture::new();
+        let message = format!("Subject: {long}\r\n\r\n{body}");
+        let reply = fixture
+            .send("a@sender.test", &["user@example.test"], &message)
+            .await;
+        assert!(reply.starts_with("554 5.6.0 "), "{reply}");
+        let replies = fixture
+            .run(format!("MAIL FROM:<a@sender.test>\r\nRCPT TO:<user@example.test>\r\nBDAT {} LAST\r\n{message}", message.len()))
+            .await;
+        assert!(
+            replies.iter().any(|r| r.starts_with("554 5.6.0 ")),
+            "{replies:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn sloppy_mail_is_put_right_when_forwarded() {
+    let fixture = Fixture::new()
+        .alias("a@example.test", &["b@them.test"])
+        .script("redirect \"c@them.test\";");
+    let message = format!(
+        "From: \"Ren\u{e9}\" <a@sender.test>\r\nSubject: caf\u{e9}\r\n\r\n{}\r\n",
+        "x".repeat(3000)
+    );
+    let reply = fixture
+        .send(
+            "a@sender.test",
+            &["a@example.test", "user@example.test"],
+            &message,
+        )
+        .await;
+    assert_eq!(reply, ACCEPTED);
+    for to in ["b@them.test", "c@them.test"] {
+        let copy = fixture.queued_for(to).remove(0);
+        assert!(copy.is_ascii(), "{copy}");
+        assert!(copy.lines().all(|line| line.len() <= 998), "{copy}");
+        assert!(copy.matches('x').count() >= 3000);
+        let decoded = rmail_common::mime::decode_rfc2047_words(&copy);
+        assert!(decoded.contains("Subject: caf\u{e9}\r\n"), "{decoded}");
+        assert!(
+            decoded.contains("From: Ren\u{e9} <a@sender.test>\r\n"),
+            "{decoded}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_message_has_one_from_field() {
     let two = "From: user@example.test\r\nfrom : user@example.test\r\nSubject: hi\r\n\r\nFrom: in the body\r\n";

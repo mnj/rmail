@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use axum::Extension;
-use axum::body::Bytes;
+use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -21,9 +21,7 @@ use rmail_common::jmap::mime;
 use serde_json::json;
 
 use super::email::visible_emails;
-use super::{
-    Account, Ctx, MAX_SIZE_UPLOAD, MethodError, User, authenticate, blocking, json_response,
-};
+use super::{Account, Ctx, MethodError, User, authenticate, blocking, json_response};
 use crate::api::AppState;
 
 const UPLOAD_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
@@ -102,7 +100,7 @@ pub(crate) async fn upload(
     Extension(peer): Extension<Peer>,
     Path(account_id): Path<String>,
     headers: HeaderMap,
-    body: Bytes,
+    body: Body,
 ) -> Response {
     let state = app.0;
     if super::from_another_site(&headers) {
@@ -112,9 +110,10 @@ pub(crate) async fn upload(
         Ok(user) => user,
         Err(response) => return *response,
     };
-    if body.len() > MAX_SIZE_UPLOAD {
-        return (StatusCode::PAYLOAD_TOO_LARGE, "upload too large").into_response();
-    }
+    let body = match crate::message_body::read(body, super::max_size_upload()).await {
+        Ok(body) => body,
+        Err(response) => return *response,
+    };
     let content_type = headers
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
@@ -143,13 +142,13 @@ pub(crate) async fn upload(
             }
         }
         let blob_id = format!("U{:024x}", rand::random::<u128>() >> 32);
-        std::fs::write(dir.join(&blob_id), &body)?;
+        std::fs::write(dir.join(&blob_id), &body.bytes)?;
         std::fs::write(dir.join(format!("{blob_id}.type")), &content_type)?;
         Ok(Some(json!({
             "accountId": account_id,
             "blobId": blob_id,
             "type": content_type,
-            "size": body.len(),
+            "size": body.bytes.len(),
         })))
     })
     .await;

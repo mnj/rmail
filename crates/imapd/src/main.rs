@@ -64,7 +64,6 @@ fn parse_scram_attr<'a>(message: &'a str, key: &str) -> Option<&'a str> {
     auth::parse_scram_attr(message, key)
 }
 
-pub(crate) const MAX_APPEND_LITERAL_BYTES: usize = 100 * 1024 * 1024;
 pub(crate) const MAX_PREAUTH_LINE_BYTES: usize = 8 * 1024;
 pub(crate) const MAX_AUTHENTICATED_LINE_BYTES: usize = 64 * 1024;
 pub(crate) const MAX_SASL_RESPONSE_BYTES: usize = 64 * 1024;
@@ -77,6 +76,7 @@ async fn main() -> Result<()> {
     rmail_common::runtime::set_log_level(cfg.global.log_level.as_deref());
     rmail_common::proxy::set_trusted_networks(&cfg.security.proxy_protocol_trusted_networks)
         .context("security.proxy_protocol_trusted_networks")?;
+    rmail_common::message_size::set_max_message_bytes(cfg.security.max_message_bytes);
     if let Err(error) = rmail_common::settings::record_service_start(&cfg, "imapd") {
         rmail_common::structured_log!("warn", "imapd", "service_state_failed", { "error": format!("{error:#}") });
     }

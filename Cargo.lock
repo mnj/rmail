@@ -3555,6 +3555,7 @@ dependencies = [
  "chrono-tz",
  "futures-util",
  "hmac",
+ "http-body-util",
  "qrcode",
  "rand 0.8.8",
  "rmail_common",

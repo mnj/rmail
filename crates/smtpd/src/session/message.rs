@@ -14,12 +14,15 @@ use tokio::io::AsyncWriteExt;
 use super::delivery::DeliveryReport;
 use super::{Flow, Session, SmtpReader, reply, send, session_log};
 use crate::data::{
-    DataReadResult, read_exact_chunk, read_smtp_data, received_header, valid_text_message_form,
+    ChunkRead, ContentLimits, DataReadResult, discard_chunk, read_chunk, read_smtp_data,
+    received_header, valid_text_message_form,
 };
 use crate::limits::record_submission_message;
 use crate::protocol::{self, MailBody};
 use crate::trace::emit_tracking;
-use crate::{MAX_MESSAGE_BYTES, SmtpService};
+use crate::{MAX_DATA_LINE_BYTES, SmtpService};
+
+const NO_MEMORY: &str = "452 4.3.1 Too many large messages are being received, try again later";
 
 /// How the client sends (part of) the message.
 pub(super) enum Chunk<'a> {
@@ -63,7 +66,8 @@ impl Session {
                 }
                 session_log!(self, "debug", "data_started", { "recipient_count": self.tx.rcpts.len() });
                 send(reader, b"354 End data with <CR><LF>.<CR><LF>\r\n").await?;
-                read_smtp_data(reader).await?
+                let limits = self.content_limits();
+                read_smtp_data(reader, limits, &mut self.tx.memory).await?
             }
             Chunk::Bdat(args) => match self.bdat_chunk(reader, args).await? {
                 Intake::Message(incoming) => incoming,
@@ -84,6 +88,10 @@ impl Session {
                 return self
                     .fail_message(reader, "552 5.3.4 Message size exceeds fixed maximum")
                     .await;
+            }
+            DataReadResult::NoMemory => {
+                session_log!(self, "warn", "message_memory_exhausted", { "message_id": self.message_id });
+                return self.fail_message(reader, NO_MEMORY).await;
             }
             DataReadResult::LineTooLong => {
                 return self
@@ -213,7 +221,7 @@ impl Session {
         let Some(chunk) = protocol::parse_bdat_args(args) else {
             return Ok(true);
         };
-        if read_exact_chunk(reader, chunk.size, false).await?.is_some() {
+        if discard_chunk(reader, chunk.size).await? {
             return Ok(true);
         }
         let writer = reader.get_mut();
@@ -237,8 +245,21 @@ impl Session {
             .bdat_buffer
             .len()
             .checked_add(chunk.size)
-            .is_some_and(|total| total <= MAX_MESSAGE_BYTES);
-        let Some(bytes) = read_exact_chunk(reader, chunk.size, retain).await? else {
+            .is_some_and(|total| total <= self.security.max_message_bytes);
+        let read = if retain {
+            read_chunk(
+                reader,
+                chunk.size,
+                &mut self.tx.bdat_buffer,
+                &mut self.tx.memory,
+            )
+            .await?
+        } else if discard_chunk(reader, chunk.size).await? {
+            ChunkRead::Kept
+        } else {
+            ChunkRead::Timeout
+        };
+        if matches!(read, ChunkRead::Timeout) {
             let writer = reader.get_mut();
             let _ = writer
                 .write_all(b"421 4.4.2 Timeout while reading BDAT chunk\r\n")
@@ -253,7 +274,9 @@ impl Session {
                     .await?,
             ));
         }
-        self.tx.bdat_buffer.extend_from_slice(&bytes);
+        if matches!(read, ChunkRead::NoMemory) {
+            return Ok(Intake::Message(DataReadResult::NoMemory));
+        }
         if !chunk.last {
             return Ok(Intake::Handled(
                 reply(reader, b"250 2.0.0 BDAT chunk received\r\n").await?,
@@ -275,7 +298,10 @@ impl Session {
             ));
         };
         self.tx.bdat_started = true;
-        let remaining = MAX_MESSAGE_BYTES.saturating_sub(self.tx.bdat_buffer.len()) as u64;
+        let remaining = self
+            .security
+            .max_message_bytes
+            .saturating_sub(self.tx.bdat_buffer.len()) as u64;
         let mail_root = self.mail_root.clone();
         let db_path = self.db_path.clone();
         let user = self.authenticated_user.clone().unwrap_or_default();
@@ -310,7 +336,9 @@ impl Session {
             }
         };
         session_log!(self, "debug", "burl_resolved", { "message_id": self.message_id, "bytes": bytes.len(), "last": chunk.last });
-        self.tx.bdat_buffer.extend_from_slice(&bytes);
+        if !self.tx.memory.extend(&mut self.tx.bdat_buffer, &bytes) {
+            return Ok(Intake::Message(DataReadResult::NoMemory));
+        }
         if !chunk.last {
             return Ok(Intake::Handled(
                 reply(
@@ -325,24 +353,39 @@ impl Session {
         ))))
     }
 
+    /// Mail from other servers is taken as it comes: lines over 1000 bytes
+    /// and undeclared 8-bit text are common mistakes that lose mail when
+    /// refused, and harmless in a mailbox (`rmail_common::relay_form` puts
+    /// them right in forwarded copies). Submitted mail is sent on in this
+    /// server's name, so its client has to follow the rules.
+    fn content_limits(&self) -> ContentLimits {
+        ContentLimits {
+            message_bytes: self.security.max_message_bytes,
+            line_bytes: self.submitting().then_some(MAX_DATA_LINE_BYTES),
+        }
+    }
+
     /// Validate the declared body type against the content and prepend the
     /// Received header. Errors carry the rejection status.
     fn check_content(&self, mut data: Vec<u8>) -> std::result::Result<Bytes, &'static str> {
         let body = self.tx.body;
-        if self.tx.bdat_started && body != MailBody::BinaryMime && !valid_text_message_form(&data) {
+        if self.tx.bdat_started
+            && body != MailBody::BinaryMime
+            && !valid_text_message_form(&data, self.content_limits().line_bytes)
+        {
             return Err("554 5.6.0 BDAT content requires canonical CRLF lines or BODY=BINARYMIME");
         }
         if data.contains(&0) && body != MailBody::BinaryMime {
             return Err("554 5.6.3 NUL requires BINARYMIME");
         }
-        if body == MailBody::SevenBit && data.iter().any(|byte| !byte.is_ascii()) {
+        if self.submitting()
+            && body == MailBody::SevenBit
+            && data.iter().any(|byte| !byte.is_ascii())
+        {
             return Err("554 5.6.3 8-bit content requires BODY=8BITMIME");
         }
-        let header_end = data
-            .windows(4)
-            .position(|window| window == b"\r\n\r\n")
-            .map_or(data.len(), |position| position + 4);
-        if !self.tx.smtp_utf8 && data[..header_end].iter().any(|byte| !byte.is_ascii()) {
+        let head = &data[..trace_headers::header_len(&data)];
+        if self.submitting() && !self.tx.smtp_utf8 && !head.is_ascii() {
             return Err("554 5.6.7 UTF-8 headers require SMTPUTF8");
         }
         // RFC 5322 section 3.6 allows one. With more, what a reader is shown

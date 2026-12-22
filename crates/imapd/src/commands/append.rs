@@ -101,7 +101,7 @@ pub(crate) async fn stream_literal_to_stage(
 }
 
 use crate::{
-    AsyncStream, MAX_APPEND_LITERAL_BYTES, mailbox, parser,
+    AsyncStream, mailbox, parser,
     response::{Response, Status, StatusLine},
 };
 
@@ -150,7 +150,7 @@ pub(crate) async fn handle(
         write_response(reader, bad(tag, "UTF8=ACCEPT is not enabled")).await?;
         return Ok(failure());
     }
-    if request.literal_len > MAX_APPEND_LITERAL_BYTES {
+    if request.literal_len > rmail_common::message_size::max_stored_bytes() {
         write_response(
             reader,
             Response::new().status(
@@ -311,7 +311,7 @@ pub(crate) async fn handle(
             write_response(reader, bad(tag, "UTF8=ACCEPT is not enabled")).await?;
             return Ok(failure());
         }
-        if next.literal_len > MAX_APPEND_LITERAL_BYTES {
+        if next.literal_len > rmail_common::message_size::max_stored_bytes() {
             remove_staged_appends(&staged).await;
             write_response(
                 reader,
@@ -596,7 +596,7 @@ async fn handle_catenate(
             write_response(reader, bad(tag, "UTF8=ACCEPT is not enabled")).await?;
             return Ok(failure());
         }
-        if next.literal_len > MAX_APPEND_LITERAL_BYTES {
+        if next.literal_len > rmail_common::message_size::max_stored_bytes() {
             remove_staged_appends(&staged).await;
             write_response(
                 reader,
@@ -839,7 +839,7 @@ pub(crate) async fn stream_catenate_parts(
             total = total
                 .checked_add(bytes.len())
                 .ok_or(CatenateError::TooBig)?;
-            if total > MAX_APPEND_LITERAL_BYTES {
+            if total > rmail_common::message_size::max_stored_bytes() {
                 return Err(CatenateError::TooBig);
             }
             append_stage_bytes(staged_path, &bytes).await?;
@@ -852,7 +852,7 @@ pub(crate) async fn stream_catenate_parts(
             let (length, non_sync) =
                 parse_catenate_literal_marker(marker_text).ok_or(CatenateError::Syntax)?;
             total = total.checked_add(length).ok_or(CatenateError::TooBig)?;
-            if total > MAX_APPEND_LITERAL_BYTES {
+            if total > rmail_common::message_size::max_stored_bytes() {
                 return Err(if non_sync {
                     CatenateError::TooBigDesynchronized
                 } else {
@@ -993,7 +993,7 @@ async fn resolve_catenate_url(
             .into_iter()
             .find(|message| message.uid == parsed.uid)
             .ok_or_else(|| anyhow::anyhow!("message UID not found"))?;
-        if message.size > MAX_APPEND_LITERAL_BYTES as u64 {
+        if message.size > rmail_common::message_size::max_stored_bytes() as u64 {
             anyhow::bail!("source message exceeds CATENATE size limit");
         }
         let data = std::fs::read(message.path)?;
@@ -1244,7 +1244,10 @@ mod tests {
         let stage = temp.path().join("stage");
         let result = stream_catenate_parts(
             &mut reader,
-            &format!("(TEXT {{{}+}}", MAX_APPEND_LITERAL_BYTES + 1),
+            &format!(
+                "(TEXT {{{}+}}",
+                rmail_common::message_size::max_stored_bytes() + 1
+            ),
             &stage,
             temp.path().to_str().unwrap(),
             "example.test",

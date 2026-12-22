@@ -1,6 +1,7 @@
 //! Per-recipient delivery: local mailboxes (INBOX or Junk) or the outbound
 //! queue, with ARC sealing for forwarded mail.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
@@ -9,7 +10,7 @@ use std::time::Instant;
 use anyhow::Result;
 use bytes::Bytes;
 use rmail_common::dav::imip::Verified;
-use rmail_common::{imap_state, metrics};
+use rmail_common::{imap_state, metrics, relay_form};
 
 use super::{Session, session_log};
 use crate::SmtpService;
@@ -700,7 +701,14 @@ impl Session {
         }
     }
 
+    /// The message as it is forwarded: fit for the next hop, and with an ARC
+    /// set recording how it authenticated on arrival.
     async fn arc_seal(&self, data: &Bytes) -> Result<Vec<u8>> {
+        let outgoing = if self.tx.body == crate::protocol::MailBody::BinaryMime {
+            Cow::Borrowed(data.as_ref())
+        } else {
+            relay_form::for_next_hop(data, self.tx.smtp_utf8)
+        };
         let peer_ip = self
             .peer
             .map(|address| address.ip())
@@ -708,7 +716,7 @@ impl Session {
         let sealed = rmail_common::mail_auth::seal_forwarded(
             self.db_path.as_deref().map(Path::new),
             data,
-            data,
+            &outgoing,
             peer_ip,
             self.helo_name.as_deref().unwrap_or("unknown"),
             "localhost",

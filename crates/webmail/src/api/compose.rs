@@ -5,7 +5,7 @@
 //! goes to Sent. Scheduled messages wait in `rmail_common::hold` until the
 //! outbound worker releases them.
 
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -14,14 +14,14 @@ use axum::{Json, Router};
 use base64::Engine;
 use rmail_common::compose::{self, Outgoing, OutgoingAttachment};
 use rmail_common::compose_html::{self, DataImages};
+use rmail_common::message_size::{max_attachment_bytes, max_message_bytes, megabytes};
 use rmail_common::{compose_store, hold, imap_state};
 use serde::{Deserialize, Serialize};
 
 use super::{Session, Shared, blocking, internal_error};
 use crate::jmap::identity;
+use crate::message_body;
 
-/// Largest message webmail sends; the submission service accepts 10 MiB.
-pub(crate) const MAX_MESSAGE_BYTES: usize = 10 * 1024 * 1024;
 const MAX_RECIPIENTS: usize = 100;
 /// Largest signature kept (it may hold a small inline logo).
 const MAX_SIGNATURE_BYTES: usize = 256 * 1024;
@@ -32,9 +32,6 @@ const SENT_SEARCH: usize = 500;
 
 pub(crate) fn routes() -> Router<Shared> {
     Router::new()
-        .route("/api/send", post(send))
-        .route("/api/compose/entity", post(entity))
-        .route("/api/drafts", post(save_draft))
         .route("/api/scheduled", get(scheduled))
         .route("/api/scheduled/{id}/cancel", post(cancel_scheduled))
         .route("/api/identities", get(identities))
@@ -48,6 +45,23 @@ pub(crate) fn routes() -> Router<Shared> {
             "/api/folders/{folder}/messages/{uid}/compose",
             get(compose_source),
         )
+}
+
+/// The routes whose requests carry a whole message (`crate::message_body`).
+pub(crate) fn message_routes() -> Router<Shared> {
+    Router::new()
+        .route("/api/send", post(send))
+        .route("/api/compose/entity", post(entity))
+        .route("/api/drafts", post(save_draft))
+}
+
+/// Why a message that does not fit is refused. The submission service would
+/// refuse it as well.
+fn too_large(what: &str) -> String {
+    format!(
+        "the {what} is larger than {}",
+        megabytes(max_message_bytes())
+    )
 }
 
 #[derive(Deserialize)]
@@ -287,13 +301,17 @@ struct Scheduled {
     subject: String,
 }
 
-async fn send(app: State<Shared>, headers: HeaderMap, body: Bytes) -> Response {
+async fn send(app: State<Shared>, headers: HeaderMap, body: Body) -> Response {
     let state = app.0;
     let session = match Session::signed_in(&state, &headers).await {
         Ok(session) => session,
         Err(status) => return status.into_response(),
     };
-    let Ok(input) = serde_json::from_slice::<ComposeRequest>(&body) else {
+    let body = match message_body::read(body, message_body::max_body_bytes()).await {
+        Ok(body) => body,
+        Err(response) => return *response,
+    };
+    let Ok(input) = serde_json::from_slice::<ComposeRequest>(&body.bytes) else {
         return rejected(StatusCode::BAD_REQUEST, "invalid json");
     };
     let Some(address) = state.submission else {
@@ -349,11 +367,8 @@ async fn send(app: State<Shared>, headers: HeaderMap, body: Bytes) -> Response {
             format!("at most {MAX_RECIPIENTS} recipients"),
         );
     }
-    if wire.bytes.len() > MAX_MESSAGE_BYTES {
-        return rejected(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "the message is larger than 10 MB",
-        );
+    if wire.bytes.len() > max_message_bytes() {
+        return rejected(StatusCode::PAYLOAD_TOO_LARGE, too_large("message"));
     }
     let mut scheduled = None;
     if let Some(release_at) = release_at {
@@ -464,13 +479,17 @@ async fn send(app: State<Shared>, headers: HeaderMap, body: Bytes) -> Response {
 
 /// The body the browser signs or encrypts for this request, with who it
 /// goes to and who it is from (whose keys are needed).
-async fn entity(app: State<Shared>, headers: HeaderMap, body: Bytes) -> Response {
+async fn entity(app: State<Shared>, headers: HeaderMap, body: Body) -> Response {
     let state = app.0;
     let session = match Session::signed_in(&state, &headers).await {
         Ok(session) => session,
         Err(status) => return status.into_response(),
     };
-    let Ok(mut input) = serde_json::from_slice::<ComposeRequest>(&body) else {
+    let body = match message_body::read(body, message_body::max_body_bytes()).await {
+        Ok(body) => body,
+        Err(response) => return *response,
+    };
+    let Ok(mut input) = serde_json::from_slice::<ComposeRequest>(&body.bytes) else {
         return rejected(StatusCode::BAD_REQUEST, "invalid json");
     };
     input.entity = None;
@@ -479,8 +498,9 @@ async fn entity(app: State<Shared>, headers: HeaderMap, body: Bytes) -> Response
         let recipients = message.envelope_recipients()?;
         let entity = compose::body_entity(&message);
         anyhow::ensure!(
-            entity.len() <= MAX_MESSAGE_BYTES,
-            "the message is larger than 10 MB"
+            entity.len() <= max_message_bytes(),
+            "{}",
+            too_large("message")
         );
         Ok(serde_json::json!({
             "entity": entity,
@@ -495,13 +515,17 @@ async fn entity(app: State<Shared>, headers: HeaderMap, body: Bytes) -> Response
     }
 }
 
-async fn save_draft(app: State<Shared>, headers: HeaderMap, body: Bytes) -> Response {
+async fn save_draft(app: State<Shared>, headers: HeaderMap, body: Body) -> Response {
     let state = app.0;
     let session = match Session::signed_in(&state, &headers).await {
         Ok(session) => session,
         Err(status) => return status.into_response(),
     };
-    let Ok(input) = serde_json::from_slice::<ComposeRequest>(&body) else {
+    let body = match message_body::read(body, message_body::max_body_bytes()).await {
+        Ok(body) => body,
+        Err(response) => return *response,
+    };
+    let Ok(input) = serde_json::from_slice::<ComposeRequest>(&body.bytes) else {
         return rejected(StatusCode::BAD_REQUEST, "invalid json");
     };
     let result = blocking(move || {
@@ -509,8 +533,8 @@ async fn save_draft(app: State<Shared>, headers: HeaderMap, body: Bytes) -> Resp
         let (mut message, _, _, previous) = outgoing(&state, &session, input)?;
         message.entity = None;
         let built = compose::build(&message, true, None)?;
-        if built.bytes.len() > MAX_MESSAGE_BYTES {
-            anyhow::bail!("the draft is larger than 10 MB");
+        if built.bytes.len() > max_message_bytes() {
+            anyhow::bail!(too_large("draft"));
         }
         let (root, domain, local) = (&state.mail_root, &session.domain, &session.localpart);
         let drafts = special_folder(root, domain, local, "\\Drafts", "Drafts")?;
@@ -771,6 +795,7 @@ async fn compose_settings(app: State<Shared>, headers: HeaderMap) -> Response {
                 available: config.available(),
                 provider: config.available().then(|| config.host()).flatten(),
             },
+            max_attachment_bytes: max_attachment_bytes(),
             prefs,
         })
     })
@@ -793,6 +818,8 @@ struct ComposeSettings {
     #[serde(flatten)]
     prefs: compose_store::Prefs,
     ai: AiAvailability,
+    /// What the attachments of one message may add up to.
+    max_attachment_bytes: usize,
 }
 
 async fn save_compose_settings(app: State<Shared>, headers: HeaderMap, body: Bytes) -> Response {

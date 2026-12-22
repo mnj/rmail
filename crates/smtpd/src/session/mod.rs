@@ -31,11 +31,12 @@ use tokio::time::timeout;
 use crate::limits::{
     SenderLimit, auth_block_remaining, sender_limit_reached, submission_quota_available,
 };
+use crate::memory::Reservation;
 use crate::protocol::{self, Command as SmtpCommand, parse_command, parse_mail_from_args};
 use crate::trace::{ConnectionTrace, ReplyTrackingStream, emit_tracking};
 use crate::{
-    AsyncStream, COMMAND_IDLE_TIMEOUT, MAX_MESSAGE_BYTES, STARTTLS_HANDSHAKE_TIMEOUT, SmtpService,
-    authenticate, server_hostname, tls,
+    AsyncStream, COMMAND_IDLE_TIMEOUT, STARTTLS_HANDSHAKE_TIMEOUT, SmtpService, authenticate,
+    server_hostname, tls,
 };
 
 #[cfg(test)]
@@ -89,6 +90,9 @@ struct Transaction {
     deliver_by: Option<DeliverBy>,
     bdat_buffer: Vec<u8>,
     bdat_started: bool,
+    /// What the message being received holds of the shared memory budget,
+    /// until it is delivered.
+    memory: Reservation,
 }
 
 impl Default for Transaction {
@@ -108,6 +112,7 @@ impl Default for Transaction {
             deliver_by: None,
             bdat_buffer: Vec::new(),
             bdat_started: false,
+            memory: Reservation::default(),
         }
     }
 }
@@ -572,8 +577,9 @@ impl Session {
         self.tx.deliver_by = None;
         self.tx.mail_from = None;
         self.tx.active = false;
-        self.tx.bdat_buffer.clear();
+        self.tx.bdat_buffer = Vec::new();
         self.tx.bdat_started = false;
+        self.tx.memory = Reservation::default();
     }
 
     /// This TLS session has channel-binding data for SCRAM-SHA-256-PLUS.
@@ -645,7 +651,7 @@ impl Session {
                     )
                 ));
             }
-            response.push_str(&format!("250-SIZE {MAX_MESSAGE_BYTES}\r\n"));
+            response.push_str(&format!("250-SIZE {}\r\n", self.security.max_message_bytes));
             // RFC 9422: the per-transaction recipient limit enforced at RCPT.
             response.push_str(&format!(
                 "250-LIMITS RCPTMAX={}\r\n",
@@ -979,7 +985,7 @@ impl Session {
         }
         if parsed
             .declared_size
-            .is_some_and(|size| size > MAX_MESSAGE_BYTES)
+            .is_some_and(|size| size > self.security.max_message_bytes)
         {
             return reply(reader, b"552 5.3.4 Message size exceeds fixed maximum\r\n").await;
         }
@@ -1065,7 +1071,8 @@ impl Session {
             }
         }
         self.tx.active = true;
-        self.tx.bdat_buffer.clear();
+        self.tx.bdat_buffer = Vec::new();
+        self.tx.memory = Reservation::default();
         self.tx.bdat_started = false;
         self.tx.rcpts.clear();
         session_log!(self, "debug", "mail_from_accepted", { "mail_from": self.tx.mail_from, "auth_submitter": self.tx.auth_submitter, "mt_priority_requested": mt_priority.map(|(requested, _)| requested), "mt_priority": self.tx.mt_priority, "deliver_by": self.tx.deliver_by.map(|by| by.encode()) });
