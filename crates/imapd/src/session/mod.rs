@@ -18,6 +18,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
+use rmail_common::access::Access;
 use rmail_common::auth::ChannelBindings;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -36,6 +37,10 @@ pub(crate) type ImapReader = BufReader<Box<dyn AsyncStream + Send + 'static>>;
 
 /// Sent before closing an inactive session (RFC 3501 §5.4).
 pub(crate) const AUTOLOGOUT_BYE: &[u8] = b"* BYE Autologout; idle for too long\r\n";
+
+/// Sent before closing a session whose sign-in no longer holds.
+pub(crate) const SIGNED_OUT_BYE: &[u8] =
+    b"* BYE Signed out: the account or its password has changed\r\n";
 
 /// Result of reading one command line.
 enum Line {
@@ -61,6 +66,31 @@ struct Invocation<'a> {
     command: &'a parser::Command,
 }
 
+/// What a session may go on using: the user's account, and the account whose
+/// shared mailbox is selected.
+#[derive(Default)]
+pub(crate) struct SignIns {
+    user: Option<Access>,
+    owner: Option<Access>,
+}
+
+impl SignIns {
+    /// Whether either is no longer what it was: its password changed, an app
+    /// password was removed, or the account was (see [`Access`]). Cheap
+    /// enough to ask before every command.
+    pub(crate) async fn ended(&mut self, db_path: Option<&str>) -> bool {
+        let Some(db) = db_path.map(Path::new) else {
+            return false;
+        };
+        for access in [&mut self.user, &mut self.owner].into_iter().flatten() {
+            if access.ended(db).await {
+                return true;
+            }
+        }
+        false
+    }
+}
+
 struct Session {
     mail_root: String,
     tls_ctx: Option<Arc<tls::TlsContext>>,
@@ -72,6 +102,8 @@ struct Session {
     channel_bindings: ChannelBindings,
     auth_policy: Arc<sasl::AuthPolicy>,
     state: state::SessionState,
+    /// What the user signed in with; the session ends with it.
+    access: SignIns,
     selected: Option<SelectedMailbox>,
     /// The active `NOTIFY SET`, if any (RFC 5465).
     notify: Option<commands::notify::Notifier>,
@@ -210,6 +242,7 @@ async fn run_session(
         channel_bindings,
         auth_policy,
         state: state::SessionState::default(),
+        access: SignIns::default(),
         selected: None,
         notify: None,
         contexts: Default::default(),
@@ -260,6 +293,9 @@ async fn run_session(
         let input = input.trim_end_matches(['\r', '\n']);
         if input.is_empty() {
             continue;
+        }
+        if session.signed_out(&mut reader).await? {
+            break;
         }
         if !session.within_command_rate() {
             write(&mut reader, b"* BYE Command rate limit exceeded\r\n").await?;
@@ -460,14 +496,43 @@ impl Session {
             .expect("preflight requires selected mailbox")
     }
 
-    fn set_authenticated(&mut self, mailbox: Option<String>) {
-        if let Some(mailbox) = mailbox {
-            self.state.authenticated_mailbox = Some(mailbox);
+    fn set_authenticated(&mut self, access: Option<Access>) {
+        if let Some(access) = access {
+            self.state.authenticated_mailbox = Some(access.address());
+            self.access.user = Some(access);
         }
+    }
+
+    /// Watch the account that owns the selected mailbox, when it is shared.
+    async fn watch_owner(&mut self) {
+        let owner = self
+            .selected
+            .as_ref()
+            .map(|selected| format!("{}@{}", selected.local, selected.domain))
+            .filter(|owner| !owner.eq_ignore_ascii_case(self.address()));
+        self.access.owner = match owner {
+            Some(owner) => sasl::lookup_mailbox(self.db_path.as_ref(), &owner)
+                .await
+                .ok()
+                .flatten()
+                .map(|mailbox| Access::to(&mailbox)),
+            None => None,
+        };
+    }
+
+    /// End the session when the sign-in no longer holds.
+    async fn signed_out(&mut self, reader: &mut ImapReader) -> Result<bool> {
+        if !self.access.ended(self.db_path.as_deref()).await {
+            return Ok(false);
+        }
+        imap_log!("info", "session_closed", { "peer": self.peer_label(), "encrypted": self.encrypted, "reason": "access_ended" });
+        let _ = write(reader, SIGNED_OUT_BYE).await;
+        Ok(true)
     }
 
     fn clear_selection(&mut self) {
         self.selected = None;
+        self.access.owner = None;
         self.state.selected_mailbox = None;
         self.contexts.clear();
     }
@@ -493,11 +558,15 @@ impl Session {
     /// while the client is quiet.
     async fn next_command(&mut self, reader: &mut ImapReader, line_limit: usize) -> Result<Line> {
         while self.notify.is_some() {
-            match tokio::time::timeout(commands::notify::POLL_INTERVAL, reader.fill_buf()).await {
+            let input = tokio::time::timeout(commands::notify::POLL_INTERVAL, reader.fill_buf());
+            if input.await.is_ok() {
                 // Input, end of stream or an error: read_command handles it.
-                Ok(_) => break,
-                Err(_) => self.poll_notifications(reader).await?,
+                break;
             }
+            if self.signed_out(reader).await? {
+                return Ok(Line::End);
+            }
+            self.poll_notifications(reader).await?;
         }
         self.read_command(reader, line_limit).await
     }

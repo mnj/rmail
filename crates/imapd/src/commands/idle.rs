@@ -7,7 +7,7 @@ use crate::{
     AsyncStream, MAX_AUTHENTICATED_LINE_BYTES,
     mailbox::{SelectedMailbox, SyncOptions},
     response::{Response, Status, StatusLine},
-    session::AUTOLOGOUT_BYE,
+    session::{AUTOLOGOUT_BYE, SIGNED_OUT_BYE, SignIns},
     sync_selected_mailbox,
 };
 
@@ -38,6 +38,8 @@ pub(crate) async fn handle(
     options: SyncOptions,
     max_duration: Duration,
     mut notify: Option<Notify<'_>>,
+    access: &mut SignIns,
+    db_path: Option<&str>,
 ) -> Result<Outcome> {
     let deadline = Instant::now() + max_duration;
     write(reader, Response::new().continuation("idling")).await?;
@@ -74,6 +76,11 @@ pub(crate) async fn handle(
                 return Ok(Outcome::Completed);
             }
             ReadEvent::Tick => {
+                if access.ended(db_path).await {
+                    reader.get_mut().write_all(SIGNED_OUT_BYE).await?;
+                    reader.get_mut().flush().await?;
+                    return Ok(Outcome::Disconnected);
+                }
                 report_changes(reader, mail_root, selected, contexts, options, &mut notify).await?;
                 if Instant::now() >= deadline {
                     // A client still idling after the autologout period is

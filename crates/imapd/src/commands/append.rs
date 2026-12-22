@@ -103,6 +103,7 @@ pub(crate) async fn stream_literal_to_stage(
 use crate::{
     AsyncStream, mailbox, parser,
     response::{Response, Status, StatusLine},
+    session::{SIGNED_OUT_BYE, SignIns},
 };
 
 pub(crate) struct Outcome {
@@ -116,6 +117,7 @@ pub(crate) async fn handle(
     mail_root: &str,
     db_path: Option<&str>,
     address: &str,
+    access: &mut SignIns,
     utf8_accept: bool,
     selected_mailbox: Option<&str>,
     message_limit: Option<usize>,
@@ -129,6 +131,7 @@ pub(crate) async fn handle(
             mail_root,
             db_path,
             address,
+            access,
             utf8_accept,
             selected_mailbox,
             message_limit,
@@ -356,6 +359,12 @@ pub(crate) async fn handle(
         return Ok(failure());
     }
     let root = mail_root.to_string();
+    if signed_out(reader, access, db_path).await? {
+        remove_staged_appends(&staged).await;
+        return Ok(Outcome {
+            close_connection: true,
+        });
+    }
     let cleanup_paths = staged
         .iter()
         .map(|item| item.path.clone())
@@ -454,6 +463,22 @@ pub(crate) fn split_catenate_args(args: &str) -> Option<(&str, &str)> {
     None
 }
 
+/// Whether the sign-in ended while the client was sending the message, which
+/// can take as long as it likes.
+async fn signed_out(
+    reader: &mut BufReader<Box<dyn AsyncStream + Send + 'static>>,
+    access: &mut SignIns,
+    db_path: Option<&str>,
+) -> Result<bool> {
+    if !access.ended(db_path).await {
+        return Ok(false);
+    }
+    let writer = reader.get_mut();
+    writer.write_all(SIGNED_OUT_BYE).await?;
+    writer.flush().await?;
+    Ok(true)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_catenate(
     reader: &mut BufReader<Box<dyn AsyncStream + Send + 'static>>,
@@ -463,6 +488,7 @@ async fn handle_catenate(
     mail_root: &str,
     db_path: Option<&str>,
     address: &str,
+    access: &mut SignIns,
     utf8_accept: bool,
     selected_mailbox: Option<&str>,
     message_limit: Option<usize>,
@@ -647,6 +673,12 @@ async fn handle_catenate(
         )
         .await?;
         return Ok(failure());
+    }
+    if signed_out(reader, access, db_path).await? {
+        remove_staged_appends(&staged).await;
+        return Ok(Outcome {
+            close_connection: true,
+        });
     }
     let cleanup_paths = staged
         .iter()

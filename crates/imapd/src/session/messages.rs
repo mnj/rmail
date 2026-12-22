@@ -395,6 +395,8 @@ impl Session {
             options,
             self.auth_policy.timeouts().idle,
             notify,
+            &mut self.access,
+            self.db_path.as_deref(),
         )
         .await?;
         if self

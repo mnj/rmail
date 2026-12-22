@@ -275,13 +275,15 @@ impl Session {
         call: &Invocation<'_>,
     ) -> Result<Flow> {
         self.sync_quota().await?;
+        let address = self.address().to_string();
         let outcome = commands::append::handle(
             reader,
             call.tag,
             call.args,
             &self.mail_root,
             self.db_path.as_deref(),
-            self.address(),
+            &address,
+            &mut self.access,
             self.state.utf8_enabled(),
             // CATENATE URLs without a mailbox refer to the selected one; a
             // shared one's name is not in the user's account, so such URLs
@@ -434,6 +436,7 @@ impl Session {
         self.contexts.clear();
         self.selected = outcome.selected;
         self.state.selected_mailbox = self.selected.as_ref().map(|mailbox| mailbox.name.clone());
+        self.watch_owner().await;
         self.respond(reader, call.tag, &call.name, outcome.response.encode())
             .await
     }

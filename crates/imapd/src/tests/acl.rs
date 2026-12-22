@@ -321,3 +321,29 @@ async fn grants_follow_renames_and_children_inherit_them() {
             .ends_with("NO [NONEXISTENT]")
     );
 }
+
+/// A selected shared mailbox is its owner's: the session does not go on in
+/// a new account with the owner's address.
+#[tokio::test]
+async fn a_session_in_a_shared_mailbox_ends_with_the_owners_account() {
+    let server = server();
+    let mut owner = Client::login(&server, OWNER).await;
+    let granted = owner.run(&format!("SETACL Projects {FRIEND} lr")).await;
+    assert_eq!(granted, "OK");
+    let mut friend = Client::login(&server, FRIEND).await;
+    let mut elsewhere = Client::login(&server, FRIEND).await;
+    let selected = friend.run(&format!("SELECT {SHARED}")).await;
+    assert!(selected.contains("* 1 EXISTS"), "{selected}");
+    rmail_common::accounts::remove(&server.db_path, &server.mail_root, OWNER).unwrap();
+    friend
+        .reader
+        .get_mut()
+        .write_all(b"X1 FETCH 1 BODY[]\r\n")
+        .await
+        .unwrap();
+    let lines = read_until_contains_bounded(&mut friend.reader, "* BYE").await;
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    // One with a mailbox of its own user goes on.
+    let selected = elsewhere.run("SELECT INBOX").await;
+    assert!(selected.ends_with("OK [READ-WRITE]"), "{selected}");
+}

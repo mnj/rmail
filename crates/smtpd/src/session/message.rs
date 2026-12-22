@@ -124,6 +124,11 @@ impl Session {
             DataReadResult::Eof => return Ok(Flow::Close),
         };
 
+        // Sending it can take the client as long as it likes.
+        if self.signed_out(reader).await? {
+            return Ok(Flow::Close);
+        }
+
         let mut event = self.trace.event(
             self.peer,
             self.message_id.clone(),

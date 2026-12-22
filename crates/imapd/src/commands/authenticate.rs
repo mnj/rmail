@@ -11,7 +11,7 @@ use crate::{
 
 pub(crate) struct Outcome {
     pub(crate) response: Option<Response>,
-    pub(crate) authenticated_mailbox: Option<String>,
+    pub(crate) access: Option<rmail_common::access::Access>,
     pub(crate) disconnected: bool,
 }
 
@@ -41,7 +41,7 @@ pub(crate) async fn handle_password(
         Err(ProtocolError::Eof) => {
             return Outcome {
                 response: None,
-                authenticated_mailbox: None,
+                access: None,
                 disconnected: true,
             };
         }
@@ -87,7 +87,7 @@ pub(crate) async fn handle_password(
                             .with_code(format!("CAPABILITY {authenticated_capabilities}")),
                     ),
                 ),
-                authenticated_mailbox: Some(mailbox.address.to_ascii_lowercase()),
+                access: Some(rmail_common::access::Access::to(&mailbox)),
                 disconnected: false,
             }
         }
@@ -200,7 +200,7 @@ pub(crate) async fn handle_oauth(
                     .with_code(format!("CAPABILITY {authenticated_capabilities}")),
             ),
         ),
-        authenticated_mailbox: Some(mailbox.address.to_ascii_lowercase()),
+        access: Some(rmail_common::access::Access::to(&mailbox)),
         disconnected: false,
     }
 }
@@ -403,7 +403,7 @@ pub(crate) async fn handle_scram(
                     .with_code(format!("CAPABILITY {authenticated_capabilities}")),
             ),
         ),
-        authenticated_mailbox: Some(mailbox.address.to_ascii_lowercase()),
+        access: Some(rmail_common::access::Access::to(&mailbox)),
         disconnected: false,
     }
 }
@@ -424,7 +424,7 @@ fn protocol_failure(tag: &str, error: ProtocolError, context: &str) -> Outcome {
 fn disconnected() -> Outcome {
     Outcome {
         response: None,
-        authenticated_mailbox: None,
+        access: None,
         disconnected: true,
     }
 }
@@ -459,7 +459,7 @@ fn terminal(tag: &str, status: Status, text: impl Into<String>, code: Option<&st
     }
     Outcome {
         response: Some(Response::new().status(line)),
-        authenticated_mailbox: None,
+        access: None,
         disconnected: false,
     }
 }
