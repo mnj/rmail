@@ -108,7 +108,7 @@ pub const GROUPS: &[SettingGroup] = &[
     SettingGroup {
         id: "network",
         label: "Listeners",
-        description: "Socket addresses each service binds. Use [::]:port for dual-stack wildcards.",
+        description: "Socket addresses each service binds. For every address use both 0.0.0.0:port (IPv4) and [::]:port (IPv6).",
     },
     SettingGroup {
         id: "tls",
@@ -343,7 +343,7 @@ pub const SETTINGS: &[SettingSpec] = &[
         "global.listeners.http",
         "network",
         "Plain HTTP",
-        "Usually [::]:80. Answers ACME http-01 challenges and redirects every other request to HTTPS.",
+        "Usually 0.0.0.0:80 and [::]:80. Answers ACME http-01 challenges and redirects every other request to HTTPS.",
         SettingKind::AddressList,
         WEB,
     ),
@@ -359,7 +359,7 @@ pub const SETTINGS: &[SettingSpec] = &[
         "global.tcp_listener.ipv6_only",
         "network",
         "IPv6-only wildcards",
-        "When off, a single [::]:port socket also accepts IPv4.",
+        "When off, a [::]:port listener also accepts IPv4, and a 0.0.0.0 listener on the same port fails to start.",
         SettingKind::Bool,
         ALL_LISTENERS,
     ),

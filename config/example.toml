@@ -6,7 +6,7 @@
 #
 #   rmail_ctl settings list
 #   rmail_ctl settings set global.hostname mail.example.com
-#   rmail_ctl settings set global.listeners.smtp '["[::]:25"]'
+#   rmail_ctl settings set global.listeners.smtp '["0.0.0.0:25", "[::]:25"]'
 #   rmail_ctl settings set global.tls_cert /etc/rmail/tls/fullchain.pem
 #
 # Other keys in this file are ignored, with a warning in the service logs.
