@@ -3,7 +3,7 @@
 
 use rusqlite::Connection;
 
-use super::commands::Account;
+use super::commands::{Account, allowed, not_deleted};
 use super::pim::email_time;
 use super::state::{self, Items};
 use super::wbxml::Element;
@@ -168,13 +168,16 @@ pub(super) fn sync_collection(
                     }
                 }
                 "Delete" => {
-                    notes::delete(
+                    let deleted = notes::delete(
                         &account.state.mail_root,
                         &account.user.domain,
                         &account.user.localpart,
                         &server_id,
-                    )?;
+                    );
                     base.remove(&server_id);
+                    if !allowed(deleted)? {
+                        responses.push(not_deleted(server_id));
+                    }
                 }
                 "Fetch" => {
                     let found = all(account)?.into_iter().find(|n| n.id == server_id);

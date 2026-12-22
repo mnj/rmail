@@ -691,6 +691,24 @@ fn sync(account: &Account, request: Option<Element>, body: &[u8]) -> anyhow::Res
     ))
 }
 
+/// Whether a deletion went through; a mailbox on legal hold refuses it,
+/// which concerns that item and not the rest of the request.
+pub(super) fn allowed<T>(deleted: anyhow::Result<T>) -> anyhow::Result<bool> {
+    match deleted {
+        Ok(_) => Ok(true),
+        Err(error) if error.is::<imap_state::LegalHold>() => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// The answer to a refused deletion. Of the statuses for one item, 6 is the
+/// one that tells the device not to try again (MS-ASCMD 2.2.3.177.17).
+pub(super) fn not_deleted(id: String) -> Element {
+    Element::new("AirSync:Delete")
+        .with(Element::text("AirSync:ServerId", id))
+        .with(Element::text("AirSync:Status", "6"))
+}
+
 fn sync_collection(
     account: &Account,
     db: &Connection,
@@ -784,14 +802,14 @@ fn sync_collection(
                             &account.user.domain,
                             &account.user.localpart,
                         );
-                        if deletes_as_moves {
+                        let deleted = if deletes_as_moves {
                             imap_state::delete_or_trash_message_by_uid(
                                 root,
                                 domain,
                                 local,
                                 &folder,
                                 message.uid,
-                            )?;
+                            )
                         } else {
                             imap_state::delete_message_by_uid(
                                 root,
@@ -799,8 +817,13 @@ fn sync_collection(
                                 local,
                                 &folder,
                                 message.uid,
-                            )?;
+                            )
+                        };
+                        if !allowed(deleted)? {
+                            responses.push(not_deleted(id));
                         }
+                        // One that stays is new to the device again, which
+                        // has removed it.
                         base.remove(&message.uid);
                         touched = true;
                     }
@@ -1228,14 +1251,18 @@ fn item_operations(account: &Account, request: Option<&Element>) -> anyhow::Resu
                     Some(folder) => {
                         let (_, messages) = account.messages(&folder)?;
                         let uids: Vec<u64> = messages.iter().map(|m| m.uid).collect();
-                        imap_state::delete_messages_by_uid(
+                        let deleted = allowed(imap_state::delete_messages_by_uid(
                             account.root(),
                             &account.user.domain,
                             &account.user.localpart,
                             &folder,
                             &uids,
-                        )?;
-                        result.push(Element::text("ItemOperations:Status", "1"));
+                        ))?;
+                        // 16: access denied.
+                        result.push(Element::text(
+                            "ItemOperations:Status",
+                            if deleted { "1" } else { "16" },
+                        ));
                     }
                     None => result.push(Element::text("ItemOperations:Status", "6")),
                 }

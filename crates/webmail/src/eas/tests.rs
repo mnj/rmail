@@ -2155,3 +2155,146 @@ async fn only_commands_that_are_answered_are_advertised() {
         501
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_legal_hold_refuses_deletions_one_by_one() {
+    let td = tempfile::tempdir().unwrap();
+    let state = phone(&td);
+    let root = &state.mail_root;
+    for subject in ["Kept", "Read"] {
+        let message = format!("From: ann@remote.test\r\nSubject: {subject}\r\n\r\nx\r\n");
+        imap_state::deliver_message(root, "example.test", "user", message.as_bytes()).unwrap();
+    }
+    let inbox = folder_ids(&state).await["2"].clone();
+    let (_, key) = exchange(&state, &inbox, "0", Vec::new()).await;
+    let (first, key) = exchange(&state, &inbox, &key, Vec::new()).await;
+    let ids: Vec<String> = first
+        .child("AirSync:Commands")
+        .unwrap()
+        .children_named("AirSync:Add")
+        .map(|add| add.value("AirSync:ServerId").unwrap())
+        .collect();
+    imap_state::set_legal_hold(root, "example.test", "user", true).unwrap();
+
+    // A deletion for good, along with a change that is allowed.
+    let delete =
+        Element::new("AirSync:Delete").with(Element::text("AirSync:ServerId", ids[0].clone()));
+    let read = item(
+        "AirSync:Change",
+        ("AirSync:ServerId", &ids[1]),
+        Element::new("AirSync:ApplicationData").with(Element::text("Email:Read", "1")),
+    );
+    let mut request = sync_request(
+        &inbox,
+        &key,
+        Some(
+            Element::new("AirSync:Commands")
+                .with(delete.clone())
+                .with(read),
+        ),
+        None,
+    );
+    let sent = &mut request.children[0].children[0];
+    sent.children.retain(|c| !c.is("AirSync:DeletesAsMoves"));
+    sent.children
+        .insert(2, Element::text("AirSync:DeletesAsMoves", "0"));
+    let answer = call(&state, "Sync", Some(&request)).await;
+    let answer = collection(&answer);
+    assert_eq!(answer.value("AirSync:Status").as_deref(), Some("1"));
+    let refused = answer
+        .child("AirSync:Responses")
+        .unwrap()
+        .child("AirSync:Delete")
+        .unwrap();
+    assert_eq!(
+        (
+            refused.value("AirSync:ServerId"),
+            refused.value("AirSync:Status").as_deref()
+        ),
+        (Some(ids[0].clone()), Some("6"))
+    );
+    // The device has removed it, so it gets it back.
+    let back = answer.child("AirSync:Commands").unwrap();
+    assert_eq!(back.children.len(), 1);
+    assert_eq!(
+        back.child("AirSync:Add").unwrap().value("AirSync:ServerId"),
+        Some(ids[0].clone())
+    );
+    let messages = stored(&state, "INBOX");
+    assert_eq!(messages.len(), 2);
+    assert!(messages.iter().any(|m| {
+        ids[1].ends_with(&format!(":{}", m.uid)) && m.flags.iter().any(|f| f == "\\Seen")
+    }));
+
+    // To the Trash is no deletion.
+    let key = answer.value("AirSync:SyncKey").unwrap();
+    let (answer, _) = exchange(&state, &inbox, &key, vec![delete]).await;
+    assert!(answer.child("AirSync:Responses").is_none(), "{answer:?}");
+    assert_eq!(stored(&state, "INBOX").len(), 1);
+
+    // Emptying a folder fails for that folder only.
+    let empty = Element::new("ItemOperations:ItemOperations").with(
+        Element::new("ItemOperations:EmptyFolderContents")
+            .with(Element::text("AirSync:CollectionId", inbox.clone())),
+    );
+    let emptied = call(&state, "ItemOperations", Some(&empty)).await;
+    assert_eq!(
+        emptied
+            .child("ItemOperations:Response")
+            .and_then(|r| r.child("ItemOperations:EmptyFolderContents"))
+            .and_then(|e| e.value("ItemOperations:Status"))
+            .as_deref(),
+        Some("16")
+    );
+    assert_eq!(stored(&state, "INBOX").len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn notes_under_a_legal_hold_can_be_edited_but_not_deleted() {
+    let td = tempfile::tempdir().unwrap();
+    let state = phone(&td);
+    let save = |id: Option<&str>, text: &str| {
+        crate::notes::save(
+            &state.mail_root,
+            "user@example.test",
+            "example.test",
+            "user",
+            id,
+            text,
+        )
+        .unwrap()
+    };
+    let note = save(None, "Milk");
+    let notes = folder_ids(&state).await["10"].clone();
+    let (_, key) = exchange(&state, &notes, "0", Vec::new()).await;
+    let (_, key) = exchange(&state, &notes, &key, Vec::new()).await;
+    imap_state::set_legal_hold(&state.mail_root, "example.test", "user", true).unwrap();
+    let edited = save(Some(&note.id), "Milk and eggs");
+    assert_eq!(edited.id, note.id);
+    let all = crate::notes::list(&state.mail_root, "example.test", "user").unwrap();
+    assert_eq!(all.len(), 1, "one version is the note");
+    assert_eq!(
+        stored(&state, "Trash").len(),
+        1,
+        "and the other is still there"
+    );
+
+    let (_, key) = exchange(&state, &notes, &key, Vec::new()).await;
+    let delete =
+        Element::new("AirSync:Delete").with(Element::text("AirSync:ServerId", note.id.clone()));
+    let (answer, _) = exchange(&state, &notes, &key, vec![delete]).await;
+    assert_eq!(
+        answer
+            .child("AirSync:Responses")
+            .and_then(|r| r.child("AirSync:Delete"))
+            .and_then(|d| d.value("AirSync:Status"))
+            .as_deref(),
+        Some("6")
+    );
+    assert!(
+        answer
+            .child("AirSync:Commands")
+            .and_then(|c| c.child("AirSync:Add"))
+            .is_some()
+    );
+}

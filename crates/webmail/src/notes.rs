@@ -326,7 +326,14 @@ pub(crate) fn save(
         vec!["\\Seen".to_string()],
     )?;
     if let Some(previous) = &existing {
-        imap_state::delete_message_by_uid(root, domain, local, &previous.folder, previous.uid)?;
+        let (folder, uid) = (&previous.folder, previous.uid);
+        match imap_state::delete_message_by_uid(root, domain, local, folder, uid) {
+            // On legal hold the previous version is kept, out of the way.
+            Err(error) if error.is::<imap_state::LegalHold>() => {
+                imap_state::move_message_by_uid(root, domain, local, folder, uid, "Trash")?;
+            }
+            deleted => deleted?,
+        }
     }
     list(root, domain, local)?
         .into_iter()
