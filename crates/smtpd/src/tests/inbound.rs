@@ -236,6 +236,66 @@ async fn signed_in_users_are_not_held_to_their_own_dmarc_policy() {
     assert_eq!((fixture.inbox().len(), fixture.junk().len()), (1, 0));
 }
 
+/// Over the listeners as the server starts them, with one setting for all.
+#[tokio::test]
+async fn only_port_25_enforces_dmarc() {
+    use crate::listener::{ListenerContext, run_listener};
+    use tokio_rustls::TlsConnector;
+    use tokio_rustls::rustls::ServerName;
+
+    let from = "user@example.test";
+    let fixture = Fixture::new();
+    fixture.results(from, dmarc("reject", false));
+    let (cert, key) = rmail_common::test_support::localhost_cert();
+    let tls = crate::tls::load_tls_context(cert, key).unwrap();
+    let (_sender, tls) = tokio::sync::watch::channel(Some(tls));
+    let template = ListenerContext {
+        mail_root: fixture.mail_root.to_string_lossy().to_string(),
+        tls,
+        db_path: Some(fixture.db_path.to_string_lossy().to_string()),
+        enforce_dmarc: true,
+        security: Arc::new(fixture.security.clone()),
+        session_limit: Arc::new(tokio::sync::Semaphore::new(10)),
+        service: SmtpService::Mta,
+        implicit_tls: false,
+        shutdown: rmail_common::runtime::GracefulShutdown::new(),
+    };
+    let message = "From: user@example.test\r\nSubject: note\r\n\r\nto self\r\n";
+    for (service, implicit_tls, expected) in [
+        (SmtpService::Submission, true, ACCEPTED),
+        (
+            SmtpService::Mta,
+            false,
+            "554 5.7.1 Message rejected by DMARC policy",
+        ),
+    ] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let context = template.serving(service, implicit_tls);
+        let server = tokio::spawn(run_listener(address.to_string(), listener, context));
+        let tcp = tokio::net::TcpStream::connect(address).await.unwrap();
+        let mut stream: Box<dyn crate::AsyncStream + Send> = if implicit_tls {
+            let connector = TlsConnector::from(Arc::new(pinned_tls_client_config().0));
+            let name = ServerName::try_from("localhost").unwrap();
+            Box::new(connector.connect(name, tcp).await.unwrap())
+        } else {
+            Box::new(tcp)
+        };
+        let mut commands = b"EHLO client.test\r\n".to_vec();
+        if service == SmtpService::Submission {
+            commands.extend_from_slice(AUTH_USER.as_bytes());
+        }
+        commands.extend(mail(from, &["user@example.test"], message));
+        commands.extend_from_slice(b"QUIT\r\n");
+        stream.write_all(&commands).await.unwrap();
+        stream.flush().await.unwrap();
+        let replies = read_until(&mut BufReader::new(stream), "221 2.0.0 Bye").await;
+        assert!(replies.contains(expected), "{service:?}: {replies}");
+        server.abort();
+    }
+    assert_eq!((fixture.inbox().len(), fixture.junk().len()), (1, 0));
+}
+
 // Recipients an accepted message does not reach.
 
 const TWO: &[&str] = &["postmaster@example.test", "user@example.test"];

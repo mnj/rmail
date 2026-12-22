@@ -25,6 +25,8 @@ pub(crate) struct ListenerContext {
     pub mail_root: String,
     pub tls: TlsReceiver,
     pub db_path: Option<String>,
+    /// `global.enforce_dmarc`, the same for every listener: the session
+    /// applies it to mail from outside only.
     pub enforce_dmarc: bool,
     pub security: Arc<SecurityConfig>,
     pub session_limit: Arc<Semaphore>,
@@ -32,6 +34,19 @@ pub(crate) struct ListenerContext {
     /// SMTPS: TLS starts before the greeting instead of via STARTTLS.
     pub implicit_tls: bool,
     pub shutdown: GracefulShutdown,
+}
+
+impl ListenerContext {
+    /// The context of a listener for `service`. The listeners differ in
+    /// nothing else: which policies apply follows from the service and is
+    /// decided in the session, so that a listener cannot miss one.
+    pub(crate) fn serving(&self, service: SmtpService, implicit_tls: bool) -> Self {
+        Self {
+            service,
+            implicit_tls,
+            ..self.clone()
+        }
+    }
 }
 
 pub(crate) async fn run_listener(

@@ -110,10 +110,7 @@ impl Session {
     /// Greylisting applies only to unauthenticated inbound SMTP from a known
     /// peer; authenticated submission and LMTP are never delayed.
     fn greylist_defer(&self, address: &str) -> Option<u64> {
-        if !self.security.greylist_enabled
-            || self.service != SmtpService::Mta
-            || self.authenticated_user.is_some()
-        {
+        if !self.security.greylist_enabled || !self.is_inbound() {
             return None;
         }
         let ip = self.peer?.ip();

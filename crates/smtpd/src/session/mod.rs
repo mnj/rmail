@@ -647,6 +647,14 @@ impl Session {
         self.service == SmtpService::Submission || self.authenticated_user.is_some()
     }
 
+    /// The mail comes from outside: port 25, not signed in. Only then do the
+    /// policies about strangers apply (DMARC, blocklists, greylisting). A
+    /// signed-in user's message comes from their own computer, and LMTP mail
+    /// from this site's relay, so the peer's address says nothing about either.
+    fn is_inbound(&self) -> bool {
+        self.service == SmtpService::Mta && self.authenticated_user.is_none()
+    }
+
     /// The AUTH extension is offered on this session (EHLO lists it until
     /// the client authenticates).
     fn auth_supported(&self) -> bool {
@@ -893,10 +901,7 @@ impl Session {
 
     /// Blocklist check for unauthenticated inbound (port 25) clients only.
     async fn dnsbl_listing(&self) -> Option<rmail_common::dnsbl::Listing> {
-        if self.security.dnsbl_zones.is_empty()
-            || self.service != SmtpService::Mta
-            || self.authenticated_user.is_some()
-        {
+        if self.security.dnsbl_zones.is_empty() || !self.is_inbound() {
             return None;
         }
         rmail_common::dnsbl::check(

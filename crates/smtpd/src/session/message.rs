@@ -172,7 +172,7 @@ impl Session {
         metrics::add_bytes_received(data.len() as u64);
         session_log!(self, "info", "message_received", { "message_id": self.message_id, "bytes": data.len(), "recipient_count": self.tx.rcpts.len() });
         let auth = self.authenticate_sender(&data).await;
-        if self.service == SmtpService::Mta && self.authenticated_user.is_none() {
+        if self.is_inbound() {
             self.report_dmarc(&auth, &data).await;
         }
         match self.dmarc_action(&auth) {
@@ -582,12 +582,9 @@ impl Session {
         }
     }
 
-    /// What to do with the message under the policy of its From domain. The
-    /// policy is about mail arriving from outside: a signed-in user's message
-    /// comes from their own computer, and LMTP mail from this site's relay,
-    /// so SPF says nothing about either.
+    /// What to do with the message under the policy of its From domain.
     fn dmarc_action(&self, auth: &AuthenticationResults) -> DmarcAction {
-        if self.service != SmtpService::Mta || self.authenticated_user.is_some() {
+        if !self.is_inbound() {
             return DmarcAction::Deliver;
         }
         match auth.dmarc.as_deref() {

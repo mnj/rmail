@@ -222,13 +222,13 @@ async fn main() -> Result<()> {
     };
     let tcp = cfg.global.tcp_listener.clone();
     let mut listeners = JoinSet::new();
-    // Port 25: MTA policy, DMARC enforcement as configured.
+    // Port 25: MTA policy.
     spawn_listeners(
         &mut listeners,
         cfg.global.smtp_listeners(),
         "smtp",
         &tcp,
-        ListenerContext { ..template.clone() },
+        template.serving(SmtpService::Mta, false),
     )?;
     // RFC 2033 LMTP: local delivery only; never authenticates or relays.
     spawn_listeners(
@@ -236,11 +236,7 @@ async fn main() -> Result<()> {
         cfg.global.lmtp_listeners(),
         "lmtp",
         &tcp,
-        ListenerContext {
-            service: SmtpService::Lmtp,
-            enforce_dmarc: false,
-            ..template.clone()
-        },
+        template.serving(SmtpService::Lmtp, false),
     )?;
     // RFC 8314 implicit-TLS submission.
     let smtps = cfg.global.smtps_listeners();
@@ -250,11 +246,7 @@ async fn main() -> Result<()> {
             smtps,
             "smtps",
             &tcp,
-            ListenerContext {
-                service: SmtpService::Submission,
-                implicit_tls: true,
-                ..template.clone()
-            },
+            template.serving(SmtpService::Submission, true),
         )?;
     } else if !smtps.is_empty() {
         smtp_log!("warn", "implicit_tls_listener_disabled", { "reason": "TLS certificate or key unavailable" });
@@ -265,11 +257,7 @@ async fn main() -> Result<()> {
         cfg.global.submission_listeners(),
         "submission",
         &tcp,
-        ListenerContext {
-            service: SmtpService::Submission,
-            enforce_dmarc: false,
-            ..template
-        },
+        template.serving(SmtpService::Submission, false),
     )?;
 
     rmail_common::heartbeat::spawn(std::path::Path::new(&cfg.global.mail_root), "smtpd");
