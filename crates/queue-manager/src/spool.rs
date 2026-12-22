@@ -13,10 +13,11 @@ use std::collections::{BTreeSet, BinaryHeap};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
-use rmail_common::outbound::{QueueControl, control_path_for_eml};
+use rmail_common::config::OutboundConfig;
+use rmail_common::outbound::{DeliverBy, DeliverByMode, QueueControl, control_path_for_eml};
 use serde::Serialize;
 
 use crate::{move_message_and_control, write_control_atomic};
@@ -128,6 +129,7 @@ struct Head {
     sender: Option<String>,
     recipient: Option<String>,
     subject: Option<String>,
+    deliver_by: Option<DeliverBy>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -144,6 +146,10 @@ pub struct Entry {
     pub control: Option<QueueControl>,
     /// The last error in plain words; `control.last_error` has the original.
     pub problem: Option<String>,
+    /// Unix time at which a message still in the queue is returned to its
+    /// sender; `None` when it is out of the queue or the settings are not
+    /// known.
+    pub gives_up_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -166,7 +172,7 @@ pub struct Selection {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
-    /// Deliver now, with a fresh set of attempts. From `failed` and `sent`
+    /// Deliver now, with the full time to try again. From `failed` and `sent`
     /// the message goes back to the queue. What was sent goes out a second
     /// time, so that is refused for more than one message at once.
     Retry,
@@ -276,6 +282,8 @@ fn parse_head(data: &[u8]) -> Head {
             head.sender = address(value);
         } else if let Some(value) = line.strip_prefix("X-RMail-Envelope-To:") {
             head.recipient = address(value);
+        } else if let Some(value) = line.strip_prefix("X-RMail-Deliver-By:") {
+            head.deliver_by = DeliverBy::decode(value).ok();
         }
     }
     let mut subject: Option<String> = None;
@@ -321,7 +329,12 @@ fn read_control(eml: &Path) -> Option<QueueControl> {
 
 /// One message for the list, or `None` when it does not match or has left
 /// the spool since its name was read.
-fn read_entry(dir: &Path, name: &str, filter: &Filter) -> Option<Entry> {
+fn read_entry(
+    dir: &Path,
+    name: &str,
+    filter: &Filter,
+    policy: Option<&OutboundConfig>,
+) -> Option<Entry> {
     let eml = dir.join(name);
     let (data, metadata) = read_start(&eml, HEAD_BYTES).ok()?;
     let head = parse_head(&data);
@@ -338,7 +351,21 @@ fn read_entry(dir: &Path, name: &str, filter: &Filter) -> Option<Entry> {
             let age = modified.duration_since(UNIX_EPOCH).ok()?;
             i64::try_from(age.as_secs()).ok()
         });
+    let gives_up_at = policy.and_then(|policy| {
+        let since = control
+            .as_ref()
+            .and_then(|control| control.requeued_at)
+            .or(queued_at)?;
+        let expires = since.saturating_add(policy.lifetime_seconds(head.sender.is_none()));
+        // RFC 2852: the sender may want it back sooner.
+        let return_by = head
+            .deliver_by
+            .filter(|by| by.mode == DeliverByMode::Return)
+            .map(|by| by.deadline);
+        Some(return_by.map_or(expires, |by| by.min(expires)))
+    });
     Some(Entry {
+        gives_up_at,
         name: name.to_string(),
         sender: head.sender,
         recipient: head.recipient,
@@ -350,14 +377,17 @@ fn read_entry(dir: &Path, name: &str, filter: &Filter) -> Option<Entry> {
     })
 }
 
-/// One page of a spool, newest message first.
+/// One page of a spool, newest message first. `policy` tells when queued
+/// messages are given up.
 pub fn list(
     mail_root: &Path,
     spool: Spool,
     filter: &Filter,
     before: Option<&str>,
     limit: usize,
+    policy: Option<&OutboundConfig>,
 ) -> Result<Page> {
+    let policy = policy.filter(|_| matches!(spool, Spool::Queue | Spool::Inflight));
     let limit = limit.clamp(1, MAX_PAGE);
     let dir = spool.dir(mail_root);
     let keep = if filter.is_empty() {
@@ -371,7 +401,7 @@ pub fn list(
     let mut entries = Vec::new();
     let mut last = None;
     for name in names.by_ref() {
-        entries.extend(read_entry(&dir, &name, filter));
+        entries.extend(read_entry(&dir, &name, filter, policy));
         last = Some(name);
         if entries.len() == limit || started.elapsed() > SCAN_TIME {
             break;
@@ -446,10 +476,7 @@ pub fn apply(mail_root: &Path, spool: Spool, names: &[String], action: Action) -
             Action::Promote { priority } => change_queued(mail_root, name, |control| {
                 control.priority = priority;
             }),
-            _ if spool == Spool::Queue => change_queued(mail_root, name, |control| {
-                control.attempts = 0;
-                control.next_try = None;
-            }),
+            _ if spool == Spool::Queue => change_queued(mail_root, name, QueueControl::requeue),
             _ => return_to_queue(mail_root, spool, name),
         };
         outcome.record(name, spool, changed);
@@ -513,14 +540,13 @@ fn change_queued(
     if !eml.is_file() {
         return Ok(false);
     }
-    let mut control = read_control(&eml).unwrap_or_else(|| QueueControl::new(5, 0));
+    let mut control = read_control(&eml).unwrap_or_else(|| QueueControl::new(0));
     change(&mut control);
     write_control_atomic(&control_path_for_eml(&eml), &control)?;
     Ok(true)
 }
 
-/// Queue a failed or sent message again, as if it had just been submitted:
-/// its age decides when delivery is given up and when it is cleaned up.
+/// Queue a failed or sent message again, with a new time to live.
 fn return_to_queue(mail_root: &Path, spool: Spool, name: &str) -> Result<bool> {
     let _lock = lock_spool(&maildrop(mail_root))?;
     let eml = spool.dir(mail_root).join(name);
@@ -530,17 +556,11 @@ fn return_to_queue(mail_root: &Path, spool: Spool, name: &str) -> Result<bool> {
     if Spool::Inflight.dir(mail_root).join(name).exists() {
         bail!("it is being delivered");
     }
-    let mut control = read_control(&eml).unwrap_or_else(|| QueueControl::new(5, 0));
-    control.attempts = 0;
-    control.next_try = None;
+    let mut control = read_control(&eml).unwrap_or_else(|| QueueControl::new(0));
+    control.requeue();
     control.last_error = None;
     control.last_smtp_code = None;
     control.last_enhanced_status = None;
-    control.delay_notification_sent = false;
-    control.created_at = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64;
     // Reset where it is first: after a crash the message is either still in
     // its old spool or in the queue with a fresh record.
     write_control_atomic(&control_path_for_eml(&eml), &control)?;
@@ -585,6 +605,20 @@ fn delete(mail_root: &Path, spool: Spool, names: &BTreeSet<&String>) -> Result<O
 /// status code (RFC 3463), the reply code or rMail's own message.
 pub fn explain(control: &QueueControl) -> Option<String> {
     let error = control.last_error.as_deref()?;
+    // What the worker puts before the last error of an expired message.
+    if let Some((hours, reason)) = error
+        .strip_prefix("not delivered within ")
+        .and_then(|rest| rest.split_once(" hours; "))
+    {
+        return Some(format!(
+            "Given up after {hours} hours. {}",
+            explain_error(control, reason)
+        ));
+    }
+    Some(explain_error(control, error))
+}
+
+fn explain_error(control: &QueueControl, error: &str) -> String {
     let lower = error.to_lowercase();
     let has = |needles: &[&str]| needles.iter().any(|needle| lower.contains(needle));
     let detail = control
@@ -598,7 +632,15 @@ pub fn explain(control: &QueueControl) -> Option<String> {
     } else if has(&["(deliverby)"]) || detail == Some("4.7") {
         "It could not be delivered in the time allowed."
     } else if has(&["auth rejected"]) {
-        "The relay did not accept the user name and password set for it."
+        if code.is_some_and(|code| code < 500) {
+            "The relay could not check the user name and password set for it."
+        } else {
+            "The relay did not accept the user name and password set for it. Correct them on the Routing page."
+        }
+    } else if has(&["its credentials are not sent"]) {
+        "The connection to the relay is not secure, so the user name and password set for it were not sent."
+    } else if has(&["does not offer auth"]) {
+        "The relay offers no way to sign in that this server supports."
     } else if has(&["greylist", "graylist"]) {
         "The recipient's server makes unknown senders wait (greylisting). A later attempt normally succeeds."
     } else if has(&["null mx"]) {
@@ -631,7 +673,7 @@ pub fn explain(control: &QueueControl) -> Option<String> {
     } else {
         "Delivery failed."
     };
-    Some(text.to_string())
+    text.to_string()
 }
 
 fn explain_status(detail: &str) -> Option<&'static str> {
@@ -685,7 +727,7 @@ mod tests {
             ),
         )
         .unwrap();
-        let mut control = QueueControl::new(5, 0);
+        let mut control = QueueControl::new(0);
         control.attempts = 3;
         control.next_try = Some(i64::MAX);
         control.created_at = 1_700_000_000;
@@ -718,7 +760,7 @@ mod tests {
             "ann@example.test",
             "bob@far.test",
         );
-        let page = list(td.path(), Spool::Failed, &Filter::default(), None, 50).unwrap();
+        let page = list(td.path(), Spool::Failed, &Filter::default(), None, 50, None).unwrap();
         let entry = &page.entries[0];
         assert_eq!(entry.sender.as_deref(), Some("ann@example.test"));
         assert_eq!(entry.recipient.as_deref(), Some("bob@far.test"));
@@ -730,6 +772,48 @@ mod tests {
         );
         let control = entry.control.as_ref().unwrap();
         assert!(control.last_error.as_ref().unwrap().contains("550 5.1.1"));
+    }
+
+    #[test]
+    fn waiting_messages_say_when_they_are_given_up() {
+        const HOUR: i64 = 3600;
+        const QUEUED: i64 = 1_700_000_000;
+        let td = tempfile::tempdir().unwrap();
+        put(td.path(), Spool::Queue, "4.eml", "a@b.test", "c@d.test");
+        put(td.path(), Spool::Queue, "3.eml", "", "c@d.test");
+        let limited = put(td.path(), Spool::Queue, "2.eml", "a@b.test", "c@d.test");
+        let text = fs::read_to_string(&limited).unwrap();
+        fs::write(
+            &limited,
+            format!("X-RMail-Deliver-By: {};R\r\n{text}", QUEUED + 60),
+        )
+        .unwrap();
+        let retried = put(td.path(), Spool::Queue, "1.eml", "a@b.test", "c@d.test");
+        let mut control = read_control(&retried).unwrap();
+        control.requeued_at = Some(QUEUED + HOUR);
+        write_control_atomic(&control_path_for_eml(&retried), &control).unwrap();
+        put(td.path(), Spool::Failed, "1.eml", "a@b.test", "c@d.test");
+
+        let policy = OutboundConfig::default();
+        let shown = |spool, policy| {
+            list(td.path(), spool, &Filter::default(), None, 50, policy)
+                .unwrap()
+                .entries
+                .iter()
+                .map(|entry| entry.gives_up_at.map(|at| at - QUEUED))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            shown(Spool::Queue, Some(&policy)),
+            [
+                Some(120 * HOUR),
+                Some(48 * HOUR),
+                Some(60),
+                Some(121 * HOUR)
+            ]
+        );
+        assert_eq!(shown(Spool::Failed, Some(&policy)), [None]);
+        assert_eq!(shown(Spool::Queue, None), [None; 4]);
     }
 
     #[test]
@@ -753,7 +837,7 @@ mod tests {
         fs::write(dir.join("0.eml"), b"").unwrap();
         fs::write(dir.join(".hidden.eml"), b"").unwrap();
         let started = Instant::now();
-        let page = list(td.path(), Spool::Queue, &Filter::default(), None, 50).unwrap();
+        let page = list(td.path(), Spool::Queue, &Filter::default(), None, 50, None).unwrap();
         assert!(started.elapsed() < Duration::from_secs(5));
         assert_eq!(listed(&page), ["3.eml", "2.eml", "1.eml", "0.eml"]);
         assert_eq!(page.entries[0].size, 1 << 30);
@@ -775,7 +859,7 @@ mod tests {
             );
         }
         let page = |before: Option<&str>| {
-            list(td.path(), Spool::Sent, &Filter::default(), before, 2).unwrap()
+            list(td.path(), Spool::Sent, &Filter::default(), before, 2, None).unwrap()
         };
         let first = page(None);
         assert_eq!(listed(&first), ["104.eml", "103.eml"]);
@@ -788,7 +872,15 @@ mod tests {
         assert_eq!(listed(&third), ["100.eml"]);
         assert_eq!(third.next, None);
         let missing = tempfile::tempdir().unwrap();
-        let empty = list(missing.path(), Spool::Sent, &Filter::default(), None, 2).unwrap();
+        let empty = list(
+            missing.path(),
+            Spool::Sent,
+            &Filter::default(),
+            None,
+            2,
+            None,
+        )
+        .unwrap();
         assert_eq!((empty.total, empty.next), (0, None));
     }
 
@@ -804,7 +896,7 @@ mod tests {
         }
         let find = |sender: &str, recipient: &str, domain: &str| {
             let filter = Filter::new(sender, recipient, domain);
-            let page = list(td.path(), Spool::Failed, &filter, None, 50).unwrap();
+            let page = list(td.path(), Spool::Failed, &filter, None, 50, None).unwrap();
             let selection = select(td.path(), Spool::Failed, &filter).unwrap();
             assert!(selection.complete);
             assert_eq!(listed(&page), selection.names);
@@ -898,7 +990,9 @@ mod tests {
         assert_eq!(control.attempts, 0);
         assert_eq!(control.next_try, None);
         assert_eq!(control.last_error, None);
-        assert!(control.created_at > 1_700_000_000);
+        // Its time starts again, but reports still name the real arrival.
+        assert!(control.queued_since() > 1_700_000_000);
+        assert_eq!(control.created_at, 1_700_000_000);
     }
 
     #[test]
@@ -932,6 +1026,7 @@ mod tests {
         apply(td.path(), Spool::Queue, &one, Action::Retry).unwrap();
         let control = read_control(&eml).unwrap();
         assert_eq!((control.priority, control.attempts), (10, 0));
+        assert!(control.queued_since() > 1_700_000_000);
         assert_eq!(control.next_try, None);
         // Promoting what was sent would send it again under another name.
         put(td.path(), Spool::Sent, "2.eml", "a@b.test", "c@d.test");
@@ -1020,7 +1115,7 @@ mod tests {
     #[test]
     fn errors_are_explained_from_codes_and_from_our_own_messages() {
         let explain_with = |error: &str, code: Option<u16>, status: Option<&str>| {
-            let mut control = QueueControl::new(5, 0);
+            let mut control = QueueControl::new(0);
             control.last_error = Some(error.into());
             control.last_smtp_code = code;
             control.last_enhanced_status = status.map(str::to_string);
@@ -1040,8 +1135,58 @@ mod tests {
             )
             .contains("could not be reached")
         );
+        assert_eq!(
+            explain_with(
+                "not delivered within 120 hours; RCPT TO rejected: 452 4.2.2 full",
+                Some(452),
+                Some("4.2.2")
+            ),
+            "Given up after 120 hours. The recipient's mailbox is full."
+        );
+        // The worker's own errors, which come without a reply code.
+        for (error, status, expected) in [
+            (
+                "recipient domain far.test does not exist",
+                Some("5.1.2"),
+                "does not exist",
+            ),
+            (
+                "recipient domain far.test publishes a Null MX record",
+                Some("5.1.10"),
+                "does not accept mail",
+            ),
+            (
+                "remote host mx.far.test refused STARTTLS: 454 4.7.0 not now",
+                None,
+                "secure connection",
+            ),
+            (
+                "TLS handshake with mx.far.test timed out",
+                None,
+                "secure connection",
+            ),
+            ("timed out waiting for SMTP reply", None, "took too long"),
+            (
+                "timed out sending to the SMTP server",
+                None,
+                "took too long",
+            ),
+            (
+                "relay mx.far.test does not offer TLS, so its credentials are not sent",
+                None,
+                "were not sent",
+            ),
+            (
+                "relay mx.far.test does not offer AUTH PLAIN",
+                None,
+                "no way to sign in",
+            ),
+        ] {
+            let text = explain_with(error, None, status);
+            assert!(text.contains(expected), "{error}: {text}");
+        }
         assert!(explain_with("STARTTLS", None, None).contains("secure connection"));
         assert_eq!(explain_with("odd", None, None), "Delivery failed.");
-        assert_eq!(explain(&QueueControl::new(5, 0)), None);
+        assert_eq!(explain(&QueueControl::new(0)), None);
     }
 }

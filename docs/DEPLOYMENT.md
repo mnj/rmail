@@ -89,7 +89,7 @@ rmail_ctl settings list      # every setting with its default
 Important:
 
 - `rmail_outbound` reads `RMAIL_MAIL_ROOT` for spool placement and, when `RMAIL_CONFIG` is set,
-  reads the shared tracking-retention policy from the configuration
+  reads the shared tracking-retention policy and the `outbound.*` settings from the configuration
 - `rmail_web` binds to `127.0.0.1` by default and refuses non-loopback addresses until admin
   credentials exist
 - port 25 listeners use MTA policy; port 587 and implicit-TLS port 465 use submission policy
@@ -150,6 +150,32 @@ no TLS, or a certificate that does not verify, is not used. Install a private CA
 the system trust store to use a relay with an internal certificate. MTA-STS and DANE apply to MX delivery only, while REQUIRETLS messages still need TLS to the
 relay.
 
+When a relay refuses the username or password, its mail stays in the queue instead of bouncing.
+The console lists the relay under **Needs attention** and marks the route on the **Routing** page,
+and `rmail_outbound` logs `relay_login_refused`. Correct the route and the waiting messages go out
+at their next retry, or at once with **Retry now** on the **Delivery** page.
+
+## Outbound queue
+
+A message that cannot be delivered yet is tried again after growing pauses until it is too old,
+then returned to its sender. These settings (**Settings → Outbound queue**, or
+`rmail_ctl settings set`) take effect when `rmail_outbound` restarts:
+
+- `outbound.message_lifetime_hours` — how long mail is tried (default: `120`, 5 days)
+- `outbound.bounce_lifetime_hours` — the same for bounces and other mail with an empty sender
+  (default: `48`)
+- `outbound.max_retry_interval_minutes` — the longest pause between attempts (default: `120`)
+- `outbound.delay_notice_hours` — when the sender is told that a message is still waiting
+  (default: `4`; `0` sends no such notice). Senders who did not authenticate only get the notice
+  if they asked for it with `NOTIFY=DELAY`
+- `outbound.sent_retention_days` — how long a copy of delivered mail is kept in
+  `<mail_root>/outbound/sent/`, where it can be requeued (default: `3`; `0` keeps none)
+
+A refusal by the recipient's server, or a recipient domain that does not exist, returns the message
+at once. DNS timeouts and server failures never do. Messages queued by earlier versions follow the
+same rules, counted from when they were queued. Earlier versions kept delivered mail for ever: the
+first start of this version deletes copies older than the retention time.
+
 ## Forwarding and SRS
 
 Aliases, catchalls and Sieve `redirect` that point at other servers forward mail with ARC sealing.
@@ -198,7 +224,10 @@ rmail_ctl dkim list
 
 Every key of a sender domain signs its mail, so RSA and Ed25519 signatures go out side by side;
 keep an RSA key, since many verifiers still ignore Ed25519. Signatures cover From, To, Subject,
-Date, Message-ID, MIME-Version and Content-Type. A domain without keys is sent unsigned; a key that
+Date, Message-ID, MIME-Version and Content-Type, and when the message has them Reply-To, Cc,
+In-Reply-To, References, List-Unsubscribe and List-Unsubscribe-Post. Bounces and TLS reports that
+`rmail_outbound` writes are signed with the key of the server's host name, or of a domain above it
+(`example.com` for `mail.example.com`). A domain without keys is sent unsigned; a key that
 fails to sign stops the message from entering the queue.
 
 `rmail_ctl dkim set-arc example.com mail2026` makes an RSA key the ARC identity. rMail then verifies
@@ -548,8 +577,9 @@ Outbound transport security:
 - RFC 6710 `MT-PRIORITY` (MIXER policy) orders the outbound queue: urgent mail is claimed before normal and non-urgent mail. Only authenticated senders can raise a message's priority; mail from unauthenticated inbound clients can only be lowered. The priority is relayed to next hops that advertise the extension.
 - RFC 2852 `DELIVERBY` deadlines are kept in the queue. When a `BY=...;R` deadline passes the message is returned with a 5.4.7 failure DSN and not tried again; a `BY=...;N` deadline sends one 4.4.7 delay DSN and delivery continues. `R` mail is only relayed to next hops that advertise `DELIVERBY`.
 - RFC 1985 `ETRN` is offered on the inbound (port 25) service: `ETRN example.org` or `ETRN @example.org` makes mail queued for that domain due now. Requests are written to `<mail_root>/outbound/etrn/` and picked up by `rmail_outbound` within a few seconds. Each client may send 5 per minute and each domain gets at most one run per 5 minutes; unauthenticated clients are never told whether mail is waiting. Nothing needs configuring.
-- MTA-STS policies are discovered through `_mta-sts.<domain>` TXT records, fetched over authenticated HTTPS, cached for `max_age`, and enforced against MX names and TLS certificate validation
-- TLS failures are reported to the `mailto:` and `https:` destinations in `_smtp._tls.<domain>` RFC 8460 records as daily gzipped JSON (`application/tlsrpt+gzip`), by mail or HTTPS POST; mailed reports use a null reverse path to prevent loops
+- MTA-STS policies are discovered through `_mta-sts.<domain>` TXT records, fetched over authenticated HTTPS, cached for `max_age`, and enforced against MX names and TLS certificate validation. When an enforced policy stops a delivery, the policy id in DNS is looked up again, and a new policy is fetched and applied at once
+- Without DANE, an enforced MTA-STS policy, `REQUIRETLS` or relay credentials, TLS is opportunistic: a server that refuses STARTTLS or fails the handshake gets the message in plaintext, as one without TLS would. `rmail_outbound` logs `tls_fallback_to_plaintext`. Use DANE or MTA-STS, or REQUIRETLS, where that is not acceptable
+- TLS failures are reported to the `mailto:` and `https:` destinations in `_smtp._tls.<domain>` RFC 8460 records as daily gzipped JSON (`application/tlsrpt+gzip`), by mail or HTTPS POST; mailed reports use a null reverse path to prevent loops and are DKIM signed (receivers must ignore unsigned ones, so the server's domain needs a key)
 
 TLS policy is configured once with the `global.tls.*` settings. `minimum_version` accepts
 `"1.2"` (the default, enabling TLS 1.2 and 1.3) or `"1.3"`. `cipher_suites` may be left empty for
@@ -665,8 +695,10 @@ rmail_queuectl delete --spool queue --pattern '1712*'
 
 - `--pattern` has to match the whole file name, with `*` for any characters, and needs `--spool`.
   `--sender` and `--recipient` match part of the address, `--domain` the whole recipient domain.
-- Requeueing a failed message gives it a fresh set of attempts and a new age. Requeueing a sent message
-  sends it again; that works for one named message at a time, never in bulk.
+- Waiting messages show how often they were tried and when they are given up (see
+  [Outbound queue](#outbound-queue)). Requeueing a queued or failed message gives it the full time
+  again. Requeueing a sent message sends it again; that works for one named message at a time, never
+  in bulk.
 - Deleting removes the message and its control record for good. Nobody is notified, not even the sender
   of a message that was still queued.
 

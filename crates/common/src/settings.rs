@@ -133,6 +133,11 @@ pub const GROUPS: &[SettingGroup] = &[
         description: "Virus and spam scanning for inbound mail.",
     },
     SettingGroup {
+        id: "outbound",
+        label: "Outbound queue",
+        description: "How long undelivered mail is retried, and how long delivered mail is kept.",
+    },
+    SettingGroup {
         id: "policy",
         label: "Mail policy",
         description: "Inbound authentication policy enforcement.",
@@ -828,6 +833,46 @@ pub const SETTINGS: &[SettingSpec] = &[
         "Outbound DANE",
         "Authenticate recipient MX hosts with DNSSEC-signed TLSA records (RFC 7672). Requires a resolver that passes DNSSEC records; signed domains are deferred if it strips them.",
         SettingKind::Bool,
+        OUTBOUND,
+    ),
+    spec(
+        "outbound.message_lifetime_hours",
+        "outbound",
+        "Give up after (hours)",
+        "How long a message that cannot be delivered is retried before it is returned to its sender. The mail standard asks for at least 4 to 5 days (96 to 120 hours).",
+        int(1, 720),
+        OUTBOUND,
+    ),
+    spec(
+        "outbound.bounce_lifetime_hours",
+        "outbound",
+        "Give up on bounces after (hours)",
+        "The same for bounces, reports and other mail without a sender. Never longer than ordinary mail.",
+        int(1, 720),
+        OUTBOUND,
+    ),
+    spec(
+        "outbound.max_retry_interval_minutes",
+        "outbound",
+        "Longest retry interval (min)",
+        "Waits between attempts start at a minute and double up to this.",
+        int(5, 1_440),
+        OUTBOUND,
+    ),
+    spec(
+        "outbound.delay_notice_hours",
+        "outbound",
+        "Delay notice after (hours)",
+        "When a sender is told that a message is still waiting. Zero sends no notice.",
+        int(0, 720),
+        OUTBOUND,
+    ),
+    spec(
+        "outbound.sent_retention_days",
+        "outbound",
+        "Keep delivered mail (days)",
+        "Delivered messages stay on disk this long, so they can be inspected or sent again from the queue page. Zero keeps none.",
+        int(0, 365),
         OUTBOUND,
     ),
     spec(
@@ -2072,6 +2117,14 @@ pub fn validate_semantics(config: &Config) -> Result<()> {
             policy.max_length
         );
     }
+    let outbound = &config.outbound;
+    if outbound.max_retry_interval_seconds() >= outbound.lifetime_seconds(false) {
+        bail!(
+            "outbound.max_retry_interval_minutes ({}) must be shorter than outbound.message_lifetime_hours ({} hours)",
+            outbound.max_retry_interval_minutes,
+            outbound.message_lifetime_hours
+        );
+    }
     let oauth = config.security.oauth.is_some();
     for (key, mechanisms) in [
         (
@@ -2581,6 +2634,48 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn outbound_retry_settings_are_validated_and_reach_the_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("rmail.db");
+        let mut conn = open(&db).unwrap();
+        let defaults = resolve_config(file(&db, ""), "test").unwrap().outbound;
+        assert_eq!(defaults.lifetime_seconds(false), 5 * 86_400);
+        assert_eq!(defaults.lifetime_seconds(true), 2 * 86_400);
+        assert_eq!(defaults.delay_notice_seconds(), Some(4 * 3600));
+
+        for (key, value) in [
+            ("outbound.message_lifetime_hours", 0),
+            ("outbound.message_lifetime_hours", 721),
+            ("outbound.max_retry_interval_minutes", 1),
+            ("outbound.sent_retention_days", -1),
+            // Shorter than the default retry interval of two hours.
+            ("outbound.message_lifetime_hours", 2),
+        ] {
+            assert!(
+                update(
+                    &mut conn,
+                    &BTreeMap::from([(key.to_string(), json!(value))])
+                )
+                .is_err(),
+                "{key}={value}"
+            );
+        }
+        update(
+            &mut conn,
+            &BTreeMap::from([
+                ("outbound.message_lifetime_hours".to_string(), json!(24)),
+                ("outbound.delay_notice_hours".to_string(), json!(0)),
+            ]),
+        )
+        .unwrap();
+        let config = resolve_config(file(&db, ""), "test").unwrap().outbound;
+        assert_eq!(config.lifetime_seconds(false), 86_400);
+        // Bounces are never kept longer than ordinary mail.
+        assert_eq!(config.lifetime_seconds(true), 86_400);
+        assert_eq!(config.delay_notice_seconds(), None);
     }
 
     #[test]

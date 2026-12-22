@@ -91,10 +91,13 @@ export type Overview = {
   queue: QueueSummary;
   used_bytes: number;
   near_quota: { address: string; used_bytes: number; quota_bytes: number }[];
+  refused_relays: (RelayAuthFailure & { domain: string; host: string })[];
 };
-export type QueueControl = { attempts?: number; max_attempts?: number; priority?: number; next_try?: number | null; last_error?: string | null };
-/** One spooled message; `name` identifies it in an action, `problem` is the last error in plain words. */
-export type QueueItem = { name: string; sender: string | null; recipient: string | null; subject: string | null; size: number; queued_at: number | null; control: QueueControl | null; problem: string | null };
+/** A relay refuses the route's stored credentials; its mail waits in the queue. */
+export type RelayAuthFailure = { error: string; since: number };
+export type QueueControl = { attempts?: number; priority?: number; next_try?: number | null; last_error?: string | null };
+/** One spooled message; `name` identifies it in an action, `problem` is the last error in plain words, `gives_up_at` when a waiting one is returned to its sender. */
+export type QueueItem = { name: string; sender: string | null; recipient: string | null; subject: string | null; size: number; queued_at: number | null; control: QueueControl | null; problem: string | null; gives_up_at: number | null };
 /** `total` ignores the filter; `next` goes into `before` for the page after this one. */
 export type QueuePage = { entries: QueueItem[]; total: number; next: string | null };
 export type QueueSelection = { names: string[]; complete: boolean };
@@ -165,7 +168,7 @@ export function failingRequired(records: DnsCheck[]): DnsCheck[] {
   return records.filter((record) => record.need === 'required' && ['missing', 'different', 'problem'].includes(record.status));
 }
 export type Route =
-  | { domain: string; action: 'relay'; host: string; port: number; implicit_tls: boolean; username: string | null; has_password: boolean }
+  | { domain: string; action: 'relay'; host: string; port: number; implicit_tls: boolean; username: string | null; has_password: boolean; auth_failure?: RelayAuthFailure }
   | { domain: string; action: 'reject'; reply: string; has_password: boolean };
 export type Routing = { aliases: { address: string; targets: string[] }[]; catchalls: { domain: string; target: string }[]; routes: Route[] };
 export type ReadinessCheck = { status: 'ok' | 'error' | 'skipped'; error?: string };

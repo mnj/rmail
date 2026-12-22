@@ -49,6 +49,18 @@ impl TlsaRecord {
         matches!(self.usage, 2 | 3) && self.selector <= 1 && self.mtype <= 2
     }
 
+    /// The record in presentation format (RFC 6698 section 2.2), as TLS
+    /// reports name it.
+    fn presentation(&self) -> String {
+        format!(
+            "{} {} {} {}",
+            self.usage,
+            self.selector,
+            self.mtype,
+            hex::encode(&self.data)
+        )
+    }
+
     fn matches(&self, cert: &X509Ref) -> bool {
         let target = match self.selector {
             0 => cert.to_der(),
@@ -108,6 +120,15 @@ impl TlsRequirement<'_> {
     }
 }
 
+/// A host's usable TLSA records, one per line, for TLS reports.
+pub(crate) fn describe_records(records: &[TlsaRecord]) -> String {
+    records
+        .iter()
+        .map(TlsaRecord::presentation)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// How an established session's peer was authenticated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TlsAuth {
@@ -119,6 +140,7 @@ pub(crate) enum TlsAuth {
 
 static NAME_SERVERS: OnceCell<Vec<IpAddr>> = OnceCell::const_new();
 const DNS_TIMEOUT: Duration = Duration::from_secs(10);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(120);
 
 async fn name_servers() -> Result<&'static [IpAddr]> {
     NAME_SERVERS
@@ -337,9 +359,9 @@ where
     builder.set_verify(SslVerifyMode::NONE);
     let ssl = builder.build().configure()?.into_ssl(host)?;
     let mut tls = SslStream::new(ssl, stream)?;
-    Pin::new(&mut tls)
-        .connect()
+    tokio::time::timeout(HANDSHAKE_TIMEOUT, Pin::new(&mut tls).connect())
         .await
+        .map_err(|_| anyhow::anyhow!("TLS handshake with {host} timed out"))?
         .map_err(|error| anyhow::anyhow!("TLS handshake with {host} failed: {error}"))?;
 
     let pkix = tls.ssl().verify_result();
@@ -377,6 +399,18 @@ mod tests {
     use openssl::stack::Stack;
     use openssl::x509::X509NameBuilder;
     use openssl::x509::extension::{BasicConstraints, SubjectAlternativeName};
+
+    #[tokio::test(start_paused = true)]
+    async fn a_server_that_goes_silent_in_the_handshake_is_given_up_on() {
+        let (client, _server) = tokio::io::duplex(64 * 1024);
+        let attempt = connect(client, "mx.example.test", TlsRequirement::Opportunistic);
+        let error = tokio::time::timeout(2 * HANDSHAKE_TIMEOUT, attempt)
+            .await
+            .expect("the handshake has a time limit")
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("timed out"), "{error:#}");
+    }
 
     fn key() -> PKey<Private> {
         PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap()

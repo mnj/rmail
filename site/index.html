@@ -112,7 +112,7 @@
         <article class="feature">
           <div class="icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2" width="20" height="8" rx="2"/><rect x="2" y="14" width="20" height="8" rx="2"/><path d="M6 6h.01M6 18h.01"/></svg></div>
           <h3>Outbound relay queue</h3>
-          <p>A durable on-disk queue with retries, priorities, per-destination concurrency limits and SMTP connection reuse.</p>
+          <p>A durable on-disk queue that keeps trying for days, with priorities, per-destination concurrency limits and SMTP connection reuse.</p>
           <ul>
             <li>See sender, recipient, subject and a plain-language reason for every stuck message; retry, move to the front or delete the ones you pick, from the console or <code>rmail_queuectl</code></li>
             <li>MTA-STS enforcement, opt-in DANE, Null MX handling and daily TLS-RPT reports</li>

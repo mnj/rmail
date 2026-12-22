@@ -1,7 +1,7 @@
 import React, { useId, useMemo, useState } from 'react';
 import { Pencil, Plus, Search, Trash2, X } from 'lucide-react';
 import { Account, api, Route, Routing } from '../api';
-import { Empty, ErrorBanner, Field, IconButton, Modal, Panel, SkeletonRows, Toggle, useFeedback, useResource } from '../ui';
+import { Empty, ErrorBanner, Field, formatRelative, IconButton, Modal, Panel, SkeletonRows, Toggle, useFeedback, useResource } from '../ui';
 
 type AliasEdit = { mode: 'create' } | { mode: 'edit'; address: string; targets: string[] };
 type CatchallEdit = { mode: 'create' } | { mode: 'edit'; domain: string; target: string };
@@ -310,7 +310,7 @@ export function RoutingPage() {
                 <tr key={route.domain}>
                   <td className="nowrap"><strong>{route.domain === '*' ? 'All other domains' : route.domain}</strong></td>
                   <td>{route.action === 'relay'
-                    ? <>Relay <code>{route.host}:{route.port}</code>{route.implicit_tls ? ' · implicit TLS' : ''}{route.username ? <> · as <code>{route.username}</code></> : ''}</>
+                    ? <>Relay <code>{route.host}:{route.port}</code>{route.implicit_tls ? ' · implicit TLS' : ''}{route.username ? <> · as <code>{route.username}</code></> : ''}{route.auth_failure && <> <span className="pill error" title={route.auth_failure.error}>Login refused {formatRelative(route.auth_failure.since)}</span></>}</>
                     : <>Refuse: <code>{route.reply}</code></>}</td>
                   <td className="rowActions">
                     <IconButton label={`Edit route for ${route.domain}`} onClick={() => setRouteEdit({ mode: 'edit', route })}><Pencil size={15} /></IconButton>

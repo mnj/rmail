@@ -49,7 +49,7 @@ enum Commands {
         #[arg(long)]
         lines: Option<usize>,
     },
-    /// Try to deliver messages now, with a fresh set of attempts. From
+    /// Try to deliver messages now, with the full time to try again. From
     /// `failed` they return to the queue; a message from `sent`, named with
     /// --name, is sent again
     Requeue {
@@ -288,6 +288,11 @@ fn count_messages(dir: &Path) -> usize {
         .unwrap_or(0)
 }
 
+fn local_time(at: i64) -> Option<String> {
+    let at = chrono::DateTime::from_timestamp(at, 0)?.with_timezone(&chrono::Local);
+    Some(at.format("%Y-%m-%d %H:%M").to_string())
+}
+
 fn cmd_list(root: &Path, spool: Spool, filter: &Filter, limit: usize, as_json: bool) -> Result<()> {
     let count = |spool: Spool| count_messages(&spool.dir(root));
     let (queued, inflight, sent, failed) = (
@@ -296,6 +301,12 @@ fn cmd_list(root: &Path, spool: Spool, filter: &Filter, limit: usize, as_json: b
         count(Spool::Sent),
         count(Spool::Failed),
     );
+    // Without the server's configuration the list just does not say when a
+    // message is given up.
+    let policy = std::env::var("RMAIL_CONFIG")
+        .ok()
+        .and_then(|path| Config::load(path).ok())
+        .map(|config| config.outbound);
     // Follow the pages up to `limit`.
     let mut entries: Vec<Entry> = Vec::new();
     let mut before = None;
@@ -306,6 +317,7 @@ fn cmd_list(root: &Path, spool: Spool, filter: &Filter, limit: usize, as_json: b
             filter,
             before.as_deref(),
             limit.saturating_sub(entries.len()),
+            policy.as_ref(),
         )?;
         entries.extend(page.entries);
         before = page.next;
@@ -342,17 +354,17 @@ fn cmd_list(root: &Path, spool: Spool, filter: &Filter, limit: usize, as_json: b
         );
         if let Some(control) = &entry.control {
             println!(
-                "  attempts={}/{} priority={} next_try={}",
+                "  attempts={} priority={} next_try={}{}",
                 control.attempts,
-                control.max_attempts,
                 control.priority,
                 control
                     .next_try
-                    .and_then(|at| chrono::DateTime::from_timestamp(at, 0))
-                    .map_or("now".to_string(), |at| at
-                        .with_timezone(&chrono::Local)
-                        .format("%Y-%m-%d %H:%M")
-                        .to_string()),
+                    .and_then(local_time)
+                    .unwrap_or_else(|| "now".to_string()),
+                entry
+                    .gives_up_at
+                    .and_then(local_time)
+                    .map_or_else(String::new, |at| format!(" gives_up={at}")),
             );
             if let (Some(problem), Some(error)) = (&entry.problem, &control.last_error) {
                 println!("  {problem} [{error}]");

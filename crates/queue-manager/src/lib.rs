@@ -12,8 +12,9 @@ use rmail_common::outbound::QueueControl;
 pub mod spool;
 use spool::lock_spool;
 
-/// Exponential backoff base in seconds (60s * 2^(attempts-1))
-pub fn next_backoff_seconds(attempts: u32) -> i64 {
+/// Seconds until the next attempt: a minute, doubling with each attempt up
+/// to `longest`.
+pub fn next_backoff_seconds(attempts: u32, longest: i64) -> i64 {
     let base: i64 = 60;
     let exp = if attempts == 0 {
         0
@@ -21,7 +22,7 @@ pub fn next_backoff_seconds(attempts: u32) -> i64 {
         attempts.saturating_sub(1)
     };
     let mul = 2i64.checked_pow(exp).unwrap_or(i64::MAX);
-    base.saturating_mul(mul)
+    base.saturating_mul(mul).min(longest)
 }
 
 #[derive(Debug, Clone)]
@@ -209,7 +210,7 @@ fn move_pair(
             anyhow::bail!("destination control sidecar already exists: {:?}", json_dst);
         }
         None => {
-            let encoded = serde_json::to_vec(&QueueControl::new(5, 0))?;
+            let encoded = serde_json::to_vec(&QueueControl::new(0))?;
             fs::write(&json_dst, encoded)
                 .with_context(|| format!("creating control sidecar {:?}", json_dst))?;
             SidecarMove::Created
@@ -638,7 +639,81 @@ pub fn collect_metrics(maildrop_dir: &Path) -> Result<QueueMetrics> {
     })
 }
 
-/// Move aged failed messages to dead-letter directory. Returns number moved.
+/// Seconds since the last delivery attempt of a message in `sent` or
+/// `failed`. The control sidecar is written with every attempt, so its
+/// modification time tells; the message file keeps the time it was queued
+/// and is only used when there is no sidecar.
+fn seconds_since_last_attempt(eml: &Path) -> Option<i64> {
+    find_json_for_eml(eml)
+        .and_then(|sidecar| file_age(&sidecar))
+        .or_else(|| file_age(eml))
+}
+
+fn file_age(path: &Path) -> Option<i64> {
+    let modified = fs::metadata(path).and_then(|file| file.modified()).ok()?;
+    // A time in the future counts as just now.
+    Some(
+        SystemTime::now()
+            .duration_since(modified)
+            .map_or(0, |age| age.as_secs() as i64),
+    )
+}
+
+/// Delete delivered messages from the `sent` spool once they were delivered
+/// `older_than_secs` ago. Returns the number of messages deleted.
+pub fn remove_old_sent(maildrop_dir: &Path, older_than_secs: i64) -> Result<usize> {
+    /// A sidecar without a message may be a move into `sent` in progress.
+    const ORPHAN_SECS: i64 = 3600;
+    let sent_dir = maildrop_dir
+        .parent()
+        .unwrap_or_else(|| Path::new("./outbound"))
+        .join("sent");
+    let entries = match fs::read_dir(&sent_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error).with_context(|| format!("reading {sent_dir:?}")),
+    };
+    let expired = |eml: &Path| {
+        eml.is_file() && seconds_since_last_attempt(eml).is_some_and(|age| age >= older_than_secs)
+    };
+    let orphaned = |sidecar: &Path| {
+        !sidecar.with_extension("").exists()
+            && file_age(sidecar).is_some_and(|age| age >= older_than_secs.max(ORPHAN_SECS))
+    };
+    let mut removed = 0;
+    for path in entries.filter_map(|entry| entry.ok().map(|entry| entry.path())) {
+        let name = path.file_name().and_then(|name| name.to_str());
+        if name.is_some_and(|name| name.ends_with(".eml")) {
+            if !expired(&path) {
+                continue;
+            }
+            let _lock = lock_spool(maildrop_dir)?;
+            if !expired(&path) {
+                continue; // deleted or sent again since it was looked at
+            }
+            // The message goes first: a sidecar left behind by a crash is
+            // recognized below, a message without one would look unsent.
+            fs::remove_file(&path).with_context(|| format!("deleting {path:?}"))?;
+            removed += 1;
+            if let Some(sidecar) = find_json_for_eml(&path) {
+                let _ = fs::remove_file(sidecar);
+            }
+        } else if name.is_some_and(|name| name.ends_with(".eml.json")) && orphaned(&path) {
+            let _lock = lock_spool(maildrop_dir)?;
+            if orphaned(&path) {
+                let _ = fs::remove_file(&path);
+            }
+        }
+    }
+    Ok(removed)
+}
+
+/// Move messages that failed longer than `older_than_secs` ago to the
+/// dead-letter directory. Returns number moved.
+///
+/// Counted from the failure, not from when the message was queued: by the
+/// time it is given up on it may be older than this already, and would leave
+/// the failed list before anyone could look at it.
 pub fn dead_letter_cleanup(maildrop_dir: &Path, older_than_secs: i64) -> Result<usize> {
     let outbound_root = maildrop_dir
         .parent()
@@ -653,10 +728,6 @@ pub fn dead_letter_cleanup(maildrop_dir: &Path, older_than_secs: i64) -> Result<
         Ok(r) => r,
         Err(_) => return Ok(moved),
     };
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64;
     for e in rd.filter_map(|r| r.ok()) {
         let p = e.path();
         if !p.is_file() {
@@ -666,30 +737,8 @@ pub fn dead_letter_cleanup(maildrop_dir: &Path, older_than_secs: i64) -> Result<
             continue;
         }
 
-        // find control json
-        let json_path = find_json_for_eml(&p);
-        let created_at = if let Some(ref jp) = json_path {
-            match fs::read_to_string(jp)
-                .ok()
-                .and_then(|s| serde_json::from_str::<QueueControl>(&s).ok())
-            {
-                Some(c) if c.created_at != 0 => c.created_at,
-                _ => 0,
-            }
-        } else {
-            0
-        };
-
-        let age = if created_at != 0 {
-            now - created_at
-        } else {
-            match fs::metadata(&p).and_then(|m| m.modified()) {
-                Ok(t) => t
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_secs() as i64)
-                    .unwrap_or(0),
-                Err(_) => 0,
-            }
+        let Some(age) = seconds_since_last_attempt(&p) else {
+            continue;
         };
         if age >= older_than_secs {
             let dst_eml = dead_dir.join(p.file_name().unwrap());
@@ -715,11 +764,13 @@ mod tests {
 
     #[test]
     fn test_next_backoff_seconds() {
-        assert_eq!(next_backoff_seconds(0), 60);
-        assert_eq!(next_backoff_seconds(1), 60);
-        assert_eq!(next_backoff_seconds(2), 120);
-        assert_eq!(next_backoff_seconds(5), 960);
-        assert_eq!(next_backoff_seconds(u32::MAX), i64::MAX);
+        assert_eq!(next_backoff_seconds(0, 7200), 60);
+        assert_eq!(next_backoff_seconds(1, 7200), 60);
+        assert_eq!(next_backoff_seconds(2, 7200), 120);
+        assert_eq!(next_backoff_seconds(5, 7200), 960);
+        // The interval is capped, so days of retries stay regular.
+        assert_eq!(next_backoff_seconds(9, 7200), 7200);
+        assert_eq!(next_backoff_seconds(u32::MAX, 7200), 7200);
     }
 
     #[test]
@@ -738,7 +789,7 @@ mod tests {
             let mut f = fs::File::create(&eml_path)?;
             writeln!(f, "X-RMail-Envelope-To: user@example.com\r\n\r\nBody {}", i)?;
             f.sync_all()?;
-            let ctl = QueueControl::new(5, 0);
+            let ctl = QueueControl::new(0);
             let json_path = rmail_common::outbound::control_path_for_eml(&eml_path);
             fs::write(&json_path, serde_json::to_string(&ctl)?)?;
         }
@@ -783,7 +834,7 @@ mod tests {
             ("normal.eml", 0, 200),
             ("urgent.eml", 4, 300),
         ] {
-            let mut control = QueueControl::new(5, priority);
+            let mut control = QueueControl::new(priority);
             control.created_at = created_at;
             queue_message(&queue, name, &format!("{name}@example.com"), &control);
         }
@@ -804,7 +855,7 @@ mod tests {
         let maildrop = td.path().join("maildrop");
         let queue = maildrop.join("queue");
         fs::create_dir_all(&queue)?;
-        let mut waiting = QueueControl::new(5, 0);
+        let mut waiting = QueueControl::new(0);
         waiting.attempts = 2;
         waiting.next_try = Some(i64::MAX);
         queue_message(&queue, "a.eml", "user@example.com", &waiting);
@@ -852,7 +903,7 @@ mod tests {
             )?;
             fs::write(
                 rmail_common::outbound::control_path_for_eml(&eml),
-                serde_json::to_vec(&QueueControl::new(5, 0))?,
+                serde_json::to_vec(&QueueControl::new(0))?,
             )?;
         }
 
@@ -875,6 +926,86 @@ mod tests {
     }
 
     #[test]
+    fn delivered_messages_are_deleted_by_when_they_were_sent() -> Result<()> {
+        let td = tempdir()?;
+        let outbound = td.path().join("outbound");
+        let sent = outbound.join("sent");
+        let failed = outbound.join("failed");
+        fs::create_dir_all(&sent)?;
+        fs::create_dir_all(&failed)?;
+        let day = std::time::Duration::from_secs(86_400);
+        let put = |path: &Path, days: u32| -> Result<()> {
+            fs::write(path, "x")?;
+            fs::File::options()
+                .write(true)
+                .open(path)?
+                .set_modified(SystemTime::now() - day * days)?;
+            Ok(())
+        };
+        // Queued five days ago but only delivered today.
+        put(&sent.join("late.eml"), 5)?;
+        put(&sent.join("late.eml.json"), 0)?;
+        put(&sent.join("old.eml"), 5)?;
+        put(&sent.join("old.eml.json"), 4)?;
+        put(&sent.join("bare.eml"), 4)?;
+        put(&sent.join("orphan.eml.json"), 4)?;
+        put(&sent.join("moving.eml.json"), 0)?;
+        put(&sent.join("notes.txt"), 9)?;
+        put(&failed.join("failed.eml"), 9)?;
+
+        let maildrop = outbound.join("maildrop");
+        assert_eq!(remove_old_sent(&maildrop, 3 * 86_400)?, 2);
+        let mut left = fs::read_dir(&sent)?
+            .map(|entry| Ok(entry?.file_name().into_string().unwrap()))
+            .collect::<Result<Vec<_>>>()?;
+        left.sort();
+        assert_eq!(
+            left,
+            ["late.eml", "late.eml.json", "moving.eml.json", "notes.txt"]
+        );
+        assert!(failed.join("failed.eml").exists());
+
+        // Zero days keeps nothing, but still not a move in progress.
+        assert_eq!(remove_old_sent(&maildrop, 0)?, 1);
+        assert!(!sent.join("late.eml.json").exists());
+        assert!(sent.join("moving.eml.json").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn sent_cleanup_waits_for_an_admin_action_and_looks_again() {
+        let td = tempdir().unwrap();
+        let maildrop = td.path().join("outbound/maildrop");
+        let sent = td.path().join("outbound/sent");
+        fs::create_dir_all(&sent).unwrap();
+        let eml = sent.join("1.eml");
+        let sidecar = rmail_common::outbound::control_path_for_eml(&eml);
+        fs::write(&eml, "x").unwrap();
+        fs::write(&sidecar, "{}").unwrap();
+        let set_age = |days: u64| {
+            fs::File::options()
+                .write(true)
+                .open(&sidecar)
+                .unwrap()
+                .set_modified(SystemTime::now() - std::time::Duration::from_secs(days * 86_400))
+                .unwrap();
+        };
+        set_age(4);
+        let lock = lock_spool(&maildrop).unwrap();
+        let cleanup = {
+            let maildrop = maildrop.clone();
+            std::thread::spawn(move || remove_old_sent(&maildrop, 3 * 86_400).unwrap())
+        };
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(eml.exists());
+        // The message was sent again meanwhile and has a fresh record.
+        set_age(0);
+        drop(lock);
+        assert_eq!(cleanup.join().unwrap(), 0);
+        assert!(eml.exists());
+    }
+
+    #[test]
     fn test_dead_letter_cleanup_moves_old() -> Result<()> {
         let td = tempdir()?;
         let outbound = td.path().join("outbound");
@@ -886,19 +1017,22 @@ mod tests {
         let mut f = fs::File::create(&eml_path)?;
         writeln!(f, "X-RMail-Envelope-To: user@example.com\r\n\r\nOld body")?;
         f.sync_all()?;
-        let mut ctl = QueueControl::new(5, 0);
-        // set created_at far in the past
-        ctl.created_at = (SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs() as i64)
-            - (60 * 60 * 24 * 40);
+        const DAY: i64 = 86_400;
+        let mut ctl = QueueControl::new(0);
+        ctl.created_at -= 45 * DAY;
         let json_path = rmail_common::outbound::control_path_for_eml(&eml_path);
         fs::write(&json_path, serde_json::to_string(&ctl)?)?;
 
+        // Queued long ago but only given up on now: it has to stay visible.
         let maildrop = outbound.join("maildrop");
-        let moved = dead_letter_cleanup(&maildrop, 60 * 60 * 24 * 30)?; // older than 30 days
-        assert_eq!(moved, 1);
+        assert_eq!(dead_letter_cleanup(&maildrop, 30 * DAY)?, 0);
+
+        let failed_at = SystemTime::now() - std::time::Duration::from_secs(40 * DAY as u64);
+        fs::File::options()
+            .write(true)
+            .open(&json_path)?
+            .set_modified(failed_at)?;
+        assert_eq!(dead_letter_cleanup(&maildrop, 30 * DAY)?, 1);
         let dead_dir = outbound.join("dead");
         assert!(dead_dir.join(filename).exists());
         assert!(rmail_common::outbound::control_path_for_eml(&dead_dir.join(filename)).exists());
@@ -914,7 +1048,7 @@ mod tests {
         let eml = inflight.join("abandoned.eml");
         fs::write(&eml, b"X-RMail-Envelope-To: user@example.com\n\nbody")?;
         let json = rmail_common::outbound::control_path_for_eml(&eml);
-        let mut control = QueueControl::new(7, 3);
+        let mut control = QueueControl::new(3);
         control.attempts = 2;
         fs::write(&json, serde_json::to_vec(&control)?)?;
 
@@ -939,7 +1073,7 @@ mod tests {
         fs::create_dir_all(&inflight)?;
         fs::write(queue.join("partial.eml"), b"body")?;
         let stranded = inflight.join("partial.eml.json");
-        fs::write(&stranded, serde_json::to_vec(&QueueControl::new(5, 0))?)?;
+        fs::write(&stranded, serde_json::to_vec(&QueueControl::new(0))?)?;
 
         assert_eq!(recover_abandoned_inflight(&maildrop)?, 0);
         assert!(!stranded.exists());
@@ -960,7 +1094,7 @@ mod tests {
             &inflight_eml,
             b"X-RMail-Envelope-To: user@example.com\r\n\r\nbody",
         )?;
-        let mut control = QueueControl::new(7, 2);
+        let mut control = QueueControl::new(2);
         control.attempts = 4;
         control.next_try = Some(123_456);
         fs::write(
@@ -992,7 +1126,7 @@ mod tests {
             &inflight_eml,
             b"X-RMail-Envelope-To: user@example.com\r\n\r\nbody",
         )?;
-        let mut control = QueueControl::new(5, 0);
+        let mut control = QueueControl::new(0);
         control.attempts = 1;
         fs::write(
             rmail_common::outbound::control_path_for_eml(&sent.join("accepted.eml")),
@@ -1024,7 +1158,7 @@ mod tests {
             &temporary_eml,
             b"X-RMail-Envelope-To: user@example.com\r\n\r\nbody",
         )?;
-        let control = QueueControl::new(5, 0);
+        let control = QueueControl::new(0);
         fs::write(
             rmail_common::outbound::control_path_for_eml(&queue.join("published.eml")),
             serde_json::to_vec(&control)?,
@@ -1050,7 +1184,7 @@ mod tests {
             &failed_eml,
             b"X-RMail-Envelope-To: user@example.com\r\n\r\nbody",
         )?;
-        let mut control = QueueControl::new(5, 0);
+        let mut control = QueueControl::new(0);
         control.attempts = 5;
         fs::write(
             rmail_common::outbound::control_path_for_eml(&dead.join("expired.eml")),

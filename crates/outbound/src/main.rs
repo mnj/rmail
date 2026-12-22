@@ -1,6 +1,7 @@
 use anyhow::Context;
 use chrono::Utc;
 use once_cell::sync::Lazy;
+use rmail_common::config::OutboundConfig;
 use rmail_common::tracking::{TrackingEvent, TrackingHub, new_tracking_id};
 use std::collections::HashMap;
 use std::io::SeekFrom;
@@ -15,7 +16,9 @@ use tokio::net::TcpStream;
 use tokio::sync::{Mutex, OnceCell};
 use tokio::task::JoinSet;
 use trust_dns_resolver::TokioAsyncResolver;
-use trust_dns_resolver::error::ResolveErrorKind;
+use trust_dns_resolver::error::{ResolveError, ResolveErrorKind};
+use trust_dns_resolver::proto::op::{Query, ResponseCode};
+use trust_dns_resolver::proto::rr::{Name, RecordType};
 mod dane;
 
 // Trait object helper so the outbound worker can swap plain and TLS streams dynamically.
@@ -24,6 +27,8 @@ impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + ?Sized> As
 
 const MAX_QUEUE_METADATA_BYTES: usize = 64 * 1024;
 const BDAT_CHUNK_BYTES: usize = 64 * 1024;
+/// Message lines are sent with DATA in blocks of about this size.
+const DATA_BLOCK_BYTES: usize = 32 * 1024;
 const MAX_MTA_STS_POLICY_BYTES: usize = 64 * 1024;
 const MAX_MTA_STS_CACHE_ENTRIES: usize = 1_024;
 const DNS_CACHE_ENTRIES: usize = 4_096;
@@ -59,8 +64,25 @@ struct MtaStsPolicy {
     max_age: Duration,
 }
 
+impl MtaStsPolicy {
+    /// The policy as TLS reports name it, a line per field.
+    fn describe(&self) -> String {
+        let mode = match self.mode {
+            MtaStsMode::Enforce => "enforce",
+            MtaStsMode::Testing => "testing",
+            MtaStsMode::None => "none",
+        };
+        let mut lines = vec!["version: STSv1".to_string(), format!("mode: {mode}")];
+        lines.extend(self.mx.iter().map(|mx| format!("mx: {mx}")));
+        lines.push(format!("max_age: {}", self.max_age.as_secs()));
+        lines.join("\n")
+    }
+}
+
 #[derive(Debug, Clone)]
 struct CachedMtaStsPolicy {
+    /// The `id` in the `_mta-sts` TXT record when the policy was fetched.
+    id: String,
     policy: MtaStsPolicy,
     expires: Instant,
 }
@@ -73,6 +95,9 @@ fn configure_resolver_options(
     require_dnssec: bool,
 ) -> trust_dns_resolver::config::ResolverOpts {
     options.validate = require_dnssec;
+    // For names that `host_addresses` leaves to the search list. The default
+    // asks for AAAA only when there is no A record.
+    options.ip_strategy = trust_dns_resolver::config::LookupIpStrategy::Ipv4AndIpv6;
     options.cache_size = DNS_CACHE_ENTRIES;
     options.positive_max_ttl = Some(DNS_POSITIVE_MAX_TTL);
     options.negative_min_ttl = Some(DNS_NEGATIVE_MIN_TTL);
@@ -165,6 +190,44 @@ struct SmtpConnection {
     local_addr: Option<String>,
     /// MAIL FROM transactions started on this session (RFC 9422 MAILMAX).
     transactions: u32,
+    /// Why a server that offers TLS is spoken to without it.
+    tls_failure: Option<String>,
+}
+
+/// What to do with a server's offer of STARTTLS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StartTls {
+    /// Encrypt or fail: something demands TLS for this delivery.
+    Insist,
+    /// Encrypt if that works.
+    Prefer,
+    /// Encryption was tried on an earlier connection and failed.
+    Skip,
+}
+
+/// TLS failed in a way that ends the connection. The server may still take
+/// mail without TLS on a new one.
+#[derive(Debug)]
+struct TlsUnusable(String);
+
+impl fmt::Display for TlsUnusable {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl Error for TlsUnusable {}
+
+/// The error of a session that goes on without TLS because of `tls_failure`.
+/// A refusal may then only mean that the server insists on TLS, which works
+/// again soon, so it is not a verdict on the message unless it says so.
+fn blame_tls(error: anyhow::Error, tls_failure: &str) -> anyhow::Error {
+    match error.downcast_ref::<SmtpReplyError>() {
+        Some(reply) if reply.is_permanent() && !reply.concerns_the_message() => {
+            TlsUnusable(format!("{tls_failure}; without TLS: {reply}")).into()
+        }
+        _ => error,
+    }
 }
 
 struct DeliveryTrace<'a> {
@@ -236,6 +299,10 @@ impl ConnectionPool {
     }
 
     async fn recycle(&self, key: DestinationKey, connection: SmtpConnection) {
+        // The next message tries TLS again.
+        if connection.tls_failure.is_some() {
+            return;
+        }
         // RFC 9422: a session that used up the server's MAILMAX is closed.
         if connection
             .capabilities
@@ -278,6 +345,7 @@ async fn main() -> anyhow::Result<()> {
     tokio::fs::create_dir_all(&failed_dir).await?;
     let mut tls_report_setup: Option<(PathBuf, String)> = None;
     let mut submission_address = None;
+    let mut queue_policy = OutboundConfig::default();
     let tracking_config = match std::env::var("RMAIL_CONFIG") {
         Ok(path) => {
             let cfg = rmail_common::config::Config::load(&path)
@@ -288,6 +356,7 @@ async fn main() -> anyhow::Result<()> {
                 rmail_common::structured_log!("warn", "outbound", "service_state_failed", { "error": format!("{error:#}") });
             }
             DANE_ENABLED.store(cfg.security.dane_enabled, Ordering::Relaxed);
+            queue_policy = cfg.outbound;
             // DSNs and TLS reports are DKIM-signed like any queued mail.
             rmail_common::dkim::use_database(&cfg.global.db_path);
             let _ = DB_PATH.set(PathBuf::from(&cfg.global.db_path));
@@ -392,7 +461,19 @@ async fn main() -> anyhow::Result<()> {
         if now >= next_dead_letter_cleanup {
             let md = maildrop_dir.clone();
             let secs = dead_letter_secs;
+            let sent_secs = queue_policy.sent_retention_seconds();
             tokio::task::spawn_blocking(move || {
+                match rmail_queue_manager::remove_old_sent(&md, sent_secs) {
+                    Ok(0) => {}
+                    Ok(removed) => rmail_common::structured_log!(
+                        "info", "outbound", "sent_cleanup",
+                        { "messages_removed": removed }
+                    ),
+                    Err(error) => rmail_common::structured_log!(
+                        "error", "outbound", "sent_cleanup_failed",
+                        { "error": format!("{error:#}") }
+                    ),
+                }
                 match rmail_queue_manager::dead_letter_cleanup(&md, secs) {
                     Ok(moved) => rmail_common::structured_log!(
                         "info", "outbound", "dead_letter_cleanup",
@@ -423,6 +504,7 @@ async fn main() -> anyhow::Result<()> {
                 failed_dir.clone(),
                 connections.clone(),
                 tracking.clone(),
+                queue_policy,
             ));
         }
 
@@ -563,14 +645,30 @@ fn positive_env(name: &str, default: usize) -> usize {
 /// for conditions that are unlikely to clear quickly. The three-digit reply is
 /// authoritative for transient/permanent classification; enhanced status only
 /// refines retry pacing for transient replies.
-fn retry_backoff_seconds(attempts: u32, enhanced_status: Option<&str>) -> i64 {
-    let exponential = rmail_queue_manager::next_backoff_seconds(attempts);
-    match enhanced_status {
+fn retry_backoff_seconds(attempts: u32, enhanced_status: Option<&str>, longest: i64) -> i64 {
+    let exponential = rmail_queue_manager::next_backoff_seconds(attempts, longest);
+    let delay = match enhanced_status {
         Some(status) if status.starts_with("4.2.") => exponential.max(15 * 60),
         Some(status) if status.starts_with("4.7.") => exponential.max(5 * 60),
         Some(status) if status.starts_with("4.4.") => exponential.max(2 * 60),
         _ => exponential,
-    }
+    };
+    delay.min(longest)
+}
+
+/// When a message whose control record has no usable arrival time was queued: its
+/// file's modification time. Without this, a lost or damaged record would
+/// read as a message from 1970 and expire at once.
+async fn arrival_from_file(path: &Path) -> i64 {
+    let now = Utc::now().timestamp();
+    tokio::fs::metadata(path)
+        .await
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
+        .map(|age| age.as_secs() as i64)
+        .filter(|modified| (1..=now).contains(modified))
+        .unwrap_or(now)
 }
 
 async fn claim_one(maildrop_dir: &Path, per_dest_limit: usize) -> Option<(PathBuf, PathBuf)> {
@@ -631,6 +729,7 @@ async fn process_claim(
     failed_dir: PathBuf,
     connections: ConnectionPool,
     tracking: Arc<TrackingHub>,
+    policy: OutboundConfig,
 ) {
     let fname = inflight_eml
         .file_name()
@@ -642,15 +741,16 @@ async fn process_claim(
             .unwrap_or_else(|_| rmail_common::outbound::QueueControl::default_with_timestamp(0)),
         Err(_) => rmail_common::outbound::QueueControl::default_with_timestamp(0),
     };
-    if control.created_at > 0 {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        rmail_common::metrics::observe_queue_delay(Duration::from_secs(
-            now.saturating_sub(control.created_at as u64),
-        ));
+    // Neither time can be in the future, unless the clock was wrong when it
+    // was written. Left alone, it would put off expiry until then.
+    let now = Utc::now().timestamp();
+    if (1..=now).contains(&control.created_at) {
+        let waited = now.saturating_sub(control.queued_since());
+        rmail_common::metrics::observe_queue_delay(Duration::from_secs(waited.max(0) as u64));
+    } else {
+        control.created_at = arrival_from_file(&inflight_eml).await;
     }
+    control.requeued_at = control.requeued_at.map(|at| at.min(now));
     control.attempts = control.attempts.saturating_add(1);
     let connection_id = new_tracking_id("outbound");
     let tracking_message_id = control.tracking_id.clone();
@@ -697,6 +797,9 @@ async fn process_claim(
         .as_ref()
         .ok()
         .and_then(|message| message.relay.deliver_by);
+    let null_sender = inspected
+        .as_ref()
+        .is_ok_and(|message| message.envelope_from.is_none());
     let outcome = match inspected {
         Ok(message) => {
             process_file(
@@ -767,9 +870,7 @@ async fn process_claim(
             let return_deadline_passed = deliver_by.is_some_and(|by| {
                 by.mode == rmail_common::outbound::DeliverByMode::Return && now >= by.deadline
             });
-            let permanent = smtp_failure.is_some_and(SmtpReplyError::is_permanent)
-                || policy_failure.is_some()
-                || return_deadline_passed;
+            let permanent = is_definitive(&failure) || return_deadline_passed;
             control.last_smtp_code = smtp_failure.map(|failure| failure.code);
             control.last_enhanced_status = smtp_failure
                 .and_then(|failure| failure.enhanced_status.clone())
@@ -778,6 +879,18 @@ async fn process_claim(
             if return_deadline_passed && policy_failure.is_none() {
                 control.last_enhanced_status = Some("5.4.7".to_string());
                 error_message = format!("delivery time expired (DELIVERBY); {error_message}");
+            }
+            // RFC 5321 section 4.5.4.1: what counts is how long the message
+            // has been tried, not how often.
+            let age = now.saturating_sub(control.queued_since());
+            let lifetime = policy.lifetime_seconds(null_sender);
+            let expires_at = control.queued_since().saturating_add(lifetime);
+            let terminal = permanent || now >= expires_at;
+            if terminal && !permanent {
+                error_message = format!(
+                    "not delivered within {} hours; {error_message}",
+                    lifetime / 3600
+                );
             }
             control.last_error = Some(error_message.clone());
             rmail_common::structured_log!(
@@ -793,7 +906,6 @@ async fn process_claim(
                 }
             );
 
-            let terminal = permanent || control.attempts >= control.max_attempts;
             emit(
                 "delivery",
                 if terminal {
@@ -812,7 +924,11 @@ async fn process_claim(
                     + retry_backoff_seconds(
                         control.attempts,
                         control.last_enhanced_status.as_deref(),
+                        policy.max_retry_interval_seconds(),
                     );
+                // The last attempt is made when the message expires, not up
+                // to a whole interval later.
+                next_try = next_try.min(expires_at);
                 // Try again when a DELIVERBY deadline falls before the next
                 // retry, so its DSN goes out on time.
                 if let Some(by) = deliver_by.filter(|by| by.deadline > now) {
@@ -821,8 +937,11 @@ async fn process_claim(
                 control.next_try = Some(next_try);
                 queue_dir.join(&fname)
             };
-            let send_delay_notification =
-                !terminal && control.attempts >= 2 && !control.delay_notification_sent;
+            let send_delay_notification = !terminal
+                && !control.delay_notification_sent
+                && policy
+                    .delay_notice_seconds()
+                    .is_some_and(|notice_after| age >= notice_after);
             if send_delay_notification {
                 control.delay_notification_sent = true;
             }
@@ -1298,7 +1417,7 @@ async fn queue_delivery_notification(
     kind: DeliveryNotificationKind<'_>,
 ) -> anyhow::Result<()> {
     let message = inspect_queued_message(queued_message).await?;
-    let Some(original_sender) = message.envelope_from else {
+    let Some(original_sender) = message.envelope_from.clone() else {
         // RFC 5321 null reverse paths are used for bounces specifically to
         // prevent notification loops. Do not generate a second notification.
         return Ok(());
@@ -1320,12 +1439,16 @@ async fn queue_delivery_notification(
         (None, DeliveryNotificationKind::Failure | DeliveryNotificationKind::DeadlinePassed) => {
             true
         }
-        (None, _) => false,
+        // RFC 3461 section 4.1 leaves delay reports to the server when no
+        // NOTIFY was given. With days of retries the sender should hear of a
+        // delay, but only a verified one: anyone can forge the others.
+        (None, DeliveryNotificationKind::Delay) => !message.unverified_sender,
+        (None, DeliveryNotificationKind::Relayed { .. }) => false,
     };
     if !requested {
         return Ok(());
     }
-    let return_full = returns_full_content(&message.dsn, message.unverified_sender);
+    let return_full = returns_full_content(&message, kind);
     let returned_content =
         match read_returned_content(queued_message, message.body_offset, return_full).await {
             Ok(content) => content,
@@ -1354,16 +1477,13 @@ async fn queue_delivery_notification(
     // RFC 6710 section 4.6: a DSN goes at the priority of its message.
     let options = rmail_common::outbound::QueueOptions {
         mt_priority: message.relay.mt_priority,
+        // RFC 8689 section 5: a report is protected like its message, even
+        // if it is lost because the way back does not support that.
+        require_tls: message.require_tls,
         ..Default::default()
     };
     tokio::task::spawn_blocking(move || {
-        rmail_common::outbound::queue_outbound_with_options(
-            &mail_root,
-            &original_sender,
-            &notification,
-            None,
-            options,
-        )
+        rmail_common::outbound::queue_bounce(&mail_root, &original_sender, &notification, options)
     })
     .await
     .context("joining delivery-notification queue operation")??;
@@ -1371,11 +1491,15 @@ async fn queue_delivery_notification(
 }
 
 /// Whether a report carries the whole message or only its headers. RET=HDRS
-/// asks for headers; a message from an unauthenticated sender gets headers
-/// regardless, because the report goes to an address anyone could have
-/// written into MAIL FROM.
-fn returns_full_content(dsn: &rmail_common::outbound::DsnOptions, unverified_sender: bool) -> bool {
-    !unverified_sender && dsn.return_content != Some(rmail_common::outbound::DsnReturn::Headers)
+/// asks for headers, and RET applies to failures only (RFC 3461 section 4.3).
+/// A message from an unauthenticated sender gets headers regardless, because
+/// the report goes to an address anyone could have written into MAIL FROM,
+/// and so does one sent with REQUIRETLS, to expose as little as possible.
+fn returns_full_content(message: &QueuedMessage, kind: DeliveryNotificationKind<'_>) -> bool {
+    matches!(kind, DeliveryNotificationKind::Failure)
+        && !message.unverified_sender
+        && !message.require_tls
+        && message.dsn.return_content != Some(rmail_common::outbound::DsnReturn::Headers)
 }
 
 async fn read_returned_content(
@@ -1416,6 +1540,7 @@ fn build_failure_notification(
         .unwrap_or_default()
         .as_nanos();
     let boundary = format!("rmail-dsn-{}-{nonce}", std::process::id());
+    let message_id = rmail_common::outbound::new_message_id(&reporting_mta);
     let status = match kind {
         DeliveryNotificationKind::Relayed { .. } => "2.0.0",
         DeliveryNotificationKind::Delay => {
@@ -1508,13 +1633,15 @@ fn build_failure_notification(
     let returned_type = if return_full {
         "message/rfc822"
     } else {
-        "message/rfc822-headers"
+        // RFC 6522 section 4.
+        "text/rfc822-headers"
     };
     let mut notification = format!(
         "From: Mail Delivery Subsystem <MAILER-DAEMON@{reporting_mta}>\r\n\
          To: <{sender}>\r\n\
          Subject: {subject}\r\n\
          Date: {date}\r\n\
+         Message-ID: {message_id}\r\n\
          Auto-Submitted: auto-replied\r\n\
          MIME-Version: 1.0\r\n\
          Content-Type: multipart/report; report-type=delivery-status; boundary=\"{boundary}\"\r\n\
@@ -1575,15 +1702,87 @@ fn sanitize_header_value(value: &str) -> String {
     sanitized.trim().to_string()
 }
 
+/// How long to wait for the server in each phase of a session, from the
+/// minimums in RFC 5321 section 4.5.3.2. Giving up sooner after the message
+/// was sent makes duplicates: the server may be about to accept it.
+mod phase {
+    use std::time::Duration;
+
+    pub const GREETING: Duration = Duration::from_secs(5 * 60);
+    /// EHLO, HELO and AUTH, for which the RFC names no limit.
+    pub const HELLO: Duration = Duration::from_secs(5 * 60);
+    /// The reply to STARTTLS, and then the handshake.
+    pub const STARTTLS: Duration = Duration::from_secs(2 * 60);
+    pub const MAIL: Duration = Duration::from_secs(5 * 60);
+    pub const RCPT: Duration = Duration::from_secs(5 * 60);
+    pub const DATA_START: Duration = Duration::from_secs(2 * 60);
+    /// Sending one block of the message.
+    pub const DATA_BLOCK: Duration = Duration::from_secs(3 * 60);
+    /// After the final dot or BDAT LAST.
+    pub const DATA_DONE: Duration = Duration::from_secs(10 * 60);
+    /// Checking that an idle session still works; a new one is cheap.
+    pub const NOOP: Duration = Duration::from_secs(60);
+    /// No further MX host is tried once an attempt has taken this long.
+    pub const ATTEMPT: Duration = Duration::from_secs(30 * 60);
+}
+
+/// The time allowed for sending a message. Every block has a limit of its
+/// own, but a server that takes each one just in time could still hold the
+/// delivery slot for days, so the whole transfer must average 4 KiB/s after
+/// a head start of ten minutes.
+struct TransferDeadline(tokio::time::Instant);
+
+impl TransferDeadline {
+    fn for_size(bytes: u64) -> Self {
+        const HEAD_START_SECS: u64 = 600;
+        const MIN_BYTES_PER_SEC: u64 = 4096;
+        // A size that needs more than a year is not a real one.
+        let seconds = (HEAD_START_SECS + bytes / MIN_BYTES_PER_SEC).min(31_536_000);
+        Self(tokio::time::Instant::now() + Duration::from_secs(seconds))
+    }
+
+    /// `limit`, or what is left of the whole transfer's time if that is less.
+    fn cap(&self, limit: Duration) -> Duration {
+        limit.min(
+            self.0
+                .saturating_duration_since(tokio::time::Instant::now()),
+        )
+    }
+}
+
+/// Send `data` and flush it, giving up when the server has not taken it all
+/// within `limit`.
+async fn send(
+    reader: &mut BufReader<Box<dyn AsyncStream>>,
+    data: &[u8],
+    limit: Duration,
+) -> anyhow::Result<()> {
+    tokio::time::timeout(limit, async {
+        reader.get_mut().write_all(data).await?;
+        reader.get_mut().flush().await
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("timed out sending to the SMTP server"))??;
+    Ok(())
+}
+
+/// Read one reply, all of whose lines must arrive within `limit`.
 async fn read_response<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    limit: Duration,
+) -> anyhow::Result<(u16, String)> {
+    tokio::time::timeout(limit, read_reply(reader))
+        .await
+        .map_err(|_| anyhow::anyhow!("timed out waiting for SMTP reply"))?
+}
+
+async fn read_reply<R: tokio::io::AsyncBufRead + Unpin>(
     reader: &mut R,
 ) -> anyhow::Result<(u16, String)> {
     let mut full = String::new();
     let mut expected_code = None;
     for _ in 0..100 {
-        let line = tokio::time::timeout(Duration::from_secs(60), read_reply_line(reader))
-            .await
-            .map_err(|_| anyhow::anyhow!("timed out waiting for SMTP reply"))??;
+        let line = read_reply_line(reader).await?;
         let line = std::str::from_utf8(&line)
             .map_err(|_| anyhow::anyhow!("SMTP reply is not valid ASCII/UTF-8"))?;
         full.push_str(line);
@@ -1627,8 +1826,27 @@ impl SmtpReplyError {
         }
     }
 
+    /// Whether the message was refused for good. A relay that rejects our
+    /// credentials says nothing about the message: it waits in the queue
+    /// until the route is corrected.
     fn is_permanent(&self) -> bool {
-        self.code / 100 == 5
+        self.code / 100 == 5 && !self.is_refused_login()
+    }
+
+    /// Whether the reply is about the addresses or the message, and not
+    /// about the session: a missing STARTTLS is reported as 530, as a policy
+    /// (5.7.x) or protocol (5.5.x) error, or with no enhanced code at all.
+    fn concerns_the_message(&self) -> bool {
+        self.code != 530
+            && self
+                .enhanced_status
+                .as_deref()
+                .and_then(|status| status.split('.').nth(1))
+                .is_some_and(|subject| matches!(subject, "1" | "2" | "3" | "4" | "6"))
+    }
+
+    fn is_refused_login(&self) -> bool {
+        self.code / 100 == 5 && self.command == "AUTH"
     }
 }
 
@@ -1662,6 +1880,37 @@ impl fmt::Display for PermanentDeliveryError {
 }
 
 impl Error for PermanentDeliveryError {}
+
+/// Whether an attempt's error is a verdict on the message, not a failure to
+/// reach or trust a server.
+fn is_definitive(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.downcast_ref::<PermanentDeliveryError>().is_some()
+            || cause
+                .downcast_ref::<SmtpReplyError>()
+                .is_some_and(SmtpReplyError::is_permanent)
+    })
+}
+
+/// The connection failed after the whole message was sent, so the server may
+/// have accepted it (RFC 1047). Trying again at once would often deliver a
+/// second copy; the message waits for its next retry instead.
+#[derive(Debug)]
+struct OutcomeUnknown(anyhow::Error);
+
+impl fmt::Display for OutcomeUnknown {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
+
+impl Error for OutcomeUnknown {}
+
+/// Whether an attempt stops at this error instead of going on to another
+/// server or policy.
+fn ends_attempt(error: &anyhow::Error) -> bool {
+    is_definitive(error) || error.downcast_ref::<OutcomeUnknown>().is_some()
+}
 
 fn permanent_delivery_error(
     message: impl Into<String>,
@@ -1759,7 +2008,7 @@ async fn smtp_send_with_reader(
         reader.get_mut().write_all(command.as_bytes()).await?;
         reader.get_mut().write_all(body).await?;
         reader.get_mut().flush().await?;
-        let (code, resp) = read_response(&mut *reader).await?;
+        let (code, resp) = read_response(&mut *reader, phase::DATA_DONE).await?;
         if code / 100 != 2 {
             return Err(rejected("BDAT", code, resp));
         }
@@ -1767,7 +2016,7 @@ async fn smtp_send_with_reader(
         // DATA fallback for servers that do not advertise RFC 3030 CHUNKING.
         reader.get_mut().write_all(b"DATA\r\n").await?;
         reader.get_mut().flush().await?;
-        let (code, resp) = read_response(&mut *reader).await?;
+        let (code, resp) = read_response(&mut *reader, phase::DATA_DONE).await?;
         if code != 354 {
             return Err(rejected("DATA", code, resp));
         }
@@ -1789,7 +2038,7 @@ async fn smtp_send_with_reader(
         reader.get_mut().write_all(b".\r\n").await?;
         reader.get_mut().flush().await?;
 
-        let (code, resp) = read_response(&mut *reader).await?;
+        let (code, resp) = read_response(&mut *reader, phase::DATA_DONE).await?;
         if code / 100 != 2 {
             return Err(rejected("DATA body", code, resp));
         }
@@ -1845,7 +2094,14 @@ async fn smtp_send_file_with_reader(
         )
         .await
     } else {
-        stream_data_file(reader, message_path, message.body_offset, trace).await
+        stream_data_file(
+            reader,
+            message_path,
+            message.body_offset,
+            message.body_len,
+            trace,
+        )
+        .await
     }
 }
 
@@ -1874,17 +2130,18 @@ async fn smtp_begin_transaction(
     if capabilities.pipelining {
         // RFC 2920: send MAIL and RCPT in one group, then read both replies
         // in order so the session stays in step even when MAIL fails.
-        reader
-            .get_mut()
-            .write_all(format!("{mailcmd}{rcptcmd}").as_bytes())
-            .await?;
+        send(
+            reader,
+            format!("{mailcmd}{rcptcmd}").as_bytes(),
+            phase::MAIL,
+        )
+        .await?;
         if let Some(trace) = trace.as_deref_mut() {
             trace.command("mail", &mailcmd, mailcmd.len());
             trace.command("rcpt", &rcptcmd, rcptcmd.len());
         }
-        reader.get_mut().flush().await?;
-        let (mail_code, mail_reply) = read_response(&mut *reader).await?;
-        let (rcpt_code, rcpt_reply) = read_response(&mut *reader).await?;
+        let (mail_code, mail_reply) = read_response(&mut *reader, phase::MAIL).await?;
+        let (rcpt_code, rcpt_reply) = read_response(&mut *reader, phase::RCPT).await?;
         if let Some(trace) = trace {
             trace.reply("mail", mail_code, &mail_reply);
             trace.reply("rcpt", rcpt_code, &rcpt_reply);
@@ -1898,12 +2155,11 @@ async fn smtp_begin_transaction(
         return Ok(());
     }
 
-    reader.get_mut().write_all(mailcmd.as_bytes()).await?;
+    send(reader, mailcmd.as_bytes(), phase::MAIL).await?;
     if let Some(trace) = trace.as_deref_mut() {
         trace.command("mail", &mailcmd, mailcmd.len());
     }
-    reader.get_mut().flush().await?;
-    let (code, resp) = read_response(&mut *reader).await?;
+    let (code, resp) = read_response(&mut *reader, phase::MAIL).await?;
     if let Some(trace) = trace.as_deref_mut() {
         trace.reply("mail", code, &resp);
     }
@@ -1911,12 +2167,11 @@ async fn smtp_begin_transaction(
         return Err(rejected("MAIL FROM", code, resp));
     }
 
-    reader.get_mut().write_all(rcptcmd.as_bytes()).await?;
+    send(reader, rcptcmd.as_bytes(), phase::RCPT).await?;
     if let Some(trace) = trace.as_deref_mut() {
         trace.command("rcpt", &rcptcmd, rcptcmd.len());
     }
-    reader.get_mut().flush().await?;
-    let (code, resp) = read_response(&mut *reader).await?;
+    let (code, resp) = read_response(&mut *reader, phase::RCPT).await?;
     if let Some(trace) = trace {
         trace.reply("rcpt", code, &resp);
     }
@@ -1969,7 +2224,7 @@ async fn smtp_quit(reader: &mut BufReader<Box<dyn AsyncStream>>) {
     if reader.get_mut().write_all(b"QUIT\r\n").await.is_ok()
         && reader.get_mut().flush().await.is_ok()
     {
-        let _ = read_response(&mut *reader).await;
+        let _ = read_response(&mut *reader, phase::DATA_DONE).await;
     }
 }
 
@@ -1981,6 +2236,7 @@ async fn stream_bdat_file(
     mut trace: Option<&mut DeliveryTrace<'_>>,
 ) -> anyhow::Result<()> {
     let mut file = open_message_body(message_path, body_offset).await?;
+    let deadline = TransferDeadline::for_size(body_len);
     let mut remaining = body_len;
     let mut buffer = [0u8; BDAT_CHUNK_BYTES];
     loop {
@@ -1991,19 +2247,38 @@ async fn stream_bdat_file(
         } else {
             format!("BDAT {chunk_len}\r\n")
         };
-        reader.get_mut().write_all(command.as_bytes()).await?;
+        send(reader, command.as_bytes(), deadline.cap(phase::DATA_BLOCK)).await?;
         if let Some(trace) = trace.as_deref_mut() {
             trace.command("bdat", &command, command.len());
         }
         if chunk_len != 0 {
             file.read_exact(&mut buffer[..chunk_len]).await?;
-            reader.get_mut().write_all(&buffer[..chunk_len]).await?;
+            let sent = send(
+                reader,
+                &buffer[..chunk_len],
+                deadline.cap(phase::DATA_BLOCK),
+            )
+            .await;
+            if last {
+                sent.map_err(OutcomeUnknown)?;
+            } else {
+                sent?;
+            }
             if let Some(trace) = trace.as_deref_mut() {
                 trace.bytes_out = trace.bytes_out.saturating_add(chunk_len as u64);
             }
         }
-        reader.get_mut().flush().await?;
-        let (code, response) = read_response(&mut *reader).await?;
+        let limit = if last {
+            phase::DATA_DONE
+        } else {
+            deadline.cap(phase::DATA_BLOCK)
+        };
+        let reply = read_response(&mut *reader, limit).await;
+        let (code, response) = if last {
+            reply.map_err(OutcomeUnknown)?
+        } else {
+            reply?
+        };
         if let Some(trace) = trace.as_deref_mut() {
             trace.reply("bdat", code, &response);
         }
@@ -2021,16 +2296,16 @@ async fn stream_data_file(
     reader: &mut BufReader<Box<dyn AsyncStream>>,
     message_path: &Path,
     body_offset: u64,
+    body_len: u64,
     mut trace: Option<&mut DeliveryTrace<'_>>,
 ) -> anyhow::Result<()> {
     let file = open_message_body(message_path, body_offset).await?;
     let mut body = BufReader::new(file);
-    reader.get_mut().write_all(b"DATA\r\n").await?;
+    send(reader, b"DATA\r\n", phase::DATA_START).await?;
     if let Some(trace) = trace.as_deref_mut() {
         trace.command("data", "DATA", 6);
     }
-    reader.get_mut().flush().await?;
-    let (code, response) = read_response(&mut *reader).await?;
+    let (code, response) = read_response(&mut *reader, phase::DATA_START).await?;
     if let Some(trace) = trace.as_deref_mut() {
         trace.reply("data", code, &response);
     }
@@ -2038,6 +2313,8 @@ async fn stream_data_file(
         return Err(rejected("DATA", code, response));
     }
 
+    let deadline = TransferDeadline::for_size(body_len);
+    let mut block = Vec::with_capacity(DATA_BLOCK_BYTES + 1_002);
     let mut line = Vec::with_capacity(1_000);
     loop {
         if !read_data_line(&mut body, &mut line).await? {
@@ -2054,23 +2331,28 @@ async fn stream_data_file(
             line.as_slice()
         };
         if line.starts_with(b".") {
-            reader.get_mut().write_all(b".").await?;
+            block.push(b'.');
+        }
+        block.extend_from_slice(line);
+        block.extend_from_slice(b"\r\n");
+        if block.len() >= DATA_BLOCK_BYTES {
+            send(reader, &block, deadline.cap(phase::DATA_BLOCK)).await?;
             if let Some(trace) = trace.as_deref_mut() {
-                trace.bytes_out += 1;
+                trace.bytes_out = trace.bytes_out.saturating_add(block.len() as u64);
             }
-        }
-        reader.get_mut().write_all(line).await?;
-        reader.get_mut().write_all(b"\r\n").await?;
-        if let Some(trace) = trace.as_deref_mut() {
-            trace.bytes_out = trace.bytes_out.saturating_add((line.len() + 2) as u64);
+            block.clear();
         }
     }
-    reader.get_mut().write_all(b".\r\n").await?;
+    block.extend_from_slice(b".\r\n");
+    send(reader, &block, deadline.cap(phase::DATA_BLOCK))
+        .await
+        .map_err(OutcomeUnknown)?;
     if let Some(trace) = trace.as_deref_mut() {
-        trace.bytes_out = trace.bytes_out.saturating_add(3);
+        trace.bytes_out = trace.bytes_out.saturating_add(block.len() as u64);
     }
-    reader.get_mut().flush().await?;
-    let (code, response) = read_response(&mut *reader).await?;
+    let (code, response) = read_response(&mut *reader, phase::DATA_DONE)
+        .await
+        .map_err(OutcomeUnknown)?;
     if let Some(trace) = trace {
         trace.reply("data_complete", code, &response);
     }
@@ -2428,12 +2710,71 @@ async fn mta_sts_policy_for_domain(
     resolver: &TokioAsyncResolver,
     domain: &str,
 ) -> Option<MtaStsPolicy> {
-    let now = Instant::now();
-    if let Some(cached) = MTA_STS_CACHE.lock().await.get(domain).cloned()
-        && cached.expires > now
-    {
+    if let Some(cached) = cached_mta_sts_policy(domain).await {
         return Some(cached.policy);
     }
+    let id = mta_sts_dns_id(resolver, domain).await?;
+    let policy = fetch_mta_sts_policy(domain).await?;
+    cache_mta_sts_policy(domain, id, &policy).await;
+    Some(policy)
+}
+
+async fn cached_mta_sts_policy(domain: &str) -> Option<CachedMtaStsPolicy> {
+    MTA_STS_CACHE
+        .lock()
+        .await
+        .get(domain)
+        .filter(|cached| cached.expires > Instant::now())
+        .cloned()
+}
+
+/// The policy that replaced the cached one, if `dns_id` names another. A
+/// policy that cannot be fetched leaves the cached one in force (RFC 8461
+/// section 3.3).
+async fn updated_mta_sts_policy(
+    domain: &str,
+    dns_id: Option<String>,
+    fetch: impl Future<Output = Option<MtaStsPolicy>>,
+) -> Option<MtaStsPolicy> {
+    let id = dns_id?;
+    if cached_mta_sts_policy(domain)
+        .await
+        .is_some_and(|cached| cached.id == id)
+    {
+        return None;
+    }
+    let policy = fetch.await?;
+    cache_mta_sts_policy(domain, id, &policy).await;
+    Some(policy)
+}
+
+/// Attempt a delivery under `policy`. When an enforced policy may be what
+/// stopped it, ask for a `newer` one and try again under that: RFC 8461
+/// section 5.1 forbids giving up on a message before this check. Without it,
+/// a domain that moved its mail would be unreachable until the old policy's
+/// `max_age` ran out.
+async fn attempt_with_current_policy<T, F>(
+    policy: Option<MtaStsPolicy>,
+    attempt: impl Fn(Option<MtaStsPolicy>) -> F,
+    newer: impl Future<Output = Option<MtaStsPolicy>>,
+) -> anyhow::Result<T>
+where
+    F: Future<Output = anyhow::Result<T>>,
+{
+    let enforced = policy
+        .as_ref()
+        .is_some_and(|policy| policy.mode == MtaStsMode::Enforce);
+    let error = match attempt(policy).await {
+        Err(error) if enforced && !ends_attempt(&error) => error,
+        result => return result,
+    };
+    match newer.await {
+        Some(policy) => attempt(Some(policy)).await,
+        None => Err(error),
+    }
+}
+
+async fn mta_sts_dns_id(resolver: &TokioAsyncResolver, domain: &str) -> Option<String> {
     let lookup = resolver
         .txt_lookup(format!("_mta-sts.{domain}"))
         .await
@@ -2449,7 +2790,10 @@ async fn mta_sts_policy_for_domain(
                 .collect::<String>()
         })
         .collect::<Vec<_>>();
-    let _id = parse_mta_sts_dns_id(&records)?;
+    parse_mta_sts_dns_id(&records)
+}
+
+async fn fetch_mta_sts_policy(domain: &str) -> Option<MtaStsPolicy> {
     let response = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::none())
@@ -2484,7 +2828,11 @@ async fn mta_sts_policy_for_domain(
     if bytes.len() > MAX_MTA_STS_POLICY_BYTES {
         return None;
     }
-    let policy = parse_mta_sts_policy(std::str::from_utf8(&bytes).ok()?).ok()?;
+    parse_mta_sts_policy(std::str::from_utf8(&bytes).ok()?).ok()
+}
+
+async fn cache_mta_sts_policy(domain: &str, id: String, policy: &MtaStsPolicy) {
+    let now = Instant::now();
     let mut cache = MTA_STS_CACHE.lock().await;
     cache.retain(|_, entry| entry.expires > now);
     if cache.len() >= MAX_MTA_STS_CACHE_ENTRIES
@@ -2499,11 +2847,11 @@ async fn mta_sts_policy_for_domain(
     cache.insert(
         domain.to_string(),
         CachedMtaStsPolicy {
+            id,
             policy: policy.clone(),
             expires,
         },
     );
-    Some(policy)
 }
 
 /// Where a domain wants its TLS reports (RFC 8460 section 3).
@@ -2568,43 +2916,10 @@ async fn tls_report_recipients(resolver: &TokioAsyncResolver, domain: &str) -> T
         return TlsReportTargets::default();
     }
     https.truncate(10);
-    let candidates = valid_records.into_iter().flatten().take(10);
-    let mut authorized = Vec::new();
-    for recipient in candidates {
-        let Some((_, report_domain)) = recipient.rsplit_once('@') else {
-            continue;
-        };
-        if report_domain.eq_ignore_ascii_case(domain) {
-            authorized.push(recipient);
-            continue;
-        }
-        let authorization_name = format!("{domain}._report._smtp._tls.{report_domain}");
-        let permitted = resolver
-            .txt_lookup(authorization_name)
-            .await
-            .ok()
-            .is_some_and(|records| {
-                records.iter().any(|record| {
-                    let value = record
-                        .txt_data()
-                        .iter()
-                        .flat_map(|part| part.iter().copied())
-                        .map(char::from)
-                        .collect::<String>();
-                    value
-                        .split(';')
-                        .map(str::trim)
-                        .any(|field| field.eq_ignore_ascii_case("v=TLSRPTv1"))
-                })
-            });
-        if permitted {
-            authorized.push(recipient);
-        }
-    }
-    TlsReportTargets {
-        mail: authorized,
-        https,
-    }
+    // Unlike DMARC, RFC 8460 defines no record by which another domain agrees
+    // to receive the reports, so every address in the policy gets them.
+    let mail = valid_records.into_iter().flatten().take(10).collect();
+    TlsReportTargets { mail, https }
 }
 
 /// POST a gzipped report to an https: rua target; any 2xx is success.
@@ -2732,7 +3047,12 @@ async fn send_due_tls_reports(base: &Path, db_path: &Path, hostname: &str) {
                 );
                 let base = base.to_path_buf();
                 let queued = tokio::task::spawn_blocking(move || {
-                    rmail_common::outbound::queue_outbound(&base, &recipient, &message, None)
+                    rmail_common::outbound::queue_generated(
+                        &base,
+                        &recipient,
+                        &message,
+                        Default::default(),
+                    )
                 })
                 .await;
                 if matches!(queued, Ok(Ok(_))) {
@@ -2767,6 +3087,53 @@ async fn send_due_tls_reports(base: &Path, db_path: &Path, hostname: &str) {
             }
         }
     }
+}
+
+/// The hosts that take mail for `domain`, best preference first.
+async fn mx_targets(resolver: &TokioAsyncResolver, domain: &str) -> anyhow::Result<Vec<Target>> {
+    // Fully qualified, so the answer is about this name and never about one
+    // with a local search domain appended.
+    let name = format!("{}.", domain.trim_end_matches('.'));
+    let started = Instant::now();
+    let mx_result = resolver.mx_lookup(name).await;
+    rmail_common::metrics::observe_dns_duration(started.elapsed());
+    let mut mxs: Vec<(u16, String)> = match mx_result {
+        Ok(mx) => mx
+            .iter()
+            .map(|r| (r.preference(), r.exchange().to_utf8()))
+            .collect(),
+        // The resolver reports every answer without records this way, SERVFAIL
+        // and REFUSED included; only the response code tells them apart.
+        Err(error) => match error.kind() {
+            // RFC 5321 implicit-MX fallback applies only when MX records are
+            // absent, never when DNS itself is unavailable or fails validation.
+            ResolveErrorKind::NoRecordsFound {
+                response_code: ResponseCode::NoError,
+                ..
+            } => Vec::new(),
+            ResolveErrorKind::NoRecordsFound {
+                response_code: ResponseCode::NXDomain,
+                ..
+            } => {
+                return Err(permanent_delivery_error(
+                    format!("recipient domain {domain} does not exist"),
+                    Some("5.1.2"),
+                ));
+            }
+            _ => return Err(error).context("resolving recipient MX records"),
+        },
+    };
+    mxs.sort_by_key(|(preference, _)| *preference);
+    if mxs.iter().any(|(_, host)| host == ".") {
+        return Err(permanent_delivery_error(
+            format!("recipient domain {domain} publishes a Null MX record"),
+            Some("5.1.10"),
+        ));
+    }
+    if mxs.is_empty() {
+        return Ok(vec![Target::mx(domain)]);
+    }
+    Ok(mxs.iter().map(|(_, host)| Target::mx(host)).collect())
 }
 
 async fn deliver_to_remote(
@@ -2807,6 +3174,9 @@ async fn deliver_to_remote(
         }
         None => None,
     };
+    let relay_route = route
+        .clone()
+        .filter(|route| route.has_password && DB_PATH.get().is_some());
     match route.map(|route| route.action) {
         Some(rmail_common::transport::RouteAction::Relay {
             host,
@@ -2841,37 +3211,7 @@ async fn deliver_to_remote(
     let from_dns = targets.is_empty();
     // Without a route, deliver to the MX hosts.
     if targets.is_empty() {
-        let started = Instant::now();
-        let mx_result = resolver.mx_lookup(domain).await;
-        rmail_common::metrics::observe_dns_duration(started.elapsed());
-        match mx_result {
-            Ok(mx) => {
-                let mut mxs: Vec<(u16, String)> = mx
-                    .iter()
-                    .map(|r| (r.preference(), r.exchange().to_utf8()))
-                    .collect();
-                mxs.sort_by_key(|(p, _)| *p);
-                for (_pref, host) in mxs {
-                    if host == "." {
-                        return Err(permanent_delivery_error(
-                            format!("recipient domain {domain} publishes a Null MX record"),
-                            Some("5.1.10"),
-                        ));
-                    }
-                    targets.push(Target::mx(&host));
-                }
-            }
-            Err(error) if matches!(error.kind(), ResolveErrorKind::NoRecordsFound { .. }) => {
-                // RFC 5321 implicit-MX fallback applies only when MX records are
-                // absent, never when DNS itself is unavailable or fails validation.
-                targets.push(Target::mx(domain));
-            }
-            Err(error) => return Err(error).context("resolving recipient MX records"),
-        }
-    }
-
-    if targets.is_empty() {
-        targets.push(Target::mx(domain));
+        targets = mx_targets(resolver, domain).await?;
     }
 
     // MTA-STS governs delivery to the recipient's MX hosts, not to a relay.
@@ -2880,6 +3220,76 @@ async fn deliver_to_remote(
     } else {
         None
     };
+    let delivery = Delivery {
+        resolver,
+        message_path,
+        message: &message,
+        envelope_from: envelope_from.as_deref(),
+        recipient: &recipient,
+        domain,
+        targets: &targets,
+        from_dns,
+        relay_route: relay_route.as_ref(),
+        connections,
+        tracking,
+        tracking_id,
+    };
+    attempt_with_current_policy(
+        mta_sts_policy,
+        // On the heap: the future of an attempt takes some 70 KB, and there
+        // may be two.
+        |policy| Box::pin(attempt_delivery(&delivery, policy)),
+        async {
+            let id = mta_sts_dns_id(resolver, domain).await;
+            updated_mta_sts_policy(domain, id, fetch_mta_sts_policy(domain)).await
+        },
+    )
+    .await
+}
+
+/// One message on its way to the hosts that take its recipient's mail.
+struct Delivery<'a> {
+    resolver: &'a TokioAsyncResolver,
+    message_path: &'a Path,
+    message: &'a QueuedMessage,
+    envelope_from: Option<&'a str>,
+    recipient: &'a str,
+    domain: &'a str,
+    targets: &'a [Target],
+    /// The targets are the domain's own MX hosts, not a delivery route.
+    from_dns: bool,
+    /// The route in use, when it carries relay credentials.
+    relay_route: Option<&'a rmail_common::transport::Route>,
+    connections: &'a ConnectionPool,
+    tracking: &'a TrackingHub,
+    tracking_id: &'a str,
+}
+
+/// Try the targets in turn until one accepts the message or refuses it for
+/// good.
+async fn attempt_delivery(
+    delivery: &Delivery<'_>,
+    mta_sts_policy: Option<MtaStsPolicy>,
+) -> anyhow::Result<Handoff> {
+    let &Delivery {
+        resolver,
+        message_path,
+        message,
+        envelope_from,
+        recipient,
+        domain,
+        targets,
+        from_dns,
+        relay_route,
+        connections,
+        tracking,
+        tracking_id,
+    } = delivery;
+    let mut targets = targets.iter().collect::<Vec<_>>();
+    let mta_sts_text = mta_sts_policy
+        .as_ref()
+        .map(MtaStsPolicy::describe)
+        .unwrap_or_default();
     let mta_sts_enforced = mta_sts_policy
         .as_ref()
         .is_some_and(|policy| policy.mode == MtaStsMode::Enforce);
@@ -2898,7 +3308,7 @@ async fn deliver_to_remote(
                     "no recipient MX matches the active MTA-STS policy (rejected: {})",
                     mismatched.join(", ")
                 );
-                rmail_common::tlsrpt::record_failure(domain, "sts", "", &diagnostic);
+                rmail_common::tlsrpt::record_failure(domain, "sts", &mta_sts_text, "", &diagnostic);
                 anyhow::bail!(diagnostic);
             }
         } else if !mismatched.is_empty() {
@@ -2915,7 +3325,7 @@ async fn deliver_to_remote(
         match dane::mx_is_secure(domain).await {
             Ok(secure) => secure,
             Err(error) => {
-                rmail_common::tlsrpt::record_failure(domain, "tlsa", "", &format!("{error:#}"));
+                rmail_common::tlsrpt::record_failure(domain, "tlsa", "", "", &format!("{error:#}"));
                 return Err(error);
             }
         }
@@ -2927,7 +3337,12 @@ async fn deliver_to_remote(
     // connection stays owned by one delivery task at a time, while the worker's
     // task limit bounds simultaneous connections and transactions.
     let mut last_delivery_error = None;
-    for target in &targets {
+    let started = Instant::now();
+    for target in targets {
+        // A domain can list many hosts that each stall in every phase.
+        if last_delivery_error.is_some() && started.elapsed() >= phase::ATTEMPT {
+            break;
+        }
         let port = target.port;
         let key = DestinationKey {
             host: target.host.trim_end_matches('.').to_ascii_lowercase(),
@@ -2942,6 +3357,7 @@ async fn deliver_to_remote(
                     rmail_common::tlsrpt::record_failure(
                         domain,
                         "tlsa",
+                        "",
                         &key.host,
                         &format!("{error:#}"),
                     );
@@ -3022,6 +3438,9 @@ async fn deliver_to_remote(
                 .await
             }
         };
+        if fresh_session && let Some(route) = relay_route {
+            note_relay_login(route, connection.as_ref().err()).await;
+        }
         // TLS-RPT counts sessions, not messages: a reused connection is not new.
         // Sessions are reported against the DANE or MTA-STS policy, if any.
         let report_policy = requirement.report_policy().or_else(|| {
@@ -3030,19 +3449,32 @@ async fn deliver_to_remote(
                 .is_some_and(|policy| policy.mode != MtaStsMode::None)
                 .then_some("sts")
         });
+        let policy_text = match (&dane_lookup, report_policy) {
+            (dane::DaneLookup::Secure(records), Some("tlsa")) => dane::describe_records(records),
+            _ => mta_sts_text.clone(),
+        };
         if fresh_session && let Some(policy_type) = report_policy {
             match &connection {
                 Ok(connection) if connection.tls != dane::TlsAuth::Plaintext => {
-                    rmail_common::tlsrpt::record_success(domain, policy_type, &key.host);
+                    rmail_common::tlsrpt::record_success(
+                        domain,
+                        policy_type,
+                        &policy_text,
+                        &key.host,
+                    );
                 }
                 // Only a `testing` policy gets here unencrypted: `enforce`
                 // refuses plaintext above. Testing exists to report this.
-                Ok(_) => {
+                Ok(connection) => {
+                    let diagnostic = connection.tls_failure.clone().unwrap_or_else(|| {
+                        format!("remote host {} does not offer STARTTLS", key.host)
+                    });
                     rmail_common::tlsrpt::record_failure(
                         domain,
                         policy_type,
+                        &policy_text,
                         &key.host,
-                        &format!("remote host {} does not offer STARTTLS", key.host),
+                        &diagnostic,
                     );
                 }
                 Err(error) => {
@@ -3053,6 +3485,7 @@ async fn deliver_to_remote(
                         rmail_common::tlsrpt::record_failure(
                             domain,
                             policy_type,
+                            &policy_text,
                             &key.host,
                             &diagnostic,
                         );
@@ -3087,9 +3520,9 @@ async fn deliver_to_remote(
         match smtp_send_file_with_reader(
             &mut connection.reader,
             message_path,
-            &message,
-            envelope_from.as_deref(),
-            &recipient,
+            message,
+            envelope_from,
+            recipient,
             &capabilities,
             Some(&mut trace),
         )
@@ -3099,7 +3532,7 @@ async fn deliver_to_remote(
                 trace.emit(
                     "transaction",
                     "delivered",
-                    Some(recipient.clone()),
+                    Some(recipient.to_string()),
                     Some(250),
                 );
                 let handoff = Handoff {
@@ -3114,19 +3547,16 @@ async fn deliver_to_remote(
                 return Ok(handoff);
             }
             Err(error) => {
+                let error = match &connection.tls_failure {
+                    Some(tls_failure) => blame_tls(error, tls_failure),
+                    None => error,
+                };
                 trace.emit("transaction", "failed", Some(error.to_string()), None);
                 // A definitive 5xx/policy failure applies to the recipient and
                 // must not be hidden by trying a lower-priority MX. Transient
                 // replies and transport failures should fall through to the
                 // remaining MX hosts before the message is queued for retry.
-                let permanent_reply = error
-                    .chain()
-                    .find_map(|cause| cause.downcast_ref::<SmtpReplyError>())
-                    .is_some_and(SmtpReplyError::is_permanent);
-                let permanent_policy = error
-                    .chain()
-                    .any(|cause| cause.downcast_ref::<PermanentDeliveryError>().is_some());
-                if permanent_reply || permanent_policy {
+                if ends_attempt(&error) {
                     return Err(error);
                 }
                 last_delivery_error = Some(error);
@@ -3139,16 +3569,54 @@ async fn deliver_to_remote(
     Err(error)
 }
 
+/// Keep the route's record of refused credentials current, for the admin
+/// console. `error` is why the session failed, if it did.
+async fn note_relay_login(route: &rmail_common::transport::Route, error: Option<&anyhow::Error>) {
+    let Some(db_path) = DB_PATH.get() else {
+        return;
+    };
+    let refusal = error.and_then(|error| {
+        error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<SmtpReplyError>())
+            .filter(|reply| reply.is_refused_login())
+            .map(ToString::to_string)
+    });
+    // A relay that could not be reached proves nothing either way.
+    if refusal.is_none() && (error.is_some() || route.auth_failure.is_none()) {
+        return;
+    }
+    let route = route.clone();
+    let updated = tokio::task::spawn_blocking(move || match refusal {
+        Some(refusal) => {
+            rmail_common::structured_log!(
+                "error", "outbound", "relay_login_refused",
+                { "route": route.domain, "error": refusal }
+            );
+            rmail_common::transport::record_auth_failure(db_path, &route, &refusal)
+        }
+        None => rmail_common::transport::clear_auth_failure(db_path, &route.domain),
+    })
+    .await;
+    let error = match updated {
+        Ok(Ok(())) => return,
+        Ok(Err(error)) => format!("{error:#}"),
+        Err(error) => error.to_string(),
+    };
+    rmail_common::structured_log!(
+        "error", "outbound", "relay_login_state_failed", { "error": error }
+    );
+}
+
 async fn smtp_noop(
     connection: &mut SmtpConnection,
     mut trace: Option<&mut DeliveryTrace<'_>>,
 ) -> anyhow::Result<()> {
-    connection.reader.get_mut().write_all(b"NOOP\r\n").await?;
+    send(&mut connection.reader, b"NOOP\r\n", phase::NOOP).await?;
     if let Some(trace) = trace.as_deref_mut() {
         trace.command("noop", "NOOP", 6);
     }
-    connection.reader.get_mut().flush().await?;
-    let (code, response) = read_response(&mut connection.reader).await?;
+    let (code, response) = read_response(&mut connection.reader, phase::NOOP).await?;
     if let Some(trace) = trace {
         trace.reply("noop", code, &response);
     }
@@ -3158,6 +3626,13 @@ async fn smtp_noop(
     Ok(())
 }
 
+/// Open a session that satisfies `requirement`.
+///
+/// When nothing demands TLS, a server whose TLS does not work is used without
+/// it, as one that offers none would be (RFC 7435): refusing would lose mail
+/// and stop no attacker, who can hide the STARTTLS offer just as well. DANE,
+/// an enforced MTA-STS policy, REQUIRETLS and relay credentials all rule the
+/// fallback out.
 #[allow(clippy::too_many_arguments)]
 async fn establish_smtp_connection(
     resolver: &TokioAsyncResolver,
@@ -3167,6 +3642,63 @@ async fn establish_smtp_connection(
     auth: Option<&(String, String)>,
     requirement: dane::TlsRequirement<'_>,
     requiretls_message: bool,
+    tracking: &TrackingHub,
+    tracking_id: &str,
+) -> anyhow::Result<SmtpConnection> {
+    let may_fall_back =
+        !requirement.needs_tls() && auth.is_none() && !requiretls_message && !implicit_tls;
+    let open = |starttls| {
+        open_smtp_session(
+            resolver,
+            host,
+            port,
+            implicit_tls,
+            auth,
+            requirement,
+            requiretls_message,
+            starttls,
+            tracking,
+            tracking_id,
+        )
+    };
+    if !may_fall_back {
+        return open(StartTls::Insist).await;
+    }
+    let error = match open(StartTls::Prefer).await {
+        Ok(connection) => return Ok(connection),
+        Err(error) => error,
+    };
+    let Some(failure) = error
+        .downcast_ref::<TlsUnusable>()
+        .map(TlsUnusable::to_string)
+    else {
+        return Err(error);
+    };
+    log_plaintext_fallback(host, tracking_id, &failure);
+    let mut connection = open(StartTls::Skip)
+        .await
+        .map_err(|error| blame_tls(error, &failure))?;
+    connection.tls_failure = Some(failure);
+    Ok(connection)
+}
+
+fn log_plaintext_fallback(host: &str, tracking_id: &str, failure: &str) {
+    rmail_common::structured_log!(
+        "warn", "outbound", "tls_fallback_to_plaintext",
+        { "host": host, "message_id": tracking_id, "error": failure }
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn open_smtp_session(
+    resolver: &TokioAsyncResolver,
+    host: &str,
+    port: u16,
+    implicit_tls: bool,
+    auth: Option<&(String, String)>,
+    requirement: dane::TlsRequirement<'_>,
+    requiretls_message: bool,
+    starttls: StartTls,
     tracking: &TrackingHub,
     tracking_id: &str,
 ) -> anyhow::Result<SmtpConnection> {
@@ -3202,24 +3734,22 @@ async fn establish_smtp_connection(
     };
     let mut reader = BufReader::new(boxed_stream);
 
-    let (code, banner) = read_response(&mut reader).await?;
+    let (code, banner) = read_response(&mut reader, phase::GREETING).await?;
     trace.reply("greeting", code, &banner);
     if code != 220 {
         return Err(rejected("connection greeting", code, banner));
     }
 
     let ehlo = format!("EHLO {}\r\n", helo_name());
-    reader.get_mut().write_all(ehlo.as_bytes()).await?;
+    send(&mut reader, ehlo.as_bytes(), phase::HELLO).await?;
     trace.command("ehlo", ehlo.trim_end(), ehlo.len());
-    reader.get_mut().flush().await?;
-    let (code, ehlo_response) = read_response(&mut reader).await?;
+    let (code, ehlo_response) = read_response(&mut reader, phase::HELLO).await?;
     trace.reply("ehlo", code, &ehlo_response);
     let mut capabilities = if code != 250 {
         let helo = format!("HELO {}\r\n", helo_name());
-        reader.get_mut().write_all(helo.as_bytes()).await?;
+        send(&mut reader, helo.as_bytes(), phase::HELLO).await?;
         trace.command("helo", helo.trim_end(), helo.len());
-        reader.get_mut().flush().await?;
-        let (code, response) = read_response(&mut reader).await?;
+        let (code, response) = read_response(&mut reader, phase::HELLO).await?;
         trace.reply("helo", code, &response);
         if code != 250 {
             return Err(rejected("HELO", code, response));
@@ -3229,42 +3759,57 @@ async fn establish_smtp_connection(
         parse_ehlo_capabilities(&ehlo_response)
     };
 
-    if !implicit_tls && capabilities.starttls {
-        reader.get_mut().write_all(b"STARTTLS\r\n").await?;
+    let mut tls_failure = None;
+    if !implicit_tls && capabilities.starttls && starttls != StartTls::Skip {
+        send(&mut reader, b"STARTTLS\r\n", phase::STARTTLS).await?;
         trace.command("starttls", "STARTTLS", 10);
-        reader.get_mut().flush().await?;
-        let (code, response) = read_response(&mut reader).await?;
+        let (code, response) = read_response(&mut reader, phase::STARTTLS).await?;
         trace.reply("starttls", code, &response);
         if code != 220 {
-            return Err(rejected("STARTTLS", code, response));
-        }
-        let inner = reader.into_inner();
-        let started = Instant::now();
-        let handshake = dane::connect(inner, host, requirement).await;
-        rmail_common::metrics::observe_tls_handshake_duration(started.elapsed());
-        let (tls_stream, auth) = handshake.context("STARTTLS")?;
-        reader = BufReader::new(Box::new(tls_stream));
-        tls = auth;
-        trace.emit("tls", "encrypted", Some(host.to_string()), None);
-
-        reader.get_mut().write_all(ehlo.as_bytes()).await?;
-        trace.command("ehlo", ehlo.trim_end(), ehlo.len());
-        reader.get_mut().flush().await?;
-        let (code, ehlo_response) = read_response(&mut reader).await?;
-        trace.reply("ehlo", code, &ehlo_response);
-        if code != 250 {
-            let helo = format!("HELO {}\r\n", helo_name());
-            reader.get_mut().write_all(helo.as_bytes()).await?;
-            trace.command("helo", helo.trim_end(), helo.len());
-            reader.get_mut().flush().await?;
-            let (code, response) = read_response(&mut reader).await?;
-            trace.reply("helo", code, &response);
-            if code != 250 {
-                return Err(rejected("HELO after STARTTLS", code, response));
+            // Not a verdict on the message, so never a permanent failure,
+            // whatever the reply code.
+            let refusal = format!(
+                "remote host {host} refused STARTTLS: {}",
+                sanitize_header_value(&response)
+            );
+            if starttls == StartTls::Insist {
+                anyhow::bail!(refusal);
             }
-            capabilities = SmtpCapabilities::default();
-        } else {
-            capabilities = parse_ehlo_capabilities(&ehlo_response);
+            // After 421 the server hangs up, so this takes a new connection.
+            if code == 421 {
+                return Err(TlsUnusable(refusal).into());
+            }
+            log_plaintext_fallback(host, tracking_id, &refusal);
+            tls_failure = Some(refusal);
+        }
+        if tls_failure.is_none() {
+            let inner = reader.into_inner();
+            let started = Instant::now();
+            let handshake = dane::connect(inner, host, requirement).await;
+            rmail_common::metrics::observe_tls_handshake_duration(started.elapsed());
+            let (tls_stream, auth) =
+                handshake.map_err(|error| TlsUnusable(format!("STARTTLS: {error:#}")))?;
+            reader = BufReader::new(Box::new(tls_stream));
+            tls = auth;
+            trace.emit("tls", "encrypted", Some(host.to_string()), None);
+
+            send(&mut reader, ehlo.as_bytes(), phase::HELLO).await?;
+            trace.command("ehlo", ehlo.trim_end(), ehlo.len());
+            let (code, ehlo_response) = read_response(&mut reader, phase::HELLO).await?;
+            trace.reply("ehlo", code, &ehlo_response);
+            if code != 250 {
+                let helo = format!("HELO {}\r\n", helo_name());
+                send(&mut reader, helo.as_bytes(), phase::HELLO).await?;
+                trace.command("helo", helo.trim_end(), helo.len());
+                let (code, response) = read_response(&mut reader, phase::HELLO).await?;
+                trace.reply("helo", code, &response);
+                if code != 250 {
+                    return Err(rejected("HELO after STARTTLS", code, response));
+                }
+                capabilities = SmtpCapabilities::default();
+            } else {
+                capabilities = parse_ehlo_capabilities(&ehlo_response);
+            }
         }
     }
 
@@ -3303,13 +3848,14 @@ async fn establish_smtp_connection(
         use base64::Engine;
         let token =
             base64::engine::general_purpose::STANDARD.encode(format!("\0{user}\0{password}"));
-        reader
-            .get_mut()
-            .write_all(format!("AUTH PLAIN {token}\r\n").as_bytes())
-            .await?;
+        send(
+            &mut reader,
+            format!("AUTH PLAIN {token}\r\n").as_bytes(),
+            phase::HELLO,
+        )
+        .await?;
         trace.command("auth", "AUTH PLAIN ****", 0);
-        reader.get_mut().flush().await?;
-        let (code, response) = read_response(&mut reader).await?;
+        let (code, response) = read_response(&mut reader, phase::HELLO).await?;
         trace.reply("auth", code, &response);
         if code != 235 {
             return Err(rejected("AUTH", code, response));
@@ -3324,7 +3870,124 @@ async fn establish_smtp_connection(
         peer_addr,
         local_addr,
         transactions: 0,
+        tls_failure,
     })
+}
+
+/// The order to try a host's addresses in: IPv4 first, then in turn IPv6
+/// and IPv4. IPv4 leads because receivers commonly refuse mail from IPv6
+/// senders without their own reverse DNS; alternating keeps several dead
+/// addresses of one family from using up the time for the other.
+fn address_order(addresses: impl IntoIterator<Item = std::net::IpAddr>) -> Vec<std::net::IpAddr> {
+    let (v4, v6): (Vec<_>, Vec<_>) = addresses.into_iter().partition(|ip| ip.is_ipv4());
+    let (mut v4, mut v6) = (v4.into_iter(), v6.into_iter());
+    let mut ordered = Vec::new();
+    loop {
+        let pair = [v4.next(), v6.next()];
+        if pair.iter().all(Option::is_none) {
+            return ordered;
+        }
+        ordered.extend(pair.into_iter().flatten());
+    }
+}
+
+/// How long one address family's lookup for a host may take.
+const ADDRESS_LOOKUP_LIMIT: Duration = Duration::from_secs(10);
+/// How long the other family may take once one has addresses.
+const ADDRESS_LOOKUP_GRACE: Duration = Duration::from_secs(1);
+
+/// The IPv4 and IPv6 addresses of a host.
+///
+/// The families are asked for separately: some name servers never answer
+/// AAAA questions, and waiting for them must not cost the A record that is
+/// already there. Fails only when no family has an address and one of them
+/// could not be looked up; a host without addresses gives an empty list.
+async fn host_addresses(
+    resolver: &TokioAsyncResolver,
+    host: &str,
+) -> anyhow::Result<Vec<std::net::IpAddr>> {
+    static HOSTS_FILE: Lazy<trust_dns_resolver::Hosts> = Lazy::new(trust_dns_resolver::Hosts::new);
+
+    if let Ok(address) = host.parse() {
+        return Ok(vec![address]);
+    }
+    if let Ok(name) = host.to_ascii_lowercase().parse::<Name>() {
+        let listed = [RecordType::A, RecordType::AAAA]
+            .into_iter()
+            .filter_map(|family| HOSTS_FILE.lookup_static_host(&Query::query(name.clone(), family)))
+            .flat_map(|found| {
+                found
+                    .iter()
+                    .filter_map(|record| record.to_ip_addr())
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        if !listed.is_empty() {
+            return Ok(listed);
+        }
+    }
+
+    // Fully qualified: with a search list, a host without an AAAA record
+    // would get the address of a namesake in a local domain.
+    let name = format!("{}.", host.trim_end_matches('.'));
+    let ipv4 = family_addresses(async {
+        let found = resolver.ipv4_lookup(name.clone()).await?;
+        Ok(found.iter().map(|ip| std::net::IpAddr::V4(*ip)).collect())
+    });
+    let ipv6 = family_addresses(async {
+        let found = resolver.ipv6_lookup(name.clone()).await?;
+        Ok(found.iter().map(|ip| std::net::IpAddr::V6(*ip)).collect())
+    });
+    tokio::pin!(ipv4, ipv6);
+    let wait_after = |found: &anyhow::Result<Vec<_>>| match found {
+        Ok(addresses) if !addresses.is_empty() => ADDRESS_LOOKUP_GRACE,
+        _ => ADDRESS_LOOKUP_LIMIT,
+    };
+    let timed_out = |_| Err(anyhow::anyhow!("timed out"));
+    let (first, second) = tokio::select! {
+        found = &mut ipv4 => {
+            let other = tokio::time::timeout(wait_after(&found), ipv6).await;
+            (found, other.unwrap_or_else(timed_out))
+        }
+        found = &mut ipv6 => {
+            let other = tokio::time::timeout(wait_after(&found), ipv4).await;
+            (found, other.unwrap_or_else(timed_out))
+        }
+    };
+    // The message becomes the reason shown for the mail that waits.
+    let failed = |error: anyhow::Error| anyhow::anyhow!("resolving {host}: {error:#}");
+    match (first, second) {
+        (Ok(mut addresses), Ok(others)) => {
+            addresses.extend(others);
+            if !addresses.is_empty() {
+                return Ok(addresses);
+            }
+            // Perhaps a short name for a relay in a local search domain.
+            family_addresses(async { Ok(resolver.lookup_ip(host).await?.iter().collect()) })
+                .await
+                .map_err(failed)
+        }
+        (Ok(addresses), Err(_)) | (Err(_), Ok(addresses)) if !addresses.is_empty() => Ok(addresses),
+        (Err(error), _) | (_, Err(error)) => Err(failed(error)),
+    }
+}
+
+/// The outcome of one address lookup within its time limit; a name that has
+/// no such record gives an empty list.
+async fn family_addresses(
+    lookup: impl Future<Output = Result<Vec<std::net::IpAddr>, ResolveError>>,
+) -> anyhow::Result<Vec<std::net::IpAddr>> {
+    match tokio::time::timeout(ADDRESS_LOOKUP_LIMIT, lookup).await {
+        Ok(Ok(addresses)) => Ok(addresses),
+        Ok(Err(error)) => match error.kind() {
+            ResolveErrorKind::NoRecordsFound {
+                response_code: ResponseCode::NoError | ResponseCode::NXDomain,
+                ..
+            } => Ok(Vec::new()),
+            _ => Err(error.into()),
+        },
+        Err(_) => anyhow::bail!("timed out"),
+    }
 }
 
 async fn connect_host_with_fallback(
@@ -3335,21 +3998,17 @@ async fn connect_host_with_fallback(
     const HOST_CONNECT_BUDGET: Duration = Duration::from_secs(30);
     const ADDRESS_CONNECT_BUDGET: Duration = Duration::from_secs(10);
     let started = Instant::now();
-    let lookup_result =
-        tokio::time::timeout(Duration::from_secs(10), resolver.lookup_ip(host)).await;
+    let lookup_result = host_addresses(resolver, host).await;
     rmail_common::metrics::observe_dns_duration(started.elapsed());
-    let addresses = lookup_result
-        .map_err(|_| anyhow::anyhow!("timed out resolving {host}:{port}"))??
-        .iter()
-        .map(|address| std::net::SocketAddr::new(address, port))
-        .collect::<Vec<_>>();
+    let addresses = lookup_result?;
     if addresses.is_empty() {
         anyhow::bail!("no addresses found for {host}:{port}");
     }
 
     let deadline = tokio::time::Instant::now() + HOST_CONNECT_BUDGET;
     let mut failures = Vec::new();
-    for address in addresses {
+    for address in address_order(addresses) {
+        let address = std::net::SocketAddr::new(address, port);
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
             break;
@@ -3385,6 +4044,10 @@ mod tests {
             configure_resolver_options(trust_dns_resolver::config::ResolverOpts::default(), true);
 
         assert!(options.validate);
+        assert_eq!(
+            options.ip_strategy,
+            trust_dns_resolver::config::LookupIpStrategy::Ipv4AndIpv6
+        );
         assert_eq!(options.cache_size, DNS_CACHE_ENTRIES);
         assert_eq!(options.positive_max_ttl, Some(DNS_POSITIVE_MAX_TTL));
         assert_eq!(options.negative_min_ttl, Some(DNS_NEGATIVE_MIN_TTL));
@@ -3414,6 +4077,10 @@ mod tests {
         assert!(permanent.is_permanent());
         assert_eq!(permanent.enhanced_status.as_deref(), Some("5.1.1"));
 
+        // Wrong relay credentials are the server's problem, not the message's.
+        let login = SmtpReplyError::new("AUTH", 535, "535 5.7.8 bad credentials\r\n".into());
+        assert!(!login.is_permanent());
+
         let legacy_transient = SmtpReplyError::new("DATA", 451, "451 try later\r\n".into());
         assert!(!legacy_transient.is_permanent());
         let legacy_permanent = SmtpReplyError::new("DATA", 554, "554 rejected\r\n".into());
@@ -3427,14 +4094,595 @@ mod tests {
             "450 5.1.1 temporary transport error\r\n".into(),
         );
         assert!(!contradictory.is_permanent());
-        assert_eq!(retry_backoff_seconds(1, Some("4.2.2")), 15 * 60);
-        assert_eq!(retry_backoff_seconds(1, Some("4.7.0")), 5 * 60);
-        assert_eq!(retry_backoff_seconds(2, Some("4.1.0")), 120);
+        assert_eq!(retry_backoff_seconds(1, Some("4.2.2"), 7200), 15 * 60);
+        assert_eq!(retry_backoff_seconds(1, Some("4.7.0"), 7200), 5 * 60);
+        assert_eq!(retry_backoff_seconds(2, Some("4.1.0"), 7200), 120);
+        assert_eq!(retry_backoff_seconds(1, Some("4.2.2"), 300), 300);
+    }
+
+    /// The settings database the delivery code looks routes up in, shared by
+    /// the tests of this process. Each test routes domains of its own.
+    fn route_database() -> &'static Path {
+        static DATABASE: Lazy<tempfile::TempDir> = Lazy::new(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("rmail.db");
+            rmail_common::db::init_db(&path).unwrap();
+            // Reports come from this host and are signed with its key.
+            rmail_common::dkim::add_key(
+                &path,
+                helo_name(),
+                "test",
+                rmail_common::dkim::Algorithm::Ed25519,
+                None,
+            )
+            .unwrap();
+            rmail_common::dkim::use_database(&path);
+            dir
+        });
+        DB_PATH.get_or_init(|| DATABASE.path().join("rmail.db"))
+    }
+
+    /// Held while a test writes to the shared database. SQLite gives up on a
+    /// lock after five seconds, which many writers on a busy disk exceed.
+    static ROUTE_WRITES: Mutex<()> = Mutex::const_new(());
+
+    /// Send mail for `domain` to a loopback port instead of its MX hosts.
+    async fn route_to_loopback(domain: &str, port: u16) {
+        let _turn = ROUTE_WRITES.lock().await;
+        rmail_common::transport::set_route(
+            route_database(),
+            domain,
+            rmail_common::transport::RouteAction::Relay {
+                host: "127.0.0.1".into(),
+                port,
+                implicit_tls: false,
+                username: None,
+                password: None,
+            },
+        )
+        .unwrap();
+    }
+
+    /// A loopback port nothing listens on.
+    async fn closed_port() -> u16 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        listener.local_addr().unwrap().port()
+    }
+
+    struct Claimed {
+        _dir: tempfile::TempDir,
+        base: PathBuf,
+        name: String,
+    }
+
+    impl Claimed {
+        /// Run one delivery attempt for a message with these spool headers
+        /// and this control sidecar.
+        async fn run(headers: &str, control: &str) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let base = dir.path().to_path_buf();
+            let maildrop = base.join("outbound").join("maildrop");
+            let (queue, inflight) = (maildrop.join("queue"), maildrop.join("inflight"));
+            let (sent, failed) = (base.join("outbound/sent"), base.join("outbound/failed"));
+            for dir in [&queue, &inflight, &sent, &failed] {
+                std::fs::create_dir_all(dir).unwrap();
+            }
+            let name = "claimed.eml".to_string();
+            let eml = inflight.join(&name);
+            std::fs::write(&eml, format!("{headers}\r\nSubject: hi\r\n\r\nbody\r\n")).unwrap();
+            let json = rmail_common::outbound::control_path_for_eml(&eml);
+            std::fs::write(&json, control).unwrap();
+            let hub = Arc::new(TrackingHub::start(&base, "outbound-test").unwrap());
+            // On the heap, as the worker's own tasks are: a test that makes
+            // several attempts would overflow its stack.
+            Box::pin(process_claim(
+                eml,
+                json,
+                base.clone(),
+                queue,
+                sent,
+                failed,
+                ConnectionPool::new(1, 1),
+                hub,
+                OutboundConfig::default(),
+            ))
+            .await;
+            Self {
+                _dir: dir,
+                base,
+                name,
+            }
+        }
+
+        /// The message's control record if it is in `spool` now.
+        fn control(&self, spool: &str) -> Option<rmail_common::outbound::QueueControl> {
+            let eml = self.base.join("outbound").join(spool).join(&self.name);
+            eml.exists().then(|| {
+                let json = rmail_common::outbound::control_path_for_eml(&eml);
+                serde_json::from_str(&std::fs::read_to_string(json).unwrap()).unwrap()
+            })
+        }
+
+        /// Reports queued by the attempt.
+        fn reports(&self) -> Vec<String> {
+            std::fs::read_dir(self.base.join("outbound/maildrop/queue"))
+                .unwrap()
+                .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+                .filter(|path| path.extension().is_some_and(|extension| extension == "eml"))
+                .filter(|path| !path.ends_with(&self.name))
+                .map(|path| std::fs::read_to_string(path).unwrap())
+                .collect()
+        }
+    }
+
+    /// A sidecar as written before expiry went by age, `age` seconds ago.
+    fn old_sidecar(attempts: u32, age: i64) -> String {
+        serde_json::json!({
+            "tracking_id": "message-test",
+            "attempts": attempts,
+            "max_attempts": 5,
+            "priority": 0,
+            "next_try": null,
+            "last_error": null,
+            "created_at": Utc::now().timestamp() - age,
+        })
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn undeliverable_mail_is_retried_by_age_and_not_by_attempts() {
+        const HOUR: i64 = 3600;
+        route_to_loopback("retry.test", closed_port().await).await;
+        let to = "X-RMail-Envelope-To: user@retry.test\r\n";
+        let from = "X-RMail-Envelope-From: sender@example.test\r\n";
+
+        // The old fifth and last attempt is now one of many, and the sender
+        // is not bothered yet.
+        let claimed = Claimed::run(&format!("{from}{to}"), &old_sidecar(4, 15 * 60)).await;
+        let control = claimed.control("maildrop/queue").expect("still queued");
+        assert_eq!(control.attempts, 5);
+        assert!(control.next_try.unwrap() > Utc::now().timestamp());
+        assert!(claimed.reports().is_empty());
+
+        // After a day the waits are capped and the sender knows.
+        let claimed = Claimed::run(&format!("{from}{to}"), &old_sidecar(30, 24 * HOUR)).await;
+        let control = claimed.control("maildrop/queue").expect("still queued");
+        let wait = control.next_try.unwrap() - Utc::now().timestamp();
+        assert!((2 * HOUR - 60..=2 * HOUR).contains(&wait), "{wait}");
+        assert!(control.delay_notification_sent);
+        let reports = claimed.reports();
+        assert_eq!(reports.len(), 1);
+        assert!(reports[0].contains("Action: delayed\r\n"), "{}", reports[0]);
+
+        // The last attempt is made at the expiry time.
+        let claimed = Claimed::run(&format!("{from}{to}"), &old_sidecar(60, 119 * HOUR)).await;
+        let control = claimed.control("maildrop/queue").expect("still queued");
+        assert_eq!(control.next_try, Some(control.created_at + 120 * HOUR));
+
+        let claimed = Claimed::run(&format!("{from}{to}"), &old_sidecar(61, 120 * HOUR)).await;
+        let control = claimed.control("failed").expect("expired");
+        assert_eq!(
+            rmail_queue_manager::spool::explain(&control).as_deref(),
+            Some("Given up after 120 hours. The recipient's server could not be reached.")
+        );
+        let reports = claimed.reports();
+        assert_eq!(reports.len(), 1);
+        assert!(reports[0].contains("Action: failed\r\n"), "{}", reports[0]);
+        assert!(
+            reports[0].contains("\r\n\r\nDKIM-Signature: "),
+            "{}",
+            reports[0]
+        );
+
+        // Bounces are given up on earlier, without a further report.
+        let claimed = Claimed::run(to, &old_sidecar(10, 47 * HOUR)).await;
+        assert!(claimed.control("maildrop/queue").is_some());
+        let claimed = Claimed::run(to, &old_sidecar(10, 48 * HOUR)).await;
+        assert!(claimed.control("failed").is_some());
+        assert!(claimed.reports().is_empty());
+    }
+
+    #[tokio::test]
+    async fn delay_notices_go_to_verified_senders_or_on_request() {
+        route_to_loopback("delay.test", closed_port().await).await;
+        let sender = "X-RMail-Envelope-From: sender@example.test\r\n";
+        let to = "X-RMail-Envelope-To: user@delay.test\r\n";
+        for (extra, reports) in [
+            ("", 1),
+            ("X-RMail-Unverified-Sender: yes\r\n", 0),
+            ("X-RMail-DSN-Notify: FAILURE\r\n", 0),
+            ("X-RMail-DSN-Notify: DELAY\r\n", 1),
+            ("X-RMail-DSN-Notify: NEVER\r\n", 0),
+        ] {
+            let claimed =
+                Claimed::run(&format!("{sender}{extra}{to}"), &old_sidecar(9, 5 * 3600)).await;
+            assert_eq!(claimed.reports().len(), reports, "{extra}");
+        }
+    }
+
+    #[tokio::test]
+    async fn times_in_the_future_do_not_put_off_expiry() {
+        route_to_loopback("future.test", closed_port().await).await;
+        let headers =
+            "X-RMail-Envelope-From: a@example.test\r\nX-RMail-Envelope-To: user@future.test\r\n";
+        const YEAR: i64 = 365 * 86_400;
+        let mut requeued: serde_json::Value =
+            serde_json::from_str(&old_sidecar(3, 86_400)).unwrap();
+        requeued["requeued_at"] = (Utc::now().timestamp() + YEAR).into();
+        for sidecar in [old_sidecar(3, -YEAR), requeued.to_string()] {
+            let claimed = Claimed::run(headers, &sidecar).await;
+            let control = claimed.control("maildrop/queue").expect("still queued");
+            // Kept, so that the time to live runs from now on.
+            let now = Utc::now().timestamp();
+            assert!((now - 60..=now).contains(&control.queued_since()));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lost_control_record_does_not_expire_the_message() {
+        route_to_loopback("lost.test", closed_port().await).await;
+        let headers =
+            "X-RMail-Envelope-From: a@example.test\r\nX-RMail-Envelope-To: user@lost.test\r\n";
+        let claimed = Claimed::run(headers, "not json").await;
+        let control = claimed.control("maildrop/queue").expect("still queued");
+        assert!(Utc::now().timestamp() - control.created_at < 60);
+    }
+
+    const DNS_A: u16 = 1;
+    const DNS_MX: u16 = 15;
+    const DNS_AAAA: u16 = 28;
+
+    fn mx_rdata(preference: u16, host: &str) -> Vec<u8> {
+        let mut rdata = preference.to_be_bytes().to_vec();
+        for label in host.split('.').filter(|label| !label.is_empty()) {
+            rdata.push(label.len() as u8);
+            rdata.extend_from_slice(label.as_bytes());
+        }
+        rdata.push(0);
+        rdata
+    }
+
+    /// A resolver that asks a DNS server on loopback, which answers each
+    /// question with `answer(name, record type)`: a response code and the
+    /// data of the records found, or nothing at all.
+    async fn loopback_dns(
+        answer: impl Fn(&str, u16) -> Option<(u8, Vec<Vec<u8>>)> + Send + 'static,
+    ) -> TokioAsyncResolver {
+        let mut options = trust_dns_resolver::config::ResolverOpts::default();
+        options.timeout = Duration::from_millis(200);
+        options.attempts = 1;
+        loopback_dns_with(options, answer).await
+    }
+
+    async fn loopback_dns_with(
+        options: trust_dns_resolver::config::ResolverOpts,
+        answer: impl Fn(&str, u16) -> Option<(u8, Vec<Vec<u8>>)> + Send + 'static,
+    ) -> TokioAsyncResolver {
+        use trust_dns_resolver::config::{NameServerConfigGroup, ResolverConfig};
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = socket.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut packet = [0u8; 1500];
+            while let Ok((len, peer)) = socket.recv_from(&mut packet).await {
+                let mut end = 12;
+                let mut name = String::new();
+                while packet[end] != 0 {
+                    let label = usize::from(packet[end]);
+                    name.push_str(std::str::from_utf8(&packet[end + 1..end + 1 + label]).unwrap());
+                    name.push('.');
+                    end += 1 + label;
+                }
+                let record_type = u16::from_be_bytes([packet[end + 1], packet[end + 2]]);
+                let question = 12..end + 5;
+                assert!(question.end <= len);
+                let Some((code, records)) = answer(&name.to_ascii_lowercase(), record_type) else {
+                    continue;
+                };
+                // Response, recursion desired and available.
+                let mut reply = vec![packet[0], packet[1], 0x81, 0x80 | code, 0, 1];
+                reply.extend_from_slice(&(records.len() as u16).to_be_bytes());
+                reply.extend_from_slice(&[0; 4]);
+                reply.extend_from_slice(&packet[question]);
+                for rdata in records {
+                    reply.extend_from_slice(&[0xc0, 12]);
+                    reply.extend_from_slice(&record_type.to_be_bytes());
+                    reply.extend_from_slice(&[0, 1, 0, 0, 0, 60]);
+                    reply.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+                    reply.extend_from_slice(&rdata);
+                }
+                let _ = socket.send_to(&reply, peer).await;
+            }
+        });
+        let servers =
+            NameServerConfigGroup::from_ips_clear(&["127.0.0.1".parse().unwrap()], port, true);
+        // A search domain in which every name exists, as with a wildcard.
+        let search = vec!["search.test.".parse().unwrap()];
+        let mut options = configure_resolver_options(options, false);
+        options.use_hosts_file = false;
+        TokioAsyncResolver::tokio(ResolverConfig::from_parts(None, search, servers), options)
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn only_a_nonexistent_recipient_domain_fails_for_good() {
+        const SERVFAIL: u8 = 2;
+        const NXDOMAIN: u8 = 3;
+        const REFUSED: u8 = 5;
+        let resolver = loopback_dns(|name, record_type| {
+            assert_eq!(record_type, DNS_MX);
+            match name {
+                "mx.test." => Some((
+                    0,
+                    vec![mx_rdata(20, "second.test"), mx_rdata(10, "first.test")],
+                )),
+                "implicit.test." => Some((0, Vec::new())),
+                "null.test." => Some((0, vec![mx_rdata(0, "")])),
+                "gone.test." => Some((NXDOMAIN, Vec::new())),
+                "broken.test." => Some((SERVFAIL, Vec::new())),
+                "refused.test." => Some((REFUSED, Vec::new())),
+                "silent.test." => None,
+                other => panic!("unexpected query for {other}"),
+            }
+        })
+        .await;
+        let hosts = |targets: Vec<Target>| {
+            targets
+                .into_iter()
+                .map(|target| target.host)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            hosts(mx_targets(&resolver, "mx.test").await.unwrap()),
+            ["first.test", "second.test"]
+        );
+        assert_eq!(
+            hosts(mx_targets(&resolver, "implicit.test").await.unwrap()),
+            ["implicit.test"]
+        );
+        for (domain, status) in [("gone.test", "5.1.2"), ("null.test", "5.1.10")] {
+            let error = mx_targets(&resolver, domain).await.err().unwrap();
+            let permanent = error
+                .downcast_ref::<PermanentDeliveryError>()
+                .unwrap_or_else(|| panic!("{domain}: {error:#}"));
+            assert_eq!(permanent.enhanced_status.as_deref(), Some(status));
+        }
+        // A resolver failure says nothing about the domain: no bounce, and no
+        // delivery to its A record either.
+        for domain in ["broken.test", "refused.test", "silent.test"] {
+            let error = mx_targets(&resolver, domain).await.err().expect(domain);
+            assert!(
+                error.downcast_ref::<PermanentDeliveryError>().is_none(),
+                "{domain}: {error:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn addresses_alternate_between_families_starting_with_ipv4() {
+        let addresses = |list: &[&str]| -> Vec<std::net::IpAddr> {
+            list.iter().map(|ip| ip.parse().unwrap()).collect()
+        };
+        assert_eq!(
+            address_order(addresses(&[
+                "2001:db8::1",
+                "2001:db8::2",
+                "192.0.2.1",
+                "192.0.2.2",
+                "192.0.2.3"
+            ])),
+            addresses(&[
+                "192.0.2.1",
+                "2001:db8::1",
+                "192.0.2.2",
+                "2001:db8::2",
+                "192.0.2.3"
+            ])
+        );
+        assert_eq!(
+            address_order(addresses(&["2001:db8::1"])),
+            addresses(&["2001:db8::1"])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_host_whose_ipv4_address_is_dead_is_reached_over_ipv6() {
+        let Ok(listener) = tokio::net::TcpListener::bind("[::1]:0").await else {
+            eprintln!("no IPv6 loopback here; skipping");
+            return;
+        };
+        let port = listener.local_addr().unwrap().port();
+        // Nothing listens on the IPv4 loopback address at this port.
+        if tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_ok()
+        {
+            return;
+        }
+        let resolver = loopback_dns(|_, record_type| match record_type {
+            DNS_A => Some((0, vec![vec![127, 0, 0, 1]])),
+            DNS_AAAA => Some((0, vec![std::net::Ipv6Addr::LOCALHOST.octets().to_vec()])),
+            _ => Some((0, Vec::new())),
+        })
+        .await;
+        let stream = connect_host_with_fallback(&resolver, "mx.dual.test", port)
+            .await
+            .unwrap();
+        assert!(stream.peer_addr().unwrap().is_ipv6());
+    }
+
+    #[tokio::test]
+    async fn an_address_family_that_gets_no_answer_does_not_hold_up_the_other() {
+        // With the timeouts of the live resolver, which add up to more than
+        // a lookup may take.
+        let resolver = loopback_dns_with(Default::default(), |name, record_type| {
+            let ipv4 = vec![vec![192, 0, 2, 1]];
+            let ipv6 = vec![std::net::Ipv6Addr::LOCALHOST.octets().to_vec()];
+            match (name, record_type) {
+                ("noaaaa.test.", DNS_A) => Some((0, ipv4)),
+                ("noaaaa.test.", _) => None,
+                ("noa.test.", DNS_AAAA) => Some((0, ipv6)),
+                ("noa.test.", _) => None,
+                ("servfail.test.", DNS_A) => Some((0, ipv4)),
+                ("servfail.test.", _) => Some((2, Vec::new())),
+                // Only a search domain has an AAAA record for this name.
+                ("single.test.", DNS_A) => Some((0, ipv4)),
+                ("single.test.search.test.", DNS_AAAA) => Some((0, ipv6)),
+                // A relay's short name is found in the search domain.
+                ("relay.search.test.", DNS_A) => Some((0, ipv4)),
+                _ => Some((3, Vec::new())),
+            }
+        })
+        .await;
+        for (host, expected) in [
+            ("noaaaa.test", "192.0.2.1"),
+            ("noa.test", "::1"),
+            ("servfail.test", "192.0.2.1"),
+            ("single.test", "192.0.2.1"),
+            ("relay", "192.0.2.1"),
+            ("192.0.2.7", "192.0.2.7"),
+        ] {
+            let started = Instant::now();
+            let addresses = host_addresses(&resolver, host).await.unwrap();
+            assert_eq!(
+                addresses,
+                [expected.parse::<std::net::IpAddr>().unwrap()],
+                "{host}"
+            );
+            assert!(started.elapsed() < ADDRESS_LOOKUP_LIMIT / 2, "{host}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_host_that_cannot_be_looked_up_is_not_one_without_addresses() {
+        let resolver = loopback_dns(|name, record_type| match (name, record_type) {
+            ("broken.test.", DNS_A) => Some((2, Vec::new())),
+            ("silent.test.", _) => None,
+            _ => Some((0, Vec::new())),
+        })
+        .await;
+        for host in ["broken.test", "silent.test"] {
+            let error = host_addresses(&resolver, host).await.unwrap_err();
+            let error = error.to_string();
+            assert!(error.starts_with(&format!("resolving {host}: ")), "{error}");
+        }
+        assert!(
+            host_addresses(&resolver, "empty.test")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    /// A queued message whose body is `body`, for the streaming functions.
+    fn message_file(body: &[u8]) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("message.eml");
+        std::fs::write(&path, body).unwrap();
+        (dir, path)
+    }
+
+    fn client(stream: tokio::io::DuplexStream) -> BufReader<Box<dyn AsyncStream>> {
+        BufReader::new(Box::new(stream))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_server_gets_the_time_the_standard_allows() {
+        // Accepting a message may take nearly ten minutes.
+        let (ours, theirs) = tokio::io::duplex(4096);
+        let server = tokio::spawn(async move {
+            let mut server = BufReader::new(theirs);
+            let mut line = String::new();
+            server.read_line(&mut line).await.unwrap();
+            assert_eq!(line, "DATA\r\n");
+            tokio::time::sleep(Duration::from_secs(110)).await;
+            server.get_mut().write_all(b"354 go\r\n").await.unwrap();
+            while line != ".\r\n" {
+                line.clear();
+                server.read_line(&mut line).await.unwrap();
+            }
+            tokio::time::sleep(Duration::from_secs(590)).await;
+            server.get_mut().write_all(b"250 done\r\n").await.unwrap();
+        });
+        let body = b"Subject: x\r\n\r\n.dot\r\n";
+        let (_dir, path) = message_file(body);
+        stream_data_file(&mut client(ours), &path, 0, body.len() as u64, None)
+            .await
+            .unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reply_that_trickles_in_does_not_extend_its_time() {
+        let (ours, mut theirs) = tokio::io::duplex(4096);
+        tokio::spawn(async move {
+            // A new line every 59 seconds, without ever finishing the reply.
+            while theirs.write_all(b"250-more\r\n").await.is_ok() {
+                tokio::time::sleep(Duration::from_secs(59)).await;
+            }
+        });
+        let started = tokio::time::Instant::now();
+        let error = read_response(&mut client(ours), phase::RCPT)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("timed out"), "{error:#}");
+        assert_eq!(started.elapsed().as_secs(), 300);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_server_that_stops_reading_releases_the_delivery() {
+        let (ours, theirs) = tokio::io::duplex(1024);
+        let started = tokio::time::Instant::now();
+        let body = vec![b'x'; 100_000];
+        let (_dir, path) = message_file(&body);
+        let error = tokio::time::timeout(
+            Duration::from_secs(3600),
+            stream_bdat_file(&mut client(ours), &path, 0, body.len() as u64, None),
+        )
+        .await
+        .expect("the write gave up by itself")
+        .unwrap_err();
+        assert!(error.to_string().contains("timed out sending"), "{error:#}");
+        assert!(started.elapsed() <= phase::DATA_BLOCK + Duration::from_secs(1));
+        drop(theirs);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_server_that_takes_each_block_just_in_time_is_cut_off() {
+        let (ours, theirs) = tokio::io::duplex(1024);
+        let server = tokio::spawn(async move {
+            // Read a chunk, then answer it as late as is allowed.
+            let mut server = BufReader::new(theirs);
+            let mut chunk = vec![0; BDAT_CHUNK_BYTES];
+            let mut chunks = 0;
+            loop {
+                let mut command = String::new();
+                if server.read_line(&mut command).await.unwrap_or(0) == 0
+                    || server.read_exact(&mut chunk).await.is_err()
+                {
+                    return chunks;
+                }
+                chunks += 1;
+                tokio::time::sleep(Duration::from_secs(170)).await;
+                if server.get_mut().write_all(b"250 ok\r\n").await.is_err() {
+                    return chunks;
+                }
+            }
+        });
+        let body = vec![b'x'; 40 * BDAT_CHUNK_BYTES];
+        let (_dir, path) = message_file(&body);
+        let started = tokio::time::Instant::now();
+        let error = stream_bdat_file(&mut client(ours), &path, 0, body.len() as u64, None)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("timed out"), "{error:#}");
+        // Ten minutes and 2.5 MiB at 4 KiB/s, not 40 times 170 seconds.
+        assert_eq!(started.elapsed().as_secs(), 600 + 640);
+        assert!(server.await.unwrap() < 10);
     }
 
     #[test]
     fn relayed_notification_names_both_mtas_and_the_arrival_time() {
-        let mut control = rmail_common::outbound::QueueControl::new(5, 0);
+        let mut control = rmail_common::outbound::QueueControl::new(0);
         control.created_at = 1_700_000_000;
         let notification = build_failure_notification(
             "sender@example.test",
@@ -3459,7 +4707,7 @@ mod tests {
 
     #[test]
     fn failure_notification_is_a_loop_safe_delivery_status_report() {
-        let mut control = rmail_common::outbound::QueueControl::new(5, 0);
+        let mut control = rmail_common::outbound::QueueControl::new(0);
         control.last_smtp_code = Some(550);
         control.last_enhanced_status = Some("5.1.1".to_string());
         control.last_error = Some("RCPT TO rejected: 550 5.1.1 no such user".to_string());
@@ -3480,7 +4728,12 @@ mod tests {
         );
         assert!(notification.contains("Final-Recipient: rfc822; missing@example.test\r\n"));
         assert!(notification.contains("Action: failed\r\nStatus: 5.1.1\r\n"));
-        assert!(notification.contains("Content-Type: message/rfc822-headers\r\n"));
+        assert!(notification.contains("Content-Type: text/rfc822-headers\r\n"));
+        let message_id = notification
+            .lines()
+            .find_map(|line| line.strip_prefix("Message-ID: "))
+            .expect("the report has its own Message-ID");
+        assert!(message_id.ends_with(&format!("@{}>", helo_name())));
         assert!(notification.contains("Subject: original\r\n"));
     }
 
@@ -3642,6 +4895,80 @@ mod tests {
         assert!(parse_mta_sts_policy("version: STSv2\nmode: none\nmax_age: 1\n").is_err());
     }
 
+    fn enforced_policy(mx: &str) -> MtaStsPolicy {
+        parse_mta_sts_policy(&format!(
+            "version: STSv1\nmode: enforce\nmx: {mx}\nmax_age: 86400\n"
+        ))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_cached_mta_sts_policy_is_replaced_only_when_the_dns_id_changes() {
+        let domain = "sts-cache.test";
+        let new = enforced_policy("new.test");
+        cache_mta_sts_policy(domain, "1".into(), &enforced_policy("old.test")).await;
+        let cached = || async { cached_mta_sts_policy(domain).await.unwrap().policy.mx };
+
+        let unexpected = async { panic!("fetched without need") };
+        assert!(
+            updated_mta_sts_policy(domain, Some("1".into()), unexpected)
+                .await
+                .is_none()
+        );
+        // No usable record, or no policy behind it: the cached policy stays.
+        let unexpected = async { panic!("fetched without an id") };
+        assert!(
+            updated_mta_sts_policy(domain, None, unexpected)
+                .await
+                .is_none()
+        );
+        assert!(
+            updated_mta_sts_policy(domain, Some("2".into()), async { None })
+                .await
+                .is_none()
+        );
+        assert_eq!(cached().await, ["old.test"]);
+
+        let updated = updated_mta_sts_policy(domain, Some("2".into()), async { Some(new) }).await;
+        assert_eq!(updated.unwrap().mx, ["new.test"]);
+        assert_eq!(cached().await, ["new.test"]);
+    }
+
+    #[tokio::test]
+    async fn a_delivery_stopped_by_an_outdated_policy_is_tried_under_the_new_one() {
+        // The domain's MX is now new.test.
+        let attempt = |policy: Option<MtaStsPolicy>| async move {
+            if policy.is_some_and(|policy| mta_sts_matches_mx(&policy, "new.test")) {
+                Ok("delivered")
+            } else {
+                anyhow::bail!("no recipient MX matches")
+            }
+        };
+        let old = || Some(enforced_policy("old.test"));
+        assert_eq!(
+            attempt_with_current_policy(old(), attempt, async {
+                Some(enforced_policy("new.test"))
+            })
+            .await
+            .unwrap(),
+            "delivered"
+        );
+        assert!(
+            attempt_with_current_policy(old(), attempt, async { None })
+                .await
+                .is_err()
+        );
+        // A recipient's refusal has nothing to do with the policy.
+        let refused =
+            |_| async { Err::<(), _>(rejected("RCPT TO", 550, "550 5.1.1 unknown\r\n".into())) };
+        let unexpected = async { panic!("policy checked without need") };
+        assert!(
+            attempt_with_current_policy(old(), refused, unexpected)
+                .await
+                .is_err()
+        );
+    }
+
     #[test]
     fn mta_sts_dns_record_requires_one_valid_policy_id() {
         assert_eq!(
@@ -3658,17 +4985,17 @@ mod tests {
     #[tokio::test]
     async fn reply_parser_enforces_crlf_bounds_and_multiline_code_consistency() {
         let mut valid = BufReader::new(&b"250-mail.example\r\n250-8BITMIME\r\n250 OK\r\n"[..]);
-        let (code, response) = read_response(&mut valid).await.unwrap();
+        let (code, response) = read_reply(&mut valid).await.unwrap();
         assert_eq!(code, 250);
         assert!(response.contains("8BITMIME"));
 
         let mut inconsistent = BufReader::new(&b"250-first\r\n251 second\r\n"[..]);
-        assert!(read_response(&mut inconsistent).await.is_err());
+        assert!(read_reply(&mut inconsistent).await.is_err());
         let mut bare_lf = BufReader::new(&b"250 OK\n"[..]);
-        assert!(read_response(&mut bare_lf).await.is_err());
+        assert!(read_reply(&mut bare_lf).await.is_err());
         let overlong = format!("250 {}\r\n", "x".repeat(509));
         let mut overlong = BufReader::new(overlong.as_bytes());
-        assert!(read_response(&mut overlong).await.is_err());
+        assert!(read_reply(&mut overlong).await.is_err());
     }
 
     #[tokio::test]
@@ -3803,6 +5130,7 @@ mod tests {
                 peer_addr: None,
                 local_addr: None,
                 transactions: 0,
+                tls_failure: None,
             },
         )
         .await;
@@ -3817,6 +5145,7 @@ mod tests {
                 peer_addr: None,
                 local_addr: None,
                 transactions: 0,
+                tls_failure: None,
             },
         )
         .await;
@@ -3939,6 +5268,44 @@ mod tests {
         server_task.await.unwrap();
     }
 
+    #[tokio::test]
+    async fn tls_reports_go_to_addresses_in_other_domains() {
+        const DNS_TXT: u16 = 16;
+        let resolver = loopback_dns(|name, record_type| {
+            assert_eq!((name, record_type), ("_smtp._tls.reported.test.", DNS_TXT));
+            let text = b"v=TLSRPTv1; rua=mailto:tls@reports.example,mailto:tls@reported.test,https://reports.example/v1";
+            let mut rdata = vec![text.len() as u8];
+            rdata.extend_from_slice(text);
+            Some((0, vec![rdata]))
+        })
+        .await;
+        assert_eq!(
+            tls_report_recipients(&resolver, "reported.test").await,
+            TlsReportTargets {
+                mail: vec!["tls@reports.example".into(), "tls@reported.test".into()],
+                https: vec!["https://reports.example/v1".into()],
+            }
+        );
+    }
+
+    #[test]
+    fn applied_policies_are_described_for_tls_reports() {
+        assert_eq!(
+            enforced_policy("*.mail.test").describe(),
+            "version: STSv1\nmode: enforce\nmx: *.mail.test\nmax_age: 86400"
+        );
+        let record = |data: &[u8]| dane::TlsaRecord {
+            usage: 3,
+            selector: 1,
+            mtype: 1,
+            data: data.to_vec(),
+        };
+        assert_eq!(
+            dane::describe_records(&[record(&[0xab, 1]), record(&[2])]),
+            "3 1 1 ab01\n3 1 1 02"
+        );
+    }
+
     #[test]
     fn tls_report_days_settle_once_queued_or_stale() {
         // Queued copies settle the day even if other recipients failed.
@@ -3974,6 +5341,8 @@ mod tests {
         (key, cert.build())
     }
 
+    const LOGIN_ACCEPTED: &str = "235 2.7.0 Accepted\r\n";
+
     /// A relay that offers STARTTLS with `tls` (or no TLS at all) and
     /// returns the first command it receives after EHLO, if any.
     async fn fake_relay(
@@ -3982,6 +5351,7 @@ mod tests {
             openssl::pkey::PKey<openssl::pkey::Private>,
             openssl::x509::X509,
         )>,
+        login_reply: &str,
     ) -> Option<String> {
         use openssl::ssl::{Ssl, SslAcceptor, SslMethod};
         use tokio::io::AsyncBufReadExt;
@@ -4043,10 +5413,475 @@ mod tests {
         }
         secure
             .get_mut()
-            .write_all(b"235 2.7.0 Accepted\r\n")
+            .write_all(login_reply.as_bytes())
             .await
             .unwrap();
         Some(line)
+    }
+
+    /// How a [`tls_troubled_server`] fails its clients.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum TlsTrouble {
+        /// Answers STARTTLS with this reply.
+        Refuses(&'static str),
+        /// Hangs up in the middle of the handshake.
+        BreaksHandshake,
+    }
+
+    /// The commands a server received.
+    type Commands = Arc<std::sync::Mutex<Vec<String>>>;
+
+    /// A server that offers STARTTLS but cannot deliver it, and otherwise
+    /// accepts mail. Returns its port and the commands it receives.
+    async fn tls_troubled_server(trouble: TlsTrouble) -> (u16, Commands) {
+        smtp_server(trouble, |_| None).await
+    }
+
+    /// The same, with `special` replies to some commands and to the final
+    /// dot. The server hangs up instead of sending an empty one.
+    async fn smtp_server(
+        trouble: TlsTrouble,
+        special: impl Fn(&str) -> Option<&'static str> + Send + 'static,
+    ) -> (u16, Commands) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let commands = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = commands.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let mut stream = BufReader::new(stream);
+                let _ = stream.get_mut().write_all(b"220 ready\r\n").await;
+                let mut in_data = false;
+                loop {
+                    let mut line = String::new();
+                    if stream.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let line = line.trim_end().to_string();
+                    let reply = if in_data {
+                        in_data = line != ".";
+                        if in_data {
+                            continue;
+                        }
+                        special(&line).unwrap_or("250 accepted\r\n")
+                    } else {
+                        seen.lock().unwrap().push(line.clone());
+                        if let Some(size) = line
+                            .strip_prefix("BDAT ")
+                            .and_then(|rest| rest.split(' ').next()?.parse::<usize>().ok())
+                        {
+                            let _ = stream.read_exact(&mut vec![0; size]).await;
+                        }
+                        match line.split(' ').next().unwrap() {
+                            _ if special(&line).is_some() => special(&line).unwrap(),
+                            "EHLO" => "250-server\r\n250-REQUIRETLS\r\n250 STARTTLS\r\n",
+                            "DATA" => {
+                                in_data = true;
+                                "354 go\r\n"
+                            }
+                            "STARTTLS" => match trouble {
+                                TlsTrouble::Refuses(reply) => reply,
+                                TlsTrouble::BreaksHandshake => {
+                                    let _ = stream.get_mut().write_all(b"220 go\r\n").await;
+                                    let mut hello = [0; 16];
+                                    let _ = stream.read(&mut hello).await;
+                                    break;
+                                }
+                            },
+                            _ => "250 ok\r\n",
+                        }
+                    };
+                    if reply.is_empty()
+                        || stream.get_mut().write_all(reply.as_bytes()).await.is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        });
+        (port, commands)
+    }
+
+    const TLS_TROUBLES: [TlsTrouble; 4] = [
+        TlsTrouble::Refuses("421 4.3.0 closing\r\n"),
+        TlsTrouble::Refuses("454 4.7.0 not now\r\n"),
+        TlsTrouble::Refuses("554 5.7.3 no certificate\r\n"),
+        TlsTrouble::BreaksHandshake,
+    ];
+
+    #[tokio::test]
+    async fn broken_tls_does_not_stop_mail_that_nothing_demands_tls_for() {
+        for (index, trouble) in TLS_TROUBLES.into_iter().enumerate() {
+            let (port, commands) = tls_troubled_server(trouble).await;
+            let domain = format!("tls{index}.test");
+            route_to_loopback(&domain, port).await;
+            let claimed = Claimed::run(
+                &format!(
+                    "X-RMail-Envelope-From: a@example.test\r\nX-RMail-Envelope-To: user@{domain}\r\n"
+                ),
+                &old_sidecar(0, 0),
+            )
+            .await;
+            assert!(claimed.control("sent").is_some(), "{trouble:?}");
+            let commands = commands.lock().unwrap();
+            assert!(commands.contains(&"STARTTLS".to_string()), "{trouble:?}");
+            assert!(commands.contains(&"DATA".to_string()), "{trouble:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_server_that_insists_on_tls_does_not_refuse_mail_for_good_when_tls_fails() {
+        let mut index = 0;
+        for trouble in TLS_TROUBLES {
+            for (command, reply, spool) in [
+                (
+                    "MAIL",
+                    "530 5.7.0 Must issue a STARTTLS command first\r\n",
+                    "maildrop/queue",
+                ),
+                ("MAIL", "550 5.7.1 TLS required\r\n", "maildrop/queue"),
+                ("HELO", "554 encryption needed\r\n", "maildrop/queue"),
+                ("RCPT", "503 5.5.1 STARTTLS first\r\n", "maildrop/queue"),
+                // This is about the recipient, with or without TLS.
+                ("RCPT", "550 5.1.1 no such user\r\n", "failed"),
+            ] {
+                // Refusing the greeting only makes sense on a new connection.
+                let starttls_offered = std::sync::atomic::AtomicBool::new(command != "HELO");
+                let (port, _) = smtp_server(trouble, move |line| {
+                    if !line.starts_with(command)
+                        && (command, line.get(..4)) != ("HELO", Some("EHLO"))
+                    {
+                        return None;
+                    }
+                    starttls_offered
+                        .swap(true, Ordering::Relaxed)
+                        .then_some(reply)
+                })
+                .await;
+                if command == "HELO"
+                    && matches!(trouble, TlsTrouble::Refuses(reply) if !reply.starts_with("421"))
+                {
+                    continue;
+                }
+                index += 1;
+                let domain = format!("insists{index}.test");
+                route_to_loopback(&domain, port).await;
+                let claimed = Claimed::run(
+                    &format!(
+                        "X-RMail-Envelope-From: a@example.test\r\nX-RMail-Envelope-To: user@{domain}\r\n"
+                    ),
+                    &old_sidecar(0, 0),
+                )
+                .await;
+                let control = claimed
+                    .control(spool)
+                    .unwrap_or_else(|| panic!("{trouble:?} {reply}"));
+                let error = control.last_error.as_deref().unwrap();
+                let explained = rmail_queue_manager::spool::explain(&control).unwrap();
+                if spool == "failed" {
+                    assert!(explained.contains("does not exist"), "{explained}");
+                } else {
+                    assert!(error.contains("STARTTLS: "), "{error}");
+                    assert!(explained.contains("secure connection"), "{explained}");
+                    assert!(claimed.reports().is_empty());
+                }
+            }
+        }
+    }
+
+    /// One attempt to deliver a message to `ports` on loopback in turn.
+    async fn attempt(
+        ports: &[u16],
+        policy: Option<MtaStsPolicy>,
+        connections: &ConnectionPool,
+    ) -> anyhow::Result<Handoff> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("message.eml");
+        std::fs::write(
+            &path,
+            "X-RMail-Envelope-To: user@example.test\r\n\r\nSubject: hi\r\n\r\nbody\r\n",
+        )
+        .unwrap();
+        let hub = TrackingHub::start(dir.path(), "outbound-test").unwrap();
+        let targets = ports
+            .iter()
+            .map(|port| Target {
+                port: *port,
+                ..Target::mx("127.0.0.1")
+            })
+            .collect::<Vec<_>>();
+        Box::pin(attempt_delivery(
+            &Delivery {
+                resolver: outbound_resolver().await.unwrap(),
+                message_path: &path,
+                message: &inspect_queued_message(&path).await.unwrap(),
+                envelope_from: None,
+                recipient: "user@example.test",
+                domain: "example.test",
+                targets: &targets,
+                from_dns: false,
+                relay_route: None,
+                connections,
+                tracking: &hub,
+                tracking_id: "t",
+            },
+            policy,
+        ))
+        .await
+    }
+
+    #[tokio::test]
+    async fn an_enforced_policy_rules_out_plaintext_on_new_and_pooled_sessions() {
+        for trouble in TLS_TROUBLES {
+            let (port, commands) = tls_troubled_server(trouble).await;
+            let pool = ConnectionPool::new(1, 1);
+            // Left by a message to a domain without a policy.
+            let (client, server) = tokio::io::duplex(1024);
+            let key = DestinationKey {
+                host: "127.0.0.1".into(),
+                port,
+                user: None,
+            };
+            pool.recycle(
+                key,
+                SmtpConnection {
+                    reader: BufReader::new(Box::new(client)),
+                    capabilities: SmtpCapabilities::default(),
+                    tls: dane::TlsAuth::Plaintext,
+                    connection_id: "pooled".into(),
+                    peer_addr: None,
+                    local_addr: None,
+                    transactions: 1,
+                    tls_failure: None,
+                },
+            )
+            .await;
+            let pooled = tokio::spawn(async move {
+                let mut server = BufReader::new(server);
+                let mut line = String::new();
+                while server.read_line(&mut line).await.unwrap_or(0) != 0 {
+                    let _ = server.get_mut().write_all(b"250 ok\r\n").await;
+                }
+                line
+            });
+            let error = attempt(&[port], Some(enforced_policy("127.0.0.1")), &pool)
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("delivered in plaintext, {trouble:?}"));
+            assert!(!is_definitive(&error), "{error:#}");
+            assert_eq!(pooled.await.unwrap(), "");
+            let commands = commands.lock().unwrap();
+            assert!(!commands.iter().any(|line| line.starts_with("MAIL")));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_message_sent_whole_is_not_sent_again_at_once() {
+        let working = |special| smtp_server(TlsTrouble::BreaksHandshake, special);
+        fn hangs_up_after_data(line: &str) -> Option<&'static str> {
+            match line.split(' ').next().unwrap() {
+                "EHLO" => Some("250 server\r\n"),
+                "." => Some(""),
+                _ => None,
+            }
+        }
+        fn hangs_up_after_bdat(line: &str) -> Option<&'static str> {
+            match line.split(' ').next().unwrap() {
+                "EHLO" => Some("250-server\r\n250 CHUNKING\r\n"),
+                "BDAT" => Some(""),
+                _ => None,
+            }
+        }
+        fn defers_after_data(line: &str) -> Option<&'static str> {
+            match line.split(' ').next().unwrap() {
+                "EHLO" => Some("250 server\r\n"),
+                "." => Some("451 4.3.0 try later\r\n"),
+                _ => None,
+            }
+        }
+        fn hangs_up_before_data(line: &str) -> Option<&'static str> {
+            match line.split(' ').next().unwrap() {
+                "EHLO" => Some("250 server\r\n"),
+                "DATA" => Some(""),
+                _ => None,
+            }
+        }
+        for (first, uncertain) in [
+            (hangs_up_after_data as fn(&str) -> _, true),
+            (hangs_up_after_bdat, true),
+            // Here the first server certainly did not take the message.
+            (defers_after_data, false),
+            (hangs_up_before_data, false),
+        ] {
+            let (first, _) = working(first).await;
+            let (second, commands) =
+                working(|line| line.starts_with("EHLO").then_some("250 server\r\n")).await;
+            let result = attempt(&[first, second], None, &ConnectionPool::new(1, 1)).await;
+            assert_eq!(result.is_err(), uncertain);
+            assert_eq!(commands.lock().unwrap().is_empty(), uncertain);
+            if let Err(error) = result {
+                // Queued for a later retry, and not tried under another policy.
+                assert!(!is_definitive(&error), "{error:#}");
+                let error = Mutex::new(Some(error));
+                let again = attempt_with_current_policy(
+                    Some(enforced_policy("127.0.0.1")),
+                    |_| async { Err::<(), _>(error.lock().await.take().unwrap()) },
+                    async { panic!("policy checked without need") },
+                );
+                assert!(again.await.is_err());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn tls_is_tried_again_for_the_message_after_a_failure() {
+        let (port, commands) =
+            tls_troubled_server(TlsTrouble::Refuses("454 4.7.0 not now\r\n")).await;
+        let pool = ConnectionPool::new(1, 1);
+        for _ in 0..2 {
+            attempt(&[port], None, &pool).await.unwrap();
+        }
+        let commands = commands.lock().unwrap();
+        let starttls = commands.iter().filter(|line| *line == "STARTTLS").count();
+        assert_eq!(starttls, 2, "{commands:?}");
+    }
+
+    #[tokio::test]
+    async fn broken_tls_is_never_bypassed_when_something_demands_tls() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = TrackingHub::start(dir.path(), "outbound-test").unwrap();
+        let resolver = outbound_resolver().await.unwrap();
+        let credentials = ("relay-user".to_string(), "s3cret".to_string());
+        let pinned = [dane::TlsaRecord {
+            usage: 3,
+            selector: 0,
+            mtype: 0,
+            data: vec![1],
+        }];
+        use dane::TlsRequirement::{Dane, Mandatory, Opportunistic, Pkix};
+        for trouble in TLS_TROUBLES {
+            for (name, auth, requirement, requiretls) in [
+                ("DANE", None, Dane(&pinned), false),
+                ("unusable DANE records", None, Mandatory, false),
+                ("MTA-STS enforce", None, Pkix, false),
+                ("REQUIRETLS", None, Pkix, true),
+                // Refused by the flags alone, should the requirement ever
+                // be computed wrongly.
+                ("REQUIRETLS flag", None, Opportunistic, true),
+                (
+                    "relay credentials",
+                    Some(&credentials),
+                    Opportunistic,
+                    false,
+                ),
+            ] {
+                let (port, commands) = tls_troubled_server(trouble).await;
+                let error = establish_smtp_connection(
+                    resolver,
+                    "127.0.0.1",
+                    port,
+                    false,
+                    auth,
+                    requirement,
+                    requiretls,
+                    &hub,
+                    "t",
+                )
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("{name} fell back to plaintext after {trouble:?}"));
+                // One session, given up at STARTTLS, and tried again later.
+                assert_eq!(commands.lock().unwrap().len(), 2, "{name} {trouble:?}");
+                assert!(!is_definitive(&error), "{name} {trouble:?}: {error:#}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn requiretls_mail_stays_queued_when_a_server_refuses_starttls() {
+        let (port, commands) =
+            tls_troubled_server(TlsTrouble::Refuses("554 5.7.3 no certificate\r\n")).await;
+        route_to_loopback("requiretls.test", port).await;
+        let claimed = Claimed::run(
+            "X-RMail-Envelope-From: a@example.test\r\nX-RMail-Require-TLS: yes\r\nX-RMail-Envelope-To: user@requiretls.test\r\n",
+            &old_sidecar(0, 0),
+        )
+        .await;
+        assert!(claimed.control("maildrop/queue").is_some());
+        assert_eq!(commands.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_refused_relay_login_defers_mail_and_is_shown_to_the_admin() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = TrackingHub::start(dir.path(), "outbound-test").unwrap();
+        let resolver = outbound_resolver().await.unwrap();
+        let db = route_database();
+        let turn = ROUTE_WRITES.lock().await;
+        rmail_common::transport::set_route(
+            db,
+            "login.test",
+            rmail_common::transport::RouteAction::Relay {
+                host: "127.0.0.1".into(),
+                port: 587,
+                implicit_tls: false,
+                username: Some("relay-user".into()),
+                password: Some("stale".into()),
+            },
+        )
+        .unwrap();
+        drop(turn);
+        let route = || {
+            rmail_common::transport::lookup(db, "login.test")
+                .unwrap()
+                .unwrap()
+        };
+        for (reply, shown, noted) in [
+            ("454 4.7.0 try later\r\n", "could not check", false),
+            ("535 5.7.8 bad credentials\r\n", "Correct them", true),
+            // A temporary failure does not mean the password works again.
+            ("454 4.7.0 try later\r\n", "could not check", true),
+            (LOGIN_ACCEPTED, "", false),
+        ] {
+            let (key, cert) = relay_certificate();
+            let pinned = [dane::TlsaRecord {
+                usage: 3,
+                selector: 0,
+                mtype: 0,
+                data: cert.to_der().unwrap(),
+            }];
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = tokio::spawn(fake_relay(listener, Some((key, cert)), reply));
+            let session = establish_smtp_connection(
+                resolver,
+                "127.0.0.1",
+                port,
+                false,
+                Some(&("relay-user".to_string(), "stale".to_string())),
+                dane::TlsRequirement::Dane(&pinned),
+                false,
+                &hub,
+                "t",
+            )
+            .await;
+            assert_eq!(session.is_ok(), shown.is_empty(), "{reply}");
+            if let Err(error) = &session {
+                assert!(!is_definitive(error), "{error:#}");
+                let mut control = rmail_common::outbound::QueueControl::new(0);
+                control.last_error = Some(error.to_string());
+                control.last_smtp_code = error
+                    .downcast_ref::<SmtpReplyError>()
+                    .map(|reply| reply.code);
+                let text = rmail_queue_manager::spool::explain(&control).unwrap();
+                assert!(text.contains(shown), "{reply}: {text}");
+            }
+            let turn = ROUTE_WRITES.lock().await;
+            note_relay_login(&route(), session.as_ref().err()).await;
+            drop(turn);
+            assert_eq!(route().auth_failure.is_some(), noted, "{reply}");
+            server.await.unwrap();
+        }
     }
 
     #[tokio::test]
@@ -4066,7 +5901,7 @@ mod tests {
         }];
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let server = tokio::spawn(fake_relay(listener, Some((key, cert))));
+        let server = tokio::spawn(fake_relay(listener, Some((key, cert)), LOGIN_ACCEPTED));
         let connection = establish_smtp_connection(
             resolver,
             "127.0.0.1",
@@ -4091,7 +5926,11 @@ mod tests {
         // self-signed certificate.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let server = tokio::spawn(fake_relay(listener, Some(relay_certificate())));
+        let server = tokio::spawn(fake_relay(
+            listener,
+            Some(relay_certificate()),
+            LOGIN_ACCEPTED,
+        ));
         let error = establish_smtp_connection(
             resolver,
             "127.0.0.1",
@@ -4114,7 +5953,7 @@ mod tests {
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let server = tokio::spawn(fake_relay(listener, None));
+        let server = tokio::spawn(fake_relay(listener, None, LOGIN_ACCEPTED));
         let error = establish_smtp_connection(
             resolver,
             "127.0.0.1",
@@ -4324,9 +6163,44 @@ mod tests {
         }
     }
 
-    #[test]
-    fn reports_about_unverified_senders_return_headers_only() {
-        use rmail_common::outbound::{DsnOptions, DsnReturn};
+    #[tokio::test]
+    async fn only_failure_reports_return_the_body_and_never_of_requiretls_mail() {
+        const HOUR: i64 = 3600;
+        route_to_loopback("returned.test", closed_port().await).await;
+        for (headers, age, body, require_tls) in [
+            ("", 120 * HOUR, true, false),
+            ("X-RMail-DSN-Return: FULL\r\n", 24 * HOUR, false, false),
+            ("X-RMail-Require-TLS: yes\r\n", 24 * HOUR, false, true),
+            (
+                "X-RMail-Require-TLS: yes\r\nX-RMail-DSN-Return: FULL\r\n",
+                120 * HOUR,
+                false,
+                true,
+            ),
+        ] {
+            let claimed = Claimed::run(
+                &format!(
+                    "X-RMail-Envelope-From: a@example.test\r\n{headers}X-RMail-Envelope-To: user@returned.test\r\n"
+                ),
+                &old_sidecar(9, age),
+            )
+            .await;
+            let reports = claimed.reports();
+            let [report] = reports.as_slice() else {
+                panic!("{headers}: {reports:?}");
+            };
+            assert!(report.contains("Subject: hi\r\n"), "{report}");
+            assert_eq!(report.contains("\r\n\r\nbody\r\n"), body, "{report}");
+            assert_eq!(
+                report.contains("X-RMail-Require-TLS: yes\r\n"),
+                require_tls,
+                "{report}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn reports_about_unverified_senders_return_headers_only() {
         let (.., unverified) = parse_queue_metadata(
             b"X-RMail-Envelope-From: forged@example.net\r\nX-RMail-Unverified-Sender: yes\r\nX-RMail-Envelope-To: user@example.test\r\n\r\n",
         )
@@ -4343,21 +6217,32 @@ mod tests {
             assert!(parse_queue_metadata(invalid).is_err());
         }
 
-        let unset = DsnOptions::default();
-        let full = DsnOptions {
-            return_content: Some(DsnReturn::Full),
-            ..DsnOptions::default()
-        };
-        let headers = DsnOptions {
-            return_content: Some(DsnReturn::Headers),
-            ..DsnOptions::default()
-        };
-        assert!(returns_full_content(&unset, false));
-        assert!(returns_full_content(&full, false));
-        assert!(!returns_full_content(&headers, false));
         // RET=FULL from a client that did not authenticate is not honored.
-        assert!(!returns_full_content(&unset, true));
-        assert!(!returns_full_content(&full, true));
+        for (headers, full) in [
+            ("", true),
+            ("X-RMail-DSN-Return: FULL\r\n", true),
+            ("X-RMail-DSN-Return: HDRS\r\n", false),
+            ("X-RMail-Unverified-Sender: yes\r\n", false),
+            (
+                "X-RMail-Unverified-Sender: yes\r\nX-RMail-DSN-Return: FULL\r\n",
+                false,
+            ),
+        ] {
+            let (_dir, path) = message_file(b"");
+            std::fs::write(
+                &path,
+                format!(
+                    "{headers}X-RMail-Envelope-To: user@example.test\r\n\r\nSubject: x\r\n\r\n"
+                ),
+            )
+            .unwrap();
+            let message = inspect_queued_message(&path).await.unwrap();
+            assert_eq!(
+                returns_full_content(&message, DeliveryNotificationKind::Failure),
+                full,
+                "{headers}"
+            );
+        }
     }
 
     #[test]
@@ -4386,7 +6271,7 @@ mod tests {
 
     #[test]
     fn passed_notify_deadline_produces_a_delayed_dsn_with_deliver_by_date() {
-        let control = rmail_common::outbound::QueueControl::new(5, 0);
+        let control = rmail_common::outbound::QueueControl::new(0);
         let notification = String::from_utf8(build_failure_notification(
             "sender@example.test",
             "user@remote.test",
@@ -4428,7 +6313,7 @@ mod tests {
         let json = rmail_common::outbound::control_path_for_eml(&eml);
         std::fs::write(
             &json,
-            serde_json::to_string(&rmail_common::outbound::QueueControl::new(5, 4)).unwrap(),
+            serde_json::to_string(&rmail_common::outbound::QueueControl::new(4)).unwrap(),
         )
         .unwrap();
         let hub = Arc::new(TrackingHub::start(temporary.path(), "outbound-test").unwrap());
@@ -4441,6 +6326,7 @@ mod tests {
             failed.clone(),
             ConnectionPool::new(1, 1),
             hub,
+            OutboundConfig::default(),
         )
         .await;
 

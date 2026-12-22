@@ -1,5 +1,6 @@
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -10,7 +11,6 @@ pub struct QueueControl {
     #[serde(default = "new_message_tracking_id")]
     pub tracking_id: String,
     pub attempts: u32,
-    pub max_attempts: u32,
     pub priority: i32,
     pub next_try: Option<i64>,
     pub last_error: Option<String>,
@@ -24,37 +24,29 @@ pub struct QueueControl {
     #[serde(default)]
     pub deliver_by_notified: bool,
     pub created_at: i64,
+    /// When an administrator last put the message back in the queue, which
+    /// starts its time to live again.
+    #[serde(default)]
+    pub requeued_at: Option<i64>,
 }
 
 impl QueueControl {
-    pub fn new(max_attempts: u32, priority: i32) -> Self {
-        Self::new_with_tracking_id(max_attempts, priority, new_message_tracking_id())
+    pub fn new(priority: i32) -> Self {
+        Self::new_with_tracking_id(priority, new_message_tracking_id())
     }
 
-    pub fn new_with_tracking_id(max_attempts: u32, priority: i32, tracking_id: String) -> Self {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64;
+    pub fn new_with_tracking_id(priority: i32, tracking_id: String) -> Self {
         QueueControl {
             tracking_id,
-            attempts: 0,
-            max_attempts,
             priority,
-            next_try: None,
-            last_error: None,
-            last_smtp_code: None,
-            last_enhanced_status: None,
-            delay_notification_sent: false,
-            deliver_by_notified: false,
-            created_at: now,
+            ..Self::default_with_timestamp(unix_now())
         }
     }
+
     pub fn default_with_timestamp(ts: i64) -> Self {
         QueueControl {
             tracking_id: new_message_tracking_id(),
             attempts: 0,
-            max_attempts: 5,
             priority: 0,
             next_try: None,
             last_error: None,
@@ -63,8 +55,31 @@ impl QueueControl {
             delay_notification_sent: false,
             deliver_by_notified: false,
             created_at: ts,
+            requeued_at: None,
         }
     }
+
+    /// Start of the message's time to live in the queue.
+    pub fn queued_since(&self) -> i64 {
+        self.requeued_at.unwrap_or(self.created_at)
+    }
+
+    /// Try the message again as if it had just been queued. Its arrival time
+    /// is kept for reports; without a new time to live, a message that
+    /// already expired would fail for good on the next attempt.
+    pub fn requeue(&mut self) {
+        self.attempts = 0;
+        self.next_try = None;
+        self.delay_notification_sent = false;
+        self.requeued_at = Some(unix_now());
+    }
+}
+
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
 }
 
 fn new_message_tracking_id() -> String {
@@ -248,12 +263,68 @@ pub fn decode_xtext(value: &str) -> anyhow::Result<String> {
     String::from_utf8(decoded).context("DSN xtext is not valid UTF-8")
 }
 
+/// A Message-ID for a message this server writes itself.
+pub fn new_message_id(host: &str) -> String {
+    format!("<{:032x}@{host}>", rand::random::<u128>())
+}
+
 pub fn queue_outbound_with_options(
     maildir_root: &Path,
     recipient: &str,
     data: &[u8],
     envelope_from: Option<&str>,
     options: QueueOptions,
+) -> anyhow::Result<PathBuf> {
+    let sign = crate::mail_auth::sign_outbound;
+    enqueue(maildir_root, recipient, data, envelope_from, options, sign)
+}
+
+/// Queue a report that this server wrote. It gets a null envelope sender, so
+/// that it can never bounce, and is signed for the domain in its From header;
+/// if that fails nothing is queued. Never pass a message, or a From address,
+/// that came from anyone else: this would sign it.
+pub fn queue_generated(
+    maildir_root: &Path,
+    recipient: &str,
+    data: &[u8],
+    options: QueueOptions,
+) -> anyhow::Result<PathBuf> {
+    enqueue(maildir_root, recipient, data, None, options, |data, _| {
+        crate::mail_auth::sign_generated(data)
+    })
+}
+
+type Sign = for<'a> fn(&'a [u8], Option<&str>) -> anyhow::Result<Cow<'a, [u8]>>;
+
+/// Like [`queue_generated`], for a bounce: it goes out unsigned when signing
+/// fails. It is written once, and without it nobody would hear of the
+/// message it is about.
+pub fn queue_bounce(
+    maildir_root: &Path,
+    recipient: &str,
+    data: &[u8],
+    options: QueueOptions,
+) -> anyhow::Result<PathBuf> {
+    enqueue(maildir_root, recipient, data, None, options, |data, _| {
+        Ok(
+            crate::mail_auth::sign_generated(data).unwrap_or_else(|error| {
+                crate::structured_log!(
+                    "error", "outbound", "bounce_signing_failed",
+                    { "error": format!("{error:#}") }
+                );
+                Cow::Borrowed(data)
+            }),
+        )
+    })
+}
+
+fn enqueue(
+    maildir_root: &Path,
+    recipient: &str,
+    data: &[u8],
+    envelope_from: Option<&str>,
+    options: QueueOptions,
+    sign: Sign,
 ) -> anyhow::Result<PathBuf> {
     let recipient = crate::domain::canonicalize_mailbox_address(recipient)?;
     let envelope_from = envelope_from
@@ -266,7 +337,7 @@ pub fn queue_outbound_with_options(
     {
         anyhow::bail!("envelope addresses must not contain line breaks");
     }
-    let data = crate::mail_auth::sign_outbound(data, envelope_from.as_deref())?;
+    let data = sign(data, envelope_from.as_deref())?;
     let outbound_dir = maildir_root.join("outbound").join("maildrop");
     let tmp_dir = outbound_dir.join("tmp");
     let queue_dir = outbound_dir.join("queue");
@@ -372,7 +443,6 @@ pub fn queue_outbound_with_options(
     // Higher MT-PRIORITY values are claimed first (the queue orders by
     // `priority`, highest first).
     let control = QueueControl::new_with_tracking_id(
-        5,
         options.mt_priority.map_or(0, i32::from),
         options.tracking_id.unwrap_or_else(new_message_tracking_id),
     );
@@ -409,6 +479,24 @@ mod tests {
             control_path_for_eml(path),
             Path::new("/tmp/message.eml.json")
         );
+    }
+
+    #[test]
+    fn sidecars_from_versions_with_an_attempt_limit_still_load() {
+        let mut control: QueueControl = serde_json::from_str(
+            r#"{"tracking_id":"message-1","attempts":4,"max_attempts":5,"priority":2,
+                "next_try":1700000900,"last_error":"450 later","created_at":1700000000}"#,
+        )
+        .unwrap();
+        assert_eq!((control.attempts, control.priority), (4, 2));
+        assert_eq!(control.queued_since(), 1_700_000_000);
+
+        control.delay_notification_sent = true;
+        control.requeue();
+        assert_eq!((control.attempts, control.next_try), (0, None));
+        assert!(!control.delay_notification_sent);
+        assert_eq!(control.created_at, 1_700_000_000);
+        assert!(control.queued_since() > 1_700_000_000);
     }
 
     #[test]
@@ -537,6 +625,55 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn null_sender_mail_is_signed_only_when_this_server_wrote_it() {
+        // Signing keys are looked up in one database per process. Other tests
+        // use other domains, which have no key here.
+        static KEYS: std::sync::LazyLock<tempfile::TempDir> =
+            std::sync::LazyLock::new(|| tempfile::tempdir().unwrap());
+        let db = KEYS.path().join("rmail.db");
+        crate::db::init_db(&db).unwrap();
+        crate::dkim::add_key(
+            &db,
+            "generated.test",
+            "s1",
+            crate::dkim::Algorithm::Ed25519,
+            None,
+        )
+        .unwrap();
+        crate::dkim::use_database(&db);
+
+        let temp = tempfile::tempdir().unwrap();
+        let message = b"From: MAILER-DAEMON@mail.generated.test\r\n\r\nbody\r\n";
+        let options = QueueOptions::default;
+        let report =
+            super::queue_generated(temp.path(), "a@example.test", message, options()).unwrap();
+        let report = std::fs::read_to_string(report).unwrap();
+        assert!(report.contains("d=generated.test"), "{report}");
+        assert!(!report.contains("X-RMail-Envelope-From"), "{report}");
+
+        // A client that sends with MAIL FROM:<> chose the From header itself.
+        let submitted =
+            queue_outbound_with_options(temp.path(), "a@example.test", message, None, options())
+                .unwrap();
+        let submitted = std::fs::read_to_string(submitted).unwrap();
+        assert!(!submitted.contains("DKIM-Signature"), "{submitted}");
+
+        // A key that cannot be used costs a bounce its signature, no more.
+        let bounce = super::queue_bounce(temp.path(), "a@example.test", message, options());
+        let bounce = std::fs::read_to_string(bounce.unwrap()).unwrap();
+        assert!(bounce.contains("d=generated.test"), "{bounce}");
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute("UPDATE dkim_keys SET private_key = 'damaged'", [])
+            .unwrap();
+        assert!(super::queue_generated(temp.path(), "a@example.test", message, options()).is_err());
+        let bounce = super::queue_bounce(temp.path(), "a@example.test", message, options());
+        let bounce = std::fs::read_to_string(bounce.unwrap()).unwrap();
+        assert!(bounce.ends_with(std::str::from_utf8(message).unwrap()));
+        assert!(!bounce.contains("DKIM-Signature"), "{bounce}");
     }
 
     #[test]

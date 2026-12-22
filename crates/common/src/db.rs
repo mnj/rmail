@@ -213,6 +213,7 @@ pub fn init_db<P: AsRef<Path>>(path: P) -> Result<()> {
             result TEXT NOT NULL,
             count INTEGER NOT NULL,
             info TEXT NOT NULL DEFAULT '',
+            policy TEXT NOT NULL DEFAULT '',
             PRIMARY KEY (day, domain, policy_type, mx_host, result)
         ) WITHOUT ROWID;
 
@@ -339,6 +340,7 @@ pub fn init_db<P: AsRef<Path>>(path: P) -> Result<()> {
         "contacts_only",
         "INTEGER NOT NULL DEFAULT 0",
     )?;
+    ensure_tlsrpt_policy_column(path)?;
     conn.execute_batch(crate::two_factor::SCHEMA)?;
     Ok(())
 }
@@ -894,20 +896,29 @@ pub fn vacation_claim_reply<P: AsRef<Path>>(
     Ok(changed == 1)
 }
 
+/// Databases from before reports named the applied policy lack its column.
+/// Checked where the table is used too: the outbound worker may start before
+/// the service that migrates the database.
+fn ensure_tlsrpt_policy_column(path: &Path) -> Result<()> {
+    add_column_if_missing(path, "tlsrpt_counts", "policy", "TEXT NOT NULL DEFAULT ''")
+}
+
 /// Add `rows` to the persisted TLS-RPT counters in one transaction.
 pub fn add_tlsrpt_counts<P: AsRef<Path>>(
     path: P,
     rows: &[crate::tlsrpt::CounterRow],
 ) -> Result<()> {
+    ensure_tlsrpt_policy_column(path.as_ref())?;
     let mut conn = Connection::open(path)?;
     let tx = conn.transaction()?;
     {
         let mut stmt = tx.prepare(
-            "INSERT INTO tlsrpt_counts (day, domain, policy_type, mx_host, result, count, info)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            "INSERT INTO tlsrpt_counts (day, domain, policy_type, mx_host, result, count, info, policy)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT(day, domain, policy_type, mx_host, result)
              DO UPDATE SET count = count + excluded.count,
-                           info = CASE WHEN excluded.info = '' THEN info ELSE excluded.info END",
+                           info = CASE WHEN excluded.info = '' THEN info ELSE excluded.info END,
+                           policy = CASE WHEN excluded.policy = '' THEN policy ELSE excluded.policy END",
         )?;
         for row in rows {
             stmt.execute(params![
@@ -917,7 +928,8 @@ pub fn add_tlsrpt_counts<P: AsRef<Path>>(
                 row.mx_host,
                 row.result,
                 row.count as i64,
-                row.info
+                row.info,
+                row.policy
             ])?;
         }
     }
@@ -931,9 +943,10 @@ pub fn tlsrpt_rows<P: AsRef<Path>>(
     day: &str,
     domain: &str,
 ) -> Result<Vec<crate::tlsrpt::CounterRow>> {
+    ensure_tlsrpt_policy_column(path.as_ref())?;
     let conn = Connection::open(path)?;
     let mut stmt = conn.prepare(
-        "SELECT day, domain, policy_type, mx_host, result, count, info FROM tlsrpt_counts
+        "SELECT day, domain, policy_type, mx_host, result, count, info, policy FROM tlsrpt_counts
          WHERE day = ?1 AND domain = ?2 ORDER BY policy_type, mx_host, result",
     )?;
     let rows = stmt.query_map(params![day, domain], |row| {
@@ -945,6 +958,7 @@ pub fn tlsrpt_rows<P: AsRef<Path>>(
             result: row.get(4)?,
             count: row.get::<_, i64>(5)? as u64,
             info: row.get(6)?,
+            policy: row.get(7)?,
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -1506,11 +1520,16 @@ fn add_column_if_missing(path: &Path, table: &str, column: &str, definition: &st
     let columns = statement
         .query_map([], |row| row.get::<_, String>(1))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    if !columns.iter().any(|name| name == column) {
-        conn.execute(
+    if !columns.iter().any(|name| name == column)
+        && let Err(error) = conn.execute(
             &format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"),
             [],
-        )?;
+        )
+    {
+        // Another daemon starting at the same time may have been first.
+        if !error.to_string().contains("duplicate column name") {
+            return Err(error.into());
+        }
     }
     Ok(())
 }
@@ -1749,6 +1768,41 @@ mod tests {
 
         assert!(columns.iter().any(|c| c == "priority"));
         assert!(columns.iter().any(|c| c == "max_attempts"));
+    }
+
+    #[test]
+    fn tls_report_counters_from_older_versions_gain_the_policy() {
+        let td = tempdir().expect("tempdir");
+        let db_path = td.path().join("legacy.db");
+        let legacy = Connection::open(&db_path).expect("open legacy db");
+        legacy
+            .execute_batch(
+                "CREATE TABLE tlsrpt_counts (
+                     day TEXT NOT NULL,
+                     domain TEXT NOT NULL,
+                     policy_type TEXT NOT NULL,
+                     mx_host TEXT NOT NULL,
+                     result TEXT NOT NULL,
+                     count INTEGER NOT NULL,
+                     info TEXT NOT NULL DEFAULT '',
+                     PRIMARY KEY (day, domain, policy_type, mx_host, result)
+                 ) WITHOUT ROWID;
+                 INSERT INTO tlsrpt_counts VALUES
+                     ('2026-10-03', 'example.com', 'sts', 'mx.example.com', '', 3, '');",
+            )
+            .expect("legacy schema");
+        // The outbound worker may use the table before init_db has run.
+        let mut rows = super::tlsrpt_rows(&db_path, "2026-10-03", "example.com").expect("rows");
+        assert_eq!((rows[0].count, rows[0].policy.as_str()), (3, ""));
+        rows[0].policy = "mode: enforce".into();
+        super::add_tlsrpt_counts(&db_path, &rows).expect("add");
+        init_db(&db_path).expect("migrate schema");
+        init_db(&db_path).expect("migrating twice changes nothing");
+        let rows = super::tlsrpt_rows(&db_path, "2026-10-03", "example.com").expect("rows");
+        assert_eq!(
+            (rows[0].count, rows[0].policy.as_str()),
+            (6, "mode: enforce")
+        );
     }
 
     #[test]

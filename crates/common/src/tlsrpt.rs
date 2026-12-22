@@ -26,18 +26,49 @@ pub struct CounterRow {
     pub count: u64,
     /// A representative diagnostic for failures.
     pub info: String,
+    /// The policy that applied, one RFC 8460 `policy-string` item per line;
+    /// empty when it is not known.
+    pub policy: String,
 }
 
 type Key = (String, String, String, String, String);
 
-static PENDING: LazyLock<Mutex<HashMap<Key, (u64, String)>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+/// What is counted for a key: the count, diagnostic and policy.
+type Tally = (u64, String, String);
+
+static PENDING: LazyLock<Mutex<HashMap<Key, Tally>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 pub fn today() -> String {
     Utc::now().format("%Y-%m-%d").to_string()
 }
 
-fn add(day: String, domain: &str, policy_type: &str, mx_host: &str, result: &str, info: &str) {
+/// The most policy text kept per counter; the domain's owner controls it.
+const MAX_POLICY_BYTES: usize = 4096;
+
+/// The whole lines of `policy` that fit in [`MAX_POLICY_BYTES`].
+fn bounded_policy(policy: &str) -> String {
+    let mut bounded = String::new();
+    for line in policy.lines() {
+        if bounded.len() + line.len() + 1 > MAX_POLICY_BYTES {
+            break;
+        }
+        if !bounded.is_empty() {
+            bounded.push('\n');
+        }
+        bounded.push_str(line);
+    }
+    bounded
+}
+
+fn add(
+    day: String,
+    domain: &str,
+    policy_type: &str,
+    policy: &str,
+    mx_host: &str,
+    result: &str,
+    info: &str,
+) {
     let key = (
         day,
         domain.to_ascii_lowercase(),
@@ -46,24 +77,36 @@ fn add(day: String, domain: &str, policy_type: &str, mx_host: &str, result: &str
         result.to_string(),
     );
     let mut pending = PENDING.lock().unwrap();
-    let entry = pending.entry(key).or_insert((0, String::new()));
+    let entry = pending.entry(key).or_default();
     entry.0 += 1;
     if !info.is_empty() {
         entry.1 = info.chars().take(500).collect();
     }
+    if !policy.is_empty() {
+        entry.2 = bounded_policy(policy);
+    }
 }
 
-/// A session that met the domain's policy. `policy_type` is "sts" or "tlsa".
-pub fn record_success(domain: &str, policy_type: &str, mx_host: &str) {
-    add(today(), domain, policy_type, mx_host, "", "");
+/// A session that met the domain's policy. `policy_type` is "sts" or "tlsa",
+/// and `policy` the policy itself: the lines of an MTA-STS policy, or a TLSA
+/// record per line.
+pub fn record_success(domain: &str, policy_type: &str, policy: &str, mx_host: &str) {
+    add(today(), domain, policy_type, policy, mx_host, "", "");
 }
 
 /// A session that failed the domain's policy.
-pub fn record_failure(domain: &str, policy_type: &str, mx_host: &str, diagnostic: &str) {
+pub fn record_failure(
+    domain: &str,
+    policy_type: &str,
+    policy: &str,
+    mx_host: &str,
+    diagnostic: &str,
+) {
     add(
         today(),
         domain,
         policy_type,
+        policy,
         mx_host,
         classify_failure(diagnostic),
         diagnostic,
@@ -73,7 +116,7 @@ pub fn record_failure(domain: &str, policy_type: &str, mx_host: &str, diagnostic
 /// Map a delivery diagnostic to an RFC 8460 section 4.3 result type.
 pub fn classify_failure(diagnostic: &str) -> &'static str {
     let d = diagnostic.to_ascii_lowercase();
-    if d.contains("does not offer starttls") {
+    if d.contains("does not offer starttls") || d.contains("refused starttls") {
         "starttls-not-supported"
     } else if d.contains("expired") {
         "certificate-expired"
@@ -100,7 +143,7 @@ pub fn flush(db_path: &Path) -> Result<usize> {
         pending
             .drain()
             .map(
-                |((day, domain, policy_type, mx_host, result), (count, info))| CounterRow {
+                |((day, domain, policy_type, mx_host, result), (count, info, policy))| CounterRow {
                     day,
                     domain,
                     policy_type,
@@ -108,6 +151,7 @@ pub fn flush(db_path: &Path) -> Result<usize> {
                     result,
                     count,
                     info,
+                    policy,
                 },
             )
             .collect()
@@ -126,10 +170,13 @@ pub fn flush(db_path: &Path) -> Result<usize> {
                 row.result,
             );
             let mut pending = PENDING.lock().unwrap();
-            let entry = pending.entry(key).or_insert((0, String::new()));
+            let entry = pending.entry(key).or_default();
             entry.0 += row.count;
             if entry.1.is_empty() {
                 entry.1 = row.info;
+            }
+            if entry.2.is_empty() {
+                entry.2 = row.policy;
             }
         }
         return Err(error);
@@ -159,15 +206,18 @@ pub fn build_report(
     let (start, end) = day_bounds(day)?;
     let report_id = format!("{day}T00:00:00Z_{domain}");
 
-    // One policy entry per policy type; failures are listed per MX and result.
-    let mut types: Vec<&str> = rows.iter().map(|r| r.policy_type.as_str()).collect();
-    types.sort_unstable();
-    types.dedup();
-    let policies: Vec<serde_json::Value> = types
+    // One policy entry per applied policy (hosts have TLSA records of their
+    // own); failures are listed per MX and result.
+    let applied = |row: &CounterRow| (row.policy_type.clone(), row.policy.clone());
+    let mut applied_policies: Vec<(String, String)> = rows.iter().map(applied).collect();
+    applied_policies.sort_unstable();
+    applied_policies.dedup();
+    let policies: Vec<serde_json::Value> = applied_policies
         .into_iter()
-        .map(|policy_type| {
+        .map(|entry| {
             let of_type: Vec<&CounterRow> =
-                rows.iter().filter(|r| r.policy_type == policy_type).collect();
+                rows.iter().filter(|row| applied(row) == entry).collect();
+            let (policy_type, policy_text) = entry;
             let success: u64 = of_type.iter().filter(|r| r.result.is_empty()).map(|r| r.count).sum();
             let failure: u64 = of_type.iter().filter(|r| !r.result.is_empty()).map(|r| r.count).sum();
             let mut mx_hosts: Vec<&str> = of_type
@@ -195,7 +245,7 @@ pub fn build_report(
             let mut policy = serde_json::json!({
                 "policy": {
                     "policy-type": policy_type,
-                    "policy-string": [],
+                    "policy-string": policy_text.lines().collect::<Vec<_>>(),
                     "policy-domain": domain,
                     "mx-host": mx_hosts,
                 },
@@ -250,8 +300,10 @@ pub fn build_message(
         .map(|c| std::str::from_utf8(c).unwrap_or(""))
         .collect::<Vec<_>>()
         .join("\r\n");
+    let date = Utc::now().to_rfc2822();
+    let message_id = crate::outbound::new_message_id(submitter);
     format!(
-        "From: <{from}>\r\nTo: <{to}>\r\nSubject: Report Domain: {domain} Submitter: {submitter} Report-ID: <{report_id}>\r\nTLS-Report-Domain: {domain}\r\nTLS-Report-Submitter: {submitter}\r\nAuto-Submitted: auto-generated\r\nMIME-Version: 1.0\r\nContent-Type: multipart/report; report-type=\"tlsrpt\"; boundary=\"{boundary}\"\r\n\r\n--{boundary}\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nThis is an aggregate TLS report from {submitter}.\r\n\r\n--{boundary}\r\nContent-Type: application/tlsrpt+gzip\r\nContent-Transfer-Encoding: base64\r\nContent-Disposition: attachment; filename=\"{filename}\"\r\n\r\n{wrapped}\r\n--{boundary}--\r\n"
+        "From: <{from}>\r\nTo: <{to}>\r\nSubject: Report Domain: {domain} Submitter: {submitter} Report-ID: <{report_id}>\r\nDate: {date}\r\nMessage-ID: {message_id}\r\nTLS-Report-Domain: {domain}\r\nTLS-Report-Submitter: {submitter}\r\nAuto-Submitted: auto-generated\r\nMIME-Version: 1.0\r\nContent-Type: multipart/report; report-type=\"tlsrpt\"; boundary=\"{boundary}\"\r\n\r\n--{boundary}\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nThis is an aggregate TLS report from {submitter}.\r\n\r\n--{boundary}\r\nContent-Type: application/tlsrpt+gzip\r\nContent-Transfer-Encoding: base64\r\nContent-Disposition: attachment; filename=\"{filename}\"\r\n\r\n{wrapped}\r\n--{boundary}--\r\n"
     )
     .into_bytes()
 }
@@ -273,6 +325,7 @@ mod tests {
             } else {
                 "boom".into()
             },
+            policy: String::new(),
         }
     }
 
@@ -280,6 +333,10 @@ mod tests {
     fn classifies_failures_into_rfc_result_types() {
         assert_eq!(
             classify_failure("remote host x does not offer STARTTLS required by MTA-STS"),
+            "starttls-not-supported"
+        );
+        assert_eq!(
+            classify_failure("remote host x refused STARTTLS: 554 no certificate"),
             "starttls-not-supported"
         );
         assert_eq!(
@@ -343,6 +400,53 @@ mod tests {
     }
 
     #[test]
+    fn report_names_each_applied_policy() {
+        let with = |mut row: CounterRow, policy: &str| {
+            row.policy = policy.into();
+            row
+        };
+        let sts = "version: STSv1\nmode: enforce\nmx: *.example.com\nmax_age: 86400";
+        let rows = vec![
+            with(row("sts", "mx1.example.com", "", 8), sts),
+            with(row("sts", "mx2.example.com", "certificate-expired", 2), sts),
+            with(row("tlsa", "mx1.example.com", "", 5), "3 1 1 aa"),
+            with(row("tlsa", "mx2.example.com", "", 1), "3 1 1 bb\n2 0 1 cc"),
+        ];
+        let (_, json) =
+            build_report("rMail", "p@mail.test", "2026-10-03", "example.com", &rows).unwrap();
+        let report: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        let strings: Vec<_> = report["policies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["policy"]["policy-string"].clone())
+            .collect();
+        assert_eq!(
+            strings,
+            [
+                serde_json::json!([
+                    "version: STSv1",
+                    "mode: enforce",
+                    "mx: *.example.com",
+                    "max_age: 86400"
+                ]),
+                serde_json::json!(["3 1 1 aa"]),
+                serde_json::json!(["3 1 1 bb", "2 0 1 cc"]),
+            ]
+        );
+        assert_eq!(
+            report["policies"][0]["summary"]["total-failure-session-count"],
+            2
+        );
+
+        // A policy of any size is stored as whole lines within a limit.
+        let huge = "mx: mail.example.com\n".repeat(10_000);
+        let bounded = bounded_policy(&huge);
+        assert!(bounded.len() <= MAX_POLICY_BYTES);
+        assert!(bounded.lines().all(|line| line == "mx: mail.example.com"));
+    }
+
+    #[test]
     fn gzip_roundtrips_and_message_carries_attachment() {
         use std::io::Read;
         let gz = gzip(b"{\"a\":1}").unwrap();
@@ -363,6 +467,8 @@ mod tests {
         .unwrap();
         assert!(msg.contains("Content-Type: multipart/report; report-type=\"tlsrpt\""));
         assert!(msg.contains("Content-Type: application/tlsrpt+gzip"));
+        assert!(msg.contains("\r\nMessage-ID: <") && msg.contains("@mail.test>\r\n"));
+        assert!(msg.contains("\r\nDate: "));
         assert!(
             msg.contains(
                 "Subject: Report Domain: example.com Submitter: mail.test Report-ID: <rid>"
@@ -377,17 +483,18 @@ mod tests {
         let db = td.path().join("t.db");
         crate::db::init_db(&db).unwrap();
         let domain = "flush-test.example";
-        record_success(domain, "sts", "mx.flush-test.example");
-        record_success(domain, "sts", "mx.flush-test.example.");
+        record_success(domain, "sts", "mode: testing", "mx.flush-test.example");
+        record_success(domain, "sts", "mode: testing", "mx.flush-test.example.");
         record_failure(
             domain,
             "sts",
+            "",
             "mx.flush-test.example",
             "certificate has expired",
         );
         assert!(flush(&db).unwrap() >= 2);
         // Second flush has nothing for these counters.
-        record_success(domain, "sts", "mx.flush-test.example");
+        record_success(domain, "sts", "", "mx.flush-test.example");
         flush(&db).unwrap();
 
         let rows = crate::db::tlsrpt_rows(&db, &today(), domain).unwrap();
@@ -396,6 +503,7 @@ mod tests {
             ok.count, 3,
             "upsert adds across flushes; trailing dot is normalized"
         );
+        assert_eq!(ok.policy, "mode: testing");
         let bad = rows
             .iter()
             .find(|r| r.result == "certificate-expired")

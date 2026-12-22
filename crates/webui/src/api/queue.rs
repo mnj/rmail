@@ -48,14 +48,19 @@ pub(super) async fn listing(
     Query(params): Query<Listing>,
 ) -> Response {
     let root = state.mail_root.clone();
+    let config_path = state.config_path.clone();
     outcome(
         blocking(move || {
+            let policy = config_path
+                .and_then(|path| rmail_common::config::Config::load(path).ok())
+                .map(|config| config.outbound);
             spool::list(
                 &root,
                 Spool::parse(&params.spool)?,
                 &params.filter(),
                 params.before.as_deref(),
                 params.limit.unwrap_or(DEFAULT_PAGE),
+                policy.as_ref(),
             )
         })
         .await,
