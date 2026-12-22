@@ -213,6 +213,63 @@ pub(crate) fn parse_command(command: &str) -> Command<'_> {
     }
 }
 
+/// What the log and the tracking history say about a command line. A client
+/// may misspell AUTH, or send a password as a line of its own after AUTH was
+/// refused, so only commands that carry no secret are recorded as they came.
+/// AUTH arguments and BURL URLs (bearer credentials for a message) are left
+/// out.
+pub(crate) fn logged_command(command: &Command<'_>, raw: &str) -> String {
+    let name = match command {
+        Command::Helo(_)
+        | Command::Ehlo(_)
+        | Command::Lhlo(_)
+        | Command::Mail(_)
+        | Command::Rcpt(_)
+        | Command::Bdat(_)
+        | Command::Etrn(_) => raw,
+        Command::Auth(args) => {
+            let mechanism = args.split_ascii_whitespace().next().unwrap_or("");
+            return format!("AUTH {}", logged_mechanism(mechanism));
+        }
+        Command::Burl(args) => match parse_burl_args(args) {
+            Some(burl) if burl.last => "BURL [REDACTED] LAST",
+            _ => "BURL [REDACTED]",
+        },
+        Command::Data => "DATA",
+        Command::Rset => "RSET",
+        Command::Noop => "NOOP",
+        Command::Quit => "QUIT",
+        Command::StartTls => "STARTTLS",
+        Command::Vrfy => "VRFY",
+        Command::Expn => "EXPN",
+        Command::Help => "HELP",
+        Command::Unknown => return format!("unknown [{} bytes]", raw.len()),
+        Command::BadSyntax => return format!("invalid [{} bytes]", raw.len()),
+    };
+    name.to_string()
+}
+
+/// The mechanism an AUTH command names, if it is one: a client may leave it
+/// out and send the credentials in its place.
+pub(crate) fn logged_mechanism(mechanism: &str) -> &'static str {
+    SMTP_SASL_MECHANISMS
+        .iter()
+        .chain(&[crate::authenticate::WEBMAIL_MECHANISM])
+        .find(|known| known.eq_ignore_ascii_case(mechanism))
+        .copied()
+        .unwrap_or("[unknown mechanism]")
+}
+
+/// A reply as the tracking history records it. Those of an AUTH exchange
+/// carry its challenges and proofs.
+pub(crate) fn logged_reply(line: &str) -> &str {
+    match line.get(..3) {
+        Some("334") => "334 [REDACTED]",
+        Some("235") => "235 2.7.0",
+        _ => line,
+    }
+}
+
 /// What an ETRN names (RFC 1985 section 5.3).
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum EtrnArgs {
@@ -692,6 +749,38 @@ pub(crate) fn parse_rcpt_to_args(args: &str, smtp_utf8: bool) -> Result<RcptToAr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn passwords_are_never_logged() {
+        for line in [
+            "AUTH PLAIN aHVudGVyMg==",
+            "AUTH aHVudGVyMg==",
+            "auth\taHVudGVyMg== PLAIN",
+            "AUTHPLAIN aHVudGVyMg==",
+            "aHVudGVyMg==",
+            " aHVudGVyMg==",
+            "DATA aHVudGVyMg==",
+            "NOOP aHVudGVyMg==",
+            "HELP aHVudGVyMg==",
+            "VRFY aHVudGVyMg==",
+            "BURL aHVudGVyMg==",
+        ] {
+            let logged = logged_command(&parse_command(line), line);
+            assert!(!logged.contains("aHVudGVyMg"), "{line}: {logged}");
+        }
+        for (line, expected) in [
+            ("auth plain AHUAcA==", "AUTH PLAIN"),
+            ("MAIL FROM:<a@example.test>", "MAIL FROM:<a@example.test>"),
+            ("EHLO client.example", "EHLO client.example"),
+            ("quit", "QUIT"),
+            ("password", "unknown [8 bytes]"),
+        ] {
+            assert_eq!(logged_command(&parse_command(line), line), expected);
+        }
+        assert_eq!(logged_reply("334 cj1hYmM="), "334 [REDACTED]");
+        assert_eq!(logged_reply("235 2.7.0 dj1hYmM="), "235 2.7.0");
+        assert_eq!(logged_reply("250 2.0.0 OK"), "250 2.0.0 OK");
+    }
 
     #[test]
     fn parses_lmtp_greeting_case_insensitively() {

@@ -324,7 +324,8 @@ async fn run_session(
             args: request.raw_args(),
             command: &request.command,
         };
-        imap_log!("info", "command_received", { "peer": session.peer_label(), "encrypted": session.encrypted, "tag": call.tag, "command": call.name, "args": logged_command_args(&call.name, call.args), "authenticated": session.state.authenticated_mailbox.is_some(), "selected": session.state.selected_mailbox.is_some() });
+        let logged = logged_command(&request, session.state.authenticated_mailbox.is_some());
+        imap_log!("info", "command_received", { "peer": session.peer_label(), "encrypted": session.encrypted, "tag": logged.tag, "command": logged.name, "args": logged.args, "authenticated": session.state.authenticated_mailbox.is_some(), "selected": session.state.selected_mailbox.is_some() });
         let spec = commands::command_spec(call.command);
         if let Some(reason) = commands::preflight(
             spec,
@@ -729,7 +730,8 @@ impl Session {
             Command::Idle => self.idle(reader, call).await,
             Command::StartTls => unreachable!("STARTTLS is handled by the read loop"),
             Command::Unknown { .. } => {
-                log_unsupported_imap(self.peer, &self.selected, call.tag, &call.name, call.args);
+                // What it was is in `command_received`, as far as it may be logged.
+                imap_log!("warn", "unsupported_command", { "peer": self.peer_label(), "selected_mailbox": mailbox::selected_mailbox_for_log(&self.selected) });
                 self.send(reader, commands::basic::unknown(call.tag).encode())
                     .await
             }
@@ -789,25 +791,70 @@ fn streams_own_literals(line: &[u8]) -> bool {
     }
 }
 
-pub(crate) fn logged_command_args<'a>(command: &str, args: &'a str) -> &'a str {
-    if matches!(
-        command.to_ascii_uppercase().as_str(),
-        "AUTHENTICATE" | "LOGIN" | "URLFETCH"
-    ) {
-        "[REDACTED]"
-    } else {
-        args
+const NOT_LOGGED: &str = "[not logged]";
+
+/// What the log says about a command line.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct LoggedCommand {
+    pub(crate) tag: String,
+    pub(crate) name: String,
+    pub(crate) args: String,
+}
+
+/// Leave out of the log whatever could be a password. That is not only what
+/// follows LOGIN: a client may misspell the command, forget the tag, or go on
+/// with the next line after a refused literal, and then any word of the line
+/// can be one.
+pub(crate) fn logged_command(
+    request: &parser::RequestLine<'_>,
+    authenticated: bool,
+) -> LoggedCommand {
+    use parser::Command;
+    let name = request.command_name();
+    let args = request.raw_args();
+    let known = !matches!(request.command, Command::Unknown { .. });
+    let args_known = !matches!(
+        request.command,
+        Command::Unknown { .. }
+            | Command::Uid {
+                command: parser::UidCommand::Unknown(_)
+            }
+    ) && !request.command.requires_empty_arguments();
+    let secret = matches!(
+        request.command,
+        Command::Login | Command::Authenticate | Command::UrlFetch
+    );
+    LoggedCommand {
+        // The words of an unknown command may be anything, and before the
+        // client has signed in a password is likely.
+        tag: if known {
+            response::logged_tag(request.tag).to_string()
+        } else {
+            NOT_LOGGED.to_string()
+        },
+        name: if known || (authenticated && is_plain_word(name)) {
+            name.to_string()
+        } else {
+            NOT_LOGGED.to_string()
+        },
+        args: if args.is_empty() {
+            String::new()
+        } else if !args_known {
+            format!("[{} bytes]", args.len())
+        } else if secret || !authenticated {
+            NOT_LOGGED.to_string()
+        } else {
+            args.to_string()
+        },
     }
 }
 
-fn log_unsupported_imap(
-    peer: Option<SocketAddr>,
-    selected: &Option<SelectedMailbox>,
-    tag: &str,
-    command: &str,
-    raw_args: &str,
-) {
-    imap_log!("warn", "unsupported_command", { "peer": peer.map(|address| address.to_string()), "selected_mailbox": mailbox::selected_mailbox_for_log(selected), "tag": tag, "command": command, "raw_args": raw_args });
+/// Like the name of a command: a short word of letters and hyphens.
+fn is_plain_word(word: &str) -> bool {
+    (1..=20).contains(&word.len())
+        && word
+            .bytes()
+            .all(|byte| byte.is_ascii_alphabetic() || byte == b'-')
 }
 
 /// Send untagged updates (EXISTS, EXPUNGE, FETCH FLAGS) for changes made by

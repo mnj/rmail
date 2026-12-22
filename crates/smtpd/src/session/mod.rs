@@ -493,20 +493,9 @@ impl Session {
         true
     }
 
-    /// Emit tracking and log events for a command. AUTH arguments and BURL
-    /// URLs carry credentials, so only the mechanism or `LAST` is recorded.
+    /// Emit tracking and log events for a command.
     fn record_command(&mut self, command: &SmtpCommand<'_>, raw: &str) {
-        let logged = match command {
-            SmtpCommand::Auth(args) => {
-                format!("AUTH {}", args.split_whitespace().next().unwrap_or(""))
-            }
-            // A URLAUTH URL is a bearer credential for the message.
-            SmtpCommand::Burl(args) => match protocol::parse_burl_args(args) {
-                Some(burl) if burl.last => "BURL [REDACTED] LAST".to_string(),
-                _ => "BURL [REDACTED]".to_string(),
-            },
-            _ => raw.to_string(),
-        };
+        let logged = protocol::logged_command(command, raw);
         if matches!(command, SmtpCommand::Mail(_)) {
             self.message_id = Some(new_tracking_id("message"));
             self.trace.set_message_id(self.message_id.clone());
@@ -765,7 +754,7 @@ impl Session {
         };
         let mechanism = parsed.mechanism.to_ascii_uppercase();
         let initial = parsed.initial_response;
-        session_log!(self, "info", "authentication_attempted", { "encrypted": self.encrypted, "mechanism": mechanism });
+        session_log!(self, "info", "authentication_attempted", { "encrypted": self.encrypted, "mechanism": protocol::logged_mechanism(&mechanism) });
         // Webmail on this host: not advertised, loopback submission only.
         if mechanism == authenticate::WEBMAIL_MECHANISM {
             let loopback = self.peer.is_some_and(|peer| peer.ip().is_loopback());

@@ -45,7 +45,7 @@ pub(crate) async fn handle(
 
     rmail_common::structured_log!(
         "info", "imapd", "login_attempted",
-        { "peer": peer.map(|address| address.to_string()), "user": user, "credential_bytes": password.len() }
+        { "peer": peer.map(|address| address.to_string()), "user": user }
     );
     match auth::verify_password(db_path, &user, &password).await {
         PasswordAuthResult::Success(mailbox) => {

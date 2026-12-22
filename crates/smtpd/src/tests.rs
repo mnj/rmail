@@ -367,6 +367,25 @@ async fn submission_requires_tls_authentication_and_sender_ownership() {
 /// Mail for anywhere but a local mailbox, alias or catchall is refused unless
 /// the client authenticated. Source routes and the percent hack name no other
 /// destination, and TLS alone grants nothing.
+/// A client that goes on after AUTH was refused sends the user name and the
+/// password as commands.
+#[tokio::test]
+async fn credentials_sent_as_commands_are_not_recorded() {
+    let lines = "EHLO c\r\nAUTH LOGIN\r\nTm90UmVjb3JkZWRVc2Vy\r\nTm90UmVjb3JkZWRQYXNz\r\n\
+                 AUTH Tm90UmVjb3JkZWRQYXNz\r\nTm90UmVjb3JkZWRQYXNz now\r\nQUIT\r\n";
+    let (responses, _td) = run_session(lines.as_bytes().to_vec(), 8192).await;
+    assert!(responses.iter().any(|line| line.starts_with("538")));
+    let events = TRACKING_TEST_EVENTS.lock().unwrap();
+    let recorded = |text: &str| {
+        let text = text.to_ascii_lowercase();
+        events
+            .iter()
+            .any(|event| format!("{event:?}").to_ascii_lowercase().contains(&text))
+    };
+    assert!(recorded("unknown [20 bytes]"));
+    assert!(!recorded("Tm90UmVjb3JkZWR"));
+}
+
 #[tokio::test]
 async fn unauthenticated_clients_cannot_relay() {
     let input = b"EHLO localhost\r\nMAIL FROM:<sender@remote.test>\r\nRCPT TO:<victim@elsewhere.test>\r\nRCPT TO:<@example.test:victim@elsewhere.test>\r\nRCPT TO:<victim%elsewhere.test@example.test>\r\nDATA\r\nQUIT\r\n";

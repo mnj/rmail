@@ -55,9 +55,7 @@ use {
     base64::engine::general_purpose::STANDARD as BASE64_ENGINE,
     listener::{CONNECTION_ATTEMPTS, accept_connection_from},
     mailbox::selected_mailbox_for_log,
-    session::{
-        logged_command_args, process_stream, process_stream_inner, process_stream_with_policy,
-    },
+    session::{logged_command, process_stream, process_stream_inner, process_stream_with_policy},
 };
 #[cfg(test)]
 fn parse_scram_attr<'a>(message: &'a str, key: &str) -> Option<&'a str> {

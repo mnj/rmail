@@ -192,16 +192,46 @@ fn sanitize_code(value: &str) -> String {
         .collect()
 }
 
+/// The tag as it may be logged: one that is long or has unusual characters
+/// can be something else that ended up at the start of the line.
+pub(crate) fn logged_tag(tag: &str) -> &str {
+    let usual = tag.len() <= 16
+        && tag
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b".-_".contains(&byte));
+    if usual { tag } else { "[not logged]" }
+}
+
+/// The status of a response and the first word of its code, such as `NO` and
+/// `AUTHENTICATIONFAILED`. The rest repeats what the client sent or what the
+/// mailbox holds, and is not logged.
+pub(crate) fn logged_outcome(response: &str) -> (Option<&'static str>, Option<&str>) {
+    let line = response.trim_end().lines().last().unwrap_or("");
+    let mut words = line.splitn(3, ' ').skip(1);
+    let status = words.next().and_then(|word| {
+        ["OK", "NO", "BAD", "BYE"]
+            .into_iter()
+            .find(|status| *status == word)
+    });
+    let code = words
+        .next()
+        .filter(|_| status.is_some())
+        .and_then(|text| text.strip_prefix('['))
+        .and_then(|text| text.split([' ', ']']).next());
+    (status, code)
+}
+
 pub(crate) fn log_imap_response(peer: Option<SocketAddr>, tag: &str, cmd: &str, response: &str) {
-    let escaped = response.replace("\r", "\\r").replace("\n", "\\n");
+    let (status, code) = logged_outcome(response);
     rmail_common::structured_log!(
         "info", "imapd", "response_sent",
         {
             "peer": peer.map(|address| address.to_string()),
-            "tag": tag,
+            "tag": logged_tag(tag),
             "command": cmd,
             "bytes": response.len(),
-            "data": escaped
+            "status": status,
+            "code": code
         }
     );
 }
