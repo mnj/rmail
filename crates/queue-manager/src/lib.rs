@@ -659,6 +659,55 @@ fn file_age(path: &Path) -> Option<i64> {
     )
 }
 
+/// Delete delivered messages from the `sent` spool once they were delivered
+/// `older_than_secs` ago. Returns the number of messages deleted.
+pub fn remove_old_sent(maildrop_dir: &Path, older_than_secs: i64) -> Result<usize> {
+    /// A sidecar without a message may be a move into `sent` in progress.
+    const ORPHAN_SECS: i64 = 3600;
+    let sent_dir = maildrop_dir
+        .parent()
+        .unwrap_or_else(|| Path::new("./outbound"))
+        .join("sent");
+    let entries = match fs::read_dir(&sent_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error).with_context(|| format!("reading {sent_dir:?}")),
+    };
+    let expired = |eml: &Path| {
+        eml.is_file() && seconds_since_last_attempt(eml).is_some_and(|age| age >= older_than_secs)
+    };
+    let orphaned = |sidecar: &Path| {
+        !sidecar.with_extension("").exists()
+            && file_age(sidecar).is_some_and(|age| age >= older_than_secs.max(ORPHAN_SECS))
+    };
+    let mut removed = 0;
+    for path in entries.filter_map(|entry| entry.ok().map(|entry| entry.path())) {
+        let name = path.file_name().and_then(|name| name.to_str());
+        if name.is_some_and(|name| name.ends_with(".eml")) {
+            if !expired(&path) {
+                continue;
+            }
+            let _lock = lock_spool(maildrop_dir)?;
+            if !expired(&path) {
+                continue; // deleted or sent again since it was looked at
+            }
+            // The message goes first: a sidecar left behind by a crash is
+            // recognized below, a message without one would look unsent.
+            fs::remove_file(&path).with_context(|| format!("deleting {path:?}"))?;
+            removed += 1;
+            if let Some(sidecar) = find_json_for_eml(&path) {
+                let _ = fs::remove_file(sidecar);
+            }
+        } else if name.is_some_and(|name| name.ends_with(".eml.json")) && orphaned(&path) {
+            let _lock = lock_spool(maildrop_dir)?;
+            if orphaned(&path) {
+                let _ = fs::remove_file(&path);
+            }
+        }
+    }
+    Ok(removed)
+}
+
 /// Move messages that failed longer than `older_than_secs` ago to the
 /// dead-letter directory. Returns number moved.
 ///
@@ -874,6 +923,86 @@ mod tests {
             .to_string();
         assert_ne!(first_domain, second_domain);
         Ok(())
+    }
+
+    #[test]
+    fn delivered_messages_are_deleted_by_when_they_were_sent() -> Result<()> {
+        let td = tempdir()?;
+        let outbound = td.path().join("outbound");
+        let sent = outbound.join("sent");
+        let failed = outbound.join("failed");
+        fs::create_dir_all(&sent)?;
+        fs::create_dir_all(&failed)?;
+        let day = std::time::Duration::from_secs(86_400);
+        let put = |path: &Path, days: u32| -> Result<()> {
+            fs::write(path, "x")?;
+            fs::File::options()
+                .write(true)
+                .open(path)?
+                .set_modified(SystemTime::now() - day * days)?;
+            Ok(())
+        };
+        // Queued five days ago but only delivered today.
+        put(&sent.join("late.eml"), 5)?;
+        put(&sent.join("late.eml.json"), 0)?;
+        put(&sent.join("old.eml"), 5)?;
+        put(&sent.join("old.eml.json"), 4)?;
+        put(&sent.join("bare.eml"), 4)?;
+        put(&sent.join("orphan.eml.json"), 4)?;
+        put(&sent.join("moving.eml.json"), 0)?;
+        put(&sent.join("notes.txt"), 9)?;
+        put(&failed.join("failed.eml"), 9)?;
+
+        let maildrop = outbound.join("maildrop");
+        assert_eq!(remove_old_sent(&maildrop, 3 * 86_400)?, 2);
+        let mut left = fs::read_dir(&sent)?
+            .map(|entry| Ok(entry?.file_name().into_string().unwrap()))
+            .collect::<Result<Vec<_>>>()?;
+        left.sort();
+        assert_eq!(
+            left,
+            ["late.eml", "late.eml.json", "moving.eml.json", "notes.txt"]
+        );
+        assert!(failed.join("failed.eml").exists());
+
+        // Zero days keeps nothing, but still not a move in progress.
+        assert_eq!(remove_old_sent(&maildrop, 0)?, 1);
+        assert!(!sent.join("late.eml.json").exists());
+        assert!(sent.join("moving.eml.json").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn sent_cleanup_waits_for_an_admin_action_and_looks_again() {
+        let td = tempdir().unwrap();
+        let maildrop = td.path().join("outbound/maildrop");
+        let sent = td.path().join("outbound/sent");
+        fs::create_dir_all(&sent).unwrap();
+        let eml = sent.join("1.eml");
+        let sidecar = rmail_common::outbound::control_path_for_eml(&eml);
+        fs::write(&eml, "x").unwrap();
+        fs::write(&sidecar, "{}").unwrap();
+        let set_age = |days: u64| {
+            fs::File::options()
+                .write(true)
+                .open(&sidecar)
+                .unwrap()
+                .set_modified(SystemTime::now() - std::time::Duration::from_secs(days * 86_400))
+                .unwrap();
+        };
+        set_age(4);
+        let lock = lock_spool(&maildrop).unwrap();
+        let cleanup = {
+            let maildrop = maildrop.clone();
+            std::thread::spawn(move || remove_old_sent(&maildrop, 3 * 86_400).unwrap())
+        };
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(eml.exists());
+        // The message was sent again meanwhile and has a fresh record.
+        set_age(0);
+        drop(lock);
+        assert_eq!(cleanup.join().unwrap(), 0);
+        assert!(eml.exists());
     }
 
     #[test]

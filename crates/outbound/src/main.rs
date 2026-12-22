@@ -395,7 +395,19 @@ async fn main() -> anyhow::Result<()> {
         if now >= next_dead_letter_cleanup {
             let md = maildrop_dir.clone();
             let secs = dead_letter_secs;
+            let sent_secs = queue_policy.sent_retention_seconds();
             tokio::task::spawn_blocking(move || {
+                match rmail_queue_manager::remove_old_sent(&md, sent_secs) {
+                    Ok(0) => {}
+                    Ok(removed) => rmail_common::structured_log!(
+                        "info", "outbound", "sent_cleanup",
+                        { "messages_removed": removed }
+                    ),
+                    Err(error) => rmail_common::structured_log!(
+                        "error", "outbound", "sent_cleanup_failed",
+                        { "error": format!("{error:#}") }
+                    ),
+                }
                 match rmail_queue_manager::dead_letter_cleanup(&md, secs) {
                     Ok(moved) => rmail_common::structured_log!(
                         "info", "outbound", "dead_letter_cleanup",

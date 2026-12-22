@@ -135,7 +135,7 @@ pub const GROUPS: &[SettingGroup] = &[
     SettingGroup {
         id: "outbound",
         label: "Outbound queue",
-        description: "How long undelivered mail is retried.",
+        description: "How long undelivered mail is retried, and how long delivered mail is kept.",
     },
     SettingGroup {
         id: "policy",
@@ -865,6 +865,14 @@ pub const SETTINGS: &[SettingSpec] = &[
         "Delay notice after (hours)",
         "When a sender is told that a message is still waiting. Zero sends no notice.",
         int(0, 720),
+        OUTBOUND,
+    ),
+    spec(
+        "outbound.sent_retention_days",
+        "outbound",
+        "Keep delivered mail (days)",
+        "Delivered messages stay on disk this long, so they can be inspected or sent again from the queue page. Zero keeps none.",
+        int(0, 365),
         OUTBOUND,
     ),
     spec(
@@ -2642,6 +2650,7 @@ mod tests {
             ("outbound.message_lifetime_hours", 0),
             ("outbound.message_lifetime_hours", 721),
             ("outbound.max_retry_interval_minutes", 1),
+            ("outbound.sent_retention_days", -1),
             // Shorter than the default retry interval of two hours.
             ("outbound.message_lifetime_hours", 2),
         ] {

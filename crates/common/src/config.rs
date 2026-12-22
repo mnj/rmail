@@ -243,7 +243,7 @@ pub struct Config {
     pub global: Global,
     #[serde(default)]
     pub security: SecurityConfig,
-    /// How long outbound mail is retried.
+    /// How long outbound mail is retried and delivered copies are kept.
     #[serde(default)]
     pub outbound: OutboundConfig,
     /// Local-model mail organization (the `rmail_classifier` daemon).
@@ -1106,7 +1106,8 @@ fn default_classifier_min_examples() -> u32 {
     5
 }
 
-/// The outbound queue: how long undelivered mail is retried, and how often.
+/// The outbound queue: how long undelivered mail is retried, how often, and
+/// how long a copy of delivered mail is kept.
 #[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq)]
 pub struct OutboundConfig {
     /// Hours a message is retried before it is returned to its sender.
@@ -1124,6 +1125,10 @@ pub struct OutboundConfig {
     /// sends no such notice.
     #[serde(default = "default_outbound_delay_notice_hours")]
     pub delay_notice_hours: u32,
+    /// Days a delivered message is kept in `outbound/sent`; zero removes it
+    /// at the next cleanup.
+    #[serde(default = "default_outbound_sent_retention_days")]
+    pub sent_retention_days: u32,
 }
 
 fn default_outbound_message_lifetime_hours() -> u32 {
@@ -1138,6 +1143,9 @@ fn default_outbound_max_retry_interval_minutes() -> u32 {
 fn default_outbound_delay_notice_hours() -> u32 {
     4
 }
+fn default_outbound_sent_retention_days() -> u32 {
+    3
+}
 
 impl Default for OutboundConfig {
     fn default() -> Self {
@@ -1146,6 +1154,7 @@ impl Default for OutboundConfig {
             bounce_lifetime_hours: default_outbound_bounce_lifetime_hours(),
             max_retry_interval_minutes: default_outbound_max_retry_interval_minutes(),
             delay_notice_hours: default_outbound_delay_notice_hours(),
+            sent_retention_days: default_outbound_sent_retention_days(),
         }
     }
 }
@@ -1169,6 +1178,10 @@ impl OutboundConfig {
     /// Age at which the sender hears about a delay, if at all.
     pub fn delay_notice_seconds(&self) -> Option<i64> {
         (self.delay_notice_hours > 0).then(|| i64::from(self.delay_notice_hours) * 3600)
+    }
+
+    pub fn sent_retention_seconds(&self) -> i64 {
+        i64::from(self.sent_retention_days) * 86_400
     }
 }
 
