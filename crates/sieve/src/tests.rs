@@ -1386,3 +1386,69 @@ fn date_and_index_refuse_bad_arguments() {
         ));
     }
 }
+
+fn reject(reason: &str, extended: bool) -> Action {
+    Action::Reject {
+        reason: reason.into(),
+        extended,
+    }
+}
+
+/// The examples of RFC 5429 sections 2.1 and 2.2.
+#[test]
+fn reject_and_ereject() {
+    assert_eq!(
+        run(
+            "require [\"ereject\"]; if address \"from\" \"alice@example.org\" { ereject text:\r\nAlice, please stop sending me\r\nletter bombs.\r\n.\r\n; }"
+        ),
+        vec![reject(
+            "Alice, please stop sending me\r\nletter bombs.\r\n",
+            true
+        )]
+    );
+    assert_eq!(
+        run(
+            "require [\"reject\", \"variables\"]; if header :matches \"x-spam-score\" \"*\" { reject \"Score ${1}\"; }"
+        ),
+        vec![reject("Score 7", false)]
+    );
+    // Discarding says nothing the refusal does not.
+    for script in ["discard; reject \"no\";", "reject \"no\"; discard;"] {
+        assert_eq!(
+            run(&format!("require \"reject\"; {script}")),
+            vec![reject("no", false)]
+        );
+    }
+    assert!(err("reject \"no\";").contains("\"reject\""));
+    assert!(err("require \"reject\"; ereject \"no\";").contains("\"ereject\""));
+    assert!(err("require \"reject\"; reject;").contains("needs 1"));
+}
+
+/// RFC 5429 section 2.3: a message is refused or delivered, not both. An
+/// error keeps it.
+#[test]
+fn reject_excludes_other_actions() {
+    for other in [
+        "keep;",
+        "fileinto \"A\";",
+        "fileinto :copy \"A\";",
+        "redirect \"a@x.test\";",
+        "redirect :copy \"a@x.test\";",
+        "vacation \"away\";",
+        "ereject \"no\";",
+        "reject \"no\";",
+    ] {
+        for script in [
+            format!("{other} reject \"no\";"),
+            format!("reject \"no\"; {other}"),
+        ] {
+            let script = format!(
+                "require [\"reject\", \"ereject\", \"fileinto\", \"copy\", \"vacation\"]; {script}"
+            );
+            let result = Script::parse(&script)
+                .unwrap()
+                .run(&Message::new(MSG, "a@b.test", "c@d.test"));
+            assert!(matches!(result, Err(Error::Runtime(_))), "{script}");
+        }
+    }
+}

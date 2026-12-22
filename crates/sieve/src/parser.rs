@@ -25,6 +25,8 @@ pub const SUPPORTED_EXTENSIONS: &[&str] = &[
     "subaddress",
     "date",
     "index",
+    "reject",
+    "ereject",
     "comparator-i;ascii-casemap",
     "comparator-i;octet",
     "comparator-i;ascii-numeric",
@@ -837,6 +839,15 @@ impl Compiler {
                 Ok(Cmd::Redirect {
                     address,
                     copy: has_tag("copy"),
+                })
+            }
+            "reject" | "ereject" => {
+                self.need(&node.name, line)?;
+                only_tags(&[])?;
+                positional(1)?;
+                Ok(Cmd::Reject {
+                    reason: self.text(&parsed.pos[0], line, "reason")?,
+                    extended: node.name == "ereject",
                 })
             }
             "setflag" | "addflag" | "removeflag" => {

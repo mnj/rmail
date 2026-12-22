@@ -14,18 +14,23 @@ use rmail_common::mail_auth::{AuthenticationResults, AuthenticationScope};
 use rmail_common::{db, imap_state, metrics, relay_form, trace_headers};
 
 use super::filter::{self, Filter};
+use super::refusal::Refusal;
 use super::{RecipientGroup, Session, session_log};
 use crate::SmtpService;
 use crate::dsn::{FailedRecipient, queue_failure_notification, queue_local_success_notification};
 
 const DELIVERED: &str = "250 2.1.5 Delivered";
-const TEMPORARY_FAILURE: &str = "451 4.3.0 Temporary delivery failure";
+pub(super) const TEMPORARY_FAILURE: &str = "451 4.3.0 Temporary delivery failure";
 pub(super) const OVER_QUOTA: &str = "452 4.2.2 Mailbox storage limit exceeded";
+/// The recipient's own script refused the message; [`Refusal`] has its words.
+pub(super) const REFUSED: &str = "550 5.7.1 The recipient refuses this message";
 const MAIL_LOOP: &str = "554 5.4.6 Mail loop: this message was already forwarded for the recipient";
 
 /// What became of the message, per delivery target.
 pub(super) struct DeliveryReport {
     status: HashMap<String, &'static str>,
+    /// Recipients whose Sieve script refused the message.
+    pub refusals: Vec<Refusal>,
 }
 
 impl DeliveryReport {
@@ -35,6 +40,7 @@ impl DeliveryReport {
                 .iter()
                 .map(|target| (target.clone(), TEMPORARY_FAILURE))
                 .collect(),
+            refusals: Vec::new(),
         }
     }
 
@@ -45,7 +51,7 @@ impl DeliveryReport {
     /// A target the message already reached stays delivered: a script may
     /// file two copies, and reporting the second one's failure would make
     /// the client send the message again.
-    fn failed(&mut self, target: &str, status: &'static str) {
+    pub(super) fn failed(&mut self, target: &str, status: &'static str) {
         if !self.reached(target) {
             self.status.insert(target.to_string(), status);
         }
@@ -61,20 +67,22 @@ impl DeliveryReport {
 
     /// The status of the address a client gave: that of its first target
     /// the message did not reach. A forward that leads back here is no
-    /// failure when another target of the same address got the message.
+    /// failure when another target of the same address got the message, and
+    /// a refusal does not hide a failure.
     pub(super) fn group_status(&self, group: &RecipientGroup) -> &'static str {
         let reached = group.targets.iter().any(|target| self.reached(target));
-        group
-            .targets
-            .iter()
-            .map(|target| {
-                self.status
-                    .get(target)
-                    .copied()
-                    .unwrap_or(TEMPORARY_FAILURE)
+        let mut statuses = group.targets.iter().map(|target| {
+            self.status
+                .get(target)
+                .copied()
+                .unwrap_or(TEMPORARY_FAILURE)
+        });
+        let refused = statuses.clone().any(|status| status == REFUSED);
+        statuses
+            .find(|status| {
+                ![DELIVERED, REFUSED].contains(status) && !(reached && *status == MAIL_LOOP)
             })
-            .find(|status| *status != DELIVERED && !(reached && *status == MAIL_LOOP))
-            .unwrap_or(DELIVERED)
+            .unwrap_or(if refused { REFUSED } else { DELIVERED })
     }
 
     /// The message reached some of the targets behind an address, not all.
@@ -86,7 +94,7 @@ impl DeliveryReport {
     /// The reply when the message reached nobody: temporary while any target
     /// might still be reached.
     pub(super) fn refusal(&self) -> &'static str {
-        [OVER_QUOTA, TEMPORARY_FAILURE]
+        [OVER_QUOTA, TEMPORARY_FAILURE, REFUSED]
             .into_iter()
             .find(|status| self.status.values().any(|found| found == status))
             .unwrap_or(MAIL_LOOP)
@@ -191,6 +199,8 @@ impl Session {
                 report.delivered(rcpt);
             }
         }
+        self.settle_refusals(&mail_root, data, &stored, &mut report)
+            .await;
         if report.any_accepted() {
             self.journal(&mail_root, data, &report).await;
         }
@@ -270,6 +280,10 @@ impl Session {
             .iter()
             .filter_map(|group| {
                 let status = report.group_status(group);
+                // The sender was told when the refusal was settled.
+                if status == REFUSED {
+                    return None;
+                }
                 // A loop is for the administrator to end. The log has it; a
                 // stranger who writes to the address did nothing wrong.
                 if status == MAIL_LOOP && self.authenticated_user.is_none() {
@@ -436,7 +450,7 @@ impl Session {
         }
     }
 
-    async fn local_mailbox(&self, rcpt: &str) -> Option<rmail_common::db::Mailbox> {
+    pub(super) async fn local_mailbox(&self, rcpt: &str) -> Option<rmail_common::db::Mailbox> {
         let db_path = self.db_path.clone()?;
         let rcpt = rcpt.to_string();
         tokio::task::spawn_blocking(move || rmail_common::db::get_mailbox(&db_path, &rcpt))
@@ -593,7 +607,7 @@ impl Session {
 
     /// Record the outcome of one local store in the delivery report, metrics
     /// and log. Returns true when the message was stored.
-    async fn finish_local(
+    pub(super) async fn finish_local(
         &self,
         mail_root: &Path,
         rcpt: &str,
@@ -830,6 +844,18 @@ impl Session {
                         undone = true;
                     }
                 }
+                Action::Reject { reason, extended } => {
+                    session_log!(self, "info", "sieve_rejected", { "message_id": self.message_id, "rcpt": rcpt });
+                    report.failed(rcpt, REFUSED);
+                    // One report for an account the client named twice.
+                    if !report.refusals.iter().any(|refusal| refusal.rcpt == rcpt) {
+                        report.refusals.push(Refusal {
+                            rcpt: rcpt.to_string(),
+                            reason,
+                            extended,
+                        });
+                    }
+                }
                 Action::Vacation(vacation) => {
                     self.sieve_vacation(mail_root, rcpt, &vacation, &message)
                         .await;
@@ -868,7 +894,7 @@ impl Session {
 
     /// Store the message in `folder`, off the async workers: this syncs the
     /// file and the database, and may wait for another session's write.
-    async fn sieve_store(
+    pub(super) async fn sieve_store(
         &self,
         mail_root: &Path,
         domain: &str,

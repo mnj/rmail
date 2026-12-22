@@ -27,10 +27,23 @@ const MAX_EXPANSION: usize = 1 << 20;
 /// message should land in the inbox, including the implicit keep.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
-    Keep { flags: Vec<String> },
-    FileInto { folder: String, flags: Vec<String> },
-    Redirect { address: String },
+    Keep {
+        flags: Vec<String>,
+    },
+    FileInto {
+        folder: String,
+        flags: Vec<String>,
+    },
+    Redirect {
+        address: String,
+    },
     Discard,
+    /// Refuse the message, with a reason for the sender. Never together with
+    /// other actions. `extended` is `ereject` (RFC 5429 section 2).
+    Reject {
+        reason: String,
+        extended: bool,
+    },
     Vacation(Vacation),
 }
 
@@ -218,6 +231,14 @@ impl Run<'_, '_> {
         if self.actions.len() >= MAX_ACTIONS {
             return Err(Error::Limit("too many actions"));
         }
+        // A sender told the message was refused must not find it was read,
+        // forwarded or answered (RFC 5429 section 2.3).
+        let rejects = |action: &Action| matches!(action, Action::Reject { .. });
+        if self.actions.iter().any(rejects) || (rejects(&action) && !self.actions.is_empty()) {
+            return Err(Error::Runtime(
+                "the script refuses the message and does something else with it".to_string(),
+            ));
+        }
         self.actions.push(action);
         Ok(())
     }
@@ -273,8 +294,20 @@ impl Run<'_, '_> {
                     self.store(Action::Keep { flags })?;
                     self.implicit_keep = false;
                 }
+                Cmd::Reject { reason, extended } => {
+                    let reason = self.expand(reason)?;
+                    // Refusing it discards it too.
+                    self.actions.retain(|action| *action != Action::Discard);
+                    self.push(Action::Reject {
+                        reason,
+                        extended: *extended,
+                    })?;
+                    self.implicit_keep = false;
+                }
                 Cmd::Discard => {
-                    self.push(Action::Discard)?;
+                    if !matches!(self.actions.as_slice(), [Action::Reject { .. }]) {
+                        self.push(Action::Discard)?;
+                    }
                     self.implicit_keep = false;
                 }
                 Cmd::Stop => self.stopped = true,

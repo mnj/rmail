@@ -210,6 +210,11 @@ pub enum Cmd {
         address: Text,
         copy: bool,
     },
+    /// `reject`, or `ereject` when `extended`.
+    Reject {
+        reason: Text,
+        extended: bool,
+    },
     Set {
         name: String,
         value: Text,

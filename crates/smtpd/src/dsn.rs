@@ -218,7 +218,7 @@ pub(crate) fn queue_failure_notification(
     Ok(true)
 }
 
-fn dsn_header_value(value: &str) -> String {
+pub(crate) fn dsn_header_value(value: &str) -> String {
     value
         .chars()
         .map(|character| {
