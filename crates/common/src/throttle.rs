@@ -3,7 +3,10 @@
 //!
 //! **Per client.** Failures are counted inside a sliding window; reaching the
 //! limit locks the client out for a fixed period. IPv6 clients are grouped by
-//! their /64 prefix because a single host usually controls a whole /64.
+//! their /64 prefix because a single host usually controls a whole /64. An
+//! account that has signed in from an address is counted apart there: a phone
+//! that goes on trying one user's old password does not lock out the others
+//! in the same office, nor the other way round.
 //!
 //! **Per account.** Guesses at one account from many addresses are slowed to
 //! one per interval once there have been too many. That must not lock the
@@ -111,10 +114,14 @@ struct AccountEntry {
     known: Vec<IpAddr>,
 }
 
+/// Whose failures are counted together: a client's, or those for one account
+/// (hashed) that has signed in from there before.
+type Lane = (IpAddr, Option<u64>);
+
 #[derive(Debug)]
 pub struct AuthThrottle {
     policy: ThrottlePolicy,
-    entries: Mutex<HashMap<IpAddr, Entry>>,
+    entries: Mutex<HashMap<Lane, Entry>>,
     accounts: Mutex<HashMap<u64, AccountEntry>>,
     /// Account names are kept hashed: what clients type is unbounded.
     hasher: RandomState,
@@ -150,7 +157,7 @@ impl AuthThrottle {
     pub async fn begin(&self, ip: Option<IpAddr>, account: &str) -> Result<Attempt<'_>, Duration> {
         let attempt = Attempt {
             throttle: self,
-            client: None,
+            lane: None,
             account: self.hasher.hash_one(account.to_ascii_lowercase()),
             counts_for_account: false,
         };
@@ -163,10 +170,12 @@ impl AuthThrottle {
             tokio::pin!(settled);
             // Listening before looking, so nothing is missed in between.
             settled.as_mut().enable();
-            match self.admit_at(client, Instant::now()) {
+            // Looked up each time: one waited for may have signed in.
+            let lane = self.lane(client, attempt.account);
+            match self.admit_at(lane, Instant::now()) {
                 Admission::Admitted => {
                     return Ok(Attempt {
-                        client: Some(client),
+                        lane: Some(lane),
                         ..attempt
                     });
                 }
@@ -186,14 +195,14 @@ impl AuthThrottle {
     }
 
     pub fn record_failure(&self, ip: IpAddr) {
-        self.record_failure_at(ip, None, Instant::now());
+        self.record_failure_at((client_key(ip), None), None, Instant::now());
     }
 
     /// Forgive the client's failures after a sign-in, within limits (see
     /// [`Attempt::succeed`] for a sign-in that names its account).
     pub fn reset(&self, ip: IpAddr) {
         let mut entries = self.lock();
-        let Some(entry) = entries.get_mut(&client_key(ip)) else {
+        let Some(entry) = entries.get_mut(&(client_key(ip), None)) else {
             return;
         };
         let failures = if entry.locked_until.is_some() {
@@ -213,7 +222,15 @@ impl AuthThrottle {
         self.lock().len()
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<IpAddr, Entry>> {
+    fn lane(&self, client: IpAddr, account: u64) -> Lane {
+        let known = self
+            .lock_accounts()
+            .get(&account)
+            .is_some_and(|entry| entry.known.contains(&client));
+        (client, known.then_some(account))
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<Lane, Entry>> {
         self.entries
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -226,13 +243,13 @@ impl AuthThrottle {
     }
 
     fn blocked_for_at(&self, ip: IpAddr, now: Instant) -> Option<Duration> {
-        self.lock().get(&client_key(ip))?.locked_for(now)
+        self.lock().get(&(client_key(ip), None))?.locked_for(now)
     }
 
-    fn admit_at(&self, client: IpAddr, now: Instant) -> Admission {
+    fn admit_at(&self, lane: Lane, now: Instant) -> Admission {
         let mut entries = self.lock();
         prune(&mut entries, &self.policy, now);
-        let entry = entries.entry(client).or_insert_with(|| Entry::new(now));
+        let entry = entries.entry(lane).or_insert_with(|| Entry::new(now));
         if let Some(left) = entry.locked_for(now) {
             return Admission::Locked(left);
         }
@@ -282,12 +299,10 @@ impl AuthThrottle {
         Ok(true)
     }
 
-    fn record_failure_at(&self, ip: IpAddr, account: Option<u64>, now: Instant) {
+    fn record_failure_at(&self, lane: Lane, account: Option<u64>, now: Instant) {
         let mut entries = self.lock();
         prune(&mut entries, &self.policy, now);
-        let entry = entries
-            .entry(client_key(ip))
-            .or_insert_with(|| Entry::new(now));
+        let entry = entries.entry(lane).or_insert_with(|| Entry::new(now));
         if entry.locked_for(now).is_some() {
             return;
         }
@@ -315,12 +330,16 @@ impl AuthThrottle {
 #[must_use = "report the outcome with succeed or fail"]
 pub struct Attempt<'a> {
     throttle: &'a AuthThrottle,
-    client: Option<IpAddr>,
+    lane: Option<Lane>,
     account: u64,
     counts_for_account: bool,
 }
 
 impl Attempt<'_> {
+    fn client(&self) -> Option<IpAddr> {
+        self.lane.map(|(client, _)| client)
+    }
+
     /// Apply the limit on guesses at one account; call it before checking a
     /// password someone may have chosen. `known_device` is for a client that
     /// proved it signed in to the account before.
@@ -328,7 +347,7 @@ impl Attempt<'_> {
         if !known_device && !self.counts_for_account {
             self.counts_for_account =
                 self.throttle
-                    .admit_to_account_at(self.account, self.client, Instant::now())?;
+                    .admit_to_account_at(self.account, self.client(), Instant::now())?;
         }
         Ok(())
     }
@@ -336,8 +355,9 @@ impl Attempt<'_> {
     /// Signed in: the client's failures for this account are forgotten, not
     /// those for others.
     pub fn succeed(self) {
-        let Some(client) = self.client else { return };
-        if let Some(entry) = self.throttle.lock().get_mut(&client)
+        let Some(lane) = self.lane else { return };
+        let (client, _) = lane;
+        if let Some(entry) = self.throttle.lock().get_mut(&lane)
             && let Some(at) = entry
                 .by_account
                 .iter()
@@ -367,9 +387,9 @@ impl Attempt<'_> {
     /// The credentials were wrong.
     pub fn fail(self) {
         let now = Instant::now();
-        if let Some(client) = self.client {
+        if let Some(lane) = self.lane {
             self.throttle
-                .record_failure_at(client, Some(self.account), now);
+                .record_failure_at(lane, Some(self.account), now);
         }
         if self.counts_for_account
             && let Some(entry) = self.throttle.lock_accounts().get_mut(&self.account)
@@ -384,8 +404,8 @@ impl Drop for Attempt<'_> {
     /// Runs after `succeed` and `fail` too: the reservation ends once the
     /// outcome is recorded, so there is no gap between them.
     fn drop(&mut self) {
-        if let Some(client) = self.client
-            && let Some(entry) = self.throttle.lock().get_mut(&client)
+        if let Some(lane) = self.lane
+            && let Some(entry) = self.throttle.lock().get_mut(&lane)
         {
             entry.pending = entry.pending.saturating_sub(1);
         }
@@ -398,7 +418,7 @@ impl Drop for Attempt<'_> {
     }
 }
 
-fn prune(entries: &mut HashMap<IpAddr, Entry>, policy: &ThrottlePolicy, now: Instant) {
+fn prune(entries: &mut HashMap<Lane, Entry>, policy: &ThrottlePolicy, now: Instant) {
     if entries.len() >= PRUNE_THRESHOLD {
         entries.retain(|_, entry| {
             entry.pending > 0
@@ -444,7 +464,7 @@ mod tests {
         let now = Instant::now();
         for _ in 0..3 {
             assert!(throttle.blocked_for_at(ip, now).is_none());
-            throttle.record_failure_at(ip, None, now);
+            throttle.record_failure_at((client_key(ip), None), None, now);
         }
         assert!(throttle.blocked_for_at(ip, now).is_some());
         assert!(
@@ -460,7 +480,11 @@ mod tests {
         let ip: IpAddr = "192.0.2.1".parse().unwrap();
         let start = Instant::now();
         for step in 0..10u64 {
-            throttle.record_failure_at(ip, None, start + Duration::from_secs(step * 61));
+            throttle.record_failure_at(
+                (client_key(ip), None),
+                None,
+                start + Duration::from_secs(step * 61),
+            );
         }
         assert!(
             throttle
@@ -475,7 +499,7 @@ mod tests {
         let now = Instant::now();
         for host in 1..=3 {
             let ip: IpAddr = format!("2001:db8:1:2::{host}").parse().unwrap();
-            throttle.record_failure_at(ip, None, now);
+            throttle.record_failure_at((client_key(ip), None), None, now);
         }
         let sibling: IpAddr = "2001:db8:1:2:ffff::1".parse().unwrap();
         assert!(throttle.blocked_for_at(sibling, now).is_some());
@@ -488,11 +512,11 @@ mod tests {
         let throttle = AuthThrottle::new(policy());
         let start = Instant::now();
         for i in 0..PRUNE_THRESHOLD as u32 {
-            throttle.record_failure_at(IpAddr::V4(i.into()), None, start);
+            throttle.record_failure_at((IpAddr::V4(i.into()), None), None, start);
         }
         assert_eq!(throttle.tracked_clients(), PRUNE_THRESHOLD);
         throttle.record_failure_at(
-            "198.51.100.1".parse().unwrap(),
+            ("198.51.100.1".parse().unwrap(), None),
             None,
             start + Duration::from_secs(120),
         );
@@ -504,7 +528,7 @@ mod tests {
         let throttle = AuthThrottle::new(policy());
         let ip: IpAddr = "192.0.2.9".parse().unwrap();
         for _ in 0..3 {
-            throttle.record_failure_at(ip, None, Instant::now());
+            throttle.record_failure(ip);
         }
         throttle.reset(ip);
         assert!(throttle.blocked_for(ip).is_none());
@@ -583,7 +607,8 @@ mod tests {
             .await
             .unwrap()
             .fail();
-        assert!(throttle.begin(ip, "own@example.test").await.is_err());
+        assert!(throttle.begin(ip, "victim@example.test").await.is_err());
+        assert!(throttle.begin(ip, "third@example.test").await.is_err());
 
         let ip = Some("192.0.2.2".parse().unwrap());
         for _ in 0..10 {
@@ -598,6 +623,34 @@ mod tests {
                 .unwrap()
                 .succeed();
         }
+    }
+
+    #[tokio::test]
+    async fn one_accounts_failures_do_not_lock_out_others_behind_the_address() {
+        let throttle = AuthThrottle::new(policy());
+        let office = Some("192.0.2.1".parse().unwrap());
+        let (ann, bo) = ("ann@example.test", "bo@example.test");
+        for account in [ann, bo] {
+            throttle.begin(office, account).await.unwrap().succeed();
+        }
+        for _ in 0..3 {
+            throttle.begin(office, ann).await.unwrap().fail();
+        }
+        assert!(throttle.begin(office, ann).await.is_err());
+        throttle.begin(office, bo).await.unwrap().succeed();
+        // Guesses at accounts that never signed in there are still counted
+        // together, and do not lock out those that did.
+        for guess in 0..3 {
+            let account = format!("guess{guess}@example.test");
+            throttle.begin(office, &account).await.unwrap().fail();
+        }
+        assert!(throttle.begin(office, "cy@example.test").await.is_err());
+        throttle.begin(office, bo).await.unwrap().succeed();
+        // Bo's own allowance is no larger for it.
+        for _ in 0..3 {
+            throttle.begin(office, bo).await.unwrap().fail();
+        }
+        assert!(throttle.begin(office, bo).await.is_err());
     }
 
     #[tokio::test]

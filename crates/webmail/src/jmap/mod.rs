@@ -31,7 +31,7 @@ use base64::Engine;
 use rmail_common::acl::{self, Rights};
 use rmail_common::http::Peer;
 use rmail_common::throttle::Attempt;
-use rmail_common::{auth, db, imap_state};
+use rmail_common::{auth, db, imap_state, two_factor};
 use serde_json::{Map, Value, json};
 
 use crate::api::AppState;
@@ -107,13 +107,54 @@ pub(crate) struct User {
     pub localpart: String,
 }
 
-/// Recently verified passwords: address -> (keyed digest of the password,
-/// the stored hash it was checked against, when).
+/// Passwords checked in the last [`LOGIN_CACHE_TTL`].
 #[derive(Default)]
-pub(crate) struct LoginCache(Mutex<HashMap<String, CachedLogin>>);
+pub(crate) struct LoginCache {
+    /// The right one, by address.
+    accepted: Mutex<HashMap<String, CachedLogin>>,
+    /// Wrong ones, by digest (which covers the address).
+    rejected: Mutex<HashMap<Vec<u8>, (String, Instant)>>,
+}
 
-/// A keyed digest of the password, the stored hash it matched, and when.
+/// A keyed digest of the password, the stored credential it matched, and
+/// when.
 type CachedLogin = (Vec<u8>, String, Instant);
+
+/// Wrong passwords remembered at once; more are simply checked again.
+const MAX_REJECTED: usize = 4096;
+
+impl LoginCache {
+    fn accepts(&self, address: &str, digest: &[u8], credential: &str) -> bool {
+        let accepted = self.accepted.lock().unwrap_or_else(|p| p.into_inner());
+        accepted.get(address).is_some_and(|(known, against, at)| {
+            known == digest && against == credential && at.elapsed() < LOGIN_CACHE_TTL
+        })
+    }
+
+    fn accept(&self, address: &str, digest: Vec<u8>, credential: String) {
+        let mut accepted = self.accepted.lock().unwrap_or_else(|p| p.into_inner());
+        accepted.retain(|_, (_, _, at)| at.elapsed() < LOGIN_CACHE_TTL);
+        accepted.insert(address.to_string(), (digest, credential, Instant::now()));
+    }
+
+    /// Whether this password was found wrong for the account as it is now.
+    fn rejects(&self, digest: &[u8], credential: &str) -> bool {
+        let rejected = self.rejected.lock().unwrap_or_else(|p| p.into_inner());
+        rejected
+            .get(digest)
+            .is_some_and(|(against, at)| against == credential && at.elapsed() < LOGIN_CACHE_TTL)
+    }
+
+    fn reject(&self, digest: Vec<u8>, credential: String) {
+        let mut rejected = self.rejected.lock().unwrap_or_else(|p| p.into_inner());
+        if rejected.len() >= MAX_REJECTED {
+            rejected.retain(|_, (_, at)| at.elapsed() < LOGIN_CACHE_TTL);
+        }
+        if rejected.len() < MAX_REJECTED {
+            rejected.insert(digest, (credential, Instant::now()));
+        }
+    }
+}
 
 fn password_digest(secret: &[u8], address: &str, password: &str) -> Vec<u8> {
     use hmac::{Hmac, Mac};
@@ -181,6 +222,24 @@ pub(crate) async fn authenticate(
             Some((address, password.to_string()))
         })
         .flatten();
+    // App passwords cannot be guessed, so a client that has one is let in
+    // whatever others behind its address are doing.
+    if let Some((address, password)) = &basic
+        && !address.is_empty()
+    {
+        let (db_path, account, typed) = (state.db_path.clone(), address.clone(), password.clone());
+        let found = blocking(move || {
+            if !two_factor::check_app_password(&db_path, &account, &typed)? {
+                return Ok(None);
+            }
+            db::get_mailbox(&db_path, &account)
+        });
+        if let Ok(Some(mailbox)) = found.await
+            && let Some(user) = user_for(&mailbox.address.to_ascii_lowercase())
+        {
+            return Ok(user);
+        }
+    }
     let named = basic.as_ref().map_or("", |(address, _)| address);
     let refused = |remaining| Box::new(crate::api::too_many_attempts(remaining));
     let mut attempt = state
@@ -210,8 +269,14 @@ pub(crate) async fn authenticate(
         }
     } else if let Some((address, password)) = basic {
         match verify_password(state, &address, &password, &mut attempt).await {
-            Ok(true) => address,
-            Ok(false) => return Err(reject(attempt)),
+            Ok(Verdict::Right) => address,
+            Ok(Verdict::Wrong) => return Err(reject(attempt)),
+            // Not another guess: devices go on trying an old password by
+            // themselves, and that must not lock out their neighbours.
+            Ok(Verdict::WrongAgain) => {
+                rmail_common::metrics::inc_auth_failures();
+                return Err(Box::new(unauthorized()));
+            }
             Err(remaining) => return Err(refused(remaining)),
         }
     } else {
@@ -232,69 +297,65 @@ pub(crate) async fn authenticate(
     Ok(user)
 }
 
-/// Whether `password` signs `address` in, or how long to wait when too many
-/// guesses were made at the account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Verdict {
+    Right,
+    Wrong,
+    /// The same wrong password as a short while ago.
+    WrongAgain,
+}
+
+/// Whether `password`, which is not an app password, signs `address` in, or
+/// how long to wait when too many guesses were made at the account.
 async fn verify_password(
     state: &AppState,
     address: &str,
     password: &str,
     attempt: &mut Attempt<'_>,
-) -> Result<bool, Duration> {
-    if address.is_empty() {
-        auth::burn_password_verification(password.to_string()).await;
-        return Ok(false);
+) -> Result<Verdict, Duration> {
+    let (db_path, lookup) = (state.db_path.clone(), address.to_string());
+    let mailbox = blocking(move || match lookup.as_str() {
+        "" => Ok(None),
+        address => db::get_mailbox(&db_path, address),
+    })
+    .await
+    .ok()
+    .flatten();
+    let digest = password_digest(&state.session_secret, address, password);
+    // Remembered against what the account has now, so a password that becomes
+    // right is not refused. Unknown accounts are treated just the same.
+    let credential = mailbox
+        .as_ref()
+        .and_then(|mailbox| mailbox.session_credential())
+        .unwrap_or_default();
+    if state.jmap_logins.rejects(&digest, &credential) {
+        return Ok(Verdict::WrongAgain);
     }
     // Mail apps (JMAP, CalDAV, CardDAV) sign in with an app password; with
     // two-factor sign-in on, nothing else.
-    let (db_path, account, typed) = (
-        state.db_path.clone(),
-        address.to_string(),
-        password.to_string(),
-    );
-    match blocking(move || rmail_common::two_factor::protocol_password(&db_path, &account, &typed))
-        .await
-    {
-        Ok(rmail_common::two_factor::ProtocolPassword::AppPassword) => return Ok(true),
-        Ok(rmail_common::two_factor::ProtocolPassword::Refused) | Err(_) => {
-            auth::burn_password_verification(password.to_string()).await;
-            return Ok(false);
-        }
-        Ok(rmail_common::two_factor::ProtocolPassword::CheckMain) => {}
-    }
-    let db_path = state.db_path.clone();
-    let lookup = address.to_string();
-    let hash = blocking(move || db::get_mailbox(&db_path, &lookup))
-        .await
-        .ok()
-        .flatten()
+    let hash = mailbox
+        .filter(|mailbox| mailbox.two_factor.is_none())
         .and_then(|mailbox| mailbox.password_hash);
-    let Some(hash) = hash else {
-        attempt.admit_to_account(false)?;
-        auth::burn_password_verification(password.to_string()).await;
-        return Ok(false);
-    };
-    let digest = password_digest(&state.session_secret, address, password);
-    {
-        let cache = state.jmap_logins.0.lock().unwrap();
-        if let Some((cached, cached_hash, at)) = cache.get(address)
-            && *cached == digest
-            && *cached_hash == hash
-            && at.elapsed() < LOGIN_CACHE_TTL
-        {
-            return Ok(true);
-        }
+    if hash.is_some() && state.jmap_logins.accepts(address, &digest, &credential) {
+        return Ok(Verdict::Right);
     }
     attempt.admit_to_account(false)?;
-    let verified = matches!(
-        auth::verify_password_async(password.to_string(), hash.clone()).await,
-        Ok(true)
-    );
+    let verified = match hash {
+        Some(hash) => matches!(
+            auth::verify_password_async(password.to_string(), hash).await,
+            Ok(true)
+        ),
+        None => {
+            auth::burn_password_verification(password.to_string()).await;
+            false
+        }
+    };
     if verified {
-        let mut cache = state.jmap_logins.0.lock().unwrap();
-        cache.retain(|_, (_, _, at)| at.elapsed() < LOGIN_CACHE_TTL);
-        cache.insert(address.to_string(), (digest, hash, Instant::now()));
+        state.jmap_logins.accept(address, digest, credential);
+        return Ok(Verdict::Right);
     }
-    Ok(verified)
+    state.jmap_logins.reject(digest, credential);
+    Ok(Verdict::Wrong)
 }
 
 // ---------------------------------------------------------------------------

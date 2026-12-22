@@ -1388,3 +1388,49 @@ async fn an_open_event_stream_ends_when_the_sign_in_changes() {
     let ended = crate::api::tests::while_sign_in_changes(&state, route(request, &state)).await;
     assert_eq!(ended.status, 200);
 }
+
+async fn sign_in(state: &Arc<AppState>, address: &str, password: &str) -> u16 {
+    let auth = basic(address, password);
+    let (status, _, _) = send(state, "GET", "/jmap/session", Some(&auth), Vec::new()).await;
+    status
+}
+
+#[tokio::test]
+async fn a_device_with_an_old_password_locks_out_nobody_else() {
+    let td = tempfile::tempdir().unwrap();
+    let state = state(&td, None);
+    // It goes on by itself, with the same password each time.
+    for _ in 0..20 {
+        assert_eq!(sign_in(&state, USER, "old password").await, 401);
+        assert_eq!(sign_in(&state, "nobody@example.test", "old").await, 401);
+    }
+    assert_eq!(sign_in(&state, FRIEND, "secret").await, 200);
+    assert_eq!(sign_in(&state, USER, "secret").await, 200);
+    // Refused by memory only while it is wrong.
+    db::add_mailbox(&state.db_path, USER, Some("plain:old password"), None, None).unwrap();
+    assert_eq!(sign_in(&state, USER, "old password").await, 200);
+    assert_eq!(sign_in(&state, USER, "secret").await, 401);
+}
+
+#[tokio::test]
+async fn guesses_at_one_account_leave_those_signed_in_there_alone() {
+    let td = tempfile::tempdir().unwrap();
+    let state = state(&td, None);
+    let (_, phone) =
+        rmail_common::two_factor::create_app_password(&state.db_path, USER, "Phone").unwrap();
+    assert_eq!(sign_in(&state, FRIEND, "secret").await, 200);
+    for n in 0..5 {
+        assert_eq!(sign_in(&state, USER, &format!("guess {n}")).await, 401);
+    }
+    // No more guesses from there, not even right ones...
+    assert_eq!(sign_in(&state, USER, "secret").await, 429);
+    assert_eq!(sign_in(&state, "third@example.test", "guess").await, 429);
+    // ...but an app password is none, and the friend is known there.
+    assert_eq!(sign_in(&state, USER, &phone).await, 200);
+    assert_eq!(sign_in(&state, FRIEND, "secret").await, 200);
+    // Which gives no more guesses at the friend's account than any other.
+    for n in 0..5 {
+        assert_eq!(sign_in(&state, FRIEND, &format!("guess {n}")).await, 401);
+    }
+    assert_eq!(sign_in(&state, FRIEND, "secret").await, 429);
+}
