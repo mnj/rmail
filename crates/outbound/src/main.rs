@@ -16,8 +16,9 @@ use tokio::net::TcpStream;
 use tokio::sync::{Mutex, OnceCell};
 use tokio::task::JoinSet;
 use trust_dns_resolver::TokioAsyncResolver;
-use trust_dns_resolver::error::ResolveErrorKind;
-use trust_dns_resolver::proto::op::ResponseCode;
+use trust_dns_resolver::error::{ResolveError, ResolveErrorKind};
+use trust_dns_resolver::proto::op::{Query, ResponseCode};
+use trust_dns_resolver::proto::rr::{Name, RecordType};
 mod dane;
 
 // Trait object helper so the outbound worker can swap plain and TLS streams dynamically.
@@ -94,8 +95,8 @@ fn configure_resolver_options(
     require_dnssec: bool,
 ) -> trust_dns_resolver::config::ResolverOpts {
     options.validate = require_dnssec;
-    // The default asks for AAAA only when there is no A record, so a host
-    // with a broken IPv4 path would never be tried over IPv6.
+    // For names that `host_addresses` leaves to the search list. The default
+    // asks for AAAA only when there is no A record.
     options.ip_strategy = trust_dns_resolver::config::LookupIpStrategy::Ipv4AndIpv6;
     options.cache_size = DNS_CACHE_ENTRIES;
     options.positive_max_ttl = Some(DNS_POSITIVE_MAX_TTL);
@@ -3855,6 +3856,105 @@ fn address_order(addresses: impl IntoIterator<Item = std::net::IpAddr>) -> Vec<s
     }
 }
 
+/// How long one address family's lookup for a host may take.
+const ADDRESS_LOOKUP_LIMIT: Duration = Duration::from_secs(10);
+/// How long the other family may take once one has addresses.
+const ADDRESS_LOOKUP_GRACE: Duration = Duration::from_secs(1);
+
+/// The IPv4 and IPv6 addresses of a host.
+///
+/// The families are asked for separately: some name servers never answer
+/// AAAA questions, and waiting for them must not cost the A record that is
+/// already there. Fails only when no family has an address and one of them
+/// could not be looked up; a host without addresses gives an empty list.
+async fn host_addresses(
+    resolver: &TokioAsyncResolver,
+    host: &str,
+) -> anyhow::Result<Vec<std::net::IpAddr>> {
+    static HOSTS_FILE: Lazy<trust_dns_resolver::Hosts> = Lazy::new(trust_dns_resolver::Hosts::new);
+
+    if let Ok(address) = host.parse() {
+        return Ok(vec![address]);
+    }
+    if let Ok(name) = host.to_ascii_lowercase().parse::<Name>() {
+        let listed = [RecordType::A, RecordType::AAAA]
+            .into_iter()
+            .filter_map(|family| HOSTS_FILE.lookup_static_host(&Query::query(name.clone(), family)))
+            .flat_map(|found| {
+                found
+                    .iter()
+                    .filter_map(|record| record.to_ip_addr())
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        if !listed.is_empty() {
+            return Ok(listed);
+        }
+    }
+
+    // Fully qualified: with a search list, a host without an AAAA record
+    // would get the address of a namesake in a local domain.
+    let name = format!("{}.", host.trim_end_matches('.'));
+    let ipv4 = family_addresses(async {
+        let found = resolver.ipv4_lookup(name.clone()).await?;
+        Ok(found.iter().map(|ip| std::net::IpAddr::V4(*ip)).collect())
+    });
+    let ipv6 = family_addresses(async {
+        let found = resolver.ipv6_lookup(name.clone()).await?;
+        Ok(found.iter().map(|ip| std::net::IpAddr::V6(*ip)).collect())
+    });
+    tokio::pin!(ipv4, ipv6);
+    let wait_after = |found: &anyhow::Result<Vec<_>>| match found {
+        Ok(addresses) if !addresses.is_empty() => ADDRESS_LOOKUP_GRACE,
+        _ => ADDRESS_LOOKUP_LIMIT,
+    };
+    let timed_out = |_| Err(anyhow::anyhow!("timed out"));
+    let (first, second) = tokio::select! {
+        found = &mut ipv4 => {
+            let other = tokio::time::timeout(wait_after(&found), ipv6).await;
+            (found, other.unwrap_or_else(timed_out))
+        }
+        found = &mut ipv6 => {
+            let other = tokio::time::timeout(wait_after(&found), ipv4).await;
+            (found, other.unwrap_or_else(timed_out))
+        }
+    };
+    // The message becomes the reason shown for the mail that waits.
+    let failed = |error: anyhow::Error| anyhow::anyhow!("resolving {host}: {error:#}");
+    match (first, second) {
+        (Ok(mut addresses), Ok(others)) => {
+            addresses.extend(others);
+            if !addresses.is_empty() {
+                return Ok(addresses);
+            }
+            // Perhaps a short name for a relay in a local search domain.
+            family_addresses(async { Ok(resolver.lookup_ip(host).await?.iter().collect()) })
+                .await
+                .map_err(failed)
+        }
+        (Ok(addresses), Err(_)) | (Err(_), Ok(addresses)) if !addresses.is_empty() => Ok(addresses),
+        (Err(error), _) | (_, Err(error)) => Err(failed(error)),
+    }
+}
+
+/// The outcome of one address lookup within its time limit; a name that has
+/// no such record gives an empty list.
+async fn family_addresses(
+    lookup: impl Future<Output = Result<Vec<std::net::IpAddr>, ResolveError>>,
+) -> anyhow::Result<Vec<std::net::IpAddr>> {
+    match tokio::time::timeout(ADDRESS_LOOKUP_LIMIT, lookup).await {
+        Ok(Ok(addresses)) => Ok(addresses),
+        Ok(Err(error)) => match error.kind() {
+            ResolveErrorKind::NoRecordsFound {
+                response_code: ResponseCode::NoError | ResponseCode::NXDomain,
+                ..
+            } => Ok(Vec::new()),
+            _ => Err(error.into()),
+        },
+        Err(_) => anyhow::bail!("timed out"),
+    }
+}
+
 async fn connect_host_with_fallback(
     resolver: &TokioAsyncResolver,
     host: &str,
@@ -3863,13 +3963,9 @@ async fn connect_host_with_fallback(
     const HOST_CONNECT_BUDGET: Duration = Duration::from_secs(30);
     const ADDRESS_CONNECT_BUDGET: Duration = Duration::from_secs(10);
     let started = Instant::now();
-    let lookup_result =
-        tokio::time::timeout(Duration::from_secs(10), resolver.lookup_ip(host)).await;
+    let lookup_result = host_addresses(resolver, host).await;
     rmail_common::metrics::observe_dns_duration(started.elapsed());
-    let addresses = lookup_result
-        .map_err(|_| anyhow::anyhow!("timed out resolving {host}:{port}"))??
-        .iter()
-        .collect::<Vec<_>>();
+    let addresses = lookup_result?;
     if addresses.is_empty() {
         anyhow::bail!("no addresses found for {host}:{port}");
     }
@@ -4199,7 +4295,17 @@ mod tests {
     async fn loopback_dns(
         answer: impl Fn(&str, u16) -> Option<(u8, Vec<Vec<u8>>)> + Send + 'static,
     ) -> TokioAsyncResolver {
-        use trust_dns_resolver::config::{NameServerConfigGroup, ResolverConfig, ResolverOpts};
+        let mut options = trust_dns_resolver::config::ResolverOpts::default();
+        options.timeout = Duration::from_millis(200);
+        options.attempts = 1;
+        loopback_dns_with(options, answer).await
+    }
+
+    async fn loopback_dns_with(
+        options: trust_dns_resolver::config::ResolverOpts,
+        answer: impl Fn(&str, u16) -> Option<(u8, Vec<Vec<u8>>)> + Send + 'static,
+    ) -> TokioAsyncResolver {
+        use trust_dns_resolver::config::{NameServerConfigGroup, ResolverConfig};
         let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let port = socket.local_addr().unwrap().port();
         tokio::spawn(async move {
@@ -4238,9 +4344,7 @@ mod tests {
             NameServerConfigGroup::from_ips_clear(&["127.0.0.1".parse().unwrap()], port, true);
         // A search domain in which every name exists, as with a wildcard.
         let search = vec!["search.test.".parse().unwrap()];
-        let mut options = configure_resolver_options(ResolverOpts::default(), false);
-        options.timeout = Duration::from_millis(200);
-        options.attempts = 1;
+        let mut options = configure_resolver_options(options, false);
         options.use_hosts_file = false;
         TokioAsyncResolver::tokio(ResolverConfig::from_parts(None, search, servers), options)
             .unwrap()
@@ -4351,6 +4455,69 @@ mod tests {
             .await
             .unwrap();
         assert!(stream.peer_addr().unwrap().is_ipv6());
+    }
+
+    #[tokio::test]
+    async fn an_address_family_that_gets_no_answer_does_not_hold_up_the_other() {
+        // With the timeouts of the live resolver, which add up to more than
+        // a lookup may take.
+        let resolver = loopback_dns_with(Default::default(), |name, record_type| {
+            let ipv4 = vec![vec![192, 0, 2, 1]];
+            let ipv6 = vec![std::net::Ipv6Addr::LOCALHOST.octets().to_vec()];
+            match (name, record_type) {
+                ("noaaaa.test.", DNS_A) => Some((0, ipv4)),
+                ("noaaaa.test.", _) => None,
+                ("noa.test.", DNS_AAAA) => Some((0, ipv6)),
+                ("noa.test.", _) => None,
+                ("servfail.test.", DNS_A) => Some((0, ipv4)),
+                ("servfail.test.", _) => Some((2, Vec::new())),
+                // Only a search domain has an AAAA record for this name.
+                ("single.test.", DNS_A) => Some((0, ipv4)),
+                ("single.test.search.test.", DNS_AAAA) => Some((0, ipv6)),
+                // A relay's short name is found in the search domain.
+                ("relay.search.test.", DNS_A) => Some((0, ipv4)),
+                _ => Some((3, Vec::new())),
+            }
+        })
+        .await;
+        for (host, expected) in [
+            ("noaaaa.test", "192.0.2.1"),
+            ("noa.test", "::1"),
+            ("servfail.test", "192.0.2.1"),
+            ("single.test", "192.0.2.1"),
+            ("relay", "192.0.2.1"),
+            ("192.0.2.7", "192.0.2.7"),
+        ] {
+            let started = Instant::now();
+            let addresses = host_addresses(&resolver, host).await.unwrap();
+            assert_eq!(
+                addresses,
+                [expected.parse::<std::net::IpAddr>().unwrap()],
+                "{host}"
+            );
+            assert!(started.elapsed() < ADDRESS_LOOKUP_LIMIT / 2, "{host}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_host_that_cannot_be_looked_up_is_not_one_without_addresses() {
+        let resolver = loopback_dns(|name, record_type| match (name, record_type) {
+            ("broken.test.", DNS_A) => Some((2, Vec::new())),
+            ("silent.test.", _) => None,
+            _ => Some((0, Vec::new())),
+        })
+        .await;
+        for host in ["broken.test", "silent.test"] {
+            let error = host_addresses(&resolver, host).await.unwrap_err();
+            let error = error.to_string();
+            assert!(error.starts_with(&format!("resolving {host}: ")), "{error}");
+        }
+        assert!(
+            host_addresses(&resolver, "empty.test")
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     /// A queued message whose body is `body`, for the streaming functions.
