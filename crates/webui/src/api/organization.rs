@@ -167,7 +167,7 @@ async fn download(
             },
         );
     }
-    web_log!("info", "model_download_started", { "peer": peer.0.map(|a| a.to_string()), "file": request.file, "url": request.url });
+    web_log!("info", "model_download_started", { "peer": peer.0.map(|a| a.to_string()), "file": request.file, "url": models::loggable_url(&request.url) });
     let dir = models_dir(&state);
     let task_state = state.clone();
     tokio::spawn(async move {

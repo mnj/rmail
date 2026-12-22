@@ -108,7 +108,11 @@ async fn save_body(response: reqwest::Response, out: &Path) -> Result<()> {
     let partial = out.with_extension("partial");
     let mut file = tokio::fs::File::create(&partial).await?;
     let mut response = response;
-    while let Some(chunk) = response.chunk().await? {
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(reqwest::Error::without_url)?
+    {
         file.write_all(&chunk).await?;
     }
     file.sync_all().await?;
@@ -272,7 +276,7 @@ impl S3 {
         for (name, value) in signed.headers {
             request = request.header(name, value);
         }
-        Ok(request.send().await?)
+        Ok(request.send().await.map_err(reqwest::Error::without_url)?)
     }
 
     fn class_header(&self) -> Vec<(&'static str, String)> {
@@ -313,7 +317,11 @@ impl S3 {
                 Vec::new(),
             )
             .await?;
-        let text = check(started, "S3 multipart start").await?.text().await?;
+        let text = check(started, "S3 multipart start")
+            .await?
+            .text()
+            .await
+            .map_err(reqwest::Error::without_url)?;
         let upload_id = xml_values(&text, "UploadId")
             .into_iter()
             .next()
@@ -370,7 +378,11 @@ impl S3 {
                     body.into_bytes(),
                 )
                 .await?;
-            let text = check(done, "S3 multipart completion").await?.text().await?;
+            let text = check(done, "S3 multipart completion")
+                .await?
+                .text()
+                .await
+                .map_err(reqwest::Error::without_url)?;
             if text.contains("<Error>") {
                 bail!(
                     "S3 multipart completion failed: {}",
@@ -407,7 +419,11 @@ impl S3 {
             let response = self
                 .send(&http, reqwest::Method::GET, "", &query, &[], Vec::new())
                 .await?;
-            let text = check(response, "S3 listing").await?.text().await?;
+            let text = check(response, "S3 listing")
+                .await?
+                .text()
+                .await
+                .map_err(reqwest::Error::without_url)?;
             let keys = xml_values(&text, "Key");
             for key in &keys {
                 if let Some(name) = key.strip_prefix(self.prefix.as_str())
@@ -590,7 +606,13 @@ impl Azure {
         for (name, value) in headers {
             request = request.header(name, value);
         }
-        Ok(request.body(body).send().await?)
+        // An Azure SAS token is part of the address, and errors end up in the
+        // journal.
+        Ok(request
+            .body(body)
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url)?)
     }
 
     fn tier_header(&self) -> Vec<(&'static str, String)> {
@@ -674,7 +696,11 @@ impl Azure {
             let response = self
                 .send(&http, reqwest::Method::GET, None, &query, &[], Vec::new())
                 .await?;
-            let text = check(response, "Azure listing").await?.text().await?;
+            let text = check(response, "Azure listing")
+                .await?
+                .text()
+                .await
+                .map_err(reqwest::Error::without_url)?;
             let text = text.trim_start_matches('\u{feff}');
             for blob in xml_values(text, "Name") {
                 if let Some(name) = blob.strip_prefix(self.prefix.as_str())
@@ -1069,6 +1095,26 @@ impl Target {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn errors_do_not_show_the_sas_token() {
+        let azure = Azure {
+            // Nothing listens on port 1.
+            endpoint: "http://127.0.0.1:1".parse().unwrap(),
+            account: "account".into(),
+            container: "backups".into(),
+            prefix: String::new(),
+            key: None,
+            sas: Some("sv=2021&sig=SECRET".into()),
+            tier: String::new(),
+        };
+        let http = client().unwrap();
+        let error = azure
+            .send(&http, reqwest::Method::GET, None, &[], &[], Vec::new())
+            .await
+            .unwrap_err();
+        assert!(!format!("{error:#} {error:?}").contains("SECRET"));
+    }
 
     /// Round trip against a live service, configured from the environment
     /// (RMAIL_TEST_UPLOAD_* as the Backup upload settings, e.g. MinIO or

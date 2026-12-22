@@ -245,6 +245,18 @@ pub struct Progress {
     pub total: AtomicU64,
 }
 
+/// `url` for a log: without a query or credentials, which can give access.
+pub fn loggable_url(url: &str) -> String {
+    let Ok(mut url) = reqwest::Url::parse(url) else {
+        return String::new();
+    };
+    url.set_query(None);
+    url.set_fragment(None);
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url.to_string()
+}
+
 /// Stream `request.url` into the models directory, verify it, then publish it
 /// atomically with its sidecar. A failed or mismatched download leaves
 /// nothing behind.
@@ -308,15 +320,23 @@ async fn download_to(
         .get(&request.url)
         .send()
         .await
+        // A redirect can lead to a signed address, which these would log.
+        .map_err(reqwest::Error::without_url)
         .context("starting download")?
         .error_for_status()
+        .map_err(reqwest::Error::without_url)
         .context("download refused")?;
     progress
         .total
         .store(response.content_length().unwrap_or(0), Ordering::Relaxed);
     let mut file = tokio::fs::File::create(partial).await?;
     let mut hasher = Sha256::new();
-    while let Some(chunk) = response.chunk().await.context("reading download")? {
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(reqwest::Error::without_url)
+        .context("reading download")?
+    {
         hasher.update(&chunk);
         file.write_all(&chunk).await?;
         progress
@@ -335,6 +355,15 @@ fn hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn logged_urls_give_no_access() {
+        assert_eq!(
+            loggable_url("https://me:pw@models.example/a.gguf?X-Amz-Signature=1#x"),
+            "https://models.example/a.gguf"
+        );
+        assert_eq!(loggable_url("not a url"), "");
+    }
 
     #[test]
     fn file_names_are_restricted() {
