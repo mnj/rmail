@@ -155,6 +155,53 @@ pub fn message_path(dir: &Path, subdir: &str, filename: &str) -> anyhow::Result<
     Ok(dir.join(subdir).join(filename))
 }
 
+/// Do something with a message's file, wherever in its folder it is now;
+/// `None` when it is gone.
+///
+/// `path` is where the index has it. Other programs may move a message between
+/// `new/` and `cur/` at any moment, and the index notices later, so a missing
+/// file is looked for in the other directory before it counts as gone.
+pub fn with_message_file<T>(
+    path: &Path,
+    mut action: impl FnMut(&Path) -> std::io::Result<T>,
+) -> std::io::Result<Option<T>> {
+    let other = (|| {
+        let subdir = path.parent()?;
+        let other = match subdir.file_name()?.to_str()? {
+            "new" => "cur",
+            "cur" => "new",
+            _ => return None,
+        };
+        Some(subdir.with_file_name(other).join(path.file_name()?))
+    })();
+    // The first place again at the end: it may have been moved back meanwhile.
+    for path in [Some(path), other.as_deref(), Some(path)]
+        .into_iter()
+        .flatten()
+    {
+        match action(path) {
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    // Otherwise it is something else that is missing.
+                    && fs::symlink_metadata(path).is_err() => {}
+            result => return result.map(Some),
+        }
+    }
+    Ok(None)
+}
+
+/// Read a message listed by the index. See [`with_message_file`].
+pub fn read_message_file(path: &Path) -> std::io::Result<Vec<u8>> {
+    with_message_file(path, |path| fs::read(path))?
+        .ok_or_else(|| std::io::ErrorKind::NotFound.into())
+}
+
+/// Open a message listed by the index. See [`with_message_file`].
+pub fn open_message_file(path: &Path) -> std::io::Result<File> {
+    with_message_file(path, |path| File::open(path))?
+        .ok_or_else(|| std::io::ErrorKind::NotFound.into())
+}
+
 pub fn mailbox_dir(
     maildir_root: &Path,
     domain: &str,

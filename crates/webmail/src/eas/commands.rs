@@ -430,7 +430,7 @@ fn email_data(
     message: &Message,
     preference: BodyPreference,
 ) -> anyhow::Result<Element> {
-    let raw = std::fs::read(&message.path)?;
+    let raw = rmail_common::maildir::read_message_file(&message.path)?;
     let parsed = mime::parse_message(&raw);
     let has = |flag: &str| message.flags.iter().any(|f| f.eq_ignore_ascii_case(flag));
     let mut data = Element::new(tag)
@@ -1196,8 +1196,11 @@ fn fetch(account: &Account, db: &Connection, operation: &Element) -> anyhow::Res
             let Some(message) = messages.iter().find(|m| m.uid == uid) else {
                 return Ok(None);
             };
-            Ok(mime::attachment_data(&std::fs::read(&message.path)?, index)
-                .map(|(meta, data)| (meta.content_type, data)))
+            Ok(mime::attachment_data(
+                &rmail_common::maildir::read_message_file(&message.path)?,
+                index,
+            )
+            .map(|(meta, data)| (meta.content_type, data)))
         })()?;
         out.push(Element::text(
             "ItemOperations:Status",
@@ -1442,9 +1445,10 @@ fn send(
         None => None,
     };
     let message = match (&original, command) {
-        (Some((_, original)), "SmartForward") if !replace => {
-            with_original(&mime_bytes, &std::fs::read(&original.path)?)
-        }
+        (Some((_, original)), "SmartForward") if !replace => with_original(
+            &mime_bytes,
+            &rmail_common::maildir::read_message_file(&original.path)?,
+        ),
         _ => mime_bytes.clone(),
     };
     let recipients = recipients(&message);

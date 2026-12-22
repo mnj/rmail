@@ -36,7 +36,8 @@ benchmark focused on steady-state operations rather than mixing setup cost into 
 
 - A folder's directories are listed only when their timestamps differ from the ones stored with the
   index. rMail's own changes store the new timestamps in the transaction that updates the rows, and
-  schedule one listing within a minute to find a file another program dropped at that very moment.
+  schedule a listing within a minute to find a file another program dropped at that very moment. A
+  second listing confirms the first; then the folder is left alone until it changes.
   `crates/common/src/folder_sync.rs` explains why no file is missed.
 - The schema version is read when an account is opened. Migrations run only when it is old.
 - Storage use is a running total kept by triggers. It is recounted when another program changed a

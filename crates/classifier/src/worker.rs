@@ -695,7 +695,7 @@ fn newest(messages: &[Message], count: usize) -> Vec<&Message> {
 fn read_document(path: &Path, cfg: &ClassifierConfig) -> Option<pipeline::Document> {
     // Headers plus the start of the body are enough; skip huge attachments.
     let limit = (cfg.max_input_bytes * 32).max(64 * 1024);
-    let file = std::fs::File::open(path).ok()?;
+    let file = rmail_common::maildir::open_message_file(path).ok()?;
     let mut raw = Vec::with_capacity(limit.min(1 << 20));
     std::io::Read::read_to_end(&mut std::io::Read::take(file, limit as u64), &mut raw).ok()?;
     Some(pipeline::document(&raw, cfg.max_input_bytes))

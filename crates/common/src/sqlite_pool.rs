@@ -8,6 +8,20 @@ use std::time::{Duration, Instant};
 
 const MAX_DATABASE_POOLS: u64 = 1_024;
 const MAX_CONNECTIONS_PER_DATABASE: u32 = 8;
+/// How long to wait for another writer.
+pub(crate) const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn busy_timeout() -> Duration {
+    // Tests normally wait longer: they run many processes at once, on machines
+    // where a single sync can take most of a minute.
+    #[cfg(test)]
+    return std::env::var("RMAIL_TEST_BUSY_MS")
+        .ok()
+        .and_then(|milliseconds| milliseconds.parse().ok())
+        .map_or(Duration::from_secs(90), Duration::from_millis);
+    #[cfg(not(test))]
+    BUSY_TIMEOUT
+}
 
 type SqlitePool = Pool<SqliteConnectionManager>;
 pub type SqliteConnection = PooledConnection<SqliteConnectionManager>;
@@ -68,14 +82,14 @@ fn build_pool(path: &Path) -> Result<SqlitePool> {
     let manager = SqliteConnectionManager::file(path).with_init(move |connection| {
         // Every database here holds mail, credentials or metadata.
         crate::db::restrict_permissions_or_warn(&file);
-        connection.busy_timeout(Duration::from_secs(5))?;
+        connection.busy_timeout(busy_timeout())?;
         connection.pragma_update(None, "foreign_keys", "ON")?;
         Ok(())
     });
     Pool::builder()
         .max_size(MAX_CONNECTIONS_PER_DATABASE)
         .min_idle(Some(0))
-        .connection_timeout(Duration::from_secs(5))
+        .connection_timeout(busy_timeout())
         .idle_timeout(Some(Duration::from_secs(5 * 60)))
         .max_lifetime(Some(Duration::from_secs(30 * 60)))
         .build(manager)

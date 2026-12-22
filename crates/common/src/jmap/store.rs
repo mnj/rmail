@@ -134,11 +134,13 @@ pub(crate) fn ensure_schema(conn: &Connection) -> Result<()> {
     )?;
     imap_state::add_column_if_missing(conn, "jmap_submissions", "hold_id", "TEXT")?;
     // The state up to which every email is indexed (see `index_new_emails`).
+    // Before the first run it is -1, not 0: in a database that is older than
+    // these tables, the state is still 0 while there are messages.
     imap_state::add_column_if_missing(
         conn,
         "jmap_state",
         "indexed_seq",
-        "INTEGER NOT NULL DEFAULT 0",
+        "INTEGER NOT NULL DEFAULT -1",
     )?;
     let email_created = |row: &str| {
         format!(
@@ -543,7 +545,7 @@ fn index_new_emails(
     let pending = {
         // Emails that changed since then; at first, all (messages from before
         // the triggers existed are in no change record).
-        let candidates = if indexed == 0 {
+        let candidates = if indexed < 0 {
             "messages m"
         } else {
             "jmap_changes c CROSS JOIN messages m ON m.email_id = c.object_id
@@ -552,7 +554,7 @@ fn index_new_emails(
         let mut statement = conn.prepare(&format!(
             "SELECT m.email_id, f.name, m.subdir, m.filename, MIN(m.internaldate), m.size
              FROM {candidates} JOIN folders f ON f.id = m.folder_id
-             WHERE m.email_id IS NOT NULL AND ?1 >= 0
+             WHERE m.email_id IS NOT NULL AND ?1 >= -1
                AND NOT EXISTS (SELECT 1 FROM jmap_emails e WHERE e.email_id = m.email_id)
              GROUP BY m.email_id",
         ))?;
@@ -576,7 +578,7 @@ fn index_new_emails(
                 mailbox_dir(maildir_root, domain, localpart, folder)
                     .and_then(|dir| message_path(&dir, subdir, filename))
                     .ok()
-                    .and_then(|path| std::fs::read(path).ok())
+                    .and_then(|path| crate::maildir::read_message_file(&path).ok())
                     .map(|data| summarize(&data))
                     .unwrap_or_default()
             })

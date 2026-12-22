@@ -246,9 +246,11 @@ fn outgoing(
             .into_iter()
             .find(|message| message.uid == stored.uid)
             .ok_or_else(|| anyhow::anyhow!("the original message is gone"))?;
-        let (meta, data) =
-            rmail_common::mime::attachment_data(&std::fs::read(&message.path)?, stored.index)
-                .ok_or_else(|| anyhow::anyhow!("the original attachment is gone"))?;
+        let (meta, data) = rmail_common::mime::attachment_data(
+            &rmail_common::maildir::read_message_file(&message.path)?,
+            stored.index,
+        )
+        .ok_or_else(|| anyhow::anyhow!("the original attachment is gone"))?;
         attachments.push(OutgoingAttachment {
             filename: meta.filename,
             content_type: meta.content_type,
@@ -669,7 +671,7 @@ async fn cancel_scheduled(
         let sent = special_folder(root, domain, local, "\\Sent", "Sent")?;
         let (_, messages) = imap_state::load_folder(root, domain, local, &sent)?;
         let copy = messages.iter().rev().take(SENT_SEARCH).find_map(|message| {
-            let bytes = std::fs::read(&message.path).ok()?;
+            let bytes = rmail_common::maildir::read_message_file(&message.path).ok()?;
             (!message_id.is_empty() && message_id_of(&bytes) == message_id)
                 .then_some((message.uid, bytes))
         });
@@ -945,7 +947,9 @@ async fn compose_source(
             .into_iter()
             .find(|message| message.uid == uid)
             .ok_or_else(|| anyhow::anyhow!("no such message"))?;
-        let parsed = rmail_common::mime::parse_message(&std::fs::read(&message.path)?);
+        let parsed = rmail_common::mime::parse_message(&rmail_common::maildir::read_message_file(
+            &message.path,
+        )?);
         Ok(parsed.html_body.map(|html| {
             compose_html::clean(
                 &html,

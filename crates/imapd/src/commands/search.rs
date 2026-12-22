@@ -302,7 +302,7 @@ fn execute_limited(
             continue;
         }
         let data = if parser::search_requires_message_data_for(criterion, *uid, fts.as_ref()) {
-            std::fs::read(path)?
+            rmail_common::maildir::read_message_file(path)?
         } else {
             Vec::new()
         };

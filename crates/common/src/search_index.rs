@@ -200,7 +200,11 @@ impl SearchIndex {
             // (they stay uncovered, so the scan decides, and reports errors).
             let extracted: Vec<(u64, Extracted)> = chunk
                 .iter()
-                .filter_map(|(uid, path)| std::fs::read(path).ok().map(|raw| (*uid, extract(&raw))))
+                .filter_map(|(uid, path)| {
+                    crate::maildir::read_message_file(path)
+                        .ok()
+                        .map(|raw| (*uid, extract(&raw)))
+                })
                 .collect();
             let tx = self.conn.unchecked_transaction()?;
             for (uid, text) in &extracted {

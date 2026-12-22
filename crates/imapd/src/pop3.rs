@@ -614,7 +614,9 @@ impl Session {
         if message.size > MAX_MESSAGE_BYTES {
             return self.err("[SYS/PERM] Message too large").await;
         }
-        let Ok(raw) = tokio::fs::read(&message.path).await else {
+        let path = message.path.clone();
+        let read = move || rmail_common::maildir::read_message_file(&path);
+        let Ok(Ok(raw)) = tokio::task::spawn_blocking(read).await else {
             return self.err("[SYS/TEMP] Cannot read message").await;
         };
         let lines = message_lines(&raw);

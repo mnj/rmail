@@ -1407,7 +1407,7 @@ pub(super) fn meeting_response(
                     .1
                     .into_iter()
                     .find(|m| m.uid == uid)
-                    .and_then(|m| std::fs::read(&m.path).ok()),
+                    .and_then(|m| rmail_common::maildir::read_message_file(&m.path).ok()),
                 _ => None,
             }
         };

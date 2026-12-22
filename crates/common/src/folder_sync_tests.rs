@@ -118,6 +118,14 @@ fn assert_consistent(root: &Path) {
     assert_eq!(used, sum, "storage total");
 }
 
+/// Let every recheck fall due, until nothing is left to look for.
+fn settle(root: &Path) {
+    for _ in 0..3 {
+        hooks::advance_clock_ms(2 * RECHECK_MS);
+        load_all(root);
+    }
+}
+
 fn load_all(root: &Path) {
     for folder in ["INBOX", "Archive"] {
         load_folder(root, D, L, folder).unwrap();
@@ -188,8 +196,7 @@ fn own_changes_need_no_scan() {
     for (name, folders, operation) in OPERATIONS {
         let td = seeded();
         // Settled, so that the scan below leaves no recheck due.
-        hooks::advance_clock_ms(2 * RECHECK_MS);
-        load_all(td.path());
+        settle(td.path());
         let before = folders.iter().map(|f| scans(td.path(), f)).sum::<i64>();
         operation(td.path());
         load_all(td.path());
@@ -215,8 +222,7 @@ fn a_file_dropped_during_any_own_change_is_found() {
                             hooks::use_coarse_stamps();
                         }
                         let td = seeded();
-                        hooks::advance_clock_ms(2 * RECHECK_MS);
-                        load_all(td.path());
+                        settle(td.path());
                         let (root, dropped) = (td.path().to_path_buf(), Rc::new(Cell::new(false)));
                         let (seen, target) = (dropped.clone(), folder.clone());
                         hooks::set(move |at| {
@@ -267,11 +273,194 @@ fn a_file_dropped_before_an_own_change_is_found_at_once() {
     }
 }
 
+/// The other program's change that the index does not know about yet: all
+/// messages in `new/` go to `cur/`, during one of rMail's own changes.
+fn move_to_cur_unnoticed(root: &Path) {
+    let inbox = dir(root, "INBOX");
+    let mut moved = false;
+    hooks::set(move |at| {
+        if at == "change:begun" && !std::mem::replace(&mut moved, true) {
+            for file in fs::read_dir(inbox.join("new")).unwrap() {
+                let file = file.unwrap();
+                fs::rename(file.path(), inbox.join("cur").join(file.file_name())).unwrap();
+            }
+        }
+    });
+    deliver_message(root, D, L, b"meanwhile").unwrap();
+    hooks::clear();
+}
+
+#[test]
+fn a_file_moved_to_cur_unnoticed_is_still_the_message() {
+    let uids = |root: &Path| {
+        ["INBOX", "Archive"].map(|folder| {
+            let (_, messages) = load_folder(root, D, L, folder).unwrap();
+            messages.iter().map(|m| m.uid).collect::<Vec<_>>()
+        })
+    };
+    let across: Operation = ("across accounts", &[], |root| {
+        let mailbox = |localpart, mailbox| imap_state::MailboxRef {
+            domain: D,
+            localpart,
+            mailbox,
+        };
+        init_account(root, D, "other").unwrap();
+        let moved = imap_state::transfer_messages_between_accounts(
+            root,
+            mailbox(L, "INBOX"),
+            &[1, 2],
+            mailbox("other", "INBOX"),
+            true,
+            |_| true,
+        );
+        assert_eq!(moved.unwrap(), [(1, 1), (2, 2)]);
+    });
+    for (name, _, operation) in OPERATIONS.iter().chain([&across]) {
+        let control = seeded();
+        deliver_message(control.path(), D, L, b"meanwhile").unwrap();
+        operation(control.path());
+
+        let td = seeded();
+        move_to_cur_unnoticed(td.path());
+        let (_, messages) = load_folder(td.path(), D, L, "INBOX").unwrap();
+        assert!(!messages[0].path.exists(), "the test needs it unnoticed");
+        assert_eq!(
+            crate::maildir::read_message_file(&messages[0].path).unwrap(),
+            b"message 1"
+        );
+        operation(td.path());
+        settle(td.path());
+        assert_eq!(uids(td.path()), uids(control.path()), "{name}");
+        assert_consistent(td.path());
+    }
+}
+
+#[test]
+fn a_file_replaced_during_an_own_change_gets_its_new_size() {
+    for (name, _, operation) in OPERATIONS {
+        let td = seeded();
+        let (_, messages) = load_folder(td.path(), D, L, "INBOX").unwrap();
+        // UID 3 is the one that no operation touches.
+        let (path, spare) = (
+            messages[2].path.clone(),
+            dir(td.path(), "INBOX").join("tmp/spare"),
+        );
+        let mut replaced = false;
+        hooks::set(move |at| {
+            if at == "change:begun" && !std::mem::replace(&mut replaced, true) {
+                fs::write(&spare, [b'y'; 5000]).unwrap();
+                fs::rename(&spare, &path).unwrap();
+            }
+        });
+        operation(td.path());
+        hooks::clear();
+        settle(td.path());
+        let (_, messages) = load_folder(td.path(), D, L, "INBOX").unwrap();
+        let message = messages.iter().find(|m| m.uid == 3).unwrap();
+        assert_eq!(message.size, 5000, "{name}");
+        assert_consistent(td.path());
+    }
+}
+
+/// With timestamps as coarse as FAT's from a file server whose clock is
+/// behind, nothing in them says that a directory changed a moment ago.
+#[test]
+fn a_file_server_with_a_slow_clock_hides_nothing() {
+    for own in [false, true] {
+        for point in ["scan:listed", "after"] {
+            std::thread::spawn(move || {
+                let td = seeded();
+                hooks::use_coarse_stamps();
+                hooks::advance_clock_ms(10_000);
+                settle(td.path());
+                // A new step of 2 seconds, for both files.
+                let step = || millis(SystemTime::now()) / 2_000;
+                let seeded_in = step();
+                while step() == seeded_in {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                // The kernel's clock for timestamps runs a little behind.
+                std::thread::sleep(Duration::from_millis(50));
+                if own {
+                    deliver_message(td.path(), D, L, b"own").unwrap();
+                } else {
+                    drop_file(td.path(), "INBOX", "first");
+                }
+                hooks::advance_clock_ms(RECHECK_MS);
+                let root = td.path().to_path_buf();
+                let mut dropped = false;
+                hooks::set(move |at| {
+                    if at == point && !std::mem::replace(&mut dropped, true) {
+                        drop_file(&root, "INBOX", "second");
+                    }
+                });
+                load_folder(td.path(), D, L, "INBOX").unwrap();
+                hooks::at("after");
+                hooks::clear();
+                settle(td.path());
+                assert!(bodies(td.path(), "INBOX").contains("Subject: second\r\n\r\n"));
+                assert_consistent(td.path());
+            })
+            .join()
+            .unwrap_or_else(|_| panic!("own: {own}, {point}"));
+        }
+    }
+}
+
+/// Copies are on disk before anything relies on them, and are made without
+/// keeping other sessions waiting.
+#[test]
+fn copies_are_synced_before_they_are_indexed() {
+    let across: Operation = ("across accounts", &[], |root| {
+        let mailbox = |localpart| imap_state::MailboxRef {
+            domain: D,
+            localpart,
+            mailbox: "INBOX",
+        };
+        init_account(root, D, "other").unwrap();
+        imap_state::transfer_messages_between_accounts(
+            root,
+            mailbox(L),
+            &[1, 2],
+            mailbox("other"),
+            true,
+            |_| true,
+        )
+        .unwrap();
+    });
+    let copies = OPERATIONS.iter().filter(|(name, ..)| name.contains("copy"));
+    for (name, _, operation) in copies.chain([&across]) {
+        let td = seeded();
+        let seen = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let (log, root) = (seen.clone(), td.path().to_path_buf());
+        hooks::set(move |at| {
+            if at == "copies:synced" {
+                // Takes the write lock.
+                deliver_message(&root, D, L, b"meanwhile").unwrap();
+            }
+            if at == "copies:synced" || at == "change:begun" {
+                log.borrow_mut().push(at.to_string());
+            }
+        });
+        operation(td.path());
+        hooks::clear();
+        assert_eq!(
+            seen.borrow()[..2],
+            ["copies:synced", "change:begun"],
+            "{name}"
+        );
+        for folder in ["INBOX", "Archive"] {
+            let left = fs::read_dir(dir(td.path(), folder).join("tmp")).unwrap();
+            assert_eq!(left.count(), 0, "{name}");
+        }
+        assert_consistent(td.path());
+    }
+}
+
 #[test]
 fn a_steady_stream_of_deliveries_does_not_hide_a_file() {
     let td = seeded();
-    hooks::advance_clock_ms(2 * RECHECK_MS);
-    load_all(td.path());
+    settle(td.path());
     let root = td.path().to_path_buf();
     let mut dropped = false;
     hooks::set(move |at| {
@@ -311,8 +500,7 @@ fn a_file_dropped_during_a_scan_is_found_by_the_next() {
                     hooks::use_coarse_stamps();
                 }
                 let td = seeded();
-                hooks::advance_clock_ms(2 * RECHECK_MS);
-                load_all(td.path());
+                settle(td.path());
                 hooks::advance_clock_ms(-hooks::clock_offset_ms());
                 drop_file(td.path(), "INBOX", "first");
                 // With coarse stamps the first file may look like the seeding.
@@ -340,10 +528,9 @@ fn a_file_dropped_during_a_scan_is_found_by_the_next() {
 }
 
 #[test]
-fn a_quiet_folder_is_rechecked_once_and_then_left_alone() {
+fn a_quiet_folder_is_rechecked_and_then_left_alone() {
     let td = seeded();
-    hooks::advance_clock_ms(2 * RECHECK_MS);
-    load_all(td.path());
+    settle(td.path());
     let start = scans(td.path(), "INBOX");
     deliver_message(td.path(), D, L, b"one").unwrap();
     for _ in 0..5 {
@@ -354,7 +541,8 @@ fn a_quiet_folder_is_rechecked_once_and_then_left_alone() {
         hooks::advance_clock_ms(RECHECK_MS);
         load_all(td.path());
     }
-    assert_eq!(scans(td.path(), "INBOX"), start + 1);
+    // Once for the delivery, and once more to confirm that listing.
+    assert_eq!(scans(td.path(), "INBOX"), start + 2);
 }
 
 #[test]
@@ -533,7 +721,14 @@ fn polling_does_not_wait_for_a_writer() {
 
 /// Run `role` of [`child`] in a process of its own.
 fn spawn(role: &str, root: &Path, argument: &str) -> Child {
-    Command::new(std::env::current_exe().unwrap())
+    // This very program, even when its file was replaced by a new build.
+    let program = if cfg!(target_os = "linux") {
+        PathBuf::from("/proc/self/exe")
+    } else {
+        std::env::current_exe().unwrap()
+    };
+    let mut command = Command::new(program);
+    command
         .args([
             "--exact",
             "folder_sync::tests::child",
@@ -544,8 +739,32 @@ fn spawn(role: &str, root: &Path, argument: &str) -> Child {
         .env("RMAIL_TEST_ROOT", root)
         .env("RMAIL_TEST_ARGUMENT", argument)
         .stdout(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .unwrap()
+}
+
+fn assert_finished(child: Child) {
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// Wait for a child that a hook kills.
+fn assert_killed(child: Child, context: &str) {
+    use std::os::unix::process::ExitStatusExt;
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(
+        output.status.signal(),
+        Some(libc::SIGKILL),
+        "{context}: {}: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]
@@ -648,9 +867,7 @@ fn processes_and_other_programs_share_a_mailbox() {
         .map(|worker| spawn("work", td.path(), &worker.to_string()))
         .collect::<Vec<_>>();
     children.extend((0..2).map(|dropper| spawn("drop", td.path(), &dropper.to_string())));
-    for mut child in children {
-        assert!(child.wait().unwrap().success());
-    }
+    children.into_iter().for_each(assert_finished);
     hooks::advance_clock_ms(RECHECK_MS);
     load_all(td.path());
     assert_consistent(td.path());
@@ -693,8 +910,8 @@ fn a_crash_at_any_point_leaves_nothing_behind_that_is_not_repaired() {
 }
 
 fn check_crashed(children: &mut Vec<(tempfile::TempDir, String, Child)>) {
-    for (td, argument, mut child) in children.drain(..) {
-        assert!(!child.wait().unwrap().success(), "{argument} did not crash");
+    for (td, argument, child) in children.drain(..) {
+        assert_killed(child, &argument);
         // The recheck is due at the latest; most cases need no waiting.
         hooks::advance_clock_ms(RECHECK_MS);
         load_all(td.path());
@@ -724,8 +941,7 @@ fn check_crashed(children: &mut Vec<(tempfile::TempDir, String, Child)>) {
 #[test]
 fn a_delivery_that_was_committed_survives_a_crash() {
     let td = seeded();
-    let mut child = spawn("crash", td.path(), "deliver/append:committed/0");
-    assert!(!child.wait().unwrap().success());
+    assert_killed(spawn("crash", td.path(), "deliver/append:committed/0"), "");
     let (_, messages) = load_folder(td.path(), D, L, "INBOX").unwrap();
     let last = messages.iter().max_by_key(|message| message.uid).unwrap();
     assert_eq!(
@@ -742,8 +958,7 @@ fn an_interrupted_import_continues_where_it_stopped() {
         drop_file(td.path(), "INBOX", &format!("file-{index}"));
     }
     // Killed after the second step, one message each.
-    let mut child = spawn("crash", td.path(), "import/import:step/1");
-    assert!(!child.wait().unwrap().success());
+    assert_killed(spawn("crash", td.path(), "import/import:step/1"), "");
     let uids = || {
         db(td.path())
             .prepare("SELECT filename, uid FROM messages WHERE filename LIKE 'file-%' ORDER BY uid")
@@ -844,8 +1059,7 @@ fn an_account_from_the_previous_schema_is_upgraded() {
 fn an_upgrade_that_crashes_starts_over() {
     let td = old_account();
     let before = schema(td.path());
-    let mut child = spawn("crash", td.path(), "open/schema:changed/0");
-    assert!(!child.wait().unwrap().success());
+    assert_killed(spawn("crash", td.path(), "open/schema:changed/0"), "");
     assert_eq!(schema(td.path()), before);
     assert_upgraded(td.path());
 }
@@ -856,9 +1070,7 @@ fn processes_that_open_an_old_account_at_once_upgrade_it_once() {
     let children = (0..6)
         .map(|_| spawn("crash", td.path(), "open/never/0"))
         .collect::<Vec<_>>();
-    for mut child in children {
-        assert!(child.wait().unwrap().success());
-    }
+    children.into_iter().for_each(assert_finished);
     assert_upgraded(td.path());
 }
 
@@ -900,7 +1112,7 @@ fn a_schema_change_needs_a_new_version() {
         .unwrap();
     assert_eq!(
         (version, fingerprint),
-        (3, 17_582_893_241_882_765_780),
+        (3, 11_213_007_913_746_051_901),
         "the account schema changed: raise STATE_SCHEMA_VERSION in imap_state.rs, make sure the \
          migration handles accounts from the previous version, and update this fingerprint"
     );
@@ -938,6 +1150,35 @@ fn an_account_deleted_or_restored_while_open_is_opened_afresh() {
         load_folder(&mail, D, L, folder).unwrap();
     }
     assert_consistent(&mail);
+}
+
+/// From before the tables of JMAP: no message is in its record of changes.
+#[test]
+fn an_account_older_than_jmap_is_indexed_for_it() {
+    let td = old_account();
+    let conn = db(td.path());
+    let names = conn
+        .prepare(
+            "SELECT type || ' ' || name FROM sqlite_master
+             WHERE name LIKE 'jmap_%' AND type IN ('trigger', 'table') ORDER BY type DESC",
+        )
+        .unwrap()
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert!(names.len() > 5, "{names:?}");
+    for name in names {
+        conn.execute_batch(&format!("DROP {name}")).unwrap();
+    }
+    let indexed = || -> i64 {
+        crate::jmap::store::sync_account(td.path(), D, L).unwrap();
+        conn.query_row("SELECT COUNT(*) FROM jmap_emails", [], |row| row.get(0))
+            .unwrap()
+    };
+    assert_eq!(indexed(), 3);
+    append_message(td.path(), D, L, "INBOX", b"another", vec![]).unwrap();
+    assert_eq!(indexed(), 4);
 }
 
 #[test]
@@ -995,6 +1236,25 @@ fn a_wrong_storage_total_never_refuses_mail_and_is_repaired() {
     load_all(td.path());
     assert_consistent(td.path());
     assert!(append_message(td.path(), D, L, "INBOX", &[b'x'; 90], vec![]).is_err());
+}
+
+/// Another session's delivery between adding up the messages and correcting
+/// the total must not be left out of it.
+#[test]
+fn a_delivery_during_the_quota_check_is_counted() {
+    let td = seeded();
+    imap_state::set_storage_quota(td.path(), D, L, Some(100)).unwrap();
+    let root = td.path().to_path_buf();
+    let mut delivered = false;
+    hooks::set(move |at| {
+        if at == "usage:added_up" && !std::mem::replace(&mut delivered, true) {
+            deliver_message(&root, D, L, b"meanwhile").unwrap();
+        }
+    });
+    assert!(append_message(td.path(), D, L, "INBOX", &[b'x'; 90], vec![]).is_err());
+    hooks::clear();
+    assert_eq!(bodies(td.path(), "INBOX").len(), 4);
+    assert_consistent(td.path());
 }
 
 /// Renaming a folder while sessions look at it keeps its messages: at no

@@ -688,7 +688,9 @@ pub(crate) async fn ai_action(
         let Some(message) = messages.into_iter().find(|message| message.uid == uid) else {
             return Ok(Err((StatusCode::NOT_FOUND, "no such message".to_string())));
         };
-        let parsed = rmail_common::mime::parse_message(&std::fs::read(&message.path)?);
+        let parsed = rmail_common::mime::parse_message(&rmail_common::maildir::read_message_file(
+            &message.path,
+        )?);
         let max_input = setting(&state.db_path, "classifier.max_input_bytes")
             .and_then(|value| value.as_u64())
             .unwrap_or(2048) as usize;

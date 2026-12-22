@@ -18,8 +18,8 @@
 //!    directories are listed. A file that appears later either changes the
 //!    generation, so the next look finds a difference and scans again, or gets
 //!    the same timestamp because the file system's clock is coarse. The latter
-//!    needs the directory to have changed within [`SETTLE_MS`] of the scan, and
-//!    then the scan leaves a *recheck* due.
+//!    needs the directory to have changed just before the scan, so a scan
+//!    leaves a *recheck* due after [`SETTLE_MS`].
 //!
 //! 2. **After a change of rMail's own** ([`OwnChange`]): a delivery, APPEND,
 //!    COPY, MOVE or expunge. Scanning there would make every delivery cost as
@@ -32,10 +32,15 @@
 //!    that is already due.
 //!
 //! A recheck lists the directories once, whatever their generation says, the
-//! next time anything looks at the folder after it falls due. Only a scan that
-//! started after the directories had been quiet for [`SETTLE_MS`] clears it.
-//! Every hidden file is therefore indexed by a later scan, however coarse or
-//! equal the timestamps are (up to the 2 seconds of FAT).
+//! next time anything looks at the folder after it falls due. No further one is
+//! needed when a listing at least [`SETTLE_MS`] earlier already saw the same
+//! generation: whatever that listing could have missed had arrived by now, and
+//! whatever comes from now on gets a later timestamp. Every hidden file is
+//! therefore indexed by a later scan, however coarse or equal the timestamps
+//! are (up to the 2 seconds of FAT).
+//!
+//! The timestamps are only compared with each other, never with this machine's
+//! clock: the directories may be on a file server whose clock is wrong.
 //!
 //! When the directories did not match before rMail's own change, the stored
 //! generation is left alone, so that the difference is still there for the
@@ -51,10 +56,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// A directory that changed more recently than this could change again without
-/// its timestamps moving. The coarsest file system has steps of 2 seconds
-/// (FAT); the rest covers the kernel stamping files with a clock that is a
-/// few milliseconds behind the one read here.
+/// How long a directory can change again without its timestamps moving. The
+/// coarsest file system has steps of 2 seconds (FAT); the rest is a margin.
 const SETTLE_MS: i64 = 3_000;
 /// How long a file hidden by one of rMail's own changes may stay unnoticed.
 /// This also bounds the cost: a busy folder is listed once in this period
@@ -85,14 +88,20 @@ struct FolderRow {
     id: i64,
     token: FolderToken,
     generations: (i64, i64),
+    /// When the directories must be listed again although they look unchanged,
+    /// in milliseconds since the epoch; 0 for never.
     recheck_at: i64,
+    /// The stored generation has been listed already, at least [`SETTLE_MS`]
+    /// before `recheck_at`.
+    listed: bool,
 }
 
 fn folder_row(conn: &Connection, name: &str) -> Result<Option<FolderRow>> {
     conn.prepare_cached(
         "SELECT id, mailbox_id, uidvalidity, uidnext, highest_modseq, layout,
                 new_generation, cur_generation, recheck_at,
-                EXISTS(SELECT 1 FROM messages WHERE folder_id = folders.id AND recent != 0)
+                EXISTS(SELECT 1 FROM messages WHERE folder_id = folders.id AND recent != 0),
+                listed
          FROM folders WHERE name = ?1",
     )?
     .query_row(params![name], |row| {
@@ -108,69 +117,49 @@ fn folder_row(conn: &Connection, name: &str) -> Result<Option<FolderRow>> {
             },
             generations: (row.get(6)?, row.get(7)?),
             recheck_at: row.get(8)?,
+            listed: row.get(10)?,
         })
     })
     .optional()
     .map_err(Into::into)
 }
 
-/// The generations of `new/` and `cur/`, and their newest timestamp.
-struct Stamps {
-    generations: (i64, i64),
-    newest_ms: i64,
-}
-
-impl Stamps {
-    /// `None` when a directory is missing. It is not created here: without
-    /// the write lock, this may be a folder that is just being renamed.
-    fn read(dir: &Path) -> Result<Option<Self>> {
-        let both = || -> std::io::Result<_> {
-            Ok((
-                directory_generation(&dir.join("new"))?,
-                directory_generation(&dir.join("cur"))?,
-            ))
-        };
-        match both() {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            result => {
-                let ((new, new_ms), (cur, cur_ms)) = result?;
-                Ok(Some(Self {
-                    generations: (new, cur),
-                    newest_ms: new_ms.max(cur_ms),
-                }))
-            }
-        }
+/// The generations of `new/` and `cur/`. `None` when a directory is missing:
+/// it is not created here, because without the write lock this may be a folder
+/// that is just being renamed.
+fn generations(dir: &Path) -> Result<Option<(i64, i64)>> {
+    let both = || -> std::io::Result<_> {
+        Ok((
+            directory_generation(&dir.join("new"))?,
+            directory_generation(&dir.join("cur"))?,
+        ))
+    };
+    match both() {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        result => Ok(Some(result?)),
     }
 }
 
-fn directory_generation(path: &Path) -> std::io::Result<(i64, i64)> {
+fn directory_generation(path: &Path) -> std::io::Result<i64> {
     use std::hash::{Hash, Hasher};
 
     let metadata = fs::metadata(path)?;
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    let modified = metadata.modified()?;
     #[cfg(test)]
     if let Some(stamp) = hooks::coarse_stamp(&metadata) {
         stamp.hash(&mut hasher);
-        return Ok((hasher.finish() as i64, stamp * 1_000));
+        return Ok(hasher.finish() as i64);
     }
     metadata.len().hash(&mut hasher);
-    modified.hash(&mut hasher);
-    let mut newest = millis(modified);
+    metadata.modified()?.hash(&mut hasher);
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         metadata.ino().hash(&mut hasher);
         metadata.ctime().hash(&mut hasher);
         metadata.ctime_nsec().hash(&mut hasher);
-        newest = newest.max(
-            metadata
-                .ctime()
-                .saturating_mul(1_000)
-                .saturating_add(metadata.ctime_nsec() / 1_000_000),
-        );
     }
-    Ok((hasher.finish() as i64, newest))
+    Ok(hasher.finish() as i64)
 }
 
 fn millis(time: SystemTime) -> i64 {
@@ -196,11 +185,8 @@ enum Need {
     Scan,
 }
 
-fn need(row: &FolderRow, stamps: Option<&Stamps>, now: i64) -> Need {
-    let Some(stamps) = stamps else {
-        return Need::Scan;
-    };
-    if row.generations != stamps.generations {
+fn need(row: &FolderRow, generations: Option<(i64, i64)>, now: i64) -> Need {
+    if Some(row.generations) != generations {
         Need::Scan
     } else if row.recheck_at != 0
         // A recheck further away than one is ever scheduled means that the
@@ -235,11 +221,10 @@ pub(crate) fn reconcile_folder(
 
 fn reconcile_in_slices(conn: &Connection, dir: &Path, name: &str, slice: Duration) -> Result<()> {
     let row = folder_row(conn, name)?.context("missing folder")?;
-    match need(&row, Stamps::read(dir)?.as_ref(), now_ms()) {
-        Need::Nothing => return Ok(()),
-        Need::Recheck => {}
-        Need::Scan => import_new_files(conn, dir, name, slice)?,
+    if need(&row, generations(dir)?, now_ms()) == Need::Nothing {
+        return Ok(());
     }
+    import_new_files(conn, dir, name, slice)?;
     loop {
         // Listed and compared under the write lock: otherwise a delivery
         // committed between listing the files and reading the rows would look
@@ -263,7 +248,7 @@ fn reconcile_in_slices(conn: &Connection, dir: &Path, name: &str, slice: Duratio
 /// is not stored here.
 ///
 /// It reads every file's metadata as well, so that reading it again under the
-/// lock does not wait for a slow disk.
+/// lock, to compare the sizes, does not wait for a slow disk.
 fn import_new_files(conn: &Connection, dir: &Path, name: &str, slice: Duration) -> Result<()> {
     let row = folder_row(conn, name)?.context("missing folder")?;
     let known = conn
@@ -401,8 +386,8 @@ fn scan_slice(tx: &Transaction<'_>, dir: &Path, name: &str, slice: Duration) -> 
     // The clock and the generation are read before the listing: see the
     // module documentation.
     let now = now_ms();
-    let stamps = Stamps::read(dir)?.context("the mailbox directory is gone")?;
-    let need = need(&row, Some(&stamps), now);
+    let seen = generations(dir)?.context("the mailbox directory is gone")?;
+    let need = need(&row, Some(seen), now);
     if need == Need::Nothing {
         // Another session scanned while this one waited for the lock.
         return Ok(true);
@@ -453,15 +438,7 @@ fn scan_slice(tx: &Transaction<'_>, dir: &Path, name: &str, slice: Duration) -> 
     // the cap stays well below the 5 seconds a writer waits for the lock.
     let slice = slice.max((started.elapsed() * 2).min(slice * 4));
     let mut progress = Progress::new(&row, slice);
-    let complete = apply_differences(
-        tx,
-        dir,
-        row.id,
-        &known,
-        &added,
-        need == Need::Scan,
-        &mut progress,
-    )?;
+    let complete = apply_differences(tx, dir, row.id, &known, &added, &mut progress)?;
     progress.save(tx, row.id)?;
     if !complete {
         return Ok(false);
@@ -469,27 +446,21 @@ fn scan_slice(tx: &Transaction<'_>, dir: &Path, name: &str, slice: Duration) -> 
     if need == Need::Scan {
         repair_usage(tx)?;
     }
-    let settled_at = stamps.newest_ms.saturating_add(SETTLE_MS);
-    let recheck_at = if settled_at <= now {
-        0
-    } else if need == Need::Scan {
-        settled_at.min(now + RECHECK_MS)
-    } else {
-        // rMail itself is busy in this folder. Rechecking as soon as it
-        // settles would list the folder every two seconds.
-        now + RECHECK_MS
+    let (recheck_at, listed) = match need {
+        Need::Scan => (now + SETTLE_MS, true),
+        // This listing confirms an earlier one. Not when the clock was set
+        // back, as nothing tells then how long ago that was.
+        Need::Recheck if row.listed && now >= row.recheck_at => (0, false),
+        // rMail itself changed the folder and may be busy in it. Rechecking
+        // as soon as possible would list the folder every few seconds.
+        _ => (now + RECHECK_MS, true),
     };
     tx.execute(
         "UPDATE folders
-         SET new_generation = ?1, cur_generation = ?2, recheck_at = ?3,
+         SET new_generation = ?1, cur_generation = ?2, recheck_at = ?3, listed = ?4,
              reconcile_count = reconcile_count + 1
-         WHERE id = ?4",
-        params![
-            stamps.generations.0,
-            stamps.generations.1,
-            recheck_at,
-            row.id
-        ],
+         WHERE id = ?5",
+        params![seen.0, seen.1, recheck_at, listed, row.id],
     )?;
     Ok(true)
 }
@@ -500,7 +471,6 @@ fn apply_differences(
     folder_id: i64,
     known: &HashMap<String, Known>,
     added: &BTreeMap<String, (&'static str, PathBuf)>,
-    check_sizes: bool,
     progress: &mut Progress,
 ) -> Result<bool> {
     let mut relocate = tx
@@ -543,21 +513,19 @@ fn apply_differences(
     }
 
     // Another program may have replaced a file under the same name, for
-    // example to add a header.
-    if check_sizes {
-        let mut resize = tx.prepare_cached(
-            "UPDATE messages SET size = ?1 WHERE folder_id = ?2 AND filename = ?3",
-        )?;
-        for (filename, message) in known {
-            let Some(subdir) = message.found else {
-                continue;
-            };
-            if let Ok(metadata) = fs::symlink_metadata(dir.join(subdir).join(filename))
-                && metadata.len() as i64 != message.size
-            {
-                resize.execute(params![metadata.len() as i64, folder_id, filename])?;
-                progress.layout = layout;
-            }
+    // example to add a header. Looked at in rechecks too: one of rMail's own
+    // changes can hide this like it can hide a new file.
+    let mut resize =
+        tx.prepare_cached("UPDATE messages SET size = ?1 WHERE folder_id = ?2 AND filename = ?3")?;
+    for (filename, message) in known {
+        let Some(subdir) = message.found else {
+            continue;
+        };
+        if let Ok(metadata) = fs::symlink_metadata(dir.join(subdir).join(filename))
+            && metadata.len() as i64 != message.size
+        {
+            resize.execute(params![metadata.len() as i64, folder_id, filename])?;
+            progress.layout = layout;
         }
     }
     Ok(true)
@@ -580,7 +548,7 @@ impl OwnChange {
         let stored = tx
             .prepare_cached("SELECT new_generation, cur_generation FROM folders WHERE id = ?1")?
             .query_row(params![folder_id], |row| Ok((row.get(0)?, row.get(1)?)))?;
-        let indexed = Stamps::read(dir)?.is_some_and(|stamps| stamps.generations == stored);
+        let indexed = generations(dir)? == Some(stored);
         hooks::at("change:begun");
         Ok(Self {
             folder_id,
@@ -593,15 +561,14 @@ impl OwnChange {
     pub(crate) fn record(self, tx: &Connection) -> Result<()> {
         hooks::at("change:made");
         if self.indexed
-            && let Some(stamps) = Stamps::read(&self.dir)?
+            && let Some((new, cur)) = generations(&self.dir)?
         {
             let now = now_ms();
-            let (new, cur) = stamps.generations;
             // An earlier recheck stands: a steady stream of deliveries must
             // not keep putting it off.
             tx.prepare_cached(
                 "UPDATE folders
-                 SET new_generation = ?1, cur_generation = ?2,
+                 SET new_generation = ?1, cur_generation = ?2, listed = 0,
                      recheck_at = CASE WHEN recheck_at = 0 THEN ?3 ELSE MIN(recheck_at, ?3) END
                  WHERE id = ?4",
             )?
@@ -629,7 +596,7 @@ pub fn current_token(
     let Some(row) = folder_row(&conn, &name)? else {
         return Ok(None);
     };
-    if need(&row, Stamps::read(&dir)?.as_ref(), now_ms()) != Need::Nothing {
+    if need(&row, generations(&dir)?, now_ms()) != Need::Nothing {
         return Ok(None);
     }
     Ok(Some(row.token))

@@ -407,7 +407,7 @@ pub(crate) fn get(ctx: &mut Ctx, args: Map<String, Value>) -> MethodResult {
             let data = row
                 .copies
                 .iter()
-                .find_map(|copy| std::fs::read(&copy.path).ok());
+                .find_map(|copy| rmail_common::maildir::read_message_file(&copy.path).ok());
             let Some(data) = data else {
                 not_found.push(id);
                 continue;
@@ -1528,7 +1528,7 @@ pub(crate) fn copy(ctx: &mut Ctx, args: Map<String, Value>) -> MethodResult {
             let data = source
                 .copies
                 .iter()
-                .find_map(|copy| std::fs::read(&copy.path).ok())
+                .find_map(|copy| rmail_common::maildir::read_message_file(&copy.path).ok())
                 .ok_or_else(|| set_error("notFound", "the email's message is gone"))?;
             let targets = target_mailboxes(
                 ctx,

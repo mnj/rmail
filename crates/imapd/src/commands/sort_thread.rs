@@ -194,7 +194,7 @@ fn execute_sort(
         if selected.is_expunged(*uid) {
             continue;
         }
-        let data = std::fs::read(path)?;
+        let data = rmail_common::maildir::read_message_file(path)?;
         let internal_date = selected
             .internal_dates
             .get(uid)
@@ -249,7 +249,7 @@ fn execute_thread(
         if selected.is_expunged(*uid) {
             continue;
         }
-        let data = std::fs::read(path)?;
+        let data = rmail_common::maildir::read_message_file(path)?;
         let internal_date = selected
             .internal_dates
             .get(uid)
