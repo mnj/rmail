@@ -291,13 +291,20 @@ sudo rmail_ctl service restart
 
 `service paths` reads both files and writes a drop-in for each unit
 (`/etc/systemd/system/rmail_*.service.d/50-rmail-paths.conf`) that names the directories outside
-`/opt/rmail`, following symbolic links. It leaves other drop-ins alone, removes its own when they are
+`/opt/rmail`, following symbolic links (a domain's directory moved to another disk, say). Only
+directories that belong to `rmail` are opened up, in a place that only root can change: the services
+own the mail root and the database, and a compromised one must not get into the rest of the system by
+planting a link or changing a setting there. When only a parent such as `/srv/rmail` is in such a
+place, the parent is opened up. System directories, the backups and what belongs to someone else are
+refused; the command says so, and how to allow it with a drop-in of your own.
+
+`service paths` leaves other drop-ins alone, removes its own when they are
 no longer needed, and is run by the package at every installation and upgrade. For the console's
 restart button, also change `/opt/rmail/mail/restart-request` in `rmail_restart.path` and
 `rmail_restart.service` (`systemctl edit --full`). `/opt/rmail` itself must continue to exist.
 
 **Certificates** outside the mail root only need to be readable by `rmail`, and not under `/home`
-or `/root`. When rMail itself renews them there, and `rmail` may write to that directory,
+or `/root`. When rMail itself renews them there, and the directory belongs to `rmail`,
 `service paths` includes it for `rmail_web`.
 
 **GPU models**: a classifier built with the `cuda` or `vulkan` feature needs the GPU's devices, so
@@ -1225,7 +1232,7 @@ The services run sandboxed and can only write under their mail root, so certific
 `<mail_root>/tls` by default. If `global.tls_cert`/`global.tls_key` point somewhere rMail cannot write
 (for example a leftover certbot path under `/etc/letsencrypt`), issuing installs into `<mail_root>/tls`
 instead and points both settings there; the old certificate keeps serving until the services are
-restarted once. To keep a custom directory, make it writable by the `rmail` user and run
+restarted once. To keep a custom directory, give it to the `rmail` user (`chown`) and run
 `sudo rmail_ctl service paths`, which lets `rmail_web` write there. The directory is checked before the CA is
 asked for a certificate, so a failure never wastes an issuance.
 

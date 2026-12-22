@@ -147,6 +147,11 @@ fn common_owner(owned: &[(PathBuf, u32)], service: Option<u32>) -> Result<u32> {
     Ok(*uid)
 }
 
+/// The user and group id of the user the services run as, where there is one.
+pub fn service_ids() -> Result<Option<(u32, u32)>> {
+    Ok(Account::by_name(SERVICE_USER)?.map(|account| (account.uid, account.gid)))
+}
+
 struct Account {
     uid: libc::uid_t,
     gid: libc::gid_t,

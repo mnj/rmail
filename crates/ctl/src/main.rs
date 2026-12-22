@@ -1110,8 +1110,13 @@ async fn run(command: Commands, import: Option<String>) -> Result<()> {
             ServiceAction::ApplyRequest { file } => apply_restart_request(&file)?,
             ServiceAction::Paths { certificates: true } => {
                 let db_path = StoragePaths::read(&default_config_path())?.db_path;
+                use std::io::Write;
+                use std::os::unix::ffi::OsStrExt;
                 for dir in rmail_common::acme::own_certificate_directories(db_path.as_ref())? {
-                    println!("{}", dir.display());
+                    // A setting can hold a line break.
+                    let mut out = std::io::stdout();
+                    out.write_all(dir.as_os_str().as_bytes())?;
+                    out.write_all(b"\0")?;
                 }
             }
             ServiceAction::Paths { .. } => allow_data_paths()?,
@@ -2283,7 +2288,7 @@ fn allow_data_paths() -> Result<()> {
             .context("reading the certificate settings")?;
         if output.status.success() {
             let list = String::from_utf8_lossy(&output.stdout);
-            certificates.extend(list.lines().map(PathBuf::from));
+            certificates.extend(list.split_terminator('\0').map(PathBuf::from));
         } else {
             eprint!(
                 "Certificate directories were not checked. {}",
@@ -2291,16 +2296,31 @@ fn allow_data_paths() -> Result<()> {
             );
         }
     }
-    let changed = unit_paths::apply(
+    let (uid, gid) = privileges::service_ids()?.context("there is no rmail user")?;
+    let mut backups = vec![PathBuf::from("/var/backups/rmail")];
+    backups.extend(
+        unit_paths::environment_value(&environment, "RMAIL_BACKUP_DIR")
+            .map(PathBuf::from)
+            .map(|dir| dir.canonicalize().unwrap_or(dir)),
+    );
+    let rules = unit_paths::Rules {
+        uid,
+        gid,
+        config: Path::new(&config).canonicalize()?,
+        backups,
+        owner: unit_paths::owner,
+    };
+    let outcome = unit_paths::apply(
         Path::new("/etc/systemd/system"),
         RMAIL_SYSTEMD_UNITS,
         &unit_paths::data_directories(&mail_roots, db_path),
         &certificates,
+        &rules,
     )?;
-    if changed {
+    if outcome.changed {
         let _ = Command::new("systemctl").arg("daemon-reload").status();
         println!("Restart the services to apply this: sudo rmail_ctl service restart");
-    } else {
+    } else if outcome.refused.is_empty() {
         println!("The services can write where the data is; nothing to change");
     }
     Ok(())
