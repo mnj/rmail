@@ -60,10 +60,13 @@ pub struct Manifest {
 }
 
 /// How much a backup or restore wrote.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Summary {
     pub files: usize,
     pub bytes: u64,
+    /// Files a restore could not put where they belong, and where they are
+    /// instead.
+    pub set_aside: Vec<(PathBuf, PathBuf)>,
 }
 
 type Archive = tar::Builder<zstd::stream::write::Encoder<'static, File>>;
@@ -115,13 +118,15 @@ fn add_file(
     } else {
         path.to_path_buf()
     };
-    let mut file = File::open(&source).with_context(|| format!("reading {}", path.display()))?;
+    let file = File::open(&source).with_context(|| format!("reading {}", path.display()))?;
     let metadata = file.metadata()?;
     let mut header = tar::Header::new_gnu();
     header.set_metadata(&fs::metadata(path).unwrap_or(metadata.clone()));
     header.set_size(metadata.len());
+    // A file still being written to (a log) may have grown since: anything past
+    // the size in its header would garble the rest of the archive.
     archive
-        .append_data(&mut header, name, &mut file)
+        .append_data(&mut header, name, file.take(metadata.len()))
         .with_context(|| format!("archiving {}", path.display()))?;
     if source != path {
         let _ = fs::remove_file(&source);
@@ -197,7 +202,7 @@ fn write_archive(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    fs::create_dir_all(parent)?;
+    fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
     let partial = out.with_extension("partial");
     let scratch = parent.join(format!(".rmail-backup-{:016x}", rand::random::<u64>()));
     // Snapshots hold password hashes and keys: owner only, whatever the umask.
@@ -207,7 +212,9 @@ fn write_archive(
         use std::os::unix::fs::DirBuilderExt;
         builder.mode(0o700);
     }
-    builder.create(&scratch)?;
+    builder
+        .create(&scratch)
+        .with_context(|| format!("writing in {}", parent.display()))?;
     let result = (|| {
         let file =
             File::create(&partial).with_context(|| format!("creating {}", partial.display()))?;
@@ -464,8 +471,10 @@ fn unpack(entry: &mut tar::Entry<'_, Reader>, target: &Path, summary: &mut Summa
 /// Existing data is moved aside with `force`; without it, the restore
 /// refuses to start. The configuration and TLS files are restored only
 /// where none exist yet; an existing configuration gets the backup's
-/// beside it as `<config>.from-backup`. If the restore fails, the data that
-/// was moved aside is put back.
+/// beside it as `<config>.from-backup`. The services' user, who runs a
+/// restore, often cannot write where those two belong (`/etc`): they then go
+/// next to the database, as [`Summary::set_aside`] says. If the restore
+/// fails, the data that was moved aside is put back.
 pub fn restore_full(archive_path: &Path, targets: &Sources, force: bool) -> Result<Summary> {
     let manifest = read_manifest(archive_path)?;
     if manifest.kind != "full" {
@@ -573,7 +582,23 @@ fn replace_all(
             }
             _ => continue,
         };
-        unpack(&mut entry, &target, &mut summary)?;
+        match unpack(&mut entry, &target, &mut summary) {
+            Err(error) if matches!(top.as_str(), "config" | "tls") && not_writable(&error) => {
+                let mut name = std::ffi::OsString::new();
+                if top == "tls" {
+                    // The certificate and the key can have the same name.
+                    name.push(format!("tls-{}-", rest.display()));
+                }
+                name.push(target.file_name().unwrap_or_default());
+                if target.extension().is_none_or(|e| e != "from-backup") {
+                    name.push(".from-backup");
+                }
+                let instead = targets.db.with_file_name(name);
+                unpack(&mut entry, &instead, &mut summary)?;
+                summary.set_aside.push((target, instead));
+            }
+            unpacked => unpacked?,
+        }
     }
     if targets.db.exists() {
         File::open(&targets.db)?.sync_all()?;
@@ -588,6 +613,15 @@ pub struct RestoredAccount {
     pub summary: Summary,
     /// Where the account's previous data is now, if there was any.
     pub moved_aside: Vec<PathBuf>,
+}
+
+/// Whether a file could not be created for want of permission. ([`unpack`]
+/// has then read nothing of the entry yet.)
+fn not_writable(error: &anyhow::Error) -> bool {
+    use std::io::ErrorKind::{PermissionDenied, ReadOnlyFilesystem};
+    error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|error| matches!(error.kind(), PermissionDenied | ReadOnlyFilesystem))
 }
 
 /// Restore an account backup, as its own account or as `address`. The
@@ -639,7 +673,7 @@ pub fn restore_account(
 /// A dated full backup in `dir` (`rmail-YYYYMMDD-HHMMSS.tar.zst`), keeping
 /// the newest `keep` of them.
 pub fn create_in_dir(sources: &Sources, dir: &Path, keep: usize) -> Result<(PathBuf, Summary)> {
-    fs::create_dir_all(dir)?;
+    fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     let name = format!(
         "rmail-{}.tar.zst",
         chrono::Utc::now().format("%Y%m%d-%H%M%S")
@@ -752,6 +786,82 @@ mod tests {
             "the configuration in place is kept"
         );
         assert!(target_root.join("rmail.toml.from-backup").exists());
+    }
+
+    #[test]
+    fn files_that_belong_where_the_user_cannot_write_do_not_stop_a_restore() {
+        use std::os::unix::fs::PermissionsExt;
+        if crate::privileges::is_root() {
+            return; // root can write anywhere
+        }
+        let td = tempfile::tempdir().unwrap();
+        let mut sources = server(&td.path().join("live"));
+        for name in ["cert.pem", "key.pem"] {
+            let path = td.path().join("live").join(name);
+            fs::write(&path, name).unwrap();
+            sources.tls.push(path);
+        }
+        let out = td.path().join("full.tar.zst");
+        create_full(&sources, &out).unwrap();
+
+        // As installed: /etc/rmail is root's, the data the service user's.
+        let etc = td.path().join("etc");
+        let data = td.path().join("data");
+        fs::create_dir_all(&etc).unwrap();
+        fs::create_dir_all(&data).unwrap();
+        fs::write(etc.join("config.toml"), "# in place\n").unwrap();
+        fs::set_permissions(&etc, fs::Permissions::from_mode(0o555)).unwrap();
+        let targets = Sources {
+            config: Some(etc.join("config.toml")),
+            db: data.join("rmail.db"),
+            mail_root: data.join("mail"),
+            tls: vec![etc.join("tls/cert.pem"), etc.join("tls/key.pem")],
+        };
+        let restored = restore_full(&out, &targets, false);
+        fs::set_permissions(&etc, fs::Permissions::from_mode(0o755)).unwrap();
+        let summary = restored.unwrap();
+        assert!(crate::db::mailbox_exists(&targets.db, "user@example.test").unwrap());
+        assert_eq!(summary.set_aside.len(), 3, "{summary:?}");
+        let read = |name: &str| fs::read_to_string(data.join(name)).unwrap();
+        assert_eq!(read("config.toml.from-backup"), "[global]\n");
+        assert_eq!(read("tls-0-cert.pem.from-backup"), "cert.pem");
+        assert_eq!(read("tls-1-key.pem.from-backup"), "key.pem");
+    }
+
+    /// Files under /proc have a length of 0 and contents all the same, as if
+    /// they grew between the two being read.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_that_grows_while_it_is_archived_does_not_garble_the_rest() {
+        let td = tempfile::tempdir().unwrap();
+        let after = td.path().join("after");
+        fs::write(&after, "intact").unwrap();
+        let out = File::create(td.path().join("out.tar.zst")).unwrap();
+        let mut archive = tar::Builder::new(zstd::stream::write::Encoder::new(out, 0).unwrap());
+        let mut summary = Summary::default();
+        for (path, name) in [(Path::new("/proc/self/status"), "grown"), (&after, "after")] {
+            add_file(&mut archive, path, Path::new(name), td.path(), &mut summary).unwrap();
+        }
+        archive.into_inner().unwrap().finish().unwrap();
+
+        let mut contents = Vec::new();
+        for entry in open_archive(&td.path().join("out.tar.zst"))
+            .unwrap()
+            .entries()
+            .unwrap()
+        {
+            let mut entry = entry.unwrap();
+            let mut text = String::new();
+            entry.read_to_string(&mut text).unwrap();
+            contents.push((entry.path().unwrap().into_owned(), text));
+        }
+        assert_eq!(
+            contents,
+            [
+                (PathBuf::from("grown"), String::new()),
+                (PathBuf::from("after"), "intact".to_string()),
+            ]
+        );
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use rmail_common::config::Config;
+use rmail_common::config::{Config, StoragePaths, default_config_path, default_mail_root};
 use rmail_common::db;
 use rmail_common::terminal::{printable, printable_json};
 use rmail_queue_manager::spool::{self, Action, Entry, Filter, Outcome, Selection, Spool};
@@ -18,7 +18,7 @@ use rmail_queuectl::watch;
 #[derive(Parser)]
 #[command(name = "rmail_queuectl")]
 struct Cli {
-    /// Mail root directory (overrides RMAIL_MAIL_ROOT env)
+    /// Mail root directory (defaults to RMAIL_MAIL_ROOT or the configured one)
     #[arg(long)]
     mail_root: Option<String>,
 
@@ -149,11 +149,16 @@ enum AliasAction {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    let mail_root = cli
-        .mail_root
-        .or_else(|| std::env::var("RMAIL_MAIL_ROOT").ok())
-        .unwrap_or_else(|| "./mail".to_string());
-    let root = PathBuf::from(mail_root);
+    let root = PathBuf::from(cli.mail_root.map_or_else(default_mail_root, Ok)?);
+    // Aliases are in the database, everything else is in the spool.
+    let database = match &cli.command {
+        Some(Commands::Alias { .. }) => Some(StoragePaths::read(&default_config_path())?.db_path),
+        _ => None,
+    };
+    rmail_common::privileges::become_data_owner(
+        database.is_none().then_some(root.as_path()),
+        database.as_deref().map(Path::new),
+    )?;
 
     match cli.command {
         None => cmd_list(&root, Spool::Queue, &Filter::default(), 50, false)?,
@@ -188,9 +193,7 @@ fn main() -> Result<()> {
 }
 
 fn cmd_alias_add(_root: &PathBuf, address: &str, targets: &Vec<String>) -> Result<()> {
-    // Use RMAIL_CONFIG or fall back to config/example.toml
-    let cfg_path =
-        std::env::var("RMAIL_CONFIG").unwrap_or_else(|_| "config/example.toml".to_string());
+    let cfg_path = default_config_path();
     let cfg = Config::load(&cfg_path)?;
     let dbp = cfg.global.db_path.to_string();
     let addr_lc = address.to_ascii_lowercase();
@@ -201,8 +204,7 @@ fn cmd_alias_add(_root: &PathBuf, address: &str, targets: &Vec<String>) -> Resul
 }
 
 fn cmd_alias_remove(_root: &PathBuf, address: &str) -> Result<()> {
-    let cfg_path =
-        std::env::var("RMAIL_CONFIG").unwrap_or_else(|_| "config/example.toml".to_string());
+    let cfg_path = default_config_path();
     let cfg = Config::load(&cfg_path)?;
     let dbp = cfg.global.db_path.to_string();
     let addr_lc = address.to_ascii_lowercase();
@@ -212,8 +214,7 @@ fn cmd_alias_remove(_root: &PathBuf, address: &str) -> Result<()> {
 }
 
 fn cmd_alias_list(_root: &PathBuf) -> Result<()> {
-    let cfg_path =
-        std::env::var("RMAIL_CONFIG").unwrap_or_else(|_| "config/example.toml".to_string());
+    let cfg_path = default_config_path();
     let cfg = Config::load(&cfg_path)?;
     let dbp = cfg.global.db_path.to_string();
     let aliases = db::list_aliases(&dbp)?;

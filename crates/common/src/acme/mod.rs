@@ -979,24 +979,7 @@ fn write_temporary(path: &Path, contents: &[u8], private: bool) -> Result<PathBu
     })?;
     file.write_all(contents)?;
     file.sync_all()?;
-    chown_like_parent(&temporary, parent);
     Ok(temporary)
-}
-
-/// When run as root (the CLI), hand the files to the owner of the directory
-/// so the unprivileged daemons can read them.
-fn chown_like_parent(path: &Path, parent: &Path) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        // SAFETY: geteuid has no preconditions.
-        if unsafe { libc::geteuid() } != 0 {
-            return;
-        }
-        if let Ok(meta) = fs::metadata(parent) {
-            let _ = std::os::unix::fs::chown(path, Some(meta.uid()), Some(meta.gid()));
-        }
-    }
 }
 
 fn install(

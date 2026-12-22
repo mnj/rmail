@@ -50,6 +50,7 @@ pub mod oauth;
 pub mod offsite;
 pub mod oidc;
 pub mod outbound;
+pub mod privileges;
 pub mod proxy;
 pub mod relay_form;
 mod replace_dir;
