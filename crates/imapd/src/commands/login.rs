@@ -70,7 +70,7 @@ pub(crate) async fn handle(
             )
         }
         PasswordAuthResult::Unavailable { mailbox, message } => {
-            record_failure(peer);
+            // Not the client's failure: an outage must not lock it out.
             rmail_common::structured_log!(
                 "error", "imapd", "login_verification_failed",
                 {

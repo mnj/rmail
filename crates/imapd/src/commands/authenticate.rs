@@ -101,7 +101,7 @@ pub(crate) async fn handle_password(
             )
         }
         auth::PasswordAuthResult::Unavailable { mailbox, message } => {
-            record_failure(peer);
+            // Not the client's failure: an outage must not lock it out.
             rmail_common::structured_log!(
                 "error", "imapd", "sasl_verification_failed",
                 { "peer": peer.map(|address| address.to_string()), "mechanism": mechanism, "mailbox": mailbox.as_ref().map(|mailbox| mailbox.address.as_str()), "error": message }
