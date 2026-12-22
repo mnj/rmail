@@ -17,6 +17,7 @@ use tokio::sync::{Mutex, OnceCell};
 use tokio::task::JoinSet;
 use trust_dns_resolver::TokioAsyncResolver;
 use trust_dns_resolver::error::ResolveErrorKind;
+use trust_dns_resolver::proto::op::ResponseCode;
 mod dane;
 
 // Trait object helper so the outbound worker can swap plain and TLS streams dynamically.
@@ -74,6 +75,9 @@ fn configure_resolver_options(
     require_dnssec: bool,
 ) -> trust_dns_resolver::config::ResolverOpts {
     options.validate = require_dnssec;
+    // The default asks for AAAA only when there is no A record, so a host
+    // with a broken IPv4 path would never be tried over IPv6.
+    options.ip_strategy = trust_dns_resolver::config::LookupIpStrategy::Ipv4AndIpv6;
     options.cache_size = DNS_CACHE_ENTRIES;
     options.positive_max_ttl = Some(DNS_POSITIVE_MAX_TTL);
     options.negative_min_ttl = Some(DNS_NEGATIVE_MIN_TTL);
@@ -2829,6 +2833,53 @@ async fn send_due_tls_reports(base: &Path, db_path: &Path, hostname: &str) {
     }
 }
 
+/// The hosts that take mail for `domain`, best preference first.
+async fn mx_targets(resolver: &TokioAsyncResolver, domain: &str) -> anyhow::Result<Vec<Target>> {
+    // Fully qualified, so the answer is about this name and never about one
+    // with a local search domain appended.
+    let name = format!("{}.", domain.trim_end_matches('.'));
+    let started = Instant::now();
+    let mx_result = resolver.mx_lookup(name).await;
+    rmail_common::metrics::observe_dns_duration(started.elapsed());
+    let mut mxs: Vec<(u16, String)> = match mx_result {
+        Ok(mx) => mx
+            .iter()
+            .map(|r| (r.preference(), r.exchange().to_utf8()))
+            .collect(),
+        // The resolver reports every answer without records this way, SERVFAIL
+        // and REFUSED included; only the response code tells them apart.
+        Err(error) => match error.kind() {
+            // RFC 5321 implicit-MX fallback applies only when MX records are
+            // absent, never when DNS itself is unavailable or fails validation.
+            ResolveErrorKind::NoRecordsFound {
+                response_code: ResponseCode::NoError,
+                ..
+            } => Vec::new(),
+            ResolveErrorKind::NoRecordsFound {
+                response_code: ResponseCode::NXDomain,
+                ..
+            } => {
+                return Err(permanent_delivery_error(
+                    format!("recipient domain {domain} does not exist"),
+                    Some("5.1.2"),
+                ));
+            }
+            _ => return Err(error).context("resolving recipient MX records"),
+        },
+    };
+    mxs.sort_by_key(|(preference, _)| *preference);
+    if mxs.iter().any(|(_, host)| host == ".") {
+        return Err(permanent_delivery_error(
+            format!("recipient domain {domain} publishes a Null MX record"),
+            Some("5.1.10"),
+        ));
+    }
+    if mxs.is_empty() {
+        return Ok(vec![Target::mx(domain)]);
+    }
+    Ok(mxs.iter().map(|(_, host)| Target::mx(host)).collect())
+}
+
 async fn deliver_to_remote(
     message_path: &Path,
     message: QueuedMessage,
@@ -2901,37 +2952,7 @@ async fn deliver_to_remote(
     let from_dns = targets.is_empty();
     // Without a route, deliver to the MX hosts.
     if targets.is_empty() {
-        let started = Instant::now();
-        let mx_result = resolver.mx_lookup(domain).await;
-        rmail_common::metrics::observe_dns_duration(started.elapsed());
-        match mx_result {
-            Ok(mx) => {
-                let mut mxs: Vec<(u16, String)> = mx
-                    .iter()
-                    .map(|r| (r.preference(), r.exchange().to_utf8()))
-                    .collect();
-                mxs.sort_by_key(|(p, _)| *p);
-                for (_pref, host) in mxs {
-                    if host == "." {
-                        return Err(permanent_delivery_error(
-                            format!("recipient domain {domain} publishes a Null MX record"),
-                            Some("5.1.10"),
-                        ));
-                    }
-                    targets.push(Target::mx(&host));
-                }
-            }
-            Err(error) if matches!(error.kind(), ResolveErrorKind::NoRecordsFound { .. }) => {
-                // RFC 5321 implicit-MX fallback applies only when MX records are
-                // absent, never when DNS itself is unavailable or fails validation.
-                targets.push(Target::mx(domain));
-            }
-            Err(error) => return Err(error).context("resolving recipient MX records"),
-        }
-    }
-
-    if targets.is_empty() {
-        targets.push(Target::mx(domain));
+        targets = mx_targets(resolver, domain).await?;
     }
 
     // MTA-STS governs delivery to the recipient's MX hosts, not to a relay.
@@ -3387,6 +3408,23 @@ async fn establish_smtp_connection(
     })
 }
 
+/// The order to try a host's addresses in: IPv4 first, then in turn IPv6
+/// and IPv4. IPv4 leads because receivers commonly refuse mail from IPv6
+/// senders without their own reverse DNS; alternating keeps several dead
+/// addresses of one family from using up the time for the other.
+fn address_order(addresses: impl IntoIterator<Item = std::net::IpAddr>) -> Vec<std::net::IpAddr> {
+    let (v4, v6): (Vec<_>, Vec<_>) = addresses.into_iter().partition(|ip| ip.is_ipv4());
+    let (mut v4, mut v6) = (v4.into_iter(), v6.into_iter());
+    let mut ordered = Vec::new();
+    loop {
+        let pair = [v4.next(), v6.next()];
+        if pair.iter().all(Option::is_none) {
+            return ordered;
+        }
+        ordered.extend(pair.into_iter().flatten());
+    }
+}
+
 async fn connect_host_with_fallback(
     resolver: &TokioAsyncResolver,
     host: &str,
@@ -3401,7 +3439,6 @@ async fn connect_host_with_fallback(
     let addresses = lookup_result
         .map_err(|_| anyhow::anyhow!("timed out resolving {host}:{port}"))??
         .iter()
-        .map(|address| std::net::SocketAddr::new(address, port))
         .collect::<Vec<_>>();
     if addresses.is_empty() {
         anyhow::bail!("no addresses found for {host}:{port}");
@@ -3409,7 +3446,8 @@ async fn connect_host_with_fallback(
 
     let deadline = tokio::time::Instant::now() + HOST_CONNECT_BUDGET;
     let mut failures = Vec::new();
-    for address in addresses {
+    for address in address_order(addresses) {
+        let address = std::net::SocketAddr::new(address, port);
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
             break;
@@ -3445,6 +3483,10 @@ mod tests {
             configure_resolver_options(trust_dns_resolver::config::ResolverOpts::default(), true);
 
         assert!(options.validate);
+        assert_eq!(
+            options.ip_strategy,
+            trust_dns_resolver::config::LookupIpStrategy::Ipv4AndIpv6
+        );
         assert_eq!(options.cache_size, DNS_CACHE_ENTRIES);
         assert_eq!(options.positive_max_ttl, Some(DNS_POSITIVE_MAX_TTL));
         assert_eq!(options.negative_min_ttl, Some(DNS_NEGATIVE_MIN_TTL));
@@ -3681,6 +3723,180 @@ mod tests {
         let claimed = Claimed::run(headers, "not json").await;
         let control = claimed.control("maildrop/queue").expect("still queued");
         assert!(Utc::now().timestamp() - control.created_at < 60);
+    }
+
+    const DNS_A: u16 = 1;
+    const DNS_MX: u16 = 15;
+    const DNS_AAAA: u16 = 28;
+
+    fn mx_rdata(preference: u16, host: &str) -> Vec<u8> {
+        let mut rdata = preference.to_be_bytes().to_vec();
+        for label in host.split('.').filter(|label| !label.is_empty()) {
+            rdata.push(label.len() as u8);
+            rdata.extend_from_slice(label.as_bytes());
+        }
+        rdata.push(0);
+        rdata
+    }
+
+    /// A resolver that asks a DNS server on loopback, which answers each
+    /// question with `answer(name, record type)`: a response code and the
+    /// data of the records found, or nothing at all.
+    async fn loopback_dns(
+        answer: impl Fn(&str, u16) -> Option<(u8, Vec<Vec<u8>>)> + Send + 'static,
+    ) -> TokioAsyncResolver {
+        use trust_dns_resolver::config::{NameServerConfigGroup, ResolverConfig, ResolverOpts};
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = socket.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut packet = [0u8; 1500];
+            while let Ok((len, peer)) = socket.recv_from(&mut packet).await {
+                let mut end = 12;
+                let mut name = String::new();
+                while packet[end] != 0 {
+                    let label = usize::from(packet[end]);
+                    name.push_str(std::str::from_utf8(&packet[end + 1..end + 1 + label]).unwrap());
+                    name.push('.');
+                    end += 1 + label;
+                }
+                let record_type = u16::from_be_bytes([packet[end + 1], packet[end + 2]]);
+                let question = 12..end + 5;
+                assert!(question.end <= len);
+                let Some((code, records)) = answer(&name.to_ascii_lowercase(), record_type) else {
+                    continue;
+                };
+                // Response, recursion desired and available.
+                let mut reply = vec![packet[0], packet[1], 0x81, 0x80 | code, 0, 1];
+                reply.extend_from_slice(&(records.len() as u16).to_be_bytes());
+                reply.extend_from_slice(&[0; 4]);
+                reply.extend_from_slice(&packet[question]);
+                for rdata in records {
+                    reply.extend_from_slice(&[0xc0, 12]);
+                    reply.extend_from_slice(&record_type.to_be_bytes());
+                    reply.extend_from_slice(&[0, 1, 0, 0, 0, 60]);
+                    reply.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+                    reply.extend_from_slice(&rdata);
+                }
+                let _ = socket.send_to(&reply, peer).await;
+            }
+        });
+        let servers =
+            NameServerConfigGroup::from_ips_clear(&["127.0.0.1".parse().unwrap()], port, true);
+        // A search domain in which every name exists, as with a wildcard.
+        let search = vec!["search.test.".parse().unwrap()];
+        let mut options = configure_resolver_options(ResolverOpts::default(), false);
+        options.timeout = Duration::from_millis(200);
+        options.attempts = 1;
+        options.use_hosts_file = false;
+        TokioAsyncResolver::tokio(ResolverConfig::from_parts(None, search, servers), options)
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn only_a_nonexistent_recipient_domain_fails_for_good() {
+        const SERVFAIL: u8 = 2;
+        const NXDOMAIN: u8 = 3;
+        const REFUSED: u8 = 5;
+        let resolver = loopback_dns(|name, record_type| {
+            assert_eq!(record_type, DNS_MX);
+            match name {
+                "mx.test." => Some((
+                    0,
+                    vec![mx_rdata(20, "second.test"), mx_rdata(10, "first.test")],
+                )),
+                "implicit.test." => Some((0, Vec::new())),
+                "null.test." => Some((0, vec![mx_rdata(0, "")])),
+                "gone.test." => Some((NXDOMAIN, Vec::new())),
+                "broken.test." => Some((SERVFAIL, Vec::new())),
+                "refused.test." => Some((REFUSED, Vec::new())),
+                "silent.test." => None,
+                other => panic!("unexpected query for {other}"),
+            }
+        })
+        .await;
+        let hosts = |targets: Vec<Target>| {
+            targets
+                .into_iter()
+                .map(|target| target.host)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            hosts(mx_targets(&resolver, "mx.test").await.unwrap()),
+            ["first.test", "second.test"]
+        );
+        assert_eq!(
+            hosts(mx_targets(&resolver, "implicit.test").await.unwrap()),
+            ["implicit.test"]
+        );
+        for (domain, status) in [("gone.test", "5.1.2"), ("null.test", "5.1.10")] {
+            let error = mx_targets(&resolver, domain).await.err().unwrap();
+            let permanent = error
+                .downcast_ref::<PermanentDeliveryError>()
+                .unwrap_or_else(|| panic!("{domain}: {error:#}"));
+            assert_eq!(permanent.enhanced_status.as_deref(), Some(status));
+        }
+        // A resolver failure says nothing about the domain: no bounce, and no
+        // delivery to its A record either.
+        for domain in ["broken.test", "refused.test", "silent.test"] {
+            let error = mx_targets(&resolver, domain).await.err().expect(domain);
+            assert!(
+                error.downcast_ref::<PermanentDeliveryError>().is_none(),
+                "{domain}: {error:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn addresses_alternate_between_families_starting_with_ipv4() {
+        let addresses = |list: &[&str]| -> Vec<std::net::IpAddr> {
+            list.iter().map(|ip| ip.parse().unwrap()).collect()
+        };
+        assert_eq!(
+            address_order(addresses(&[
+                "2001:db8::1",
+                "2001:db8::2",
+                "192.0.2.1",
+                "192.0.2.2",
+                "192.0.2.3"
+            ])),
+            addresses(&[
+                "192.0.2.1",
+                "2001:db8::1",
+                "192.0.2.2",
+                "2001:db8::2",
+                "192.0.2.3"
+            ])
+        );
+        assert_eq!(
+            address_order(addresses(&["2001:db8::1"])),
+            addresses(&["2001:db8::1"])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_host_whose_ipv4_address_is_dead_is_reached_over_ipv6() {
+        let Ok(listener) = tokio::net::TcpListener::bind("[::1]:0").await else {
+            eprintln!("no IPv6 loopback here; skipping");
+            return;
+        };
+        let port = listener.local_addr().unwrap().port();
+        // Nothing listens on the IPv4 loopback address at this port.
+        if tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_ok()
+        {
+            return;
+        }
+        let resolver = loopback_dns(|_, record_type| match record_type {
+            DNS_A => Some((0, vec![vec![127, 0, 0, 1]])),
+            DNS_AAAA => Some((0, vec![std::net::Ipv6Addr::LOCALHOST.octets().to_vec()])),
+            _ => Some((0, Vec::new())),
+        })
+        .await;
+        let stream = connect_host_with_fallback(&resolver, "mx.dual.test", port)
+            .await
+            .unwrap();
+        assert!(stream.peer_addr().unwrap().is_ipv6());
     }
 
     #[test]
