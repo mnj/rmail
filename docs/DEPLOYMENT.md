@@ -411,7 +411,7 @@ mail.example.com {
 
 Skipping verification is acceptable only because the connection stays on the machine. Forward every
 path and method unchanged. Do not forward to the console (port 8080) other than the challenge path
-above, and never before it has a password: until then its first visitor chooses one.
+above.
 
 ## Installing from source
 
@@ -965,19 +965,8 @@ the user in any mail app (IMAP EXPUNGE answers `NO [NOPERM]`), in webmail, over 
 ActiveSync, and by retention, which leaves held mailboxes alone. Moving messages between folders
 still works, and a folder can only be deleted once it is empty.
 
-**Removing a mailbox** (in the console, or `rmail_ctl delete-mailbox <address>`) ends everything
-the account could do or had shared: its password, app passwords and two-factor sign-in, filters,
-vacation reply, shared folders and calendars in both directions, file links and scheduled
-messages. Nothing stored is destroyed, held or not: the account's directory moves to
-`<mail_root>/removed-accounts/<domain>/<name>-<time>/`, with its filters, shares and file list in
-`account.json` and unsent scheduled messages in `scheduled/`. Retention does not reach it there,
-and a new mailbox with the same address starts empty. To bring an account back, create the mailbox
-again, stop the services and put the kept `Maildir` in place of the new one; to erase it, delete
-the directory. A mailbox that is a journaling archive cannot be removed until journaling is
-changed. `rmail_ctl delete-domain <domain>` does the same for every mailbox of a domain and removes
-its aliases, catchall, retention, journaling, two-factor and directory policies; DKIM keys and
-delivery routes stay (`rmail_ctl dkim`, `rmail_ctl transport`). Aliases elsewhere that point at a
-removed address are not changed.
+Removing a mailbox keeps its data, held or not: see
+[Creating, changing and deleting mailboxes](#creating-changing-and-deleting-mailboxes).
 
 ## Journaling
 
@@ -1113,8 +1102,22 @@ password is set.
 
 `add-mailbox` only creates: an address that already has a mailbox is refused with a non-zero exit
 status and left as it is. Scripts that ran it again to change a password or quota should use
-`set-password` and `set-quota`. A deleted mailbox can no longer sign in or receive mail; its messages
-stay on disk under the mail root.
+`set-password` and `set-quota`. A new password also ends the mailbox's app passwords; see
+[Two-factor sign-in and app passwords](#two-factor-sign-in-and-app-passwords).
+
+**Removing a mailbox** (in the console, or `rmail_ctl delete-mailbox <address>`) ends everything
+the account could do or had shared: its password, app passwords and two-factor sign-in, filters,
+vacation reply, shared folders and calendars in both directions, file links and scheduled
+messages. Nothing stored is destroyed, held or not: the account's directory moves to
+`<mail_root>/removed-accounts/<domain>/<name>-<time>/`, with its filters, shares and file list in
+`account.json` and unsent scheduled messages in `scheduled/`. Retention does not reach it there,
+and a new mailbox with the same address starts empty. To bring an account back, create the mailbox
+again, stop the services and put the kept `Maildir` in place of the new one; to erase it, delete
+the directory. A mailbox that is a journaling archive cannot be removed until journaling is
+changed. `rmail_ctl delete-domain <domain>` does the same for every mailbox of a domain and removes
+its aliases, catchall, retention, journaling, two-factor and directory policies; DKIM keys and
+delivery routes stay (`rmail_ctl dkim`, `rmail_ctl transport`). Aliases elsewhere that point at a
+removed address are not changed.
 
 ## Account storage quotas
 
@@ -1369,12 +1372,20 @@ The configuration file only bootstraps `mail_root` and `db_path`. Every other se
 
 Admin access uses a session cookie after signing in on the console; `/metrics` and the JSON API also
 accept HTTP Basic authentication for scripts and Prometheus. State-changing API requests must send an
-`X-Rmail-Admin: 1` header (CSRF protection). Repeated failed sign-ins lock the client out for 30
-minutes.
+`X-Rmail-Admin: 1` header (CSRF protection).
 
-Set the admin credentials with `sudo rmail_ctl admin-password` (or on the System page). Without
-credentials, `rmail_web` refuses to listen on non-loopback addresses; on loopback it starts in
-first-run setup mode, where the first visitor creates the admin account.
+Failed sign-ins to the console and webmail are limited in two ways. Five from one address within
+ten minutes lock that address out for 30 minutes. After 20 at one account from addresses it has not
+signed in from, further tries from such addresses are let through once every 30 seconds until an
+hour has passed without failures. The account's owner is not held up by that on a browser or from
+an address used before, with an app password, or where they are signed in already.
+
+Set the admin credentials with `sudo rmail_ctl admin-password`, or in the browser: without credentials,
+`rmail_web` refuses to listen on non-loopback addresses, and on loopback it offers nothing but
+creating the admin account. That takes a **setup code**, which shows that you run the server. A new
+one is made each time `rmail_web` starts without an admin account; `sudo rmail_ctl setup-code` prints
+it, and it is in the `rmail_web` log (`admin_setup_mode`). Open the console as `localhost`, by
+address, or under the server's own host name; other names are refused during setup.
 
 Prometheus metrics are available from authenticated `GET /metrics`. Each daemon publishes an
 atomic snapshot every 15 seconds, and the web service aggregates them with a bounded `component`

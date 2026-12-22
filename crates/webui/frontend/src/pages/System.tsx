@@ -8,6 +8,7 @@ const checkOrder: Record<ReadinessCheck['status'], number> = { error: 0, ok: 1, 
 export function AdminCredentialsForm({ session, onChanged, setup }: { session: Session; onChanged: (user: string) => void; setup?: boolean }) {
   const { run } = useFeedback();
   const [username, setUsername] = useState(session.user || 'admin');
+  const [code, setCode] = useState('');
   const [current, setCurrent] = useState('');
   const [next, setNext] = useState('');
   const [confirmNext, setConfirmNext] = useState('');
@@ -19,7 +20,9 @@ export function AdminCredentialsForm({ session, onChanged, setup }: { session: S
     event.preventDefault();
     if (!valid) return;
     const ok = await run(async () => {
-      const result = await api<{ user: string }>('/api/admin/credentials', 'POST', { username, current_password: setup ? undefined : current, new_password: next });
+      const result = setup
+        ? await api<{ user: string }>('/api/setup', 'POST', { code, username, password: next })
+        : await api<{ user: string }>('/api/admin/credentials', 'POST', { username, current_password: current, new_password: next });
       onChanged(result.user);
     }, setup ? 'Admin account created' : 'Admin credentials updated');
     if (ok) {
@@ -31,9 +34,14 @@ export function AdminCredentialsForm({ session, onChanged, setup }: { session: S
 
   return (
     <form className="formStack padded" onSubmit={submit}>
+      {setup && (
+        <Field label="Setup code" hint={<>Run <code>rmail_ctl setup-code</code> on the server, or look for <code>setup_code</code> in the <code>rmail-web</code> log.</>}>
+          <input value={code} onChange={(event) => setCode(event.target.value)} autoComplete="off" autoCapitalize="none" spellCheck={false} placeholder="xxxx-xxxx-xxxx-xxxx" autoFocus required />
+        </Field>
+      )}
       <Field label="Username"><input value={username} onChange={(event) => setUsername(event.target.value)} autoComplete="username" required /></Field>
       {!setup && <Field label="Current password"><input type="password" value={current} onChange={(event) => setCurrent(event.target.value)} autoComplete="current-password" required /></Field>}
-      <Field label="New password" hint={<>{!setup && 'Changing it signs out other admin sessions. '}The policy is set under Settings → Authentication.</>}>
+      <Field label="New password" hint={setup ? undefined : 'Changing it signs out other admin sessions. The policy is set under Settings → Authentication.'}>
         <input type="password" value={next} onChange={(event) => setNext(event.target.value)} autoComplete="new-password" required />
       </Field>
       {next !== '' && <PasswordRules rules={rules} />}

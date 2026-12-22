@@ -8,6 +8,7 @@ pub mod accounts;
 pub mod acl;
 pub mod acme;
 pub mod address_list;
+pub mod admin_setup;
 pub mod auth;
 pub mod backup;
 pub mod classifier_control;

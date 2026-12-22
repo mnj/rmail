@@ -255,6 +255,12 @@ enum Commands {
         #[arg(long)]
         config: Option<String>,
     },
+    /// Show the code that creates the first admin account in the console
+    SetupCode {
+        /// optional config path (defaults to RMAIL_CONFIG or /etc/rmail/config.toml)
+        #[arg(long)]
+        config: Option<String>,
+    },
     /// Set the admin console username and password
     AdminPassword {
         /// Admin username
@@ -795,7 +801,8 @@ impl Commands {
             | Commands::SendDmarcReports { config }
             | Commands::Settings { config, .. }
             | Commands::SearchReindex { config, .. }
-            | Commands::AdminPassword { config, .. } => config,
+            | Commands::AdminPassword { config, .. }
+            | Commands::SetupCode { config } => config,
         };
         let paths = StoragePaths::read(&config.clone().unwrap_or_else(default_config_path))?;
         Ok(Some(Data {
@@ -827,6 +834,20 @@ async fn run(command: Commands, import: Option<String>) -> Result<()> {
             let mut conn = rmail_common::settings::open(&cfg.global.db_path)?;
             run_settings(&mut conn, action)?;
         }
+        Commands::SetupCode { config } => {
+            let cfg_path = config.unwrap_or_else(default_config_path);
+            let cfg = Config::load(&cfg_path)?;
+            let conn = rmail_common::settings::open(&cfg.global.db_path)?;
+            match rmail_common::admin_setup::code(&conn)? {
+                Some(code) => println!("{code}"),
+                None if cfg.global.web_admin_password_hash.is_some() => {
+                    anyhow::bail!("an admin account exists already; see `rmail_ctl admin-password`")
+                }
+                None => {
+                    anyhow::bail!("start the admin console (rmail-web) first; it makes the code")
+                }
+            }
+        }
         Commands::AdminPassword {
             user,
             password,
@@ -853,16 +874,7 @@ async fn run(command: Commands, import: Option<String>) -> Result<()> {
             let mut conn = rmail_common::settings::open(&db_path)?;
             rmail_common::settings::write_raw(
                 &mut conn,
-                &std::collections::BTreeMap::from([
-                    (
-                        "global.web_admin_user".to_string(),
-                        Some(serde_json::Value::from(user.trim())),
-                    ),
-                    (
-                        "global.web_admin_password_hash".to_string(),
-                        Some(serde_json::Value::from(hash)),
-                    ),
-                ]),
+                &rmail_common::admin_setup::credentials(user.trim(), &hash),
             )?;
             println!("Admin credentials updated for {}", user.trim());
         }

@@ -154,7 +154,7 @@ function LoginScreen({ onLogin }: { onLogin: (session: Session) => void }) {
 
 function SetupScreen({ session, onDone }: { session: Session; onDone: (session: Session) => void }) {
   return (
-    <AuthScreen title="Create the admin account" subtitle="No admin account exists yet. Choose the credentials you will use to sign in.">
+    <AuthScreen title="Create the admin account" subtitle="No admin account exists yet. The setup code shows that you run this server.">
       <AdminCredentialsForm setup session={session} onChanged={(user) => onDone({ ...session, user, authenticated: true, setup_required: false })} />
     </AuthScreen>
   );
@@ -231,7 +231,7 @@ function Console({ session, setSession }: { session: Session; setSession: (sessi
         <div className="sidebarFoot">
           <ThemeSwitch />
           <div className="account">
-            <div><strong>{session.user || 'Local access'}</strong><span>{session.user ? 'Administrator' : 'No admin password set'}</span></div>
+            <div><strong>{session.user}</strong><span>Administrator</span></div>
             {session.user && <button className="iconButton ghost" aria-label="Sign out" title="Sign out" onClick={logout}><LogOut size={16} /></button>}
           </div>
         </div>
