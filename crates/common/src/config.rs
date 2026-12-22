@@ -32,6 +32,10 @@ pub struct Global {
     /// error, warn, info (default) or debug.
     #[serde(default = "default_log_level")]
     pub log_level: Option<String>,
+    /// Daemons that have to be running for this server to count as healthy
+    /// once they have been started on it; the rest are optional.
+    #[serde(default = "default_expected_services")]
+    pub expected_services: Vec<String>,
     /// The SQLite database that holds mailboxes, routing and every setting
     /// other than `mail_root` and `db_path`.
     pub db_path: String,
@@ -108,6 +112,12 @@ impl Default for TrackingConfig {
 
 fn default_log_level() -> Option<String> {
     Some("info".to_string())
+}
+
+fn default_expected_services() -> Vec<String> {
+    ["smtpd", "imapd", "outbound", "webmail"]
+        .map(str::to_string)
+        .to_vec()
 }
 
 fn default_tracking_retention_days() -> u32 {

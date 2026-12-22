@@ -1,7 +1,7 @@
-import React, { useMemo, useState } from 'react';
-import { Dices, KeyRound, Pencil, Plus, Search, ShieldOff, Trash2 } from 'lucide-react';
-import { Account, DavShare, DirectoryPolicy, FolderShare, JournalPolicy, RetentionPolicy, TwoFactorPolicy, api } from '../api';
-import { Empty, ErrorBanner, Field, formatBytes, generatePassword, IconButton, invalidate, Modal, Panel, SkeletonRows, SortHeader, useFeedback, useResource, useSort } from '../ui';
+import React, { useMemo, useRef, useState } from 'react';
+import { AlertTriangle, Dices, KeyRound, Pencil, Plus, Search, ShieldOff, Trash2 } from 'lucide-react';
+import { Account, DavShare, DirectoryPolicy, FolderShare, JournalPolicy, RetentionPolicy, TwoFactorPolicy, api, ApiError, Discovery, MailEndpoint } from '../api';
+import { CopyButton, Empty, ErrorBanner, Field, formatBytes, generatePassword, IconButton, invalidate, Modal, Panel, SkeletonRows, SortHeader, useFeedback, useResource, useSort } from '../ui';
 
 type Column = 'address' | 'storage' | 'folders' | 'messages';
 
@@ -12,8 +12,67 @@ function quotaPercent(account: Account): number | null {
 
 type Editing = { mode: 'create' } | { mode: 'edit'; account: Account };
 
-function AccountModal({ editing, onClose, onSaved }: { editing: Editing; onClose: () => void; onSaved: () => void }) {
-  const { run } = useFeedback();
+const security: Record<MailEndpoint['security'], string> = { tls: 'SSL/TLS', starttls: 'STARTTLS' };
+
+/** The address and password an admin just set, and what the user needs to get started. */
+function SignInSummary({ address, password, created, person, onClose }: { address: string; password: string; created: boolean; person: boolean; onClose: () => void }) {
+  const discovery = useResource(() => api<Discovery>('/api/discovery'), []);
+  const clients = discovery.data?.clients;
+  const webmail = clients && `https://${clients.hostname}${clients.jmap_port === 443 ? '' : `:${clients.jmap_port}`}/`;
+  const server = (endpoint: MailEndpoint) => `${clients?.hostname}, port ${endpoint.port}, ${security[endpoint.security]}`;
+  const settings: [string, string][] = clients ? [
+    ['Webmail', webmail!],
+    ...(clients.imap ? [['Incoming (IMAP)', server(clients.imap)] as [string, string]] : []),
+    ...(clients.smtp ? [['Outgoing (SMTP)', server(clients.smtp)] as [string, string]] : []),
+    ['User name', address],
+  ] : [];
+  // Without the password: whoever sees this note should not be able to sign in.
+  const note = [
+    'Hello,',
+    '',
+    `your mailbox ${address} is ready. You get the password separately.`,
+    '',
+    `Read your mail in a browser: ${webmail}`,
+    '',
+    'To use a mail app, add an account with your address and password. If the app asks for more:',
+    ...settings.slice(1).map(([label, value]) => `  ${label}: ${value}`),
+  ].join('\n');
+  return (
+    <Modal title={created ? `${address} is ready` : `New password for ${address}`} onClose={onClose} footer={<button className="button primary" type="button" onClick={onClose}>Done</button>}>
+      <div className="formStack">
+        <p className="summaryIntro">Copy the password now. It is not shown again; if it gets lost, set a new one.</p>
+        <Field label="Address">
+          <div className="inputRow"><input aria-label="Address" readOnly value={address} /><CopyButton value={address} label="Copy the address" /></div>
+        </Field>
+        <Field label="Password">
+          <div className="inputRow"><input aria-label="Password" readOnly value={password} autoComplete="off" spellCheck={false} /><CopyButton value={password} label="Copy the password" /></div>
+        </Field>
+        {created && (
+          <>
+            <ErrorBanner error={discovery.error && `The mail app settings could not be loaded: ${discovery.error}`} />
+            {settings.length > 0 && <dl className="facts">{settings.map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>}
+            {settings.length > 0 && person && (
+              <>
+                <Field label="Welcome note" hint="It leaves out the password on purpose. Send that another way, by phone for example.">
+                  <textarea readOnly rows={9} value={note} />
+                </Field>
+                <CopyButton value={note} label="Copy the welcome note" text="Copy welcome note" />
+              </>
+            )}
+          </>
+        )}
+      </div>
+    </Modal>
+  );
+}
+
+function AccountModal({ editing, onClose, onSaved, onEditExisting }: { editing: Editing; onClose: () => void; onSaved: () => void; onEditExisting: (address: string) => void }) {
+  const { run, notify } = useFeedback();
+  // The mailbox was created, but a later step may have failed: saving again
+  // then changes it rather than creating it a second time.
+  const created = useRef(false);
+  const [taken, setTaken] = useState('');
+  const [summary, setSummary] = useState(false);
   const existing = editing.mode === 'edit' ? editing.account : null;
   const [address, setAddress] = useState(existing?.address || '');
   const [password, setPassword] = useState('');
@@ -27,26 +86,48 @@ function AccountModal({ editing, onClose, onSaved }: { editing: Editing; onClose
   async function submit(event: React.FormEvent) {
     event.preventDefault();
     setSaving(true);
+    let saved = false;
     const body: Record<string, unknown> = { address: address.trim() };
     if (password) body.password = password;
     // Zero removes the quota; an untouched empty field on edit keeps it.
     if (quota !== '') body.quota_mib = Number(quota);
     else if (existing?.quota_bytes) body.quota_mib = 0;
+    setTaken('');
     const ok = await run(async () => {
-      await api('/api/accounts', existing ? 'PATCH' : 'POST', body);
+      if (existing || created.current) {
+        await api('/api/accounts', 'PATCH', body);
+      } else {
+        try {
+          await api('/api/accounts', 'POST', body);
+        } catch (err) {
+          if (err instanceof ApiError && err.status === 409) {
+            setTaken(address.trim());
+            return;
+          }
+          throw err;
+        }
+        created.current = true;
+      }
+      saved = true;
       if (kind !== (existing?.resource || 'person') || (kind !== 'person' && approver.trim() !== (existing?.approver || ''))) {
         await api('/api/accounts/resource', 'POST', { address: address.trim(), kind: kind === 'person' ? null : kind, approver: approver.trim() || null });
       }
       if (hold !== Boolean(existing?.legal_hold)) {
         await api('/api/accounts/legal-hold', 'POST', { address: address.trim(), on: hold });
       }
-    }, existing ? `Updated ${address}` : `Created ${address}`);
+    });
     setSaving(false);
-    if (ok) {
-      onSaved();
+    if (saved) onSaved();
+    if (!ok || !saved) return;
+    if (password) {
+      setSummary(true);
+    } else {
+      notify('success', `Updated ${address}`);
       onClose();
     }
   }
+
+  if (summary) return <SignInSummary address={address.trim()} password={password} created={!existing} person={kind === 'person'} onClose={onClose} />;
 
   return (
     <Modal title={existing ? `Edit ${existing.address}` : 'New mailbox'} onClose={onClose} footer={<>
@@ -55,12 +136,23 @@ function AccountModal({ editing, onClose, onSaved }: { editing: Editing; onClose
     </>}>
       <form id="accountForm" className="formStack" onSubmit={submit}>
         <Field label="Address">
-          <input value={address} onChange={(event) => setAddress(event.target.value)} placeholder="user@example.com" disabled={!!existing} autoFocus={!existing} required />
+          <input value={address} onChange={(event) => { setAddress(event.target.value); setTaken(''); }} placeholder="user@example.com" disabled={!!existing || created.current} autoFocus={!existing} required />
         </Field>
-        <Field label={existing ? 'New password' : 'Password'} hint={existing ? 'Leave empty to keep the current password. Changing it signs the user out of webmail.' : 'Stored as Argon2id plus a SCRAM-SHA-256 verifier.'}>
+        {taken && (
+          <div className="notice warn" role="alert">
+            <AlertTriangle size={18} />
+            <div>
+              <strong>{taken} already has a mailbox</strong>
+              <p>Nothing was changed. Do you want to edit it instead?</p>
+              <button type="button" className="button" onClick={() => onEditExisting(taken)}><Pencil size={15} />Edit it</button>
+            </div>
+          </div>
+        )}
+        <Field label={existing ? 'New password' : 'Password'} hint={existing ? 'Leave empty to keep the current password. Changing it signs the user out of webmail.' : 'Only a scrambled form is stored, so nobody can look it up later. You can copy it once more after saving.'}>
           <div className="inputRow">
             <input aria-label={existing ? 'New password' : 'Password'} type={showPassword ? 'text' : 'password'} value={password} onChange={(event) => setPassword(event.target.value)} autoComplete="new-password" autoFocus={!!existing} />
             <IconButton label="Generate a password" onClick={() => { setPassword(generatePassword()); setShowPassword(true); }}><Dices size={15} /></IconButton>
+            <CopyButton value={password} label="Copy the password" />
           </div>
         </Field>
         <Field label="Storage quota (MiB)" hint="Empty or 0 means unlimited.">
@@ -370,6 +462,19 @@ export function AccountsPage() {
     if (ok && await run(() => api('/api/accounts', 'DELETE', { address: account.address }), `Deleted ${account.address}`)) accounts.reload();
   }
 
+  /** From "New mailbox" to the mailbox that already has the address. */
+  function editExisting(address: string) {
+    const account = accounts.data?.find((item) => item.address.toLowerCase() === address.toLowerCase());
+    if (account) {
+      setEditing({ mode: 'edit', account });
+    } else {
+      // Created since the list was loaded.
+      accounts.reload();
+      setFilter(address);
+      setEditing(null);
+    }
+  }
+
   const totalUsed = rows.reduce((sum, account) => sum + account.used_bytes, 0);
 
   return (
@@ -384,7 +489,7 @@ export function AccountsPage() {
         </>}
       >
         <div className="tableScroll">
-        <table>
+        <table className="cardTable">
           <thead><tr>
             <SortHeader label="Mailbox" column="address" sort={sort} onSort={toggle} />
             <th>Sign-in</th>
@@ -400,21 +505,21 @@ export function AccountsPage() {
               const level = percent === null ? '' : percent >= 90 ? 'high' : percent >= 75 ? 'warn' : '';
               return (
                 <tr key={account.address}>
-                  <td><strong>{account.address}</strong><small>{account.unseen ? `${account.unseen} unread` : 'No unread mail'}</small></td>
+                  <td className="cardTitle"><strong>{account.address}</strong><small>{account.unseen ? `${account.unseen} unread` : 'No unread mail'}</small></td>
                   <td>
-                    <span className={`pill ${account.auth === 'Unset' ? 'warn' : ''}`}>{account.auth === 'Unset' ? 'No password' : account.auth}</span>
+                    <span className={`pill ${account.auth === 'Unset' ? 'warn' : ''}`}>{account.auth === 'Unset' ? 'No password' : 'Password'}</span>
                     {account.resource && <span className="pill" title={account.approver ? `Bookings approved by ${account.approver}` : undefined}>{account.resource === 'room' ? 'Room' : 'Equipment'}{account.approver ? ' · needs approval' : ''}</span>}
                     {account.legal_hold && <span className="pill" title="Nothing can be permanently deleted">Legal hold</span>}
                     {account.two_factor && <span className="pill ok" title="Two-factor sign-in is on; mail apps use app passwords">2FA</span>}
                     {account.app_passwords > 0 && <small>{account.app_passwords} app password{account.app_passwords === 1 ? '' : 's'}</small>}
                   </td>
-                  <td className="usage num">
+                  <td className="usage num" data-label="Storage">
                     <span>{formatBytes(account.used_bytes)} / {account.quota_bytes == null ? 'unlimited' : formatBytes(account.quota_bytes)}</span>
                     {percent !== null && <div className={`usageBar ${level}`} style={{ marginLeft: 'auto' }} title={`${percent}% of quota`}><i style={{ width: `${Math.min(100, percent)}%` }} /></div>}
                     {level === 'high' && <small className="errorText">{percent}% of quota</small>}
                   </td>
-                  <td className="num">{account.folders}</td>
-                  <td className="num">{account.messages}</td>
+                  <td className="num" data-label="Folders">{account.folders}</td>
+                  <td className="num" data-label="Messages">{account.messages}</td>
                   <td className="rowActions">
                     <IconButton label={account.auth === 'Unset' ? `Set a password for ${account.address}` : `Edit ${account.address}`} onClick={() => setEditing({ mode: 'edit', account })}>{account.auth === 'Unset' ? <KeyRound size={15} /> : <Pencil size={15} />}</IconButton>
                     {account.two_factor && <IconButton label={`Turn off two-factor sign-in for ${account.address}`} onClick={() => resetTwoFactor(account)}><ShieldOff size={15} /></IconButton>}
@@ -434,7 +539,7 @@ export function AccountsPage() {
       <JournalPanel />
       <SharingPanel />
       <DavSharingPanel />
-      {editing && <AccountModal editing={editing} onClose={() => setEditing(null)} onSaved={() => { accounts.reload(); invalidate('directory-policy'); }} />}
+      {editing && <AccountModal key={editing.mode === 'edit' ? editing.account.address : 'new'} editing={editing} onEditExisting={editExisting} onClose={() => setEditing(null)} onSaved={() => { accounts.reload(); invalidate('directory-policy'); }} />}
     </>
   );
 }

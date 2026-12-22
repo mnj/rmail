@@ -268,7 +268,12 @@ async fn records(State(state): State<Shared>) -> Response {
             .into_iter()
             .map(|entry| json!({ "domain": entry.domain, "records": entry.records, "dkim": entry.dkim }))
             .collect::<Vec<_>>();
-        Ok(json!({ "hostname": config.global.server_hostname(), "domains": per_domain }))
+        Ok(json!({
+            "hostname": config.global.server_hostname(),
+            // What a new user enters in a mail app.
+            "clients": ServiceEndpoints::from_global(&config.global),
+            "domains": per_domain,
+        }))
     })
     .await;
     match result {

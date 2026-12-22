@@ -448,16 +448,27 @@ Restoring:
   account's current data is moved aside first. Mail apps see the restored folders as they were in
   the backup and resynchronise.
 
+## Creating, changing and deleting mailboxes
+
+Mailboxes are managed on the console's **Mailboxes** page or with `rmail_ctl`:
+
+```bash
+rmail_ctl add-mailbox user@example.com --password '…' --quota-mib 10240
+rmail_ctl set-password user@example.com       # reads the new password from standard input
+rmail_ctl set-quota user@example.com 20480    # 0 removes the quota
+rmail_ctl delete-mailbox user@example.com     # asks first; --yes in scripts
+```
+
+`add-mailbox` only creates: an address that already has a mailbox is refused with a non-zero exit
+status and left as it is. Scripts that ran it again to change a password or quota should use
+`set-password` and `set-quota`. A deleted mailbox can no longer sign in or receive mail; its messages
+stay on disk under the mail root.
+
 ## Account storage quotas
 
 Storage quotas are optional and account-wide across every IMAP folder. Configure them from the
-admin portal's Accounts page or while provisioning from the CLI:
-
-```bash
-rmail_ctl add-mailbox user@example.com --quota-mib 10240
-```
-
-Use `--quota-mib 0` to remove an existing limit. Quota admission and message-index publication
+admin console's Mailboxes page, with `rmail_ctl add-mailbox --quota-mib` or later with
+`rmail_ctl set-quota`; a quota of 0 removes the limit. Quota admission and message-index publication
 share one immediate SQLite transaction, so concurrent SMTP deliveries and IMAP APPEND/COPY
 operations cannot overrun a limit through a check-then-write race. SMTP reports `452 4.2.2` and
 IMAP reports `[OVERQUOTA]`; IMAP clients can inspect usage with GETQUOTA/GETQUOTAROOT. MOVE does
@@ -618,7 +629,16 @@ page and `rmail_ctl acme status` show exactly what happened.
 Health probes are exposed by `rmail_web` without authentication so an orchestrator can use them:
 
 - `GET /healthz` (also `/health`) is a process-liveness check and returns `200` while the HTTP service is responsive.
-- `GET /readyz` (also `/ready`) returns JSON and `200` only when every configured dependency is ready. It verifies queue writability, SQLite access, asynchronous DNS resolution, the complete TLS certificate/key/policy/OCSP bundle, and connectivity to enabled ClamAV and Rspamd services. Unconfigured optional dependencies are reported as `skipped`; failures return `503` with per-component details.
+- `GET /readyz` (also `/ready`) returns JSON and `200` only when every configured dependency is ready. It verifies queue writability, SQLite access, asynchronous DNS resolution, the complete TLS certificate/key/policy/OCSP bundle, connectivity to enabled ClamAV and Rspamd services, and that the services this server needs are running (see below). Unconfigured optional dependencies are reported as `skipped`; failures return `503` with per-component details.
+
+Each service writes a small heartbeat file to `<mail_root>/run/heartbeat/` every 20 seconds and counts
+as stopped once that is 90 seconds old. Age is measured on the monotonic clock, so setting the clock or
+suspending the machine raises no alarm; heartbeats written on another host that shares the mail root
+are compared by wall clock with five minutes of slack. The System page shows each service as running or
+stopped with the time it was last seen, and the overview lists stopped ones. `/readyz` fails for the
+services in `global.expected_services` (by default `smtpd`, `imapd`, `outbound` and `webmail`) that ran on
+this server and stopped. Take a service off that list if you stopped using it. The classifier is
+optional and never affects readiness unless you add it.
 
 The web listener binds to loopback by default. If it is exposed on a public address, restrict these
 probe paths at the reverse proxy or firewall because readiness details are intentionally useful to
@@ -628,6 +648,27 @@ The admin console uses dedicated browser routes for its main operating areas: `/
 `/accounts`, `/routing`, `/delivery`, `/settings`, `/certificates`, `/observability`, and `/system`. These routes are
 served through the same single-page frontend, so a reverse proxy should pass unknown non-API paths to
 `rmail_web` rather than returning its own 404 page.
+
+### The outbound queue
+
+The console's **Delivery** page and `rmail_queuectl` show the queue, the messages being delivered, the
+failed ones and copies of sent ones. Every action applies to exactly the messages you chose in one of
+these, never to messages being delivered:
+
+```bash
+rmail_queuectl list --spool failed --domain example.org
+rmail_queuectl requeue --name 1712345678.12.ab.user_example.org     # one message, wherever it is
+rmail_queuectl requeue --spool failed --domain example.org          # asks, with the count
+rmail_queuectl delete --spool failed --sender news@example.com --yes
+rmail_queuectl delete --spool queue --pattern '1712*'
+```
+
+- `--pattern` has to match the whole file name, with `*` for any characters, and needs `--spool`.
+  `--sender` and `--recipient` match part of the address, `--domain` the whole recipient domain.
+- Requeueing a failed message gives it a fresh set of attempts and a new age. Requeueing a sent message
+  sends it again; that works for one named message at a time, never in bulk.
+- Deleting removes the message and its control record for good. Nobody is notified, not even the sender
+  of a message that was still queued.
 
 ### Settings and admin access
 

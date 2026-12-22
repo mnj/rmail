@@ -29,6 +29,7 @@ pub mod domain;
 pub mod etrn;
 pub mod feedback;
 pub mod greylist;
+pub mod heartbeat;
 pub mod hold;
 pub mod http;
 pub mod imap_state;

@@ -270,6 +270,7 @@ async fn main() -> Result<()> {
         },
     )?;
 
+    rmail_common::heartbeat::spawn(std::path::Path::new(&cfg.global.mail_root), "smtpd");
     rmail_common::runtime::wait_for_shutdown_signal().await?;
     smtp_log!("info", "shutdown_requested", { "active_sessions": shutdown.active_sessions() });
     shutdown.request();

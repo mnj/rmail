@@ -618,7 +618,7 @@ fn hex_val(byte: u8) -> Option<u8> {
 
 /// RFC 2047 encoded words in any charset. Whitespace between adjacent
 /// encoded words is dropped, as the RFC requires.
-pub(crate) fn decode_rfc2047_words(input: &str) -> String {
+pub fn decode_rfc2047_words(input: &str) -> String {
     let mut out = String::new();
     let mut rest = input;
     let mut last_was_word = false;

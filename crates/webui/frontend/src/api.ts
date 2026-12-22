@@ -93,7 +93,12 @@ export type Overview = {
   near_quota: { address: string; used_bytes: number; quota_bytes: number }[];
 };
 export type QueueControl = { attempts?: number; max_attempts?: number; priority?: number; next_try?: number | null; last_error?: string | null };
-export type QueueItem = { name: string; control?: QueueControl | null };
+/** One spooled message; `name` identifies it in an action, `problem` is the last error in plain words. */
+export type QueueItem = { name: string; sender: string | null; recipient: string | null; subject: string | null; size: number; queued_at: number | null; control: QueueControl | null; problem: string | null };
+/** `total` ignores the filter; `next` goes into `before` for the page after this one. */
+export type QueuePage = { entries: QueueItem[]; total: number; next: string | null };
+export type QueueSelection = { names: string[]; complete: boolean };
+export type QueueOutcome = { affected: number; skipped: { name: string; reason: string }[] };
 export type Spool = 'queue' | 'inflight' | 'failed' | 'sent';
 export type DmarcRow = { domain: string; events: number };
 export type FeedbackReport = {
@@ -122,7 +127,10 @@ export type FeedbackSender = { sender: string; complaints: number; unverified: n
 export type FeedbackOverview = { addresses: string[]; threshold: number; days: number; senders: FeedbackSender[]; reports: FeedbackReport[] };
 export type DnsRecord = { name: string; type: string; value: string; purpose: string };
 export type DkimKey = { domain: string; selector: string; algorithm: 'rsa' | 'ed25519'; arc: boolean; created_at: number; dns_record: string };
-export type Discovery = { hostname: string; domains: { domain: string; records: DnsRecord[]; dkim: DkimKey[] }[] };
+export type MailEndpoint = { port: number; security: 'tls' | 'starttls' };
+/** What a mail app connects to. */
+export type MailClients = { hostname: string; imap: MailEndpoint | null; smtp: MailEndpoint | null; jmap_port: number };
+export type Discovery = { hostname: string; clients: MailClients; domains: { domain: string; records: DnsRecord[]; dkim: DkimKey[] }[] };
 export type DnsStatus = 'ok' | 'improve' | 'missing' | 'different' | 'problem' | 'unknown';
 export type Need = 'required' | 'recommended' | 'optional';
 /** The live verdict on one suggested record; name, type and value match its DnsRecord. */
@@ -195,6 +203,29 @@ export type ServiceState = {
   settings_revision: number;
   restart_required: boolean;
   pending_changes: string[];
+};
+
+/** Whether a daemon runs, from its heartbeat; `required` ones make the server unready when they stop. */
+export type Service = {
+  service: string;
+  status: 'running' | 'stopped' | 'unknown' | 'never_started';
+  importance: 'required' | 'optional' | 'unused';
+  last_seen: number | null;
+  started_at: number | null;
+  pid: number | null;
+  host: string | null;
+};
+/** Services that should be running and are not. */
+export function stoppedServices(services: Service[]): Service[] {
+  return services.filter((service) => service.status === 'stopped' && service.importance !== 'unused');
+}
+export const serviceLabels: Record<string, string> = {
+  smtpd: 'SMTP ingress & submission',
+  imapd: 'IMAP access',
+  outbound: 'Outbound delivery',
+  web: 'Admin console',
+  webmail: 'Webmail',
+  classifier: 'Mail organization',
 };
 
 export type SettingsView = {

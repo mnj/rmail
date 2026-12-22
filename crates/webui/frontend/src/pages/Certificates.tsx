@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { AlertTriangle, FlaskConical, RefreshCw, Save, ShieldCheck } from 'lucide-react';
 import { api, Certificates, Setting, SettingsView } from '../api';
 import { Empty, ErrorBanner, formatDate, formatRelative, invalidate, Panel, useFeedback, useResource, useUnsavedChanges } from '../ui';
-import { RestartNotice, SettingControl } from './Settings';
+import { RestartNotice, SettingControl, settingIds } from './Settings';
 
 type Drafts = Record<string, unknown>;
 
@@ -223,8 +223,8 @@ export function CertificatesPage() {
             return (
               <div className={`settingRow ${draft ? 'dirty' : ''}`} key={setting.key}>
                 <div className="settingInfo">
-                  <strong>{setting.label}{draft && <span className="badge dirty">unsaved</span>}</strong>
-                  {help && <p>{help}</p>}
+                  <strong><span id={settingIds(setting).label}>{setting.label}</span>{draft && <span className="badge dirty">unsaved</span>}</strong>
+                  <div id={settingIds(setting).help}>{help && <p>{help}</p>}</div>
                 </div>
                 <div className="settingControl">
                   <SettingControl setting={setting} value={draft ? (drafts[setting.key] ?? undefined) : (setting.value ?? undefined)} onChange={(next) => change(setting, next)} labels={choiceLabels[setting.key]} />

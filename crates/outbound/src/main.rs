@@ -364,6 +364,7 @@ async fn main() -> anyhow::Result<()> {
     let shutdown_signal = rmail_common::runtime::wait_for_shutdown_signal();
     tokio::pin!(shutdown_signal);
     let connections = ConnectionPool::new(max_idle_per_destination, max_idle_connections);
+    rmail_common::heartbeat::spawn(&base, "outbound");
     let mut next_metrics = Instant::now();
     let mut next_dead_letter_cleanup = Instant::now() + Duration::from_secs(60);
     loop {

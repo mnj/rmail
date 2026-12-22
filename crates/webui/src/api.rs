@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
 use axum::body::Bytes;
-use axum::extract::{Path as UrlPath, Query, Request, State};
+use axum::extract::{Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -31,6 +31,8 @@ mod discovery;
 pub(crate) mod dnscheck;
 mod feedback;
 mod organization;
+mod queue;
+pub(crate) mod services;
 
 pub(crate) const SESSION_COOKIE: &str = "rmail_admin";
 const SESSION_TTL_SECS: u64 = 12 * 60 * 60;
@@ -98,10 +100,10 @@ pub(crate) fn router(state: Shared) -> Router {
         .route("/dmarc", get(dmarc))
         .route("/logs", get(logs))
         .route("/api/overview", get(overview))
-        .route("/api/queue", get(queue_listing))
-        .route("/api/queue/summary", get(queue_summary))
-        .route("/api/queue/action", post(queue_action))
-        .route("/api/queue/{action}", post(queue_action_path))
+        .route("/api/queue", get(queue::listing))
+        .route("/api/queue/summary", get(queue::summary))
+        .route("/api/queue/names", get(queue::names))
+        .route("/api/queue/action", post(queue::action))
         .route(
             "/api/accounts",
             get(accounts)
@@ -138,6 +140,7 @@ pub(crate) fn router(state: Shared) -> Router {
             post(save_transport).delete(delete_transport),
         )
         .route("/api/settings", get(settings).put(update_settings))
+        .route("/api/services", get(services::services))
         .route("/api/services/restart", post(restart_services))
         .route("/api/admin/credentials", post(change_credentials))
         .merge(organization::routes())
@@ -718,106 +721,6 @@ async fn overview(State(state): State<Shared>) -> Response {
     )
 }
 
-async fn queue_summary(State(state): State<Shared>) -> Response {
-    let root = state.mail_root.clone();
-    outcome(
-        blocking(move || queue_summary_sync(&root)).await,
-        StatusCode::INTERNAL_SERVER_ERROR,
-    )
-}
-
-async fn queue_listing(
-    State(state): State<Shared>,
-    Query(params): Query<HashMap<String, String>>,
-) -> Response {
-    let root = state.mail_root.clone();
-    let spool = params
-        .get("spool")
-        .cloned()
-        .unwrap_or_else(|| "queue".to_string());
-    outcome(
-        blocking(move || queue_listing_sync(&root, &spool)).await,
-        StatusCode::BAD_REQUEST,
-    )
-}
-
-async fn queue_action(State(state): State<Shared>, body: Bytes) -> Response {
-    run_queue_action(&state, None, &body).await
-}
-
-/// Legacy `/api/queue/{requeue,promote,delete}` endpoints.
-async fn queue_action_path(
-    State(state): State<Shared>,
-    UrlPath(action): UrlPath<String>,
-    body: Bytes,
-) -> Response {
-    if !matches!(action.as_str(), "requeue" | "promote" | "delete") {
-        return error(StatusCode::NOT_FOUND, "not found");
-    }
-    run_queue_action(&state, Some(&action), &body).await
-}
-
-async fn run_queue_action(state: &AdminState, fixed: Option<&str>, body: &Bytes) -> Response {
-    let input: Value = match parse(body) {
-        Ok(input) => input,
-        Err(err) => return err.into_response(),
-    };
-    let action = fixed
-        .map(str::to_string)
-        .or_else(|| {
-            input
-                .get("action")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        })
-        .unwrap_or_default();
-    if !matches!(action.as_str(), "requeue" | "promote" | "delete") {
-        return error(StatusCode::BAD_REQUEST, "unknown action");
-    }
-    let name = input
-        .get("name")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let pattern = input
-        .get("pattern")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let priority = input.get("priority").and_then(Value::as_i64).unwrap_or(0) as i32;
-    let root = state.mail_root.clone();
-    let result = blocking(move || {
-        let targets = match (name, pattern) {
-            (Some(name), _) => {
-                let (spool, eml, control) = find_message_sync(&root, &name)?
-                    .ok_or_else(|| anyhow!("message {name} not found"))?;
-                vec![(spool, eml, control)]
-            }
-            (None, Some(pattern)) if !pattern.trim().is_empty() => {
-                find_messages_matching_sync(&root, &pattern)?
-                    .into_iter()
-                    .map(|(spool, eml, control, _)| (spool, eml, control))
-                    .collect()
-            }
-            _ => anyhow::bail!("missing name or pattern"),
-        };
-        for (spool, eml, control) in &targets {
-            match action.as_str() {
-                "requeue" => requeue_single_sync(spool, eml, control, &root)?,
-                "promote" => promote_single_sync(spool, eml, control, &root, priority)?,
-                _ => delete_single_sync(spool, eml, control, &root)?,
-            }
-        }
-        Ok(targets.len())
-    })
-    .await;
-    match result {
-        Ok(count) => Json(json!({"result": "ok", "affected": count})).into_response(),
-        Err(err) if err.to_string().contains("not found") => {
-            error(StatusCode::NOT_FOUND, err.to_string())
-        }
-        Err(err) => error(StatusCode::BAD_REQUEST, format!("{err:#}")),
-    }
-}
-
 async fn accounts(State(state): State<Shared>) -> Response {
     let (root, db) = (state.mail_root.clone(), state.db_path.clone());
     outcome(
@@ -827,29 +730,29 @@ async fn accounts(State(state): State<Shared>) -> Response {
 }
 
 async fn save_account(State(state): State<Shared>, body: Bytes) -> Response {
-    write_account(&state, &body, false).await
+    write_account(&state, &body, AccountWrite::Create).await
 }
 
 async fn update_account(State(state): State<Shared>, body: Bytes) -> Response {
-    write_account(&state, &body, true).await
+    write_account(&state, &body, AccountWrite::Update).await
 }
 
-async fn write_account(state: &AdminState, body: &Bytes, must_exist: bool) -> Response {
+async fn write_account(state: &AdminState, body: &Bytes, write: AccountWrite) -> Response {
     let db = match require_db(state) {
         Ok(db) => db,
         Err(err) => return err.into_response(),
     };
-    let mut input: AccountRequest = match parse(body) {
+    let input: AccountRequest = match parse(body) {
         Ok(input) => input,
         Err(err) => return err.into_response(),
     };
-    input.must_exist = must_exist;
     let root = state.mail_root.clone();
-    outcome(
-        blocking(move || upsert_account_sync(&root, &db, input).map(|_| json!({"result": "ok"})))
-            .await,
-        StatusCode::BAD_REQUEST,
-    )
+    let result = blocking(move || write_account_sync(&root, &db, input, write)).await;
+    let failure = match &result {
+        Err(err) if err.is::<MailboxExists>() => StatusCode::CONFLICT,
+        _ => StatusCode::BAD_REQUEST,
+    };
+    outcome(result.map(|_| json!({"result": "ok"})), failure)
 }
 
 async fn delete_account(State(state): State<Shared>, body: Bytes) -> Response {

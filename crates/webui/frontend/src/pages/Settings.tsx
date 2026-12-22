@@ -23,15 +23,24 @@ function describe(value: unknown): string {
   return String(value);
 }
 
+/** Ids that tie a setting's label and help text to its control, wherever the two are laid out. */
+export function settingIds(setting: Setting) {
+  return { label: `setting-label-${setting.key}`, help: `setting-help-${setting.key}` };
+}
+
+/** The control alone; the page renders the label and help with the ids from `settingIds`. */
 export function SettingControl({ setting, value, onChange, labels }: { setting: Setting; value: unknown; onChange: (value: unknown) => void; labels?: Record<string, string> }) {
   const kind = setting.kind;
+  const ids = settingIds(setting);
+  const named = { 'aria-labelledby': ids.label, 'aria-describedby': ids.help };
   const effective = value ?? setting.default;
   switch (kind.type) {
     case 'bool':
-      return <Toggle label={setting.label} checked={Boolean(effective)} onChange={onChange} />;
+      return <Toggle label={setting.label} describedBy={ids.help} checked={Boolean(effective)} onChange={onChange} />;
     case 'integer':
       return (
         <input
+          {...named}
           type="number"
           min={kind.min}
           max={kind.max}
@@ -42,7 +51,7 @@ export function SettingControl({ setting, value, onChange, labels }: { setting: 
       );
     case 'choice':
       return (
-        <select value={String(effective ?? '')} onChange={(event) => onChange(event.target.value)}>
+        <select {...named} value={String(effective ?? '')} onChange={(event) => onChange(event.target.value)}>
           {effective === undefined || effective === null ? <option value="">Select…</option> : null}
           {kind.options.map((option) => <option key={option} value={option}>{labels?.[option] ?? option}</option>)}
         </select>
@@ -50,7 +59,7 @@ export function SettingControl({ setting, value, onChange, labels }: { setting: 
     case 'multi_choice': {
       const selected = Array.isArray(effective) ? (effective as string[]) : [];
       return (
-        <div className="chips">
+        <div className="chips" role="group" {...named}>
           {kind.options.map((option) => {
             const active = selected.includes(option);
             return (
@@ -72,6 +81,7 @@ export function SettingControl({ setting, value, onChange, labels }: { setting: 
     case 'address_list':
       return (
         <textarea
+          {...named}
           rows={Math.max(2, Math.min(6, (Array.isArray(effective) ? effective.length : 0) + 1))}
           value={listToText(effective)}
           placeholder={kind.type === 'address_list' ? 'One address per line, e.g. [::]:25 or 127.0.0.1:8080' : 'One value per line'}
@@ -82,6 +92,7 @@ export function SettingControl({ setting, value, onChange, labels }: { setting: 
     case 'secret':
       return (
         <input
+          {...named}
           type="password"
           autoComplete="new-password"
           value={typeof value === 'string' ? value : ''}
@@ -92,6 +103,7 @@ export function SettingControl({ setting, value, onChange, labels }: { setting: 
     default:
       return (
         <input
+          {...named}
           type="text"
           value={typeof effective === 'string' ? effective : ''}
           placeholder={setting.default ? describe(setting.default) : 'Not set'}
@@ -257,9 +269,11 @@ export function SettingsPage() {
                       return (
                         <div className={`settingRow ${draft ? 'dirty' : ''}`} key={setting.key}>
                           <div className="settingInfo">
-                            <strong>{setting.label}{setting.advice && <span className={`badge ${setting.advice.level}`}>{setting.advice.level === 'recommended' ? 'Recommended' : 'Optional'}</span>}{custom && <span className="badge">custom</span>}{draft && <span className="badge dirty">unsaved</span>}</strong>
-                            {setting.help && <p>{setting.help}</p>}
-                            {setting.advice && <p className="settingAdvice">{setting.advice.why}</p>}
+                            <strong><span id={settingIds(setting).label}>{setting.label}</span>{setting.advice && <span className={`badge ${setting.advice.level}`}>{setting.advice.level === 'recommended' ? 'Recommended' : 'Optional'}</span>}{custom && <span className="badge">custom</span>}{draft && <span className="badge dirty">unsaved</span>}</strong>
+                            <div id={settingIds(setting).help}>
+                              {setting.help && <p>{setting.help}</p>}
+                              {setting.advice && <p className="settingAdvice">{setting.advice.why}</p>}
+                            </div>
                             <small><code>{setting.key}</code> · {setting.services.length ? `applies to ${setting.services.join(', ')} on restart` : 'applies immediately'}{setting.kind.type !== 'secret' && setting.default !== null && setting.default !== undefined ? ` · default ${describe(setting.default)}` : ''}</small>
                           </div>
                           <div className="settingControl">

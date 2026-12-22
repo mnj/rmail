@@ -219,6 +219,7 @@ async fn main() -> Result<()> {
         return Err(anyhow!("no IMAP listeners were started"));
     }
 
+    rmail_common::heartbeat::spawn(std::path::Path::new(&cfg.global.mail_root), "imapd");
     rmail_common::runtime::wait_for_shutdown_signal().await?;
     imap_log!("info", "shutdown_requested", { "active_sessions": shutdown.active_sessions() });
     shutdown.request();

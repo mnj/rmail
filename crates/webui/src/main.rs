@@ -11,8 +11,8 @@ use rand::rngs::OsRng;
 use rmail_common::config::Config;
 use rmail_common::http::serve_connection;
 use rmail_common::net::bind_tcp_listener_with_config;
-use rmail_common::outbound::QueueControl;
 use rmail_common::runtime::GracefulShutdown;
+use rmail_queue_manager::spool::Spool;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap};
@@ -110,6 +110,7 @@ struct ReadinessConfig {
     tls_key: Option<String>,
     tls_policy: rmail_common::config::TlsPolicy,
     security: rmail_common::config::SecurityConfig,
+    services: api::services::Expectations,
     check_dns: bool,
 }
 
@@ -157,6 +158,10 @@ async fn readiness_report(
     db_path: Option<String>,
     config: ReadinessConfig,
 ) -> ReadinessReport {
+    let (root, expectations) = (mail_root.clone(), config.services.clone());
+    let services = tokio::task::spawn_blocking(move || api::services::probe(&root, &expectations))
+        .await
+        .unwrap_or_else(|error| Some(Err(anyhow::anyhow!("service probe failed: {error}"))));
     let queue = tokio::task::spawn_blocking(move || probe_queue(&mail_root))
         .await
         .unwrap_or_else(|error| Err(anyhow::anyhow!("queue probe task failed: {error}")));
@@ -209,6 +214,10 @@ async fn readiness_report(
     checks.insert(
         "dns".to_string(),
         dns.map_or_else(ProbeResult::skipped, ProbeResult::from_result),
+    );
+    checks.insert(
+        "services".to_string(),
+        services.map_or_else(ProbeResult::skipped, ProbeResult::from_result),
     );
     checks.insert(
         "clamav".to_string(),
@@ -331,10 +340,27 @@ struct AccountRequest {
     password_hash: Option<String>,
     /// Storage quota in MiB. Zero removes the limit; absent keeps it.
     quota_mib: Option<u64>,
-    /// Set for updates: fail instead of creating a new mailbox.
-    #[serde(skip)]
-    must_exist: bool,
 }
+
+/// Whether a request creates a mailbox or changes one. Each refuses the
+/// other's case, so creating never resets an existing user's password.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AccountWrite {
+    Create,
+    Update,
+}
+
+/// `Create` named an address that already has a mailbox.
+#[derive(Debug)]
+struct MailboxExists(String);
+
+impl std::fmt::Display for MailboxExists {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{} already has a mailbox", self.0)
+    }
+}
+
+impl std::error::Error for MailboxExists {}
 
 #[derive(Deserialize)]
 struct AccountDeleteRequest {
@@ -623,49 +649,58 @@ fn routing_summary_sync(db_path: Option<&str>) -> Result<RoutingSummary> {
     })
 }
 
-fn upsert_account_sync(
+fn write_account_sync(
     mail_root: &std::path::Path,
     db_path: &str,
     req: AccountRequest,
+    write: AccountWrite,
 ) -> Result<()> {
     let address = normalize_address(&req.address)?;
     let (local, domain) = split_address(&address).expect("validated address");
-    let existing = rmail_common::db::get_mailbox(db_path, &address)?;
-    if req.must_exist && existing.is_none() {
-        anyhow::bail!("mailbox {address} does not exist");
-    }
+    let quota_bytes = match req.quota_mib {
+        None => None,
+        Some(0) => Some(None),
+        Some(quota_mib) => Some(Some(
+            quota_mib
+                .checked_mul(1024 * 1024)
+                .filter(|bytes| i64::try_from(*bytes).is_ok())
+                .ok_or_else(|| anyhow::anyhow!("quota is too large"))?,
+        )),
+    };
     let password = req
         .password
         .as_deref()
         .filter(|password| !password.is_empty());
-    let (password_hash, scram) = match (
-        password_material(password, req.password_hash.as_deref())?,
-        &existing,
-    ) {
-        // No new password: keep the current credentials instead of clearing them.
-        ((None, None), Some(existing)) => (existing.password_hash.clone(), existing.scram.clone()),
-        (material, _) => material,
+    let (password_hash, scram) = password_material(password, req.password_hash.as_deref())?;
+    let password = rmail_common::db::StoredPassword {
+        password_hash,
+        scram,
     };
     let maildir_path = mail_root.join(domain).join(local).join("Maildir");
+    match write {
+        AccountWrite::Create => {
+            if !rmail_common::db::create_mailbox(
+                db_path,
+                &address,
+                &password,
+                &maildir_path.to_string_lossy(),
+                quota_bytes.flatten(),
+            )? {
+                return Err(MailboxExists(address).into());
+            }
+        }
+        AccountWrite::Update => {
+            let change = rmail_common::db::MailboxChange {
+                password: password.password_hash.is_some().then_some(password),
+                quota_bytes,
+            };
+            if !rmail_common::db::update_mailbox(db_path, &address, &change)? {
+                anyhow::bail!("mailbox {address} does not exist");
+            }
+        }
+    }
     rmail_common::maildir::ensure_maildir(&maildir_path)?;
-    rmail_common::db::add_mailbox(
-        db_path,
-        &address,
-        password_hash.as_deref(),
-        Some(&maildir_path.to_string_lossy()),
-        scram.as_deref(),
-    )?;
-    if let Some(quota_mib) = req.quota_mib {
-        let quota_bytes = if quota_mib == 0 {
-            None
-        } else {
-            Some(
-                quota_mib
-                    .checked_mul(1024 * 1024)
-                    .ok_or_else(|| anyhow::anyhow!("quota is too large"))?,
-            )
-        };
-        rmail_common::db::set_mailbox_quota(db_path, &address, quota_bytes)?;
+    if let Some(quota_bytes) = quota_bytes {
         rmail_common::imap_state::set_storage_quota(mail_root, domain, local, quota_bytes)?;
     }
     Ok(())
@@ -698,17 +733,6 @@ fn upsert_catchall_sync(db_path: &str, req: CatchallRequest) -> Result<()> {
     } else {
         rmail_common::db::remove_catchall(db_path, &domain)
     }
-}
-
-// --- on-disk queue helper functions (synchronous) ---
-fn spool_dirs(base: &Path) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
-    let base = base.join("outbound");
-    (
-        base.join("maildrop").join("queue"),
-        base.join("maildrop").join("inflight"),
-        base.join("sent"),
-        base.join("failed"),
-    )
 }
 
 fn count_queue_entries_sync(root: &std::path::Path) -> Result<usize> {
@@ -744,13 +768,13 @@ fn count_eml_files(dir: &std::path::Path) -> Result<usize> {
     Ok(count)
 }
 
-fn queue_summary_sync(root: &PathBuf) -> Result<QueueSummary> {
-    let (queue, inflight, sent, failed) = spool_dirs(root);
+fn queue_summary_sync(root: &Path) -> Result<QueueSummary> {
+    let count = |spool: Spool| count_eml_files(&spool.dir(root));
     Ok(QueueSummary {
-        queued: count_eml_files(&queue)?,
-        inflight: count_eml_files(&inflight)?,
-        sent: count_eml_files(&sent)?,
-        failed: count_eml_files(&failed)?,
+        queued: count(Spool::Queue)?,
+        inflight: count(Spool::Inflight)?,
+        sent: count(Spool::Sent)?,
+        failed: count(Spool::Failed)?,
     })
 }
 
@@ -760,7 +784,7 @@ fn overview_summary_sync(
 ) -> Result<OverviewSummary> {
     let accounts = account_summaries_sync(mail_root, db_path)?;
     let routing = routing_summary_sync(db_path)?;
-    let queue = queue_summary_sync(&mail_root.to_path_buf())?;
+    let queue = queue_summary_sync(mail_root)?;
 
     let mut domains = HashMap::<String, DomainSummary>::new();
     for account in &accounts {
@@ -835,257 +859,6 @@ fn overview_summary_sync(
     })
 }
 
-fn read_queue_entries(dir: &PathBuf) -> Result<Vec<serde_json::Value>> {
-    let mut out = Vec::new();
-    if !dir.exists() {
-        return Ok(out);
-    }
-    for e in std::fs::read_dir(dir)? {
-        let ent = e?;
-        if !ent.file_type()?.is_file() {
-            continue;
-        }
-        let fname = ent.file_name().into_string().unwrap_or_default();
-        if !fname.ends_with(".eml") {
-            continue;
-        }
-        let jsonp = rmail_common::outbound::control_path_for_eml(&dir.join(&fname));
-        let control = if jsonp.exists() {
-            match std::fs::read_to_string(&jsonp) {
-                Ok(s) => serde_json::from_str::<QueueControl>(&s)
-                    .ok()
-                    .map(|c| serde_json::to_value(c).unwrap_or(serde_json::json!(null))),
-                Err(_) => Some(serde_json::json!(null)),
-            }
-        } else {
-            None
-        };
-        let mut obj = serde_json::json!({"name": fname});
-        if let Some(c) = control {
-            obj["control"] = c;
-        }
-        out.push(obj);
-    }
-    out.sort_by(|a, b| {
-        a["name"]
-            .as_str()
-            .unwrap_or("")
-            .cmp(b["name"].as_str().unwrap_or(""))
-    });
-    Ok(out)
-}
-
-fn ensure_ext(name: &str) -> String {
-    if name.ends_with(".eml") {
-        name.to_string()
-    } else {
-        format!("{}.eml", name)
-    }
-}
-
-fn find_message_sync(
-    root: &PathBuf,
-    name: &str,
-) -> Result<Option<(String, PathBuf, Option<PathBuf>)>> {
-    if name.is_empty() || name.contains(['/', '\\', '\0']) || name.starts_with('.') {
-        anyhow::bail!("invalid message name");
-    }
-    let fname = ensure_ext(name);
-    let (queue, inflight, sent, failed) = spool_dirs(root);
-    let candidates = vec![
-        ("queue", queue),
-        ("inflight", inflight),
-        ("sent", sent),
-        ("failed", failed),
-    ];
-    for (spool, dir) in candidates {
-        let eml = dir.join(&fname);
-        if eml.exists() && eml.is_file() {
-            let jsonp = rmail_common::outbound::control_path_for_eml(&eml);
-            let j = if jsonp.exists() { Some(jsonp) } else { None };
-            return Ok(Some((spool.to_string(), eml, j)));
-        }
-    }
-    Ok(None)
-}
-
-fn read_control_opt_sync(jsonp: &Option<PathBuf>) -> Option<QueueControl> {
-    if let Some(p) = jsonp {
-        match std::fs::read_to_string(p) {
-            Ok(s) => serde_json::from_str::<QueueControl>(&s).ok(),
-            Err(_) => None,
-        }
-    } else {
-        None
-    }
-}
-
-fn write_control_sync(path: &PathBuf, ctrl: &QueueControl) -> Result<()> {
-    let j = serde_json::to_string_pretty(ctrl)?;
-    std::fs::write(path, j)?;
-    Ok(())
-}
-
-fn move_with_json_sync(
-    src_eml: &PathBuf,
-    dst_dir: &PathBuf,
-    json_opt: &Option<PathBuf>,
-) -> Result<(PathBuf, Option<PathBuf>)> {
-    std::fs::create_dir_all(dst_dir)?;
-    let fname = src_eml
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| anyhow::anyhow!("invalid filename"))?
-        .to_string();
-    let dst_eml = dst_dir.join(&fname);
-    std::fs::rename(src_eml, &dst_eml)?;
-    let dst_json = if let Some(jp) = json_opt {
-        let dstj = dst_dir.join(jp.file_name().and_then(|n| n.to_str()).unwrap_or(""));
-        std::fs::rename(jp, &dstj).ok();
-        Some(dstj)
-    } else {
-        None
-    };
-    Ok((dst_eml, dst_json))
-}
-
-fn matches_pattern(name: &str, pattern: &str) -> bool {
-    if pattern.contains('*') {
-        let parts: Vec<&str> = pattern.split('*').collect();
-        let mut rem = name;
-        for (i, p) in parts.iter().enumerate() {
-            if p.is_empty() {
-                continue;
-            }
-            if let Some(pos) = rem.find(p) {
-                if i == 0 && !pattern.starts_with('*') && pos != 0 {
-                    return false;
-                }
-                rem = &rem[pos + p.len()..];
-            } else {
-                return false;
-            }
-        }
-        if !pattern.ends_with('*')
-            && let Some(last) = parts.iter().rev().find(|s| !s.is_empty())
-            && !name.ends_with(last)
-        {
-            return false;
-        }
-        true
-    } else {
-        name == pattern || name == format!("{}.eml", pattern) || name.contains(pattern)
-    }
-}
-
-fn find_messages_matching_sync(
-    root: &PathBuf,
-    pattern: &str,
-) -> Result<Vec<(String, PathBuf, Option<PathBuf>, String)>> {
-    let (queue, inflight, sent, failed) = spool_dirs(root);
-    let mut out = Vec::new();
-    let dirs = vec![
-        ("queue", queue),
-        ("inflight", inflight),
-        ("sent", sent),
-        ("failed", failed),
-    ];
-    for (spool, dir) in dirs {
-        if !dir.exists() {
-            continue;
-        }
-        for e in std::fs::read_dir(&dir)? {
-            let ent = e?;
-            if !ent.file_type()?.is_file() {
-                continue;
-            }
-            let fname = ent.file_name().into_string().unwrap_or_default();
-            if !fname.ends_with(".eml") {
-                continue;
-            }
-            if matches_pattern(&fname, pattern)
-                || matches_pattern(&fname, &format!("{}.eml", pattern))
-                || matches_pattern(&fname, pattern.trim_matches('*'))
-            {
-                let eml = dir.join(&fname);
-                let jsonp = rmail_common::outbound::control_path_for_eml(&eml);
-                let j = if jsonp.exists() { Some(jsonp) } else { None };
-                out.push((spool.to_string(), eml, j, fname));
-            }
-        }
-    }
-    Ok(out)
-}
-
-fn requeue_single_sync(
-    spool: &str,
-    eml: &PathBuf,
-    jsonp: &Option<PathBuf>,
-    root: &PathBuf,
-) -> Result<()> {
-    let (queue, _inflight, _sent, _failed) = spool_dirs(root);
-    if spool == "queue" {
-        if let Some(j) = jsonp
-            && let Some(mut ctrl) = read_control_opt_sync(&Some(j.clone()))
-        {
-            ctrl.attempts = 0;
-            ctrl.next_try = None;
-            write_control_sync(j, &ctrl)?;
-        }
-        return Ok(());
-    }
-    let (_dst_eml, dst_json) = move_with_json_sync(eml, &queue, jsonp)?;
-    if let Some(jp) = dst_json {
-        let mut ctrl = read_control_opt_sync(&Some(jp.clone()))
-            .unwrap_or_else(|| QueueControl::default_with_timestamp(0));
-        ctrl.attempts = 0;
-        ctrl.next_try = None;
-        write_control_sync(&jp, &ctrl)?;
-    }
-    Ok(())
-}
-
-fn promote_single_sync(
-    spool: &str,
-    eml: &PathBuf,
-    jsonp: &Option<PathBuf>,
-    root: &PathBuf,
-    priority: i32,
-) -> Result<()> {
-    let (queue, _inflight, _sent, _failed) = spool_dirs(root);
-    let dst_json = if spool == "queue" {
-        jsonp.clone()
-    } else {
-        let (_dst_eml, dst_json) = move_with_json_sync(eml, &queue, jsonp)?;
-        dst_json
-    };
-    if let Some(jp) = dst_json {
-        let mut ctrl = read_control_opt_sync(&Some(jp.clone()))
-            .unwrap_or_else(|| QueueControl::default_with_timestamp(0));
-        ctrl.priority = priority;
-        write_control_sync(&jp, &ctrl)?;
-    }
-    Ok(())
-}
-
-fn delete_single_sync(
-    _spool: &str,
-    eml: &PathBuf,
-    jsonp: &Option<PathBuf>,
-    root: &PathBuf,
-) -> Result<()> {
-    let (_queue, _inflight, _sent, failed) = spool_dirs(root);
-    let (_dst_eml, dst_json) = move_with_json_sync(eml, &failed, jsonp)?;
-    if let Some(jp) = dst_json {
-        let mut ctrl = read_control_opt_sync(&Some(jp.clone()))
-            .unwrap_or_else(|| QueueControl::default_with_timestamp(0));
-        ctrl.attempts = ctrl.max_attempts;
-        ctrl.last_error = Some("deleted by admin".to_string());
-        write_control_sync(&jp, &ctrl)?;
-    }
-    Ok(())
-}
-
 /// Serve one admin connection. Kept as a free function for tests.
 #[cfg(test)]
 async fn handle_connection<S>(
@@ -1109,6 +882,7 @@ fn readiness_from_config(cfg: &Config) -> ReadinessConfig {
         tls_key: cfg.global.tls_key.clone(),
         tls_policy: cfg.global.tls.clone(),
         security: cfg.security.clone(),
+        services: api::services::Expectations::from_config(cfg),
         check_dns: true,
     }
 }
@@ -1165,20 +939,6 @@ fn dmarc_summary_sync(db_path: &str) -> Result<Vec<serde_json::Value>> {
         out.push(json!({"domain": domain, "events": events.len()}));
     }
     Ok(out)
-}
-
-fn queue_listing_sync(mail_root: &PathBuf, spool: &str) -> Result<serde_json::Value> {
-    let (queue, inflight, sent, failed) = spool_dirs(mail_root);
-    let dir = match spool {
-        "queue" => queue,
-        "inflight" => inflight,
-        "sent" => sent,
-        "failed" => failed,
-        _ => anyhow::bail!("unknown spool {spool:?}"),
-    };
-    let entries = read_queue_entries(&dir)?;
-    // "queued" is kept for older clients of this endpoint.
-    Ok(json!({"spool": spool, "entries": entries, "queued": entries}))
 }
 
 fn settings_view_sync(db_path: &str) -> Result<serde_json::Value> {
@@ -1342,6 +1102,7 @@ async fn main() -> Result<()> {
             shutdown.clone(),
         );
     }
+    rmail_common::heartbeat::spawn(&mail_root, "web");
     rmail_common::runtime::wait_for_shutdown_signal().await?;
     web_log!("info", "shutdown_requested", { "active_requests": shutdown.active_sessions() });
     shutdown.request();
@@ -1468,6 +1229,102 @@ mod tests {
             response.contains("\"certificates\":{\"status\":\"error\""),
             "{response}"
         );
+    }
+
+    /// A heartbeat file of a service that stopped: from an earlier boot.
+    fn stopped_heartbeat(mail_root: &Path, service: &str) {
+        rmail_common::heartbeat::beat(mail_root, service).unwrap();
+        let path = mail_root.join(format!("run/heartbeat/{service}.json"));
+        let mut beat: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        beat["boot"] = json!("an earlier boot");
+        fs::write(&path, beat.to_string()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn readiness_and_the_service_list_report_a_stopped_service() {
+        let td = tempdir().unwrap();
+        let root = td.path().to_path_buf();
+        let db_path = root.join("rmail.db");
+        rmail_common::db::init_db(&db_path).unwrap();
+        let config_file = root.join("config.toml");
+        fs::write(
+            &config_file,
+            format!("[global]\nmail_root = {root:?}\ndb_path = {db_path:?}\n"),
+        )
+        .unwrap();
+        let config = Config::load(config_file.to_str().unwrap()).unwrap();
+        let mut readiness = readiness_from_config(&config);
+        readiness.check_dns = false;
+        let get = |path: &str| {
+            send_request_with_readiness(
+                root.clone(),
+                format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+                Some(db_path.to_string_lossy().into_owned()),
+                readiness.clone(),
+            )
+        };
+
+        // Nothing was ever started: a fresh install is not an outage.
+        let ready = get("/readyz").await;
+        assert!(ready.starts_with("HTTP/1.1 200"), "{ready}");
+        assert!(ready.contains("\"services\":{\"status\":\"skipped\"}"));
+
+        rmail_common::heartbeat::beat(&root, "smtpd").unwrap();
+        let ready = get("/readyz").await;
+        assert!(
+            ready.contains("\"services\":{\"status\":\"ok\"}"),
+            "{ready}"
+        );
+
+        // The classifier is optional, so it never makes the server unready.
+        stopped_heartbeat(&root, "classifier");
+        let ready = get("/readyz").await;
+        assert!(ready.starts_with("HTTP/1.1 200"), "{ready}");
+
+        stopped_heartbeat(&root, "imapd");
+        rmail_common::settings::record_service_start(&config, "outbound").unwrap();
+        let ready = get("/readyz").await;
+        assert!(ready.starts_with("HTTP/1.1 503"), "{ready}");
+        assert!(ready.contains("not running: imapd\""), "{ready}");
+
+        let list = get("/api/services").await;
+        let list: serde_json::Value =
+            serde_json::from_str(list.split_once("\r\n\r\n").unwrap().1).unwrap();
+        let states = list
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|service| {
+                (
+                    service["service"].as_str().unwrap(),
+                    service["status"].as_str().unwrap(),
+                    service["importance"].as_str().unwrap(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            states,
+            [
+                ("smtpd", "running", "required"),
+                ("imapd", "stopped", "required"),
+                ("outbound", "unknown", "required"),
+                ("web", "running", "required"),
+                ("webmail", "never_started", "required"),
+                ("classifier", "stopped", "unused"),
+            ]
+        );
+
+        // Not needed on this server: no longer part of its health.
+        readiness.services.required = vec!["smtpd".to_string()];
+        let ready = send_request_with_readiness(
+            root.clone(),
+            "GET /readyz HTTP/1.1\r\nHost: localhost\r\n\r\n".to_string(),
+            None,
+            readiness.clone(),
+        )
+        .await;
+        assert!(ready.starts_with("HTTP/1.1 200"), "{ready}");
     }
 
     #[tokio::test]
@@ -1818,7 +1675,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn queue_action_post_requeues_failed_message_with_sidecar() {
+    async fn queue_retry_returns_a_failed_message_with_its_sidecar() {
         let td = tempdir().expect("tempdir");
         let mail_root = td.path().to_path_buf();
         let failed = mail_root.join("outbound").join("failed");
@@ -1836,7 +1693,7 @@ mod tests {
         )
         .expect("write sidecar");
 
-        let body = r#"{"action":"requeue","name":"msg.eml"}"#;
+        let body = r#"{"action":"retry","spool":"failed","names":["msg.eml"]}"#;
         let request = format!(
             "POST /api/queue/action HTTP/1.1\r\nHost: localhost\r\nX-Rmail-Admin: 1\r\nContent-Length: {}\r\n\r\n{}",
             body.len(),
@@ -1862,6 +1719,82 @@ mod tests {
                 .expect("parse sidecar");
         assert_eq!(updated.attempts, 0);
         assert_eq!(updated.next_try, None);
+    }
+
+    #[tokio::test]
+    async fn queue_actions_change_only_the_named_messages_in_the_named_spool() {
+        let td = tempdir().expect("tempdir");
+        let mail_root = td.path().to_path_buf();
+        for spool in [Spool::Queue, Spool::Inflight, Spool::Sent, Spool::Failed] {
+            let dir = spool.dir(&mail_root);
+            fs::create_dir_all(&dir).unwrap();
+            for name in ["17.eml", "170.eml"] {
+                fs::write(
+                    dir.join(name),
+                    b"X-RMail-Envelope-To: user@example.com\r\n\r\nSubject: Hi\r\n\r\n",
+                )
+                .unwrap();
+            }
+        }
+        let count = |spool: Spool| count_eml_files(&spool.dir(&mail_root)).unwrap();
+        let act = |body: serde_json::Value| {
+            send_request(
+                mail_root.clone(),
+                post("/api/queue/action", &body.to_string(), ""),
+            )
+        };
+
+        // What the console used to send: a pattern over every spool.
+        for body in [
+            json!({"action": "delete", "pattern": "17"}),
+            json!({"action": "delete", "spool": "failed", "pattern": "17"}),
+            json!({"action": "retry", "names": ["17.eml"]}),
+            json!({"action": "retry", "spool": "inflight", "names": ["17.eml"]}),
+            json!({"action": "promote", "spool": "sent", "names": ["17.eml"]}),
+        ] {
+            let response = act(body).await;
+            assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+        }
+        for spool in [Spool::Queue, Spool::Inflight, Spool::Sent, Spool::Failed] {
+            assert_eq!(count(spool), 2, "{spool:?}");
+        }
+
+        let response = act(json!({
+            "action": "delete", "spool": "failed", "names": ["17.eml", "gone.eml"],
+        }))
+        .await;
+        assert!(response.contains("\"affected\":1"), "{response}");
+        assert!(
+            response.contains("\"reason\":\"no longer in failed\""),
+            "{response}"
+        );
+        assert_eq!(count(Spool::Failed), 1);
+        for spool in [Spool::Queue, Spool::Inflight, Spool::Sent] {
+            assert_eq!(count(spool), 2, "{spool:?}");
+        }
+
+        let get = |path: &str| {
+            send_request(
+                mail_root.clone(),
+                format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+            )
+        };
+        let page = get("/api/queue?spool=failed&domain=example.com").await;
+        assert!(page.contains("\"subject\":\"Hi\""), "{page}");
+        assert!(
+            page.contains("\"recipient\":\"user@example.com\""),
+            "{page}"
+        );
+        let names = get("/api/queue/names?spool=sent&recipient=user").await;
+        assert!(
+            names.contains(r#"{"names":["170.eml","17.eml"],"complete":true}"#),
+            "{names}"
+        );
+        assert!(
+            get("/api/queue?spool=dead")
+                .await
+                .starts_with("HTTP/1.1 400")
+        );
     }
 
     #[tokio::test]
@@ -2435,16 +2368,15 @@ mod tests {
         let db_path = td.path().join("config.db");
         rmail_common::db::init_db(&db_path).unwrap();
         let db = Some(db_path.to_string_lossy().into_owned());
-        for body in [
-            r#"{"address":"keep@example.test","password":"secret-password"}"#,
-            r#"{"address":"keep@example.test","quota_mib":10}"#,
+        for (method, body) in [
+            (
+                "POST",
+                r#"{"address":"keep@example.test","password":"secret-password"}"#,
+            ),
+            ("PATCH", r#"{"address":"keep@example.test","quota_mib":10}"#),
         ] {
-            let response = send_request_with_db(
-                mail_root.clone(),
-                post("/api/accounts", body, ""),
-                db.clone(),
-            )
-            .await;
+            let request = post("/api/accounts", body, "").replacen("POST", method, 1);
+            let response = send_request_with_db(mail_root.clone(), request, db.clone()).await;
             assert!(response.starts_with("HTTP/1.1 200"), "{response}");
         }
         let mailbox = rmail_common::db::get_mailbox(&db_path, "keep@example.test")
@@ -2463,13 +2395,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn creating_an_existing_mailbox_is_refused_and_keeps_its_password() {
+        let td = tempdir().unwrap();
+        let mail_root = td.path().join("mail");
+        let db_path = td.path().join("config.db");
+        rmail_common::db::init_db(&db_path).unwrap();
+        let db = Some(db_path.to_string_lossy().into_owned());
+        let create = |address: &str, password: &str| {
+            let body =
+                json!({"address": address, "password": password, "quota_mib": 5}).to_string();
+            send_request_with_db(
+                mail_root.clone(),
+                post("/api/accounts", &body, ""),
+                db.clone(),
+            )
+        };
+        let response = create("taken@example.test", "first-password").await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        let before = rmail_common::db::get_mailbox(&db_path, "taken@example.test")
+            .unwrap()
+            .unwrap();
+
+        let response = create("Taken@Example.Test", "second-password").await;
+        assert!(response.starts_with("HTTP/1.1 409"), "{response}");
+        assert!(
+            response.contains("taken@example.test already has a mailbox"),
+            "{response}"
+        );
+        let after = rmail_common::db::get_mailbox(&db_path, "taken@example.test")
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.password_hash, before.password_hash);
+        assert_eq!(after.scram, before.scram);
+    }
+
+    #[tokio::test]
     async fn queue_actions_reject_path_like_names() {
         let td = tempdir().unwrap();
         let response = send_request(
             td.path().to_path_buf(),
             post(
                 "/api/queue/action",
-                r#"{"action":"delete","name":"../../x"}"#,
+                r#"{"action":"delete","spool":"failed","names":["../../x.eml"]}"#,
                 "",
             ),
         )
@@ -2897,6 +2864,14 @@ mod tests {
         );
         let get =
             |path: &str| format!("GET {path} HTTP/1.1\r\nAuthorization: Basic {basic}\r\n\r\n");
+
+        // What the summary of a new mailbox tells its user to enter.
+        let records = send_to_state(state.clone(), "t", get("/api/discovery")).await;
+        assert!(
+            records.contains(r#""imap":{"port":993,"security":"tls"}"#)
+                && records.contains(r#""smtp":{"port":587,"security":"starttls"}"#),
+            "{records}"
+        );
 
         let zone = send_to_state(
             state.clone(),

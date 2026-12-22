@@ -10,6 +10,7 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 anyhow = "1.0"
 rmail_common = { path = "../common" }
+rmail_queue_manager = { path = "../queue-manager" }
 base64 = "0.21"
 argon2 = "0.5"
 rand = "0.8"

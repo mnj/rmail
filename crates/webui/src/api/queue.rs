@@ -1,0 +1,125 @@
+//! The outbound spools: listing, and actions on the messages an admin picked.
+
+use rmail_queue_manager::spool::{self, Action, Filter, Spool};
+
+use super::*;
+
+const DEFAULT_PAGE: usize = 50;
+
+/// `?spool=failed&sender=…&recipient=…&domain=…`, and for a page also
+/// `before` (the `next` of the page before it) and `limit`.
+#[derive(Deserialize)]
+pub(super) struct Listing {
+    #[serde(default = "default_spool")]
+    spool: String,
+    #[serde(default)]
+    sender: String,
+    #[serde(default)]
+    recipient: String,
+    #[serde(default)]
+    domain: String,
+    #[serde(default)]
+    before: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+fn default_spool() -> String {
+    Spool::Queue.as_str().to_string()
+}
+
+impl Listing {
+    fn filter(&self) -> Filter {
+        Filter::new(&self.sender, &self.recipient, &self.domain)
+    }
+}
+
+pub(super) async fn summary(State(state): State<Shared>) -> Response {
+    let root = state.mail_root.clone();
+    outcome(
+        blocking(move || queue_summary_sync(&root)).await,
+        StatusCode::INTERNAL_SERVER_ERROR,
+    )
+}
+
+/// One page of a spool, newest first.
+pub(super) async fn listing(
+    State(state): State<Shared>,
+    Query(params): Query<Listing>,
+) -> Response {
+    let root = state.mail_root.clone();
+    outcome(
+        blocking(move || {
+            spool::list(
+                &root,
+                Spool::parse(&params.spool)?,
+                &params.filter(),
+                params.before.as_deref(),
+                params.limit.unwrap_or(DEFAULT_PAGE),
+            )
+        })
+        .await,
+        StatusCode::BAD_REQUEST,
+    )
+}
+
+/// The names of every message the filter matches, so the console can say
+/// how many a bulk action is about and then name exactly those.
+pub(super) async fn names(State(state): State<Shared>, Query(params): Query<Listing>) -> Response {
+    let root = state.mail_root.clone();
+    outcome(
+        blocking(move || spool::select(&root, Spool::parse(&params.spool)?, &params.filter()))
+            .await,
+        StatusCode::BAD_REQUEST,
+    )
+}
+
+#[derive(Deserialize)]
+struct ActionRequest {
+    action: String,
+    /// The spool the messages were seen in; one that left it is skipped.
+    spool: Option<String>,
+    #[serde(default)]
+    names: Vec<String>,
+    /// For `promote`.
+    #[serde(default)]
+    priority: i32,
+}
+
+/// Do something to the named messages. The answer has how many were
+/// changed and which were skipped, and why.
+pub(super) async fn action(
+    State(state): State<Shared>,
+    Extension(peer): Extension<Peer>,
+    body: Bytes,
+) -> Response {
+    let input: ActionRequest = match parse(&body) {
+        Ok(input) => input,
+        Err(err) => return err.into_response(),
+    };
+    let action = match input.action.as_str() {
+        "retry" => Action::Retry,
+        "promote" => Action::Promote {
+            priority: input.priority,
+        },
+        "delete" => Action::Delete,
+        _ => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "action must be retry, promote or delete",
+            );
+        }
+    };
+    let Some(spool) = input.spool else {
+        return error(StatusCode::BAD_REQUEST, "say which spool the names are in");
+    };
+    let root = state.mail_root.clone();
+    let requested = spool.clone();
+    let result =
+        blocking(move || spool::apply(&root, Spool::parse(&requested)?, &input.names, action))
+            .await;
+    if let Ok(done) = &result {
+        web_log!("info", "queue_changed", { "peer": peer.0.map(|a| a.to_string()), "action": input.action, "spool": spool, "affected": done.affected, "skipped": done.skipped.len() });
+    }
+    outcome(result, StatusCode::BAD_REQUEST)
+}
