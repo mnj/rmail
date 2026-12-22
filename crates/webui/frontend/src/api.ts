@@ -100,7 +100,13 @@ export type QueueControl = { attempts?: number; priority?: number; next_try?: nu
 export type QueueItem = { name: string; sender: string | null; recipient: string | null; subject: string | null; size: number; queued_at: number | null; control: QueueControl | null; problem: string | null; gives_up_at: number | null };
 /** `total` ignores the filter; `next` goes into `before` for the page after this one. */
 export type QueuePage = { entries: QueueItem[]; total: number; next: string | null };
-export type QueueSelection = { names: string[]; complete: boolean };
+export type QueueSelection = {
+  names: string[];
+  /** How many could not be opened, so may match without being named. */
+  unreadable: number;
+  /** Pass as `before` for the older ones; null when all have been looked at. */
+  next: string | null;
+};
 export type QueueOutcome = { affected: number; skipped: { name: string; reason: string }[] };
 export type Spool = 'queue' | 'inflight' | 'failed' | 'sent';
 export type DmarcRow = { domain: string; events: number };

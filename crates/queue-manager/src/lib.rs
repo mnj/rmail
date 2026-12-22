@@ -278,6 +278,8 @@ pub fn write_control_atomic(path: &Path, control: &QueueControl) -> Result<()> {
 /// A producer writes both files in `tmp`, moves the sidecar to `queue`, then
 /// moves the message as the commit marker. Only the middle state is safe to
 /// recover here: it has a synced destination sidecar and an intact temp message.
+/// It may also be a producer that is at work right now; either side may do the
+/// last step, and the other takes it as done.
 fn recover_pending_queue_publications(tmp_dir: &Path, queue_dir: &Path) -> Result<usize> {
     let entries = match fs::read_dir(tmp_dir) {
         Ok(entries) => entries,
@@ -300,13 +302,19 @@ fn recover_pending_queue_publications(tmp_dir: &Path, queue_dir: &Path) -> Resul
         let queue_json = rmail_common::outbound::control_path_for_eml(&queue_eml);
         let temporary_json = rmail_common::outbound::control_path_for_eml(&temporary_eml);
         if !queue_eml.exists() && queue_json.exists() && !temporary_json.exists() {
-            fs::rename(&temporary_eml, &queue_eml).with_context(|| {
-                format!(
-                    "completing interrupted queue publication {:?} to {:?}",
-                    temporary_eml, queue_eml
-                )
-            })?;
-            recovered += 1;
+            match fs::rename(&temporary_eml, &queue_eml) {
+                Ok(()) => recovered += 1,
+                // Not interrupted: its producer was at work and finished.
+                Err(_) if queue_eml.exists() => {}
+                Err(error) => {
+                    return Err(error).with_context(|| {
+                        format!(
+                            "completing interrupted queue publication {:?} to {:?}",
+                            temporary_eml, queue_eml
+                        )
+                    });
+                }
+            }
         }
     }
     Ok(recovered)
@@ -367,8 +375,12 @@ fn recover_sidecar_only_destinations(
             if find_json_for_eml(source_eml).is_some() {
                 continue;
             }
-            move_pair(source_eml, None, &destination_eml, true)?;
-            recovered += 1;
+            match move_pair(source_eml, None, &destination_eml, true) {
+                Ok(_) => recovered += 1,
+                // Its producer finished publishing it first.
+                Err(_) if destination_eml.exists() && !source_eml.exists() => {}
+                Err(error) => return Err(error),
+            }
         }
     }
     Ok(recovered)
@@ -559,25 +571,40 @@ pub fn start_queue_runs(maildrop_dir: &Path, nodes: &[rmail_common::etrn::Node])
         .unwrap_or_default()
         .as_secs() as i64;
     let mut started = 0;
-    for mut entry in list_queue_entries(maildrop_dir)? {
-        let (Some(domain), Some(json_path)) = (entry.domain.as_deref(), entry.json_path.as_ref())
-        else {
+    for entry in list_queue_entries(maildrop_dir)? {
+        let Some(domain) = entry.domain.as_deref() else {
             continue;
         };
-        if entry.control.next_try.is_none_or(|next| next <= now)
-            || !nodes.iter().any(|node| node.matches(domain))
+        if entry.control.next_try.is_some_and(|next| next > now)
+            && nodes.iter().any(|node| node.matches(domain))
+            && make_due(maildrop_dir, &entry.eml_path, now)?
         {
-            continue;
+            started += 1;
         }
-        let _lock = lock_spool(maildrop_dir)?;
-        if !entry.eml_path.exists() {
-            continue; // deleted since it was listed
-        }
-        entry.control.next_try = None;
-        write_control_atomic(json_path, &entry.control)?;
-        started += 1;
     }
     Ok(started)
+}
+
+/// Let a queued message that waits for a retry go now. Its record is read
+/// under the lock: an administrator may have changed or deleted the message
+/// since it was listed.
+fn make_due(maildrop_dir: &Path, eml: &Path, now: i64) -> Result<bool> {
+    let _lock = lock_spool(maildrop_dir)?;
+    if !eml.exists() {
+        return Ok(false);
+    }
+    let Some(json) = find_json_for_eml(eml) else {
+        return Ok(false);
+    };
+    let Ok(mut control) = serde_json::from_slice::<QueueControl>(&fs::read(&json)?) else {
+        return Ok(false); // left for the claim to deal with
+    };
+    if control.next_try.is_none_or(|next| next <= now) {
+        return Ok(false);
+    }
+    control.next_try = None;
+    write_control_atomic(&json, &control)?;
+    Ok(true)
 }
 
 pub fn collect_metrics(maildrop_dir: &Path) -> Result<QueueMetrics> {
@@ -882,6 +909,86 @@ mod tests {
         assert_eq!(claimed.file_name().unwrap(), "b.eml");
         assert!(claim_one_with_limit(&maildrop, 10)?.is_none());
         Ok(())
+    }
+
+    #[test]
+    fn a_queue_run_keeps_what_an_admin_just_changed() -> Result<()> {
+        let td = tempdir()?;
+        let maildrop = td.path().join("maildrop");
+        let queue = maildrop.join("queue");
+        fs::create_dir_all(&queue)?;
+        let eml = queue.join("a.eml");
+        let json = rmail_common::outbound::control_path_for_eml(&eml);
+        fs::write(&eml, b"X-RMail-Envelope-To: a@example.com\r\n\r\nbody")?;
+        // Since the run listed the message, an admin gave it a priority.
+        let mut control = QueueControl::new(9);
+        control.next_try = Some(2_000);
+        fs::write(&json, serde_json::to_vec(&control)?)?;
+        assert!(make_due(&maildrop, &eml, 1_000)?);
+        let control: QueueControl = serde_json::from_slice(&fs::read(&json)?)?;
+        assert_eq!((control.priority, control.next_try), (9, None));
+        // It is due by now, or gone.
+        assert!(!make_due(&maildrop, &eml, 1_000)?);
+        fs::remove_file(&eml)?;
+        assert!(!make_due(&maildrop, &eml, 1_000)?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_worker_that_starts_during_a_publication_neither_loses_nor_doubles_it() -> Result<()> {
+        use rmail_common::outbound::{control_path_for_eml, publish};
+        let td = tempdir()?;
+        let maildrop = td.path().join("maildrop");
+        let (tmp, queue) = (maildrop.join("tmp"), maildrop.join("queue"));
+        fs::create_dir_all(&tmp)?;
+        fs::create_dir_all(&queue)?;
+        let (written, queued) = (tmp.join("a.eml"), queue.join("a.eml"));
+        fs::write(&written, b"X-RMail-Envelope-To: a@example.com\r\n\r\nbody")?;
+        fs::write(
+            control_path_for_eml(&written),
+            serde_json::to_vec(&QueueControl::new(7))?,
+        )?;
+        // The worker starts between the producer's two steps, and claims it.
+        let mut claimed = None;
+        publish(&written, &queued, || {
+            assert_eq!(recover_abandoned_inflight(&maildrop).unwrap(), 1);
+            claimed = claim_one_with_limit(&maildrop, 5).unwrap();
+        })?;
+        let (_, json) = claimed.expect("the worker finished the publication");
+        let control: QueueControl = serde_json::from_slice(&fs::read(json)?)?;
+        assert_eq!(control.priority, 7);
+        assert!(claim_one_with_limit(&maildrop, 5)?.is_none());
+        assert!(!control_path_for_eml(&queued).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn mail_and_bounces_can_be_queued_while_a_worker_starts() {
+        use rmail_common::outbound::{QueueOptions, queue_bounce, queue_outbound};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let td = tempdir().unwrap();
+        let maildrop = td.path().join("outbound/maildrop");
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    recover_abandoned_inflight(&maildrop).unwrap();
+                }
+            });
+            let text = b"From: postmaster@example.test\r\n\r\nbody\r\n";
+            let queued = (0..100).try_for_each(|_| {
+                queue_outbound(td.path(), "a@far.test", text, Some("b@example.test"))?;
+                queue_bounce(td.path(), "b@far.test", text, QueueOptions::default())?;
+                anyhow::Ok(())
+            });
+            done.store(true, Ordering::Relaxed);
+            worker.join().unwrap();
+            queued.unwrap();
+        });
+        let entries = list_queue_entries(&maildrop).unwrap();
+        assert_eq!(entries.len(), 200);
+        assert!(entries.iter().all(|entry| entry.json_path.is_some()));
+        assert_eq!(fs::read_dir(maildrop.join("tmp")).unwrap().count(), 0);
     }
 
     #[test]

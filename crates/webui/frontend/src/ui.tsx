@@ -44,25 +44,44 @@ export function invalidate(topic: string) {
 }
 
 export function useResource<T>(load: () => Promise<T>, deps: React.DependencyList, refreshMs?: number, topic?: string) {
-  const [data, setData] = useState<T | null>(null);
+  const [data, setLoaded] = useState<T | null>(null);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(true);
   const loadRef = useRef(load);
   loadRef.current = load;
+  // Requests are numbered: a slow answer must not replace what a later one
+  // brought. Older than the newest *answer* rather than the newest request,
+  // or a server slower than the refresh interval would never be heard.
+  const asked = useRef(0);
+  const oldest = useRef(0);
 
   const reload = useCallback(async () => {
+    const request = ++asked.current;
+    const settle = (apply: () => void) => {
+      if (request < oldest.current) return;
+      oldest.current = request;
+      apply();
+      if (request === asked.current) setLoading(false);
+    };
     setLoading(true);
     try {
-      setData(await loadRef.current());
-      setError('');
+      const loaded = await loadRef.current();
+      settle(() => { setLoaded(loaded); setError(''); });
     } catch (err) {
-      setError(errorMessage(err));
-    } finally {
-      setLoading(false);
+      settle(() => setError(errorMessage(err)));
     }
   }, []);
 
+  /** Show `value`, such as the answer to a save, over anything asked before it. */
+  const setData = useCallback((value: T | null) => {
+    oldest.current = asked.current + 1;
+    setLoaded(value);
+    setLoading(false);
+  }, []);
+
   useEffect(() => {
+    // What is still on its way answers the previous question.
+    oldest.current = asked.current + 1;
     reload();
     if (!refreshMs) return;
     const id = window.setInterval(() => {

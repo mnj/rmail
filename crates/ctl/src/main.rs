@@ -5,6 +5,7 @@ use argon2::{
 };
 use clap::{Parser, Subcommand};
 use rand::rngs::OsRng;
+use rmail_common::terminal::{self, printable};
 use rmail_common::{config::Config, maildir};
 use std::path::Path;
 use std::process::Command;
@@ -47,12 +48,17 @@ enum Commands {
     AddMailbox {
         /// mailbox address, e.g., user@example.com
         address: String,
-        /// plaintext password (will be hashed). Prefer passing a precomputed --password-hash instead.
-        #[arg(long)]
+        /// The password. Other users of this machine can see it while the
+        /// command runs; when omitted, it is asked for on a terminal or read
+        /// as one line from standard input
+        #[arg(long, conflicts_with_all = ["password_hash", "no_password"])]
         password: Option<String>,
         /// precomputed password hash (PHC string) — use instead of --password
-        #[arg(long)]
+        #[arg(long, conflicts_with = "no_password")]
         password_hash: Option<String>,
+        /// Create it without a password; it can only receive mail until one is set
+        #[arg(long)]
+        no_password: bool,
         /// optional explicit maildir path
         #[arg(long)]
         maildir: Option<String>,
@@ -67,7 +73,9 @@ enum Commands {
     SetPassword {
         /// mailbox address, e.g., user@example.com
         address: String,
-        /// New password; read from standard input when omitted
+        /// New password. Other users of this machine can see it while the
+        /// command runs; when omitted, it is asked for on a terminal or read
+        /// as one line from standard input
         #[arg(long)]
         password: Option<String>,
         /// optional config path (defaults to RMAIL_CONFIG or config/example.toml)
@@ -557,8 +565,21 @@ fn offsite_target(
 }
 
 #[tokio::main]
-async fn main() -> Result<()> {
-    let cli = Cli::parse();
+async fn main() -> std::process::ExitCode {
+    match run(Cli::parse()).await {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            // It may quote a server that refused something.
+            eprintln!(
+                "Error: {}",
+                terminal::printable_lines(&format!("{error:?}"))
+            );
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Commands::Hash { password } => {
             let mut rng = OsRng;
@@ -590,12 +611,7 @@ async fn main() -> Result<()> {
             let db_path = cfg.global.db_path.clone();
             let password = match password {
                 Some(password) => password,
-                None => {
-                    eprint!("New admin password: ");
-                    let mut line = String::new();
-                    std::io::stdin().read_line(&mut line)?;
-                    line.trim_end_matches(['\r', '\n']).to_string()
-                }
+                None => terminal::read_new_password("New admin password")?,
             };
             let policy = rmail_common::settings::admin_password_policy(
                 &rmail_common::settings::open(&db_path)?,
@@ -642,6 +658,7 @@ async fn main() -> Result<()> {
             address,
             password,
             password_hash,
+            no_password,
             maildir: maildir_opt,
             quota_mib,
             config,
@@ -656,7 +673,19 @@ async fn main() -> Result<()> {
                     scram: None,
                 },
                 (None, Some(password)) => store_password(&password)?,
-                (None, None) => rmail_common::db::StoredPassword::default(),
+                (None, None) if no_password => rmail_common::db::StoredPassword::default(),
+                (None, None) => {
+                    let address = mailbox_address(&address)?;
+                    // Before a password is typed twice for nothing.
+                    rmail_common::db::init_db(&cfg.global.db_path)?;
+                    if rmail_common::db::mailbox_exists(&cfg.global.db_path, &address)? {
+                        return Err(mailbox_taken(&address));
+                    }
+                    store_password(&terminal::read_new_password(&format!(
+                        "Password for {address}"
+                    ))?)
+                    .context("a mailbox without a password needs --no-password")?
+                }
             };
             add_mailbox(&cfg, &address, &password, maildir_opt, quota_mib)?;
             println!("Added mailbox {address} into DB at {}", cfg.global.db_path);
@@ -667,14 +696,12 @@ async fn main() -> Result<()> {
             config,
         } => {
             let cfg = Config::load(config_path(config))?;
+            // Before asking, so that a typing error in the address is not
+            // reported only after a password was typed twice.
+            let address = existing_mailbox(&cfg, &address)?;
             let password = match password {
                 Some(password) => password,
-                None => {
-                    eprint!("New password for {address}: ");
-                    let mut line = String::new();
-                    std::io::stdin().read_line(&mut line)?;
-                    line.trim_end_matches(['\r', '\n']).to_string()
-                }
+                None => terminal::read_new_password(&format!("New password for {address}"))?,
             };
             set_mailbox_password(&cfg, &address, &password)?;
             println!("Password changed for {address}");
@@ -779,7 +806,10 @@ async fn main() -> Result<()> {
             for event in
                 rmail_common::tracking::recent_events(Path::new(&root), limit, Some(&message_id))?
             {
-                println!("{}", serde_json::to_string(&event)?);
+                println!(
+                    "{}",
+                    terminal::printable_json(&serde_json::to_string(&event)?)
+                );
             }
         }
         Commands::SendDmarcReports { config } => {
@@ -869,7 +899,7 @@ async fn main() -> Result<()> {
                     // enqueue to each rua recipient
                     let ruas = rmail_common::mail_auth::get_dmarc_rua(&domain).await?;
                     if ruas.is_empty() {
-                        eprintln!("No rua recipients found for {}", domain);
+                        eprintln!("No rua recipients found for {}", printable(&domain));
                         continue;
                     }
                     for rua in ruas.iter() {
@@ -896,7 +926,7 @@ async fn main() -> Result<()> {
                     rmail_common::db::mark_dmarc_events_reported(&dbp, &ids)?;
                     println!(
                         "Enqueued DMARC report for {} -> {} recipients",
-                        domain,
+                        printable(&domain),
                         ruas.len()
                     );
                 }
@@ -1337,14 +1367,19 @@ fn run_share(
             for (mailbox_id, grantee, rights) in &grants {
                 // Grants left on folders that no longer exist are skipped.
                 if let Some(folder) = folders.iter().find(|f| &f.mailbox_id == mailbox_id) {
-                    println!("shares   {:<24} with {grantee} ({rights})", folder.name);
+                    println!(
+                        "shares   {:<24} with {grantee} ({rights})",
+                        printable(&folder.name)
+                    );
                     shown = true;
                 }
             }
             for shared in acl::shared_mailboxes(mail_root, db_path, &address)? {
                 println!(
                     "receives {:<24} from {} ({})",
-                    shared.folder.name, shared.owner, shared.rights
+                    printable(&shared.folder.name),
+                    shared.owner,
+                    shared.rights
                 );
                 shown = true;
             }
@@ -1353,7 +1388,7 @@ fn run_share(
                     store::Kind::Calendar => "calendar",
                     store::Kind::AddressBook => "addressbook",
                 };
-                format!("{kind} {}", collection.name)
+                format!("{kind} {}", printable(&collection.name))
             };
             let granted =
                 share::with_collections(mail_root, share::granted_by(db_path, &address)?)?;
@@ -1526,14 +1561,12 @@ fn run_transport(action: TransportAction, db_path: &std::path::Path) -> Result<(
                 _ => (relay.clone(), if implicit_tls { 465 } else { 25 }),
             };
             let password = match (&user, password) {
-                (Some(_), None) => {
-                    eprint!("Relay password: ");
-                    let mut line = String::new();
-                    std::io::stdin().read_line(&mut line)?;
-                    Some(line.trim_end_matches(['\r', '\n']).to_string())
-                }
+                (Some(_), None) => Some(terminal::read_new_password("Relay password")?),
                 (_, password) => password,
             };
+            if password.as_deref() == Some("") {
+                anyhow::bail!("the relay password is empty; nothing was changed");
+            }
             let route = transport::set_route(
                 db_path,
                 &domain,
@@ -1578,7 +1611,8 @@ fn run_feedback(
             }
             for report in reports {
                 if json {
-                    writeln!(out, "{}", serde_json::to_string(&report)?)?;
+                    let json = serde_json::to_string(&report)?;
+                    writeln!(out, "{}", terminal::printable_json(&json))?;
                     continue;
                 }
                 let received = chrono::DateTime::from_timestamp(report.received_at, 0)
@@ -1588,8 +1622,8 @@ fn run_feedback(
                     .account
                     .or(report.domain)
                     .unwrap_or_else(|| "(not local)".to_string());
-                writeln!(
-                    out,
+                // Whoever sent the report wrote it, and the subject.
+                let line = format!(
                     "{:>6}  {received}  {:<12} {sender}  from {}{}  {}",
                     report.id,
                     report.feedback_type,
@@ -1600,7 +1634,8 @@ fn run_feedback(
                         " (unverified)"
                     },
                     report.original_subject.as_deref().unwrap_or(""),
-                )?;
+                );
+                writeln!(out, "{}", printable(&line))?;
             }
         }
         FeedbackAction::Summary { days } => {
@@ -1618,8 +1653,10 @@ fn run_feedback(
                 };
                 writeln!(
                     out,
-                    "{sender}  complaints={} unverified={}",
-                    row.complaints, row.unverified
+                    "{}  complaints={} unverified={}",
+                    printable(sender),
+                    row.complaints,
+                    row.unverified
                 )?;
             }
         }
@@ -1764,7 +1801,9 @@ async fn run_acme(action: AcmeAction, cfg: &Config) -> Result<()> {
                     if run.dry_run { ", test" } else { "" },
                     match run.ok {
                         Some(true) => "succeeded".to_string(),
-                        Some(false) => format!("failed: {}", run.error.unwrap_or_default()),
+                        Some(false) => {
+                            format!("failed: {}", printable(&run.error.unwrap_or_default()))
+                        }
                         None => "in progress".to_string(),
                     },
                     acme::format_time(run.started_at)
@@ -1825,6 +1864,13 @@ fn quota_bytes(quota_mib: u64) -> Result<Option<u64>> {
         .context("quota is too large")
 }
 
+fn mailbox_taken(address: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "{address} already has a mailbox and was not changed; \
+         use `rmail_ctl set-password` or `rmail_ctl set-quota` to change it"
+    )
+}
+
 fn add_mailbox(
     cfg: &Config,
     address: &str,
@@ -1845,16 +1891,22 @@ fn add_mailbox(
     let db = &cfg.global.db_path;
     rmail_common::db::init_db(db)?;
     if !rmail_common::db::create_mailbox(db, &address, password, &maildir_path, quota_bytes)? {
-        anyhow::bail!(
-            "{address} already has a mailbox and was not changed; \
-             use `rmail_ctl set-password` or `rmail_ctl set-quota` to change it"
-        );
+        return Err(mailbox_taken(&address));
     }
     maildir::ensure_maildir(Path::new(&maildir_path))?;
     if quota_mib.is_some() {
         rmail_common::imap_state::set_storage_quota(mail_root, domain, local, quota_bytes)?;
     }
     Ok(())
+}
+
+/// The canonical form of an address that has a mailbox.
+fn existing_mailbox(cfg: &Config, address: &str) -> Result<String> {
+    let address = mailbox_address(address)?;
+    if !rmail_common::db::mailbox_exists(&cfg.global.db_path, &address)? {
+        anyhow::bail!("{address} has no mailbox; create it with `rmail_ctl add-mailbox`");
+    }
+    Ok(address)
 }
 
 fn set_mailbox_password(cfg: &Config, address: &str, password: &str) -> Result<()> {
@@ -2239,7 +2291,7 @@ mod tests {
         rmail_common::db::init_db(&db).unwrap();
         let report = feedback::FeedbackReport {
             feedback_type: "abuse".into(),
-            reporter: Some("fbl@provider.example".into()),
+            reporter: Some("fbl@provider.example \u{1b}[2J\u{9b}31m".into()),
             report_message_id: Some("r1@provider.example".into()),
             incidents: 1,
             ..Default::default()
@@ -2265,6 +2317,22 @@ mod tests {
         .unwrap();
         assert!(listed.contains("alice@example.test"), "{listed}");
         assert!(listed.contains("(unverified)"), "{listed}");
+        assert!(
+            listed.contains("fbl@provider.example  [2J 31m"),
+            "{listed:?}"
+        );
+        let json = run(FeedbackAction::List {
+            account: None,
+            limit: 10,
+            json: true,
+        })
+        .unwrap();
+        for shown in [&listed, &json] {
+            assert!(
+                !shown.trim_end().contains(char::is_control),
+                "a report cannot send the terminal escapes: {shown:?}"
+            );
+        }
         let summary = run(FeedbackAction::Summary { days: 30 }).unwrap();
         assert_eq!(summary, "alice@example.test  complaints=0 unverified=1\n");
         assert!(run(FeedbackAction::Delete { id }).is_ok());
@@ -2297,7 +2365,7 @@ fn run_two_factor(
                     out,
                     "app password {}: {} (last used {})",
                     app.id,
-                    app.name,
+                    printable(&app.name),
                     app.last_used_at
                         .map_or("never".to_string(), |at| at.to_string())
                 )?;

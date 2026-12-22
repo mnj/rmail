@@ -576,11 +576,17 @@ Restoring:
 Mailboxes are managed on the console's **Mailboxes** page or with `rmail_ctl`:
 
 ```bash
-rmail_ctl add-mailbox user@example.com --password '…' --quota-mib 10240
-rmail_ctl set-password user@example.com       # reads the new password from standard input
+rmail_ctl add-mailbox user@example.com --quota-mib 10240   # asks for the password
+rmail_ctl set-password user@example.com       # asks for the new password
 rmail_ctl set-quota user@example.com 20480    # 0 removes the quota
 rmail_ctl delete-mailbox user@example.com     # asks first; --yes in scripts
 ```
+
+Both ask for the password twice without showing it. In a script, pipe it in as one line:
+`pass show mail/user | rmail_ctl set-password user@example.com`. `--password` also works, but other
+users of the machine can see it in the process list while the command runs, and it ends up in the
+shell history. `add-mailbox --no-password` creates a mailbox that only receives mail until a
+password is set.
 
 `add-mailbox` only creates: an address that already has a mailbox is refused with a non-zero exit
 status and left as it is. Scripts that ran it again to change a password or quota should use
@@ -795,6 +801,10 @@ rmail_queuectl delete --spool queue --pattern '1712*'
   in bulk.
 - Deleting removes the message and its control record for good. Nobody is notified, not even the sender
   of a message that was still queued.
+- A failed or sent message whose sender set a deadline for delivery (DELIVERBY `R`) that has passed is
+  not requeued: it would only fail again and send a second report.
+- `rmail_queuectl` exits with a non-zero status when a chosen message could not be changed or opened,
+  when a named one had moved on, or when nothing was changed. No match for a filter is not an error.
 
 ### Settings and admin access
 

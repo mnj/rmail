@@ -76,6 +76,8 @@ pub enum SettingKind {
     },
     MultiChoice {
         options: &'static [&'static str],
+        /// Whether choosing none of them makes sense.
+        may_be_empty: bool,
     },
 }
 
@@ -591,7 +593,10 @@ pub const SETTINGS: &[SettingSpec] = &[
         "auth",
         "IMAP mechanisms",
         "PLAIN and LOGIN are only offered over TLS.",
-        SettingKind::MultiChoice { options: IMAP_SASL },
+        SettingKind::MultiChoice {
+            options: IMAP_SASL,
+            may_be_empty: false,
+        },
         IMAP,
     ),
     spec(
@@ -599,7 +604,10 @@ pub const SETTINGS: &[SettingSpec] = &[
         "auth",
         "SMTP mechanisms",
         "PLAIN and LOGIN are only offered over TLS.",
-        SettingKind::MultiChoice { options: SMTP_SASL },
+        SettingKind::MultiChoice {
+            options: SMTP_SASL,
+            may_be_empty: false,
+        },
         SMTP,
     ),
     spec(
@@ -1639,6 +1647,7 @@ pub const SETTINGS: &[SettingSpec] = &[
         "When one of these stops, the Overview says so and /readyz fails. One that was never started on this server is left out. Remove a service you no longer use, such as webmail.",
         SettingKind::MultiChoice {
             options: EXPECTABLE_SERVICES,
+            may_be_empty: true,
         },
         LIVE,
     ),
@@ -2278,7 +2287,10 @@ pub fn normalize(spec: &SettingSpec, value: &Value) -> Result<Option<Value>> {
                 .ok_or_else(|| anyhow!("{key}: must be one of {}", options.join(", ")))?;
             Value::from(*option)
         }
-        SettingKind::MultiChoice { options } => {
+        SettingKind::MultiChoice {
+            options,
+            may_be_empty,
+        } => {
             let mut selected = Vec::new();
             for item in string_list(value)? {
                 let option = options
@@ -2289,7 +2301,7 @@ pub fn normalize(spec: &SettingSpec, value: &Value) -> Result<Option<Value>> {
                     selected.push(*option);
                 }
             }
-            if selected.is_empty() {
+            if selected.is_empty() && !may_be_empty {
                 bail!("{key}: select at least one value");
             }
             Value::from(selected)
@@ -2685,6 +2697,26 @@ mod tests {
         // Bounces are never kept longer than ordinary mail.
         assert_eq!(config.lifetime_seconds(true), 86_400);
         assert_eq!(config.delay_notice_seconds(), None);
+    }
+
+    #[test]
+    fn expected_services_can_be_none_but_sign_in_methods_cannot() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("rmail.db");
+        let config = resolve_config(file(&db, ""), "test").unwrap();
+        assert!(!config.global.expected_services.is_empty());
+        let mut conn = open(&db).unwrap();
+        let none = |key: &str| BTreeMap::from([(key.to_string(), json!([]))]);
+        let error = update(&mut conn, &none("security.imap_sasl_mechanisms")).unwrap_err();
+        assert!(error.to_string().contains("at least one"), "{error:#}");
+        update(&mut conn, &none("global.expected_services")).unwrap();
+        assert_eq!(
+            get(&conn, "global.expected_services").unwrap(),
+            Some(json!([]))
+        );
+        // The services read it as none, not as the default.
+        let config = resolve_config(file(&db, ""), "test").unwrap();
+        assert!(config.global.expected_services.is_empty());
     }
 
     #[test]
