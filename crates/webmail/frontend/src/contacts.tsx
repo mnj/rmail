@@ -5,6 +5,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { ArrowLeft, BookUser, Cake, Mail, MapPin, Pencil, Phone, Plus, Search, Trash2, X } from 'lucide-react';
 import { Api } from './types';
+import { Modal } from './ui';
 
 type Entry = { kind: string; value: string };
 type PostalAddress = { kind: string; street: string; city: string; region: string; postcode: string; country: string };
@@ -256,49 +257,44 @@ export function ContactsDialog({ api, seed, onClose, onWrite }: {
   const detailOpen = editing !== null || current !== null;
   const canAdd = (listing?.books ?? []).some((b) => b.writable);
   return (
-    <div className="dialog-scrim" onMouseDown={(e) => e.target === e.currentTarget && onClose()} onKeyDown={(e) => e.key === 'Escape' && !editing && onClose()}>
-      <section className={`dialog wide contacts-dialog ${detailOpen ? 'detail-open' : ''}`} role="dialog" aria-modal="true" aria-label="Contacts">
-        <header>
-          <h2><BookUser size={18} />Contacts</h2>
-          <button type="button" className="icon" aria-label="Close" title="Close" autoFocus onClick={onClose}><X size={16} /></button>
-        </header>
-        {error && <p className="error" role="alert">{error}</p>}
-        <div className="contacts-panes">
-          <div className="contacts-list-pane">
-            <div className="contacts-tools">
-              <label className="contacts-search"><Search size={14} /><input aria-label="Search contacts" placeholder="Search" value={query} onChange={(e) => setQuery(e.target.value)} /></label>
-              {canAdd && <button className="secondary small-button" onClick={() => { setSelected(null); setEditing({ contact: null, fields: emptyFields() }); }}><Plus size={13} />New</button>}
-            </div>
-            {listing === null ? <p className="muted">Loading…</p> : shown.length === 0 ? (
-              <p className="muted contacts-empty">{query ? 'No contacts match.' : 'No contacts yet. Add one here, or sync them from your phone (CardDAV).'}</p>
-            ) : (
-              <ul className="contacts-list">
-                {shown.map((contact) => (
-                  <li key={key(contact)}>
-                    <button className={selected === key(contact) ? 'active' : ''} onClick={() => { setEditing(null); setSelected(key(contact)); }}>
-                      <span className="contact-avatar" aria-hidden="true">{initials(contact)}</span>
-                      <span className="contact-summary"><strong>{displayName(contact)}</strong><small>{contact.emails[0]?.value || contact.phones[0]?.value || contact.org}</small></span>
-                    </button>
-                  </li>
-                ))}
-              </ul>
-            )}
+    // Escape does not throw away a contact being edited.
+    <Modal title="Contacts" icon={<BookUser size={18} />} wide className={`contacts-dialog ${detailOpen ? 'detail-open' : ''}`} onClose={onClose} onEscape={editing ? () => undefined : undefined}>
+      {error && <p className="error" role="alert">{error}</p>}
+      <div className="contacts-panes">
+        <div className="contacts-list-pane">
+          <div className="contacts-tools">
+            <label className="contacts-search"><Search size={14} /><input aria-label="Search contacts" placeholder="Search" value={query} onChange={(e) => setQuery(e.target.value)} /></label>
+            {canAdd && <button className="secondary small-button" onClick={() => { setSelected(null); setEditing({ contact: null, fields: emptyFields() }); }}><Plus size={13} />New</button>}
           </div>
-          <div className="contacts-detail-pane">
-            {detailOpen && <button className="link contacts-back" onClick={() => { setEditing(null); setSelected(null); }}><ArrowLeft size={14} />All contacts</button>}
-            {editing && listing ? (
-              <ContactEditor key={editing.contact ? key(editing.contact) : 'new'} initial={editing.fields} books={listing.books}
-                book={editing.contact ? editing.contact.book : null} busy={busy}
-                onCancel={() => setEditing(null)} onSave={save} />
-            ) : current ? (
-              <ContactDetails contact={current} book={bookOf(current.book)} onWrite={onWrite}
-                onEdit={() => setEditing({ contact: current, fields: { ...current } })} onDelete={() => remove(current)} />
-            ) : (
-              <p className="muted contacts-placeholder">Select a contact.</p>
-            )}
-          </div>
+          {listing === null ? <p className="muted">Loading…</p> : shown.length === 0 ? (
+            <p className="muted contacts-empty">{query ? 'No contacts match.' : 'No contacts yet. Add one here, or sync them from your phone (CardDAV).'}</p>
+          ) : (
+            <ul className="contacts-list">
+              {shown.map((contact) => (
+                <li key={key(contact)}>
+                  <button className={selected === key(contact) ? 'active' : ''} onClick={() => { setEditing(null); setSelected(key(contact)); }}>
+                    <span className="contact-avatar" aria-hidden="true">{initials(contact)}</span>
+                    <span className="contact-summary"><strong>{displayName(contact)}</strong><small>{contact.emails[0]?.value || contact.phones[0]?.value || contact.org}</small></span>
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
         </div>
-      </section>
-    </div>
+        <div className="contacts-detail-pane">
+          {detailOpen && <button className="link contacts-back" onClick={() => { setEditing(null); setSelected(null); }}><ArrowLeft size={14} />All contacts</button>}
+          {editing && listing ? (
+            <ContactEditor key={editing.contact ? key(editing.contact) : 'new'} initial={editing.fields} books={listing.books}
+              book={editing.contact ? editing.contact.book : null} busy={busy}
+              onCancel={() => setEditing(null)} onSave={save} />
+          ) : current ? (
+            <ContactDetails contact={current} book={bookOf(current.book)} onWrite={onWrite}
+              onEdit={() => setEditing({ contact: current, fields: { ...current } })} onDelete={() => remove(current)} />
+          ) : (
+            <p className="muted contacts-placeholder">Select a contact.</p>
+          )}
+        </div>
+      </div>
+    </Modal>
   );
 }

@@ -1,8 +1,10 @@
 // Tasks: the to-dos of the user's calendars (and those shared with them),
 // the same ones Apple Reminders, Thunderbird and phones show.
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { AlertTriangle, Flag, Menu, Plus, Repeat, Trash2, X } from 'lucide-react';
+import { AlertTriangle, Flag, Menu, Plus, Repeat, Trash2 } from 'lucide-react';
 import { Api } from './types';
+import { useOffline } from './connection';
+import { Modal } from './ui';
 
 type TaskList = { id: string; displayname: string; color: string | null; owner: string | null; writable: boolean };
 type Task = {
@@ -62,7 +64,8 @@ export function TasksView({ api, onShowFolders, flash }: { api: Api; onShowFolde
   const load = useCallback(() => api<{ lists: TaskList[]; tasks: Task[] }>('/api/tasks')
     .then((data) => { setLists(data.lists); setTasks(data.tasks); setError(''); })
     .catch((err) => setError((err as Error).message)), [api]);
-  useEffect(() => { load(); }, [load]);
+  const offline = useOffline();
+  useEffect(() => { if (!offline) load(); }, [load, offline]);
 
   const writable = lists.filter((l) => l.writable);
   const target = shown !== 'all' && writable.some((l) => l.id === shown) ? shown : writable[0]?.id;
@@ -209,34 +212,30 @@ function TaskEditor({ task, list, onClose, onSave, onDelete }: { task: Task; lis
   }
 
   return (
-    <div className="dialog-scrim" onMouseDown={(e) => e.target === e.currentTarget && onClose()} onKeyDown={(e) => e.key === 'Escape' && onClose()}>
-      <form className="dialog small" role="dialog" aria-modal="true" aria-label="Task" onSubmit={submit}>
-        <header><h2>Task</h2><button type="button" className="icon" aria-label="Close" title="Close" onClick={onClose}><X size={16} /></button></header>
-        <fieldset className="rules-fieldset" disabled={readOnly}>
-          <label className="field"><span>Title</span><input autoFocus value={summary} maxLength={500} onChange={(e) => setSummary(e.target.value)} required /></label>
-          <div className="settings-grid two">
-            <label className="field"><span>Due date</span><input type="date" value={date} onChange={(e) => setDate(e.target.value)} /></label>
-            <label className="field"><span>Time (optional)</span><input type="time" value={time} disabled={!date} onChange={(e) => setTime(e.target.value)} /></label>
-          </div>
-          <label className="field"><span>Priority</span>
-            <select value={priority} onChange={(e) => setPriority(Number(e.target.value))}>
-              {!priorities.some((p) => p.value === priority) && <option value={priority}>{priorityName(priority)}</option>}
-              {priorities.map((p) => <option key={p.value} value={p.value}>{p.label}</option>)}
-            </select>
-          </label>
-          <label className="field"><span>Notes</span><textarea rows={5} value={notes} maxLength={20000} onChange={(e) => setNotes(e.target.value)} /></label>
-          <label className="check-row"><input type="checkbox" checked={completed} onChange={(e) => setCompleted(e.target.checked)} /><span>Done</span></label>
-        </fieldset>
-        {task.recurring && <p className="dialog-hint">This task repeats; its repeat rule is kept as it is.</p>}
-        {list && <p className="dialog-hint">In {list.displayname}{list.owner ? `, shared by ${list.owner}` : ''}{readOnly ? ' (read-only)' : ''}.</p>}
-        {error && <p className="error" role="alert">{error}</p>}
-        <footer>
-          {!readOnly && <button type="button" className="secondary danger-quiet" onClick={onDelete}><Trash2 size={14} />Delete</button>}
-          <span className="spacer" />
-          <button type="button" className="secondary" onClick={onClose}>Cancel</button>
-          {!readOnly && <button className="primary" disabled={busy || !summary.trim()}>{busy ? 'Saving…' : 'Save'}</button>}
-        </footer>
-      </form>
-    </div>
+    <Modal title="Task" small onClose={onClose} onSubmit={submit} footer={<>
+      {!readOnly && <button type="button" className="secondary danger-quiet" onClick={onDelete}><Trash2 size={14} />Delete</button>}
+      <span className="spacer" />
+      <button type="button" className="secondary" onClick={onClose}>Cancel</button>
+      {!readOnly && <button className="primary" disabled={busy || !summary.trim()}>{busy ? 'Saving…' : 'Save'}</button>}
+    </>}>
+      <fieldset className="rules-fieldset" disabled={readOnly}>
+        <label className="field"><span>Title</span><input autoFocus value={summary} maxLength={500} onChange={(e) => setSummary(e.target.value)} required /></label>
+        <div className="settings-grid two">
+          <label className="field"><span>Due date</span><input type="date" value={date} onChange={(e) => setDate(e.target.value)} /></label>
+          <label className="field"><span>Time (optional)</span><input type="time" value={time} disabled={!date} onChange={(e) => setTime(e.target.value)} /></label>
+        </div>
+        <label className="field"><span>Priority</span>
+          <select value={priority} onChange={(e) => setPriority(Number(e.target.value))}>
+            {!priorities.some((p) => p.value === priority) && <option value={priority}>{priorityName(priority)}</option>}
+            {priorities.map((p) => <option key={p.value} value={p.value}>{p.label}</option>)}
+          </select>
+        </label>
+        <label className="field"><span>Notes</span><textarea rows={5} value={notes} maxLength={20000} onChange={(e) => setNotes(e.target.value)} /></label>
+        <label className="check-row"><input type="checkbox" checked={completed} onChange={(e) => setCompleted(e.target.checked)} /><span>Done</span></label>
+      </fieldset>
+      {task.recurring && <p className="dialog-hint">This task repeats; its repeat rule is kept as it is.</p>}
+      {list && <p className="dialog-hint">In {list.displayname}{list.owner ? `, shared by ${list.owner}` : ''}{readOnly ? ' (read-only)' : ''}.</p>}
+      {error && <p className="error" role="alert">{error}</p>}
+    </Modal>
   );
 }

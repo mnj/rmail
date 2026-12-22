@@ -5,6 +5,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, CalendarDays, ChevronLeft, ChevronRight, Clock, MapPin, Menu, Plus, RefreshCw, Repeat, Rss, Trash2, Users, X } from 'lucide-react';
 import { Api } from './types';
+import { useOffline } from './connection';
+import { Modal } from './ui';
 
 type Details = {
   summary: string; location: string; description: string;
@@ -149,47 +151,43 @@ function EventEditor({ api, draft, calendars, onClose, onSaved }: { api: Api; dr
   }
 
   return (
-    <div className="dialog-scrim" onMouseDown={(e) => e.target === e.currentTarget && onClose()} onKeyDown={(e) => e.key === 'Escape' && onClose()}>
-      <form className="dialog event-editor" role="dialog" aria-modal="true" aria-label={draft.name ? 'Edit event' : 'New event'} onSubmit={save}>
-        <header><h2>{draft.name ? 'Edit event' : 'New event'}</h2><button type="button" className="icon" aria-label="Close" title="Close" onClick={onClose}><X size={16} /></button></header>
-        <label className="field"><span>Title</span><input autoFocus value={summary} maxLength={500} placeholder="Meeting" onChange={(e) => setSummary(e.target.value)} /></label>
-        <label className="check-row tight"><input type="checkbox" checked={allDay} onChange={(e) => setAllDay(e.target.checked)} /><span>All day</span></label>
-        <div className="event-times">
-          <label className="field"><span>Starts</span><span className="event-time-row"><input type="date" value={startDate} onChange={(e) => { setStartDate(e.target.value); if (e.target.value > endDate) setEndDate(e.target.value); }} />{!allDay && <input type="time" aria-label="Start time" value={startTime} onChange={(e) => setStartTime(e.target.value)} />}</span></label>
-          <label className="field"><span>Ends</span><span className="event-time-row"><input type="date" value={endDate} min={startDate} onChange={(e) => setEndDate(e.target.value)} />{!allDay && <input type="time" aria-label="End time" value={endTime} onChange={(e) => setEndTime(e.target.value)} />}</span></label>
-        </div>
-        <div className="settings-grid two">
-          <label className="field"><span>Repeat</span>
-            <select value={repeat} onChange={(e) => setRepeat(e.target.value as Details['repeat'])}>
-              <option value="none">Does not repeat</option><option value="daily">Every day</option><option value="weekly">Every week</option>
-              <option value="monthly">Every month</option><option value="yearly">Every year</option>
-              {d.repeat === 'custom' && <option value="custom">As set in another app</option>}
+    <Modal title={draft.name ? 'Edit event' : 'New event'} className="event-editor" onClose={onClose} onSubmit={save} footer={<><button type="button" className="secondary" onClick={onClose}>Cancel</button><button className="primary" disabled={busy}>{busy ? 'Saving…' : 'Save'}</button></>}>
+      <label className="field"><span>Title</span><input autoFocus value={summary} maxLength={500} placeholder="Meeting" onChange={(e) => setSummary(e.target.value)} /></label>
+      <label className="check-row tight"><input type="checkbox" checked={allDay} onChange={(e) => setAllDay(e.target.checked)} /><span>All day</span></label>
+      <div className="event-times">
+        <label className="field"><span>Starts</span><span className="event-time-row"><input type="date" value={startDate} onChange={(e) => { setStartDate(e.target.value); if (e.target.value > endDate) setEndDate(e.target.value); }} />{!allDay && <input type="time" aria-label="Start time" value={startTime} onChange={(e) => setStartTime(e.target.value)} />}</span></label>
+        <label className="field"><span>Ends</span><span className="event-time-row"><input type="date" value={endDate} min={startDate} onChange={(e) => setEndDate(e.target.value)} />{!allDay && <input type="time" aria-label="End time" value={endTime} onChange={(e) => setEndTime(e.target.value)} />}</span></label>
+      </div>
+      <div className="settings-grid two">
+        <label className="field"><span>Repeat</span>
+          <select value={repeat} onChange={(e) => setRepeat(e.target.value as Details['repeat'])}>
+            <option value="none">Does not repeat</option><option value="daily">Every day</option><option value="weekly">Every week</option>
+            <option value="monthly">Every month</option><option value="yearly">Every year</option>
+            {d.repeat === 'custom' && <option value="custom">As set in another app</option>}
+          </select>
+        </label>
+        {!draft.name && writable.length > 1 ? (
+          <label className="field"><span>Calendar</span>
+            <select value={calendar} onChange={(e) => setCalendar(e.target.value)}>
+              {writable.map((c) => <option key={c.id} value={c.id}>{c.displayname}{c.owner ? ` (${c.owner})` : ''}</option>)}
             </select>
           </label>
-          {!draft.name && writable.length > 1 ? (
-            <label className="field"><span>Calendar</span>
-              <select value={calendar} onChange={(e) => setCalendar(e.target.value)}>
-                {writable.map((c) => <option key={c.id} value={c.id}>{c.displayname}{c.owner ? ` (${c.owner})` : ''}</option>)}
-              </select>
-            </label>
-          ) : <span />}
-        </div>
-        <label className="field"><span>Place</span><input value={location} maxLength={500} onChange={(e) => setLocation(e.target.value)} /></label>
-        <label className="field"><span>Guests</span><input value={guests} placeholder="name@example.com, …" onChange={(e) => setGuests(e.target.value)} /></label>
-        {rooms.length > 0 && (
-          <label className="field"><span>Book a room or equipment</span>
-            <select value="" onChange={(e) => e.target.value && addGuest(e.target.value)}>
-              <option value="">Choose…</option>
-              {rooms.filter((r) => !guestList.includes(r.address)).map((r) => <option key={r.address} value={r.address}>{r.address.split('@')[0]} ({r.kind === 'room' ? 'room' : 'equipment'})</option>)}
-            </select>
-          </label>
-        )}
-        {guests.trim() && <p className="dialog-hint">Guests get an invitation by email (or straight in their calendar on this server), and an update or cancellation when you change or delete the event.</p>}
-        <label className="field"><span>Notes</span><textarea rows={3} value={description} onChange={(e) => setDescription(e.target.value)} /></label>
-        {error && <p className="error" role="alert">{error}</p>}
-        <footer><button type="button" className="secondary" onClick={onClose}>Cancel</button><button className="primary" disabled={busy}>{busy ? 'Saving…' : 'Save'}</button></footer>
-      </form>
-    </div>
+        ) : <span />}
+      </div>
+      <label className="field"><span>Place</span><input value={location} maxLength={500} onChange={(e) => setLocation(e.target.value)} /></label>
+      <label className="field"><span>Guests</span><input value={guests} placeholder="name@example.com, …" onChange={(e) => setGuests(e.target.value)} /></label>
+      {rooms.length > 0 && (
+        <label className="field"><span>Book a room or equipment</span>
+          <select value="" onChange={(e) => e.target.value && addGuest(e.target.value)}>
+            <option value="">Choose…</option>
+            {rooms.filter((r) => !guestList.includes(r.address)).map((r) => <option key={r.address} value={r.address}>{r.address.split('@')[0]} ({r.kind === 'room' ? 'room' : 'equipment'})</option>)}
+          </select>
+        </label>
+      )}
+      {guests.trim() && <p className="dialog-hint">Guests get an invitation by email (or straight in their calendar on this server), and an update or cancellation when you change or delete the event.</p>}
+      <label className="field"><span>Notes</span><textarea rows={3} value={description} onChange={(e) => setDescription(e.target.value)} /></label>
+      {error && <p className="error" role="alert">{error}</p>}
+    </Modal>
   );
 }
 
@@ -215,16 +213,12 @@ function SubscribeDialog({ api, onClose, onDone }: { api: Api; onClose: () => vo
     }
   }
   return (
-    <div className="dialog-scrim" onMouseDown={(e) => e.target === e.currentTarget && onClose()} onKeyDown={(e) => e.key === 'Escape' && onClose()}>
-      <form className="dialog small" role="dialog" aria-modal="true" aria-label="Subscribe to a calendar" onSubmit={submit}>
-        <header><h2>Subscribe to a calendar</h2><button type="button" className="icon" aria-label="Close" title="Close" onClick={onClose}><X size={16} /></button></header>
-        <p className="dialog-intro">Public holidays, a sports schedule, a team's published calendar: paste its webcal or https address. It is read-only, refreshed every few hours, and shows in your calendar apps too.</p>
-        <label className="field"><span>Address</span><input autoFocus type="url" inputMode="url" placeholder="webcal://…/calendar.ics" value={url} onChange={(e) => setUrl(e.target.value)} /></label>
-        <label className="field"><span>Name (optional)</span><input maxLength={100} value={name} onChange={(e) => setName(e.target.value)} /></label>
-        {error && <p className="error" role="alert">{error}</p>}
-        <footer><button type="button" className="secondary" onClick={onClose}>Cancel</button><button className="primary" disabled={busy || !url.trim()}>{busy ? 'Fetching…' : 'Subscribe'}</button></footer>
-      </form>
-    </div>
+    <Modal title="Subscribe to a calendar" small onClose={onClose} onSubmit={submit} footer={<><button type="button" className="secondary" onClick={onClose}>Cancel</button><button className="primary" disabled={busy || !url.trim()}>{busy ? 'Fetching…' : 'Subscribe'}</button></>}>
+      <p className="dialog-intro">Public holidays, a sports schedule, a team's published calendar: paste its webcal or https address. It is read-only, refreshed every few hours, and shows in your calendar apps too.</p>
+      <label className="field"><span>Address</span><input autoFocus type="url" inputMode="url" placeholder="webcal://…/calendar.ics" value={url} onChange={(e) => setUrl(e.target.value)} /></label>
+      <label className="field"><span>Name (optional)</span><input maxLength={100} value={name} onChange={(e) => setName(e.target.value)} /></label>
+      {error && <p className="error" role="alert">{error}</p>}
+    </Modal>
   );
 }
 
@@ -246,34 +240,25 @@ function EventPopup({ event, calendar, color, onClose, onEdit, onDelete }: {
       : `${dateText(first)} ${time(event.start)} – ${dateText(last)} ${time(event.end)}`;
   const guests = event.attendee_details.filter((a) => a.address !== event.organizer);
   return (
-    <div className="dialog-scrim" onMouseDown={(e) => e.target === e.currentTarget && onClose()} onKeyDown={(e) => e.key === 'Escape' && onClose()}>
-      <section className="dialog small event-popup" role="dialog" aria-modal="true" aria-label={d.summary || 'Event'}>
-        <header>
-          <h2 className={event.cancelled ? 'cancelled' : ''}>{d.summary || '(no title)'}</h2>
-          <button type="button" className="icon" aria-label="Close" title="Close" autoFocus onClick={onClose}><X size={16} /></button>
-        </header>
-        <div className="event-facts">
-          <div><Clock size={14} />{when}{event.cancelled && <strong className="danger-text"> · Cancelled</strong>}</div>
-          {d.repeat !== 'none' && <div><Repeat size={14} />{{ daily: 'Every day', weekly: 'Every week', monthly: 'Every month', yearly: 'Every year', custom: 'Repeats', none: '' }[d.repeat]}</div>}
-          {d.location && <div><MapPin size={14} />{d.location}</div>}
-          {calendar && <div><span className="calendar-dot" style={{ background: color }} />{calendar.displayname}{calendar.owner ? `, shared by ${calendar.owner}` : ''}</div>}
-          {guests.length > 0 && (
-            <div className="event-guests"><Users size={14} />
-              <ul>{guests.map((g) => <li key={g.address}><span>{g.name || g.address}</span><small className="muted">{statusWords[g.status] ?? g.status}</small></li>)}</ul>
-            </div>
-          )}
-          {event.my_status && <p className="dialog-hint">You are invited{event.organizer ? ` by ${event.organizer}` : ''}: {statusWords[event.my_status] ?? event.my_status}. Answer from the invitation in your mail.</p>}
-        </div>
-        {d.description && <p className="event-description pre">{d.description}</p>}
-        {event.editable && (
-          <footer>
-            <button className="secondary danger-quiet" onClick={onDelete}><Trash2 size={14} />Delete</button>
-            <span className="spacer" />
-            <button className="primary" onClick={onEdit}>Edit</button>
-          </footer>
+    <Modal title={d.summary || '(no title)'} small className={`event-popup ${event.cancelled ? 'cancelled' : ''}`} onClose={onClose} footer={event.editable && <>
+      <button className="secondary danger-quiet" onClick={onDelete}><Trash2 size={14} />Delete</button>
+      <span className="spacer" />
+      <button className="primary" onClick={onEdit}>Edit</button>
+    </>}>
+      <div className="event-facts">
+        <div><Clock size={14} />{when}{event.cancelled && <strong className="danger-text"> · Cancelled</strong>}</div>
+        {d.repeat !== 'none' && <div><Repeat size={14} />{{ daily: 'Every day', weekly: 'Every week', monthly: 'Every month', yearly: 'Every year', custom: 'Repeats', none: '' }[d.repeat]}</div>}
+        {d.location && <div><MapPin size={14} />{d.location}</div>}
+        {calendar && <div><span className="calendar-dot" style={{ background: color }} />{calendar.displayname}{calendar.owner ? `, shared by ${calendar.owner}` : ''}</div>}
+        {guests.length > 0 && (
+          <div className="event-guests"><Users size={14} />
+            <ul>{guests.map((g) => <li key={g.address}><span>{g.name || g.address}</span><small className="muted">{statusWords[g.status] ?? g.status}</small></li>)}</ul>
+          </div>
         )}
-      </section>
-    </div>
+        {event.my_status && <p className="dialog-hint">You are invited{event.organizer ? ` by ${event.organizer}` : ''}: {statusWords[event.my_status] ?? event.my_status}. Answer from the invitation in your mail.</p>}
+      </div>
+      {d.description && <p className="event-description pre">{d.description}</p>}
+    </Modal>
   );
 }
 
@@ -425,7 +410,8 @@ export function CalendarView({ api, onShowFolders, flash }: { api: Api; onShowFo
     const to = Math.floor(range.to.getTime() / 1000) + 86_400;
     return api<Listing>(`/api/events?from=${from}&to=${to}`).then(setListing).catch((err) => setError((err as Error).message));
   }, [api, range]);
-  useEffect(() => { load(); }, [load]);
+  const offline = useOffline();
+  useEffect(() => { if (!offline) load(); }, [load, offline]);
 
   const calendars = listing?.calendars ?? [];
   const events = (listing?.events ?? []).filter((e) => !hidden.includes(e.calendar));

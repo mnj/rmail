@@ -5,6 +5,7 @@
 import React, { useEffect, useState } from 'react';
 import { ArrowDown, ArrowUp, Filter, Plane, Plus, Trash2, X } from 'lucide-react';
 import { Api, ApiError, Folder, Label } from './types';
+import { Modal } from './ui';
 
 export type Vacation = { enabled: boolean; from: number | null; until: number | null; subject: string; text: string; contacts_only?: boolean };
 
@@ -74,24 +75,20 @@ export function VacationDialog({ api, initial, onClose, onSaved }: { api: Api; i
   }
 
   return (
-    <div className="dialog-scrim" onMouseDown={(e) => e.target === e.currentTarget && onClose()} onKeyDown={(e) => e.key === 'Escape' && onClose()}>
-      <form className="dialog" role="dialog" aria-modal="true" aria-label="Out of office" onSubmit={save}>
-        <header><h2>Out of office</h2><button type="button" className="icon" aria-label="Close" title="Close" onClick={onClose}><X size={16} /></button></header>
-        <p className="dialog-intro">People who write to you get this reply once a week each. Mailing lists, automated mail and your own messages get none.</p>
-        <label className="check-row"><input type="checkbox" autoFocus checked={draft.enabled} onChange={(e) => setDraft({ ...draft, enabled: e.target.checked })} /><span>Send out-of-office replies</span></label>
-        <fieldset className="rules-fieldset" disabled={!draft.enabled}>
-          <div className="settings-grid two">
-            <label className="field"><span>From (optional)</span><input type="date" value={from} onChange={(e) => setFrom(e.target.value)} /></label>
-            <label className="field"><span>Until, including (optional)</span><input type="date" value={until} min={from || undefined} onChange={(e) => setUntil(e.target.value)} /></label>
-          </div>
-          <label className="field"><span>Subject</span><input value={draft.subject} maxLength={200} placeholder="Out of office" onChange={(e) => setDraft({ ...draft, subject: e.target.value })} /></label>
-          <label className="field"><span>Reply</span><textarea rows={7} value={draft.text} maxLength={20000} placeholder="I'm away until Monday and will answer when I'm back." onChange={(e) => setDraft({ ...draft, text: e.target.value })} /></label>
-          <label className="check-row"><input type="checkbox" checked={Boolean(draft.contacts_only)} onChange={(e) => setDraft({ ...draft, contacts_only: e.target.checked })} /><span>Only reply to people in my contacts</span></label>
-        </fieldset>
-        {error && <p className="error">{error}</p>}
-        <footer><button type="button" className="secondary" onClick={onClose}>Cancel</button><button className="primary" disabled={busy}>{busy ? 'Saving…' : 'Save'}</button></footer>
-      </form>
-    </div>
+    <Modal title="Out of office" onClose={onClose} onSubmit={save} footer={<><button type="button" className="secondary" onClick={onClose}>Cancel</button><button className="primary" disabled={busy}>{busy ? 'Saving…' : 'Save'}</button></>}>
+      <p className="dialog-intro">People who write to you get this reply once a week each. Mailing lists, automated mail and your own messages get none.</p>
+      <label className="check-row"><input type="checkbox" autoFocus checked={draft.enabled} onChange={(e) => setDraft({ ...draft, enabled: e.target.checked })} /><span>Send out-of-office replies</span></label>
+      <fieldset className="rules-fieldset" disabled={!draft.enabled}>
+        <div className="settings-grid two">
+          <label className="field"><span>From (optional)</span><input type="date" value={from} onChange={(e) => setFrom(e.target.value)} /></label>
+          <label className="field"><span>Until, including (optional)</span><input type="date" value={until} min={from || undefined} onChange={(e) => setUntil(e.target.value)} /></label>
+        </div>
+        <label className="field"><span>Subject</span><input value={draft.subject} maxLength={200} placeholder="Out of office" onChange={(e) => setDraft({ ...draft, subject: e.target.value })} /></label>
+        <label className="field"><span>Reply</span><textarea rows={7} value={draft.text} maxLength={20000} placeholder="I'm away until Monday and will answer when I'm back." onChange={(e) => setDraft({ ...draft, text: e.target.value })} /></label>
+        <label className="check-row"><input type="checkbox" checked={Boolean(draft.contacts_only)} onChange={(e) => setDraft({ ...draft, contacts_only: e.target.checked })} /><span>Only reply to people in my contacts</span></label>
+      </fieldset>
+      {error && <p className="error">{error}</p>}
+    </Modal>
   );
 }
 
@@ -266,57 +263,54 @@ export function FiltersDialog({ api, folders, labels, onClose }: { api: Api; fol
 
   const showScript = filters?.mode === 'script' && !replacing;
   return (
-    <div className="dialog-scrim" onMouseDown={(e) => e.target === e.currentTarget && onClose()} onKeyDown={(e) => e.key === 'Escape' && onClose()}>
-      <section className="dialog filters-dialog" role="dialog" aria-modal="true" aria-label="Filters">
-        <header><h2>Filters</h2><button type="button" className="icon" aria-label="Close" title="Close" autoFocus onClick={onClose}><X size={16} /></button></header>
-        {filters === null && !error && <p className="muted">Loading…</p>}
-        {showScript && <>
-          <p className="dialog-intro">Your filters are a Sieve script{filters.script_name ? <> named <strong>{filters.script_name}</strong></> : null}, probably set up in another mail app. Edit it here, or replace it with rules (the script is kept, switched off).</p>
-          <textarea className="script-editor" aria-label="Sieve script" spellCheck={false} value={script} onChange={(e) => setScript(e.target.value)} />
-          {error && <p className="error">{error}</p>}
-          <footer>
-            <button type="button" className="secondary" onClick={() => { setReplacing(true); setRules([]); setError(''); }}>Replace with rules</button>
-            <span className="spacer" />
-            <button type="button" className="secondary" onClick={onClose}>Cancel</button>
-            <button type="button" className="primary" disabled={busy} onClick={saveScript}>{busy ? 'Saving…' : 'Save script'}</button>
-          </footer>
-        </>}
-        {filters && !showScript && <>
-          <p className="dialog-intro">Rules run on the server as mail arrives, top to bottom, so they work in every mail app.</p>
-          {replacing && <p className="dialog-hint">Saving replaces your Sieve script with these rules. The script is kept, switched off.</p>}
-          {rules.length === 0 && <p className="muted">No rules yet.</p>}
-          <ol className="rule-list">
-            {rules.map((rule, index) => (
-              <li key={index} className={rule.enabled ? '' : 'disabled'}>
-                {editing === index ? (
-                  <RuleEditor rule={rule} folders={own} labels={labels} onChange={(r) => update(index, r)} onDone={() => setEditing(null)}
-                    onDelete={() => { setRules(rules.filter((_, i) => i !== index)); setEditing(null); }} />
-                ) : (
-                  <div className="rule-summary">
-                    <input type="checkbox" aria-label={`Rule ${rule.name || index + 1} on`} checked={rule.enabled} onChange={(e) => update(index, { ...rule, enabled: e.target.checked })} />
-                    <button type="button" className="rule-text" onClick={() => setEditing(index)}>
-                      <strong>{rule.name || `Rule ${index + 1}`}</strong>
-                      <span className="muted small">{describe(rule, labels)}</span>
-                    </button>
-                    <button type="button" className="icon" aria-label="Move up" title="Move up" disabled={index === 0} onClick={() => move(index, -1)}><ArrowUp size={14} /></button>
-                    <button type="button" className="icon" aria-label="Move down" title="Move down" disabled={index === rules.length - 1} onClick={() => move(index, 1)}><ArrowDown size={14} /></button>
-                  </div>
-                )}
-              </li>
-            ))}
-          </ol>
-          <div><button type="button" className="secondary small-button" onClick={() => { setRules([...rules, newRule()]); setEditing(rules.length); }}><Plus size={13} />New rule</button></div>
-          {error && <p className="error">{error}</p>}
-          <footer>
-            {replacing && <button type="button" className="secondary" onClick={() => { setReplacing(false); loaded(filters); }}>Back to the script</button>}
-            <span className="spacer" />
-            <button type="button" className="secondary" onClick={onClose}>Cancel</button>
-            <button type="button" className="primary" disabled={busy} onClick={saveRules}>{busy ? 'Saving…' : 'Save'}</button>
-          </footer>
-        </>}
-        {filters === null && error && <p className="error">{error}</p>}
-      </section>
-    </div>
+    <Modal title="Filters" className="filters-dialog" onClose={onClose}>
+      {filters === null && !error && <p className="muted">Loading…</p>}
+      {showScript && <>
+        <p className="dialog-intro">Your filters are a Sieve script{filters.script_name ? <> named <strong>{filters.script_name}</strong></> : null}, probably set up in another mail app. Edit it here, or replace it with rules (the script is kept, switched off).</p>
+        <textarea className="script-editor" aria-label="Sieve script" spellCheck={false} value={script} onChange={(e) => setScript(e.target.value)} />
+        {error && <p className="error">{error}</p>}
+        <footer>
+          <button type="button" className="secondary" onClick={() => { setReplacing(true); setRules([]); setError(''); }}>Replace with rules</button>
+          <span className="spacer" />
+          <button type="button" className="secondary" onClick={onClose}>Cancel</button>
+          <button type="button" className="primary" disabled={busy} onClick={saveScript}>{busy ? 'Saving…' : 'Save script'}</button>
+        </footer>
+      </>}
+      {filters && !showScript && <>
+        <p className="dialog-intro">Rules run on the server as mail arrives, top to bottom, so they work in every mail app.</p>
+        {replacing && <p className="dialog-hint">Saving replaces your Sieve script with these rules. The script is kept, switched off.</p>}
+        {rules.length === 0 && <p className="muted">No rules yet.</p>}
+        <ol className="rule-list">
+          {rules.map((rule, index) => (
+            <li key={index} className={rule.enabled ? '' : 'disabled'}>
+              {editing === index ? (
+                <RuleEditor rule={rule} folders={own} labels={labels} onChange={(r) => update(index, r)} onDone={() => setEditing(null)}
+                  onDelete={() => { setRules(rules.filter((_, i) => i !== index)); setEditing(null); }} />
+              ) : (
+                <div className="rule-summary">
+                  <input type="checkbox" aria-label={`Rule ${rule.name || index + 1} on`} checked={rule.enabled} onChange={(e) => update(index, { ...rule, enabled: e.target.checked })} />
+                  <button type="button" className="rule-text" onClick={() => setEditing(index)}>
+                    <strong>{rule.name || `Rule ${index + 1}`}</strong>
+                    <span className="muted small">{describe(rule, labels)}</span>
+                  </button>
+                  <button type="button" className="icon" aria-label="Move up" title="Move up" disabled={index === 0} onClick={() => move(index, -1)}><ArrowUp size={14} /></button>
+                  <button type="button" className="icon" aria-label="Move down" title="Move down" disabled={index === rules.length - 1} onClick={() => move(index, 1)}><ArrowDown size={14} /></button>
+                </div>
+              )}
+            </li>
+          ))}
+        </ol>
+        <div><button type="button" className="secondary small-button" onClick={() => { setRules([...rules, newRule()]); setEditing(rules.length); }}><Plus size={13} />New rule</button></div>
+        {error && <p className="error">{error}</p>}
+        <footer>
+          {replacing && <button type="button" className="secondary" onClick={() => { setReplacing(false); loaded(filters); }}>Back to the script</button>}
+          <span className="spacer" />
+          <button type="button" className="secondary" onClick={onClose}>Cancel</button>
+          <button type="button" className="primary" disabled={busy} onClick={saveRules}>{busy ? 'Saving…' : 'Save'}</button>
+        </footer>
+      </>}
+      {filters === null && error && <p className="error">{error}</p>}
+    </Modal>
   );
 }
 
