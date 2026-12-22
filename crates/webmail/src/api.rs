@@ -294,12 +294,12 @@ async fn reject_cross_site(request: Request, next: Next) -> Response {
     next.run(request).await
 }
 
-async fn fallback(app: State<Shared>, method: Method, uri: Uri) -> Response {
+async fn fallback(app: State<Shared>, method: Method, uri: Uri, headers: HeaderMap) -> Response {
     let state = app.0;
     if uri.path().starts_with("/api/") {
         StatusCode::NOT_FOUND.into_response()
     } else if method == Method::GET {
-        crate::assets::spa(&state.static_dir, uri.path())
+        crate::assets::spa(&state.static_dir, uri.path(), &headers)
     } else {
         StatusCode::METHOD_NOT_ALLOWED.into_response()
     }
@@ -2551,12 +2551,28 @@ pub(crate) mod tests {
         let index = route(req("GET", "/", b"", None), &state).await;
         assert_eq!(index.status, 200);
         assert_eq!(index.content_type, "text/html; charset=utf-8");
-        assert!(String::from_utf8(index.body).unwrap().contains("built ui"));
+        assert!(
+            String::from_utf8(index.body.clone())
+                .unwrap()
+                .contains("built ui")
+        );
 
         let asset = route(req("GET", "/assets/app.js", b"", None), &state).await;
         assert_eq!(asset.status, 200);
         assert_eq!(asset.content_type, "application/javascript; charset=utf-8");
         assert_eq!(asset.body, b"console.log('built')");
+
+        // The app revalidates with an ETag, and keeps its security headers.
+        assert_eq!(index.header("cache-control"), "no-cache");
+        assert_eq!(index.header("content-security-policy"), APP_CSP);
+        let mut again = req("GET", "/", b"", None);
+        again
+            .headers_mut()
+            .insert(header::IF_NONE_MATCH, index.header("etag").parse().unwrap());
+        assert_eq!(route(again, &state).await.status, 304);
+        // A script of an older build is missing, not the app's HTML.
+        let old = route(req("GET", "/assets/index-AAAAAAAA.js", b"", None), &state).await;
+        assert_eq!(old.status, 404);
     }
 
     #[tokio::test]

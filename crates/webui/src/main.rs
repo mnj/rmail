@@ -429,50 +429,11 @@ fn admin_static_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-fn static_content_type(path: &std::path::Path) -> &'static str {
-    match path.extension().and_then(|ext| ext.to_str()).unwrap_or("") {
-        "css" => "text/css; charset=utf-8",
-        "js" => "application/javascript; charset=utf-8",
-        "svg" => "image/svg+xml",
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "ico" => "image/x-icon",
-        "html" => "text/html; charset=utf-8",
-        _ => "application/octet-stream",
-    }
-}
-
-fn read_admin_static(path: &str) -> Option<(&'static str, Vec<u8>)> {
-    let relative = if path == "/" {
-        "index.html"
-    } else {
-        path.trim_start_matches('/')
-    };
-    if relative
-        .split('/')
-        .any(|segment| segment.is_empty() || segment == "." || segment == "..")
-    {
-        return None;
-    }
-    for dir in admin_static_dirs() {
-        if !dir.is_dir() {
-            continue;
-        }
-        let requested = dir.join(relative);
-        let file_path = if requested.is_file() {
-            requested
-        } else if path == "/" || !path.starts_with("/api/") {
-            dir.join("index.html")
-        } else {
-            continue;
-        };
-        if file_path.is_file()
-            && let Ok(body) = std::fs::read(&file_path)
-        {
-            return Some((static_content_type(&file_path), body));
-        }
-    }
-    None
+/// The admin console from the first directory that has it installed.
+fn admin_static(path: &str, headers: &axum::http::HeaderMap) -> Option<axum::response::Response> {
+    admin_static_dirs()
+        .iter()
+        .find_map(|dir| rmail_common::static_files::serve(dir, path, headers))
 }
 
 fn scan_maildirs_sync(mail_root: &std::path::Path) -> Result<Stats> {

@@ -3,67 +3,26 @@
 
 use std::path::Path;
 
-use axum::http::{HeaderValue, header};
+use axum::http::{HeaderMap, HeaderValue, header};
 use axum::response::{IntoResponse, Response};
 
 use crate::api::APP_CSP;
 
 /// Serve `path` from `static_dir`, falling back to `index.html` for client
 /// routes and to the embedded page when the frontend is not installed.
-pub(crate) fn spa(static_dir: &Path, path: &str) -> Response {
-    if static_dir.is_dir() {
-        let relative = if path == "/" {
-            "index.html"
-        } else {
-            path.trim_start_matches('/')
-        };
-        let safe = !relative
-            .split('/')
-            .any(|segment| segment.is_empty() || segment == "." || segment == "..");
-        if safe {
-            let file = static_dir.join(relative);
-            if file.is_file()
-                && let Ok(body) = std::fs::read(&file)
-            {
-                return file_response(content_type(&file), body);
-            }
-        }
-        let index = static_dir.join("index.html");
-        if index.is_file()
-            && let Ok(body) = std::fs::read(index)
-        {
-            return file_response("text/html; charset=utf-8", body);
-        }
-    }
-    embedded()
-}
-
-fn file_response(content_type: &'static str, body: Vec<u8>) -> Response {
-    (
-        [
-            (header::CONTENT_TYPE, content_type),
-            (header::CACHE_CONTROL, "no-cache"),
-        ],
-        body,
-    )
-        .into_response()
-}
-
-fn content_type(path: &Path) -> &'static str {
-    match path.extension().and_then(|ext| ext.to_str()).unwrap_or("") {
-        "css" => "text/css; charset=utf-8",
-        "js" => "application/javascript; charset=utf-8",
-        "svg" => "image/svg+xml",
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "ico" => "image/x-icon",
-        "html" => "text/html; charset=utf-8",
-        _ => "application/octet-stream",
-    }
+pub(crate) fn spa(static_dir: &Path, path: &str, headers: &HeaderMap) -> Response {
+    rmail_common::static_files::serve(static_dir, path, headers).unwrap_or_else(embedded)
 }
 
 fn embedded() -> Response {
-    let mut response = file_response("text/html; charset=utf-8", EMBEDDED_SPA.as_bytes().to_vec());
+    let mut response = (
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        EMBEDDED_SPA,
+    )
+        .into_response();
     // The built-in fallback page carries its script inline.
     let policy = APP_CSP.replacen(
         "default-src 'self'",

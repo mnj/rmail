@@ -463,7 +463,7 @@ async fn server_root(
     body: Bytes,
 ) -> Response {
     if matches!(method, Method::GET | Method::HEAD) {
-        return crate::assets::spa(&app.0.static_dir, "/");
+        return crate::assets::spa(&app.0.static_dir, "/", &headers);
     }
     if !matches!(method.as_str(), "PROPFIND" | "REPORT" | "OPTIONS") {
         return status(StatusCode::METHOD_NOT_ALLOWED);
