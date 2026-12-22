@@ -16,7 +16,11 @@ use axum::{Extension, Json, Router};
 use rmail_common::acl::{self, Rights};
 use rmail_common::http::Peer;
 use rmail_common::throttle::AuthThrottle;
-use rmail_common::{auth, db, imap_state, websession};
+use rmail_common::{
+    auth, db,
+    imap_state::{self, Listed},
+    websession,
+};
 use serde::{Deserialize, Serialize};
 
 use rmail_common::mime::{
@@ -324,6 +328,16 @@ fn internal_error(error: anyhow::Error) -> Response {
         return (
             StatusCode::FORBIDDEN,
             "This mailbox is on legal hold: messages can't be permanently deleted.",
+        )
+            .into_response();
+    }
+    if error
+        .downcast_ref::<rmail_common::imap_state::FolderReplaced>()
+        .is_some()
+    {
+        return (
+            StatusCode::CONFLICT,
+            "This folder was replaced by another one. Refresh and try again.",
         )
             .into_response();
     }
@@ -935,6 +949,17 @@ struct BulkRequest {
     target: Option<String>,
 }
 
+impl BulkRequest {
+    /// The messages meant, in the stored `folder` the request names.
+    fn listed<'a>(&'a self, folder: &'a str) -> Listed<'a> {
+        Listed {
+            mailbox: folder,
+            uidvalidity: self.uidvalidity,
+            uids: &self.uids,
+        }
+    }
+}
+
 /// What a bulk archive, delete, junk or move did.
 #[derive(Serialize, Deserialize, Debug, Default, PartialEq)]
 struct BulkMoved {
@@ -953,18 +978,9 @@ struct MovedTo {
     uids: Vec<u64>,
 }
 
-/// Why a bulk action was not carried out.
-#[derive(Debug)]
-enum BulkRefusal {
-    /// `uidvalidity` no longer matches.
-    FolderReplaced,
-    Other(&'static str),
-}
-
-/// A bulk action's result: `None` for flag changes.
-type BulkOutcome = std::result::Result<Option<BulkMoved>, BulkRefusal>;
-
-const FOLDER_REPLACED: &str = "This folder was replaced by another one. Refresh and try again.";
+/// A bulk action's result, `None` for flag changes, or why it was not
+/// carried out.
+type BulkOutcome = std::result::Result<Option<BulkMoved>, &'static str>;
 
 /// Most messages one bulk request may touch.
 const MAX_BULK: usize = 1000;
@@ -1446,14 +1462,14 @@ fn bulk_shared(
         "mark_read" | "mark_unread" => Rights::SEEN,
         "flag" | "unflag" => Rights::WRITE,
         "delete" => Rights::DELETE_MESSAGES.union(Rights::EXPUNGE),
-        _ => return Ok(Err(BulkRefusal::Other("not possible in a shared folder"))),
+        _ => return Ok(Err("not possible in a shared folder")),
     };
     if !location.rights.contains(needed) {
-        return Ok(Err(BulkRefusal::Other("not allowed in this shared folder")));
+        return Ok(Err("not allowed in this shared folder"));
     }
     let (domain, local, folder) = (&location.domain, &location.localpart, &location.folder);
     if input.action == "delete" {
-        let moved = delete_or_trash(root, domain, local, folder, &input.uids)?;
+        let moved = delete_or_trash(root, domain, local, input.listed(folder))?;
         return Ok(Ok(Some(BulkMoved {
             moved_to: None,
             ..moved
@@ -1478,9 +1494,8 @@ fn set_flags(
         "unflag" => ("\\Flagged", false),
         other => anyhow::bail!("not a flag change: {other}"),
     };
-    for uid in &input.uids {
-        update_flag(root, domain, local, folder, *uid, flag, present)?;
-    }
+    let listed = input.listed(folder);
+    imap_state::change_flags(root, domain, local, listed, &[(flag, present)])?;
     Ok(())
 }
 
@@ -1489,16 +1504,15 @@ fn delete_or_trash(
     root: &std::path::Path,
     domain: &str,
     local: &str,
-    folder: &str,
-    uids: &[u64],
+    listed: Listed<'_>,
 ) -> Result<BulkMoved> {
-    if folder.eq_ignore_ascii_case("Trash") {
+    if listed.mailbox.eq_ignore_ascii_case("Trash") {
         return Ok(BulkMoved {
-            done: imap_state::delete_messages_by_uid(root, domain, local, folder, uids)?,
+            done: imap_state::delete_messages(root, domain, local, listed)?,
             moved_to: None,
         });
     }
-    transfer(root, domain, local, folder, uids, "Trash")
+    transfer(root, domain, local, listed, "Trash")
 }
 
 /// Move messages within an account, all or none; UIDs that are gone already
@@ -1507,15 +1521,14 @@ fn transfer(
     root: &std::path::Path,
     domain: &str,
     local: &str,
-    folder: &str,
-    uids: &[u64],
+    listed: Listed<'_>,
     target: &str,
 ) -> Result<BulkMoved> {
     // Moving a folder's messages onto itself changes nothing.
-    let moved = if folder == target {
+    let moved = if listed.mailbox == target {
         Vec::new()
     } else {
-        imap_state::transfer_messages_by_uid(root, domain, local, folder, uids, target, true)?
+        imap_state::transfer_messages(root, domain, local, listed, target, true)?
     };
     let (done, new_uids) = moved.into_iter().unzip();
     let target = imap_state::find_folder(root, domain, local, target)?
@@ -1741,45 +1754,37 @@ async fn patch_message(
     }
     let result = blocking(move || {
         let location = locate(&state, &session, &folder)?;
-        let folder = location.folder.clone();
-        let (info, messages) = imap_state::load_folder(
-            &state.mail_root,
-            &location.domain,
-            &location.localpart,
-            &folder,
-        )?;
-        if input.uidvalidity.is_some_and(|v| v != info.uidvalidity) {
-            return Ok(Some(StatusCode::CONFLICT));
-        }
         if (input.seen.is_some() && !location.rights.contains(Rights::SEEN))
             || (!input.keywords.is_empty() && !location.rights.contains(Rights::WRITE))
         {
             return Ok(Some(StatusCode::FORBIDDEN));
         }
-        let Some(message) = messages.into_iter().find(|message| message.uid == uid) else {
-            return Ok(Some(StatusCode::NOT_FOUND));
+        let mut changes: Vec<(&str, bool)> = input
+            .keywords
+            .iter()
+            .map(|(keyword, present)| (keyword.as_str(), *present))
+            .collect();
+        changes.extend(input.seen.map(|seen| ("\\Seen", seen)));
+        let listed = Listed {
+            mailbox: &location.folder,
+            uidvalidity: input.uidvalidity,
+            uids: &[uid],
         };
-        let mut flags = message.flags;
-        if let Some(seen) = input.seen {
-            set_flag(&mut flags, "\\Seen", seen);
-        }
-        for (keyword, present) in &input.keywords {
-            set_flag(&mut flags, keyword, *present);
-        }
-        imap_state::set_uid_flags(
+        let found = imap_state::change_flags(
             &state.mail_root,
             &location.domain,
             &location.localpart,
-            &folder,
-            uid,
-            flags,
+            listed,
+            &changes,
         )?;
+        if found.is_empty() {
+            return Ok(Some(StatusCode::NOT_FOUND));
+        }
         Ok(None)
     })
     .await;
     match result {
         Ok(None) => StatusCode::NO_CONTENT.into_response(),
-        Ok(Some(StatusCode::CONFLICT)) => (StatusCode::CONFLICT, FOLDER_REPLACED).into_response(),
         Ok(Some(status)) => status.into_response(),
         Err(error) => internal_error(error),
     }
@@ -1811,17 +1816,6 @@ async fn bulk(
     let result = blocking(move || {
         let location = locate(&state, &session, &folder)?;
         let folder = location.folder.clone();
-        // UIDVALIDITY only changes when the folder is deleted and made again.
-        let current = imap_state::find_folder(
-            &state.mail_root,
-            &location.domain,
-            &location.localpart,
-            &folder,
-        )?
-        .map(|info| info.uidvalidity);
-        if input.uidvalidity.is_some() && input.uidvalidity != current {
-            return Ok(Err(BulkRefusal::FolderReplaced));
-        }
         if location.is_shared() {
             return bulk_shared(&state.mail_root, &location, &input);
         }
@@ -1850,7 +1844,7 @@ async fn bulk(
                     .as_deref()
                     .and_then(|target| folders.iter().find(|f| f.name == target))
                 else {
-                    return Ok(Err(BulkRefusal::Other("no such folder")));
+                    return Ok(Err("no such folder"));
                 };
                 Some(found.name.clone())
             }
@@ -1860,11 +1854,11 @@ async fn bulk(
             if !folders.iter().any(|f| &f.name == target) {
                 imap_state::create_folder(root, domain, local, target)?;
             }
-            let moved = transfer(root, domain, local, &folder, &input.uids, target)?;
+            let moved = transfer(root, domain, local, input.listed(&folder), target)?;
             return Ok(Ok(Some(moved)));
         }
         if input.action == "delete" {
-            let moved = delete_or_trash(root, domain, local, &folder, &input.uids)?;
+            let moved = delete_or_trash(root, domain, local, input.listed(&folder))?;
             return Ok(Ok(Some(moved)));
         }
         set_flags(root, domain, local, &folder, &input)?;
@@ -1874,12 +1868,7 @@ async fn bulk(
     match result {
         Ok(Ok(Some(moved))) => Json(moved).into_response(),
         Ok(Ok(None)) => StatusCode::NO_CONTENT.into_response(),
-        Ok(Err(BulkRefusal::FolderReplaced)) => {
-            (StatusCode::CONFLICT, FOLDER_REPLACED).into_response()
-        }
-        Ok(Err(BulkRefusal::Other(message))) => {
-            (StatusCode::UNPROCESSABLE_ENTITY, message).into_response()
-        }
+        Ok(Err(message)) => (StatusCode::UNPROCESSABLE_ENTITY, message).into_response(),
         Err(error) => internal_error(error),
     }
 }
@@ -2148,32 +2137,6 @@ async fn delete_folder(
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
         Ok(false) => StatusCode::NOT_FOUND.into_response(),
         Err(error) => (StatusCode::CONFLICT, error.to_string()).into_response(),
-    }
-}
-
-fn update_flag(
-    mail_root: &std::path::Path,
-    domain: &str,
-    local: &str,
-    folder: &str,
-    uid: u64,
-    flag: &str,
-    present: bool,
-) -> Result<()> {
-    let (_, messages) = imap_state::load_folder(mail_root, domain, local, folder)?;
-    if let Some(message) = messages.into_iter().find(|message| message.uid == uid) {
-        let mut flags = message.flags;
-        set_flag(&mut flags, flag, present);
-        imap_state::set_uid_flags(mail_root, domain, local, folder, uid, flags)?;
-    }
-    Ok(())
-}
-
-fn set_flag(flags: &mut Vec<String>, flag: &str, enabled: bool) {
-    if enabled && !flags.iter().any(|f| f.eq_ignore_ascii_case(flag)) {
-        flags.push(flag.to_string());
-    } else if !enabled {
-        flags.retain(|f| !f.eq_ignore_ascii_case(flag));
     }
 }
 
@@ -3370,8 +3333,30 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(draft["folder"], "Drafts");
         let draft_uid = draft["uid"].as_u64().unwrap();
-        let drafts = imap_state::load_folder(&root, d, l, "Drafts").unwrap().1;
+        let (folder, drafts) = imap_state::load_folder(&root, d, l, "Drafts").unwrap();
         assert!(drafts[0].flags.iter().any(|f| f == "\\Draft"));
+        // A draft saved before Drafts was replaced is not a UID in the new one.
+        let stale = serde_json::json!({
+            "text": "draft", "draft_uid": draft_uid, "draft_uidvalidity": folder.uidvalidity + 1,
+        });
+        let saved = call("POST", "/api/drafts", stale.to_string().into_bytes()).await;
+        let second: serde_json::Value = serde_json::from_slice(&saved.body).unwrap();
+        assert_eq!(
+            imap_state::load_folder(&root, d, l, "Drafts")
+                .unwrap()
+                .1
+                .len(),
+            2
+        );
+        let again = serde_json::json!({
+            "text": "draft", "draft_uid": second["uid"], "draft_uidvalidity": folder.uidvalidity,
+        });
+        let saved = call("POST", "/api/drafts", again.to_string().into_bytes()).await;
+        let third: serde_json::Value = serde_json::from_slice(&saved.body).unwrap();
+        let drafts = imap_state::load_folder(&root, d, l, "Drafts").unwrap().1;
+        assert_eq!(drafts.len(), 2);
+        imap_state::delete_message_by_uid(&root, d, l, "Drafts", third["uid"].as_u64().unwrap())
+            .unwrap();
 
         let file = base64::engine::general_purpose::STANDARD.encode(b"report");
         let body = serde_json::json!({

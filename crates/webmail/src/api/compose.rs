@@ -15,7 +15,10 @@ use base64::Engine;
 use rmail_common::compose::{self, Outgoing, OutgoingAttachment};
 use rmail_common::compose_html::{self, DataImages};
 use rmail_common::message_size::{max_attachment_bytes, max_message_bytes, megabytes};
-use rmail_common::{compose_store, hold, imap_state};
+use rmail_common::{
+    compose_store, hold,
+    imap_state::{self, Listed},
+};
 use serde::{Deserialize, Serialize};
 
 use super::{Session, Shared, blocking, internal_error};
@@ -123,6 +126,9 @@ struct ComposeRequest {
     /// The draft this message replaces (removed once sent or re-saved).
     #[serde(default)]
     draft_uid: Option<u64>,
+    /// The UIDVALIDITY of Drafts that `draft_uid` is from.
+    #[serde(default)]
+    draft_uidvalidity: Option<u64>,
     /// Hold the message this many seconds so it can be undone.
     #[serde(default)]
     delay: Option<u32>,
@@ -215,7 +221,7 @@ fn outgoing(
     state: &Shared,
     session: &Session,
     input: ComposeRequest,
-) -> anyhow::Result<(Outgoing, String, Option<Source>, Option<u64>)> {
+) -> anyhow::Result<(Outgoing, String, Option<Source>, Option<OldDraft>)> {
     let mut attachments = Vec::new();
     for upload in input.attachments {
         let data = base64::engine::general_purpose::STANDARD
@@ -272,7 +278,29 @@ fn outgoing(
         );
         message.entity = Some(entity);
     }
-    Ok((message, mail_from, input.source, input.draft_uid))
+    let draft = input.draft_uid.map(|uid| OldDraft {
+        uid,
+        uidvalidity: input.draft_uidvalidity,
+    });
+    Ok((message, mail_from, input.source, draft))
+}
+
+/// The draft a message replaces.
+struct OldDraft {
+    uid: u64,
+    uidvalidity: Option<u64>,
+}
+
+impl OldDraft {
+    /// Best effort: it may be gone, or Drafts another folder by now.
+    fn delete(&self, root: &std::path::Path, domain: &str, local: &str, drafts: &str) {
+        let listed = Listed {
+            mailbox: drafts,
+            uidvalidity: self.uidvalidity,
+            uids: &[self.uid],
+        };
+        let _ = imap_state::delete_messages(root, domain, local, listed);
+    }
 }
 
 fn rejected(status: StatusCode, message: impl Into<String>) -> Response {
@@ -436,9 +464,9 @@ async fn send(app: State<Shared>, headers: HeaderMap, body: Body) -> Response {
             &copy.bytes,
             vec!["\\Seen".to_string()],
         )?;
-        if let Some(uid) = draft {
+        if let Some(draft) = draft {
             let drafts = special_folder(root, domain, local, "\\Drafts", "Drafts")?;
-            let _ = imap_state::delete_message_by_uid(root, domain, local, &drafts, uid);
+            draft.delete(root, domain, local, &drafts);
         }
         let _ = compose_store::record_recipients(root, domain, local, &named);
         // Marking the original needs the write right in a shared folder.
@@ -545,7 +573,7 @@ async fn save_draft(app: State<Shared>, headers: HeaderMap, body: Body) -> Respo
             vec!["\\Draft".to_string(), "\\Seen".to_string()],
         )?;
         if let Some(previous) = previous {
-            let _ = imap_state::delete_message_by_uid(root, domain, local, &drafts, previous);
+            previous.delete(root, domain, local, &drafts);
         }
         Ok((drafts, uid))
     })
