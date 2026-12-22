@@ -557,7 +557,6 @@ impl Session {
         };
         // Messages the IMAP side flagged \Deleted are already gone to POP3.
         messages.retain(|m| !m.flags.iter().any(|f| f.eq_ignore_ascii_case("\\Deleted")));
-        messages.sort_by_key(|m| m.uid);
         let count = messages.len();
         self.mailbox = Some(Transaction {
             _lock: lock,

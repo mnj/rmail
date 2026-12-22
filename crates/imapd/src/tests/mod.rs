@@ -13,6 +13,7 @@ mod mailboxes;
 mod metadata;
 mod notify;
 mod objectid;
+mod ordering;
 mod partial;
 mod protocol;
 mod replace;

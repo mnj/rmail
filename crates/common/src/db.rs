@@ -1177,7 +1177,7 @@ pub fn add_message<P: AsRef<Path>>(
     Ok(uid)
 }
 
-/// List messages for a mailbox ordered by filename (stable ordering)
+/// List messages for a mailbox by ascending UID
 pub fn list_messages<P: AsRef<Path>>(
     path: P,
     domain: &str,
@@ -1185,9 +1185,8 @@ pub fn list_messages<P: AsRef<Path>>(
 ) -> Result<Vec<(u64, String, Vec<String>)>> {
     let conn = Connection::open(path)?;
     let address = format!("{}@{}", local, domain);
-    let mut stmt = conn.prepare(
-        "SELECT uid, filename, flags FROM messages WHERE address = ?1 ORDER BY filename",
-    )?;
+    let mut stmt =
+        conn.prepare("SELECT uid, filename, flags FROM messages WHERE address = ?1 ORDER BY uid")?;
     let mut rows = stmt.query(params![address])?;
     let mut out = Vec::new();
     while let Some(row) = rows.next()? {

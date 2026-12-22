@@ -562,7 +562,8 @@ async fn fetch_macros_envelope_and_bodystructure_are_parseable() {
     assert!(joined_full.contains("INTERNALDATE"));
     assert!(joined_full.contains("RFC822.SIZE"));
     assert!(joined_full.contains("ENVELOPE"));
-    assert!(joined_full.contains("BODYSTRUCTURE"));
+    assert!(joined_full.contains(" BODY ("));
+    assert!(!joined_full.contains("BODYSTRUCTURE"));
 
     let uid_lines = read_until_contains(&mut reader, "A004 OK").await;
     let joined_uid = uid_lines.join("");
@@ -723,4 +724,73 @@ async fn fetch_body_sections_return_mime_part_content_and_headers() {
 
     let _logout = read_until_contains(&mut reader, "A007 OK").await;
     server_task.await.expect("join").expect("server");
+}
+
+#[tokio::test]
+async fn structure_and_sections_are_faithful_to_folded_eight_bit_mail() {
+    let mut session = super::sync::selected_session(0).await;
+    let message = b"From: \"Doe, John\" <john@example.org>\r\n\
+Subject: a folded\r\n subject\r\n\
+Content-Type: multipart/alternative;\r\n boundary=\"b1\"\r\n\r\n\
+--b1\r\nContent-Type: text/plain; charset=iso-8859-1\r\n\r\nbl\xe5b\xe6r\r\n\
+--b1\r\nContent-Type: text/html\r\n\r\n<p>x</p>\r\n--b1--\r\n";
+    rmail_common::imap_state::append_message(
+        &session.mail_root,
+        "example.test",
+        "user",
+        "INBOX",
+        message,
+        vec![],
+    )
+    .unwrap();
+    session.command("B1 NOOP", "B1 OK").await;
+
+    let body = session.command("B2 FETCH 1 BODY", "B2 OK").await;
+    assert_eq!(
+        body[0].trim_end(),
+        "* 1 FETCH (BODY ((\"TEXT\" \"PLAIN\" (\"CHARSET\" \"iso-8859-1\") NIL NIL \"7BIT\" 6 1)\
+         (\"TEXT\" \"HTML\" NIL NIL NIL \"7BIT\" 8 1) \"ALTERNATIVE\"))"
+    );
+    let full = session
+        .command("B3 FETCH 1 (BODYSTRUCTURE BODY)", "B3 OK")
+        .await;
+    assert!(
+        full[0].contains("(BODY ((") && full[0].contains(" BODYSTRUCTURE (("),
+        "{full:?}"
+    );
+    assert!(
+        full[0].contains("\"ALTERNATIVE\" (\"BOUNDARY\" \"b1\") NIL NIL NIL)"),
+        "{full:?}"
+    );
+    let macro_full = session.command("B4 FETCH 1 FULL", "B4 OK").await;
+    assert!(
+        macro_full[0]
+            .contains("\"a folded subject\" ((\"Doe, John\" NIL \"john\" \"example.org\"))"),
+        "{macro_full:?}"
+    );
+    assert!(macro_full[0].contains(" BODY (("), "{macro_full:?}");
+
+    let part = session
+        .command_bytes("B5 FETCH 1 BODY.PEEK[1]", "B5 ")
+        .await;
+    assert!(
+        part.starts_with(b"* 1 FETCH (BODY[1] {6}\r\nbl\xe5b\xe6r)\r\n"),
+        "{:?}",
+        String::from_utf8_lossy(&part)
+    );
+    let whole = session.command_bytes("B6 FETCH 1 BODY.PEEK[]", "B6 ").await;
+    assert!(whole.windows(message.len()).any(|window| window == message));
+    let partial = session
+        .command(
+            "B8 FETCH 1 BODY.PEEK[HEADER.FIELDS (SUBJECT)]<9.8>",
+            "B8 OK",
+        )
+        .await;
+    assert_eq!(
+        partial[..2].concat(),
+        "* 1 FETCH (BODY[HEADER.FIELDS (SUBJECT)]<9> {8}\r\na folded)\r\n"
+    );
+    let preview = session.command("B7 FETCH 1 (PREVIEW)", "B7 OK").await;
+    assert!(preview.concat().contains("blåbær"), "{preview:?}");
+    session.finish().await;
 }

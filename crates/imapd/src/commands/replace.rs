@@ -326,7 +326,7 @@ fn resolve_message(message_id: &str, selected: &SelectedMailbox, uid_mode: bool)
     }
     if uid_mode {
         let uid = if message_id == "*" {
-            selected.msgs.iter().map(|message| message.0).max()?
+            selected.highest_uid()
         } else {
             message_id.parse().ok()?
         };

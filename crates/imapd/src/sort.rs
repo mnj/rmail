@@ -1,7 +1,7 @@
 use std::cmp::Ordering;
 
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD as BASE64_ENGINE;
+use rmail_common::address_list::{self, Mailbox};
+use rmail_common::mime_section::{decode_words, header_bytes, header_text};
 use unicode_normalization::UnicodeNormalization;
 
 use crate::parser::{SortCriterion, SortKey};
@@ -23,27 +23,27 @@ pub(crate) struct SortRecord {
 
 impl SortRecord {
     pub(crate) fn from_message(seq: u64, uid: u64, internal_date: i64, data: &[u8]) -> Self {
-        let headers = parse_headers(data);
-        let date = first_header(&headers, "date")
-            .and_then(|value| chrono::DateTime::parse_from_rfc2822(value).ok())
-            .map(|date| date.timestamp())
-            .unwrap_or(internal_date);
+        let first_address =
+            |name| header_bytes(data, name).and_then(|value| address_list::first_mailbox(&value));
+        let (from, to, cc) = (
+            first_address("From"),
+            first_address("To"),
+            first_address("Cc"),
+        );
         Self {
             seq,
             uid,
             arrival: internal_date,
-            date,
+            date: sent_date(data).unwrap_or(internal_date),
             size: data.len(),
-            cc: normalized_mailbox(first_header(&headers, "cc")),
-            display_from: display_name(first_header(&headers, "from")),
-            display_to: display_name(first_header(&headers, "to")),
-            from: normalized_mailbox(first_header(&headers, "from")),
-            subject: normalized_string(&base_subject(
-                &first_header(&headers, "subject")
-                    .map(decode_rfc2047)
-                    .unwrap_or_default(),
+            cc: normalized_mailbox(cc.as_ref()),
+            display_from: display_name(from.as_ref()),
+            display_to: display_name(to.as_ref()),
+            from: normalized_mailbox(from.as_ref()),
+            subject: normalized_string(base_subject(
+                &header_text(data, "Subject").unwrap_or_default(),
             )),
-            to: normalized_mailbox(first_header(&headers, "to")),
+            to: normalized_mailbox(to.as_ref()),
         }
     }
 }
@@ -76,203 +76,93 @@ pub(crate) fn compare_records(
     left.seq.cmp(&right.seq)
 }
 
-pub(crate) fn parse_headers(data: &[u8]) -> Vec<(String, String)> {
-    let end = data
-        .windows(4)
-        .position(|window| window == b"\r\n\r\n")
-        .or_else(|| data.windows(2).position(|window| window == b"\n\n"))
-        .unwrap_or(data.len());
-    let text = String::from_utf8_lossy(&data[..end]);
-    let mut headers: Vec<(String, String)> = Vec::new();
-    for line in text.lines() {
-        if line.starts_with(' ') || line.starts_with('\t') {
-            if let Some((_, value)) = headers.last_mut() {
-                value.push(' ');
-                value.push_str(line.trim());
-            }
-            continue;
-        }
-        if let Some((name, value)) = line.split_once(':') {
-            headers.push((name.trim().to_ascii_lowercase(), value.trim().to_string()));
-        }
-    }
-    headers
-}
-
-pub(crate) fn first_header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
-    headers
-        .iter()
-        .find(|(header, _)| header == name)
-        .map(|(_, value)| value.as_str())
+/// The time in the Date header, when it has a valid one.
+pub(crate) fn sent_date(data: &[u8]) -> Option<i64> {
+    let value = header_text(data, "Date")?;
+    chrono::DateTime::parse_from_rfc2822(&value)
+        .ok()
+        .map(|date| date.timestamp())
 }
 
 pub(crate) fn normalized_string(value: &str) -> String {
     value.nfkd().flat_map(char::to_lowercase).collect()
 }
 
-fn normalized_mailbox(value: Option<&str>) -> String {
-    let value = value.map(decode_rfc2047).unwrap_or_default();
-    let first = value.split(',').next().unwrap_or("").trim();
-    let address = if let Some(start) = first.rfind('<') {
-        let tail = &first[start + 1..];
-        &tail[..tail.find('>').unwrap_or(tail.len())]
-    } else {
-        first
-    };
-    let mailbox = address
-        .trim()
-        .trim_matches('"')
-        .split('@')
-        .next()
-        .unwrap_or("");
-    normalized_string(mailbox)
+fn normalized_mailbox(mailbox: Option<&Mailbox>) -> String {
+    mailbox
+        .map(|mailbox| normalized_string(&decode_words(&mailbox.local)))
+        .unwrap_or_default()
 }
 
 /// RFC 5957 section 2: the first mailbox's display name, or its address
 /// when it has none.
-fn display_name(value: Option<&str>) -> String {
-    let value = value.map(decode_rfc2047).unwrap_or_default();
-    let first = value.split(',').next().unwrap_or("").trim();
-    let display = match first.rfind('<') {
-        Some(start) => {
-            let name = first[..start].trim().trim_matches('"').trim();
-            if name.is_empty() {
-                let tail = &first[start + 1..];
-                &tail[..tail.find('>').unwrap_or(tail.len())]
-            } else {
-                name
-            }
-        }
-        None => first,
+fn display_name(mailbox: Option<&Mailbox>) -> String {
+    let Some(mailbox) = mailbox else {
+        return String::new();
+    };
+    let display = match &mailbox.name {
+        Some(name) => decode_words(name),
+        None if mailbox.host.is_empty() => decode_words(&mailbox.local),
+        None => mailbox.address(),
     };
     normalized_string(display.trim())
 }
 
-pub(crate) fn decode_rfc2047(value: &str) -> String {
-    let mut output = String::new();
-    let mut rest = value;
-    while let Some(start) = rest.find("=?") {
-        output.push_str(&rest[..start]);
-        let encoded = &rest[start + 2..];
-        let Some(charset_end) = encoded.find('?') else {
-            output.push_str(&rest[start..]);
-            return output;
-        };
-        let charset = &encoded[..charset_end];
-        let encoded = &encoded[charset_end + 1..];
-        let Some(encoding_end) = encoded.find('?') else {
-            output.push_str(&rest[start..]);
-            return output;
-        };
-        let encoding = &encoded[..encoding_end];
-        let payload = &encoded[encoding_end + 1..];
-        let Some(payload_end) = payload.find("?=") else {
-            output.push_str(&rest[start..]);
-            return output;
-        };
-        let payload_text = &payload[..payload_end];
-        let bytes = if encoding.eq_ignore_ascii_case("B") {
-            BASE64_ENGINE.decode(payload_text).ok()
-        } else if encoding.eq_ignore_ascii_case("Q") {
-            decode_q_word(payload_text)
-        } else {
-            None
-        };
-        let Some(bytes) = bytes else {
-            output.push_str(
-                &rest[start..start + 2 + charset_end + 1 + encoding_end + 1 + payload_end + 2],
-            );
-            rest = &payload[payload_end + 2..];
-            continue;
-        };
-        output.push_str(&decode_charset(&bytes, charset));
-        rest = &payload[payload_end + 2..];
-        if rest.starts_with(char::is_whitespace) && rest.trim_start().starts_with("=?") {
-            rest = rest.trim_start();
-        }
-    }
-    output.push_str(rest);
-    output
-}
-
-fn decode_q_word(value: &str) -> Option<Vec<u8>> {
-    let bytes = value.as_bytes();
-    let mut decoded = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        match bytes[index] {
-            b'_' => decoded.push(b' '),
-            b'=' if index + 2 < bytes.len() => {
-                let hex = std::str::from_utf8(&bytes[index + 1..index + 3]).ok()?;
-                decoded.push(u8::from_str_radix(hex, 16).ok()?);
-                index += 2;
-            }
-            b'=' => return None,
-            byte => decoded.push(byte),
-        }
-        index += 1;
-    }
-    Some(decoded)
-}
-
-fn decode_charset(bytes: &[u8], charset: &str) -> String {
-    if charset.eq_ignore_ascii_case("UTF-8") || charset.eq_ignore_ascii_case("US-ASCII") {
-        String::from_utf8_lossy(bytes).into_owned()
-    } else if charset.eq_ignore_ascii_case("ISO-8859-1") || charset.eq_ignore_ascii_case("LATIN1") {
-        bytes.iter().map(|byte| char::from(*byte)).collect()
-    } else {
-        String::from_utf8_lossy(bytes).into_owned()
-    }
-}
-
-pub(crate) fn base_subject(subject: &str) -> String {
-    let mut value = subject.trim().to_string();
+/// The subject without reply and forward markers (RFC 5256 section 2.1).
+/// Every step only shortens the slice, so the work is linear however many
+/// markers there are.
+pub(crate) fn base_subject(subject: &str) -> &str {
+    let mut value = subject.trim();
     loop {
-        let previous = value.clone();
-        value = value.trim().to_string();
-        while value.to_ascii_lowercase().ends_with("(fwd)") {
-            value.truncate(value.len().saturating_sub(5));
-            value = value.trim_end().to_string();
+        let before = value.len();
+        while let Some(rest) = strip_end_ignore_case(value, "(fwd)") {
+            value = rest.trim_end();
         }
-        if value.len() >= 6 && value[..5].eq_ignore_ascii_case("[fwd:") && value.ends_with(']') {
-            value = value[5..value.len() - 1].trim().to_string();
-            continue;
-        }
-        value = strip_subject_prefixes(&value);
-        if value == previous {
-            break;
+        let forwarded =
+            strip_start_ignore_case(value, "[fwd:").and_then(|inner| inner.strip_suffix(']'));
+        value = match forwarded {
+            Some(inner) => inner.trim(),
+            None => strip_subject_prefixes(value),
+        };
+        if value.len() == before {
+            return value;
         }
     }
-    value
 }
 
-fn strip_subject_prefixes(subject: &str) -> String {
+fn strip_subject_prefixes(subject: &str) -> &str {
     let mut value = subject.trim_start();
     loop {
-        let before = value;
+        let before = value.len();
         if value.starts_with('[')
             && let Some(end) = value.find(']')
+            && end + 1 < value.len()
         {
+            // Kept when it is all there is.
             value = value[end + 1..].trim_start();
         }
-        let lower = value.to_ascii_lowercase();
-        let mut stripped = false;
-        for leader in ["re", "fw", "fwd"] {
-            if let Some(tail) = lower.strip_prefix(leader) {
-                let offset = value.len() - tail.len();
-                let tail = value[offset..].trim_start();
-                if let Some(tail) = tail.strip_prefix(':') {
-                    value = tail.trim_start();
-                    stripped = true;
-                    break;
-                }
+        for leader in ["re", "fwd", "fw"] {
+            if let Some(tail) = strip_start_ignore_case(value, leader)
+                .and_then(|tail| tail.trim_start().strip_prefix(':'))
+            {
+                value = tail.trim_start();
+                break;
             }
         }
-        if !stripped && value == before {
-            break;
+        if value.len() == before {
+            return value;
         }
     }
-    value.to_string()
+}
+
+fn strip_start_ignore_case<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
+    let (start, rest) = value.split_at_checked(prefix.len())?;
+    start.eq_ignore_ascii_case(prefix).then_some(rest)
+}
+
+fn strip_end_ignore_case<'a>(value: &'a str, suffix: &str) -> Option<&'a str> {
+    let (rest, end) = value.split_at_checked(value.len().checked_sub(suffix.len())?)?;
+    end.eq_ignore_ascii_case(suffix).then_some(rest)
 }
 
 #[cfg(test)]
@@ -280,14 +170,42 @@ mod tests {
     use super::*;
 
     #[test]
-    fn decodes_encoded_words_and_normalizes_base_subjects() {
-        assert_eq!(decode_rfc2047("=?UTF-8?Q?J=C3=B8rgen?="), "Jørgen");
-        assert_eq!(decode_rfc2047("=?UTF-8?B?SsO4cmdlbg==?="), "Jørgen");
+    fn base_subjects_lose_reply_and_forward_markers() {
         assert_eq!(base_subject(" Re: [list] Fwd: topic (fwd) "), "topic");
+        assert_eq!(base_subject("[Fwd: RE: [fwd: topic]] (FWD)"), "topic");
+        assert_eq!(base_subject("Regarding: topic"), "Regarding: topic");
+        assert_eq!(base_subject("Re: [topic]"), "[topic]");
+        // Markers are compared inside multi-byte text without splitting it.
+        for subject in ["ééééé", "a€€€€", "€", "(€wd)"] {
+            assert_eq!(base_subject(subject), subject);
+        }
+    }
+
+    #[test]
+    fn base_subjects_take_linear_time() {
+        for marker in ["re:", "[x]", "[fwd:", "(fwd)", "[", "fw : "] {
+            let subject = marker.repeat(400_000);
+            let started = std::time::Instant::now();
+            base_subject(&subject);
+            assert!(started.elapsed().as_secs() < 10, "{marker}");
+        }
+        let nested = format!("{}topic{}", "[fwd:".repeat(200_000), "]".repeat(200_000));
+        assert_eq!(base_subject(&nested), "topic");
     }
 
     #[test]
     fn display_keys_use_the_display_name_or_the_address() {
+        let display_name = |value: Option<&str>| {
+            display_name(
+                value
+                    .and_then(|value| address_list::first_mailbox(value.as_bytes()))
+                    .as_ref(),
+            )
+        };
+        assert_eq!(
+            display_name(Some("\"Doe, John\" <john@example.test>")),
+            "doe, john"
+        );
         assert_eq!(
             display_name(Some("\"Zoe Adams\" <a@example.test>")),
             "zoe adams"

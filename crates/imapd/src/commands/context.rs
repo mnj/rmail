@@ -58,6 +58,9 @@ pub(crate) struct UpdateContext {
     criterion: SearchCriterion,
     order: Order,
     evaluated: HashMap<u64, Evaluated>,
+    /// The highest UID when messages were last evaluated. `*` in a UID set
+    /// follows the mailbox, so a change can affect every message.
+    highest_uid: u64,
     results: Vec<Entry>,
 }
 
@@ -98,6 +101,7 @@ impl UpdateContext {
             criterion,
             order,
             evaluated,
+            highest_uid: view.highest_uid(),
             results,
         }
     }
@@ -109,9 +113,17 @@ impl UpdateContext {
         }
     }
 
+    /// Whether `*` in one of the search's UID sets now is another message.
+    fn star_moved(&self, view: &SelectedMailbox) -> bool {
+        self.highest_uid != view.highest_uid() && self.criterion.uses_highest_uid()
+    }
+
     /// Whether the view holds messages this context has not evaluated in
     /// their current state, or lacks messages it has.
     fn is_stale(&self, view: &SelectedMailbox) -> bool {
+        if self.star_moved(view) {
+            return true;
+        }
         let mut live = 0;
         for (uid, _, flags, modseq) in &view.msgs {
             if view.is_expunged(*uid) {
@@ -245,6 +257,10 @@ impl UpdateContext {
 
     /// Bring the result up to date with `view`; returns the ESEARCH line.
     fn refresh(&mut self, view: &SelectedMailbox, imap4rev2: bool) -> Option<String> {
+        if self.star_moved(view) {
+            self.evaluated.clear();
+        }
+        self.highest_uid = view.highest_uid();
         let now = chrono::Utc::now().timestamp();
         let needs_data = parser::search_requires_message_data(&self.criterion);
         let in_results = self
@@ -302,7 +318,7 @@ impl UpdateContext {
                     data: data.as_deref().unwrap_or_default(),
                     fts: None,
                 };
-                parser::search_matches(&self.criterion, &message, view.msgs.len())
+                parser::search_matches(&self.criterion, &message, view.set_bounds())
             };
             self.evaluated.insert(*uid, state);
             match (matched, in_results.contains(uid)) {

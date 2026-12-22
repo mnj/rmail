@@ -19,6 +19,7 @@ pub(crate) enum ParseError {
     UnexpectedByte(char),
     UnterminatedString,
     UnterminatedList,
+    NestedTooDeeply,
     InvalidLiteral,
     InvalidDateTime,
     InvalidAtom,
@@ -37,9 +38,18 @@ impl ImapArg {
     }
 }
 
+/// Levels of parentheses accepted in command arguments; no command needs
+/// more than a handful. Parsing, and dropping the result, recurse per level.
+const MAX_LIST_DEPTH: usize = 16;
+
+/// Levels of NOT, OR and parentheses accepted in a search program. Clients
+/// chain ORs for long lists of alternatives, one level for each.
+const MAX_SEARCH_DEPTH: usize = 256;
+
 struct ArgParser<'a> {
     input: &'a [u8],
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> ArgParser<'a> {
@@ -47,6 +57,7 @@ impl<'a> ArgParser<'a> {
         Self {
             input: input.as_bytes(),
             pos: 0,
+            depth: 0,
         }
     }
 
@@ -85,12 +96,17 @@ impl<'a> ArgParser<'a> {
 
     fn parse_list(&mut self) -> Result<ImapArg, ParseError> {
         self.expect(b'(')?;
+        self.depth += 1;
+        if self.depth > MAX_LIST_DEPTH {
+            return Err(ParseError::NestedTooDeeply);
+        }
         let mut items = Vec::new();
         loop {
             self.skip_spaces();
             match self.peek() {
                 Some(b')') => {
                     self.pos += 1;
+                    self.depth -= 1;
                     return Ok(ImapArg::List(items));
                 }
                 Some(_) => items.push(self.parse_arg()?),
@@ -645,7 +661,7 @@ pub(crate) fn uids_from_set(
     uid_set: &str,
     msgs: &[(u64, std::path::PathBuf, Vec<String>, u64)],
 ) -> Vec<u64> {
-    let max_uid = msgs.iter().map(|(uid, _, _, _)| *uid).max().unwrap_or(0);
+    let max_uid = msgs.last().map_or(0, |message| message.0);
     SequenceSet::parse(uid_set, max_uid)
         .map(|set| {
             msgs.iter()
@@ -944,6 +960,18 @@ impl SearchCriterion {
             _ => false,
         }
     }
+
+    /// Whether a UID set in the criterion uses `*`, so what it matches
+    /// depends on the highest UID in the mailbox.
+    pub(crate) fn uses_highest_uid(&self) -> bool {
+        match self {
+            SearchCriterion::UidSet(set) => set.contains('*'),
+            SearchCriterion::Not(inner) => inner.uses_highest_uid(),
+            SearchCriterion::Or(left, right) => left.uses_highest_uid() || right.uses_highest_uid(),
+            SearchCriterion::And(criteria) => criteria.iter().any(Self::uses_highest_uid),
+            _ => false,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -1169,17 +1197,47 @@ fn parse_imap_date(token: &str) -> Option<chrono::NaiveDate> {
     chrono::NaiveDate::parse_from_str(token, "%d-%b-%Y").ok()
 }
 
-fn parse_search_criterion(tokens: &[String], pos: &mut usize) -> Option<SearchCriterion> {
-    let token = tokens.get(*pos)?.clone();
-    *pos += 1;
+/// Parse one search key, `depth` levels inside others. Everything that walks
+/// or drops a criterion recurses as deep, so [`MAX_SEARCH_DEPTH`] bounds it
+/// for all of them.
+fn parse_search_criterion(
+    tokens: &[String],
+    pos: &mut usize,
+    depth: usize,
+) -> Option<SearchCriterion> {
+    if depth > MAX_SEARCH_DEPTH {
+        return None;
+    }
+    let token = tokens.get(*pos)?;
     if token == "(" {
+        *pos += 1;
         let mut items = Vec::new();
-        while tokens.get(*pos).map(|s| s.as_str()) != Some(")") {
-            items.push(parse_search_criterion(tokens, pos)?);
+        while tokens.get(*pos)? != ")" {
+            items.push(parse_search_criterion(tokens, pos, depth + 1)?);
         }
         *pos += 1;
         return Some(SearchCriterion::And(items));
     }
+    if token.eq_ignore_ascii_case("NOT") {
+        *pos += 1;
+        let inner = parse_search_criterion(tokens, pos, depth + 1)?;
+        return Some(SearchCriterion::Not(Box::new(inner)));
+    }
+    if token.eq_ignore_ascii_case("OR") {
+        *pos += 1;
+        let left = parse_search_criterion(tokens, pos, depth + 1)?;
+        let right = parse_search_criterion(tokens, pos, depth + 1)?;
+        return Some(SearchCriterion::Or(Box::new(left), Box::new(right)));
+    }
+    parse_search_key(tokens, pos)
+}
+
+/// Parse a search key that holds no other. Kept apart from the recursion so
+/// a level of nesting needs little stack.
+#[inline(never)]
+fn parse_search_key(tokens: &[String], pos: &mut usize) -> Option<SearchCriterion> {
+    let token = tokens.get(*pos)?.clone();
+    *pos += 1;
     if token == ")" {
         return None;
     }
@@ -1314,14 +1372,6 @@ fn parse_search_criterion(tokens: &[String], pos: &mut usize) -> Option<SearchCr
             *pos += 1;
             Some(SearchCriterion::Text(value))
         }
-        "NOT" => Some(SearchCriterion::Not(Box::new(parse_search_criterion(
-            tokens, pos,
-        )?))),
-        "OR" => {
-            let left = parse_search_criterion(tokens, pos)?;
-            let right = parse_search_criterion(tokens, pos)?;
-            Some(SearchCriterion::Or(Box::new(left), Box::new(right)))
-        }
         _ if token
             .chars()
             .all(|c| c.is_ascii_digit() || c == ':' || c == '*' || c == ',') =>
@@ -1352,7 +1402,7 @@ fn parse_search_tokens(tokens: &[String]) -> Option<SearchCriterion> {
     }
     let mut criteria = Vec::new();
     while pos < tokens.len() {
-        criteria.push(parse_search_criterion(tokens, &mut pos)?);
+        criteria.push(parse_search_criterion(tokens, &mut pos, 0)?);
     }
     if criteria.len() == 1 {
         criteria.pop()
@@ -1669,7 +1719,7 @@ fn message_internal_date(timestamp: i64) -> Option<chrono::NaiveDate> {
 }
 
 fn message_sent_date(data: &[u8]) -> Option<chrono::NaiveDate> {
-    let raw = crate::mailbox::header_value(data, "Date")?;
+    let raw = rmail_common::mime_section::header_value(data, "Date")?;
     chrono::DateTime::parse_from_rfc2822(&raw)
         .ok()
         .map(|dt| dt.date_naive())
@@ -1687,10 +1737,66 @@ fn has_flag(flags: &[String], wanted: &str) -> bool {
     flags.iter().any(|flag| flag.eq_ignore_ascii_case(wanted))
 }
 
+/// The values `*` stands for: the number of messages in a sequence set, the
+/// highest UID in a UID set. Both are 0 for an empty mailbox, where no set
+/// matches anything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SetBounds {
+    pub(crate) messages: u64,
+    pub(crate) highest_uid: u64,
+}
+
+/// Whether `set` holds `value`, with `*` standing for `star`.
+fn set_contains(set: &str, star: u64, value: u64) -> bool {
+    SequenceSet::parse(set, star).is_some_and(|set| set.contains(value))
+}
+
+/// Whether a header field called `name` contains `needle` (RFC 3501 section
+/// 6.4.4). Any field of that name will do, as people read it or as written;
+/// quotes may be left out, since display names lose them on screen.
+fn header_contains(data: &[u8], name: &str, needle: &str) -> bool {
+    let needle = normalized_casefold(needle);
+    rmail_common::mime_section::header_fields(data)
+        .filter(|field| field.is(name))
+        .any(|field| {
+            let text = normalized_casefold(&field.text());
+            let raw = rmail_common::mime_section::unfold(field.value);
+            text.contains(&needle)
+                || text.replace(['\\', '"'], "").contains(&needle)
+                || normalized_casefold(&String::from_utf8_lossy(&raw)).contains(&needle)
+        })
+}
+
+/// Whether the message contains `needle`, or its header does once unfolded
+/// and decoded.
+fn text_contains(data: &[u8], needle: &str) -> bool {
+    contains_unicode_casefold(data, needle)
+        || normalized_casefold(&rmail_common::mime_section::decoded_header_lines(data))
+            .contains(&normalized_casefold(needle))
+}
+
 pub(crate) fn search_matches(
     criterion: &SearchCriterion,
     msg: &SearchMessage<'_>,
-    total: usize,
+    bounds: SetBounds,
+) -> bool {
+    match criterion {
+        SearchCriterion::Not(inner) => !search_matches(inner, msg, bounds),
+        SearchCriterion::Or(left, right) => {
+            search_matches(left, msg, bounds) || search_matches(right, msg, bounds)
+        }
+        SearchCriterion::And(items) => items.iter().all(|item| search_matches(item, msg, bounds)),
+        key => search_key_matches(key, msg, bounds),
+    }
+}
+
+/// [`search_matches`] for a key that holds no other, kept apart from the
+/// recursion like [`parse_search_key`].
+#[inline(never)]
+fn search_key_matches(
+    criterion: &SearchCriterion,
+    msg: &SearchMessage<'_>,
+    bounds: SetBounds,
 ) -> bool {
     match criterion {
         SearchCriterion::All => true,
@@ -1710,10 +1816,8 @@ pub(crate) fn search_matches(
         SearchCriterion::New => has_flag(msg.flags, "\\Recent") && !has_flag(msg.flags, "\\Seen"),
         SearchCriterion::Keyword(keyword) => has_flag(msg.flags, keyword),
         SearchCriterion::Unkeyword(keyword) => !has_flag(msg.flags, keyword),
-        SearchCriterion::SeqSet(set) => ids_from_set(set, total as u64).contains(&(msg.seq as u64)),
-        SearchCriterion::UidSet(set) => {
-            ids_from_set(set, msg.uid.max(total as u64)).contains(&msg.uid)
-        }
+        SearchCriterion::SeqSet(set) => set_contains(set, bounds.messages, msg.seq as u64),
+        SearchCriterion::UidSet(set) => set_contains(set, bounds.highest_uid, msg.uid),
         SearchCriterion::SavedResult => msg.in_saved_result,
         SearchCriterion::Younger(seconds) => {
             let cutoff = msg
@@ -1762,22 +1866,18 @@ pub(crate) fn search_matches(
         SearchCriterion::ThreadMembers(members) => members
             .binary_search_by(|member| member.as_str().cmp(msg.email_id))
             .is_ok(),
-        SearchCriterion::Header(name, value) => crate::mailbox::header_value(msg.data, name)
-            .map(|header| normalized_casefold(&header).contains(&normalized_casefold(value)))
-            .unwrap_or(false),
+        SearchCriterion::Header(name, value) => header_contains(msg.data, name, value),
         SearchCriterion::Body(value) => match msg.fts.and_then(|f| f.get(false, value, msg.uid)) {
             Some(indexed) => indexed,
             None => contains_unicode_casefold(crate::mailbox::body_after_header(msg.data), value),
         },
         SearchCriterion::Text(value) => match msg.fts.and_then(|f| f.get(true, value, msg.uid)) {
             Some(indexed) => indexed,
-            None => contains_unicode_casefold(msg.data, value),
+            None => text_contains(msg.data, value),
         },
-        SearchCriterion::Not(inner) => !search_matches(inner, msg, total),
-        SearchCriterion::Or(left, right) => {
-            search_matches(left, msg, total) || search_matches(right, msg, total)
+        SearchCriterion::Not(_) | SearchCriterion::Or(..) | SearchCriterion::And(_) => {
+            unreachable!("combinations are handled by search_matches")
         }
-        SearchCriterion::And(items) => items.iter().all(|item| search_matches(item, msg, total)),
     }
 }
 
@@ -1801,7 +1901,18 @@ pub(crate) struct FetchCommandRequest {
 fn split_fetch_item_list(spec: &str) -> Result<(&str, &str), ParseError> {
     let spec = spec.trim();
     if !spec.starts_with('(') {
-        let end = spec.find(char::is_whitespace).unwrap_or(spec.len());
+        // `BODY[HEADER.FIELDS (DATE)]` has a space of its own.
+        let mut in_section = false;
+        let end = spec
+            .find(|character: char| {
+                match character {
+                    '[' => in_section = true,
+                    ']' => in_section = false,
+                    _ => {}
+                }
+                !in_section && character.is_whitespace()
+            })
+            .unwrap_or(spec.len());
         return Ok((&spec[..end], spec[end..].trim()));
     }
     let mut depth = 0usize;
@@ -2569,27 +2680,39 @@ pub(crate) fn mailbox_pattern_matches(name: &str, reference: &str, pattern: &str
     mailbox_pattern_match_bytes(name.as_bytes(), effective.as_bytes())
 }
 
+/// LIST wildcards: `*` is any text, `%` any text without a separator. Tracks
+/// which lengths of `name` the pattern so far can match, so the work is at
+/// most the product of the two lengths whatever the wildcards.
 fn mailbox_pattern_match_bytes(name: &[u8], pattern: &[u8]) -> bool {
-    if pattern.is_empty() {
-        return name.is_empty();
+    let mut matched = vec![false; name.len() + 1];
+    matched[0] = true;
+    let mut previous = None;
+    for wanted in pattern {
+        // A repeated wildcard adds nothing.
+        if matches!(wanted, b'*' | b'%') && previous == Some(wanted) {
+            continue;
+        }
+        previous = Some(wanted);
+        match wanted {
+            b'*' | b'%' => {
+                for index in 0..name.len() {
+                    if matched[index] && (*wanted == b'*' || name[index] != b'/') {
+                        matched[index + 1] = true;
+                    }
+                }
+            }
+            _ => {
+                for index in (0..name.len()).rev() {
+                    matched[index + 1] = matched[index] && name[index].eq_ignore_ascii_case(wanted);
+                }
+                matched[0] = false;
+                if !matched.contains(&true) {
+                    return false;
+                }
+            }
+        }
     }
-    match pattern[0] {
-        b'*' => {
-            mailbox_pattern_match_bytes(name, &pattern[1..])
-                || (!name.is_empty() && mailbox_pattern_match_bytes(&name[1..], pattern))
-        }
-        b'%' => {
-            mailbox_pattern_match_bytes(name, &pattern[1..])
-                || (!name.is_empty()
-                    && name[0] != b'/'
-                    && mailbox_pattern_match_bytes(&name[1..], pattern))
-        }
-        ch => {
-            !name.is_empty()
-                && name[0].eq_ignore_ascii_case(&ch)
-                && mailbox_pattern_match_bytes(&name[1..], &pattern[1..])
-        }
-    }
+    matched[name.len()]
 }
 
 #[cfg(test)]
@@ -2613,22 +2736,113 @@ mod tests {
             data,
             fts: None,
         };
+        let bounds = SetBounds {
+            messages: 1,
+            highest_uid: 1,
+        };
 
         assert!(search_matches(
             &SearchCriterion::Header("Subject".into(), "re\u{301}sume\u{301}".into()),
             &message,
-            1,
+            bounds,
         ));
         assert!(search_matches(
             &SearchCriterion::Body("καλημέρα".into()),
             &message,
-            1,
+            bounds,
         ));
         assert!(search_matches(
             &SearchCriterion::Text("ÅNGSTRÖM".into()),
             &message,
-            1,
+            bounds,
         ));
+    }
+
+    #[test]
+    fn nesting_is_bounded_on_the_stack_a_server_task_has() {
+        std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                let parse = |count: usize, open: &str, close: &str| {
+                    let mut tokens = vec![open.to_string(); count];
+                    tokens.push("ALL".to_string());
+                    tokens.extend(vec![
+                        close.to_string();
+                        if close.is_empty() { 0 } else { count }
+                    ]);
+                    parse_search_criterion(&tokens, &mut 0, 0)
+                };
+                let message = SearchMessage {
+                    seq: 1,
+                    uid: 1,
+                    flags: &[],
+                    internal_date: 0,
+                    save_date: 0,
+                    in_saved_result: false,
+                    now: 0,
+                    size: 0,
+                    email_id: "",
+                    data: b"",
+                    fts: None,
+                };
+                let bounds = SetBounds {
+                    messages: 1,
+                    highest_uid: 1,
+                };
+                for (open, close) in [("NOT", ""), ("(", ")")] {
+                    let deepest = parse(MAX_SEARCH_DEPTH, open, close).unwrap();
+                    assert!(search_matches(&deepest, &message, bounds));
+                    assert!(!deepest.uses_highest_uid());
+                    drop(deepest.clone());
+                    assert!(parse(MAX_SEARCH_DEPTH + 1, open, close).is_none());
+                    assert!(parse(100_000, open, close).is_none());
+                }
+                let nested = |depth: usize| format!("{}a{}", "(".repeat(depth), ")".repeat(depth));
+                assert!(parse_imap_args(&nested(MAX_LIST_DEPTH)).is_ok());
+                assert!(parse_imap_args(&nested(MAX_LIST_DEPTH + 1)).is_err());
+                assert!(parse_imap_args(&nested(100_000)).is_err());
+                // Lists side by side are not nested.
+                assert!(parse_imap_args(&"(a) ".repeat(100)).is_ok());
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn list_patterns_match_without_backtracking() {
+        for (name, pattern, expected) in [
+            ("INBOX", "inbox", true),
+            ("INBOX", "*", true),
+            ("INBOX", "%", true),
+            ("a/b", "*", true),
+            ("a/b", "%", false),
+            ("a/b", "%/%", true),
+            ("a/b/c", "%/%", false),
+            ("a/b/c", "a*c", true),
+            ("a/b/c", "a%c", false),
+            ("a/b/c", "a/%/c", true),
+            ("abc", "a*", true),
+            ("abc", "*b", false),
+            ("abc", "abcd", false),
+            ("abc", "ab", false),
+            ("a/b", "%*", true),
+            ("", "*", true),
+            ("", "a", false),
+        ] {
+            assert_eq!(
+                mailbox_pattern_match_bytes(name.as_bytes(), pattern.as_bytes()),
+                expected,
+                "{name} {pattern}"
+            );
+        }
+        let started = std::time::Instant::now();
+        let name = "a".repeat(200);
+        assert!(!mailbox_pattern_match_bytes(
+            name.as_bytes(),
+            format!("{}b", "a*%".repeat(1_000)).as_bytes()
+        ));
+        assert!(started.elapsed().as_secs() < 10);
     }
 
     #[test]

@@ -6,7 +6,8 @@ use super::*;
 use std::path::PathBuf;
 
 pub(super) struct Fixture {
-    _dir: tempfile::TempDir,
+    /// Shared with the other sessions of the same account.
+    dir: Arc<tempfile::TempDir>,
     pub(super) mail_root: PathBuf,
     pub(super) uids: Vec<u64>,
     reader: BufReader<tokio::io::DuplexStream>,
@@ -47,6 +48,13 @@ pub(super) async fn authenticated_session(messages: usize) -> Fixture {
         .expect("append");
         uids.push(uid);
     }
+    connect(Arc::new(dir), uids).await
+}
+
+/// Log in to the account in `dir`.
+async fn connect(dir: Arc<tempfile::TempDir>, uids: Vec<u64>) -> Fixture {
+    let mail_root = dir.path().join("mail");
+    let db_path = dir.path().join("config.db");
     let server_root = mail_root.to_string_lossy().to_string();
     let (client, server) = duplex(64 * 1024);
     let server = tokio::spawn(async move {
@@ -66,7 +74,7 @@ pub(super) async fn authenticated_session(messages: usize) -> Fixture {
     line.clear();
     reader.read_line(&mut line).await.expect("capability");
     let mut fixture = Fixture {
-        _dir: dir,
+        dir,
         mail_root,
         uids,
         reader,
@@ -79,6 +87,30 @@ pub(super) async fn authenticated_session(messages: usize) -> Fixture {
 }
 
 impl Fixture {
+    /// Another session of the same account, with no mailbox selected.
+    pub(super) async fn another_session(&self) -> Fixture {
+        connect(self.dir.clone(), self.uids.clone()).await
+    }
+
+    /// Like [`Fixture::command`] for responses that need not be UTF-8.
+    pub(super) async fn command_bytes(&mut self, command: &str, done: &str) -> Vec<u8> {
+        self.send(format!("{command}\r\n").as_bytes()).await;
+        let mut out = Vec::new();
+        loop {
+            let start = out.len();
+            let read = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                self.reader.read_until(b'\n', &mut out),
+            )
+            .await
+            .expect("timed out")
+            .expect("read");
+            if read == 0 || out[start..].starts_with(done.as_bytes()) {
+                return out;
+            }
+        }
+    }
+
     pub(super) async fn command(&mut self, command: &str, done: &str) -> Vec<String> {
         self.reader
             .get_mut()

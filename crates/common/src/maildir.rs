@@ -62,7 +62,8 @@ pub fn count_messages(maildir_root: &Path, domain: &str, localpart: &str) -> any
     Ok(count)
 }
 
-/// List all message file paths in Maildir (new + cur), sorted by filename for stable ordering.
+/// List all message file paths in Maildir (new + cur), sorted by filename. IMAP sequence
+/// numbers follow UIDs instead: see `imap_state::load_folder`.
 pub fn list_messages(
     maildir_root: &Path,
     domain: &str,
@@ -82,7 +83,6 @@ pub fn list_messages(
             }
         }
     }
-    // Sort by filename to provide stable ordering for IMAP sequence numbers
     msgs.sort_by_key(|p| {
         p.file_name()
             .and_then(|n| n.to_str().map(|s| s.to_owned()))

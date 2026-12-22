@@ -317,7 +317,8 @@ fn collect_targets(
     uid_mode: bool,
 ) -> (Vec<Target>, bool) {
     let star = if uid_mode {
-        selected.uidnext.saturating_sub(1)
+        // Not UIDNEXT - 1, which may have been expunged.
+        selected.highest_uid()
     } else {
         selected.msgs.len() as u64
     };
@@ -382,6 +383,8 @@ fn filter_vanished(
             .filter(|uid| saved_uids.binary_search(uid).is_ok())
             .collect();
     }
+    // Here `*` also covers expunged UIDs above the highest one left, or a
+    // client resynchronizing with 1:* would never hear of them.
     let max_uid = vanished
         .iter()
         .copied()

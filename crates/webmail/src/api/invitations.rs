@@ -200,12 +200,9 @@ fn proposer<'a>(calendar: &'a Component, message: &[u8]) -> Option<&'a Property>
         .filter(|component| component.name != "VTIMEZONE")
         .flat_map(|component| component.properties_named("ATTENDEE"))
         .collect();
-    let sender = rmail_common::mime_section::header_value(message, "From").map(|from| {
-        let from = from.trim();
-        from.rsplit_once('<')
-            .map_or(from, |(_, rest)| rest.trim_end_matches('>').trim())
-            .to_ascii_lowercase()
-    });
+    let sender = rmail_common::mime_section::header_bytes(message, "From")
+        .and_then(|from| rmail_common::address_list::first_mailbox(&from))
+        .map(|from| from.address());
     if let Some(sender) = sender
         && let Some(found) = attendees
             .iter()
@@ -966,6 +963,16 @@ mod tests {
             Some("bob@remote.test")
         );
         assert_eq!(found(&both, &from("x@remote.test")), None);
+        // The header may be folded, and the name may hold what looks like
+        // another address.
+        assert_eq!(
+            found(
+                &both,
+                b"From: \"Roe, Bob <ann@remote.test>\"\r\n <bob@remote.test> (work)\r\n\r\n"
+            )
+            .as_deref(),
+            Some("bob@remote.test")
+        );
         let with_organizer = calendar(&format!("ATTENDEE;PARTSTAT=ACCEPTED:mailto:{USER}\r\n"));
         assert_eq!(
             found(&with_organizer, &from("x@remote.test")).as_deref(),

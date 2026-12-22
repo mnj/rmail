@@ -137,6 +137,78 @@ async fn authentication_failures_are_indistinguishable_and_share_lockout() {
     let _logout = read_until_contains(&mut reader, "A007 OK").await;
     server_task.await.expect("join").expect("server");
 }
+
+#[tokio::test]
+async fn an_outage_of_the_user_database_does_not_lock_clients_out() {
+    let td = tempfile::tempdir().expect("tempdir");
+    let mail_root = td.path().join("mail").to_string_lossy().to_string();
+    let db_path = td.path().join("config.db");
+    rmail_common::db::init_db(&db_path).expect("init db");
+    rmail_common::db::add_mailbox(
+        &db_path,
+        "user@example.test",
+        Some("plain:password"),
+        None,
+        None,
+    )
+    .expect("add mailbox");
+    let broken_path = td.path().join("broken.db");
+    std::fs::write(&broken_path, b"not a database, however long this is").expect("write");
+    let run = |db_path: &std::path::Path, commands: String| {
+        let (client, server) = duplex(32 * 1024);
+        let mail_root = mail_root.clone();
+        let db_path = db_path.to_string_lossy().to_string();
+        let server_task = tokio::spawn(async move {
+            process_stream(
+                Box::new(server),
+                mail_root,
+                None::<Arc<crate::tls::TlsContext>>,
+                Some(db_path),
+                Some("192.0.2.124:4143".parse().expect("peer")),
+                true,
+            )
+            .await
+        });
+        async move {
+            let mut reader = BufReader::new(client);
+            reader
+                .get_mut()
+                .write_all(commands.as_bytes())
+                .await
+                .expect("write commands");
+            let lines = read_until_contains(&mut reader, "Z OK").await;
+            let _ = server_task.await.expect("join");
+            lines
+        }
+    };
+
+    // More attempts than the lockout allows failures, each way of logging in.
+    let plain = base64::engine::general_purpose::STANDARD.encode(b"\0user@example.test\0password");
+    let mut commands = String::new();
+    for attempt in 0..6 {
+        commands.push_str(&format!(
+            "L{attempt} LOGIN user@example.test password\r\n\
+             P{attempt} AUTHENTICATE PLAIN {plain}\r\n"
+        ));
+    }
+    let lines = run(&broken_path, format!("{commands}Z LOGOUT\r\n")).await;
+    let unavailable = lines
+        .iter()
+        .filter(|line| line.contains(" NO [UNAVAILABLE] Authentication error"))
+        .count();
+    assert_eq!(unavailable, 12, "{lines:?}");
+
+    let lines = run(
+        &db_path,
+        "A1 LOGIN user@example.test password\r\nZ LOGOUT\r\n".to_string(),
+    )
+    .await;
+    assert!(
+        lines.iter().any(|line| line.starts_with("A1 OK")),
+        "{lines:?}"
+    );
+}
+
 #[tokio::test]
 async fn authenticate_plain_is_tls_only_and_logs_in() {
     let td = tempfile::tempdir().expect("tempdir");

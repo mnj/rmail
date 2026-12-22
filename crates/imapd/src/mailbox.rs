@@ -5,10 +5,10 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::AsyncStream;
-pub(crate) use rmail_common::mime_section::header_value;
+use rmail_common::address_list;
 use rmail_common::mime_section::{
-    MimeNode, content_type_parts, extract_section, locate_mime_part, multipart_boundary,
-    parse_header_params, parse_mime_tree, split_multipart_parts,
+    MimeNode, Structured, decode_charset, header_bytes, header_end_from, header_fields,
+    locate_mime_part, parse_mime_tree, split_header_body,
 };
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt, BufReader};
 
@@ -32,6 +32,8 @@ pub(crate) struct SelectedMailbox {
     /// RFC 8474 MAILBOXID.
     pub(crate) mailbox_id: String,
     pub(crate) read_only: bool,
+    /// `(uid, path, flags, modseq)` by ascending UID; the position is the
+    /// message sequence number (RFC 3501 section 2.3.1.2).
     pub(crate) msgs: Vec<(u64, PathBuf, Vec<String>, u64)>,
     pub(crate) internal_dates: HashMap<u64, (i64, i32)>,
     pub(crate) save_dates: HashMap<u64, i64>,
@@ -130,6 +132,20 @@ impl MailboxSyncEvent {
 }
 
 impl SelectedMailbox {
+    /// What `*` stands for in a UID set: the highest UID in the client's
+    /// view of the mailbox, or 0 when it is empty.
+    pub(crate) fn highest_uid(&self) -> u64 {
+        self.msgs.last().map_or(0, |message| message.0)
+    }
+
+    /// The values `*` takes in the sets of a search.
+    pub(crate) fn set_bounds(&self) -> crate::parser::SetBounds {
+        crate::parser::SetBounds {
+            messages: self.msgs.len() as u64,
+            highest_uid: self.highest_uid(),
+        }
+    }
+
     /// The message was expunged by another session but its expunge has not
     /// been reported yet, so it still occupies a sequence number.
     pub(crate) fn is_expunged(&self, uid: u64) -> bool {
@@ -457,6 +473,9 @@ fn header_section_response_name(spec: &str) -> Option<String> {
     section = section
         .replace("HEADER.FIELDS.NOT(", "HEADER.FIELDS.NOT (")
         .replace("HEADER.FIELDS(", "HEADER.FIELDS (");
+    if let Some((offset, _)) = partial_fetch_range(candidate) {
+        section.push_str(&format!("<{offset}>"));
+    }
     Some(section)
 }
 
@@ -499,6 +518,7 @@ fn binary_section_response_name(spec: &str) -> Option<String> {
 }
 
 fn partial_fetch_range(section: &str) -> Option<(usize, usize)> {
+    let section = &section[section.rfind(']')?..];
     let start = section.find('<')?;
     let end = section[start + 1..].find('>')? + start + 1;
     let mut parts = section[start + 1..end].splitn(2, '.');
@@ -508,26 +528,18 @@ fn partial_fetch_range(section: &str) -> Option<(usize, usize)> {
 }
 
 pub(crate) fn body_after_header(data: &[u8]) -> &[u8] {
-    data.windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .map(|pos| &data[pos + 4..])
-        .or_else(|| {
-            data.windows(2)
-                .position(|w| w == b"\n\n")
-                .map(|pos| &data[pos + 2..])
-        })
-        .unwrap_or(data)
+    split_header_body(data).1
 }
 
-fn apply_partial_range(data: &[u8], range: Option<(usize, usize)>) -> Vec<u8> {
+fn apply_partial_range(data: &[u8], range: Option<(usize, usize)>) -> &[u8] {
     let Some((offset, count)) = range else {
-        return data.to_vec();
+        return data;
     };
     if offset >= data.len() {
-        return Vec::new();
+        return &[];
     }
     let end = offset.saturating_add(count).min(data.len());
-    data[offset..end].to_vec()
+    &data[offset..end]
 }
 
 fn is_whole_message_literal(item: &str) -> bool {
@@ -600,48 +612,29 @@ fn requested_header_fields(spec: &str) -> Option<(Vec<String>, bool)> {
     Some((fields, exclude))
 }
 
+/// The header block, or only the fields asked for: whole fields, byte for
+/// byte, and the empty line that ends them.
 fn extract_header_literal(data: &[u8], requested_fields: Option<(&[String], bool)>) -> Vec<u8> {
-    let header_end = data
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .map(|pos| pos + 4)
-        .unwrap_or(data.len());
-    let header = &data[..header_end];
+    let header = split_header_body(data).0;
     let Some((fields, exclude)) = requested_fields else {
         return header.to_vec();
     };
-    if fields.is_empty() {
-        return b"\r\n".to_vec();
-    }
-
-    let header_str = String::from_utf8_lossy(header);
-    let mut out = String::new();
-    let mut include_current = false;
-    for line in header_str.split_inclusive("\r\n") {
-        if line == "\r\n" {
-            break;
-        }
-        let first = line.as_bytes().first().copied().unwrap_or_default();
-        if first == b' ' || first == b'\t' {
-            if include_current {
-                out.push_str(line);
+    let mut out = Vec::new();
+    if !fields.is_empty() {
+        for field in header_fields(header) {
+            if fields.iter().any(|name| field.is(name)) != exclude {
+                out.extend_from_slice(field.raw);
             }
-            continue;
-        }
-        if let Some((name, _)) = line.split_once(':') {
-            let matched = fields.iter().any(|f| f.eq_ignore_ascii_case(name.trim()));
-            include_current = if exclude { !matched } else { matched };
-            if include_current {
-                out.push_str(line);
-            }
-        } else {
-            include_current = false;
         }
     }
-    out.push_str("\r\n");
-    out.into_bytes()
+    if !out.is_empty() && !out.ends_with(b"\n") {
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(b"\r\n");
+    out
 }
 
+/// Read a message up to the empty line that ends its header.
 fn read_message_header(path: &Path) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
 
@@ -651,147 +644,167 @@ fn read_message_header(path: &Path) -> std::io::Result<Vec<u8>> {
     loop {
         let n = file.read(&mut buf)?;
         if n == 0 {
-            break;
+            return Ok(out);
         }
+        let searched = out.len();
         out.extend_from_slice(&buf[..n]);
-        if let Some(pos) = out.windows(4).position(|w| w == b"\r\n\r\n") {
-            out.truncate(pos + 4);
-            break;
+        if let Some(end) = header_end_from(&out, searched) {
+            out.truncate(end);
+            return Ok(out);
         }
-        if let Some(pos) = out.windows(2).position(|w| w == b"\n\n") {
-            out.truncate(pos + 2);
-            break;
-        }
-        if out.len() > 256 * 1024 {
-            break;
-        }
-    }
-    Ok(out)
-}
-
-fn header_body_offset(header: &[u8]) -> usize {
-    if header.ends_with(b"\r\n\r\n") || header.ends_with(b"\n\n") {
-        header.len()
-    } else {
-        0
     }
 }
 
-fn nstring(value: Option<&str>) -> String {
+/// Append an IMAP `string`: quoted, or a literal when a quoted string cannot
+/// hold the bytes (RFC 3501 section 4.3). NUL is not allowed in either.
+fn push_string(out: &mut Vec<u8>, value: &[u8]) {
+    if value.iter().all(|byte| matches!(byte, b'\t' | b' '..=b'~')) {
+        out.push(b'"');
+        for byte in value {
+            if matches!(byte, b'"' | b'\\') {
+                out.push(b'\\');
+            }
+            out.push(*byte);
+        }
+        out.push(b'"');
+        return;
+    }
+    let length = value.iter().filter(|byte| **byte != 0).count();
+    out.extend_from_slice(format!("{{{length}}}\r\n").as_bytes());
+    out.extend(value.iter().copied().filter(|byte| *byte != 0));
+}
+
+/// Append an `nstring`: NIL when the message does not say, which is not the
+/// same as an empty value.
+fn push_nstring(out: &mut Vec<u8>, value: Option<&[u8]>) {
     match value {
-        Some(value) if !value.is_empty() => {
-            format!("\"{}\"", value.replace(['\\', '"'], ""))
-        }
-        _ => "NIL".to_string(),
+        Some(value) => push_string(out, value),
+        None => out.extend_from_slice(b"NIL"),
     }
 }
 
-fn parse_address(value: &str) -> Option<(Option<String>, String, String)> {
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let (name, addr) = if let Some(start) = trimmed.rfind('<') {
-        let end = trimmed[start + 1..]
-            .find('>')
-            .map(|pos| start + 1 + pos)
-            .unwrap_or(trimmed.len());
-        let display = trimmed[..start].trim().trim_matches('"').trim();
-        let name = (!display.is_empty()).then(|| display.to_string());
-        (name, trimmed[start + 1..end].trim())
-    } else {
-        (None, trimmed.trim_matches('"'))
-    };
-    let (mailbox, host) = addr.rsplit_once('@')?;
-    if mailbox.is_empty() || host.is_empty() {
-        return None;
-    }
-    Some((name, mailbox.to_string(), host.to_string()))
-}
+/// Append the ENVELOPE form of an address list (RFC 3501 section 7.4.2):
+/// `(name route mailbox host)`, with a NIL host marking a group's start and
+/// a NIL mailbox its end.
+fn push_address_list(out: &mut Vec<u8>, addresses: &[address_list::Entry]) {
+    use address_list::Entry;
 
-fn envelope_address_list(value: Option<String>) -> String {
-    let Some(value) = value else {
-        return "NIL".to_string();
-    };
-    let addresses = value
-        .split(',')
-        .filter_map(parse_address)
-        .map(|(name, mailbox, host)| {
-            format!(
-                "({} NIL \"{}\" \"{}\")",
-                nstring(name.as_deref()),
-                mailbox.replace(['\\', '"'], ""),
-                host.replace(['\\', '"'], "")
-            )
-        })
-        .collect::<Vec<_>>();
     if addresses.is_empty() {
-        "NIL".to_string()
-    } else {
-        format!("({})", addresses.join(" "))
+        out.extend_from_slice(b"NIL");
+        return;
     }
-}
-
-fn envelope_response(data: &[u8]) -> String {
-    let date = header_value(data, "Date").unwrap_or_default();
-    let subject = header_value(data, "Subject").unwrap_or_default();
-    let from = header_value(data, "From");
-    let sender = header_value(data, "Sender").or_else(|| from.clone());
-    let reply_to = header_value(data, "Reply-To").or_else(|| from.clone());
-    let to = header_value(data, "To");
-    let cc = header_value(data, "Cc");
-    let bcc = header_value(data, "Bcc");
-    let in_reply_to = header_value(data, "In-Reply-To");
-    let message_id = header_value(data, "Message-ID");
-    format!(
-        "({} {} {} {} {} {} {} {} {} {})",
-        nstring(Some(&date)),
-        nstring(Some(&subject)),
-        envelope_address_list(from),
-        envelope_address_list(sender),
-        envelope_address_list(reply_to),
-        envelope_address_list(to),
-        envelope_address_list(cc),
-        envelope_address_list(bcc),
-        nstring(in_reply_to.as_deref()),
-        nstring(message_id.as_deref())
-    )
-}
-
-fn imap_param_list(params: &[(String, String)]) -> String {
-    if params.is_empty() {
-        "NIL".to_string()
-    } else {
-        let values = params
-            .iter()
-            .map(|(name, value)| format!("\"{}\" {}", name, nstring(Some(value))))
-            .collect::<Vec<_>>();
-        format!("({})", values.join(" "))
+    out.push(b'(');
+    for entry in addresses {
+        let (name, route, mailbox, host) = match entry {
+            Entry::Mailbox(mailbox) => (
+                mailbox.name.as_deref(),
+                mailbox.route.as_deref(),
+                Some(mailbox.local.as_slice()),
+                Some(mailbox.host.as_slice()),
+            ),
+            Entry::GroupStart(name) => (None, None, Some(name.as_slice()), None),
+            Entry::GroupEnd => (None, None, None, None),
+        };
+        out.push(b'(');
+        for (index, part) in [name, route, mailbox, host].into_iter().enumerate() {
+            if index != 0 {
+                out.push(b' ');
+            }
+            push_nstring(out, part);
+        }
+        out.push(b')');
     }
+    out.push(b')');
 }
 
-fn content_disposition(data: &[u8]) -> String {
-    let Some(raw) = header_value(data, "Content-Disposition") else {
-        return "NIL".to_string();
+/// Append the ENVELOPE of the message whose header block `header` starts
+/// with. Values are unfolded and otherwise as sent: encoded words are the
+/// client's to decode.
+fn push_envelope(out: &mut Vec<u8>, header: &[u8]) {
+    let addresses = |name: &str| {
+        header_bytes(header, name)
+            .map(|value| address_list::parse(&value))
+            .unwrap_or_default()
     };
-    let (disposition, params) = parse_header_params(&raw);
-    format!(
-        "({} {})",
-        nstring(Some(&disposition.to_ascii_uppercase())),
-        imap_param_list(&params)
-    )
+    out.push(b'(');
+    for name in ["Date", "Subject"] {
+        push_nstring(out, header_bytes(header, name).as_deref());
+        out.push(b' ');
+    }
+    let from = addresses("From");
+    push_address_list(out, &from);
+    for name in ["Sender", "Reply-To"] {
+        out.push(b' ');
+        // Absent or empty, they default to From.
+        let own = addresses(name);
+        push_address_list(out, if own.is_empty() { &from } else { &own });
+    }
+    for name in ["To", "Cc", "Bcc"] {
+        out.push(b' ');
+        push_address_list(out, &addresses(name));
+    }
+    for name in ["In-Reply-To", "Message-ID"] {
+        out.push(b' ');
+        push_nstring(out, header_bytes(header, name).as_deref());
+    }
+    out.push(b')');
+}
+
+fn push_params(out: &mut Vec<u8>, params: &[(Vec<u8>, Vec<u8>)]) {
+    if params.is_empty() {
+        out.extend_from_slice(b"NIL");
+        return;
+    }
+    for (index, (name, value)) in params.iter().enumerate() {
+        out.push(if index == 0 { b'(' } else { b' ' });
+        push_string(out, &name.to_ascii_uppercase());
+        out.push(b' ');
+        push_string(out, value);
+    }
+    out.push(b')');
+}
+
+/// Append the extension data all parts end with: disposition, language and
+/// location (RFC 3501 section 7.4.2), each after a space.
+fn push_part_extensions(out: &mut Vec<u8>, header: &[u8]) {
+    out.push(b' ');
+    match header_bytes(header, "Content-Disposition") {
+        Some(raw) => {
+            let disposition = Structured::parse(&raw);
+            out.push(b'(');
+            push_string(out, &disposition.value.to_ascii_uppercase());
+            out.push(b' ');
+            push_params(out, &disposition.params);
+            out.push(b')');
+        }
+        None => out.extend_from_slice(b"NIL"),
+    }
+    out.push(b' ');
+    let languages = header_bytes(header, "Content-Language").unwrap_or_default();
+    let mut languages = languages
+        .split(|byte| *byte == b',')
+        .map(<[u8]>::trim_ascii)
+        .filter(|language| !language.is_empty())
+        .peekable();
+    if languages.peek().is_none() {
+        out.extend_from_slice(b"NIL");
+    } else {
+        for (index, language) in languages.enumerate() {
+            out.push(if index == 0 { b'(' } else { b' ' });
+            push_string(out, language);
+        }
+        out.push(b')');
+    }
+    out.push(b' ');
+    push_nstring(out, header_bytes(header, "Content-Location").as_deref());
 }
 
 fn body_line_count(body: &[u8]) -> usize {
     if body.is_empty() {
         0
     } else {
-        bytecount_newlines(body).max(1)
+        body.iter().filter(|b| **b == b'\n').count().max(1)
     }
-}
-
-fn bytecount_newlines(data: &[u8]) -> usize {
-    data.iter().filter(|b| **b == b'\n').count()
 }
 
 fn parse_body_section(section_name: &str) -> Option<String> {
@@ -800,11 +813,11 @@ fn parse_body_section(section_name: &str) -> Option<String> {
     Some(section_name[start + 1..end].trim().to_ascii_uppercase())
 }
 
-fn extract_mime_section(data: &[u8], literal_name: &str) -> Vec<u8> {
-    let Some(section) = parse_body_section(literal_name) else {
-        return data.to_vec();
-    };
-    extract_section(data, &section).unwrap_or_default()
+/// The octets of a `BODY[...]` item, exactly as stored.
+fn mime_section<'a>(root: &MimeNode<'a>, literal_name: &str) -> &'a [u8] {
+    parse_body_section(literal_name)
+        .and_then(|section| root.section(&section))
+        .unwrap_or_default()
 }
 
 fn decode_quoted_printable(input: &[u8]) -> Option<Vec<u8>> {
@@ -836,12 +849,21 @@ fn decode_quoted_printable(input: &[u8]) -> Option<Vec<u8>> {
     Some(output)
 }
 
-fn decode_transfer_encoding(part: &MimeNode) -> Option<Vec<u8>> {
-    let encoding = header_value(&part.header, "Content-Transfer-Encoding")
+/// The Content-Transfer-Encoding of a part, upper case.
+fn transfer_encoding(part: &MimeNode<'_>) -> String {
+    header_bytes(part.header, "Content-Transfer-Encoding")
+        .map(|raw| {
+            String::from_utf8_lossy(&Structured::parse(&raw).value)
+                .trim()
+                .to_ascii_uppercase()
+        })
+        .filter(|encoding| !encoding.is_empty())
         .unwrap_or_else(|| "7BIT".to_string())
-        .to_ascii_uppercase();
-    match encoding.as_str() {
-        "7BIT" | "8BIT" | "BINARY" => Some(part.body.clone()),
+}
+
+fn decode_transfer_encoding(part: &MimeNode<'_>) -> Option<Vec<u8>> {
+    match transfer_encoding(part).as_str() {
+        "7BIT" | "8BIT" | "BINARY" => Some(part.body.to_vec()),
         "BASE64" => {
             let compact = part
                 .body
@@ -851,14 +873,16 @@ fn decode_transfer_encoding(part: &MimeNode) -> Option<Vec<u8>> {
                 .collect::<Vec<_>>();
             BASE64_ENGINE.decode(compact).ok()
         }
-        "QUOTED-PRINTABLE" => decode_quoted_printable(&part.body),
+        "QUOTED-PRINTABLE" => decode_quoted_printable(part.body),
         _ => None,
     }
 }
 
-fn preview_text_part<'a>(node: &'a MimeNode, wanted_subtype: &str) -> Option<&'a MimeNode> {
-    let (typ, subtype, _) = content_type_parts(&node.header);
-    if typ == "TEXT" && subtype == wanted_subtype {
+fn preview_text_part<'t, 'a>(
+    node: &'t MimeNode<'a>,
+    wanted_subtype: &str,
+) -> Option<&'t MimeNode<'a>> {
+    if node.content.is("TEXT", wanted_subtype) {
         return Some(node);
     }
     node.children
@@ -898,39 +922,35 @@ fn strip_html_markup(input: &str) -> String {
         .replace("&#39;", "'")
 }
 
+/// Drop every `<tag ...>...</tag>`, and the rest of the text after one that
+/// is never closed. One pass: ASCII lower case keeps every offset.
 fn remove_html_block(input: &str, tag: &str) -> String {
+    let lower = input.to_ascii_lowercase();
     let mut output = String::with_capacity(input.len());
-    let mut rest = input;
     let opening = format!("<{tag}");
     let closing = format!("</{tag}>");
-    loop {
-        let lower = rest.to_ascii_lowercase();
-        let Some(start) = lower.find(&opening) else {
-            output.push_str(rest);
-            break;
-        };
-        output.push_str(&rest[..start]);
+    let mut position = 0;
+    while let Some(start) = lower[position..].find(&opening) {
+        let start = position + start;
+        output.push_str(&input[position..start]);
         let Some(end) = lower[start..].find(&closing) else {
-            break;
+            return output;
         };
-        rest = &rest[start + end + closing.len()..];
+        position = start + end + closing.len();
     }
+    output.push_str(&input[position..]);
     output
 }
 
-fn generate_preview(data: &[u8]) -> String {
-    let root = parse_mime_tree(data);
-    let (part, html) = preview_text_part(&root, "PLAIN")
+fn generate_preview(root: &MimeNode<'_>) -> String {
+    let (part, html) = preview_text_part(root, "PLAIN")
         .map(|part| (part, false))
-        .or_else(|| preview_text_part(&root, "HTML").map(|part| (part, true)))
-        .unwrap_or((&root, false));
+        .or_else(|| preview_text_part(root, "HTML").map(|part| (part, true)))
+        .unwrap_or((root, false));
     let decoded = decode_transfer_encoding(part).unwrap_or_default();
-    let text = String::from_utf8_lossy(&decoded);
-    let text = if html {
-        strip_html_markup(&text)
-    } else {
-        text.into_owned()
-    };
+    let charset = part.content.param("charset").map(String::from_utf8_lossy);
+    let text = decode_charset(&decoded, charset.as_deref());
+    let text = if html { strip_html_markup(&text) } else { text };
     text.split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
@@ -939,13 +959,12 @@ fn generate_preview(data: &[u8]) -> String {
         .collect()
 }
 
-fn generate_snippet(data: &[u8]) -> String {
-    generate_preview(data).chars().take(100).collect()
+fn generate_snippet(root: &MimeNode<'_>) -> String {
+    generate_preview(root).chars().take(100).collect()
 }
 
-fn extract_binary_section(data: &[u8], item: &str) -> Option<Vec<u8>> {
+fn extract_binary_section(root: &MimeNode<'_>, item: &str) -> Option<Vec<u8>> {
     let section = parse_body_section(item)?;
-    let root = parse_mime_tree(data);
     let path = if section.is_empty() {
         Vec::new()
     } else {
@@ -954,79 +973,55 @@ fn extract_binary_section(data: &[u8], item: &str) -> Option<Vec<u8>> {
             .map(|segment| segment.parse::<usize>().ok())
             .collect::<Option<Vec<_>>>()?
     };
-    decode_transfer_encoding(locate_mime_part(&root, &path)?)
+    decode_transfer_encoding(locate_mime_part(root, &path)?)
 }
 
-fn bodystructure_response(data: &[u8]) -> String {
-    let (typ, subtype, params) = content_type_parts(data);
-    let body = body_after_header(data);
-    if typ == "MULTIPART" {
-        let boundary = multipart_boundary(&params);
-        let parts = boundary
-            .as_ref()
-            .map(|boundary| split_multipart_parts(body, boundary))
-            .unwrap_or_default();
-        if parts.is_empty() {
-            return format!("(\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" {} 0)", body.len());
+/// Append the `body` of a part (RFC 3501 section 7.4.2): BODYSTRUCTURE when
+/// `extended`, else BODY, which has no extension data. The tree is at most
+/// [`rmail_common::mime_section::MAX_DEPTH`] levels deep.
+fn push_body(out: &mut Vec<u8>, node: &MimeNode<'_>, extended: bool) {
+    out.push(b'(');
+    if !node.children.is_empty() {
+        for child in &node.children {
+            push_body(out, child, extended);
         }
-        let children = parts
-            .iter()
-            .map(|part| bodystructure_response(part))
-            .collect::<Vec<_>>()
-            .join(" ");
-        return format!(
-            "({} \"{}\" {} NIL NIL)",
-            children,
-            subtype,
-            imap_param_list(&params)
-        );
+        out.push(b' ');
+        push_string(out, node.content.subtype.as_bytes());
+        if extended {
+            out.push(b' ');
+            push_params(out, &node.content.params);
+            push_part_extensions(out, node.header);
+        }
+        out.push(b')');
+        return;
     }
-
-    let encoding = header_value(data, "Content-Transfer-Encoding")
-        .unwrap_or_else(|| "7BIT".to_string())
-        .to_ascii_uppercase();
-    let content_id = header_value(data, "Content-ID");
-    let description = header_value(data, "Content-Description");
-    let disposition = content_disposition(data);
-    if typ == "MESSAGE" && subtype == "RFC822" {
-        return format!(
-            "(\"MESSAGE\" \"RFC822\" {} {} {} {} {} {} {} {} NIL {} NIL)",
-            imap_param_list(&params),
-            nstring(content_id.as_deref()),
-            nstring(description.as_deref()),
-            nstring(Some(&encoding)),
-            body.len(),
-            envelope_response(body),
-            bodystructure_response(body),
-            body_line_count(body),
-            disposition
-        );
+    push_string(out, node.content.media.as_bytes());
+    out.push(b' ');
+    push_string(out, node.content.subtype.as_bytes());
+    out.push(b' ');
+    push_params(out, &node.content.params);
+    for name in ["Content-ID", "Content-Description"] {
+        out.push(b' ');
+        push_nstring(out, header_bytes(node.header, name).as_deref());
     }
-    if typ == "TEXT" {
-        format!(
-            "(\"TEXT\" \"{}\" {} {} {} {} {} {} NIL {} NIL)",
-            subtype,
-            imap_param_list(&params),
-            nstring(content_id.as_deref()),
-            nstring(description.as_deref()),
-            nstring(Some(&encoding)),
-            body.len(),
-            body_line_count(body),
-            disposition
-        )
-    } else {
-        format!(
-            "(\"{}\" \"{}\" {} {} {} {} {} NIL {} NIL)",
-            typ,
-            subtype,
-            imap_param_list(&params),
-            nstring(content_id.as_deref()),
-            nstring(description.as_deref()),
-            nstring(Some(&encoding)),
-            body.len(),
-            disposition
-        )
+    out.push(b' ');
+    push_string(out, transfer_encoding(node).as_bytes());
+    out.extend_from_slice(format!(" {}", node.body.len()).as_bytes());
+    if let Some(message) = &node.embedded {
+        out.push(b' ');
+        push_envelope(out, message.header);
+        out.push(b' ');
+        push_body(out, message, extended);
     }
+    if node.embedded.is_some() || node.content.media == "TEXT" {
+        out.extend_from_slice(format!(" {}", body_line_count(node.body)).as_bytes());
+    }
+    if extended {
+        out.push(b' ');
+        push_nstring(out, header_bytes(node.header, "Content-MD5").as_deref());
+        push_part_extensions(out, node.header);
+    }
+    out.push(b')');
 }
 
 /// The start of a FETCH response up to its opening parenthesis: `* seq
@@ -1104,9 +1099,11 @@ pub(crate) async fn write_fetch_response(
         .filter(|item| item.starts_with("BINARY.SIZE["))
         .collect::<Vec<_>>();
     let include_envelope = requested.iter().any(|i| i == "ENVELOPE");
-    let include_bodystructure = requested
-        .iter()
-        .any(|i| i == "BODYSTRUCTURE" || i == "BODY");
+    // BODY without a section is the structure without its extension data.
+    let structure_items = ["BODY", "BODYSTRUCTURE"]
+        .into_iter()
+        .filter(|name| requested.iter().any(|item| item == name))
+        .collect::<Vec<_>>();
     let has_whole_message_literal = literal_items
         .iter()
         .any(|item| is_whole_message_literal(item));
@@ -1119,15 +1116,11 @@ pub(crate) async fn write_fetch_response(
         || literal_items
             .iter()
             .any(|item| is_top_level_text_literal(item) || is_header_only_literal(item));
-    let need_data = include_size
-        || !literal_items.is_empty()
-        || !binary_size_items.is_empty()
-        || include_envelope
-        || include_bodystructure;
+    let needs_tree =
+        has_parsed_literal || !binary_size_items.is_empty() || !structure_items.is_empty();
     let internal_date =
         include_internaldate.then(|| format_internal_date(internal_date.0, internal_date.1));
     let metadata_len = if include_size
-        || include_bodystructure
         || has_whole_message_literal
         || literal_items
             .iter()
@@ -1143,27 +1136,22 @@ pub(crate) async fn write_fetch_response(
     } else {
         None
     };
-    let data = if has_parsed_literal || !binary_size_items.is_empty() || include_bodystructure {
-        Some(
-            tokio::task::spawn_blocking({
-                let path = path.clone();
-                move || std::fs::read(path)
-            })
-            .await??,
-        )
+    let data = if needs_tree {
+        tokio::task::spawn_blocking({
+            let path = path.clone();
+            move || std::fs::read(path)
+        })
+        .await??
     } else if needs_header_data {
-        Some(
-            tokio::task::spawn_blocking({
-                let path = path.clone();
-                move || read_message_header(&path)
-            })
-            .await??,
-        )
-    } else if need_data {
-        Some(Vec::new())
+        tokio::task::spawn_blocking({
+            let path = path.clone();
+            move || read_message_header(&path)
+        })
+        .await??
     } else {
-        None
+        Vec::new()
     };
+    let tree = parse_mime_tree(if needs_tree { &data } else { &[] });
 
     let mut attrs: Vec<String> = Vec::new();
     if include_flags {
@@ -1176,10 +1164,7 @@ pub(crate) async fn write_fetch_response(
         attrs.push(format!("MODSEQ ({})", modseq));
     }
     if include_size {
-        let len = metadata_len
-            .or_else(|| data.as_ref().map(|d| d.len()))
-            .unwrap_or(0);
-        attrs.push(format!("RFC822.SIZE {}", len));
+        attrs.push(format!("RFC822.SIZE {}", metadata_len.unwrap_or(0)));
     }
     if include_internaldate {
         attrs.push(format!(
@@ -1204,40 +1189,40 @@ pub(crate) async fn write_fetch_response(
         }
     }
     for item in binary_size_items {
-        match extract_binary_section(data.as_deref().unwrap_or_default(), item) {
+        match extract_binary_section(&tree, item) {
             Some(decoded) => attrs.push(format!("{} {}", item, decoded.len())),
             None => attrs.push(format!("{} NIL", item)),
         }
     }
+    // Header text goes out as it is stored, so these are bytes.
+    let mut attrs = attrs
+        .into_iter()
+        .map(String::into_bytes)
+        .collect::<Vec<_>>();
     if include_envelope {
-        attrs.push(format!(
-            "ENVELOPE {}",
-            envelope_response(data.as_deref().unwrap_or_default())
-        ));
+        let mut attr = b"ENVELOPE ".to_vec();
+        push_envelope(&mut attr, &data);
+        attrs.push(attr);
     }
-    if include_bodystructure {
-        attrs.push(format!(
-            "BODYSTRUCTURE {}",
-            bodystructure_response(data.as_deref().unwrap_or_default())
-        ));
+    for name in structure_items {
+        let mut attr = format!("{name} ").into_bytes();
+        push_body(&mut attr, &tree, name == "BODYSTRUCTURE");
+        attrs.push(attr);
     }
 
     let w = reader.get_mut();
-    let mut prefix = fetch_response_prefix(seq, uid, uidonly);
+    let mut prefix = fetch_response_prefix(seq, uid, uidonly).into_bytes();
+    prefix.extend(attrs.join(&b' '));
     if literal_items.is_empty() {
-        prefix.push_str(&attrs.join(" "));
-        prefix.push_str(")\r\n");
-        w.write_all(prefix.as_bytes()).await?;
+        prefix.extend_from_slice(b")\r\n");
+        w.write_all(&prefix).await?;
         w.flush().await?;
         return Ok(());
     }
-
     if !attrs.is_empty() {
-        prefix.push_str(&attrs.join(" "));
-        prefix.push(' ');
+        prefix.push(b' ');
     }
-    let data = data.unwrap_or_default();
-    w.write_all(prefix.as_bytes()).await?;
+    w.write_all(&prefix).await?;
     for (index, item) in literal_items.iter().enumerate() {
         if index != 0 {
             w.write_all(b" ").await?;
@@ -1259,7 +1244,7 @@ pub(crate) async fn write_fetch_response(
         };
         let partial = partial_fetch_range(fetch_inner_spec(item));
         if item.starts_with("SNIPPET") {
-            let snippet = generate_snippet(&data);
+            let snippet = generate_snippet(&tree);
             w.write_all(format!("SNIPPET (FUZZY {{{}}}\r\n", snippet.len()).as_bytes())
                 .await?;
             w.write_all(snippet.as_bytes()).await?;
@@ -1282,7 +1267,7 @@ pub(crate) async fn write_fetch_response(
         }
         if is_top_level_text_literal(item) {
             let file_len = metadata_len.unwrap_or(0);
-            let body_offset = header_body_offset(&data).min(file_len);
+            let body_offset = split_header_body(&data).0.len().min(file_len);
             let body_len = file_len.saturating_sub(body_offset);
             let (relative_offset, literal_len) = match partial {
                 Some((offset, count)) if offset < body_len => {
@@ -1303,29 +1288,23 @@ pub(crate) async fn write_fetch_response(
             continue;
         }
         let literal = if item.starts_with("PREVIEW") {
-            Some(generate_preview(&data).into_bytes())
+            Some(generate_preview(&tree).into_bytes())
         } else if item.starts_with("BINARY[") || item.starts_with("BINARY.PEEK[") {
-            extract_binary_section(&data, item)
-                .map(|decoded| apply_partial_range(&decoded, partial))
+            extract_binary_section(&tree, item)
+                .map(|decoded| apply_partial_range(&decoded, partial).to_vec())
         } else if *item == "RFC822.HEADER" {
             Some(extract_header_literal(&data, None))
-        } else if *item == "RFC822.TEXT" {
-            Some(body_after_header(&data).to_vec())
-        } else if *item == "RFC822" {
-            Some(data.clone())
         } else if item.starts_with("BODY[HEADER") || item.starts_with("BODY.PEEK[HEADER") {
             let fields = requested_header_fields(item);
-            Some(extract_header_literal(
+            let header = extract_header_literal(
                 &data,
                 fields
                     .as_ref()
                     .map(|(fields, exclude)| (fields.as_slice(), *exclude)),
-            ))
+            );
+            Some(apply_partial_range(&header, partial).to_vec())
         } else {
-            Some(apply_partial_range(
-                &extract_mime_section(&data, &response_name),
-                partial,
-            ))
+            Some(apply_partial_range(mime_section(&tree, &response_name), partial).to_vec())
         };
         let Some(literal) = literal else {
             w.write_all(format!("{} NIL", response_name).as_bytes())
@@ -1352,12 +1331,35 @@ pub(crate) async fn write_fetch_response(
 #[cfg(test)]
 mod tests {
     use super::{
-        FETCH_STREAM_CHUNK_BYTES, bodystructure_response, extract_binary_section,
-        extract_mime_section, generate_preview, generate_snippet, header_body_offset,
-        is_header_only_literal, is_top_level_text_literal, is_whole_message_literal,
-        stream_file_range, write_fetch_response,
+        FETCH_STREAM_CHUNK_BYTES, extract_header_literal, is_header_only_literal,
+        is_top_level_text_literal, is_whole_message_literal, parse_mime_tree, push_body,
+        push_envelope, read_message_header, stream_file_range, write_fetch_response,
     };
     use tokio::io::{AsyncReadExt, BufReader};
+
+    fn extract_mime_section(data: &[u8], item: &str) -> Vec<u8> {
+        super::mime_section(&parse_mime_tree(data), item).to_vec()
+    }
+
+    fn extract_binary_section(data: &[u8], item: &str) -> Option<Vec<u8>> {
+        super::extract_binary_section(&parse_mime_tree(data), item)
+    }
+
+    fn generate_preview(data: &[u8]) -> String {
+        super::generate_preview(&parse_mime_tree(data))
+    }
+
+    fn structure(data: &[u8], extended: bool) -> String {
+        let mut out = Vec::new();
+        push_body(&mut out, &parse_mime_tree(data), extended);
+        String::from_utf8(out).unwrap()
+    }
+
+    fn envelope(data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        push_envelope(&mut out, data);
+        out
+    }
 
     const EMBEDDED_MESSAGE: &[u8] = b"From: outer@example.test\r\n\
 Content-Type: multipart/mixed; boundary=outer\r\n\r\n\
@@ -1385,17 +1387,17 @@ Content-Type: multipart/alternative; boundary=inner\r\n\r\n\
 
         assert_eq!(
             extract_mime_section(EMBEDDED_MESSAGE, "BODY[2.1]"),
-            b"inner plain\r\n"
+            b"inner plain"
         );
         assert_eq!(
             extract_mime_section(EMBEDDED_MESSAGE, "BODY[2.2]"),
-            b"<p>inner html</p>\r\n"
+            b"<p>inner html</p>"
         );
     }
 
     #[test]
     fn message_rfc822_bodystructure_contains_envelope_child_and_line_count() {
-        let structure = bodystructure_response(EMBEDDED_MESSAGE);
+        let structure = structure(EMBEDDED_MESSAGE, true);
         assert!(structure.contains("\"MESSAGE\" \"RFC822\""));
         assert!(structure.contains("\"forwarded\""));
         assert!(structure.contains("\"ALTERNATIVE\""));
@@ -1418,7 +1420,7 @@ Content-Type: multipart/alternative; boundary=inner\r\n\r\n\
         );
         assert_eq!(
             extract_binary_section(message, "BINARY[2]"),
-            Some(b"line one\nsoftbreak\r\n".to_vec())
+            Some(b"line one\nsoftbreak".to_vec())
         );
         assert_eq!(extract_binary_section(message, "BINARY[3]"), None);
         assert_eq!(extract_binary_section(message, "BINARY[0]"), None);
@@ -1438,9 +1440,6 @@ Content-Type: multipart/alternative; boundary=inner\r\n\r\n\
         assert!(!is_top_level_text_literal("BODY[1.TEXT]"));
         assert!(is_header_only_literal("RFC822.HEADER"));
         assert!(is_header_only_literal("BODY[HEADER.FIELDS (FROM)]"));
-        assert_eq!(header_body_offset(b"Subject: x\r\n\r\n"), 14);
-        assert_eq!(header_body_offset(b"Subject: x\n\n"), 12);
-        assert_eq!(header_body_offset(b"malformed without separator"), 0);
     }
 
     #[test]
@@ -1455,6 +1454,138 @@ Content-Type: multipart/alternative; boundary=inner\r\n\r\n\
     }
 
     #[test]
+    fn envelopes_hold_whole_values_and_split_addresses_outside_quotes() {
+        assert_eq!(
+            String::from_utf8(envelope(
+                b"Date: Tue, 1 Dec 2026 10:00:00 +0000\r\n\
+Subject: a subject that is\r\n folded \"twice\"\r\n\tand quoted\r\n\
+From: \"Doe, John\" <john@example.org>\r\n\
+Sender:\r\n\
+To: Team: a@x.test, \"B \\\"Bee\\\"\" <b@x.test>;,\r\n =?utf-8?Q?J=C3=B8rgen?= <j@x.test>\r\n\
+Cc: undisclosed-recipients:;\r\n\
+Message-ID:\r\n <id@example.org>\r\n\r\nSubject: body\r\n"
+            ))
+            .unwrap(),
+            "(\"Tue, 1 Dec 2026 10:00:00 +0000\" \
+             \"a subject that is folded \\\"twice\\\"\tand quoted\" \
+             ((\"Doe, John\" NIL \"john\" \"example.org\")) \
+             ((\"Doe, John\" NIL \"john\" \"example.org\")) \
+             ((\"Doe, John\" NIL \"john\" \"example.org\")) \
+             ((NIL NIL \"Team\" NIL)(NIL NIL \"a\" \"x.test\")\
+             (\"B \\\"Bee\\\"\" NIL \"b\" \"x.test\")(NIL NIL NIL NIL)\
+             (\"=?utf-8?Q?J=C3=B8rgen?=\" NIL \"j\" \"x.test\")) \
+             ((NIL NIL \"undisclosed-recipients\" NIL)(NIL NIL NIL NIL)) \
+             NIL NIL \"<id@example.org>\")"
+        );
+        assert_eq!(
+            envelope(b"\r\nno header"),
+            b"(NIL NIL NIL NIL NIL NIL NIL NIL NIL NIL)"
+        );
+    }
+
+    #[test]
+    fn header_text_a_quoted_string_cannot_hold_is_a_literal() {
+        let envelope = envelope(b"Subject: caf\xe9\x00!\r\nFrom: J\xf8 <j@x.test>\r\n\r\n");
+        assert!(
+            envelope.starts_with(b"(NIL {5}\r\ncaf\xe9! ((\x7b2}\r\nJ\xf8 NIL \"j\" \"x.test\"))"),
+            "{:?}",
+            String::from_utf8_lossy(&envelope)
+        );
+    }
+
+    #[test]
+    fn folded_and_commented_content_types_describe_the_real_structure() {
+        let message = b"Content-Type: multipart/alternative;\r\n boundary=\"b 1\"\r\n\r\n\
+preamble\r\n--b 1\r\nContent-Type: Text/Plain (a comment);\r\n\tcharset=iso-8859-1;\r\n name=\"a;\\\"b\\\".txt\"\r\n\
+Content-Transfer-Encoding: 8bit\r\nContent-Language: da, en\r\nContent-Location: x/y\r\n\r\nk\xf8d\r\n\
+--b 1\r\n\r\nno header\r\n--b 1--\r\nepilogue";
+        assert_eq!(
+            structure(message, false),
+            "((\"TEXT\" \"PLAIN\" (\"CHARSET\" \"iso-8859-1\" \"NAME\" \"a;\\\"b\\\".txt\") \
+             NIL NIL \"8BIT\" 3 1)(\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 9 1) \"ALTERNATIVE\")"
+        );
+        assert_eq!(
+            structure(message, true),
+            "((\"TEXT\" \"PLAIN\" (\"CHARSET\" \"iso-8859-1\" \"NAME\" \"a;\\\"b\\\".txt\") \
+             NIL NIL \"8BIT\" 3 1 NIL NIL (\"da\" \"en\") \"x/y\")\
+             (\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 9 1 NIL NIL NIL NIL) \
+             \"ALTERNATIVE\" (\"BOUNDARY\" \"b 1\") NIL NIL NIL)"
+        );
+        assert_eq!(extract_mime_section(message, "BODY[1]"), b"k\xf8d");
+        assert_eq!(generate_preview(message), "k\u{f8}d");
+    }
+
+    #[test]
+    fn structures_of_deeply_nested_mail_end_in_a_leaf() {
+        let mut message = b"Content-Type: message/rfc822\r\n\r\n".repeat(20_000);
+        message.extend_from_slice(b"Subject: innermost\r\n\r\nbody\r\n");
+        // The stack a server task has.
+        std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || {
+                let structure = structure(&message, true);
+                assert!(structure.contains("\"APPLICATION\" \"OCTET-STREAM\""));
+                assert_eq!(
+                    structure.matches('(').count(),
+                    structure.matches(')').count()
+                );
+                assert!(structure.len() < 10_000);
+                generate_preview(&message);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn requested_header_fields_are_returned_byte_for_byte() {
+        let message =
+            b"Subject: a\xff\r\n folded\r\nnot a field\r\nX-One: 1\r\nsubject: b\r\n\r\nbody";
+        let fields = ["SUBJECT".to_string()];
+        assert_eq!(
+            extract_header_literal(message, Some((&fields, false))),
+            b"Subject: a\xff\r\n folded\r\nsubject: b\r\n\r\n"
+        );
+        assert_eq!(
+            extract_header_literal(message, Some((&fields, true))),
+            b"X-One: 1\r\n\r\n"
+        );
+        assert_eq!(
+            extract_header_literal(b"Subject: x\nTo: y\n\nbody", Some((&fields, false))),
+            b"Subject: x\n\r\n"
+        );
+        assert_eq!(
+            extract_header_literal(b"Subject: x\n\nbody\r\n\r\nmore", None),
+            b"Subject: x\n\n"
+        );
+    }
+
+    #[test]
+    fn long_headers_are_read_to_their_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("message.eml");
+        // The empty line falls on every offset around a read boundary.
+        for padding in 300_000..300_004 {
+            let header = format!("X: {}\r\nSubject: late\r\n\r\n", "x".repeat(padding));
+            std::fs::write(&path, format!("{header}body\n\nmore")).unwrap();
+            assert_eq!(read_message_header(&path).unwrap(), header.as_bytes());
+        }
+    }
+
+    #[test]
+    fn stripping_html_takes_linear_time() {
+        let blocks = "<style></style>".repeat(200_000);
+        let message = format!("Content-Type: text/html\r\n\r\n{blocks}<p>shown</p>");
+        let started = std::time::Instant::now();
+        assert_eq!(generate_preview(message.as_bytes()), "shown");
+        assert!(started.elapsed().as_secs() < 20, "{:?}", started.elapsed());
+        assert_eq!(
+            generate_preview(b"Content-Type: text/html\r\n\r\na<STYLE>x</Style>b<script>c"),
+            "ab"
+        );
+    }
+
+    #[test]
     fn preview_strips_html_when_plain_text_is_unavailable() {
         let message = b"Content-Type: text/html\r\n\r\n<head><style>secret css</style></head><p>Hello &amp; <strong>world</strong></p><script>secret script</script>";
         assert_eq!(generate_preview(message), "Hello & world");
@@ -1463,7 +1594,7 @@ Content-Type: multipart/alternative; boundary=inner\r\n\r\n\
     #[test]
     fn legacy_fuzzy_snippet_uses_the_draft_character_limit() {
         let message = format!("Content-Type: text/plain\r\n\r\n{}", "å".repeat(150));
-        let snippet = generate_snippet(message.as_bytes());
+        let snippet = super::generate_snippet(&parse_mime_tree(message.as_bytes()));
         assert_eq!(snippet.chars().count(), 100);
         assert!(std::str::from_utf8(snippet.as_bytes()).is_ok());
     }

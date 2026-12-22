@@ -18,6 +18,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use unicode_normalization::UnicodeNormalization;
 
+use crate::mime_section;
 use crate::sqlite_pool::{self, SqliteConnection};
 
 pub const MIN_NEEDLE_CHARS: usize = 3;
@@ -27,6 +28,10 @@ const MAX_BODY_BYTES: usize = 256 * 1024;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_DECODED_BYTES: usize = 256 * 1024;
 const INDEX_BATCH: usize = 100;
+/// What the stored text means. Raise it when [`extract`] changes: an index
+/// written by another version is emptied and fills again as it is used.
+/// Version 1 added decoded headers and split off the body like FETCH does.
+const INDEX_VERSION: i64 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Field {
@@ -121,6 +126,7 @@ impl SearchIndex {
             );
             ",
         )?;
+        discard_other_versions(&conn)?;
         Ok(Self { conn })
     }
 
@@ -270,25 +276,31 @@ impl SearchIndex {
     }
 }
 
+/// Empty an index whose text was extracted by another version of the server.
+fn discard_other_versions(conn: &rusqlite::Connection) -> Result<()> {
+    let version = |conn: &rusqlite::Connection| {
+        conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
+    };
+    if version(conn)? == INDEX_VERSION {
+        return Ok(());
+    }
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    // Another process may have done it while this one waited.
+    if version(&tx)? != INDEX_VERSION {
+        tx.execute_batch(&format!(
+            "DELETE FROM msgtext; DELETE FROM docs; PRAGMA user_version = {INDEX_VERSION};"
+        ))?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 struct Extracted {
     hdr: String,
     body: String,
     dec: String,
     /// Nothing was cut off, so every field is authoritative.
     complete: bool,
-}
-
-/// Where the scan (`mailbox::body_after_header`) puts the body: after the
-/// first CRLF CRLF, else after the first LF LF, else the whole message.
-/// Returns `(end of headers, start of body)`.
-fn header_end(raw: &[u8]) -> (usize, usize) {
-    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-        return (pos, pos + 4);
-    }
-    if let Some(pos) = raw.windows(2).position(|w| w == b"\n\n") {
-        return (pos, pos + 2);
-    }
-    (raw.len(), 0)
 }
 
 fn capped(bytes: &[u8], max: usize, complete: &mut bool) -> String {
@@ -301,10 +313,16 @@ fn capped(bytes: &[u8], max: usize, complete: &mut bool) -> String {
 }
 
 fn extract(raw: &[u8]) -> Extracted {
-    let (head_end, body_start) = header_end(raw);
+    let (header, body) = mime_section::split_header_body(raw);
     let mut complete = true;
-    let hdr = fold_imap(&capped(&raw[..head_end], MAX_HEADER_BYTES, &mut complete));
-    let body = fold_imap(&capped(&raw[body_start..], MAX_BODY_BYTES, &mut complete));
+    // As written, and as people read it: SEARCH TEXT accepts either.
+    let mut hdr = capped(header, MAX_HEADER_BYTES, &mut complete);
+    if complete {
+        hdr.push('\n');
+        hdr.push_str(&mime_section::decoded_header_lines(header));
+    }
+    let hdr = fold_imap(&hdr);
+    let body = fold_imap(&capped(body, MAX_BODY_BYTES, &mut complete));
     let parsed = crate::mime::parse_message(raw);
     let decoded = format!(
         "{} {} {} {} {}",
@@ -500,6 +518,46 @@ b"
     }
 
     #[test]
+    fn an_index_of_another_version_is_rebuilt() {
+        let (td, _) = account();
+        let messages = vec![(
+            1,
+            write(
+                td.path(),
+                "a",
+                b"Subject: the annual\r\n report\r\n\r\nbody\r\n",
+            ),
+        )];
+        let text = |index: &SearchIndex| {
+            index
+                .query("INBOX", 1, Field::Text, "annual report")
+                .unwrap()
+                .unwrap()
+                .lookup(1)
+        };
+        {
+            let index = open(&td);
+            index.sync("INBOX", 1, &messages, 10).unwrap();
+            assert_eq!(text(&index), Some(true));
+            // As the first version left it: raw headers only, no version.
+            index
+                .conn
+                .execute_batch(
+                    "UPDATE msgtext SET hdr = 'subject: the annual' || char(13, 10) || ' report';
+                     PRAGMA user_version = 0;",
+                )
+                .unwrap();
+            assert_eq!(text(&index), Some(false));
+        }
+        let index = open(&td);
+        assert_eq!(text(&index), None, "the scan answers until it is indexed");
+        index.sync("INBOX", 1, &messages, 10).unwrap();
+        assert_eq!(text(&index), Some(true));
+        // Opening it again keeps what is there.
+        assert_eq!(text(&open(&td)), Some(true));
+    }
+
+    #[test]
     fn removing_the_index_resets_it() {
         let (td, _) = account();
         {
@@ -516,9 +574,15 @@ b"
     /// The scans this index replaces, for comparison.
     fn scan(raw: &[u8], field: Field, needle: &str) -> bool {
         match field {
-            Field::Body => fold_imap(&String::from_utf8_lossy(&raw[header_end_for_scan(raw)..]))
-                .contains(&fold_imap(needle)),
-            Field::Text => fold_imap(&String::from_utf8_lossy(raw)).contains(&fold_imap(needle)),
+            Field::Body => fold_imap(&String::from_utf8_lossy(
+                mime_section::split_header_body(raw).1,
+            ))
+            .contains(&fold_imap(needle)),
+            Field::Text => {
+                let needle = fold_imap(needle);
+                fold_imap(&String::from_utf8_lossy(raw)).contains(&needle)
+                    || fold_imap(&mime_section::decoded_header_lines(raw)).contains(&needle)
+            }
             Field::Decoded => {
                 let p = crate::mime::parse_message(raw);
                 format!("{} {} {} {} {}", p.from, p.to, p.cc, p.subject, p.text_body)
@@ -526,19 +590,6 @@ b"
                     .contains(&needle.to_lowercase())
             }
         }
-    }
-
-    /// `mailbox::body_after_header` as implemented in the IMAP daemon.
-    fn header_end_for_scan(data: &[u8]) -> usize {
-        data.windows(4)
-            .position(|w| w == b"\r\n\r\n")
-            .map(|pos| pos + 4)
-            .or_else(|| {
-                data.windows(2)
-                    .position(|w| w == b"\n\n")
-                    .map(|pos| pos + 2)
-            })
-            .unwrap_or(0)
     }
 
     #[test]
@@ -590,6 +641,11 @@ b"
                 "invalid utf8",
                 b"Subject: bin\r\n\r\nbad \xff\xfe bytes here\r\n".to_vec(),
             ),
+            (
+                "folded and encoded header",
+                b"Subject: the annual\r\n report =?utf-8?Q?caf=C3=A9?=\r\n\r\nx\r\n".to_vec(),
+            ),
+            ("no header", b"\r\nbody without header\r\n\r\nmore".to_vec()),
             ("empty", Vec::new()),
         ];
         let needles = [
@@ -624,6 +680,8 @@ b"
             "menu and",
             "alice@",
             "bob@",
+            "annual report",
+            "report cafe",
             "nomatchatall",
         ];
         let (td, _) = account();
