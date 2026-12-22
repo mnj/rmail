@@ -8,6 +8,8 @@
 //! section is exactly what was stored, whatever its charset. Mail is hostile
 //! input, so nesting ([`MAX_DEPTH`]) and the number of parts ([`MAX_PARTS`])
 //! are bounded, and what lies beyond stays inside the part that holds it.
+//! How much of a header is interpreted ([`MAX_PARSED_HEADER`],
+//! [`MAX_PARAMS`]) is bounded too; the excess is ignored.
 
 use memchr::{memchr_iter, memmem};
 
@@ -16,6 +18,16 @@ use memchr::{memchr_iter, memmem};
 pub const MAX_DEPTH: usize = 20;
 /// Parts of one message that are told apart; the last holds the remainder.
 pub const MAX_PARTS: usize = 10_000;
+/// Bytes of a header, or of one field, that are interpreted. Sections hold
+/// all of it all the same.
+pub const MAX_PARSED_HEADER: usize = 256 * 1024;
+/// Parameters of one structured value that are kept.
+pub const MAX_PARAMS: usize = 100;
+/// Content-Type parameters kept for all parts of a message together: the
+/// tree holds them, and each takes many times the memory of its text.
+const MAX_TREE_PARAMS: usize = 50_000;
+/// The longest type or subtype name (RFC 6838 section 4.2).
+const MAX_TYPE_NAME: usize = 127;
 
 // ---------------------------------------------------------------------------
 // Header fields
@@ -141,12 +153,22 @@ fn unfold_with(value: &[u8], collapse: bool) -> Vec<u8> {
     out
 }
 
+/// As much of `data`, a header or a field value, as is interpreted: all of
+/// it, or the whole lines within [`MAX_PARSED_HEADER`].
+pub fn parsed_header(data: &[u8]) -> &[u8] {
+    if data.len() <= MAX_PARSED_HEADER {
+        return data;
+    }
+    let data = &data[..MAX_PARSED_HEADER];
+    &data[..memchr::memrchr(b'\n', data).map_or(data.len(), |index| index + 1)]
+}
+
 /// The unfolded value of the first field called `name` in the header block
-/// `data` starts with, byte for byte.
+/// `data` starts with, byte for byte up to [`MAX_PARSED_HEADER`].
 pub fn header_bytes(data: &[u8], name: &str) -> Option<Vec<u8>> {
     header_fields(data)
         .find(|field| field.is(name))
-        .map(|field| unfold(field.value))
+        .map(|field| unfold(parsed_header(field.value)))
 }
 
 /// [`header_bytes`] as text. Quotes, comments and encoded words are kept.
@@ -203,8 +225,12 @@ pub struct Structured {
 }
 
 impl Structured {
-    /// Parse an unfolded value.
+    /// Parse an unfolded value, with at most [`MAX_PARAMS`] parameters.
     pub fn parse(input: &[u8]) -> Self {
+        Self::parse_up_to(input, MAX_PARAMS)
+    }
+
+    fn parse_up_to(input: &[u8], max_params: usize) -> Self {
         let mut value = Vec::new();
         let mut position = 0;
         while let Some(&byte) = input.get(position) {
@@ -221,7 +247,7 @@ impl Structured {
             }
         }
         let mut params = Vec::new();
-        while position < input.len() {
+        while position < input.len() && params.len() < max_params {
             // At the semicolon before a parameter.
             position = skip_space(input, position + 1);
             let start = position;
@@ -360,11 +386,12 @@ impl ContentType {
 
     /// The type in a part header. A missing or malformed one is `default`
     /// (RFC 2045 section 5.2).
-    fn of(header: &[u8], default: (&str, &str)) -> Self {
+    fn of(header: &[u8], default: (&str, &str), budget: &mut Budget) -> Self {
         let Some(raw) = header_bytes(header, "Content-Type") else {
             return Self::plain(default.0, default.1);
         };
-        let parsed = Structured::parse(&raw);
+        let parsed = Structured::parse_up_to(&raw, MAX_PARAMS.min(budget.params));
+        budget.params -= parsed.params.len();
         let token = |bytes: &[u8]| {
             let bytes = bytes.trim_ascii();
             let end = bytes
@@ -372,7 +399,7 @@ impl ContentType {
                 .position(u8::is_ascii_whitespace)
                 .unwrap_or(bytes.len());
             let bytes = &bytes[..end];
-            (!bytes.is_empty()
+            ((1..=MAX_TYPE_NAME).contains(&bytes.len())
                 && bytes
                     .iter()
                     .all(|byte| byte.is_ascii_graphic() && !matches!(byte, b'"' | b'\\' | b'/')))
@@ -433,9 +460,18 @@ pub struct MimeNode<'a> {
     pub embedded: Option<Box<MimeNode<'a>>>,
 }
 
+/// What the rest of a message may still add to the tree.
+struct Budget {
+    parts: usize,
+    params: usize,
+}
+
 /// Take a message apart.
 pub fn parse_mime_tree(data: &[u8]) -> MimeNode<'_> {
-    let mut budget = MAX_PARTS;
+    let mut budget = Budget {
+        parts: MAX_PARTS,
+        params: MAX_TREE_PARAMS,
+    };
     parse_node(data, ("TEXT", "PLAIN"), 0, &mut budget)
 }
 
@@ -443,13 +479,13 @@ fn parse_node<'a>(
     data: &'a [u8],
     default: (&str, &str),
     depth: usize,
-    budget: &mut usize,
+    budget: &mut Budget,
 ) -> MimeNode<'a> {
     let (header, body) = split_header_body(data);
     let mut node = MimeNode {
         header,
         body,
-        content: ContentType::of(header, default),
+        content: ContentType::of(header, default, budget),
         children: Vec::new(),
         embedded: None,
     };
@@ -457,8 +493,8 @@ fn parse_node<'a>(
         if depth < MAX_DEPTH
             && let Some(boundary) = node.content.boundary(header)
         {
-            let parts = split_multipart_parts(body, &boundary, *budget);
-            *budget -= parts.len();
+            let parts = split_multipart_parts(body, &boundary, budget.parts);
+            budget.parts -= parts.len();
             let default = if node.content.subtype == "DIGEST" {
                 ("MESSAGE", "RFC822")
             } else {
@@ -655,6 +691,61 @@ mod tests {
                 assert_eq!(found, end, "{data:?} at {split}");
             }
         }
+    }
+
+    #[test]
+    fn only_so_much_of_a_header_is_interpreted() {
+        let fold = "\r\n ".to_string() + &"x".repeat(997);
+        let header = format!("Subject:{}\r\nX: y\r\n\r\n", fold.repeat(1_000));
+        let subject = header_bytes(header.as_bytes(), "Subject").unwrap();
+        assert!(subject.len() <= MAX_PARSED_HEADER);
+        // It ends with a whole line, and later fields are still found.
+        assert_eq!(subject.len() % 998, 997);
+        assert_eq!(header_bytes(header.as_bytes(), "X").unwrap(), b"y");
+        assert_eq!(
+            section(header.as_bytes(), "HEADER").unwrap(),
+            header.as_bytes()
+        );
+        assert_eq!(parsed_header(b"Subject: x"), b"Subject: x");
+        let line = vec![b'x'; MAX_PARSED_HEADER + 1];
+        assert_eq!(parsed_header(&line).len(), MAX_PARSED_HEADER);
+    }
+
+    #[test]
+    fn parameters_are_limited_per_value_and_per_message() {
+        let params = |count: usize| "; a=b".repeat(count);
+        let parsed = Structured::parse(format!("x/y{}", params(MAX_PARAMS + 1)).as_bytes());
+        assert_eq!(parsed.value, b"x/y");
+        assert_eq!(parsed.params.len(), MAX_PARAMS);
+
+        let part = format!(
+            "--b\r\nContent-Type: image/png{}\r\n\r\nx\r\n",
+            params(MAX_PARAMS + 1)
+        );
+        let message = format!(
+            "Content-Type: multipart/mixed; boundary=b\r\n\r\n{}--b--\r\n",
+            part.repeat(1_000)
+        );
+        let tree = parse_mime_tree(message.as_bytes());
+        assert_eq!(tree.children.len(), 1_000);
+        assert!(
+            tree.children
+                .iter()
+                .all(|part| part.content.is("IMAGE", "PNG"))
+        );
+        let kept: usize = tree
+            .children
+            .iter()
+            .map(|part| part.content.params.len())
+            .sum();
+        assert_eq!(kept, MAX_TREE_PARAMS - 1);
+        assert_eq!(tree.children[0].content.params.len(), MAX_PARAMS);
+
+        let long = format!(
+            "Content-Type: text/{}\r\n\r\n",
+            "x".repeat(MAX_TYPE_NAME + 1)
+        );
+        assert!(parse_mime_tree(long.as_bytes()).content.is("TEXT", "PLAIN"));
     }
 
     #[test]
