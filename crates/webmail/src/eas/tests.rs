@@ -1763,8 +1763,23 @@ async fn sending_phone(
     let (service, received) = crate::jmap::tests::fake_submission(mail_root.clone()).await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let base = phone(td);
-    let state = std::sync::Arc::new(crate::api::AppState {
+    let state = submitting_to(&phone(td), address);
+    tokio::spawn(async move {
+        while let Ok((mut device, _)) = listener.accept().await {
+            meanwhile(&mail_root);
+            let mut service = tokio::net::TcpStream::connect(service).await.unwrap();
+            let _ = tokio::io::copy_bidirectional(&mut device, &mut service).await;
+        }
+    });
+    (state, received)
+}
+
+/// The same server with its submission service at `address`.
+fn submitting_to(
+    base: &crate::api::AppState,
+    address: std::net::SocketAddr,
+) -> std::sync::Arc<crate::api::AppState> {
+    std::sync::Arc::new(crate::api::AppState {
         mail_root: base.mail_root.clone(),
         db_path: base.db_path.clone(),
         static_dir: base.static_dir.clone(),
@@ -1777,19 +1792,13 @@ async fn sending_phone(
         jmap_logins: Default::default(),
         shutdown: None,
         assist_limiter: Default::default(),
-    });
-    tokio::spawn(async move {
-        while let Ok((mut device, _)) = listener.accept().await {
-            meanwhile(&mail_root);
-            let mut service = tokio::net::TcpStream::connect(service).await.unwrap();
-            let _ = tokio::io::copy_bidirectional(&mut device, &mut service).await;
-        }
-    });
-    (state, received)
+    })
 }
 
+/// A message of the device's, under a ClientId of its own.
 fn compose(command: &str, message: &[u8], source: Option<(&str, &str)>) -> Element {
-    let mut request = Element::new(command).with(Element::text("ComposeMail:ClientId", "c1"));
+    let id = format!("{:032x}", rand::random::<u128>());
+    let mut request = Element::new(command).with(Element::text("ComposeMail:ClientId", id));
     if let Some((folder, item)) = source {
         request.push(
             Element::new("ComposeMail:Source")
@@ -1931,6 +1940,172 @@ async fn replies_and_forwards_carry_the_original_unharmed() {
             .trim_end(),
         "R\u{f8}dgr\u{f8}d?"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_sent_again_goes_out_once() {
+    let td = tempfile::tempdir().unwrap();
+    let (state, mut received) = sending_phone(&td, |_| {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    })
+    .await;
+    imap_state::deliver_message(
+        &state.mail_root,
+        "example.test",
+        "user",
+        b"From: ann@remote.test\r\nSubject: Lunch\r\n\r\nSoup?\r\n",
+    )
+    .unwrap();
+    let inbox = folder_ids(&state).await["2"].clone();
+    let original = format!("{inbox}:{}", stored(&state, "INBOX")[0].uid);
+    let send = async |state: &std::sync::Arc<crate::api::AppState>, message: &Element| {
+        let response = route(request(message.name, Some(message)), state).await;
+        assert_eq!(response.status, 200);
+        (!response.body.is_empty()).then(|| {
+            wbxml::decode(&response.body)
+                .unwrap()
+                .value("ComposeMail:Status")
+                .unwrap()
+        })
+    };
+    // Nothing answers there: the message did not go out.
+    let gone = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let nowhere = submitting_to(&state, gone.local_addr().unwrap());
+    drop(gone);
+    for command in ["SendMail", "SmartReply", "SmartForward"] {
+        let message = compose(
+            &format!("ComposeMail:{command}"),
+            b"To: bob@remote.test\r\nSubject: Hi\r\n\r\nHi\r\n",
+            (command != "SendMail").then_some((inbox.as_str(), original.as_str())),
+        );
+        assert_eq!(send(&nowhere, &message).await.as_deref(), Some("120"));
+        // Two at once: one of them is sent, the other told to ask again.
+        let (one, two) = tokio::join!(send(&state, &message), send(&state, &message));
+        let answers = [&one, &two];
+        assert_eq!(
+            answers.iter().filter(|answer| answer.is_none()).count(),
+            1,
+            "{answers:?}"
+        );
+        assert!(
+            answers
+                .iter()
+                .all(|answer| matches!(answer.as_deref(), None | Some("111" | "118"))),
+            "{answers:?}"
+        );
+        assert_eq!(send(&state, &message).await.as_deref(), Some("118"));
+        received.recv().await.unwrap();
+        assert!(received.try_recv().is_err());
+    }
+    assert_eq!(stored(&state, "Sent").len(), 3);
+    // An id no device makes up, and messages without one.
+    let mut message = compose(
+        "ComposeMail:SendMail",
+        b"To: bob@remote.test\r\n\r\nHi\r\n",
+        None,
+    );
+    message.children[0] = Element::text("ComposeMail:ClientId", "x".repeat(10_000));
+    assert_eq!(send(&state, &message).await.as_deref(), Some("103"));
+    message.children.remove(0);
+    for _ in 0..2 {
+        assert_eq!(send(&state, &message).await, None);
+        received.recv().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn guests_hear_only_of_changes_that_concern_them() {
+    use rmail_common::dav::store;
+    let td = tempfile::tempdir().unwrap();
+    let (state, mut received) = sending_phone(&td, |_| ()).await;
+    let conn = rmail_common::jmap::store::open(&state.mail_root, "example.test", "user").unwrap();
+    let default = store::default_calendar(&conn).unwrap();
+    let people = "ORGANIZER:mailto:user@example.test\r\nATTENDEE;PARTSTAT=ACCEPTED:mailto:user@example.test\r\n\
+         ATTENDEE;PARTSTAT=ACCEPTED:mailto:bob@remote.test\r\nATTENDEE;PARTSTAT=ACCEPTED:mailto:eve@remote.test\r\n";
+    store::put(
+        &conn,
+        &default,
+        "team.ics",
+        &format!(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:team\r\nSEQUENCE:4\r\nDTSTART:20260113T090000Z\r\n\
+             DTEND:20260113T100000Z\r\nSUMMARY;LANGUAGE=en:Team\r\nRRULE:FREQ=WEEKLY\r\n{people}END:VEVENT\r\n\
+             BEGIN:VEVENT\r\nUID:team\r\nSEQUENCE:4\r\nRECURRENCE-ID:20260120T090000Z\r\nDTSTART:20260120T130000Z\r\n\
+             DTEND:20260120T140000Z\r\nSUMMARY:Team\r\n{people}END:VEVENT\r\nEND:VCALENDAR\r\n"
+        ),
+        &|_| true,
+    )
+    .unwrap()
+    .unwrap();
+    let get = || {
+        store::object(&conn, &default, "team.ics")
+            .unwrap()
+            .unwrap()
+            .data
+    };
+    let calendar = folder_ids(&state).await["8"].clone();
+    let (_, key) = exchange(&state, &calendar, "0", Vec::new()).await;
+    let (first, mut key) = exchange(&state, &calendar, &key, Vec::new()).await;
+    let mut data = first
+        .child("AirSync:Commands")
+        .and_then(|commands| commands.child("AirSync:Add"))
+        .and_then(|add| add.child("AirSync:ApplicationData"))
+        .unwrap()
+        .clone();
+    let mut save = async |data: &Element| {
+        let change = item(
+            "AirSync:Change",
+            ("AirSync:ServerId", "team.ics"),
+            data.clone(),
+        );
+        key = exchange(&state, &calendar, &key, vec![change]).await.1;
+        get()
+    };
+    // A reminder, twice: for the user alone.
+    data.push(Element::text("Calendar:Reminder", "30"));
+    for _ in 0..2 {
+        let now = save(&data).await;
+        assert!(
+            now.contains("TRIGGER:-PT30M") && now.matches("SEQUENCE:4\r\n").count() == 2,
+            "{now}"
+        );
+    }
+    // Another title: news for both, once.
+    data.children.retain(|c| !c.is("Calendar:Subject"));
+    data.push(Element::text("Calendar:Subject", "Whole team"));
+    let now = save(&data).await;
+    assert_eq!(now.matches("SEQUENCE:5\r\n").count(), 2, "{now}");
+    let mut told = Vec::new();
+    while told.len() < 2 {
+        let (envelope, message) = received.recv().await.unwrap();
+        assert!(
+            message.contains("Subject: Invitation: Whole team"),
+            "{message}"
+        );
+        told.extend(envelope.into_iter().skip(1));
+    }
+    told.sort();
+    assert_eq!(
+        told,
+        ["RCPT TO:<bob@remote.test>", "RCPT TO:<eve@remote.test>"]
+    );
+    // Bob is taken off the series: he hears that, and nobody anything else.
+    let guests = data
+        .children
+        .iter_mut()
+        .find(|c| c.is("Calendar:Attendees"))
+        .unwrap();
+    guests
+        .children
+        .retain(|guest| guest.value("Calendar:Email").as_deref() != Some("bob@remote.test"));
+    let now = save(&data).await;
+    assert!(!now.contains("bob@") && now.contains("eve@"), "{now}");
+    let (envelope, message) = received.recv().await.unwrap();
+    assert!(
+        message.contains("Subject: Cancelled: Whole team"),
+        "{message}"
+    );
+    assert_eq!(envelope[1..], ["RCPT TO:<bob@remote.test>"]);
+    assert!(received.try_recv().is_err());
 }
 
 #[tokio::test(flavor = "multi_thread")]

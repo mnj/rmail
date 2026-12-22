@@ -15,7 +15,7 @@ use rmail_common::mime;
 use rmail_common::two_factor;
 use rusqlite::Connection;
 
-use super::state::{self, Snapshot};
+use super::state::{self, Claim, Snapshot};
 use super::wbxml::{self, Element};
 use super::{Params, wbxml_response};
 use crate::api::AppState;
@@ -1437,6 +1437,9 @@ fn source(
     })
 }
 
+/// The longest ClientId taken; the protocol allows 40 characters.
+const MAX_CLIENT_ID: usize = 200;
+
 fn send(
     account: &Account,
     params: &Params,
@@ -1492,6 +1495,28 @@ fn send(
     let Some(address) = account.state.submission else {
         return Ok(failure("110"));
     };
+    // A device that got no answer sends the same message again, under the
+    // same ClientId (MS-ASCMD 2.2.3.28). 12.x has none.
+    let client_id = request
+        .and_then(|request| request.value("ComposeMail:ClientId"))
+        .filter(|id| !id.trim().is_empty());
+    let sending = match client_id {
+        None => None,
+        Some(id) if id.len() > MAX_CLIENT_ID => return Ok(failure("103")),
+        Some(id) => {
+            match state::claim_message(
+                account.db()?,
+                &params.device,
+                id.trim(),
+                chrono::Utc::now().timestamp(),
+            )? {
+                Claim::Send(sending) => Some(sending),
+                // It may yet fail, so the device has to ask again.
+                Claim::Underway => return Ok(failure("111")),
+                Claim::Sent => return Ok(failure("118")),
+            }
+        }
+    };
     let db = account.db()?;
     let original = match &source {
         Some((collection, item)) => match (
@@ -1546,6 +1571,11 @@ fn send(
     if let Err(error) = sent {
         webmail_log!("warn", "activesync_send_failed", { "address": user, "error": format!("{error:#}") });
         return Ok(failure("120"));
+    }
+    if let Some(sending) = sending
+        && let Err(error) = sending.sent(chrono::Utc::now().timestamp())
+    {
+        webmail_log!("warn", "sent_message_not_recorded", { "address": user, "error": format!("{error:#}") });
     }
     let (root, domain, local) = (
         account.root(),
