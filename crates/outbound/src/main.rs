@@ -1490,16 +1490,15 @@ async fn queue_delivery_notification(
     Ok(())
 }
 
-/// Whether a report carries the whole message or only its headers. RET=HDRS
-/// asks for headers, and RET applies to failures only (RFC 3461 section 4.3).
-/// A message from an unauthenticated sender gets headers regardless, because
-/// the report goes to an address anyone could have written into MAIL FROM,
-/// and so does one sent with REQUIRETLS, to expose as little as possible.
+/// Whether a report carries the whole message or only its headers. Only one
+/// about a failure can carry it all (RFC 3461 section 4.3).
 fn returns_full_content(message: &QueuedMessage, kind: DeliveryNotificationKind<'_>) -> bool {
     matches!(kind, DeliveryNotificationKind::Failure)
-        && !message.unverified_sender
-        && !message.require_tls
-        && message.dsn.return_content != Some(rmail_common::outbound::DsnReturn::Headers)
+        && rmail_common::outbound::failure_returns_content(
+            message.unverified_sender,
+            message.require_tls,
+            &message.dsn,
+        )
 }
 
 async fn read_returned_content(
@@ -1514,7 +1513,8 @@ async fn read_returned_content(
         reader.read_to_end(&mut content).await?;
         Ok(content)
     } else {
-        read_queue_metadata(&mut reader).await
+        let headers = read_queue_metadata(&mut reader).await?;
+        Ok(rmail_common::trace_headers::returned_headers(&headers).to_vec())
     }
 }
 

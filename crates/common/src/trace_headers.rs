@@ -80,10 +80,19 @@ pub fn received_hops(data: &[u8]) -> usize {
     count(data, "Received")
 }
 
-/// The start of the header section, for a report that returns only headers:
-/// up to the first line that is not a header, whether or not an empty line
-/// marks the end, and only whole headers, `max` bytes in all.
-pub fn excerpt(data: &[u8], max: usize) -> &[u8] {
+/// How much of the header section a report returns.
+const MAX_RETURNED_HEADERS: usize = 32 * 1024;
+
+/// The headers of a message for a report that does not return the content.
+/// They end at the first line that is not a header, so that no text passes
+/// for headers in a message without the empty line, and are cut to a size
+/// that is of no use for sending someone else's mail.
+pub fn returned_headers(data: &[u8]) -> &[u8] {
+    excerpt(data, MAX_RETURNED_HEADERS)
+}
+
+/// The whole headers in the first `max` bytes.
+fn excerpt(data: &[u8], max: usize) -> &[u8] {
     let mut len = 0;
     for field in fields(data) {
         let named = field
@@ -234,12 +243,8 @@ pub fn missing_origin_headers(data: &[u8], host: &str) -> String {
         headers.push_str(&format!("Date: {}\r\n", chrono::Utc::now().to_rfc2822()));
     }
     if !has_header(data, "Message-ID") {
-        headers.push_str(&format!(
-            "Message-ID: <{:x}.{:016x}@{}>\r\n",
-            chrono::Utc::now().timestamp_micros(),
-            rand::random::<u64>(),
-            one_line(host),
-        ));
+        let id = crate::outbound::new_message_id(&one_line(host));
+        headers.push_str(&format!("Message-ID: {id}\r\n"));
     }
     headers
 }

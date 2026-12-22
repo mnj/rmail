@@ -573,7 +573,12 @@ impl Session {
             }
             let mail_root = mail_root.clone();
             let queued = tokio::task::spawn_blocking(move || {
-                rmail_common::outbound::queue_outbound(&mail_root, &recipient, &message, None)
+                rmail_common::outbound::queue_generated(
+                    &mail_root,
+                    &recipient,
+                    &message,
+                    Default::default(),
+                )
             })
             .await;
             if !matches!(queued, Ok(Ok(_))) {

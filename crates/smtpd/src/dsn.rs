@@ -67,11 +67,11 @@ pub(crate) fn queue_local_success_notification(
          \r\n\
          --{boundary}--\r\n"
     );
-    rmail_common::outbound::queue_outbound(
+    rmail_common::outbound::queue_generated(
         mail_root,
         original_sender,
         notification.as_bytes(),
-        None,
+        Default::default(),
     )?;
     Ok(())
 }
@@ -87,9 +87,6 @@ pub(crate) struct FailedRecipient {
     pub dsn: rmail_common::outbound::DsnOptions,
 }
 
-/// How much of the header section a report without the content returns.
-const MAX_RETURNED_HEADERS: usize = 32 * 1024;
-
 /// Queue one failure report about `failed` to the envelope sender, with the
 /// null reverse-path so it can never bounce itself. Recipients the sender
 /// wants no failure reports about are left out; false when none remain.
@@ -99,7 +96,7 @@ pub(crate) fn queue_failure_notification(
     failed: &[FailedRecipient],
     message: &[u8],
     headers_only: bool,
-    require_tls: bool,
+    options: rmail_common::outbound::QueueOptions,
 ) -> anyhow::Result<bool> {
     let failed: Vec<&FailedRecipient> = failed
         .iter()
@@ -118,6 +115,7 @@ pub(crate) fn queue_failure_notification(
     let date = chrono::Utc::now().to_rfc2822();
     let sender = dsn_header_value(original_sender);
     let reporting_mta = dsn_header_value(crate::server_hostname());
+    let message_id = rmail_common::outbound::new_message_id(&reporting_mta);
     let envelope_id = failed[0]
         .dsn
         .envelope_id
@@ -171,7 +169,7 @@ pub(crate) fn queue_failure_notification(
     }
     // Returned content has to be fit to send as well.
     let returned = if headers_only {
-        rmail_common::trace_headers::excerpt(message, MAX_RETURNED_HEADERS)
+        rmail_common::trace_headers::returned_headers(message)
     } else {
         message
     };
@@ -186,7 +184,7 @@ pub(crate) fn queue_failure_notification(
          To: <{sender}>\r\n\
          Subject: {subject}\r\n\
          Date: {date}\r\n\
-         Message-ID: <{boundary}@{reporting_mta}>\r\n\
+         Message-ID: {message_id}\r\n\
          Auto-Submitted: auto-replied\r\n\
          MIME-Version: 1.0\r\n\
          Content-Type: multipart/report; report-type=delivery-status; boundary=\"{boundary}\"\r\n\
@@ -216,16 +214,7 @@ pub(crate) fn queue_failure_notification(
         notification.extend_from_slice(b"\r\n");
     }
     notification.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
-    rmail_common::outbound::queue_outbound_with_options(
-        mail_root,
-        original_sender,
-        &notification,
-        None,
-        rmail_common::outbound::QueueOptions {
-            require_tls,
-            ..Default::default()
-        },
-    )?;
+    rmail_common::outbound::queue_bounce(mail_root, original_sender, &notification, options)?;
     Ok(true)
 }
 

@@ -547,6 +547,34 @@ async fn signed_in_senders_get_their_message_back() {
     assert!(reports[0].contains("\r\nthe body\r\n"), "{}", reports[0]);
 }
 
+/// What a report returns follows the same rule as for mail that left the
+/// server and failed there.
+#[tokio::test]
+async fn reports_return_headers_when_asked_and_with_requiretls() {
+    for option in ["RET=HDRS", "REQUIRETLS"] {
+        let fixture = Fixture::submission().quota("postmaster@example.test", 50);
+        let commands = format!(
+            "{AUTH_USER}MAIL FROM:<user@example.test> {option}\r\nRCPT TO:<user@example.test>\r\nRCPT TO:<postmaster@example.test>\r\nDATA\r\nFrom: user@example.test\r\nSubject: hi\r\n\r\nthe body\r\n.\r\n"
+        );
+        let replies = fixture.run(commands).await;
+        assert!(
+            replies.iter().any(|r| r.starts_with(ACCEPTED)),
+            "{option}: {replies:?}"
+        );
+        let report = fixture.queued_for("user@example.test").remove(0);
+        assert!(
+            report.contains("Content-Type: text/rfc822-headers\r\n"),
+            "{report}"
+        );
+        assert!(!report.contains("the body"), "{report}");
+        assert_eq!(
+            report.contains("X-RMail-Require-TLS: yes\r\n"),
+            option == "REQUIRETLS",
+            "{report}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_message_that_reaches_nobody_is_not_reported_as_well() {
     let fixture = Fixture::new().quota("user@example.test", 50);

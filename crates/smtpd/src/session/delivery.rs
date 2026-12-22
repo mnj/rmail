@@ -293,20 +293,22 @@ impl Session {
         }
         let addresses = rmail_common::serde_json::json!(addresses);
         let sender = self.tx.mail_from.clone().unwrap_or_default();
-        let headers_only = self.authenticated_user.is_none()
-            || self.tx.dsn.return_content == Some(rmail_common::outbound::DsnReturn::Headers)
-            || self.tx.body == crate::protocol::MailBody::BinaryMime;
-        let require_tls = self.tx.require_tls;
+        let headers_only = self.tx.body == crate::protocol::MailBody::BinaryMime
+            || !rmail_common::outbound::failure_returns_content(
+                self.authenticated_user.is_none(),
+                self.tx.require_tls,
+                &self.tx.dsn,
+            );
+        // The report has the priority (RFC 6710 section 4.6) and the
+        // protection (RFC 8689 section 5) of the message.
+        let options = rmail_common::outbound::QueueOptions {
+            require_tls: self.tx.require_tls,
+            mt_priority: self.tx.mt_priority,
+            ..Default::default()
+        };
         let (mail_root, data) = (PathBuf::from(&self.mail_root), data.clone());
         let queued = tokio::task::spawn_blocking(move || {
-            queue_failure_notification(
-                &mail_root,
-                &sender,
-                &failed,
-                &data,
-                headers_only,
-                require_tls,
-            )
+            queue_failure_notification(&mail_root, &sender, &failed, &data, headers_only, options)
         })
         .await;
         match queued {
