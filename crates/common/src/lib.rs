@@ -59,6 +59,7 @@ pub mod search_index;
 pub mod settings;
 pub mod sqlite_pool;
 pub mod srs;
+pub mod static_files;
 pub mod terminal;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;

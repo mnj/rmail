@@ -71,6 +71,29 @@ impl std::fmt::Display for LegalHold {
 
 impl std::error::Error for LegalHold {}
 
+/// Messages of a mailbox as the caller saw them listed. UIDs mean nothing in
+/// another mailbox made under the same name since, so a change that names
+/// `uidvalidity` is refused with [`FolderReplaced`] when it is not the
+/// mailbox's any more. `None` skips the check.
+#[derive(Debug, Clone, Copy)]
+pub struct Listed<'a> {
+    pub mailbox: &'a str,
+    pub uidvalidity: Option<u64>,
+    pub uids: &'a [u64],
+}
+
+/// The mailbox of a [`Listed`] was deleted, and perhaps made again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FolderReplaced;
+
+impl std::fmt::Display for FolderReplaced {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("the mailbox was replaced since its messages were listed")
+    }
+}
+
+impl std::error::Error for FolderReplaced {}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StorageQuotaExceeded {
     pub used: u64,
@@ -1042,6 +1065,92 @@ pub fn set_uid_flags_batch(
     Ok(results)
 }
 
+/// Add (`true`) or remove (`false`) flags of messages, each on top of the
+/// flags it has by then. Returns the UIDs that exist.
+pub fn change_flags(
+    maildir_root: &Path,
+    domain: &str,
+    localpart: &str,
+    listed: Listed<'_>,
+    changes: &[(&str, bool)],
+) -> Result<Vec<u64>> {
+    let name = normalize_mailbox_name(listed.mailbox)?;
+    let mut conn = open_account(maildir_root, domain, localpart)?;
+    ensure_listed(&conn, maildir_root, domain, localpart, &name, &listed)?;
+    reconcile_folder(&conn, maildir_root, domain, localpart, &name)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let folder_id = listed_folder_id(&tx, &name, &listed)?;
+    let mut requested = listed.uids.to_vec();
+    requested.sort_unstable();
+    requested.dedup();
+    let mut found = Vec::new();
+    for uid in requested {
+        let Some(text) = tx
+            .query_row(
+                "SELECT flags FROM messages WHERE folder_id = ?1 AND uid = ?2",
+                params![folder_id, uid as i64],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+        else {
+            continue;
+        };
+        found.push(uid);
+        let before = flags_from_text(&text)?;
+        let mut flags = before.clone();
+        for (flag, present) in changes {
+            if !present {
+                flags.retain(|f| !f.eq_ignore_ascii_case(flag));
+            } else if !flags.iter().any(|f| f.eq_ignore_ascii_case(flag)) {
+                flags.push(flag.to_string());
+            }
+        }
+        if flags == before {
+            continue;
+        }
+        let modseq = next_modseq(&tx, folder_id)?;
+        tx.execute(
+            "UPDATE messages
+             SET flags = ?1, modseq = ?2
+             WHERE folder_id = ?3 AND uid = ?4",
+            params![flags_to_text(&flags)?, modseq as i64, folder_id, uid as i64],
+        )?;
+    }
+    tx.commit()?;
+    Ok(found)
+}
+
+/// Make the mailbox when it is missing, except for a caller that knows which
+/// one it means: that one is gone.
+fn ensure_listed(
+    conn: &Connection,
+    maildir_root: &Path,
+    domain: &str,
+    localpart: &str,
+    name: &str,
+    listed: &Listed<'_>,
+) -> Result<()> {
+    if listed.uidvalidity.is_some() {
+        return listed_folder_id(conn, name, listed).map(|_| ());
+    }
+    ensure_folder(conn, maildir_root, domain, localpart, name)
+}
+
+/// The mailbox's id, if it still is the one listed. Ask inside the
+/// transaction that makes the change, or it can be replaced in between.
+fn listed_folder_id(conn: &Connection, name: &str, listed: &Listed<'_>) -> Result<i64> {
+    let Some(expected) = listed.uidvalidity else {
+        return folder_id(conn, name)?.context("missing folder");
+    };
+    conn.query_row(
+        "SELECT id FROM folders WHERE name = ?1 AND uidvalidity = ?2",
+        params![name, i64::try_from(expected).unwrap_or(-1)],
+        |row| row.get(0),
+    )
+    .optional()?
+    .ok_or_else(|| FolderReplaced.into())
+}
+
 pub fn delete_message_by_uid(
     maildir_root: &Path,
     domain: &str,
@@ -1059,8 +1168,23 @@ pub fn delete_messages_by_uid(
     mailbox: &str,
     uids: &[u64],
 ) -> Result<Vec<u64>> {
-    let name = normalize_mailbox_name(mailbox)?;
-    let mut requested = uids.to_vec();
+    let listed = Listed {
+        mailbox,
+        uidvalidity: None,
+        uids,
+    };
+    delete_messages(maildir_root, domain, localpart, listed)
+}
+
+/// Delete messages for good. Returns the UIDs that existed.
+pub fn delete_messages(
+    maildir_root: &Path,
+    domain: &str,
+    localpart: &str,
+    listed: Listed<'_>,
+) -> Result<Vec<u64>> {
+    let name = normalize_mailbox_name(listed.mailbox)?;
+    let mut requested = listed.uids.to_vec();
     requested.sort_unstable();
     requested.dedup();
     if requested.is_empty() {
@@ -1070,8 +1194,9 @@ pub fn delete_messages_by_uid(
     if held(&conn)? {
         return Err(LegalHold.into());
     }
-    ensure_folder(&conn, maildir_root, domain, localpart, &name)?;
+    ensure_listed(&conn, maildir_root, domain, localpart, &name, &listed)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    listed_folder_id(&tx, &name, &listed)?;
     let (deleted, staged) =
         expunge_uids_in_tx(&tx, maildir_root, domain, localpart, &name, &requested)?;
     tx.commit()?;
@@ -1298,6 +1423,28 @@ pub fn transfer_messages_between_accounts(
     Ok(requested.into_iter().zip(destination_uids).collect())
 }
 
+/// A new file name for a message moved or copied to another folder. It
+/// replaces the suffix of the transfer before: added up, a few moves back and
+/// forth would make the name longer than file systems allow.
+fn transferred_filename(filename: &str, operation: &str) -> Result<String> {
+    let original = [".moved.", ".copy."]
+        .iter()
+        .filter_map(|suffix| filename.find(suffix))
+        .min()
+        .map_or(filename, |end| &filename[..end]);
+    // Names other software made may be long already.
+    let mut end = original.len().min(120);
+    while !original.is_char_boundary(end) {
+        end -= 1;
+    }
+    let original = original[..end].trim_end_matches('.');
+    Ok(format!(
+        "{original}.{operation}.{}.{}",
+        SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos(),
+        rand::random::<u64>()
+    ))
+}
+
 pub fn transfer_messages_by_uid(
     maildir_root: &Path,
     domain: &str,
@@ -1307,9 +1454,34 @@ pub fn transfer_messages_by_uid(
     destination_mailbox: &str,
     move_messages: bool,
 ) -> Result<Vec<(u64, u64)>> {
-    let source = normalize_mailbox_name(source_mailbox)?;
+    let listed = Listed {
+        mailbox: source_mailbox,
+        uidvalidity: None,
+        uids,
+    };
+    transfer_messages(
+        maildir_root,
+        domain,
+        localpart,
+        listed,
+        destination_mailbox,
+        move_messages,
+    )
+}
+
+/// COPY or MOVE within an account, all or none. Returns (source UID,
+/// destination UID) pairs; UIDs that no longer exist are skipped.
+pub fn transfer_messages(
+    maildir_root: &Path,
+    domain: &str,
+    localpart: &str,
+    listed: Listed<'_>,
+    destination_mailbox: &str,
+    move_messages: bool,
+) -> Result<Vec<(u64, u64)>> {
+    let source = normalize_mailbox_name(listed.mailbox)?;
     let destination = normalize_mailbox_name(destination_mailbox)?;
-    let mut requested = uids.to_vec();
+    let mut requested = listed.uids.to_vec();
     requested.sort_unstable();
     requested.dedup();
     if requested.is_empty() {
@@ -1317,7 +1489,7 @@ pub fn transfer_messages_by_uid(
     }
 
     let mut conn = open_account(maildir_root, domain, localpart)?;
-    ensure_folder(&conn, maildir_root, domain, localpart, &source)?;
+    ensure_listed(&conn, maildir_root, domain, localpart, &source, &listed)?;
     if folder_id(&conn, &destination)?.is_none() {
         anyhow::bail!("destination mailbox does not exist");
     }
@@ -1326,7 +1498,7 @@ pub fn transfer_messages_by_uid(
         reconcile_folder(&conn, maildir_root, domain, localpart, &destination)?;
     }
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let source_id = folder_id(&tx, &source)?.context("missing source folder")?;
+    let source_id = listed_folder_id(&tx, &source, &listed)?;
     let destination_id = folder_id(&tx, &destination)?.context("missing destination folder")?;
     if move_messages && source_id == destination_id {
         let mut existing = Vec::new();
@@ -1400,23 +1572,15 @@ pub fn transfer_messages_by_uid(
         };
         let source_path = message_path(&source_dir, &subdir, &filename)?;
         let operation = if move_messages { "moved" } else { "copy" };
-        let destination_filename = format!(
-            "{}.{}.{}.{}",
-            filename,
-            operation,
-            SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos(),
-            rand::random::<u64>()
-        );
+        let destination_filename = transferred_filename(&filename, operation)?;
         let destination_path = message_path(&destination_dir, &subdir, &destination_filename)?;
         if move_messages {
-            fs::rename(&source_path, &destination_path).with_context(|| {
-                format!("moving message {uid} from {source_mailbox} to {destination_mailbox}")
-            })?;
+            fs::rename(&source_path, &destination_path)
+                .with_context(|| format!("moving message {uid} from {source} to {destination}"))?;
             guards.push(FileMutationGuard::moved(source_path, destination_path));
         } else {
-            fs::copy(&source_path, &destination_path).with_context(|| {
-                format!("copying message {uid} from {source_mailbox} to {destination_mailbox}")
-            })?;
+            fs::copy(&source_path, &destination_path)
+                .with_context(|| format!("copying message {uid} from {source} to {destination}"))?;
             guards.push(FileMutationGuard::copied(destination_path));
         }
         let destination_modseq = next_modseq(&tx, destination_id)?;
@@ -1517,12 +1681,7 @@ pub fn move_message_by_uid(
     let mut destination_filename = filename.clone();
     let mut destination_path = message_path(&destination_dir, &subdir, &destination_filename)?;
     if destination_path.exists() {
-        destination_filename = format!(
-            "{}.moved.{}.{}",
-            filename,
-            SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos(),
-            rand::random::<u64>()
-        );
+        destination_filename = transferred_filename(&filename, "moved")?;
         destination_path = message_path(&destination_dir, &subdir, &destination_filename)?;
     }
     fs::rename(&source_path, &destination_path).with_context(|| {
@@ -1627,12 +1786,7 @@ pub fn copy_message_by_uid(
         |row| row.get(0),
     )?;
     allocatable_uid(uidnext)?;
-    let destination_filename = format!(
-        "{}.copy.{}.{}",
-        filename,
-        SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos(),
-        rand::random::<u64>()
-    );
+    let destination_filename = transferred_filename(&filename, "copy")?;
     let destination_path = message_path(&destination_dir, &subdir, &destination_filename)?;
     fs::copy(&source_path, &destination_path).with_context(|| {
         format!(
@@ -2713,6 +2867,117 @@ mod tests {
     }
 
     #[test]
+    fn changes_to_listed_messages_are_refused_once_the_folder_is_replaced() {
+        let td = tempfile::tempdir().unwrap();
+        let (root, domain, local) = (td.path(), "example.test", "user");
+        init_account(root, domain, local).unwrap();
+        create_folder(root, domain, local, "Projects").unwrap();
+        let (_, uid) = append_message(
+            root,
+            domain,
+            local,
+            "Projects",
+            b"Subject: x\r\n\r\n",
+            vec![],
+        )
+        .unwrap();
+        let now = || load_folder(root, domain, local, "Projects").unwrap();
+        type Change = fn(&Path, Listed<'_>) -> Result<()>;
+        let changes: [(&str, Change); 3] = [
+            ("flags", |root, listed| {
+                change_flags(root, "example.test", "user", listed, &[("\\Seen", true)]).map(|_| ())
+            }),
+            ("move", |root, listed| {
+                transfer_messages(root, "example.test", "user", listed, "Archive", true).map(|_| ())
+            }),
+            ("delete", |root, listed| {
+                delete_messages(root, "example.test", "user", listed).map(|_| ())
+            }),
+        ];
+        let replaced = |result: Result<()>| {
+            result.is_err_and(|error| error.downcast_ref() == Some(&FolderReplaced))
+        };
+
+        for (what, change) in changes {
+            // The folder is replaced while the change waits for the write
+            // lock: a check made before that would let it through.
+            let (folder, before) = now();
+            let uidvalidity = folder.uidvalidity;
+            let mut conn = Connection::open(state_db_path(root, domain, local)).unwrap();
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            tx.execute(
+                "UPDATE folders SET uidvalidity = uidvalidity + 1 WHERE name = 'Projects'",
+                [],
+            )
+            .unwrap();
+            let result = std::thread::scope(|scope| {
+                let waiting = scope.spawn(|| {
+                    let listed = Listed {
+                        mailbox: "Projects",
+                        uidvalidity: Some(uidvalidity),
+                        uids: &[uid],
+                    };
+                    change(root, listed)
+                });
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                assert!(!waiting.is_finished(), "{what}");
+                tx.commit().unwrap();
+                waiting.join().unwrap()
+            });
+            assert!(replaced(result), "{what}");
+            assert_eq!(now().1, before, "{what}");
+        }
+
+        // Nor is a deleted folder made again for them.
+        let uidvalidity = Some(now().0.uidvalidity);
+        delete_folder(root, domain, local, "Projects").unwrap();
+        for (what, change) in changes {
+            let listed = Listed {
+                mailbox: "Projects",
+                uidvalidity,
+                uids: &[uid],
+            };
+            assert!(replaced(change(root, listed)), "{what}");
+            assert!(
+                find_folder(root, domain, local, "Projects")
+                    .unwrap()
+                    .is_none(),
+                "{what}"
+            );
+        }
+    }
+
+    #[test]
+    fn flag_changes_keep_the_other_flags() {
+        let td = tempfile::tempdir().unwrap();
+        let (root, domain, local) = (td.path(), "example.test", "user");
+        init_account(root, domain, local).unwrap();
+        let flags = vec!["\\Flagged".to_string(), "work".to_string()];
+        let (_, uid) =
+            append_message(root, domain, local, "INBOX", b"Subject: x\r\n\r\n", flags).unwrap();
+        let change = |changes: &[(&str, bool)]| {
+            let listed = Listed {
+                mailbox: "INBOX",
+                uidvalidity: None,
+                uids: &[uid, uid, 9999],
+            };
+            let found = change_flags(root, domain, local, listed, changes).unwrap();
+            let message = load_folder(root, domain, local, "INBOX")
+                .unwrap()
+                .1
+                .remove(0);
+            (found, message.flags, message.modseq)
+        };
+        let (found, flags, modseq) = change(&[("\\Seen", true), ("WORK", false)]);
+        assert_eq!(found, [uid]);
+        assert_eq!(flags, ["\\Flagged", "\\Seen"]);
+        // Nothing to change is not a change for other clients to fetch.
+        assert_eq!(change(&[("\\seen", true)]), (found, flags, modseq));
+    }
+
+    #[test]
     fn recent_uids_are_external_delivery_only_and_claimed_once() {
         let td = tempfile::tempdir().unwrap();
         init_account(td.path(), "example.test", "user").unwrap();
@@ -3056,6 +3321,29 @@ mod tests {
         let (folder, messages) = load_folder(td.path(), "example.test", "user", "INBOX").unwrap();
         assert_eq!(messages[0].uid, 2);
         assert_eq!(folder.uidnext, 3);
+    }
+
+    #[test]
+    fn a_message_can_be_moved_back_and_forth_any_number_of_times() {
+        let td = tempfile::tempdir().unwrap();
+        let md = td.path().join("example.test/user/Maildir");
+        write_msg(&md, &"n".repeat(250), b"Subject: moved\r\n\r\nbody");
+        let (_, messages) = load_folder(td.path(), "example.test", "user", "INBOX").unwrap();
+        let mut uid = messages[0].uid;
+        for round in 0..20 {
+            let (from, to) = match round % 2 {
+                0 => ("INBOX", "Archive"),
+                _ => ("Archive", "INBOX"),
+            };
+            let moved =
+                transfer_messages_by_uid(td.path(), "example.test", "user", from, &[uid], to, true)
+                    .unwrap();
+            assert_eq!(moved.len(), 1);
+            uid = moved[0].1;
+        }
+        let (_, messages) = load_folder(td.path(), "example.test", "user", "INBOX").unwrap();
+        assert_eq!(messages.len(), 1);
+        assert!(messages[0].path.is_file());
     }
 
     #[test]

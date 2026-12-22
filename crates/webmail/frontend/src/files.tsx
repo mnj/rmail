@@ -3,8 +3,9 @@
 // reachable from file managers and sync apps at /webdav/.
 
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { ChevronRight, Download, File, Folder, FolderPlus, HardDrive, Pencil, Trash2, Upload, X } from 'lucide-react';
+import { ChevronRight, Download, File, Folder, FolderPlus, HardDrive, Pencil, Trash2, Upload } from 'lucide-react';
 import { formatFullDate, formatSize } from './types';
+import { Modal } from './ui';
 
 type Entry = { name: string; folder: boolean; size: number; modified: number };
 type Listing = { entries: Entry[]; used: number | null; available: number | null };
@@ -102,55 +103,49 @@ export function FilesDialog({ address, onClose }: { address: string; onClose: ()
   const used = listing?.used ?? null;
   const total = used !== null && listing?.available !== null && listing?.available !== undefined ? used + listing.available : null;
   return (
-    <div className="dialog-scrim" onMouseDown={(e) => e.target === e.currentTarget && onClose()} onKeyDown={(e) => e.key === 'Escape' && onClose()}>
-      <section className="dialog wide files-dialog" role="dialog" aria-modal="true" aria-label="Files"
-        onDragOver={(e) => e.preventDefault()} onDrop={(e) => { e.preventDefault(); uploadFiles(Array.from(e.dataTransfer.files)); }}>
-        <header>
-          <h2><HardDrive size={18} />Files</h2>
-          <div className="header-actions">
-            <button type="button" className="secondary" disabled={busy} onClick={newFolder}><FolderPlus size={14} />New folder</button>
-            <button type="button" className="primary" disabled={busy} onClick={() => fileRef.current?.click()}><Upload size={14} />Upload</button>
-            <input ref={fileRef} type="file" multiple hidden onChange={(e) => { uploadFiles(Array.from(e.target.files || [])); e.target.value = ''; }} />
-            <button type="button" className="icon" aria-label="Close" title="Close" onClick={onClose}><X size={16} /></button>
-          </div>
-        </header>
-        <nav className="files-path" aria-label="Folder">
-          <button type="button" className="link" onClick={() => setPath([])}>My files</button>
-          {path.map((name, index) => (
-            <span key={index}><ChevronRight size={13} /><button type="button" className="link" onClick={() => setPath(path.slice(0, index + 1))}>{name}</button></span>
-          ))}
-        </nav>
-        <div className="files-list">
-          {sending && <div className="files-progress" role="status">Uploading {sending.name}… {Math.round((sending.sent / Math.max(1, sending.size)) * 100)}%<progress max={sending.size} value={sending.sent} /></div>}
-          {error && <p className="error" role="alert">{error}</p>}
-          {listing === null && !error && <p className="muted">Loading…</p>}
-          {listing && listing.entries.length === 0 && <p className="muted">Nothing here yet. Upload files or drop them here.</p>}
-          {listing && listing.entries.length > 0 && (
-            <ul>
-              {listing.entries.map((entry) => (
-                <li key={entry.name}>
-                  {entry.folder
-                    ? <button type="button" className="files-name" onClick={() => setPath([...path, entry.name])}><Folder size={16} />{entry.name}</button>
-                    : <a className="files-name" href={enc([...path, entry.name])} download={entry.name}><File size={16} />{entry.name}</a>}
-                  <small className="muted">{entry.folder ? '' : formatSize(entry.size)}</small>
-                  <small className="muted">{entry.modified ? formatFullDate(entry.modified) : ''}</small>
-                  <span className="files-actions">
-                    {!entry.folder && <a className="icon" href={enc([...path, entry.name])} download={entry.name} aria-label={`Download ${entry.name}`} title="Download"><Download size={15} /></a>}
-                    <button type="button" className="icon" aria-label={`Rename ${entry.name}`} title="Rename" disabled={busy} onClick={() => rename(entry)}><Pencil size={15} /></button>
-                    <button type="button" className="icon" aria-label={`Delete ${entry.name}`} title="Delete" disabled={busy} onClick={() => remove(entry)}><Trash2 size={15} /></button>
-                  </span>
-                </li>
-              ))}
-            </ul>
-          )}
-        </div>
-        <footer className="files-footer">
-          <small className="muted">
-            {used !== null && total !== null ? `${formatSize(used)} of ${formatSize(total)} used. ` : ''}
-            Your file manager or sync app can connect to <code>{window.location.origin}/webdav/</code> as {address}, with an app password from Security.
-          </small>
-        </footer>
-      </section>
-    </div>
+    <Modal title="Files" icon={<HardDrive size={18} />} wide className="files-dialog" onClose={onClose}
+      onDragOver={(e) => e.preventDefault()} onDrop={(e) => { e.preventDefault(); uploadFiles(Array.from(e.dataTransfer.files)); }}
+      actions={<>
+        <button type="button" className="secondary" disabled={busy} onClick={newFolder}><FolderPlus size={14} />New folder</button>
+        <button type="button" className="primary" disabled={busy} onClick={() => fileRef.current?.click()}><Upload size={14} />Upload</button>
+        <input ref={fileRef} type="file" multiple hidden onChange={(e) => { uploadFiles(Array.from(e.target.files || [])); e.target.value = ''; }} />
+      </>}
+      footer={(
+        <small className="muted">
+          {used !== null && total !== null ? `${formatSize(used)} of ${formatSize(total)} used. ` : ''}
+          Your file manager or sync app can connect to <code>{window.location.origin}/webdav/</code> as {address}, with an app password from Security.
+        </small>
+      )}>
+      <nav className="files-path" aria-label="Folder">
+        <button type="button" className="link" onClick={() => setPath([])}>My files</button>
+        {path.map((name, index) => (
+          <span key={index}><ChevronRight size={13} /><button type="button" className="link" onClick={() => setPath(path.slice(0, index + 1))}>{name}</button></span>
+        ))}
+      </nav>
+      <div className="files-list">
+        {sending && <div className="files-progress" role="status">Uploading {sending.name}… {Math.round((sending.sent / Math.max(1, sending.size)) * 100)}%<progress max={sending.size} value={sending.sent} /></div>}
+        {error && <p className="error" role="alert">{error}</p>}
+        {listing === null && !error && <p className="muted">Loading…</p>}
+        {listing && listing.entries.length === 0 && <p className="muted">Nothing here yet. Upload files or drop them here.</p>}
+        {listing && listing.entries.length > 0 && (
+          <ul>
+            {listing.entries.map((entry) => (
+              <li key={entry.name}>
+                {entry.folder
+                  ? <button type="button" className="files-name" onClick={() => setPath([...path, entry.name])}><Folder size={16} />{entry.name}</button>
+                  : <a className="files-name" href={enc([...path, entry.name])} download={entry.name}><File size={16} />{entry.name}</a>}
+                <small className="muted">{entry.folder ? '' : formatSize(entry.size)}</small>
+                <small className="muted">{entry.modified ? formatFullDate(entry.modified) : ''}</small>
+                <span className="files-actions">
+                  {!entry.folder && <a className="icon" href={enc([...path, entry.name])} download={entry.name} aria-label={`Download ${entry.name}`} title="Download"><Download size={15} /></a>}
+                  <button type="button" className="icon" aria-label={`Rename ${entry.name}`} title="Rename" disabled={busy} onClick={() => rename(entry)}><Pencil size={15} /></button>
+                  <button type="button" className="icon" aria-label={`Delete ${entry.name}`} title="Delete" disabled={busy} onClick={() => remove(entry)}><Trash2 size={15} /></button>
+                </span>
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+    </Modal>
   );
 }

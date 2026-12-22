@@ -2,8 +2,9 @@
 // key is needed.
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { KeyRound, X } from 'lucide-react';
+import { KeyRound } from 'lucide-react';
 import { Api } from '../types';
+import { Modal } from '../ui';
 import * as keys from './keys';
 
 export type Crypto = {
@@ -32,21 +33,14 @@ function PassphraseDialog({ ownKey, onDone }: { ownKey: keys.OwnKey; onDone: (ok
     }
   }
   return (
-    <div className="dialog-scrim" onKeyDown={(e) => e.key === 'Escape' && onDone(false)}>
-      <form className="dialog small" role="dialog" aria-label="Unlock key" onSubmit={submit}>
-        <header>
-          <h2><KeyRound size={18} />Unlock your key</h2>
-          <button type="button" className="icon" aria-label="Cancel" title="Cancel" onClick={() => onDone(false)}><X size={16} /></button>
-        </header>
-        <p className="muted small">{ownKey.kind === 'pgp' ? 'OpenPGP' : 'S/MIME'} key <strong>{ownKey.label}</strong>. It stays unlocked in this tab until you close or reload it.</p>
-        <label className="field"><span>Passphrase</span><input type="password" autoFocus autoComplete="current-password" value={passphrase} onChange={(e) => setPassphrase(e.target.value)} /></label>
-        {error && <p className="error small" role="alert">{error}</p>}
-        <footer>
-          <button type="button" className="secondary" onClick={() => onDone(false)}>Cancel</button>
-          <button type="submit" className="primary" disabled={busy || !passphrase}>{busy ? 'Unlocking…' : 'Unlock'}</button>
-        </footer>
-      </form>
-    </div>
+    <Modal title="Unlock your key" label="Unlock key" icon={<KeyRound size={18} />} small onClose={() => onDone(false)} onSubmit={submit} footer={<>
+      <button type="button" className="secondary" onClick={() => onDone(false)}>Cancel</button>
+      <button type="submit" className="primary" disabled={busy || !passphrase}>{busy ? 'Unlocking…' : 'Unlock'}</button>
+    </>}>
+      <p className="muted small">{ownKey.kind === 'pgp' ? 'OpenPGP' : 'S/MIME'} key <strong>{ownKey.label}</strong>. It stays unlocked in this tab until you close or reload it.</p>
+      <label className="field"><span>Passphrase</span><input type="password" autoFocus autoComplete="current-password" value={passphrase} onChange={(e) => setPassphrase(e.target.value)} /></label>
+      {error && <p className="error small" role="alert">{error}</p>}
+    </Modal>
   );
 }
 

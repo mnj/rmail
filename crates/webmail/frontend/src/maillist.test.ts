@@ -1,0 +1,194 @@
+import { describe, expect, test } from 'bun:test';
+import { Latest, MAX_PAGE, MailList, MessageRef, appendPage, emptyList, fetchShown, recipients, refKey, refreshList, removeRows, rowAfter, updateRows, withFlag } from './maillist';
+import type { Message, MessagePage } from './types';
+
+const inbox = { folder: 'INBOX', query: '', meaning: false };
+const none = new Set<string>();
+
+/** Message `uid`, received `uid` seconds in: higher UIDs are newer. */
+const message = (uid: number, flags: string[] = []): Message => ({
+  uid, flags, size: 1, internal_date: uid, from: 'a@example.test', to: 'b@example.test', subject: `m${uid}`, snippet: '', has_attachments: false,
+});
+const range = (from: number, to: number) => Array.from({ length: from - to + 1 }, (_, i) => from - i);
+const page = (uids: number[], total: number, uidvalidity = 7): MessagePage => ({ uidvalidity, total, messages: uids.map((uid) => message(uid)) });
+const loaded = (uids: number[], total: number, view = inbox): MailList => refreshList(emptyList(view), page(uids, total), none);
+const uids = (list: MailList) => list.rows.map((row) => row.uid);
+const ref = (uid: number, folder = 'INBOX', uidvalidity = 7): MessageRef => ({ folder, uid, uidvalidity });
+
+/** A folder as the server lists it, newest first, with the pages asked of it. */
+function serve(from: number[], uidvalidity = 7) {
+  const messages = from.map((uid) => message(uid));
+  return {
+    messages, uidvalidity, asked: [] as [limit: number, offset: number][],
+    remove(uid: number) { messages.splice(messages.findIndex((m) => m.uid === uid), 1); },
+    add(uid: number) { messages.unshift(message(uid)); },
+  };
+}
+async function refresh(list: MailList, server: ReturnType<typeof serve>, afterCall?: (call: number) => void, size = 50) {
+  const answer = await fetchShown(list, size, async (limit, offset) => {
+    expect(limit).toBeLessThanOrEqual(MAX_PAGE);
+    server.asked.push([limit, offset]);
+    const answered = { uidvalidity: server.uidvalidity, total: server.messages.length, messages: server.messages.slice(offset, offset + limit) };
+    afterCall?.(server.asked.length);
+    return answered;
+  });
+  return refreshList(list, answer, none);
+}
+
+describe('refreshing', () => {
+  test('rows carry the folder and UIDVALIDITY they were listed under', () => {
+    expect(loaded([2, 1], 2).rows[0]).toMatchObject({ folder: 'INBOX', uidvalidity: 7, uid: 2 });
+  });
+
+  test('rows gone or changed elsewhere follow the server, however far down', async () => {
+    const list = loaded(range(450, 1), 450);
+    const server = serve(range(450, 1).filter((uid) => uid !== 40));
+    server.messages.find((m) => m.uid === 30)!.flags = ['\\Seen'];
+    const next = await refresh(list, server);
+    expect(uids(next)).toEqual(range(450, 1).filter((uid) => uid !== 40));
+    expect(next.rows.find((row) => row.uid === 30)!.flags).toEqual(['\\Seen']);
+    // Pages overlap by one message.
+    expect(server.asked).toEqual([[200, 0], [200, 199], [52, 398]]);
+  });
+
+  test('"Load more" after that skips nothing', async () => {
+    const all = range(500, 1).filter((uid) => uid !== 290);
+    const next = await refresh(loaded(range(500, 251), 500), serve(all));
+    expect(next.rows).toHaveLength(250);
+    const more = appendPage(next, page(all.slice(next.rows.length, next.rows.length + 50), all.length), none);
+    expect(more.complete).toBe(true);
+    expect(uids(more.list)).toEqual(all.slice(0, 300));
+  });
+
+  test('new mail does not push the last rows out, nor pull in more', async () => {
+    const next = await refresh(loaded(range(300, 251), 300), serve(range(303, 1)));
+    expect(uids(next)).toEqual(range(303, 251));
+    expect(next.total).toBe(303);
+    // Also when the last row is itself gone.
+    expect(uids(await refresh(loaded(range(300, 251), 300), serve(range(303, 1).filter((uid) => uid !== 251))))).toEqual(range(303, 252));
+  });
+
+  test('starts over when the folder changes between two pages', async () => {
+    const server = serve(range(400, 1));
+    const next = await refresh(loaded(range(400, 101), 400), server, (call) => { if (call === 1) server.remove(350); });
+    expect(uids(next)).toEqual(range(400, 100).filter((uid) => uid !== 350));
+    expect(server.asked.filter(([, offset]) => offset === 0)).toHaveLength(2);
+  });
+
+  test('gives up starting over in a folder that keeps changing', async () => {
+    const server = serve(range(400, 1));
+    let top = 400;
+    const next = await refresh(loaded(range(400, 101), 400), server, () => server.add(top += 1));
+    expect(new Set(uids(next)).size).toBe(next.rows.length);
+    expect(next.rows.length).toBeGreaterThanOrEqual(300);
+    expect(server.asked.length).toBeLessThan(12);
+  });
+
+  test('a list that got shorter, or empty', async () => {
+    expect(uids(await refresh(loaded([5, 4, 3], 3), serve([5, 3])))).toEqual([5, 3]);
+    expect(await refresh(loaded([5, 4, 3], 3), serve([]))).toMatchObject({ rows: [], total: 0, loaded: true });
+  });
+
+  test('messages of the same second are ordered by UID', async () => {
+    const at = (uid: number) => ({ ...message(uid), internal_date: 100 });
+    const list = refreshList(emptyList(inbox), { uidvalidity: 7, total: 4, messages: [at(4), at(3)] }, none);
+    const server = serve([]);
+    server.messages.push(at(6), at(5), at(4), at(3), at(2), at(1));
+    expect(uids(await refresh(list, server, undefined, 2))).toEqual([6, 5, 4, 3]);
+  });
+
+  test('a replaced folder keeps nothing of the old one', async () => {
+    const server = serve(range(60, 1), 8);
+    const next = await refresh(loaded(range(60, 11), 60), server);
+    expect(next.uidvalidity).toBe(8);
+    expect(next.rows.every((row) => row.uidvalidity === 8)).toBe(true);
+  });
+
+  test('a response from before a move does not bring the message back', () => {
+    const list = removeRows(loaded([3, 2, 1], 3), [ref(2)]);
+    const next = refreshList(list, page([3, 2, 1], 3), new Set([refKey(ref(2))]));
+    expect(uids(next)).toEqual([3, 1]);
+    expect(next.total).toBe(2);
+  });
+
+  test('results by meaning keep their ranking', async () => {
+    const list = loaded([3, 9, 5], 3, { ...inbox, query: 'boats', meaning: true });
+    expect(uids(await refresh(list, serve([9, 3, 5, 7]), undefined, 2))).toEqual([9, 3, 5]);
+  });
+});
+
+describe('loading more', () => {
+  test('appends, and says when the folder changed in between', () => {
+    const list = loaded([9, 8, 7], 6);
+    expect(appendPage(list, page([6, 5, 4], 6), none)).toMatchObject({ complete: true });
+    // New mail pushed 7 on to this page.
+    const pushed = appendPage(list, page([7, 6, 5], 7), none);
+    expect(uids(pushed.list)).toEqual([9, 8, 7, 6, 5]);
+    expect(pushed.complete).toBe(false);
+    // 8 was deleted elsewhere: 6 is on neither page.
+    expect(appendPage(list, page([5, 4], 5), none).complete).toBe(false);
+    expect(appendPage(list, page([2, 1], 6, 8), none)).toEqual({ list, complete: false });
+  });
+});
+
+describe('own changes', () => {
+  test('only the message named is touched, not its namesake in another folder', () => {
+    const list = loaded([3, 2, 1], 3);
+    for (const other of [ref(2, 'Sent'), ref(2, 'INBOX', 8)]) {
+      expect(removeRows(list, [other])).toEqual(list);
+      expect(updateRows(list, [other], (row) => ({ ...row, subject: 'x' }))).toEqual(list);
+    }
+    expect(uids(removeRows(list, [ref(2)]))).toEqual([3, 1]);
+  });
+
+  test('removing twice counts once', () => {
+    const once = removeRows(loaded([3, 2, 1], 80), [ref(2)]);
+    expect(once.total).toBe(79);
+    expect(removeRows(once, [ref(2)]).total).toBe(79);
+  });
+
+  test('flags are set once, whatever their case', () => {
+    expect(withFlag(['\\seen', 'x'], '\\Seen', true)).toEqual(['x', '\\Seen']);
+    expect(withFlag(['\\seen', 'x'], '\\Seen', false)).toEqual(['x']);
+  });
+
+  test('the row below takes the place of the open message', () => {
+    const { rows } = loaded([4, 3, 2, 1], 4);
+    const next = (removed: number[], open: number) => rowAfter(rows, removed.map((uid) => ref(uid)), ref(open))?.uid;
+    expect(next([3], 3)).toBe(2);
+    expect(next([4, 3, 2], 3)).toBe(1);
+    expect(next([1], 1)).toBeUndefined();
+    expect(next([9], 9)).toBeUndefined();
+  });
+});
+
+describe('Latest', () => {
+  test('a newer request aborts and outdates the one before', () => {
+    const latest = new Latest();
+    const first = latest.begin();
+    const second = latest.begin();
+    expect(first.signal.aborted).toBe(true);
+    expect(first.current()).toBe(false);
+    expect(first.end()).toBe(false);
+    // The old one ending does not end the new one.
+    expect(second.current()).toBe(true);
+    expect(latest.pending).toBe(true);
+    expect(second.end()).toBe(true);
+    expect(latest.pending).toBe(false);
+  });
+
+  test('cancelling outdates without a successor', () => {
+    const latest = new Latest();
+    const ticket = latest.begin();
+    latest.cancel();
+    expect([ticket.signal.aborted, ticket.current(), latest.pending]).toEqual([true, false, false]);
+  });
+});
+
+test('recipients', () => {
+  expect(recipients('"Berg, Jonas" <jonas@example.test>, ann@example.test')).toBe('Berg, Jonas, ann@example.test');
+  expect(recipients('<ann@example.test>')).toBe('ann@example.test');
+  expect(recipients('A <a@x>, B <b@x>, C <c@x>, D <d@x>, E <e@x>')).toBe('A, B, C +2');
+  expect(recipients('"A \\"Al\\" B" <a@x>')).toBe('A "Al" B');
+  expect(recipients(' ')).toBe('(no recipient)');
+});

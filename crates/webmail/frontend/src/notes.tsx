@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { AlertTriangle, ChevronLeft, Menu, Plus, Trash2 } from 'lucide-react';
 import { Api } from './types';
+import { useOffline } from './connection';
 
 type Note = { id: string; title: string; text: string; created: number; modified: number };
 
@@ -32,7 +33,8 @@ export function NotesView({ api, onShowFolders, flash }: { api: Api; onShowFolde
   const load = useCallback(() => api<{ notes: Note[] }>('/api/notes')
     .then((data) => { setNotes(data.notes); setError(''); return data.notes; })
     .catch((err) => { setError((err as Error).message); return [] as Note[]; }), [api]);
-  useEffect(() => { load(); }, [load]);
+  const offline = useOffline();
+  useEffect(() => { if (!offline) load(); }, [load, offline]);
 
   const dirty = draft !== saved;
   function select(id: string | 'new' | null) {

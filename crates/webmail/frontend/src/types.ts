@@ -16,10 +16,12 @@ export type Message = {
   from: string; to: string; subject: string; snippet: string;
   has_attachments: boolean; suggestion?: Suggestion; labels?: Label[];
 };
-export type MessagePage = { total: number; messages: Message[] };
+export type MessagePage = { uidvalidity: number; total: number; messages: Message[] };
+/** What a bulk archive, delete, junk or move did; `moved_to` (its UIDs in the order of `done`) is null when it cannot be undone. */
+export type BulkMoved = { done: number[]; moved_to: { folder: string; uidvalidity: number; uids: number[] } | null };
 export type Attachment = { index: number; filename: string; content_type: string; size: number; inline: boolean };
 export type MessageDetail = {
-  uid: number; flags: string[]; size: number; internal_date: number;
+  uidvalidity: number; uid: number; flags: string[]; size: number; internal_date: number;
   from: string; to: string; cc: string; bcc: string; reply_to: string; message_id: string;
   in_reply_to: string; references: string;
   subject: string; date: string; text_body: string; html_body: string | null;
@@ -145,6 +147,9 @@ export function sortFolders(folders: Folder[]): Folder[] {
   const rank = (f: Folder) => (f.owner ? 8 : f.name === 'INBOX' ? 0 : f.special_use ? specialOrder[f.special_use] ?? 6 : 7);
   return [...folders].sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name));
 }
+
+/** Deleting here is for good (the server goes by the name, also in folders shared by others). */
+export const isTrash = (f: Folder | undefined) => Boolean(f) && sharedFolderName(f!).toLowerCase() === 'trash';
 
 export const isUserFolder = (f: Folder) => f.name !== 'INBOX' && !f.special_use && !f.owner;
 

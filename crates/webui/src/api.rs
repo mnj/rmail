@@ -535,15 +535,13 @@ async fn current_readiness(state: &AdminState) -> ReadinessConfig {
         .unwrap_or(fallback)
 }
 
-async fn fallback(method: Method, uri: axum::http::Uri) -> Response {
+async fn fallback(method: Method, uri: axum::http::Uri, headers: HeaderMap) -> Response {
     let path = uri.path();
     if method != Method::GET || path.starts_with("/api/") {
         return error(StatusCode::NOT_FOUND, "not found");
     }
-    match read_admin_static(path) {
-        Some((content_type, body)) => {
-            ([(header::CONTENT_TYPE, content_type)], body).into_response()
-        }
+    match admin_static(path, &headers) {
+        Some(response) => response,
         None if path == "/" || !path.contains('.') => (
             [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
             admin_app_html(),

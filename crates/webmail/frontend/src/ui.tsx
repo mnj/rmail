@@ -1,0 +1,223 @@
+// Interface pieces shared by the views: dialogs, menus, and how lazily
+// loaded parts wait and fail. `Modal` takes the same props as the admin
+// console's (crates/webui/frontend/src/ui.tsx), and a few more.
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { AlertTriangle, X } from 'lucide-react';
+
+export function IconButton({ label, onClick, children, disabled, active, className }: { label: string; onClick: () => void; children: React.ReactNode; disabled?: boolean; active?: boolean; className?: string }) {
+  return <button type="button" className={`icon ${active ? 'active' : ''} ${className || ''}`} aria-label={label} title={label} disabled={disabled} onClick={onClick}>{children}</button>;
+}
+
+/**
+ * Enter held down presses a button over and over, wherever the focus goes
+ * after each press: from Delete into the dialog that asks, and through it.
+ * One key press is one answer. (Space presses when it is let go.)
+ */
+export function ignoreHeldEnter(event: KeyboardEvent) {
+  if (event.repeat && event.key === 'Enter' && !(event.target as HTMLElement).closest('textarea, [contenteditable]')) event.preventDefault();
+}
+
+// ---------------------------------------------------------------------------
+// Overlays: dialogs and menus, the newest on top. Only the top one gets
+// Escape, and mail shortcuts are off while there is any.
+
+const overlays: object[] = [];
+
+export const overlayOpen = () => overlays.length > 0;
+
+/** Registers an overlay while mounted and handles keys for it while it is on top, wherever the focus is. */
+function useOverlay(onKey: (event: KeyboardEvent) => void) {
+  const handler = useRef(onKey);
+  handler.current = onKey;
+  const [overlay] = useState(() => ({}));
+  useLayoutEffect(() => {
+    overlays.push(overlay);
+    const listener = (event: KeyboardEvent) => {
+      if (overlays[overlays.length - 1] === overlay && !event.defaultPrevented && !event.isComposing) handler.current(event);
+    };
+    document.addEventListener('keydown', listener);
+    return () => {
+      document.removeEventListener('keydown', listener);
+      overlays.splice(overlays.indexOf(overlay), 1);
+    };
+  }, [overlay]);
+  return () => overlays[overlays.length - 1] === overlay;
+}
+
+/** The key is dealt with: neither the overlay below nor the mail shortcuts see it. */
+function consume(event: KeyboardEvent) {
+  event.preventDefault();
+  event.stopImmediatePropagation();
+}
+
+const focusable = 'a[href], button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), summary, [contenteditable="true"], [tabindex]:not([tabindex="-1"])';
+const visible = (element: HTMLElement) => element.getClientRects().length > 0;
+const focusables = (root: HTMLElement) => Array.from(root.querySelectorAll<HTMLElement>(focusable)).filter(visible);
+
+/** What had the focus when each dialog opened, for one opened out of another that has closed since. */
+const openers = new WeakMap<Element, HTMLElement | null>();
+
+function returnFocus(opener: HTMLElement | null) {
+  let target = opener;
+  while (target && !document.contains(target)) {
+    const dialog: Element | null = target.closest('[role="dialog"]');
+    target = (dialog && openers.get(dialog)) || null;
+  }
+  target?.focus();
+}
+
+/** Dialog that keeps keyboard focus inside while open and returns it to the opener on close. */
+export function Modal({ title, icon, label, children, footer, actions, onClose, onSubmit, onEscape, wide, small, className, locked, ...rest }: {
+  title: string; children: React.ReactNode; footer?: React.ReactNode; onClose: () => void; wide?: boolean;
+  /** Before the title. */
+  icon?: React.ReactNode;
+  /** The accessible name, when it is not the title. */
+  label?: string;
+  /** In the header, next to Close. */
+  actions?: React.ReactNode;
+  /** Makes the dialog a form. */
+  onSubmit?: (event: React.FormEvent) => void;
+  /** Instead of closing. */
+  onEscape?: () => void;
+  small?: boolean; className?: string;
+  /** Only its own buttons close it: no Close button, Escape or click outside. */
+  locked?: boolean;
+} & Pick<React.HTMLAttributes<HTMLElement>, 'onDragOver' | 'onDrop'>) {
+  const ref = useRef<HTMLElement>(null);
+  // Captured during the first render: autoFocus in the children moves focus before effects run.
+  const [opener] = useState(() => document.activeElement as HTMLElement | null);
+  const onTop = useOverlay((event) => {
+    const dialog = ref.current;
+    if (event.key === 'Escape' && !locked) {
+      consume(event);
+      (onEscape ?? onClose)();
+    } else if (event.key === 'Tab' && dialog) {
+      const items = focusables(dialog);
+      const first = items[0] ?? dialog;
+      const last = items[items.length - 1] ?? dialog;
+      const active = document.activeElement;
+      if (!dialog.contains(active) || (event.shiftKey ? active === first || active === dialog : active === last)) {
+        event.preventDefault();
+        (event.shiftKey ? last : first).focus();
+      }
+    }
+  });
+
+  useEffect(() => {
+    const dialog = ref.current;
+    if (!dialog) return;
+    openers.set(dialog, opener);
+    if (!dialog.contains(document.activeElement)) {
+      // On a touch screen a focused text field brings up the keyboard, over what there is to read.
+      const touch = window.matchMedia('(pointer: coarse)').matches;
+      const first = dialog.querySelector<HTMLElement>('[data-autofocus]')
+        ?? focusables(dialog).find((element) => !element.closest('header') && !(touch && element.matches('input, textarea')));
+      (first ?? dialog).focus();
+    }
+    return () => returnFocus(opener);
+  }, [opener]);
+
+  // A control that is removed or disabled drops the focus on the page behind.
+  useEffect(() => {
+    const active = document.activeElement;
+    if (onTop() && (!active || active === document.body)) ref.current?.focus();
+  });
+
+  const Box = (onSubmit ? 'form' : 'section') as 'section';
+  return (
+    <div className="dialog-scrim" onMouseDown={(event) => !locked && event.target === event.currentTarget && onClose()}>
+      <Box {...rest} ref={ref} tabIndex={-1} className={`dialog ${wide ? 'wide' : ''} ${small ? 'small' : ''} ${className ?? ''}`} role="dialog" aria-modal="true" aria-label={label ?? title} onSubmit={onSubmit}>
+        <header>
+          <h2>{icon}{title}</h2>
+          <div className="header-actions">{actions}{!locked && <IconButton label="Close" onClick={onClose}><X size={16} /></IconButton>}</div>
+        </header>
+        {children}
+        {footer && <footer>{footer}</footer>}
+      </Box>
+    </div>
+  );
+}
+
+/**
+ * A button that opens a menu. `children` gets a function that closes it; a
+ * menu item that opens something else calls that first.
+ */
+export function Menu({ label, icon, right, className, onOpen, children }: { label: string; icon: React.ReactNode; right?: boolean; className?: string; onOpen?: () => void; children: (close: () => void) => React.ReactNode }) {
+  const [open, setOpen] = useState(false);
+  const anchor = useRef<HTMLSpanElement>(null);
+  const close = () => {
+    setOpen(false);
+    anchor.current?.querySelector('button')?.focus();
+  };
+  return (
+    <span className={`menu-anchor ${className ?? ''}`} ref={anchor}>
+      <button type="button" className="icon" aria-label={label} title={label} aria-haspopup="menu" aria-expanded={open} onClick={() => { if (open) close(); else { onOpen?.(); setOpen(true); } }}>{icon}</button>
+      {open && <MenuList right={right} label={label} anchor={anchor} onClose={close} onLeave={() => setOpen(false)}>{children(close)}</MenuList>}
+    </span>
+  );
+}
+
+function MenuList({ label, right, anchor, onClose, onLeave, children }: { label: string; right?: boolean; anchor: React.RefObject<HTMLSpanElement | null>; onClose: () => void; onLeave: () => void; children: React.ReactNode }) {
+  const ref = useRef<HTMLDivElement>(null);
+  const leave = useRef(onLeave);
+  leave.current = onLeave;
+  useOverlay((event) => {
+    const items = ref.current ? focusables(ref.current) : [];
+    const at = items.indexOf(document.activeElement as HTMLElement);
+    const go = (index: number) => { consume(event); items[(index + items.length) % items.length]?.focus(); };
+    switch (event.key) {
+      case 'Escape': consume(event); onClose(); break;
+      case 'ArrowDown': go(at + 1); break;
+      case 'ArrowUp': go(at < 0 ? -1 : at - 1); break;
+      case 'Home': go(0); break;
+      case 'End': go(-1); break;
+      case 'Tab': onLeave(); break;
+      default:
+    }
+  });
+  // Also when the items are replaced (a menu within the menu).
+  useEffect(() => { if (ref.current && !ref.current.contains(document.activeElement)) focusables(ref.current)[0]?.focus(); });
+  useEffect(() => {
+    const outside = (event: PointerEvent) => { if (!anchor.current?.contains(event.target as Node)) leave.current(); };
+    document.addEventListener('pointerdown', outside);
+    return () => document.removeEventListener('pointerdown', outside);
+  }, [anchor]);
+  return <div ref={ref} className={`menu ${right ? 'right' : ''}`} role="menu" aria-label={label}>{children}</div>;
+}
+
+// ---------------------------------------------------------------------------
+// Parts loaded when first opened
+
+/** `React.lazy` for a named export, asking once more when the first request for it fails. */
+export function lazyPart<Props>(load: () => Promise<React.ComponentType<Props>>): React.LazyExoticComponent<React.ComponentType<Props>> {
+  const again = () => new Promise<void>((resolve) => { window.setTimeout(resolve, 1000); }).then(load);
+  return React.lazy(() => load().catch(again).then((component) => ({ default: component })));
+}
+
+/**
+ * Around a lazily loaded part: says that it is loading, and when it cannot be
+ * loaded says that instead of taking the whole app down. `onClose` for a
+ * dialog; without it the part fills the pane.
+ */
+export function Part({ title, onClose, children }: { title: string; onClose?: () => void; children: React.ReactNode }) {
+  const frame = (body: React.ReactNode) => (onClose
+    ? <Modal title={title} small onClose={onClose}>{body}</Modal>
+    : <section className="calendar-pane pane-status" aria-label={title}>{body}</section>);
+  return (
+    <PartBoundary fallback={frame(<div className="part-failed" role="alert"><p><AlertTriangle size={16} /> {title} could not be loaded. Check your connection, or reload to get the latest version.</p><button type="button" className="secondary" onClick={() => window.location.reload()}>Reload</button></div>)}>
+      <React.Suspense fallback={frame(<p className="muted part-loading" role="status">Loading…</p>)}>{children}</React.Suspense>
+    </PartBoundary>
+  );
+}
+
+class PartBoundary extends React.Component<{ fallback: React.ReactNode; children: React.ReactNode }, { failed: boolean }> {
+  state = { failed: false };
+
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+
+  render() {
+    return this.state.failed ? this.props.fallback : this.props.children;
+  }
+}
