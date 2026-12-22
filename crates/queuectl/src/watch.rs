@@ -8,6 +8,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Borders, Cell, Paragraph, Row, Table, TableState},
 };
+use rmail_common::terminal::printable;
 use rmail_common::tracking::{
     TrackingEvent, recent_events, service_socket_path, watcher_directory,
 };
@@ -42,7 +43,7 @@ fn run_plain(feed: &mut EventFeed, dns: &ReverseDns, mut state: WatchState) -> R
             state.add(event.clone());
             state.request_dns(dns);
             state.apply_dns(dns);
-            println!(
+            let line = format!(
                 "{} {:8} {:9} {:16} {} -> {} {}{}",
                 display_time(event.timestamp_ms),
                 event.service,
@@ -56,6 +57,9 @@ fn run_plain(feed: &mut EventFeed, dns: &ReverseDns, mut state: WatchState) -> R
                     .map(|code| format!(" [{code}]"))
                     .unwrap_or_default()
             );
+            // Details and host names come from the other side. The full-screen
+            // view needs no care: its widgets drop control characters.
+            println!("{}", printable(&line));
         }
     }
 }
