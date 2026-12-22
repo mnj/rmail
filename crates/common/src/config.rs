@@ -586,6 +586,18 @@ pub struct SecurityConfig {
     /// address. Empty disables the PROXY protocol.
     #[serde(default)]
     pub proxy_protocol_trusted_networks: Vec<String>,
+    /// Open HTTP connections the admin console and webmail each accept.
+    #[serde(default = "default_http_max_connections")]
+    pub http_max_connections: usize,
+    /// Of those, the most from one client address (IPv6: one /64). Behind a
+    /// trusted proxy this limits the client's requests in progress instead.
+    #[serde(default = "default_http_max_connections_per_client")]
+    pub http_max_connections_per_client: usize,
+    /// Reverse proxies in front of the admin console and webmail whose
+    /// `X-Forwarded-For` or `Forwarded` header names the client. Empty: the
+    /// connection's own address is the client's.
+    #[serde(default)]
+    pub http_trusted_proxies: Vec<String>,
     /// RFC 9738 MESSAGELIMIT: the most messages one IMAP command may touch.
     /// Zero (the default) means no limit and the extension is not advertised.
     #[serde(default)]
@@ -651,6 +663,9 @@ impl Default for SecurityConfig {
             greylist_persist_interval_secs: default_greylist_persist_interval_secs(),
             dnsbl_zones: Vec::new(),
             proxy_protocol_trusted_networks: Vec::new(),
+            http_max_connections: default_http_max_connections(),
+            http_max_connections_per_client: default_http_max_connections_per_client(),
+            http_trusted_proxies: Vec::new(),
             imap_message_limit: 0,
             srs_domain: String::new(),
             dmarc_failure_reports: false,
@@ -813,6 +828,17 @@ fn default_smtp_max_concurrent_sessions() -> usize {
 
 fn default_imap_max_concurrent_sessions() -> usize {
     1_000
+}
+
+fn default_http_max_connections() -> usize {
+    4_096
+}
+
+/// Room for an office behind one address: each phone holds an ActiveSync
+/// Ping open, each JMAP client an event stream, and browsers open up to six
+/// connections.
+fn default_http_max_connections_per_client() -> usize {
+    512
 }
 
 fn default_imap_max_connections_per_minute() -> usize {

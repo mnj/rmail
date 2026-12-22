@@ -9,7 +9,6 @@ use argon2::{
 };
 use rand::rngs::OsRng;
 use rmail_common::config::Config;
-use rmail_common::http::serve_connection;
 use rmail_common::net::bind_tcp_listener_with_config;
 use rmail_common::runtime::GracefulShutdown;
 use rmail_queue_manager::spool::Spool;
@@ -930,62 +929,6 @@ fn settings_view_sync(db_path: &str) -> Result<serde_json::Value> {
     Ok(view)
 }
 
-/// Accept connections on `listener` until shutdown, terminating TLS when a
-/// context is available.
-fn spawn_listener(
-    listeners: &mut JoinSet<()>,
-    addr: String,
-    listener: tokio::net::TcpListener,
-    app: axum::Router,
-    tls: rmail_common::tls::ServerTlsReceiver,
-    listener_shutdown: GracefulShutdown,
-) {
-    listeners.spawn(async move {
-        let mut shutdown_signal = listener_shutdown.subscribe();
-        loop {
-            if *shutdown_signal.borrow() {
-                break;
-            }
-            let (stream, peer) = tokio::select! {
-                _ = shutdown_signal.changed() => break,
-                accepted = listener.accept() => match accepted {
-                    Ok(value) => value,
-                    Err(e) => {
-                        web_log!("error", "listener_accept_failed", { "address": addr, "error": e.to_string() });
-                        break;
-                    }
-                },
-            };
-            let session = listener_shutdown.start_session();
-            let tls_context = tls.borrow().clone();
-            let app = app.clone();
-            let stop = listener_shutdown.subscribe();
-            tokio::spawn(async move {
-                let _session = session;
-                let served = match tls_context {
-                    Some(context) => {
-                        match timeout(Duration::from_secs(15), context.acceptor.accept(stream)).await {
-                            Ok(Ok(stream)) => serve_connection(stream, Some(peer), app, Some(stop)).await,
-                            Ok(Err(error)) => {
-                                web_log!("error", "tls_handshake_failed", { "peer": peer.to_string(), "error": error.to_string() });
-                                return;
-                            }
-                            Err(_) => {
-                                web_log!("warn", "tls_handshake_timeout", { "peer": peer.to_string() });
-                                return;
-                            }
-                        }
-                    }
-                    None => serve_connection(stream, Some(peer), app, Some(stop)).await,
-                };
-                if let Err(error) = served {
-                    web_log!("debug", "connection_error", { "peer": peer.to_string(), "error": error.to_string() });
-                }
-            });
-        }
-    });
-}
-
 #[tokio::main]
 async fn main() -> Result<()> {
     rmail_common::logfile::record_exit(run().await)
@@ -1060,17 +1003,15 @@ async fn run() -> Result<()> {
     );
     let listener_config = cfg.global.tcp_listener.clone();
     let shutdown = GracefulShutdown::new();
+    let server = rmail_common::http::HttpServer::new("web", &cfg.security, shutdown.clone())?;
     let mut listeners = JoinSet::new();
     for addr in bind_addrs {
         let listener = bind_tcp_listener_with_config(&addr, &listener_config)?;
         web_log!("info", "listener_started", { "address": addr, "tls_configured": tls_active });
-        spawn_listener(
-            &mut listeners,
-            addr,
-            listener,
-            app.clone(),
-            tls.1.clone(),
-            shutdown.clone(),
+        listeners.spawn(
+            server
+                .clone()
+                .listen(addr, listener, app.clone(), tls.1.clone()),
         );
     }
     // Plain HTTP (port 80): ACME challenges and a redirect to HTTPS.
@@ -1079,13 +1020,10 @@ async fn run() -> Result<()> {
         let listener = bind_tcp_listener_with_config(&addr, &listener_config)
             .with_context(|| format!("binding the plain HTTP listener {addr}"))?;
         web_log!("info", "http_listener_started", { "address": addr });
-        spawn_listener(
-            &mut listeners,
-            addr,
-            listener,
-            http_app.clone(),
-            no_tls.clone(),
-            shutdown.clone(),
+        listeners.spawn(
+            server
+                .clone()
+                .listen(addr, listener, http_app.clone(), no_tls.clone()),
         );
     }
     rmail_common::heartbeat::spawn(&mail_root, "web");

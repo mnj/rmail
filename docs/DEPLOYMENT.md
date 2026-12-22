@@ -598,6 +598,9 @@ Mail-protocol resource limits are the `security.*` settings:
 - `smtp_max_recipients` — recipients per port-25 transaction (default: `100`)
 - `submission_max_recipients` — recipients per authenticated submission transaction (default: `50`)
 - `submission_max_messages_per_minute` — accepted messages per authenticated account in a rolling minute (default: `30`)
+- `http_max_connections` — open connections the admin console and webmail each accept (default: `4096`)
+- `http_max_connections_per_client` — of those, the most from one address, or one IPv6 /64 (default: `512`). Everyone behind one NAT shares an address, and each phone (ActiveSync) and JMAP app holds a connection open while it waits for mail, so raise it for a large office
+- `http_trusted_proxies` — reverse proxies whose `X-Forwarded-For` or `Forwarded` header names the client (default: none; see [Behind a reverse proxy](#behind-a-reverse-proxy))
 - `submission_require_from_alignment` — when `true`, every parsed RFC 5322 `From` mailbox on authenticated submission must be the authenticated mailbox or an alias that delivers to it; missing, malformed, or mismatched author fields are rejected (default: `false`)
 - `admin_password_policy` — rules for the admin console password, applied when it is set or changed: `min_length` (default `10`), `max_length` (`128`), `require_lowercase`, `require_uppercase`, `require_digit`, `require_symbol` (all `false`) and `forbid_username` (`true`). Also editable in the console under Settings → Authentication.
 
@@ -1286,6 +1289,23 @@ The admin console uses dedicated browser routes for its main operating areas: `/
 `/accounts`, `/routing`, `/domains`, `/delivery`, `/organization`, `/settings`, `/certificates`,
 `/observability`, and `/system`. These routes are served through the same single-page frontend, so a reverse proxy should pass unknown non-API paths to
 `rmail_web` rather than returning its own 404 page.
+
+#### Behind a reverse proxy
+
+To the console and webmail, every connection from a reverse proxy comes from the proxy's address.
+Name the proxy in `security.http_trusted_proxies` (addresses or networks such as `10.0.0.0/8`), or
+one person's wrong passwords lock everyone out and all clients share one connection limit:
+
+```bash
+rmail_ctl settings set security.http_trusted_proxies '["127.0.0.1", "::1"]'
+```
+
+For connections from those addresses the client is read from `X-Forwarded-For` or `Forwarded`,
+starting at the right-hand end and passing over further trusted proxies; what the client itself
+wrote to the left of that is ignored. Sign-in limits, connection limits and logs of webmail, JMAP,
+CalDAV/CardDAV, WebDAV, ActiveSync and the console all use the result. List only proxies you run,
+as they can claim any address, and have the proxy append to or replace the header it uses. A proxy
+that sets one of the two headers should remove the other: when they disagree, neither is believed.
 
 ### The outbound queue
 

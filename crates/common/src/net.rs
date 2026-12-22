@@ -106,7 +106,7 @@ pub async fn accept_retrying(
     retry_accept(component, address, || listener.accept()).await
 }
 
-async fn retry_accept<T, F, Fut>(component: &str, address: &str, mut accept: F) -> T
+pub(crate) async fn retry_accept<T, F, Fut>(component: &str, address: &str, mut accept: F) -> T
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = std::io::Result<T>>,

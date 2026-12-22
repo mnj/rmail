@@ -240,11 +240,7 @@ async fn log_request(request: Request, next: Next) -> Response {
     let request_id = rmail_common::tracking::new_tracking_id("webmail-http");
     let method = request.method().clone();
     let path = logged_path(request.uri().path());
-    let peer = request
-        .extensions()
-        .get::<Peer>()
-        .and_then(|peer| peer.0)
-        .map(|address| address.to_string());
+    let peer = request.extensions().get::<Peer>().and_then(Peer::label);
     let response = next.run(request).await;
     webmail_log!("info", "request_completed", { "request_id": request_id, "peer": peer, "method": method.as_str(), "path": path, "status": response.status().as_u16() });
     response

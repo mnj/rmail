@@ -251,11 +251,7 @@ async fn log_request(request: Request, next: Next) -> Response {
     let request_id = rmail_common::tracking::new_tracking_id("admin-http");
     let method = request.method().clone();
     let path = request.uri().path().to_string();
-    let peer = request
-        .extensions()
-        .get::<Peer>()
-        .and_then(|peer| peer.0)
-        .map(|address| address.to_string());
+    let peer = request.extensions().get::<Peer>().and_then(Peer::label);
     let response = next.run(request).await;
     web_log!("info", "request_completed", { "request_id": request_id, "peer": peer, "method": method.as_str(), "path": path, "status": response.status().as_u16() });
     response
@@ -1423,7 +1419,7 @@ async fn update_settings(
     })
     .await;
     if let Ok(view) = &result {
-        web_log!("info", "settings_updated", { "peer": peer.0.map(|a| a.to_string()), "revision": view["revision"] });
+        web_log!("info", "settings_updated", { "peer": peer.label(), "revision": view["revision"] });
     }
     outcome(result, StatusCode::UNPROCESSABLE_ENTITY)
 }
@@ -1451,7 +1447,7 @@ async fn restart_services(
     })
     .await;
     if let Ok(body) = &result {
-        web_log!("info", "services_restart_requested", { "peer": peer.0.map(|a| a.to_string()), "services": body["restarting"] });
+        web_log!("info", "services_restart_requested", { "peer": peer.label(), "services": body["restarting"] });
     }
     outcome(result, StatusCode::BAD_REQUEST)
 }
