@@ -1298,6 +1298,28 @@ pub fn transfer_messages_between_accounts(
     Ok(requested.into_iter().zip(destination_uids).collect())
 }
 
+/// A new file name for a message moved or copied to another folder. It
+/// replaces the suffix of the transfer before: added up, a few moves back and
+/// forth would make the name longer than file systems allow.
+fn transferred_filename(filename: &str, operation: &str) -> Result<String> {
+    let original = [".moved.", ".copy."]
+        .iter()
+        .filter_map(|suffix| filename.find(suffix))
+        .min()
+        .map_or(filename, |end| &filename[..end]);
+    // Names other software made may be long already.
+    let mut end = original.len().min(120);
+    while !original.is_char_boundary(end) {
+        end -= 1;
+    }
+    let original = original[..end].trim_end_matches('.');
+    Ok(format!(
+        "{original}.{operation}.{}.{}",
+        SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos(),
+        rand::random::<u64>()
+    ))
+}
+
 pub fn transfer_messages_by_uid(
     maildir_root: &Path,
     domain: &str,
@@ -1400,13 +1422,7 @@ pub fn transfer_messages_by_uid(
         };
         let source_path = message_path(&source_dir, &subdir, &filename)?;
         let operation = if move_messages { "moved" } else { "copy" };
-        let destination_filename = format!(
-            "{}.{}.{}.{}",
-            filename,
-            operation,
-            SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos(),
-            rand::random::<u64>()
-        );
+        let destination_filename = transferred_filename(&filename, operation)?;
         let destination_path = message_path(&destination_dir, &subdir, &destination_filename)?;
         if move_messages {
             fs::rename(&source_path, &destination_path).with_context(|| {
@@ -1517,12 +1533,7 @@ pub fn move_message_by_uid(
     let mut destination_filename = filename.clone();
     let mut destination_path = message_path(&destination_dir, &subdir, &destination_filename)?;
     if destination_path.exists() {
-        destination_filename = format!(
-            "{}.moved.{}.{}",
-            filename,
-            SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos(),
-            rand::random::<u64>()
-        );
+        destination_filename = transferred_filename(&filename, "moved")?;
         destination_path = message_path(&destination_dir, &subdir, &destination_filename)?;
     }
     fs::rename(&source_path, &destination_path).with_context(|| {
@@ -1627,12 +1638,7 @@ pub fn copy_message_by_uid(
         |row| row.get(0),
     )?;
     allocatable_uid(uidnext)?;
-    let destination_filename = format!(
-        "{}.copy.{}.{}",
-        filename,
-        SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos(),
-        rand::random::<u64>()
-    );
+    let destination_filename = transferred_filename(&filename, "copy")?;
     let destination_path = message_path(&destination_dir, &subdir, &destination_filename)?;
     fs::copy(&source_path, &destination_path).with_context(|| {
         format!(
@@ -3056,6 +3062,29 @@ mod tests {
         let (folder, messages) = load_folder(td.path(), "example.test", "user", "INBOX").unwrap();
         assert_eq!(messages[0].uid, 2);
         assert_eq!(folder.uidnext, 3);
+    }
+
+    #[test]
+    fn a_message_can_be_moved_back_and_forth_any_number_of_times() {
+        let td = tempfile::tempdir().unwrap();
+        let md = td.path().join("example.test/user/Maildir");
+        write_msg(&md, &"n".repeat(250), b"Subject: moved\r\n\r\nbody");
+        let (_, messages) = load_folder(td.path(), "example.test", "user", "INBOX").unwrap();
+        let mut uid = messages[0].uid;
+        for round in 0..20 {
+            let (from, to) = match round % 2 {
+                0 => ("INBOX", "Archive"),
+                _ => ("Archive", "INBOX"),
+            };
+            let moved =
+                transfer_messages_by_uid(td.path(), "example.test", "user", from, &[uid], to, true)
+                    .unwrap();
+            assert_eq!(moved.len(), 1);
+            uid = moved[0].1;
+        }
+        let (_, messages) = load_folder(td.path(), "example.test", "user", "INBOX").unwrap();
+        assert_eq!(messages.len(), 1);
+        assert!(messages[0].path.is_file());
     }
 
     #[test]
