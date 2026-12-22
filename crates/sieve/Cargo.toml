@@ -5,3 +5,4 @@ edition = "2024"
 description = "Sieve (RFC 5228) mail filtering language: parser and interpreter"
 
 [dependencies]
+rmail_common = { path = "../common" }

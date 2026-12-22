@@ -415,3 +415,294 @@ fn text_blocks_and_comments_work_in_scripts() {
     );
     assert_eq!(v.reason, "Line one\r\n");
 }
+
+/// Whether `test` holds for `raw`.
+fn holds(require: &str, test: &str, raw: &[u8]) -> bool {
+    let script = format!("require [{require}]; if {test} {{ discard; }}");
+    run_with(&script, raw, "a@x.test", "bob@example.com") == vec![Action::Discard]
+}
+
+/// RFC 5228 section 2.7.2: encoded words are decoded before comparing.
+#[test]
+fn header_tests_decode_encoded_words() {
+    let raw = b"From: =?UTF-8?B?SsO4cmdlbiBTw7hyZW5zZW4=?= <jorgen@example.org>\r\n\
+Subject: =?iso-8859-1?Q?F=F8dselsdag_p=E5?=\r\n =?UTF-8?Q?_l=C3=B8rdag?=\r\n\r\nb";
+    let t = |test: &str| holds("\"copy\"", test, raw);
+    assert!(t("header :contains \"subject\" \"fødselsdag på lørdag\""));
+    assert!(t("header :is \"subject\" \"Fødselsdag på lørdag\""));
+    assert!(t("header :matches \"subject\" \"f?dselsdag*l?rdag\""));
+    assert!(t("header :contains \"from\" \"Jørgen Sørensen\""));
+    assert!(t("header :contains \"from\" \"jorgen@example.org\""));
+    assert!(!t("header :contains \"subject\" \"iso-8859-1\""));
+}
+
+#[test]
+fn address_tests_read_folded_lists_quotes_and_groups() {
+    let raw = b"From: \"Doe, \\\"J\\\" <x@no.test>\" <jane@example.org>\r\n\
+To: \"Smith, Bob\"\r\n <bob@example.com>,\r\n\tTeam: ann@example.net,\r\n Carl <carl@example.net>;,\r\n (a, b) dora@example.com\r\n\
+Cc: undisclosed-recipients:;\r\n\r\nb";
+    let t = |test: &str| holds("\"relational\", \"comparator-i;ascii-numeric\"", test, raw);
+    assert!(t("address :is \"from\" \"jane@example.org\""));
+    assert!(!t("address :contains \"from\" \"no.test\""));
+    for one in [
+        "bob@example.com",
+        "ann@example.net",
+        "carl@example.net",
+        "dora@example.com",
+    ] {
+        assert!(t(&format!("address \"to\" \"{one}\"")), "{one}");
+    }
+    assert!(t("address :count \"eq\" \"to\" \"4\""));
+    assert!(t("address :localpart :is \"to\" \"ann\""));
+    assert!(t("address :count \"eq\" \"cc\" \"0\""));
+}
+
+const FLAGS: &str = "\"imap4flags\", \"relational\", \"comparator-i;ascii-numeric\"";
+
+/// RFC 5232 section 4, on the internal variable.
+#[test]
+fn hasflag_tests_the_current_flags() {
+    let t = |set: &str, test: &str| {
+        run(&format!(
+            "require [{FLAGS}]; {set} if hasflag {test} {{ discard; }}"
+        )) == vec![Action::Discard]
+    };
+    let ab = "setflag \"A B\";";
+    assert!(t(ab, ":is \"b A\""));
+    assert!(t(ab, "[\"b\", \"A\"]"));
+    assert!(t(ab, ":count \"ge\" :comparator \"i;ascii-numeric\" \"2\""));
+    assert!(!t(
+        ab,
+        ":count \"ge\" :comparator \"i;ascii-numeric\" \"3\""
+    ));
+    let many =
+        "setflag \"NonJunk Junk gnus-forward $Forwarded NotJunk JunkRecorded $Junk $NotJunk\";";
+    for keys in [
+        "\"Junk\"",
+        "\"forward\"",
+        "[\"label\", \"forward\"]",
+        "[\"junk\", \"forward\"]",
+        "\"junk forward\"",
+        "\"forward junk\"",
+    ] {
+        assert!(t(many, &format!(":contains {keys}")), "{keys}");
+    }
+    assert!(!t(many, ":contains \"label\""));
+    assert!(!t(many, ":contains [\"label1\", \"label2\"]"));
+    assert!(!t("", "\"\\\\Seen\""));
+    assert!(t("addflag \"\\\\Seen\";", "\"\\\\seen\""));
+    assert!(!t(
+        "addflag \"\\\\Seen\"; removeflag \"\\\\SEEN\";",
+        "\"\\\\Seen\""
+    ));
+    assert!(err("if hasflag \"A\" { keep; }").contains("imap4flags"));
+}
+
+/// Flags IMAP would refuse are left out and the others kept.
+#[test]
+fn flag_lists_are_split_and_checked() {
+    let flags = |list: &str| match run(&format!("require \"imap4flags\"; keep :flags {list};"))
+        .as_slice()
+    {
+        [Action::Keep { flags }] => flags.join(","),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(
+        flags(r#"["\\Deleted \\Answered", "", "  $a  $A $b "]"#),
+        "\\Deleted,\\Answered,$a,$b"
+    );
+    assert_eq!(
+        flags(r#"["\\Recent", "\\Made-Up", "bl\u00e5b\u00e6r", "blå", "a(b", "a]", "a\"b", "ok"]"#),
+        "blu00e5bu00e6r,ok"
+    );
+    assert_eq!(flags(&format!("\"{}\"", "x".repeat(4000))), "");
+}
+
+/// One copy per folder, with the flags given last (RFC 5228 section 2.10.3,
+/// RFC 5232 section 3).
+#[test]
+fn a_folder_gets_one_copy_with_the_last_flags() {
+    assert_eq!(run("keep; keep;"), vec![keep()]);
+    assert_eq!(
+        run(
+            r#"require ["fileinto", "imap4flags"]; fileinto :flags "a" "W"; fileinto :flags "b" "W";"#
+        ),
+        vec![Action::FileInto {
+            folder: "W".into(),
+            flags: vec!["b".into()]
+        }]
+    );
+}
+
+/// The message of RFC 5173 section 5.2.
+const NESTED: &[u8] = b"From: Whomever\r\n\
+To: Someone\r\n\
+Date: Whenever\r\n\
+Subject: whatever\r\n\
+Content-Type: multipart/mixed; boundary=outer\r\n\
+\r\n\
+ This is a multi-part message in MIME format.\r\n\
+--outer\r\n\
+Content-Type: multipart/alternative; boundary=inner\r\n\
+\r\n\
+ This is a nested multi-part message in MIME format.\r\n\
+--inner\r\n\
+Content-Type: text/plain; charset=us-ascii\r\n\
+\r\n\
+ Hello\r\n\
+--inner\r\n\
+Content-Type: text/html; charset=us-ascii\r\n\
+\r\n\
+ <html><body>Hello</body></html>\r\n\
+--inner--\r\n\
+\r\n\
+ This is the end of the inner MIME multipart.\r\n\
+--outer\r\n\
+Content-Type: message/rfc822\r\n\
+\r\n\
+From: Someone Else\r\n\
+Subject: hello request\r\n\
+\r\n\
+ Please say Hello\r\n\
+--outer--\r\n\
+\r\n\
+This is the end of the outer MIME multipart.\r\n";
+
+#[test]
+fn body_content_picks_parts_by_type() {
+    let t = |test: &str| {
+        holds(
+            "\"body\", \"relational\", \"comparator-i;ascii-numeric\"",
+            test,
+            NESTED,
+        )
+    };
+    assert!(t("body :content \"multipart\" :contains \"MIME\""));
+    assert!(t(
+        "body :content \"multipart/mixed\" :contains \"end of the outer\""
+    ));
+    assert!(!t("body :content \"multipart/mixed\" :contains \"inner\""));
+    assert!(t("body :content \"text/plain\" :contains \"Hello\""));
+    assert!(t("body :content \"text/html\" :contains \"<body>Hello\""));
+    assert!(!t("body :content \"text/plain\" :contains \"<body>\""));
+    assert!(t("body :content \"text\" :count \"eq\" \"3\""));
+    // The header of an attached message, not its body.
+    assert!(t("body :content \"message/rfc822\" :contains \"Hello\""));
+    assert!(!t("body :content \"message/rfc822\" :contains \"Please\""));
+    assert!(t(
+        "body :content [\"image\", \"text\"] :contains \"Please say\""
+    ));
+    // "" is every type; types that are none match nothing.
+    assert!(t("body :content \"\" :contains \"Please say\""));
+    assert!(t("body :content \"\" :contains \"nested multi-part\""));
+    assert!(!t("body :content \"audio/mp3\" :contains \"\""));
+    assert!(!t(
+        "body :content [\"text/\", \"/plain\", \"text/plain/x\"] :contains \"\""
+    ));
+    // No match spans two parts.
+    assert!(!t("body :content \"text\" :matches \"*Hello*Please*\""));
+    assert!(t("body :raw :matches \"*Hello*Please*\""));
+    assert!(t("body :raw :contains \"--inner\""));
+    assert!(!t("body :text :contains \"--inner\""));
+}
+
+/// The bug: `body` looked at the encoded bytes, so base64 and
+/// quoted-printable text never matched.
+#[test]
+fn body_text_is_decoded_and_converted() {
+    let raw = b"Subject: x\r\nContent-Type: multipart/alternative; boundary=b\r\n\r\n\
+--b\r\nContent-Type: text/plain; charset=iso-8859-1\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n\
+K=F8b billige pi=\r\nller nu\r\n\
+--b\r\nContent-Type: text/html; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n\
+PHA+R3JhdGlzIDxiPnBlbmdlPC9iPiB0aWwgPGEgaHJlZj0iaHR0cDovL3NwYW0u\r\ndGVzdC8iPmRpZzwvYT48L3A+\r\n--b--\r\n";
+    let t = |test: &str| holds("\"body\"", test, raw);
+    assert!(t("body :contains \"køb billige piller\""));
+    assert!(t("body :text :contains \"gratis penge til dig\""));
+    assert!(t("body :contains \"http://spam.test/\""));
+    assert!(t("body :content \"text/html\" :contains \"<b>penge\""));
+    assert!(!t("body :content \"text/html\" :contains \"gratis penge\""));
+    assert!(!t("body :raw :contains \"piller\""));
+    assert!(t("body :raw :contains \"K=F8b\""));
+    // Unlabelled UTF-8, and a single part.
+    let plain = "Subject: x\r\n\r\nsmørrebrød\r\npå bordet\r\n".as_bytes();
+    assert!(holds(
+        "\"body\"",
+        "body :contains \"SMøRREBRøD\r\npå\"",
+        plain
+    ));
+    assert!(err("require \"body\"; if body :raw :text \"x\" { keep; }").contains("only one of"));
+}
+
+/// Without an empty line there is no body, and every test on it is false.
+#[test]
+fn a_message_without_a_body_matches_nothing() {
+    for transform in [":raw", ":text", ":content \"\""] {
+        let test = format!("body {transform} :contains \"\"");
+        assert!(!holds("\"body\"", &test, b"Subject: x"), "{test}");
+        assert!(holds("\"body\"", &test, b"Subject: x\r\n\r\n"), "{test}");
+    }
+}
+
+/// Tens of thousands of `elsif` fit in a script; following them must not
+/// take a stack frame each.
+#[test]
+fn a_long_elsif_chain_does_not_overflow_the_stack() {
+    let mut script = String::from("if false {}");
+    while script.len() + 40 < 1 << 20 {
+        script.push_str("elsif false{}");
+    }
+    script.push_str("else{discard;}");
+    let handle = std::thread::Builder::new()
+        .stack_size(1 << 20)
+        .spawn(move || run(&script))
+        .unwrap();
+    assert_eq!(handle.join().unwrap(), vec![Action::Discard]);
+}
+
+/// A script that would compare for hours fails, and the message is kept.
+#[test]
+fn work_is_bounded() {
+    let mut raw = b"Subject: x\r\n\r\n".to_vec();
+    raw.resize(4 << 20, b'a');
+    let tests = "body :contains \"b\",".repeat(2000);
+    let script = Script::parse(&format!(
+        "require \"body\"; if anyof({tests} false) {{ discard; }}"
+    ))
+    .unwrap();
+    assert!(matches!(
+        script.run(&Message::new(&raw, "a@b.test", "c@d.test")),
+        Err(Error::Limit(_))
+    ));
+}
+
+/// Input nobody would write on purpose does not panic.
+#[test]
+fn malformed_messages_do_not_panic() {
+    let script = Script::parse(
+        "require [\"body\", \"envelope\"]; if anyof(header :matches \"*\" \"*\", header :contains [\"from\", \"subject\", \"\"] \"é\", address :domain :contains [\"from\", \"to\"] \"é\", envelope :localpart \"to\" \"é\", body :contains \"é\", body :content [\"\", \"text\"] :matches \"é*é\", body :raw \"é\") { discard; }",
+    )
+    .unwrap();
+    let mut cases: Vec<Vec<u8>> = [
+        "",
+        "\r\n",
+        ":",
+        " x\r\n y",
+        "From: <\r\nTo: \"\\\r\nSubject: =?\r\n\r\n",
+        "From: (((\r\nTo: <@:>,;:,<\"\r\nSubject: =?x?q?=?=\r\n\r\n=",
+        "Content-Type: multipart/x; boundary=\r\n\r\n--\r\n--\r\n----",
+        "Content-Type: message/rfc822\r\n\r\nContent-Type: message/rfc822\r\n\r\nContent-Type: message/rfc822\r\n\r\n",
+        "Content-Type: text/html\r\n\r\n<&#;<style",
+    ]
+    .iter()
+    .map(|case| case.as_bytes().to_vec())
+    .collect();
+    for cut in 0..NESTED.len() {
+        cases.push(NESTED[..cut].to_vec());
+    }
+    cases.push((0..=255u8).cycle().take(5000).collect());
+    for raw in cases {
+        for address in ["", "@", "é@é", "\"\"@"] {
+            script.run(&Message::new(&raw, address, address)).unwrap();
+        }
+    }
+}

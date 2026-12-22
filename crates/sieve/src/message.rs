@@ -1,11 +1,20 @@
 //! The message a script runs against: parsed headers, body and envelope.
 
-/// A message plus its SMTP envelope. Header values are unfolded but not
-/// RFC 2047-decoded.
+use std::sync::OnceLock;
+
+use rmail_common::jmap::{address, mime};
+
+use crate::body::Body;
+
+/// A message plus its SMTP envelope.
 pub struct Message<'a> {
     raw: &'a [u8],
+    /// Lower-cased names and unfolded values, encoded words left as sent.
     headers: Vec<(String, String)>,
-    body: &'a [u8],
+    /// What follows the first empty line; `None` when there is none.
+    body: Option<&'a [u8]>,
+    /// The body's parts, read when a script first asks for them.
+    parts: OnceLock<Body<'a>>,
     pub envelope_from: String,
     pub envelope_to: String,
 }
@@ -13,10 +22,9 @@ pub struct Message<'a> {
 impl<'a> Message<'a> {
     /// `envelope_from` is empty for the null sender.
     pub fn new(raw: &'a [u8], envelope_from: &str, envelope_to: &str) -> Self {
-        let split = find_header_end(raw);
-        let (head, body) = match split {
-            Some((end, body_start)) => (&raw[..end], &raw[body_start..]),
-            None => (raw, &raw[raw.len()..]),
+        let (head, body) = match find_header_end(raw) {
+            Some((end, body_start)) => (&raw[..end], Some(&raw[body_start..])),
+            None => (raw, None),
         };
         let mut headers: Vec<(String, String)> = Vec::new();
         for line in String::from_utf8_lossy(head).lines() {
@@ -33,6 +41,7 @@ impl<'a> Message<'a> {
             raw,
             headers,
             body,
+            parts: OnceLock::new(),
             envelope_from: envelope_from.to_string(),
             envelope_to: envelope_to.to_string(),
         }
@@ -42,31 +51,45 @@ impl<'a> Message<'a> {
         self.raw.len() as u64
     }
 
-    /// Values of every header called `name` (case-insensitive), in order.
+    /// Values of every header called `name` (case-insensitive), in order,
+    /// as they were sent.
     pub fn header_values(&self, name: &str) -> Vec<&str> {
-        let name = name.to_ascii_lowercase();
         self.headers
             .iter()
-            .filter(|(n, _)| *n == name)
+            .filter(|(n, _)| n.eq_ignore_ascii_case(name))
             .map(|(_, v)| v.as_str())
             .collect()
     }
 
     pub fn has_header(&self, name: &str) -> bool {
-        !self.header_values(name).is_empty()
+        self.first_header(name).is_some()
     }
 
     pub fn first_header(&self, name: &str) -> Option<&str> {
-        self.header_values(name).into_iter().next()
+        self.headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
     }
 
-    pub fn body_text(&self) -> String {
-        String::from_utf8_lossy(self.body).into_owned()
+    pub(crate) fn parts(&self) -> &Body<'a> {
+        self.parts.get_or_init(|| Body::new(self.raw, self.body))
+    }
+
+    /// Roughly what a look through all the headers costs.
+    pub(crate) fn header_count(&self) -> usize {
+        self.headers.len()
     }
 }
 
+/// A header value as a reader sees it: RFC 2047 encoded words decoded into
+/// UTF-8, whitespace around it removed (RFC 5228 section 2.7.2).
+pub(crate) fn header_text(value: &str) -> String {
+    mime::as_text(value)
+}
+
 /// Offsets of the end of the header block and the start of the body.
-fn find_header_end(raw: &[u8]) -> Option<(usize, usize)> {
+pub(crate) fn find_header_end(raw: &[u8]) -> Option<(usize, usize)> {
     if raw.starts_with(b"\r\n") {
         return Some((0, 2));
     }
@@ -84,51 +107,44 @@ fn find_header_end(raw: &[u8]) -> Option<(usize, usize)> {
     })
 }
 
-/// The addr-spec of each address in an address-list header value.
+/// The address of each mailbox in an address-list header value, the members
+/// of groups included. Display names and comments are left out, as are source
+/// routes and quotes a local part does not need.
 pub fn parse_addresses(value: &str) -> Vec<String> {
-    let mut parts = Vec::new();
-    let (mut current, mut quoted, mut angle, mut comment) = (String::new(), false, false, 0u32);
-    let mut chars = value.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '\\' if quoted => {
-                current.push(c);
-                if let Some(next) = chars.next() {
-                    current.push(next);
-                }
-            }
-            '"' if comment == 0 => {
-                quoted = !quoted;
-                current.push(c);
-            }
-            '(' if !quoted => comment += 1,
-            ')' if !quoted && comment > 0 => comment -= 1,
-            _ if comment > 0 => {}
-            '<' if !quoted => {
-                angle = true;
-                current.push(c);
-            }
-            '>' if !quoted => {
-                angle = false;
-                current.push(c);
-            }
-            ',' if !quoted && !angle => parts.push(std::mem::take(&mut current)),
-            _ => current.push(c),
-        }
-    }
-    parts.push(current);
-    parts
+    address::parse(value)
         .into_iter()
-        .filter_map(|part| {
-            let part = part.trim();
-            let addr = match (part.rfind('<'), part.rfind('>')) {
-                (Some(open), Some(close)) if open < close => part[open + 1..close].trim(),
-                _ => part,
-            };
-            let addr = addr.trim_matches('"');
-            (!addr.is_empty()).then(|| addr.to_string())
-        })
+        .map(|parsed| plain_address(&parsed.email))
+        .filter(|address| !address.is_empty())
         .collect()
+}
+
+fn plain_address(email: &str) -> String {
+    let email = match email.split_once(':') {
+        Some((route, rest)) if route.starts_with('@') => rest,
+        _ => email,
+    };
+    let (local, domain) = match email.rsplit_once('@') {
+        Some((local, domain)) => (local, Some(domain)),
+        None => (email, None),
+    };
+    let quoted = local
+        .strip_prefix('"')
+        .and_then(|local| local.strip_suffix('"'));
+    let local = match quoted {
+        Some(inner)
+            if !inner.is_empty()
+                && !inner.contains(|c: char| {
+                    c.is_whitespace() || c.is_control() || "()<>[]:;@\\,\"".contains(c)
+                }) =>
+        {
+            inner
+        }
+        _ => local,
+    };
+    match domain {
+        Some(domain) => format!("{local}@{domain}"),
+        None => local.to_string(),
+    }
 }
 
 /// `local@domain` split at the last `@`; no `@` means all local part.
@@ -146,7 +162,7 @@ mod tests {
         let m = Message::new(raw, "s@y.test", "a@x.test");
         assert_eq!(m.first_header("subject"), Some("hello world"));
         assert_eq!(m.header_values("To"), vec!["a@x.test", "b@x.test"]);
-        assert_eq!(m.body_text(), "body text\r\n");
+        assert_eq!(m.body, Some(&b"body text\r\n"[..]));
         assert!(!m.has_header("cc"));
         assert_eq!(m.size(), raw.len() as u64);
     }
@@ -155,12 +171,12 @@ mod tests {
     fn handles_lf_only_and_headerless_messages() {
         let m = Message::new(b"A: 1\n\nbody", "", "x@y.test");
         assert_eq!(m.first_header("a"), Some("1"));
-        assert_eq!(m.body_text(), "body");
+        assert_eq!(m.body, Some(&b"body"[..]));
         let m = Message::new(b"\nbody only", "", "x@y.test");
-        assert_eq!(m.body_text(), "body only");
+        assert_eq!(m.body, Some(&b"body only"[..]));
         let m = Message::new(b"A: 1", "", "x@y.test");
         assert_eq!(m.first_header("a"), Some("1"));
-        assert_eq!(m.body_text(), "");
+        assert_eq!(m.body, None);
     }
 
     #[test]
@@ -168,6 +184,18 @@ mod tests {
         assert_eq!(
             parse_addresses("\"Doe, John\" <john@x.test>, plain@y.test, Bob (boss) <bob@z.test>"),
             vec!["john@x.test", "plain@y.test", "bob@z.test"]
+        );
+        assert_eq!(
+            parse_addresses(
+                r#""A \"B, C\" <no@x.test>" <a@x.test>, Team: b@x.test, "c, d" <c@x.test>;, (f, g) e@x.test"#
+            ),
+            vec!["a@x.test", "b@x.test", "c@x.test", "e@x.test"]
+        );
+        assert_eq!(
+            parse_addresses(
+                r#"undisclosed-recipients:;, <@relay.test:f@x.test>, "g"@x.test, "h i"@x.test"#
+            ),
+            vec!["f@x.test", "g@x.test", "\"h i\"@x.test"]
         );
         assert_eq!(parse_addresses(""), Vec::<String>::new());
         assert_eq!(split_address("a@b@c.test"), ("a@b", "c.test"));

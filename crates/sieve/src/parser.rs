@@ -209,6 +209,7 @@ fn takes_value(tag: &str) -> bool {
             | "addresses"
             | "handle"
             | "flags"
+            | "content"
     )
 }
 
@@ -474,21 +475,44 @@ impl Compiler {
             "body" => {
                 no_tests()?;
                 self.need("body", line)?;
-                // Body transform tags (:raw, :text) are accepted; the interpreter
-                // matches the undecoded body text.
-                let filtered = Parsed {
-                    tags: parsed
-                        .tags
-                        .iter()
-                        .filter(|(tag, _)| !matches!(tag.as_str(), "raw" | "text"))
-                        .cloned()
-                        .collect(),
-                    pos: parsed.pos.clone(),
-                };
                 arity(1)?;
-                let (m, _) = self.matcher(&filtered, line, false)?;
+                let (transforms, tags): (Vec<_>, Vec<_>) = parsed
+                    .tags
+                    .iter()
+                    .cloned()
+                    .partition(|(tag, _)| matches!(tag.as_str(), "raw" | "text" | "content"));
+                let what = match transforms.as_slice() {
+                    [] => BodyPart::Text,
+                    [(tag, Some(types))] if tag == "content" => {
+                        BodyPart::Content(strings(types, line, ":content")?)
+                    }
+                    [(tag, _)] if tag == "raw" => BodyPart::Raw,
+                    [_] => BodyPart::Text,
+                    _ => {
+                        return Err(Error::syntax(
+                            line,
+                            "`body` takes only one of :raw, :content and :text",
+                        ));
+                    }
+                };
+                let rest = Parsed {
+                    tags,
+                    pos: Vec::new(),
+                };
+                let (m, _) = self.matcher(&rest, line, false)?;
                 Ok(Test::Body {
+                    what,
                     keys: strings(&parsed.pos[0], line, "keys")?,
+                    m,
+                })
+            }
+            "hasflag" => {
+                no_tests()?;
+                self.need("imap4flags", line)?;
+                arity(1)?;
+                let (m, _) = self.matcher(&parsed, line, false)?;
+                Ok(Test::HasFlag {
+                    keys: strings(&parsed.pos[0], line, "flags")?,
                     m,
                 })
             }
@@ -525,36 +549,24 @@ impl Compiler {
                 "if" => {
                     let cond = self.test(single_test(node)?)?;
                     let then = self.block(block_of(node)?, false)?;
-                    // Gather `elsif`/`else` into nested otherwise-branches.
-                    let mut tail: Vec<(Option<Test>, Vec<Cmd>)> = Vec::new();
+                    let mut branches = vec![(cond, then)];
+                    let mut otherwise = Vec::new();
                     while i < nodes.len() && matches!(nodes[i].name.as_str(), "elsif" | "else") {
                         let next = &nodes[i];
                         i += 1;
                         let body = self.block(block_of(next)?, false)?;
                         if next.name == "elsif" {
-                            tail.push((Some(self.test(single_test(next)?)?), body));
+                            branches.push((self.test(single_test(next)?)?, body));
                         } else {
                             if !next.tests.is_empty() || !next.args.is_empty() {
                                 return Err(Error::syntax(next.line, "`else` takes no arguments"));
                             }
-                            tail.push((None, body));
+                            otherwise = body;
                             break;
                         }
                     }
-                    let mut otherwise = Vec::new();
-                    for (cond, body) in tail.into_iter().rev() {
-                        otherwise = match cond {
-                            Some(cond) => vec![Cmd::If {
-                                cond,
-                                then: body,
-                                otherwise,
-                            }],
-                            None => body,
-                        };
-                    }
                     out.push(Cmd::If {
-                        cond,
-                        then,
+                        branches,
                         otherwise,
                     });
                 }

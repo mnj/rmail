@@ -39,6 +39,16 @@ pub enum AddrPart {
     Domain,
 }
 
+/// What the `body` test looks at (RFC 5173 section 5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BodyPart {
+    Raw,
+    /// Parts of these types, decoded.
+    Content(Vec<String>),
+    /// The text parts, decoded.
+    Text,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Test {
     True,
@@ -69,6 +79,11 @@ pub enum Test {
         limit: u64,
     },
     Body {
+        what: BodyPart,
+        keys: Vec<String>,
+        m: Match,
+    },
+    HasFlag {
         keys: Vec<String>,
         m: Match,
     },
@@ -87,9 +102,10 @@ pub struct Vacation {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Cmd {
+    /// `if` and its `elsif`s in order, then `else`. A list, not one nested
+    /// in the next: a script can have tens of thousands of them.
     If {
-        cond: Test,
-        then: Vec<Cmd>,
+        branches: Vec<(Test, Vec<Cmd>)>,
         otherwise: Vec<Cmd>,
     },
     Keep {

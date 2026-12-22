@@ -64,6 +64,49 @@ impl BodyPart {
         decode_charset(&self.decoded(message), self.charset.as_deref()).replace("\r\n", "\n")
     }
 
+    /// The body as text for matching (Sieve `body`): line ends kept, and a
+    /// part that declares no charset, or only US-ASCII, read as UTF-8 when it
+    /// is valid UTF-8, as unlabelled 8-bit mail nearly always is.
+    pub fn text_as_sent(&self, message: &[u8]) -> String {
+        let bytes = self.decoded(message);
+        let unlabelled = self
+            .charset
+            .as_deref()
+            .is_none_or(|charset| charset == "us-ascii");
+        if unlabelled {
+            match String::from_utf8(bytes) {
+                Ok(text) => text,
+                Err(error) => decode_charset(error.as_bytes(), self.charset.as_deref()),
+            }
+        } else {
+            decode_charset(&bytes, self.charset.as_deref())
+        }
+    }
+
+    /// What a multipart holds before its first part and after its last one.
+    pub fn surroundings<'a>(&self, message: &'a [u8]) -> (&'a [u8], &'a [u8]) {
+        let body = &message[self.body.clone()];
+        let boundary = header(&self.headers, "Content-Type")
+            .and_then(|value| header_params(&unfold(value)).remove("boundary"));
+        let Some(boundary) = boundary else {
+            return (body, &[]);
+        };
+        let delimiter = [b"--", boundary.as_bytes()].concat();
+        let mut prologue = None;
+        let mut start = 0;
+        for line in body.split_inclusive(|byte| *byte == b'\n') {
+            let end = start + line.len();
+            if let Some(rest) = line.strip_prefix(delimiter.as_slice()) {
+                prologue.get_or_insert(&body[..start]);
+                if rest.starts_with(b"--") {
+                    return (prologue.unwrap_or_default(), &body[end..]);
+                }
+            }
+            start = end;
+        }
+        (prologue.unwrap_or(body), &[])
+    }
+
     /// Every leaf in depth-first order.
     pub fn leaves(&self) -> Vec<&BodyPart> {
         let mut out = Vec::new();
@@ -141,7 +184,12 @@ fn parse_part(
     depth: usize,
     next_id: &mut usize,
 ) -> BodyPart {
-    let (head, body) = split_head(bytes);
+    // A part without header fields starts with its empty line.
+    let headerless = bytes.strip_prefix(b"\r\n").or(bytes.strip_prefix(b"\n"));
+    let (head, body) = match headerless {
+        Some(body) => (&bytes[..0], body),
+        None => split_head(bytes),
+    };
     // The body is always the tail of `bytes`, which lies inside `base`; a
     // part without a blank line has an empty body that is not a slice of
     // `base` at all, so its position comes from `bytes`, never from it.
@@ -770,6 +818,23 @@ JVBERi0x\r\n\
         assert_eq!(lists.html, ["1"]);
         assert!(lists.attachments.is_empty());
         assert_eq!(root.charset.as_deref(), Some("us-ascii"));
+    }
+
+    #[test]
+    fn surroundings_and_text_as_sent() {
+        let message = "Content-Type: multipart/mixed; boundary=b\r\n\r\nbefore\r\n--b\r\n\r\nblå\r\nbær\r\n--b\r\nContent-Type: text/plain; charset=iso-8859-1\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nbl=E5\r\n--b--\r\nafter\r\n".as_bytes();
+        let root = parse(message);
+        let (before, after) = root.surroundings(message);
+        assert_eq!(before, b"before\r\n");
+        assert_eq!(after, b"after\r\n");
+        let leaves = root.leaves();
+        assert_eq!(leaves[0].text_as_sent(message), "blå\r\nbær");
+        assert_eq!(leaves[1].text_as_sent(message), "blå");
+        // No closing delimiter, and no delimiter at all.
+        let open = b"Content-Type: multipart/mixed; boundary=b\r\n\r\nx\r\n--b\r\n\r\ny\r\n";
+        assert_eq!(parse(open).surroundings(open), (&b"x\r\n"[..], &b""[..]));
+        let none = b"Content-Type: multipart/mixed; boundary=b\r\n\r\nx\r\n";
+        assert_eq!(parse(none).surroundings(none), (&b"x\r\n"[..], &b""[..]));
     }
 
     #[test]

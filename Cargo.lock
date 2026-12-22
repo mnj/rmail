@@ -3500,6 +3500,9 @@ dependencies = [
 [[package]]
 name = "rmail_sieve"
 version = "1.0.0"
+dependencies = [
+ "rmail_common",
+]
 
 [[package]]
 name = "rmail_smtpd"

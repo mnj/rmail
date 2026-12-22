@@ -36,6 +36,9 @@ fn tokenize(input: &str) -> Vec<Token> {
     let mut tokens = Vec::new();
     let mut chars = input.chars().peekable();
     let mut word = String::new();
+    // Cleared by the first quote inside <> that never closes, so a header
+    // full of them is not scanned to its end once for each.
+    let mut quotes_close = true;
     let flush = |word: &mut String, tokens: &mut Vec<Token>| {
         if !word.is_empty() {
             tokens.push(Token::Word(std::mem::take(word)));
@@ -89,15 +92,18 @@ fn tokenize(input: &str) -> Vec<Token> {
             }
             '<' => {
                 flush(&mut word, &mut tokens);
-                let mut text = String::new();
-                for c in chars.by_ref() {
-                    if c == '>' {
-                        break;
+                let quoted = quotes_close.then(|| quoted_angle(chars.clone())).flatten();
+                let text = match quoted {
+                    Some((text, rest)) => {
+                        chars = rest;
+                        text
                     }
-                    if !c.is_whitespace() {
-                        text.push(c);
+                    None => {
+                        let text: String = chars.by_ref().take_while(|c| *c != '>').collect();
+                        quotes_close &= !text.contains('"');
+                        text.split_whitespace().collect()
                     }
-                }
+                };
                 tokens.push(Token::Angle(text));
             }
             ',' => {
@@ -118,6 +124,32 @@ fn tokenize(input: &str) -> Vec<Token> {
     }
     flush(&mut word, &mut tokens);
     tokens
+}
+
+/// The text up to the `>` that ends an angle address, and what follows it.
+/// A quoted local part may hold spaces and a `>` of its own. `None` when a
+/// quote is never closed.
+fn quoted_angle(
+    mut chars: std::iter::Peekable<std::str::Chars<'_>>,
+) -> Option<(String, std::iter::Peekable<std::str::Chars<'_>>)> {
+    let mut text = String::new();
+    let mut quoted = false;
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if quoted => {
+                text.push(c);
+                text.push(chars.next()?);
+            }
+            '"' => {
+                quoted = !quoted;
+                text.push(c);
+            }
+            '>' if !quoted => return Some((text, chars)),
+            c if quoted || !c.is_whitespace() => text.push(c),
+            _ => {}
+        }
+    }
+    (!quoted).then_some((text, chars))
 }
 
 /// The display name a phrase spells: words joined by spaces, encoded words
@@ -300,6 +332,25 @@ mod tests {
             vec![address(Some("Jørgen"), "j@example.dk")]
         );
         assert_eq!(parse(""), Vec::new());
+    }
+
+    #[test]
+    fn quoted_local_parts_keep_their_spaces_and_brackets() {
+        assert_eq!(
+            parse(r#"Jo <"jo > doe"@x.test>, < b@x.test >"#),
+            vec![
+                address(Some("Jo"), r#""jo > doe"@x.test"#),
+                address(None, "b@x.test"),
+            ]
+        );
+        // A quote that never closes ends at the bracket, as it always did.
+        assert_eq!(
+            parse(r#"<a"b@x.test>, <c@x.test>"#),
+            vec![address(None, r#"a"b@x.test"#), address(None, "c@x.test")]
+        );
+        // Many brackets after one do not make the parser quadratic.
+        let many = format!("<\"a>, {}", "<b>,".repeat(200_000));
+        assert_eq!(parse(&many).len(), 200_001);
     }
 
     #[test]

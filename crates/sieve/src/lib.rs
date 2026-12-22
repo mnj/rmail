@@ -3,12 +3,17 @@
 //!
 //! The crate does no I/O: [`Script::parse`] validates a script and
 //! [`Script::run`] returns the actions a delivery agent should carry out.
-//! Header values are not RFC 2047-decoded and the `body` test matches the
-//! undecoded body text.
+//!
+//! Scripts come from users and messages from strangers. Everything a run
+//! does is bounded (nesting, actions, redirects, and the work of comparing),
+//! and a run that reaches a limit fails, which delivers the message as if
+//! there were no script.
 
 mod ast;
+mod body;
 mod eval;
 mod lexer;
+mod matching;
 mod message;
 mod parser;
 mod vacation;
