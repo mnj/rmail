@@ -1,6 +1,15 @@
 use std::collections::{HashMap, HashSet};
 
-use crate::sort::{base_subject, decode_rfc2047, first_header, normalized_string, parse_headers};
+use rmail_common::mime_section::{header_text, header_value};
+
+use crate::sort::{base_subject, normalized_string, sent_date};
+
+/// References used per message, counted from the nearest ancestor back.
+const MAX_REFERENCES: usize = 200;
+
+/// Ancestors a message is given. Checking for loops walks them all, so an
+/// endless chain is continued as a thread of its own.
+const MAX_ANCESTORS: usize = 1_000;
 
 #[derive(Debug, Clone)]
 pub(crate) struct ThreadMessage {
@@ -15,29 +24,24 @@ pub(crate) struct ThreadMessage {
 
 impl ThreadMessage {
     pub(crate) fn from_message(seq: u64, uid: u64, internal_date: i64, data: &[u8]) -> Self {
-        let headers = parse_headers(data);
-        let raw_subject = first_header(&headers, "subject")
-            .map(decode_rfc2047)
-            .unwrap_or_default();
+        let raw_subject = header_text(data, "Subject").unwrap_or_default();
         let lowered = raw_subject.trim_start().to_ascii_lowercase();
         let reply_or_forward = ["re:", "fw:", "fwd:"]
             .iter()
             .any(|prefix| lowered.starts_with(prefix));
-        let subject = normalized_string(&base_subject(&raw_subject));
-        let date = first_header(&headers, "date")
-            .and_then(|value| chrono::DateTime::parse_from_rfc2822(value).ok())
-            .map(|date| date.timestamp())
-            .unwrap_or(internal_date);
-        let message_id = first_header(&headers, "message-id")
-            .and_then(|value| extract_message_ids(value).into_iter().next());
-        let mut references = first_header(&headers, "references")
-            .map(extract_message_ids)
-            .unwrap_or_default();
+        let subject = normalized_string(base_subject(&raw_subject));
+        let date = sent_date(data).unwrap_or(internal_date);
+        let ids = |name| {
+            header_value(data, name)
+                .map(|value| extract_message_ids(&value))
+                .unwrap_or_default()
+        };
+        let message_id = ids("Message-ID").into_iter().next();
+        let mut references = ids("References");
         if references.is_empty() {
-            references = first_header(&headers, "in-reply-to")
-                .map(extract_message_ids)
-                .unwrap_or_default();
+            references = ids("In-Reply-To");
         }
+        references.drain(..references.len().saturating_sub(MAX_REFERENCES));
         Self {
             seq,
             uid,
@@ -180,27 +184,43 @@ fn references_with_subject_merging(
     let mut roots = (0..nodes.len())
         .filter(|index| nodes[*index].parent.is_none())
         .collect::<Vec<_>>();
-    roots = prune_nodes(&mut nodes, roots);
+    prune_nodes(&mut nodes, &mut roots);
     sort_tree(&mut nodes, &mut roots);
-    render_children(&nodes, &roots, true, uid_mode)
+    render(&nodes, &roots, uid_mode)
+}
+
+/// Every node below `roots`, parents before their children. Threads can be
+/// as deep as there are messages, so nothing here recurses over them.
+fn parents_first(nodes: &[Node], roots: &[usize]) -> Vec<usize> {
+    let mut order = roots.to_vec();
+    let mut next = 0;
+    while next < order.len() {
+        order.extend_from_slice(&nodes[order[next]].children);
+        next += 1;
+    }
+    order
 }
 
 fn link(nodes: &mut [Node], parent: usize, child: usize) {
-    if parent == child || nodes[child].parent.is_some() || is_ancestor(nodes, child, parent) {
+    if nodes[child].parent.is_some() || !may_adopt(nodes, parent, child) {
         return;
     }
     nodes[child].parent = Some(parent);
-    if !nodes[parent].children.contains(&child) {
-        nodes[parent].children.push(child);
-    }
+    nodes[parent].children.push(child);
 }
 
-fn is_ancestor(nodes: &[Node], candidate: usize, mut node: usize) -> bool {
-    while let Some(parent) = nodes[node].parent {
-        if parent == candidate {
-            return true;
+/// Whether `child` is neither `parent` nor one of its ancestors, of which
+/// there must be fewer than [`MAX_ANCESTORS`].
+fn may_adopt(nodes: &[Node], parent: usize, child: usize) -> bool {
+    let mut node = parent;
+    for _ in 0..MAX_ANCESTORS {
+        if node == child {
+            return false;
         }
-        node = parent;
+        match nodes[node].parent {
+            Some(next) => node = next,
+            None => return true,
+        }
     }
     false
 }
@@ -209,11 +229,15 @@ fn merge_roots_by_subject(nodes: &mut [Node]) {
     let roots = (0..nodes.len())
         .filter(|index| nodes[*index].parent.is_none())
         .collect::<Vec<_>>();
+    // Merging only touches roots already seen, so this stays valid.
+    let representatives = representatives(nodes, &roots);
     let mut subjects = HashMap::<String, usize>::new();
     for root in roots {
-        let Some((subject, reply_or_forward)) = representative_subject(nodes, root) else {
+        let Some(representative) = representatives[root] else {
             continue;
         };
+        let subject = nodes[representative].subject.clone();
+        let reply_or_forward = nodes[representative].reply_or_forward;
         if let Some(existing) = subjects.get(&subject).copied() {
             if nodes[existing].value.is_none() && nodes[root].value.is_none() {
                 let children = std::mem::take(&mut nodes[root].children);
@@ -235,100 +259,123 @@ fn merge_roots_by_subject(nodes: &mut [Node]) {
     }
 }
 
-fn representative_subject(nodes: &[Node], index: usize) -> Option<(String, bool)> {
-    if nodes[index].value.is_some() {
-        return (!nodes[index].subject.is_empty())
-            .then(|| (nodes[index].subject.clone(), nodes[index].reply_or_forward));
+/// For each node the one whose subject stands for its thread: itself, or
+/// below a missing message the earliest child that has one.
+fn representatives(nodes: &[Node], roots: &[usize]) -> Vec<Option<usize>> {
+    let keys = sort_keys(nodes, roots);
+    let mut found = vec![None; nodes.len()];
+    for index in parents_first(nodes, roots).into_iter().rev() {
+        let node = &nodes[index];
+        found[index] = if node.value.is_some() {
+            (!node.subject.is_empty()).then_some(index)
+        } else {
+            node.children
+                .iter()
+                .filter(|child| found[**child].is_some())
+                .min_by_key(|child| keys[**child])
+                .and_then(|child| found[*child])
+        };
     }
-    nodes[index]
-        .children
-        .iter()
-        .filter_map(|child| {
-            representative_subject(nodes, *child)
-                .map(|subject| (node_sort_key(nodes, *child), subject))
-        })
-        .min_by_key(|(key, _)| *key)
-        .map(|(_, subject)| subject)
+    found
 }
 
-fn prune_nodes(nodes: &mut [Node], indices: Vec<usize>) -> Vec<usize> {
-    let mut output = Vec::new();
-    for index in indices {
+/// Drop missing messages, unless they hold several replies together.
+fn prune_nodes(nodes: &mut [Node], roots: &mut Vec<usize>) {
+    for index in parents_first(nodes, roots).into_iter().rev() {
         let children = std::mem::take(&mut nodes[index].children);
-        nodes[index].children = prune_nodes(nodes, children);
-        if nodes[index].value.is_none() {
-            match nodes[index].children.len() {
-                0 => continue,
-                1 => {
-                    let child = nodes[index].children[0];
-                    nodes[child].parent = nodes[index].parent;
-                    output.push(child);
-                    continue;
-                }
-                _ => {}
+        nodes[index].children = pruned(nodes, children);
+    }
+    *roots = pruned(nodes, std::mem::take(roots));
+}
+
+/// `indices` without missing messages; their own children are pruned.
+fn pruned(nodes: &[Node], indices: Vec<usize>) -> Vec<usize> {
+    indices
+        .into_iter()
+        .filter_map(|index| {
+            let node = &nodes[index];
+            match node.children.as_slice() {
+                [] if node.value.is_none() => None,
+                [only] if node.value.is_none() => Some(*only),
+                _ => Some(index),
             }
-        }
-        output.push(index);
-    }
-    output
+        })
+        .collect()
 }
 
-fn sort_tree(nodes: &mut [Node], indices: &mut [usize]) {
-    indices.sort_by_key(|left| node_sort_key(nodes, *left));
-    for index in indices.iter().copied() {
-        let mut children = std::mem::take(&mut nodes[index].children);
-        sort_tree(nodes, &mut children);
-        nodes[index].children = children;
+fn sort_tree(nodes: &mut [Node], roots: &mut [usize]) {
+    let keys = sort_keys(nodes, roots);
+    roots.sort_by_key(|index| keys[*index]);
+    for node in nodes {
+        node.children.sort_by_key(|index| keys[*index]);
     }
 }
 
-fn node_sort_key(nodes: &[Node], index: usize) -> (i64, u64) {
-    if let Some((_, uid)) = nodes[index].value {
-        (nodes[index].date, uid)
-    } else {
+/// The date and UID each node sorts by; a missing message takes those of its
+/// earliest child.
+fn sort_keys(nodes: &[Node], roots: &[usize]) -> Vec<(i64, u64)> {
+    let mut keys = vec![(0, 0); nodes.len()];
+    for index in parents_first(nodes, roots).into_iter().rev() {
+        let node = &nodes[index];
+        keys[index] = match node.value {
+            Some((_, uid)) => (node.date, uid),
+            None => node
+                .children
+                .iter()
+                .map(|child| keys[*child])
+                .min()
+                .unwrap_or((0, 0)),
+        };
+    }
+    keys
+}
+
+fn render(nodes: &[Node], roots: &[usize], uid_mode: bool) -> String {
+    enum Step {
+        /// A node in parentheses of its own.
+        Branch(usize),
+        /// What follows a message: its only reply, or a branch for each.
+        Replies(usize),
+        Close,
+    }
+
+    let id = |index: usize| {
         nodes[index]
-            .children
-            .iter()
-            .map(|child| node_sort_key(nodes, *child))
-            .min()
-            .unwrap_or((0, 0))
-    }
-}
-
-fn render_children(nodes: &[Node], indices: &[usize], root: bool, uid_mode: bool) -> String {
-    if indices.len() == 1 && !root {
-        let node = &nodes[indices[0]];
-        let mut output = node
             .value
             .map(|(seq, uid)| if uid_mode { uid } else { seq })
-            .map(|id| id.to_string())
-            .unwrap_or_default();
-        if !node.children.is_empty() {
-            if !output.is_empty() {
+    };
+    let mut output = String::new();
+    let mut steps = roots
+        .iter()
+        .rev()
+        .map(|root| Step::Branch(*root))
+        .collect::<Vec<_>>();
+    while let Some(step) = steps.pop() {
+        let index = match step {
+            Step::Close => {
+                output.push(')');
+                continue;
+            }
+            Step::Branch(index) => {
+                output.push('(');
+                steps.push(Step::Close);
+                index
+            }
+            Step::Replies(index) => match nodes[index].children.as_slice() {
+                [only] => *only,
+                children => {
+                    steps.extend(children.iter().rev().map(|child| Step::Branch(*child)));
+                    continue;
+                }
+            },
+        };
+        if let Some(id) = id(index) {
+            output.push_str(&id.to_string());
+            if !nodes[index].children.is_empty() {
                 output.push(' ');
             }
-            output.push_str(&render_children(nodes, &node.children, false, uid_mode));
         }
-        return output;
-    }
-    let mut output = String::new();
-    for index in indices {
-        let node = &nodes[*index];
-        let id = node
-            .value
-            .map(|(seq, uid)| if uid_mode { uid } else { seq });
-        if node.children.is_empty() {
-            if let Some(id) = id {
-                output.push_str(&format!("({})", id));
-            }
-        } else {
-            output.push('(');
-            if let Some(id) = id {
-                output.push_str(&format!("{} ", id));
-            }
-            output.push_str(&render_children(nodes, &node.children, false, uid_mode));
-            output.push(')');
-        }
+        steps.push(Step::Replies(index));
     }
     output
 }
@@ -395,5 +442,68 @@ mod tests {
         ];
         assert_eq!(references(&messages, false), "(1 2)");
         assert_eq!(refs(&messages, false), "(1)(2)");
+    }
+
+    #[test]
+    fn a_missing_message_keeps_its_replies_together() {
+        let messages = vec![
+            message(
+                1,
+                b"Message-ID: <a@x>\r\nReferences: <gone@x>\r\nSubject: A\r\n\r\n",
+            ),
+            message(
+                2,
+                b"Message-ID: <b@x>\r\nReferences: <gone@x>\r\nSubject: B\r\n\r\n",
+            ),
+            message(
+                3,
+                b"Message-ID: <c@x>\r\nReferences: <gone@x> <b@x>\r\nSubject: B\r\n\r\n",
+            ),
+            message(
+                4,
+                b"Message-ID: <d@x>\r\nReferences: <gone@x> <b@x>\r\nSubject: B\r\n\r\n",
+            ),
+            message(
+                5,
+                b"Message-ID: <e@x>\r\nReferences:\r\n <gone@x>\r\n <d@x>\r\nSubject: B\r\n\r\n",
+            ),
+        ];
+        assert_eq!(references(&messages, false), "((1)(2 (3)(4 5)))");
+    }
+
+    #[test]
+    fn long_chains_are_threaded_without_recursion() {
+        // In either order, and with a header listing far more ancestors than
+        // are kept, on the stack a server task has.
+        let count = 20_000u64;
+        let reply = |seq: u64| {
+            let raw = format!(
+                "Message-ID: <{seq}@x>\r\nReferences: <{}@x>\r\nSubject: s\r\n\r\n",
+                seq - 1
+            );
+            message(seq, raw.as_bytes())
+        };
+        let forward = (1..=count).map(reply).collect::<Vec<_>>();
+        let backward = (1..=count).rev().map(reply).collect::<Vec<_>>();
+        let ancestors = (0..100_000)
+            .map(|id| format!("<{id}@y>"))
+            .collect::<String>();
+        let long = format!("Message-ID: <z@x>\r\nReferences: {ancestors}\r\n\r\n");
+        std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || {
+                let expected = (1..=count).map(|id| id.to_string()).collect::<Vec<_>>();
+                assert_eq!(refs(&backward, false), format!("({})", expected.join(" ")));
+                let split = refs(&forward, false);
+                assert_eq!(
+                    split.replace(")(", " "),
+                    format!("({})", expected.join(" "))
+                );
+                references(&forward, true);
+                assert_eq!(references(&[message(1, long.as_bytes())], false), "(1)");
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 }
