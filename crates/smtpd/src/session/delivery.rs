@@ -13,6 +13,7 @@ use rmail_common::dav::imip::Verified;
 use rmail_common::mail_auth::{AuthenticationResults, AuthenticationScope};
 use rmail_common::{db, imap_state, metrics, relay_form, trace_headers};
 
+use super::filter::Filter;
 use super::{RecipientGroup, Session, session_log};
 use crate::SmtpService;
 use crate::dsn::{FailedRecipient, queue_failure_notification, queue_local_success_notification};
@@ -645,7 +646,7 @@ impl Session {
         dmarc: &Option<String>,
         report: &mut DeliveryReport,
     ) -> Option<SieveOutcome> {
-        use rmail_sieve::{Action, Message, Script};
+        use rmail_sieve::{Action, Message};
 
         let db_path = self.db_path.clone()?;
         let account = rcpt.to_string();
@@ -655,21 +656,27 @@ impl Session {
         .await
         .ok()?
         .ok()??;
-        let script = match Script::parse(&source) {
-            Ok(script) => script,
+        let mail_from = self.tx.mail_from.as_deref().unwrap_or("");
+        let filter = Filter {
+            mail_root: mail_root.to_path_buf(),
+            domain: domain.to_string(),
+            local: local.to_string(),
+            source,
+            mail_from: mail_from.to_string(),
+            rcpt: rcpt.to_string(),
+        };
+        let actions = match filter.run(filed.clone()).await {
+            Ok(outcome) => outcome.actions,
             Err(error) => {
-                session_log!(self, "warn", "sieve_script_invalid", { "rcpt": rcpt, "error": error.to_string() });
+                let event = match error {
+                    rmail_sieve::Error::Syntax { .. } => "sieve_script_invalid",
+                    _ => "sieve_script_failed",
+                };
+                session_log!(self, "warn", event, { "rcpt": rcpt, "error": error.to_string() });
                 return None;
             }
         };
-        let message = Message::new(filed, self.tx.mail_from.as_deref().unwrap_or(""), rcpt);
-        let actions = match script.run(&message) {
-            Ok(actions) => actions,
-            Err(error) => {
-                session_log!(self, "warn", "sieve_script_failed", { "rcpt": rcpt, "error": error.to_string() });
-                return None;
-            }
-        };
+        let message = Message::new(filed, mail_from, rcpt);
 
         let mut stored = false;
         // Stored in one of the account's own mailboxes (not discarded or

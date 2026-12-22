@@ -10,6 +10,7 @@ mod calendar;
 mod delivery;
 mod etrn;
 mod feedback;
+mod filter;
 mod message;
 mod recipients;
 

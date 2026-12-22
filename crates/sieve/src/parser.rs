@@ -18,6 +18,7 @@ pub const SUPPORTED_EXTENSIONS: &[&str] = &[
     "body",
     "relational",
     "vacation",
+    "mailbox",
     "comparator-i;ascii-casemap",
     "comparator-i;octet",
     "comparator-i;ascii-numeric",
@@ -506,6 +507,19 @@ impl Compiler {
                     m,
                 })
             }
+            "mailboxexists" => {
+                no_tests()?;
+                self.need("mailbox", line)?;
+                arity(1)?;
+                if !parsed.tags.is_empty() {
+                    return Err(Error::syntax(line, "`mailboxexists` takes no tags"));
+                }
+                Ok(Test::MailboxExists(strings(
+                    &parsed.pos[0],
+                    line,
+                    "mailbox names",
+                )?))
+            }
             "hasflag" => {
                 no_tests()?;
                 self.need("imap4flags", line)?;
@@ -632,9 +646,14 @@ impl Compiler {
             }
             "fileinto" => {
                 self.need("fileinto", line)?;
-                only_tags(&["copy", "flags"])?;
+                only_tags(&["copy", "flags", "create"])?;
                 if has_tag("copy") {
                     self.need("copy", line)?;
+                }
+                // Delivery creates a missing folder with or without :create
+                // (RFC 5490 section 3.2), so there is nothing to remember.
+                if has_tag("create") {
+                    self.need("mailbox", line)?;
                 }
                 positional(1)?;
                 Ok(Cmd::FileInto {

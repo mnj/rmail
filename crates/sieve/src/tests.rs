@@ -706,3 +706,60 @@ fn malformed_messages_do_not_panic() {
         }
     }
 }
+
+/// An account with some mailboxes.
+struct Account(&'static [&'static str]);
+
+impl Host for Account {
+    fn mailbox_exists(&self, name: &str) -> Result<bool, Error> {
+        match name {
+            "broken" => Err(Error::Host("no database".into())),
+            _ => Ok(self.0.contains(&name)),
+        }
+    }
+}
+
+fn run_for(script: &str, host: &dyn Host) -> Result<Vec<Action>, Error> {
+    Script::parse(script)
+        .unwrap_or_else(|e| panic!("{e}\n{script}"))
+        .run_for(
+            &Message::new(MSG, "alice@example.org", "bob@example.com"),
+            host,
+        )
+        .map(|outcome| outcome.actions)
+}
+
+/// RFC 5490 section 3.
+#[test]
+fn mailbox_tests_and_creates() {
+    let script = |names: &str| {
+        format!(
+            "require [\"fileinto\", \"mailbox\"]; if mailboxexists {names} {{ fileinto \"Partners\"; }} else {{ discard; }}"
+        )
+    };
+    let account = Account(&["Partners", "Work"]);
+    let run = |names: &str| run_for(&script(names), &account);
+    assert_eq!(run("\"Partners\"").unwrap(), vec![file("Partners")]);
+    assert_eq!(
+        run("[\"Partners\", \"Work\"]").unwrap(),
+        vec![file("Partners")]
+    );
+    assert_eq!(
+        run("[\"Partners\", \"Nope\"]").unwrap(),
+        vec![Action::Discard]
+    );
+    // An account that cannot be asked keeps the message, by an error.
+    assert!(matches!(run("\"broken\""), Err(Error::Host(_))));
+    let many = format!("[{}\"Work\"]", "\"Work\",".repeat(5000));
+    assert!(matches!(run(&many), Err(Error::Limit(_))));
+    assert_eq!(
+        run_for(
+            "require [\"fileinto\", \"mailbox\"]; fileinto :create \"New\";",
+            &account
+        )
+        .unwrap(),
+        vec![file("New")]
+    );
+    assert!(err("require \"fileinto\"; fileinto :create \"A\";").contains("mailbox"));
+    assert!(err("if mailboxexists \"A\" { keep; }").contains("mailbox"));
+}

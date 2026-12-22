@@ -1,6 +1,7 @@
 //! Runs a compiled script against a message and collects the resulting actions.
 
 use crate::ast::*;
+use crate::host::Host;
 use crate::matching::{Work, matches_any};
 use crate::message::{Message, header_text, parse_addresses, split_address};
 use crate::{Error, Script};
@@ -21,7 +22,14 @@ pub enum Action {
     Vacation(Vacation),
 }
 
+/// What a run decided.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Outcome {
+    pub actions: Vec<Action>,
+}
+
 struct Run<'a, 'm> {
+    host: &'a dyn Host,
     msg: &'a Message<'m>,
     flags: Vec<String>,
     actions: Vec<Action>,
@@ -33,8 +41,13 @@ struct Run<'a, 'm> {
     work: Work,
 }
 
-pub(crate) fn run(script: &Script, msg: &Message<'_>) -> Result<Vec<Action>, Error> {
+pub(crate) fn run(
+    script: &Script,
+    msg: &Message<'_>,
+    host: &dyn Host,
+) -> Result<Outcome, Error> {
     let mut state = Run {
+        host,
         msg,
         flags: Vec::new(),
         actions: Vec::new(),
@@ -49,7 +62,9 @@ pub(crate) fn run(script: &Script, msg: &Message<'_>) -> Result<Vec<Action>, Err
         let flags = state.flags.clone();
         state.actions.push(Action::Keep { flags });
     }
-    Ok(state.actions)
+    Ok(Outcome {
+        actions: state.actions,
+    })
 }
 
 /// The flags a list names: strings are split at spaces, repeats and names
@@ -304,6 +319,16 @@ impl Run<'_, '_> {
                     }
                     BodyPart::Text => self.matches(m, &msg.parts().text(), keys)?,
                 }
+            }
+            Test::MailboxExists(names) => {
+                for name in names {
+                    // Each is a query of the account's database.
+                    self.work.spend(1 << 20)?;
+                    if !self.host.mailbox_exists(name)? {
+                        return Ok(false);
+                    }
+                }
+                true
             }
             Test::HasFlag { keys, m } => {
                 // A string of several flags is a list of them here too.

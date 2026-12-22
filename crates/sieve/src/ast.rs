@@ -83,6 +83,8 @@ pub enum Test {
         keys: Vec<String>,
         m: Match,
     },
+    /// Every one of these mailboxes exists (RFC 5490 section 3.1).
+    MailboxExists(Vec<String>),
     HasFlag {
         keys: Vec<String>,
         m: Match,

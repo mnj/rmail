@@ -1,8 +1,10 @@
 //! A Sieve (RFC 5228) parser and interpreter with the `fileinto`, `envelope`,
-//! `imap4flags`, `copy`, `body`, `relational` and `vacation` extensions.
+//! `imap4flags`, `copy`, `body`, `relational`, `vacation` and `mailbox`
+//! extensions.
 //!
 //! The crate does no I/O: [`Script::parse`] validates a script and
-//! [`Script::run`] returns the actions a delivery agent should carry out.
+//! [`Script::run_for`] returns the actions a delivery agent should carry out,
+//! asking a [`Host`] about the account.
 //!
 //! Scripts come from users and messages from strangers. Everything a run
 //! does is bounded (nesting, actions, redirects, and the work of comparing),
@@ -12,6 +14,7 @@
 mod ast;
 mod body;
 mod eval;
+mod host;
 mod lexer;
 mod matching;
 mod message;
@@ -20,8 +23,11 @@ mod vacation;
 
 use std::fmt;
 
-pub use ast::{Cmd, Vacation};
-pub use eval::Action;
+use ast::Cmd;
+
+pub use ast::Vacation;
+pub use eval::{Action, Outcome};
+pub use host::Host;
 pub use message::Message;
 pub use parser::SUPPORTED_EXTENSIONS;
 
@@ -29,6 +35,8 @@ pub use parser::SUPPORTED_EXTENSIONS;
 pub enum Error {
     Syntax { line: usize, message: String },
     Limit(&'static str),
+    /// The account could not be asked.
+    Host(String),
 }
 
 impl Error {
@@ -45,6 +53,7 @@ impl fmt::Display for Error {
         match self {
             Self::Syntax { line, message } => write!(f, "line {line}: {message}"),
             Self::Limit(what) => write!(f, "script limit exceeded: {what}"),
+            Self::Host(error) => write!(f, "looking up the account: {error}"),
         }
     }
 }
@@ -62,10 +71,15 @@ impl Script {
         parser::parse(source)
     }
 
-    /// Run against `message`. On error (limits exceeded) the caller should
-    /// fall back to delivering to the inbox.
+    /// Run against `message` without an account to ask about.
     pub fn run(&self, message: &Message<'_>) -> Result<Vec<Action>, Error> {
-        eval::run(self, message)
+        self.run_for(message, &()).map(|outcome| outcome.actions)
+    }
+
+    /// Run against `message` for the account `host` answers for. On error the
+    /// caller should fall back to delivering to the inbox.
+    pub fn run_for(&self, message: &Message<'_>, host: &dyn Host) -> Result<Outcome, Error> {
+        eval::run(self, message, host)
     }
 }
 
