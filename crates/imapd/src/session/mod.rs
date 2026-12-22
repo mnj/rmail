@@ -755,6 +755,15 @@ pub(crate) async fn sync_selected_mailbox(
     let Some(current) = selected.as_ref() else {
         return Ok(());
     };
+    if mailbox::is_current(mail_root, current).await {
+        // Nothing to report, except for messages a context could not read
+        // before.
+        let output = contexts.refresh(Some(current), options.imap4rev2).await?;
+        if !output.is_empty() {
+            write(reader, output.as_bytes()).await?;
+        }
+        return Ok(());
+    }
     let (refreshed, events) =
         mailbox::refresh_selected_mailbox(mail_root, current, options).await?;
     let mut output = contexts.before_events(current, &events);

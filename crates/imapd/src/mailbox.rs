@@ -30,6 +30,8 @@ pub(crate) struct SelectedMailbox {
     pub(crate) uidvalidity: u64,
     pub(crate) uidnext: u64,
     pub(crate) highest_modseq: u64,
+    /// See [`rmail_common::imap_state::Folder::layout`].
+    pub(crate) layout: u64,
     /// RFC 8474 MAILBOXID.
     pub(crate) mailbox_id: String,
     pub(crate) read_only: bool,
@@ -230,6 +232,7 @@ pub(crate) async fn load_selected_mailbox(
             uidvalidity: folder.uidvalidity,
             uidnext: folder.uidnext,
             highest_modseq: folder.highest_modseq,
+            layout: folder.layout,
             mailbox_id: folder.mailbox_id,
             read_only: false,
             msgs,
@@ -247,6 +250,32 @@ pub(crate) async fn load_selected_mailbox(
         Ok(Err(e)) => Err(e),
         Err(e) => Err(anyhow!("task join error: {}", e)),
     }
+}
+
+/// Whether synchronizing would change nothing: the folder in storage is in
+/// the state `selected` was loaded from, and no expunge waits to be reported.
+///
+/// An idle session asks this every second, so it must not load the mailbox
+/// or take the write lock. Every error counts as a change: the full
+/// synchronization then meets it again and reports it.
+pub(crate) async fn is_current(mail_root: &str, selected: &SelectedMailbox) -> bool {
+    if !selected.expunged.is_empty() {
+        return false;
+    }
+    let root = mail_root.to_string();
+    let domain = selected.domain.clone();
+    let local = selected.local.clone();
+    let mailbox = selected.mailbox.clone();
+    let token = tokio::task::spawn_blocking(move || {
+        rmail_common::folder_sync::current_token(Path::new(&root), &domain, &local, &mailbox)
+    })
+    .await;
+    matches!(token, Ok(Ok(Some(token))) if !token.recent
+        && token.mailbox_id == selected.mailbox_id
+        && token.uidvalidity == selected.uidvalidity
+        && token.uidnext == selected.uidnext
+        && token.highest_modseq == selected.highest_modseq
+        && token.layout == selected.layout)
 }
 
 pub(crate) async fn refresh_selected_mailbox(

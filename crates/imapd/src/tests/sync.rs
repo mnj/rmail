@@ -405,3 +405,211 @@ async fn condstore_enabling_fetch_activates_modseq_reporting() {
     );
     session.finish().await;
 }
+
+fn state_db(session: &Fixture) -> rusqlite::Connection {
+    let path = rmail_common::imap_state::state_db_path(&session.mail_root, "example.test", "user");
+    let conn = rusqlite::Connection::open(path).expect("open state database");
+    conn.busy_timeout(std::time::Duration::from_secs(5))
+        .expect("busy timeout");
+    conn
+}
+
+/// An unchanged mailbox is not loaded again. Shown with a change that breaks
+/// the rules (no MODSEQ): it stays unnoticed until something else changes.
+#[tokio::test]
+async fn an_unchanged_mailbox_is_not_loaded_again() {
+    let mut session = selected_session(2).await;
+    session.command("A0 NOOP", "A0 OK").await;
+    state_db(&session)
+        .execute("UPDATE messages SET flags = '[\"\\\\Flagged\"]'", [])
+        .expect("silent change");
+    let noop = session.command("A1 NOOP", "A1 OK").await;
+    assert_eq!(noop.len(), 1, "{noop:?}");
+    session.deliver_recent();
+    let noop = session.command("A2 NOOP", "A2 OK").await;
+    assert!(noop.iter().any(|line| line.trim_end() == "* 3 EXISTS"));
+    assert!(
+        noop.iter()
+            .any(|line| line.starts_with("* 1 FETCH (FLAGS (\\Flagged)")),
+        "{noop:?}"
+    );
+    session.finish().await;
+}
+
+#[tokio::test]
+async fn a_pending_expunge_is_reported_although_storage_is_unchanged_since() {
+    let mut session = selected_session(3).await;
+    let uids = session.uids.clone();
+    session.expunge_elsewhere(uids[0]);
+    // These load the new state, but may not report the expunge.
+    for tag in ["A1", "A2"] {
+        let fetch = session
+            .command(&format!("{tag} FETCH 2 (UID)"), &format!("{tag} OK"))
+            .await;
+        assert!(!fetch.iter().any(|line| line.contains("EXPUNGE")));
+    }
+    let noop = session.command("A3 NOOP", "A3 OK").await;
+    assert!(
+        noop.iter().any(|line| line.trim_end() == "* 1 EXPUNGE"),
+        "{noop:?}"
+    );
+    session.finish().await;
+}
+
+#[tokio::test]
+async fn every_delivery_is_recent_in_exactly_one_session() {
+    let mut session = selected_session(1).await;
+    for count in 1..=3 {
+        // Unchanged polls in between must not lose the claim.
+        session.command("A1 NOOP", "A1 OK").await;
+        session.deliver_recent();
+        // Another view of the folder does not claim anything.
+        session.flags(1);
+        let noop = session.command("A2 NOOP", "A2 OK").await;
+        assert!(
+            noop.iter()
+                .any(|line| line.trim_end() == format!("* {count} RECENT")),
+            "{noop:?}"
+        );
+    }
+    session.finish().await;
+}
+
+#[tokio::test]
+async fn idle_reports_changes_after_quiet_ticks() {
+    let mut session = selected_session(2).await;
+    let uids = session.uids.clone();
+    session
+        .command("A0 ENABLE QRESYNC CONDSTORE", "A0 OK")
+        .await;
+    session.command("A1 IDLE", "+ idling").await;
+    // Longer than two polls.
+    tokio::time::sleep(std::time::Duration::from_millis(2_500)).await;
+    let modseq = rmail_common::imap_state::set_uid_flags(
+        &session.mail_root,
+        "example.test",
+        "user",
+        "INBOX",
+        uids[1],
+        vec!["\\Seen".into()],
+    )
+    .expect("flags");
+    let flags = session.expect("FETCH").await;
+    assert!(
+        flags
+            .last()
+            .unwrap()
+            .contains(&format!("MODSEQ ({modseq})")),
+        "{flags:?}"
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
+    session.expunge_elsewhere(uids[0]);
+    session.expect(&format!("* VANISHED {}", uids[0])).await;
+    // A file another program delivers, without rMail knowing.
+    let inbox =
+        rmail_common::imap_state::account_maildir(&session.mail_root, "example.test", "user");
+    std::fs::write(inbox.join("new/foreign"), b"Subject: foreign\r\n\r\n").expect("drop file");
+    session.expect("* 2 EXISTS").await;
+    session.command("DONE", "A1 OK").await;
+    session.finish().await;
+}
+
+#[tokio::test]
+async fn a_message_file_another_program_moves_can_still_be_fetched() {
+    let mut session = selected_session(1).await;
+    session.command("A0 NOOP", "A0 OK").await;
+    let inbox =
+        rmail_common::imap_state::account_maildir(&session.mail_root, "example.test", "user");
+    let file = std::fs::read_dir(inbox.join("new"))
+        .expect("list")
+        .next()
+        .expect("a file")
+        .expect("entry");
+    std::fs::rename(file.path(), inbox.join("cur").join(file.file_name())).expect("move");
+    // Another session notices first, and stores the new state.
+    session.flags(1);
+    let fetch = session.command("A1 FETCH 1 (BODY.PEEK[])", "A1 ").await;
+    assert!(
+        fetch.iter().any(|line| line.contains("body 0")),
+        "{fetch:?}"
+    );
+    session.finish().await;
+}
+
+/// A folder that is renamed, deleted or replaced by another of the same name
+/// is not the one the session has selected.
+#[tokio::test]
+async fn a_selected_folder_that_goes_away_is_noticed() {
+    for case in ["rename", "delete", "replace", "uidvalidity"] {
+        let mut session = authenticated_session(0).await;
+        let root = session.mail_root.clone();
+        let (domain, user) = ("example.test", "user");
+        use rmail_common::imap_state as state;
+        state::create_folder(&root, domain, user, "Work").expect("create");
+        state::append_message(&root, domain, user, "Work", b"Subject: a\r\n\r\n", vec![])
+            .expect("append");
+        session.command("S1 SELECT Work", "S1 OK").await;
+        session.command("A0 NOOP", "A0 OK").await;
+        match case {
+            "rename" => state::rename_folder(&root, domain, user, "Work", "Play").expect("rename"),
+            "delete" => state::delete_folder(&root, domain, user, "Work").expect("delete"),
+            "replace" => {
+                state::delete_folder(&root, domain, user, "Work").expect("delete");
+                state::create_folder(&root, domain, user, "Work").expect("create");
+            }
+            _ => {
+                state_db(&session)
+                    .execute_batch(
+                        "UPDATE messages SET uid = 7; UPDATE folders SET uidnext = 8,
+                         uidvalidity = uidvalidity % 4294967295 + 1 WHERE name = 'Work'",
+                    )
+                    .expect("new epoch");
+            }
+        }
+        let noop = session.command("A1 NOOP", "A1 ").await;
+        let text = noop.concat();
+        match case {
+            // The session ends, as it did before polls were made cheap.
+            "rename" | "delete" => assert!(!text.contains("A1 OK"), "{case}: {text}"),
+            _ => assert!(text.contains("* 1 EXPUNGE"), "{case}: {text}"),
+        }
+    }
+}
+
+/// The check that lets a session skip loading its mailbox looks at each part
+/// of the folder's state, also when the others are the same.
+#[tokio::test]
+async fn a_loaded_mailbox_is_current_only_in_the_same_state() {
+    let session = selected_session(2).await;
+    let root = session.mail_root.to_string_lossy().to_string();
+    let load = || crate::mailbox::load_selected_mailbox(&root, "user@example.test", "INBOX");
+    for change in [
+        "UPDATE folders SET uidvalidity = uidvalidity % 4294967295 + 1",
+        "UPDATE folders SET mailbox_id = mailbox_id || 'x'",
+        "UPDATE folders SET uidnext = uidnext + 1",
+        "UPDATE folders SET highest_modseq = highest_modseq + 1",
+        "UPDATE folders SET layout = layout + 1",
+        "UPDATE folders SET new_generation = new_generation + 1",
+        // Delivered between this session's claim of \\Recent and its load.
+        "UPDATE messages SET recent = 1",
+        "DELETE FROM folders WHERE name = 'INBOX'",
+    ] {
+        let mut selected = load().await.expect("load");
+        assert!(crate::mailbox::is_current(&root, &selected).await);
+        selected.expunged.insert(1);
+        assert!(!crate::mailbox::is_current(&root, &selected).await);
+        selected.expunged.clear();
+        state_db(&session).execute(change, []).expect(change);
+        assert!(
+            !crate::mailbox::is_current(&root, &selected).await,
+            "{change}"
+        );
+        rmail_common::imap_state::claim_recent_uids(
+            &session.mail_root,
+            "example.test",
+            "user",
+            "INBOX",
+        )
+        .expect("claim");
+    }
+}

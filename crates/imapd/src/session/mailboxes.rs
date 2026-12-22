@@ -182,7 +182,7 @@ impl Session {
         let root = self.mail_root.clone();
         let scan_spec = spec.clone();
         let scanned = tokio::task::spawn_blocking(move || {
-            notify::scan(Path::new(&root), &domain, &local, &scan_spec)
+            notify::scan(Path::new(&root), &domain, &local, &scan_spec, None)
         })
         .await?;
         let snapshot = match scanned {

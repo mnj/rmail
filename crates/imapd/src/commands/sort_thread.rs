@@ -316,6 +316,7 @@ mod tests {
             uidvalidity: 1,
             uidnext: 1,
             highest_modseq: 1,
+            layout: 0,
             mailbox_id: "Ftest".to_string(),
             read_only: false,
             msgs: Vec::new(),

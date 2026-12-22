@@ -579,6 +579,7 @@ mod tests {
             uidvalidity: 1,
             uidnext: uids.last().map_or(1, |uid| uid + 1),
             highest_modseq: 1,
+            layout: 0,
             mailbox_id: "Ftest".to_string(),
             read_only: false,
             msgs: uids
