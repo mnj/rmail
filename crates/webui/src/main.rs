@@ -1837,9 +1837,11 @@ mod tests {
         );
         let names = get("/api/queue/names?spool=sent&recipient=user").await;
         assert!(
-            names.contains(r#"{"names":["170.eml","17.eml"],"complete":true}"#),
+            names.contains(r#"{"names":["170.eml","17.eml"],"unreadable":0,"next":null}"#),
             "{names}"
         );
+        let older = get("/api/queue/names?spool=sent&recipient=user&before=170.eml").await;
+        assert!(older.contains(r#"{"names":["17.eml"],"#), "{older}");
         assert!(
             get("/api/queue?spool=dead")
                 .await

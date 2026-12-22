@@ -13,11 +13,12 @@ use std::collections::{BTreeSet, BinaryHeap};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use rmail_common::config::OutboundConfig;
 use rmail_common::outbound::{DeliverBy, DeliverByMode, QueueControl, control_path_for_eml};
+use rmail_common::terminal::printable;
 use serde::Serialize;
 
 use crate::{move_message_and_control, write_control_atomic};
@@ -26,10 +27,8 @@ use crate::{move_message_and_control, write_control_atomic};
 pub const MAX_PAGE: usize = 200;
 /// Most messages one action can name.
 pub const MAX_ACTION: usize = 1_000;
-/// Most messages one [`select`] returns.
-pub const MAX_SELECT: usize = 10_000;
-/// How many messages a filtered request opens, and for how long, before it
-/// answers with what it has and where to go on.
+/// How many messages one request looks at, and for how long it opens them,
+/// before it answers with what it has and where to go on.
 const SCAN_MESSAGES: usize = 10_000;
 const SCAN_TIME: Duration = Duration::from_secs(3);
 /// How much of a message is read: the envelope and enough of the header to
@@ -163,11 +162,14 @@ pub struct Page {
 }
 
 /// The names a filter selects, for an action on all of them.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct Selection {
     pub names: Vec<String>,
-    /// Whether these are all, or only the newest that fit the limits.
-    pub complete: bool,
+    /// Messages that could not be opened, so may match without being named.
+    pub unreadable: usize,
+    /// Pass as `before` to go on with the older messages; `None` when all
+    /// have been looked at.
+    pub next: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -186,6 +188,9 @@ pub enum Action {
 pub struct Skipped {
     pub name: String,
     pub reason: String,
+    /// The message is still there and could not be changed, rather than
+    /// having moved on since it was listed.
+    pub failed: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -255,9 +260,8 @@ fn newest(dir: &Path, before: Option<&str>, keep: usize) -> Result<Names> {
 }
 
 fn clean(text: &str, max_chars: usize) -> String {
-    let mut cleaned = text
+    let mut cleaned = printable(text)
         .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
         .take(max_chars + 1)
         .collect::<String>();
     if cleaned.chars().count() > max_chars {
@@ -414,32 +418,72 @@ pub fn list(
     })
 }
 
-/// The names of all messages a filter matches, newest first, for a bulk
-/// action that then names exactly those.
-pub fn select(mail_root: &Path, spool: Spool, filter: &Filter) -> Result<Selection> {
-    let dir = spool.dir(mail_root);
-    let newest = newest(&dir, None, MAX_SELECT.min(SCAN_MESSAGES))?;
+/// The names of the messages a filter matches, newest first, for a bulk
+/// action that then names exactly those. Looks at a limited number of
+/// messages, starting below `before`; go on from `next` for the rest.
+pub fn select(
+    mail_root: &Path,
+    spool: Spool,
+    filter: &Filter,
+    before: Option<&str>,
+) -> Result<Selection> {
+    scan(
+        &spool.dir(mail_root),
+        filter,
+        before,
+        SCAN_MESSAGES,
+        SCAN_TIME,
+    )
+}
+
+/// [`select`] through the whole spool, however large it is and however long
+/// that takes, for the command line.
+pub fn select_all(mail_root: &Path, spool: Spool, filter: &Filter) -> Result<Selection> {
+    scan(
+        &spool.dir(mail_root),
+        filter,
+        None,
+        usize::MAX,
+        Duration::MAX,
+    )
+}
+
+fn scan(
+    dir: &Path,
+    filter: &Filter,
+    before: Option<&str>,
+    messages: usize,
+    time: Duration,
+) -> Result<Selection> {
+    let newest = newest(dir, before, messages)?;
     if filter.is_empty() {
         return Ok(Selection {
+            next: newest.names.last().filter(|_| newest.more).cloned(),
             names: newest.names,
-            complete: !newest.more,
+            unreadable: 0,
         });
     }
     let started = Instant::now();
-    let mut complete = !newest.more;
-    let mut names = Vec::new();
-    for name in newest.names {
-        if started.elapsed() > SCAN_TIME {
-            complete = false;
+    let mut selection = Selection::default();
+    let mut names = newest.names.into_iter();
+    while let Some(name) = names.next() {
+        // After at least one message, so that every request gets further.
+        let stop = started.elapsed() > time || names.len() == 0;
+        if stop && (newest.more || names.len() > 0) {
+            selection.next = Some(name.clone());
+        }
+        match read_start(&dir.join(&name), HEAD_BYTES) {
+            Ok((data, _)) if filter.matches(&parse_head(&data)) => selection.names.push(name),
+            Ok(_) => {}
+            // Delivered or deleted since its name was read.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => selection.unreadable += 1,
+        }
+        if stop {
             break;
         }
-        if read_start(&dir.join(&name), HEAD_BYTES)
-            .is_ok_and(|(data, _)| filter.matches(&parse_head(&data)))
-        {
-            names.push(name);
-        }
     }
-    Ok(Selection { names, complete })
+    Ok(selection)
 }
 
 /// Do `action` to exactly the messages in `names`, all in `spool`.
@@ -487,17 +531,18 @@ pub fn apply(mail_root: &Path, spool: Spool, names: &[String], action: Action) -
 impl Outcome {
     /// `Ok(false)` means the message is not in the spool any more.
     fn record(&mut self, name: &str, spool: Spool, changed: Result<bool>) {
-        let reason = match changed {
+        let (reason, failed) = match changed {
             Ok(true) => {
                 self.affected += 1;
                 return;
             }
-            Ok(false) => format!("no longer in {}", spool.as_str()),
-            Err(error) => format!("{error:#}"),
+            Ok(false) => (format!("no longer in {}", spool.as_str()), false),
+            Err(error) => (format!("{error:#}"), true),
         };
         self.skipped.push(Skipped {
             name: name.to_string(),
             reason,
+            failed,
         });
     }
 }
@@ -555,6 +600,18 @@ fn return_to_queue(mail_root: &Path, spool: Spool, name: &str) -> Result<bool> {
     }
     if Spool::Inflight.dir(mail_root).join(name).exists() {
         bail!("it is being delivered");
+    }
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    let (head, _) = read_start(&eml, HEAD_BYTES)?;
+    if parse_head(&head)
+        .deliver_by
+        .is_some_and(|by| by.mode == DeliverByMode::Return && now >= by.deadline)
+    {
+        // The worker would give up at once and report the failure again.
+        bail!("the time its sender allowed for delivery has passed, so it can only be deleted");
     }
     let mut control = read_control(&eml).unwrap_or_else(|| QueueControl::new(0));
     control.requeue();
@@ -897,8 +954,8 @@ mod tests {
         let find = |sender: &str, recipient: &str, domain: &str| {
             let filter = Filter::new(sender, recipient, domain);
             let page = list(td.path(), Spool::Failed, &filter, None, 50, None).unwrap();
-            let selection = select(td.path(), Spool::Failed, &filter).unwrap();
-            assert!(selection.complete);
+            let selection = select(td.path(), Spool::Failed, &filter, None).unwrap();
+            assert_eq!(selection.next, None);
             assert_eq!(listed(&page), selection.names);
             selection.names
         };
@@ -908,6 +965,111 @@ mod tests {
         assert_eq!(find("ann", "", "far.test"), ["1.far_test.eml"]);
         assert!(find("", "far_test", "").is_empty());
         assert_eq!(find("", "", "").len(), 3);
+    }
+
+    #[test]
+    fn a_selection_goes_on_past_what_one_request_looks_at() {
+        let td = tempfile::tempdir().unwrap();
+        let dir = Spool::Failed.dir(td.path());
+        for n in 0..7 {
+            let to = if n % 3 == 0 {
+                "b@old.test"
+            } else {
+                "b@new.test"
+            };
+            put(
+                td.path(),
+                Spool::Failed,
+                &format!("10{n}.eml"),
+                "a@b.test",
+                to,
+            );
+        }
+        let old = Filter::new("", "", "old.test");
+        for (filter, time, expected) in [
+            (&old, SCAN_TIME, vec!["106.eml", "103.eml", "100.eml"]),
+            // Out of time after every single message.
+            (&old, Duration::ZERO, vec!["106.eml", "103.eml", "100.eml"]),
+            (
+                &Filter::default(),
+                SCAN_TIME,
+                vec![
+                    "106.eml", "105.eml", "104.eml", "103.eml", "102.eml", "101.eml", "100.eml",
+                ],
+            ),
+        ] {
+            let mut found = Vec::new();
+            let mut before = None;
+            let mut requests = 0;
+            loop {
+                let part = scan(&dir, filter, before.as_deref(), 2, time).unwrap();
+                found.extend(part.names);
+                requests += 1;
+                assert!(requests <= 8, "no progress past {before:?}");
+                before = part.next;
+                if before.is_none() {
+                    break;
+                }
+            }
+            assert_eq!(found, expected);
+            assert!(requests > 1);
+            let all = select_all(td.path(), Spool::Failed, filter).unwrap();
+            assert_eq!((all.names, all.next), (names(&expected), None));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_selection_counts_what_it_could_not_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let td = tempfile::tempdir().unwrap();
+        put(td.path(), Spool::Failed, "2.eml", "a@b.test", "c@d.test");
+        let eml = put(td.path(), Spool::Failed, "1.eml", "a@b.test", "c@d.test");
+        fs::set_permissions(&eml, fs::Permissions::from_mode(0o0)).unwrap();
+        if File::open(&eml).is_ok() {
+            return; // root reads everything
+        }
+        let filter = Filter::new("", "", "d.test");
+        let selection = select_all(td.path(), Spool::Failed, &filter).unwrap();
+        assert_eq!(selection.names, ["2.eml"]);
+        assert_eq!(selection.unreadable, 1);
+    }
+
+    #[test]
+    fn a_message_past_its_delivery_deadline_is_not_tried_again() {
+        let td = tempfile::tempdir().unwrap();
+        for (name, deliver_by) in [
+            ("1.eml", "1700000000;R"),
+            ("2.eml", "1700000000;N"),
+            ("3.eml", "99999999999;R"),
+        ] {
+            let eml = put(td.path(), Spool::Failed, name, "a@b.test", "c@d.test");
+            let message = fs::read_to_string(&eml).unwrap();
+            fs::write(
+                &eml,
+                format!("X-RMail-Deliver-By: {deliver_by}\r\n{message}"),
+            )
+            .unwrap();
+        }
+        let outcome = apply(
+            td.path(),
+            Spool::Failed,
+            &names(&["1.eml", "2.eml", "3.eml"]),
+            Action::Retry,
+        )
+        .unwrap();
+        assert_eq!(outcome.affected, 2);
+        assert_eq!(outcome.skipped.len(), 1);
+        assert_eq!(outcome.skipped[0].name, "1.eml");
+        assert!(outcome.skipped[0].failed);
+        assert!(
+            outcome.skipped[0]
+                .reason
+                .contains("time its sender allowed")
+        );
+        // It stays as it was.
+        let kept = read_control(&Spool::Failed.dir(td.path()).join("1.eml")).unwrap();
+        assert_eq!((kept.attempts, kept.created_at), (3, 1_700_000_000));
     }
 
     #[test]
@@ -934,7 +1096,7 @@ mod tests {
         assert!(failed.join("11.eml").exists() && failed.join("11.eml.json").exists());
         for spool in [Spool::Queue, Spool::Sent] {
             assert_eq!(
-                select(td.path(), spool, &Filter::default())
+                select(td.path(), spool, &Filter::default(), None)
                     .unwrap()
                     .names
                     .len(),
@@ -1090,7 +1252,7 @@ mod tests {
         }
         assert_eq!(left + deleted, all.len());
         assert_eq!(
-            select(&root, Spool::Inflight, &Filter::default())
+            select(&root, Spool::Inflight, &Filter::default(), None)
                 .unwrap()
                 .names
                 .len(),

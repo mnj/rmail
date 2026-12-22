@@ -75,7 +75,7 @@ function Problem({ item }: { item: QueueItem }) {
 }
 
 export function QueuePanel() {
-  const { run, confirm, notify } = useFeedback();
+  const { confirm, notify } = useFeedback();
   const [spool, setSpool] = useState<Spool>('queue');
   const [draft, setDraft] = useState<Filter>(noFilter);
   const [filter, setFilter] = useState<Filter>(noFilter);
@@ -83,6 +83,12 @@ export function QueuePanel() {
   const [cursors, setCursors] = useState<string[]>([]);
   const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
   const [busy, setBusy] = useState(false);
+  // Counts changes to the tab, the filter and the selection, so that a slow
+  // answer to "select all that match" is dropped when it no longer fits.
+  const view = useRef(0);
+  // What is typed has not been applied yet: the rows, and the buttons for
+  // all of them, still answer the filter before it.
+  const typing = draft !== filter;
   const url = `/api/queue?${query(spool, filter, cursors[cursors.length - 1])}`;
   const summary = useResource(() => api<QueueSummary>('/api/queue/summary'), [], 15000, 'queue');
   // Which request the shown rows answer, so another tab's rows never appear
@@ -105,7 +111,19 @@ export function QueuePanel() {
     return () => window.clearTimeout(id);
   }, [draft, filter]);
 
+  // An action may have emptied the last page.
+  const emptied = cursors.length > 0 && page !== null && page.entries.length === 0 && !page.next;
+  useEffect(() => {
+    if (emptied) setCursors((current) => current.slice(0, -1));
+  }, [emptied]);
+
+  function type(next: Filter) {
+    view.current += 1;
+    setDraft(next);
+  }
+
   function open(next: Spool) {
+    view.current += 1;
     setSpool(next);
     setCursors([]);
     setSelected(new Set());
@@ -117,6 +135,7 @@ export function QueuePanel() {
   }
 
   function toggle(names: string[], on: boolean) {
+    view.current += 1;
     setSelected((current) => {
       const next = new Set(current);
       for (const name of names) if (on) next.add(name); else next.delete(name);
@@ -128,6 +147,7 @@ export function QueuePanel() {
   async function act(action: Action, names: string[]) {
     setBusy(true);
     let affected = 0;
+    let tried = 0;
     const skipped: QueueOutcome['skipped'] = [];
     let failure = '';
     try {
@@ -135,6 +155,7 @@ export function QueuePanel() {
         const result = await api<QueueOutcome>('/api/queue/action', 'POST', { action, spool, names: names.slice(at, at + BATCH), priority: action === 'promote' ? 10 : undefined });
         affected += result.affected;
         skipped.push(...result.skipped);
+        tried = at + BATCH;
       }
     } catch (err) {
       failure = errorMessage(err);
@@ -143,9 +164,9 @@ export function QueuePanel() {
     if (skipped.length > 0) notify('info', `${plural(skipped.length, 'message')} not changed: ${skipped[0].reason}`);
     if (failure) notify('error', failure);
     setBusy(false);
-    setSelected(new Set());
-    // The rows on this page may all be gone.
-    if (affected > 0 && action !== 'promote') setCursors([]);
+    toggle(names.slice(0, tried), false);
+    // Most pages are gone after an action on more than this one.
+    if (affected > 0 && action !== 'promote' && names.some((name) => !pageNames.includes(name))) setCursors([]);
     refresh();
   }
 
@@ -153,22 +174,43 @@ export function QueuePanel() {
     if (await confirm({ ...question(action, spool, names.length), danger: action === 'delete' })) await act(action, names);
   }
 
-  /** All messages in the tab that match the filter, by name. */
+  /**
+   * All messages in the tab that match the filter, by name; null when that
+   * failed or the tab, filter or selection changed meanwhile. A large spool takes
+   * several requests, and part of it is never taken for all.
+   */
   async function matching(): Promise<string[] | null> {
-    let found: QueueSelection | null = null;
-    await run(async () => { found = await api<QueueSelection>(`/api/queue/names?${query(spool, filter)}`); });
-    const selection = found as QueueSelection | null;
-    if (!selection) return null;
-    if (!selection.complete) notify('info', `There are more; this covers the newest ${numberFmt.format(selection.names.length)}. Repeat it for the rest.`);
-    return selection.names;
+    const asked = view.current;
+    const names: string[] = [];
+    let unreadable = 0;
+    let before: string | undefined;
+    setBusy(true);
+    try {
+      do {
+        const part: QueueSelection = await api<QueueSelection>(`/api/queue/names?${query(spool, filter, before)}`);
+        if (asked !== view.current) return null;
+        names.push(...part.names);
+        unreadable += part.unreadable;
+        before = part.next ?? undefined;
+      } while (before);
+    } catch (err) {
+      if (asked === view.current) notify('error', errorMessage(err));
+      return null;
+    } finally {
+      setBusy(false);
+    }
+    if (unreadable > 0) notify('error', `${plural(unreadable, 'message')} could not be opened and ${unreadable === 1 ? 'is' : 'are'} left out.`);
+    return names;
+  }
+
+  async function selectAll() {
+    const all = await matching();
+    if (all) setSelected(new Set(all));
   }
 
   async function dismissAll() {
-    setBusy(true);
-    const names = await matching();
-    setBusy(false);
-    if (!names?.length) return;
-    await ask('delete', names);
+    const all = await matching();
+    if (all?.length) await ask('delete', all);
   }
 
   const pageNames = entries.map((item) => item.name);
@@ -189,18 +231,18 @@ export function QueuePanel() {
     >
       <ErrorBanner error={listing.error || summary.error} />
       <div className="queueFilter" role="search" aria-label="Filter messages">
-        <input value={draft.sender} onChange={(event) => setDraft({ ...draft, sender: event.target.value })} placeholder="Sender" aria-label="Sender contains" />
-        <input value={draft.recipient} onChange={(event) => setDraft({ ...draft, recipient: event.target.value })} placeholder="Recipient" aria-label="Recipient contains" />
-        <input value={draft.domain} onChange={(event) => setDraft({ ...draft, domain: event.target.value })} placeholder="Recipient domain" aria-label="Recipient domain is" />
-        {Object.values(draft).some(Boolean) && <button type="button" className="button" onClick={() => setDraft(noFilter)}><X size={16} />Clear</button>}
-        {spool === 'failed' && !filtered && Boolean(page?.total) && <button type="button" className="button danger" disabled={busy} onClick={dismissAll}><Trash2 size={16} />Dismiss all failed</button>}
+        <input value={draft.sender} onChange={(event) => type({ ...draft, sender: event.target.value })} placeholder="Sender" aria-label="Sender contains" />
+        <input value={draft.recipient} onChange={(event) => type({ ...draft, recipient: event.target.value })} placeholder="Recipient" aria-label="Recipient contains" />
+        <input value={draft.domain} onChange={(event) => type({ ...draft, domain: event.target.value })} placeholder="Recipient domain" aria-label="Recipient domain is" />
+        {Object.values(draft).some(Boolean) && <button type="button" className="button" onClick={() => type(noFilter)}><X size={16} />Clear</button>}
+        {spool === 'failed' && !filtered && Boolean(page?.total) && <button type="button" className="button danger" disabled={busy || typing} onClick={dismissAll}><Trash2 size={16} />Dismiss all failed</button>}
       </div>
 
       {editable && selected.size > 0 && (
         <div className="selectionBar" role="region" aria-label="Selected messages">
           <strong>{plural(selected.size, 'message')} selected</strong>
-          {more && pageSelected === pageNames.length && <button className="linkButton" disabled={busy} onClick={async () => { const all = await matching(); if (all) setSelected(new Set(all)); }}>{filtered ? 'Select all that match' : `Select all in ${spools.find((item) => item.id === spool)?.label}`}</button>}
-          <button className="linkButton" onClick={() => setSelected(new Set())}>Clear selection</button>
+          {more && pageSelected === pageNames.length && <button className="linkButton" disabled={busy || typing} onClick={selectAll}>{filtered ? 'Select all that match' : `Select all in ${spools.find((item) => item.id === spool)?.label}`}</button>}
+          <button className="linkButton" onClick={() => { view.current += 1; setSelected(new Set()); }}>Clear selection</button>
           <span className="selectionActions">
             {/* What was delivered is only sent again one message at a time. */}
             {spool !== 'sent' && <button className="button" disabled={busy} onClick={() => ask('retry', names)}><RotateCcw size={16} />{retryLabel[spool]}</button>}

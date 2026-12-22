@@ -4,7 +4,8 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use rmail_common::config::Config;
 use rmail_common::db;
-use rmail_queue_manager::spool::{self, Action, Entry, Filter, Outcome, Spool};
+use rmail_common::terminal::{printable, printable_json};
+use rmail_queue_manager::spool::{self, Action, Entry, Filter, Outcome, Selection, Spool};
 use serde_json::json;
 use std::fs;
 use std::io::{self, IsTerminal, Write};
@@ -179,7 +180,7 @@ fn main() -> Result<()> {
         Some(Commands::Watch { .. }) => anyhow::bail!("watch requires Unix-domain sockets"),
         Some(Commands::Track { message_id, limit }) => {
             for event in rmail_common::tracking::recent_events(&root, limit, Some(&message_id))? {
-                println!("{}", serde_json::to_string(&event)?);
+                println!("{}", printable_json(&serde_json::to_string(&event)?));
             }
         }
     }
@@ -327,15 +328,13 @@ fn cmd_list(root: &Path, spool: Spool, filter: &Filter, limit: usize, as_json: b
     };
 
     if as_json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&json!({
-                "summary": {"queued": queued, "inflight": inflight, "sent": sent, "failed": failed},
-                "spool": spool,
-                "items": entries,
-                "more": more,
-            }))?
-        );
+        let json = serde_json::to_string_pretty(&json!({
+            "summary": {"queued": queued, "inflight": inflight, "sent": sent, "failed": failed},
+            "spool": spool,
+            "items": entries,
+            "more": more,
+        }))?;
+        println!("{}", printable_json(&json));
         return Ok(());
     }
 
@@ -345,36 +344,48 @@ fn cmd_list(root: &Path, spool: Spool, filter: &Filter, limit: usize, as_json: b
     );
     println!("summary: queued={queued}, inflight={inflight}, sent={sent}, failed={failed}");
     for entry in &entries {
-        println!(
-            "\n{}\n  {} -> {}  {}",
-            entry.name,
-            entry.sender.as_deref().unwrap_or("<>"),
-            entry.recipient.as_deref().unwrap_or("?"),
-            entry.subject.as_deref().unwrap_or("(no subject)"),
-        );
-        if let Some(control) = &entry.control {
-            println!(
-                "  attempts={} priority={} next_try={}{}",
-                control.attempts,
-                control.priority,
-                control
-                    .next_try
-                    .and_then(local_time)
-                    .unwrap_or_else(|| "now".to_string()),
-                entry
-                    .gives_up_at
-                    .and_then(local_time)
-                    .map_or_else(String::new, |at| format!(" gives_up={at}")),
-            );
-            if let (Some(problem), Some(error)) = (&entry.problem, &control.last_error) {
-                println!("  {problem} [{error}]");
-            }
+        println!();
+        for line in describe(entry) {
+            println!("{line}");
         }
     }
     if more {
         println!("\nThere are more; use --limit or a filter to see them.");
     }
     Ok(())
+}
+
+/// A message in the list, line by line. Most of it was written by whoever
+/// sent the message or refused it, so it is made safe to print.
+fn describe(entry: &Entry) -> Vec<String> {
+    let mut lines = vec![
+        entry.name.clone(),
+        format!(
+            "  {} -> {}  {}",
+            entry.sender.as_deref().unwrap_or("<>"),
+            entry.recipient.as_deref().unwrap_or("?"),
+            entry.subject.as_deref().unwrap_or("(no subject)"),
+        ),
+    ];
+    if let Some(control) = &entry.control {
+        lines.push(format!(
+            "  attempts={} priority={} next_try={}{}",
+            control.attempts,
+            control.priority,
+            control
+                .next_try
+                .and_then(local_time)
+                .unwrap_or_else(|| "now".to_string()),
+            entry
+                .gives_up_at
+                .and_then(local_time)
+                .map_or_else(String::new, |at| format!(" gives_up={at}")),
+        ));
+        if let (Some(problem), Some(error)) = (&entry.problem, &control.last_error) {
+            lines.push(format!("  {problem} [{error}]"));
+        }
+    }
+    lines.iter().map(|line| printable(line)).collect()
 }
 
 fn cmd_show(root: &Path, name: &str, body_lines: usize) -> Result<()> {
@@ -394,21 +405,23 @@ fn cmd_show(root: &Path, name: &str, body_lines: usize) -> Result<()> {
     let body = &s[split..];
     println!("Message: {}\n", eml.display());
     println!("== Headers ==");
-    println!("{}", header);
+    for line in header.lines() {
+        println!("{}", printable(line));
+    }
     println!("== Body (first {} lines) ==", body_lines);
     for (i, line) in body.lines().take(body_lines).enumerate() {
-        println!("{:3}: {}", i + 1, line);
+        println!("{:3}: {}", i + 1, printable(line));
     }
     println!("\n== Control ==");
     match fs::read_to_string(rmail_common::outbound::control_path_for_eml(&eml)) {
-        Ok(control) => println!("{control}"),
+        Ok(control) => println!("{}", printable_json(&control)),
         Err(_) => println!("(none)"),
     }
     Ok(())
 }
 
 /// The spool and exact messages a command line selects.
-fn resolve(root: &Path, target: &Target) -> Result<(Spool, Vec<String>)> {
+fn resolve(root: &Path, target: &Target) -> Result<(Spool, Selection)> {
     let filter = target.filter.filter();
     let mut spool = target.spool.as_deref().map(Spool::parse).transpose()?;
     if !target.names.is_empty() {
@@ -422,37 +435,48 @@ fn resolve(root: &Path, target: &Target) -> Result<(Spool, Vec<String>)> {
             }
         }
         let names = target.names.iter().map(|name| ensure_ext(name)).collect();
-        return Ok((spool.expect("set by the first name"), names));
+        let selection = Selection {
+            names,
+            ..Selection::default()
+        };
+        return Ok((spool.expect("set by the first name"), selection));
     }
     if target.pattern.is_none() && filter.is_empty() {
         anyhow::bail!("say which messages: --name, --pattern, --sender, --recipient or --domain");
     }
     let spool = spool.context("add --spool queue, --spool failed or --spool sent")?;
-    let selection = spool::select(root, spool, &filter)?;
-    if !selection.complete {
-        println!(
-            "The spool is large; only its newest messages were looked at. Run this again for the rest."
-        );
-    }
-    let mut names = selection.names;
+    let mut selection = spool::select_all(root, spool, &filter)?;
     if let Some(pattern) = &target.pattern {
-        names.retain(|name| matches_pattern(name, pattern));
+        selection
+            .names
+            .retain(|name| matches_pattern(name, pattern));
     }
-    Ok((spool, names))
+    Ok((spool, selection))
 }
 
+/// Change the messages a command line selects. An error, and so a non-zero
+/// exit status, when any of them could not be changed or none was; a script
+/// that empties a spool must not take that for success.
 fn cmd_change(root: &Path, target: &Target, action: Action) -> Result<()> {
     const SHOWN: usize = 10;
-    let (spool, names) = resolve(root, target)?;
+    let (spool, selection) = resolve(root, target)?;
+    let names = selection.names;
     if spool == Spool::Inflight {
         anyhow::bail!("messages that are being delivered cannot be changed");
     }
     if spool == Spool::Sent && action == Action::Retry && target.names.len() != 1 {
         anyhow::bail!("sent messages can only be sent again one at a time, with --name");
     }
+    let all_looked_at = match selection.unreadable {
+        0 => Ok(()),
+        count => Err(anyhow::anyhow!(
+            "{count} messages in {} could not be opened, so were not looked at",
+            spool.as_str()
+        )),
+    };
     if names.is_empty() {
         println!("No matching messages in {}", spool.as_str());
-        return Ok(());
+        return all_looked_at;
     }
     let (verb, done) = match (action, spool) {
         (Action::Retry, Spool::Sent) => ("Send again", "Queued again"),
@@ -478,16 +502,37 @@ fn cmd_change(root: &Path, target: &Target, action: Action) -> Result<()> {
         return Ok(());
     }
     let mut total = Outcome::default();
+    let mut stopped = Ok(());
     for chunk in names.chunks(spool::MAX_ACTION) {
-        let outcome = spool::apply(root, spool, chunk, action)?;
-        total.affected += outcome.affected;
-        total.skipped.extend(outcome.skipped);
+        match spool::apply(root, spool, chunk, action) {
+            Ok(outcome) => {
+                total.affected += outcome.affected;
+                total.skipped.extend(outcome.skipped);
+            }
+            Err(error) => {
+                stopped = Err(error);
+                break;
+            }
+        }
     }
     println!("{done}: {}", total.affected);
     for skipped in &total.skipped {
-        println!("skipped {}: {}", skipped.name, skipped.reason);
+        println!("skipped {}: {}", skipped.name, printable(&skipped.reason));
     }
-    Ok(())
+    stopped?;
+    // Of messages picked by a filter, some being delivered meanwhile is normal.
+    let missed = total
+        .skipped
+        .iter()
+        .filter(|skipped| skipped.failed || !target.names.is_empty())
+        .count();
+    if missed > 0 {
+        anyhow::bail!("not changed: {missed}");
+    }
+    if total.affected == 0 {
+        anyhow::bail!("nothing was changed");
+    }
+    all_looked_at
 }
 
 #[cfg(test)]
@@ -523,6 +568,85 @@ mod tests {
             b"X-RMail-Envelope-To: bob@far.test\r\n\r\nSubject: x\r\n\r\n",
         )
         .unwrap();
+    }
+
+    #[test]
+    fn bulk_actions_reach_the_oldest_messages_of_a_large_spool() {
+        let td = tempfile::tempdir().unwrap();
+        let root = td.path();
+        put(root, Spool::Failed, "1-old.eml");
+        put(root, Spool::Failed, "1-older.eml");
+        // More than one request of the console looks at.
+        let dir = Spool::Failed.dir(root);
+        for n in 0..10_001 {
+            fs::write(dir.join(format!("2{n:05}.eml")), b"").unwrap();
+        }
+        let by_domain = Target {
+            spool: Some("failed".into()),
+            filter: FilterArgs {
+                domain: "far.test".into(),
+                ..FilterArgs::default()
+            },
+            yes: true,
+            ..Target::default()
+        };
+        let (_, selection) = resolve(root, &by_domain).unwrap();
+        assert_eq!(selection.names, ["1-older.eml", "1-old.eml"]);
+        let by_pattern = Target {
+            spool: Some("failed".into()),
+            pattern: Some("1-old.*".into()),
+            yes: true,
+            ..Target::default()
+        };
+        cmd_change(root, &by_pattern, Action::Delete).unwrap();
+        cmd_change(root, &by_domain, Action::Delete).unwrap();
+        assert_eq!(count_messages(&dir), 10_001);
+        // Nothing left to do is no failure.
+        cmd_change(root, &by_domain, Action::Delete).unwrap();
+    }
+
+    #[test]
+    fn a_change_that_did_not_happen_is_an_error() {
+        let td = tempfile::tempdir().unwrap();
+        let root = td.path();
+        put(root, Spool::Failed, "1.eml");
+        // The queue cannot be written to: a file is in its place.
+        fs::create_dir_all(Spool::Queue.dir(root).parent().unwrap()).unwrap();
+        fs::write(Spool::Queue.dir(root), b"").unwrap();
+        let named = Target {
+            names: vec!["1".into()],
+            yes: true,
+            ..Target::default()
+        };
+        let matching = Target {
+            spool: Some("failed".into()),
+            pattern: Some("*".into()),
+            yes: true,
+            ..Target::default()
+        };
+        for target in [&named, &matching] {
+            let error = cmd_change(root, target, Action::Retry).unwrap_err();
+            assert_eq!(error.to_string(), "not changed: 1");
+        }
+        assert_eq!(count_messages(&Spool::Failed.dir(root)), 1);
+        cmd_change(root, &named, Action::Delete).unwrap();
+    }
+
+    #[test]
+    fn what_a_remote_server_answered_is_shown_without_its_escapes() {
+        let td = tempfile::tempdir().unwrap();
+        put(td.path(), Spool::Failed, "1.eml");
+        let mut control = rmail_common::outbound::QueueControl::new(0);
+        control.last_error = Some("550 \u{1b}]0;owned\u{7}\u{9b}2J\r\nno".into());
+        fs::write(
+            Spool::Failed.dir(td.path()).join("1.eml.json"),
+            serde_json::to_vec(&control).unwrap(),
+        )
+        .unwrap();
+        let page = spool::list(td.path(), Spool::Failed, &Filter::default(), None, 1, None).unwrap();
+        let shown = describe(&page.entries[0]);
+        assert!(shown.last().unwrap().contains("550  ]0;owned  2J  no"));
+        assert!(!shown.concat().contains(char::is_control));
     }
 
     #[test]

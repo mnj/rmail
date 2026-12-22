@@ -68,13 +68,21 @@ pub(super) async fn listing(
     )
 }
 
-/// The names of every message the filter matches, so the console can say
-/// how many a bulk action is about and then name exactly those.
+/// The names of the messages the filter matches, so the console can say how
+/// many a bulk action is about and then name exactly those. Large spools
+/// take several requests: `next` is the `before` of the one after.
 pub(super) async fn names(State(state): State<Shared>, Query(params): Query<Listing>) -> Response {
     let root = state.mail_root.clone();
     outcome(
-        blocking(move || spool::select(&root, Spool::parse(&params.spool)?, &params.filter()))
-            .await,
+        blocking(move || {
+            spool::select(
+                &root,
+                Spool::parse(&params.spool)?,
+                &params.filter(),
+                params.before.as_deref(),
+            )
+        })
+        .await,
         StatusCode::BAD_REQUEST,
     )
 }
