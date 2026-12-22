@@ -121,8 +121,12 @@ Mail-protocol resource limits are the `security.*` settings:
   Messages being received are held in memory. Each may use 256 KiB freely; what is beyond that
   comes from a budget shared by all sessions, 256 MiB or four messages of the largest size,
   whichever is more. When it is used up, further large messages get `452 4.3.1` and the sender
-  tries again later, while small ones still come in. Processing a complete message takes a few
-  times its size for a moment
+  tries again later, while small ones still come in. One client (an account, or an IP address or
+  IPv6 /64 that did not sign in) gets a quarter of the budget at most, and the last quarter is kept
+  for signed-in users. Processing a complete message takes a few times its size for a moment
+
+  A client may pause for five minutes in all while it sends a message, and earns that time back at
+  2 KiB per second; one that stays slower is disconnected with `421 4.4.2`
 
 - `imap_max_concurrent_sessions` — process-wide concurrent IMAP/IMAPS sessions (default: `1000`)
 - `imap_max_connections_per_minute` — accepted IMAP/IMAPS connections per source IP in a rolling minute (default: `60`)

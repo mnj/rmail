@@ -1,10 +1,11 @@
 //! Reading message content (DATA and BDAT) and building trace headers.
 
 use std::net::SocketAddr;
+use std::time::Duration;
 
 use anyhow::Result;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout_at};
 
 use crate::memory::Reservation;
 use crate::{DATA_READ_TIMEOUT, SmtpService, server_hostname};
@@ -71,6 +72,36 @@ impl LineState {
     }
 }
 
+/// How long a client may take to send a message. A connection may stall, but
+/// only for so long in all: what arrives buys more time, at a rate the
+/// slowest honest line keeps up with, and never more than one stall. So a
+/// client that stops, or sends a byte now and then, does not hold on to the
+/// memory and the session its message takes.
+#[derive(Clone, Copy)]
+pub(crate) struct Pace {
+    deadline: Instant,
+}
+
+/// 16 kbit/s.
+const MIN_BYTES_PER_SECOND: usize = 2 * 1024;
+
+impl Pace {
+    pub(crate) fn start() -> Self {
+        Self {
+            deadline: Instant::now() + DATA_READ_TIMEOUT,
+        }
+    }
+
+    pub(crate) fn deadline(&self) -> Instant {
+        self.deadline
+    }
+
+    fn received(&mut self, bytes: usize) {
+        let earned = Duration::from_secs_f64(bytes as f64 / MIN_BYTES_PER_SECOND as f64);
+        self.deadline = (self.deadline + earned).min(Instant::now() + DATA_READ_TIMEOUT);
+    }
+}
+
 /// Read DATA content up to `<CRLF>.<CRLF>` (RFC 5321 section 4.1.1.4).
 ///
 /// Only a "." line that ends with CRLF and follows a CRLF-terminated line
@@ -94,8 +125,9 @@ pub(crate) async fn read_smtp_data<R: tokio::io::AsyncRead + Unpin>(
     let mut previous_strict = true;
     let mut line = LineState::default();
     let mut line_start = 0;
+    let mut pace = Pace::start();
     loop {
-        let available = match timeout(DATA_READ_TIMEOUT, reader.fill_buf()).await {
+        let available = match timeout_at(pace.deadline(), reader.fill_buf()).await {
             Ok(available) => available?,
             Err(_) => return Ok(DataReadResult::Timeout),
         };
@@ -120,6 +152,7 @@ pub(crate) async fn read_smtp_data<R: tokio::io::AsyncRead + Unpin>(
             }
         }
         reader.consume(taken);
+        pace.received(taken);
         if end.is_some() {
             let strict = line.strictly_terminated();
             if line.lone_dot() {
@@ -169,11 +202,12 @@ pub(crate) async fn read_chunk<R: tokio::io::AsyncRead + Unpin>(
     size: usize,
     data: &mut Vec<u8>,
     memory: &mut Reservation,
+    pace: &mut Pace,
 ) -> Result<ChunkRead> {
     let mut remaining = size;
     let mut kept = true;
     while remaining != 0 {
-        let available = match timeout(DATA_READ_TIMEOUT, reader.fill_buf()).await {
+        let available = match timeout_at(pace.deadline(), reader.fill_buf()).await {
             Ok(available) => available?,
             Err(_) => return Ok(ChunkRead::Timeout),
         };
@@ -187,6 +221,7 @@ pub(crate) async fn read_chunk<R: tokio::io::AsyncRead + Unpin>(
             memory.release();
         }
         reader.consume(take);
+        pace.received(take);
         remaining -= take;
     }
     Ok(if kept {
@@ -201,20 +236,22 @@ pub(crate) async fn discard_chunk<R: tokio::io::AsyncRead + Unpin>(
     reader: &mut BufReader<R>,
     size: usize,
 ) -> Result<bool> {
-    let discard = async {
-        let mut remaining = size;
-        let mut scratch = [0; 8192];
-        while remaining != 0 {
-            let take = remaining.min(scratch.len());
-            reader.read_exact(&mut scratch[..take]).await?;
-            remaining -= take;
+    let mut pace = Pace::start();
+    let mut remaining = size;
+    let mut scratch = [0; 8192];
+    while remaining != 0 {
+        let take = remaining.min(scratch.len());
+        let read = match timeout_at(pace.deadline(), reader.read(&mut scratch[..take])).await {
+            Ok(read) => read?,
+            Err(_) => return Ok(false),
+        };
+        if read == 0 {
+            return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
         }
-        Ok::<_, std::io::Error>(())
-    };
-    match timeout(DATA_READ_TIMEOUT, discard).await {
-        Ok(result) => Ok(result.map(|()| true)?),
-        Err(_) => Ok(false),
+        pace.received(read);
+        remaining -= read;
     }
+    Ok(true)
 }
 
 /// Content of a BDAT message that is not BINARYMIME: lines ending with CRLF,
@@ -291,6 +328,8 @@ fn chrono_like_utc_timestamp() -> String {
 
 #[cfg(test)]
 mod tests {
+    use tokio::io::AsyncWriteExt;
+
     use super::*;
 
     const LIMITS: ContentLimits = ContentLimits {
@@ -395,12 +434,63 @@ mod tests {
 
         let mut data = Vec::new();
         let mut reader = BufReader::new(&input[..]);
-        let read = read_chunk(&mut reader, 600_000, &mut data, &mut Reservation::of(0))
-            .await
-            .unwrap();
+        let read = read_chunk(
+            &mut reader,
+            600_000,
+            &mut data,
+            &mut Reservation::of(0),
+            &mut Pace::start(),
+        )
+        .await
+        .unwrap();
         assert!(matches!(read, ChunkRead::NoMemory));
         let mut rest = Vec::new();
         reader.read_to_end(&mut rest).await.unwrap();
         assert_eq!(rest, b".\r\nQUIT\r\n");
+    }
+
+    /// Send `chunk` every `every` seconds and say how the reading ended, and
+    /// after how long.
+    async fn paced(chunk: &'static [u8], every: u64, chunks: usize) -> (DataReadResult, u64) {
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let writer = tokio::spawn(async move {
+            for _ in 0..chunks {
+                tokio::time::sleep(Duration::from_secs(every)).await;
+                if client.write_all(chunk).await.is_err() {
+                    return;
+                }
+            }
+            let _ = client.write_all(b".\r\n").await;
+            // Keep the connection open.
+            std::future::pending::<()>().await;
+        });
+        let limits = ContentLimits {
+            message_bytes: 1 << 24,
+            line_bytes: None,
+        };
+        let started = Instant::now();
+        let mut reader = BufReader::new(server);
+        let result = read_smtp_data(&mut reader, limits, &mut Reservation::of(1 << 26))
+            .await
+            .unwrap();
+        writer.abort();
+        (result, started.elapsed().as_secs())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_stalls_is_let_go_and_a_slow_one_is_not() {
+        // A line every four minutes used to keep the session forever.
+        let (result, after) = paced(b"x\r\n", 240, 1000).await;
+        assert!(matches!(result, DataReadResult::Timeout));
+        assert_eq!(after, 300);
+        // 6 MB at the slowest rate allowed, which takes most of an hour.
+        let chunk: &'static [u8] = Box::leak([&[b'x'; 65_534][..], b"\r\n"].concat().into());
+        let (result, after) = paced(chunk, 32, 100).await;
+        assert!(matches!(result, DataReadResult::Complete(data) if data.len() == 6_553_600));
+        assert_eq!(after, 3200);
+        // Sending fast first does not buy a longer stall.
+        let mut pace = Pace::start();
+        pace.received(1 << 24);
+        assert_eq!(pace.deadline(), Instant::now() + DATA_READ_TIMEOUT);
     }
 }

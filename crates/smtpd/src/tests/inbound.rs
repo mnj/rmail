@@ -779,6 +779,44 @@ async fn sloppy_mail_is_put_right_when_forwarded() {
 #[tokio::test]
 async fn a_message_has_one_from_field() {
     let two = "From: user@example.test\r\nfrom : user@example.test\r\nSubject: hi\r\n\r\nFrom: in the body\r\n";
+/// Commands between the chunks do not buy time for a message that never ends.
+#[tokio::test(start_paused = true)]
+async fn an_unfinished_bdat_message_does_not_wait_forever() {
+    let fixture = Fixture::new();
+    let (client, server) = duplex(64 * 1024);
+    let server = tokio::spawn(process_stream(
+        Box::new(server),
+        fixture.mail_root.to_string_lossy().to_string(),
+        None,
+        Some(fixture.db_path.to_string_lossy().to_string()),
+        None,
+        false,
+        false,
+        true,
+        Arc::new(fixture.security.clone()),
+        SmtpService::Mta,
+        None,
+    ));
+    let (mut read, mut write) = tokio::io::split(client);
+    write
+        .write_all(b"EHLO client.test\r\nMAIL FROM:<a@sender.test>\r\nRCPT TO:<user@example.test>\r\nBDAT 4\r\nX: y")
+        .await
+        .unwrap();
+    let started = tokio::time::Instant::now();
+    let noops = tokio::spawn(async move {
+        while write.write_all(b"NOOP\r\n").await.is_ok() {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        }
+    });
+    let mut replies = String::new();
+    read.read_to_string(&mut replies).await.unwrap();
+    server.await.unwrap().unwrap();
+    assert!(replies.ends_with("421 4.4.2 Timeout\r\n"), "{replies}");
+    let after = started.elapsed().as_secs();
+    assert!((290..=310).contains(&after), "{after}");
+    noops.abort();
+}
+
     let one = "From: user@example.test\r\nSubject: hi\r\n\r\nFrom: in the body\r\n";
     let to = ["user@example.test"];
     for fixture in [Fixture::new(), Fixture::submission()] {

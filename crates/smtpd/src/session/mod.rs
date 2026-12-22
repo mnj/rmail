@@ -26,12 +26,13 @@ use rmail_common::oauth::OAuthValidator;
 use rmail_common::outbound::{DELIVERBY_MIN_SECONDS, DeliverBy, DeliverByMode, DsnOptions};
 use rmail_common::tracking::new_tracking_id;
 use tokio::io::{AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::time::timeout;
+use tokio::time::{timeout, timeout_at};
 
+use crate::data::Pace;
 use crate::limits::{
     SenderLimit, auth_block_remaining, sender_limit_reached, submission_quota_available,
 };
-use crate::memory::Reservation;
+use crate::memory::{Client, Reservation};
 use crate::protocol::{self, Command as SmtpCommand, parse_command, parse_mail_from_args};
 use crate::trace::{ConnectionTrace, ReplyTrackingStream, emit_tracking};
 use crate::{
@@ -104,6 +105,8 @@ struct Transaction {
     deliver_by: Option<DeliverBy>,
     bdat_buffer: Vec<u8>,
     bdat_started: bool,
+    /// The time left for the BDAT chunks, the waits between them included.
+    pace: Option<Pace>,
     /// What the message being received holds of the shared memory budget,
     /// until it is delivered.
     memory: Reservation,
@@ -128,7 +131,8 @@ impl Default for Transaction {
             deliver_by: None,
             bdat_buffer: Vec::new(),
             bdat_started: false,
-            memory: Reservation::default(),
+            pace: None,
+            memory: Reservation::new(Client::Site),
         }
     }
 }
@@ -287,8 +291,12 @@ pub(crate) async fn process_stream_with_bindings(
     }
 
     loop {
-        let line = match timeout(
-            COMMAND_IDLE_TIMEOUT,
+        let mut deadline = tokio::time::Instant::now() + COMMAND_IDLE_TIMEOUT;
+        if let Some(pace) = session.tx.pace {
+            deadline = deadline.min(pace.deadline());
+        }
+        let line = match timeout_at(
+            deadline,
             protocol::read_bounded_line(&mut reader, protocol::MAX_AUTH_LINE_BYTES),
         )
         .await
@@ -592,7 +600,17 @@ impl Session {
         self.tx.active = false;
         self.tx.bdat_buffer = Vec::new();
         self.tx.bdat_started = false;
-        self.tx.memory = Reservation::default();
+        self.tx.pace = None;
+        self.tx.memory.release();
+    }
+
+    /// Whose share of the memory for large messages this session uses.
+    fn memory_client(&self) -> Client {
+        match &self.authenticated_user {
+            Some(user) => Client::User(user.to_ascii_lowercase()),
+            None if self.service == SmtpService::Lmtp => Client::Site,
+            None => Client::peer(self.peer.map(|peer| peer.ip())),
+        }
     }
 
     /// This TLS session has channel-binding data for SCRAM-SHA-256-PLUS.
@@ -1086,7 +1104,8 @@ impl Session {
         }
         self.tx.active = true;
         self.tx.bdat_buffer = Vec::new();
-        self.tx.memory = Reservation::default();
+        self.tx.memory = Reservation::new(self.memory_client());
+        self.tx.pace = None;
         self.tx.bdat_started = false;
         self.tx.rcpts.clear();
         self.tx.groups.clear();

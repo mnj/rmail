@@ -14,7 +14,7 @@ use tokio::io::AsyncWriteExt;
 use super::delivery::{DeliveryReport, OVER_QUOTA};
 use super::{Flow, Session, SmtpReader, reply, send, session_log};
 use crate::data::{
-    ChunkRead, ContentLimits, DataReadResult, discard_chunk, read_chunk, read_smtp_data,
+    ChunkRead, ContentLimits, DataReadResult, Pace, discard_chunk, read_chunk, read_smtp_data,
     received_header, valid_text_message_form,
 };
 use crate::limits::record_submission_message;
@@ -277,6 +277,7 @@ impl Session {
         };
         if matches!(read, ChunkRead::Timeout) {
             let writer = reader.get_mut();
+                self.tx.pace.get_or_insert_with(Pace::start),
             let _ = writer
                 .write_all(b"421 4.4.2 Timeout while reading BDAT chunk\r\n")
                 .await;
@@ -323,6 +324,7 @@ impl Session {
         let user = self.authenticated_user.clone().unwrap_or_default();
         let url = chunk.url.to_string();
         let fetched = tokio::task::spawn_blocking(move || {
+        self.tx.pace.get_or_insert_with(Pace::start);
             urlauth::fetch(
                 std::path::Path::new(&mail_root),
                 db_path.as_deref().map(std::path::Path::new),
