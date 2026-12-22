@@ -338,18 +338,28 @@ units: the daemons do not implement socket activation.
 ## Behind a reverse proxy
 
 Webmail can serve port 443 itself, as set up above, and that is the better choice when nothing else
-needs the port. **Client addresses are not passed through a proxy yet**: rMail ignores
-`X-Forwarded-For`, so every web user appears to come from the proxy. Five failed sign-ins by anyone
-then lock out everybody for 30 minutes, and logs do not show who connected.
+needs the port.
 
 If another web server owns port 443, leave webmail on loopback and forward to it. It speaks HTTPS
-there, with rMail's certificate or a self-signed one:
+there, with rMail's certificate or a self-signed one. Every connection then comes from the proxy's
+address, so name the proxy as well (addresses or networks such as `10.0.0.0/8`); otherwise one
+person's wrong passwords lock everyone out and all clients share one connection limit:
 
 ```bash
 sudo rmail_ctl settings set global.listeners.webmail '["127.0.0.1:8081"]'
 sudo rmail_ctl settings set global.listeners.http '[]'
+sudo rmail_ctl settings set security.http_trusted_proxies '["127.0.0.1", "::1"]'
 sudo rmail_ctl service restart --unit webmail --unit web
 ```
+
+For connections from those addresses the client is read from `X-Forwarded-For` or `Forwarded`,
+starting at the right-hand end and passing over further trusted proxies; what the client itself
+wrote to the left of that is ignored. Sign-in limits, connection limits and logs of webmail, JMAP,
+CalDAV/CardDAV, WebDAV, ActiveSync and the console all use the result. List only proxies you run,
+as they can claim any address, and have the proxy append to or replace the header it uses. A proxy
+that sets one of the two headers should remove the other: when they disagree, or the right-hand end
+is not an address, the request counts as the proxy's own and shares one client's limits with others
+like it. Only requests with neither header, such as the proxy's health checks, are not limited.
 
 nginx, using the certificate rMail gets (reload nginx after renewals, for example from a weekly
 timer):
@@ -364,6 +374,8 @@ server {
     location /.well-known/acme-challenge/ {
         proxy_pass https://127.0.0.1:8080;
         proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header Forwarded "";
     }
     location / {
         return 301 https://$host$request_uri;
@@ -381,6 +393,8 @@ server {
         proxy_pass https://127.0.0.1:8081;
         proxy_http_version 1.1;
         proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header Forwarded "";
         proxy_set_header Connection "";
         # rMail has its own limits; phones hold push requests open for 30 minutes.
         client_max_body_size 0;
@@ -401,6 +415,7 @@ holds port 80, so set `acme.challenge` to `dns-01` for it:
 mail.example.com {
     reverse_proxy https://127.0.0.1:8081 {
         header_up Host {host}
+        header_up -Forwarded
         flush_interval -1
         transport http {
             tls_insecure_skip_verify
@@ -1113,8 +1128,9 @@ messages. Nothing stored is destroyed, held or not: the account's directory move
 `account.json` and unsent scheduled messages in `scheduled/`. Retention does not reach it there,
 and a new mailbox with the same address starts empty. To bring an account back, create the mailbox
 again, stop the services and put the kept `Maildir` in place of the new one; to erase it, delete
-the directory. A mailbox that is a journaling archive cannot be removed until journaling is
-changed. `rmail_ctl delete-domain <domain>` does the same for every mailbox of a domain and removes
+the directory. A removal that was interrupted is finished when `rmail_web` starts, or by running
+`rmail_ctl delete-mailbox` again; until then the address cannot be given to a new mailbox. A mailbox
+that is a journaling archive cannot be removed until journaling is changed. `rmail_ctl delete-domain <domain>` does the same for every mailbox of a domain and removes
 its aliases, catchall, retention, journaling, two-factor and directory policies; DKIM keys and
 delivery routes stay (`rmail_ctl dkim`, `rmail_ctl transport`). Aliases elsewhere that point at a
 removed address are not changed.
@@ -1306,23 +1322,6 @@ The admin console uses dedicated browser routes for its main operating areas: `/
 `/observability`, and `/system`. These routes are served through the same single-page frontend, so a reverse proxy should pass unknown non-API paths to
 `rmail_web` rather than returning its own 404 page.
 
-#### Behind a reverse proxy
-
-To the console and webmail, every connection from a reverse proxy comes from the proxy's address.
-Name the proxy in `security.http_trusted_proxies` (addresses or networks such as `10.0.0.0/8`), or
-one person's wrong passwords lock everyone out and all clients share one connection limit:
-
-```bash
-rmail_ctl settings set security.http_trusted_proxies '["127.0.0.1", "::1"]'
-```
-
-For connections from those addresses the client is read from `X-Forwarded-For` or `Forwarded`,
-starting at the right-hand end and passing over further trusted proxies; what the client itself
-wrote to the left of that is ignored. Sign-in limits, connection limits and logs of webmail, JMAP,
-CalDAV/CardDAV, WebDAV, ActiveSync and the console all use the result. List only proxies you run,
-as they can claim any address, and have the proxy append to or replace the header it uses. A proxy
-that sets one of the two headers should remove the other: when they disagree, neither is believed.
-
 ### The outbound queue
 
 The console's **Delivery** page and `rmail_queuectl` show the queue, the messages being delivered, the
@@ -1378,7 +1377,9 @@ Failed sign-ins to the console and webmail are limited in two ways. Five from on
 ten minutes lock that address out for 30 minutes. After 20 at one account from addresses it has not
 signed in from, further tries from such addresses are let through once every 30 seconds until an
 hour has passed without failures. The account's owner is not held up by that on a browser or from
-an address used before, with an app password, or where they are signed in already.
+an address used before, with an app password, or where they are signed in already. An account that
+has signed in from an address is counted apart there, so one user's wrong passwords do not lock out
+colleagues behind the same address, and a phone that goes on trying an old password counts once.
 
 Set the admin credentials with `sudo rmail_ctl admin-password`, or in the browser: without credentials,
 `rmail_web` refuses to listen on non-loopback addresses, and on loopback it offers nothing but
@@ -1393,7 +1394,9 @@ ask for one, so it stops taking the password and takes only **app passwords** ma
 page; give Prometheus and scripts one each, before turning it on. An app password cannot change the
 admin account, its two-factor sign-in or its app passwords. Without phone and recovery codes,
 `rmail_ctl two-factor reset-admin` on the server turns it off; app passwords stay until they are
-revoked.
+revoked. Changing the admin password removes them, on the System page and with `rmail_ctl
+admin-password` alike, unless you clear **Remove app passwords** or pass `--keep-app-passwords`;
+scripts and Prometheus then need new ones.
 
 Prometheus metrics are available from authenticated `GET /metrics`. Each daemon publishes an
 atomic snapshot every 15 seconds, and the web service aggregates them with a bounded `component`
@@ -1582,9 +1585,9 @@ Users manage both under **Security** in webmail.
   set-password`) signs them out of webmail and removes their app passwords
   and signed IMAP URLs, since whoever knew the old password may have made some. To keep the app
   passwords, clear **Remove app passwords** in the editor or pass `--keep-app-passwords`. Mail
-  apps that are connected over IMAP at that moment stay connected until they next sign in; restart
-  `rmail_imapd` to end that at once. Filters are not touched: check them for forwarding you do not
-  recognise.
+  apps that are connected at that moment (IMAP, POP3, ManageSieve and SMTP submission) are signed
+  out, as they are when an app password or the mailbox is removed. Filters are not touched: check
+  them for forwarding you do not recognise.
 - A user who lost both their phone and recovery codes gets **2FA turned off** by an administrator:
   the shield button on the Mailboxes page, or `rmail_ctl two-factor reset <address>` (their app
   passwords stay). `rmail_ctl two-factor status <address>` shows the state and app passwords.
