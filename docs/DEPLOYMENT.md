@@ -1128,7 +1128,9 @@ messages. Nothing stored is destroyed, held or not: the account's directory move
 `account.json` and unsent scheduled messages in `scheduled/`. Retention does not reach it there,
 and a new mailbox with the same address starts empty. To bring an account back, create the mailbox
 again, stop the services and put the kept `Maildir` in place of the new one; to erase it, delete
-the directory. A removal that was interrupted is finished when `rmail_web` starts, or by running
+the directory. The services can keep running, and the address can be used again at once;
+`rmail_ctl` stays for ten seconds more so that sessions let go of the old data. A removal that was
+interrupted is finished when `rmail_web` starts, or by running
 `rmail_ctl delete-mailbox` again; until then the address cannot be given to a new mailbox. A mailbox
 that is a journaling archive cannot be removed until journaling is changed. `rmail_ctl delete-domain <domain>` does the same for every mailbox of a domain and removes
 its aliases, catchall, retention, journaling, two-factor and directory policies; DKIM keys and

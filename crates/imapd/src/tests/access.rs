@@ -13,17 +13,12 @@ fn accounts_db(session: &Fixture) -> PathBuf {
     session.mail_root.with_file_name("config.db")
 }
 
-/// Remove the account and make another with its address.
-fn recreate_account(session: &Fixture) {
+/// Remove the account and make another with its address, which gets mail at
+/// once.
+fn replace_account(session: &Fixture) {
     let db = accounts_db(session);
     accounts::remove(&db, &session.mail_root, WHO).unwrap();
     db::add_mailbox(&db, WHO, Some("plain:other"), None, None).unwrap();
-}
-
-/// The same, with mail in the new account. Only while the session waits for
-/// a command, not while it looks for changes by itself.
-fn replace_account(session: &Fixture) {
-    recreate_account(session);
     imap_state::deliver_message(
         &session.mail_root,
         "example.test",
@@ -95,7 +90,7 @@ async fn a_session_ends_when_the_password_changes_but_not_for_less() {
 async fn waiting_sessions_end_without_a_command() {
     let mut idle = selected_session(0).await;
     idle.command("I1 IDLE", "+ idling").await;
-    recreate_account(&idle);
+    replace_account(&idle);
     idle.expect(BYE).await;
     assert!(idle.closed().await);
 
@@ -106,7 +101,7 @@ async fn waiting_sessions_end_without_a_command() {
             "N1 OK",
         )
         .await;
-    recreate_account(&notify);
+    replace_account(&notify);
     notify.expect(BYE).await;
     assert!(notify.closed().await);
 }

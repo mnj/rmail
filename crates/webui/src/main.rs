@@ -481,7 +481,8 @@ fn scan_maildirs_sync(mail_root: &std::path::Path) -> Result<Stats> {
     })
 }
 
-/// Removals that were cut off, by a crash or a full disk.
+/// Removals that were cut off, by a crash or a full disk. This can wait for an
+/// account that is in use.
 fn finish_removals(db: &Path, mail_root: &Path) {
     match rmail_common::accounts::finish_removals(db, mail_root) {
         Ok(removals) => {
@@ -1034,7 +1035,8 @@ async fn run() -> Result<()> {
         web_log!("warn", "admin_setup_mode", { "setup_code": code, "reason": "no admin account exists; open the console on this machine and enter the setup code (also shown by `rmail_ctl setup-code`)" });
     }
     if let Some(db) = &state.db_path {
-        finish_removals(Path::new(db), &state.mail_root);
+        let (db, mail_root) = (PathBuf::from(db), state.mail_root.clone());
+        std::thread::spawn(move || finish_removals(&db, &mail_root));
     }
     let state = Arc::new(state);
     let app = api::router(state.clone());

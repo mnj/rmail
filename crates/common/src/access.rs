@@ -90,6 +90,10 @@ impl Access {
     /// ends nothing; the next call looks again.
     pub async fn ended(&mut self, db: &Path) -> bool {
         let now = version(db).ok();
+        if now.is_none() && !db.is_file() {
+            // Opening it would be tried for seconds.
+            return false;
+        }
         if now.is_some() && now == self.seen {
             return false;
         }

@@ -21,6 +21,12 @@
 //! always has its mail and its legal hold. Until the note is gone the
 //! address cannot be used again; removing it once more, or starting the
 //! admin console, finishes the job.
+//!
+//! Sessions may still have the account's databases open when the directory
+//! moves, and would damage those of the next account at that path. So the
+//! databases are locked before the move and for a while after it (see
+//! `replace_dir::hold_writers`). The address does not have to wait for that:
+//! a new account has files of its own.
 
 use std::path::{Path, PathBuf};
 
@@ -308,44 +314,101 @@ fn begin(conn: &mut Connection, mail_root: &Path, address: &str) -> Result<()> {
     Ok(())
 }
 
+/// Where the directory is to go, and what is to be known about the account.
+#[derive(PartialEq)]
+struct Note {
+    kept_as: String,
+    record: String,
+}
+
+fn note(conn: &Connection, address: &str) -> Result<Option<Note>> {
+    let note = conn.query_row(
+        "SELECT kept_as, record FROM account_removals WHERE address = ?1",
+        params![address],
+        |row| {
+            Ok(Note {
+                kept_as: row.get(0)?,
+                record: row.get(1)?,
+            })
+        },
+    );
+    Ok(note.optional()?)
+}
+
 /// Everything after the account is gone from the database. Each step may
 /// have been done already; `None` when all of it was.
 ///
-/// The write lock is held throughout: the note is what keeps the address from
-/// being used again, so nobody may delete it, and let a new account be made,
-/// while someone else is about to move the directory of that name.
+/// The write lock is held from reading the note to deleting it: the note is
+/// what keeps the address from being used again, so nobody may delete it, and
+/// let a new account be made, while someone else is about to move the
+/// directory of that name.
 fn finish(
     conn: &mut Connection,
     mail_root: &Path,
     address: &str,
     unscheduled: usize,
 ) -> Result<Option<Removed>> {
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let note: Option<(String, String)> = tx
-        .query_row(
-            "SELECT kept_as, record FROM account_removals WHERE address = ?1",
+    let unfinished =
+        || format!("{address} is removed, but its data is not set aside yet; remove it again");
+    loop {
+        let Some(begun) = note(conn, address)? else {
+            return Ok(None);
+        };
+        // Before the accounts database is locked: this waits for a change to
+        // the account that is under way, and only that account should wait.
+        let held = hold_account(mail_root, address, &begun.kept_as);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if note(&tx, address)?.as_ref() != Some(&begun) {
+            // Someone else finished it meanwhile, and the address may be in
+            // use again.
+            continue;
+        }
+        let held = held.with_context(unfinished)?;
+        let kept_at = set_aside(mail_root, address, &begun.kept_as, &begun.record)
+            .with_context(unfinished)?;
+        // Any that a request already under way scheduled in the meantime.
+        let unscheduled = unscheduled + unschedule(mail_root, address, kept_at.as_deref())?;
+        tx.execute(
+            "DELETE FROM account_removals WHERE address = ?1",
             params![address],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()?;
-    let Some((kept_as, record)) = note else {
-        return Ok(None);
-    };
-    let kept_at = set_aside(mail_root, address, &kept_as, &record).with_context(|| {
-        format!("{address} is removed, but its data is not set aside yet; remove it again")
-    })?;
-    // Any that a request already under way scheduled in the meantime.
-    let unscheduled = unscheduled + unschedule(mail_root, address, kept_at.as_deref())?;
-    tx.execute(
-        "DELETE FROM account_removals WHERE address = ?1",
-        params![address],
-    )?;
-    tx.commit()?;
-    Ok(Some(Removed {
-        address: address.to_string(),
-        kept_at,
-        unscheduled,
-    }))
+        )?;
+        tx.commit()?;
+        crate::replace_dir::linger(held);
+        return Ok(Some(Removed {
+            address: address.to_string(),
+            kept_at,
+            unscheduled,
+        }));
+    }
+}
+
+/// Lock the databases of an account whose directory is moving, wherever it
+/// is: whoever moved it may have been killed, and its locks went with it.
+fn hold_account(mail_root: &Path, address: &str, kept_as: &str) -> Result<Vec<Connection>> {
+    // Looked for before any is locked. While this waits, someone else may move
+    // the first to where the second is, and it cannot be locked twice.
+    let kept = removed_dir(mail_root, address)?.join(kept_as);
+    let mut maildirs: Vec<_> = account_dir(mail_root, address)?
+        .into_iter()
+        .chain([kept])
+        .map(|dir| dir.join("Maildir"))
+        .collect();
+    maildirs.retain(|maildir| maildir.is_dir());
+    let mut held = Vec::new();
+    for maildir in maildirs {
+        crate::replace_dir::hold_writers(&maildir, &mut held)?;
+    }
+    Ok(held)
+}
+
+/// Wait until sessions have let go of the databases of accounts this process
+/// removed. For programs that exit after removing one, whether or not that
+/// succeeded; `waiting` is called first if there is anything to wait for.
+pub fn settle(waiting: impl FnOnce()) {
+    if crate::replace_dir::is_lingering() {
+        waiting();
+        crate::replace_dir::wait_for_lingering();
+    }
 }
 
 fn refuse_archive(conn: &Connection, address: &str) -> Result<()> {
@@ -702,6 +765,74 @@ mod tests {
                 assert_eq!(Some(kept), moved);
             }
         }
+    }
+
+    fn state_db(account_dir: &Path) -> PathBuf {
+        account_dir
+            .join("Maildir")
+            .join(imap_state::STATE_DB_FILENAME)
+    }
+
+    fn try_to_write(conn: &Connection) -> rusqlite::Result<()> {
+        conn.execute_batch("BEGIN IMMEDIATE; ROLLBACK;")
+    }
+
+    #[test]
+    fn nobody_writes_to_a_removed_accounts_databases_for_a_while() {
+        let Server { _dir, db, root } = server();
+        let dir = root.join("example.test/sales");
+        let mut conn = Connection::open(&db).unwrap();
+        for moved_before in [false, true] {
+            // A session that has the account open.
+            imap_state::init_account(&root, "example.test", "sales").unwrap();
+            let session = Connection::open(state_db(&dir)).unwrap();
+            session.busy_timeout(std::time::Duration::ZERO).unwrap();
+            try_to_write(&session).unwrap();
+            if moved_before {
+                // By a process that was killed right after that.
+                begin(&mut conn, &root, WHO).unwrap();
+                let begun = note(&conn, WHO).unwrap().unwrap();
+                set_aside(&root, WHO, &begun.kept_as, &begun.record).unwrap();
+            }
+            remove(&db, &root, WHO).unwrap();
+            assert!(try_to_write(&session).is_err(), "{moved_before}");
+            // The address can be used at once.
+            add(&db, &root, WHO);
+            imap_state::deliver_message(&root, "example.test", "sales", b"Subject: new\r\n\r\n")
+                .unwrap();
+            assert!(try_to_write(&session).is_err(), "{moved_before}");
+            let mut waited = false;
+            settle(|| waited = true);
+            assert!(waited);
+            try_to_write(&session).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_removal_waits_for_the_account_without_holding_up_others() {
+        let Server { _dir, db, root } = server();
+        let dir = root.join("example.test/sales");
+        imap_state::init_account(&root, "example.test", "sales").unwrap();
+        let writer = Connection::open(state_db(&dir)).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        std::thread::scope(|scope| {
+            let removal = scope.spawn(|| remove(&db, &root, WHO));
+            while !removal_unfinished(&db, WHO).unwrap() && !removal.is_finished() {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            // Others use the accounts database meanwhile.
+            let conn = Connection::open(&db).unwrap();
+            conn.busy_timeout(std::time::Duration::from_secs(2))
+                .unwrap();
+            let others = try_to_write(&conn);
+            let moved = !dir.exists();
+            writer.execute_batch("COMMIT").unwrap();
+            removal.join().unwrap().unwrap();
+            others.unwrap();
+            assert!(!moved, "in the middle of a change");
+            assert!(!dir.exists());
+        });
     }
 
     #[test]

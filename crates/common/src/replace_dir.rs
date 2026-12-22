@@ -11,6 +11,7 @@ use anyhow::{Context, Result, bail};
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
 /// What the name of an unfinished directory goes on with after the name of
@@ -312,6 +313,49 @@ pub(crate) fn hold_writers(dir: &Path, held: &mut Vec<rusqlite::Connection>) -> 
         }
     }
     Ok(())
+}
+
+/// How many databases [`linger`] keeps open at once; each is an open file.
+const MAX_LINGERING: usize = 256;
+static LINGERING: Mutex<usize> = Mutex::new(0);
+static RELEASED: Condvar = Condvar::new();
+
+fn lingering() -> MutexGuard<'static, usize> {
+    LINGERING.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Keep the locks from [`hold_writers`] for [`LINGER`], without the caller
+/// having to wait, unless very many are being kept already. A program that is
+/// about to exit calls [`wait_for_lingering`] first.
+pub(crate) fn linger(held: Vec<rusqlite::Connection>) {
+    let count = held.len();
+    if count == 0 {
+        return;
+    }
+    let mut now = lingering();
+    while *now > 0 && *now + count > MAX_LINGERING {
+        now = RELEASED.wait(now).unwrap_or_else(|p| p.into_inner());
+    }
+    *now += count;
+    drop(now);
+    std::thread::spawn(move || {
+        std::thread::sleep(LINGER);
+        drop(held);
+        *lingering() -= count;
+        RELEASED.notify_all();
+    });
+}
+
+/// Whether this process still keeps locks for [`linger`].
+pub(crate) fn is_lingering() -> bool {
+    *lingering() > 0
+}
+
+pub(crate) fn wait_for_lingering() {
+    let mut now = lingering();
+    while *now > 0 {
+        now = RELEASED.wait(now).unwrap_or_else(|p| p.into_inner());
+    }
 }
 
 fn suffixed(path: &Path, suffix: &str) -> PathBuf {

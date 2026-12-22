@@ -305,6 +305,18 @@ enum Commands {
     },
 }
 
+/// An account that was removed is out of use, but programs that had it open
+/// may not know yet. The locks that keep them from its files end with this
+/// process.
+fn settle_removals() {
+    rmail_common::accounts::settle(|| {
+        println!(
+            "Waiting a few seconds for running services to let go of the old data; \
+             please do not interrupt this"
+        );
+    });
+}
+
 fn print_removed(removed: &rmail_common::accounts::Removed) {
     match &removed.kept_at {
         Some(path) => println!(
@@ -999,6 +1011,7 @@ async fn run(command: Commands, import: Option<String>) -> Result<()> {
                 &address,
             )?;
             print_removed(&removed);
+            settle_removals();
         }
         Commands::DeleteDomain {
             domain,
@@ -1023,9 +1036,14 @@ async fn run(command: Commands, import: Option<String>) -> Result<()> {
                 Path::new(&cfg.global.db_path),
                 Path::new(&cfg.global.mail_root),
                 &domain,
-            )?;
-            removed.iter().for_each(print_removed);
-            println!("Deleted {domain} with {} mailboxes", removed.len());
+            );
+            if let Ok(removed) = &removed {
+                removed.iter().for_each(print_removed);
+                println!("Deleted {domain} with {} mailboxes", removed.len());
+            }
+            // Some may be gone when another could not be removed.
+            settle_removals();
+            removed?;
         }
         Commands::List { config } => {
             let cfg_path = config.unwrap_or_else(default_config_path);
