@@ -450,7 +450,7 @@ fn dkim_signature(key: &crate::dkim::DkimKey, data: &[u8]) -> Result<String> {
     use crate::dkim::SigningKey;
     use mail_auth::common::headers::HeaderWriter;
     use mail_auth::dkim::DkimSigner;
-    let headers = crate::dkim::SIGNED_HEADERS.iter().copied();
+    let headers = crate::dkim::headers_to_sign(crate::dkim::SIGNED_HEADERS, data);
     let signature = match crate::dkim::parse_key(&key.private_key)? {
         SigningKey::Rsa(signing) => DkimSigner::from_key(signing)
             .domain(key.domain.clone())
@@ -533,7 +533,10 @@ pub async fn seal_forwarded<'a>(
     let arc_set = ArcSealer::from_key(key)
         .domain(domain.clone())
         .selector(arc_key.selector.clone())
-        .headers(crate::dkim::ARC_SIGNED_HEADERS.iter().copied())
+        .headers(crate::dkim::headers_to_sign(
+            crate::dkim::ARC_SIGNED_HEADERS,
+            data,
+        ))
         .seal(&message, &auth_results, &arc_output)
         .context("sealing forwarded message")?;
     let headers = arc_set.to_header();
@@ -597,6 +600,130 @@ mod tests {
         // Other domains stay unsigned.
         let other = sign_with_keys(&db, message, "other.test").unwrap();
         assert!(matches!(other, Cow::Borrowed(_)));
+    }
+
+    /// The header names in the `h=` tag of the first DKIM signature.
+    fn signed_names(message: &[u8]) -> Vec<String> {
+        let message = String::from_utf8(message.to_vec()).unwrap();
+        let start = message.find("h=").unwrap() + 2;
+        let end = start + message[start..].find(';').unwrap();
+        message[start..end]
+            .split(':')
+            .map(|name| name.trim().to_ascii_lowercase())
+            .collect()
+    }
+
+    #[test]
+    fn unsubscribe_and_reply_headers_are_signed_when_present() {
+        let (_dir, db) = key_db();
+        crate::dkim::add_key(
+            &db,
+            "example.test",
+            "s1",
+            crate::dkim::Algorithm::Ed25519,
+            None,
+        )
+        .unwrap();
+        let newsletter = b"From: a@example.test\r\nTo: b@example.net\r\ncc: c@example.net\r\n\
+            Reply-To: r@example.test\r\nIn-Reply-To: <1@x>\r\nReferences: <0@x>\r\n <1@x>\r\n\
+            List-Unsubscribe: <https://example.test/u>\r\n\
+            List-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n\r\nbody\r\n";
+        let names = signed_names(&sign_with_keys(&db, newsletter, "example.test").unwrap());
+        for name in crate::dkim::SIGNED_IF_PRESENT {
+            assert!(
+                names.contains(&name.to_ascii_lowercase()),
+                "{name}: {names:?}"
+            );
+        }
+
+        // Without them a mailing list may still add its own, so they are not
+        // listed; text in the body or in a folded line does not count.
+        let plain = b"From: a@example.test\r\nSubject: about\r\n Reply-To: x\r\n\r\nCc: body\r\n";
+        let names = signed_names(&sign_with_keys(&db, plain, "example.test").unwrap());
+        for name in crate::dkim::SIGNED_IF_PRESENT {
+            assert!(
+                !names.contains(&name.to_ascii_lowercase()),
+                "{name}: {names:?}"
+            );
+        }
+        // The basic headers are listed even when absent.
+        assert!(names.contains(&"message-id".to_string()), "{names:?}");
+        assert_eq!(
+            crate::dkim::headers_to_sign(crate::dkim::ARC_SIGNED_HEADERS, newsletter).len(),
+            crate::dkim::ARC_SIGNED_HEADERS.len() + crate::dkim::SIGNED_IF_PRESENT.len()
+        );
+    }
+
+    /// Answers every key lookup with one DKIM record, so nothing is looked up.
+    struct OneKey(mail_auth::Txt);
+
+    impl mail_auth::ResolverCache<Box<str>, mail_auth::Txt> for OneKey {
+        fn get<Q>(&self, _: &Q) -> Option<mail_auth::Txt>
+        where
+            Box<str>: std::borrow::Borrow<Q>,
+            Q: std::hash::Hash + Eq + ?Sized,
+        {
+            Some(self.0.clone())
+        }
+
+        fn remove<Q>(&self, _: &Q) -> Option<mail_auth::Txt>
+        where
+            Box<str>: std::borrow::Borrow<Q>,
+            Q: std::hash::Hash + Eq + ?Sized,
+        {
+            None
+        }
+
+        fn insert(&self, _: Box<str>, _: mail_auth::Txt, _: std::time::Instant) {}
+    }
+
+    #[tokio::test]
+    async fn signatures_verify_and_survive_headers_a_mailing_list_adds() {
+        use mail_auth::common::parse::TxtRecordParser;
+        let (_dir, db) = key_db();
+        let key = crate::dkim::add_key(
+            &db,
+            "example.test",
+            "s1",
+            crate::dkim::Algorithm::Ed25519,
+            None,
+        )
+        .unwrap();
+        let record = mail_auth::common::verify::DomainKey::parse(key.dns_record.as_bytes());
+        let cache = OneKey(mail_auth::Txt::DomainKey(std::sync::Arc::new(
+            record.unwrap(),
+        )));
+        let passes = async |message: &[u8]| {
+            let message = AuthenticatedMessage::parse(message).unwrap();
+            let results = authenticator()
+                .unwrap()
+                .verify_dkim(mail_auth::Parameters::new(&message).with_txt_cache(&cache))
+                .await;
+            assert_eq!(results.len(), 1);
+            results[0].result() == &DkimResult::Pass
+        };
+        let with = |header: &str, message: &[u8]| [header.as_bytes(), message].concat();
+
+        let plain = b"From: a@example.test\r\nTo: list@example.net\r\n\r\nbody\r\n";
+        let signed = sign_with_keys(&db, plain, "example.test").unwrap();
+        assert!(passes(&signed).await);
+        // A list adds its own headers without touching the author's message.
+        for added in [
+            "List-Unsubscribe: <https://list.test/u>\r\n",
+            "Reply-To: list@example.net\r\n",
+        ] {
+            assert!(passes(&with(added, &signed)).await, "{added}");
+        }
+        // A forged Subject or Date is still caught.
+        assert!(!passes(&with("Subject: forged\r\n", &signed)).await);
+
+        let newsletter = with("List-Unsubscribe: <https://example.test/u>\r\n", plain);
+        let signed = sign_with_keys(&db, &newsletter, "example.test").unwrap();
+        assert!(passes(&signed).await);
+        let changed = String::from_utf8(signed.into_owned())
+            .unwrap()
+            .replace("https://example.test/u", "https://evil.test/u");
+        assert!(!passes(changed.as_bytes()).await);
     }
 
     #[test]

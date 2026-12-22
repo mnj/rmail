@@ -70,7 +70,8 @@ impl DkimKey {
     }
 }
 
-/// Headers covered by DKIM signatures.
+/// Headers every DKIM signature covers. One the message lacks is listed as
+/// well, so that adding it later breaks the signature.
 pub const SIGNED_HEADERS: &[&str] = &[
     "From",
     "To",
@@ -80,8 +81,25 @@ pub const SIGNED_HEADERS: &[&str] = &[
     "MIME-Version",
     "Content-Type",
 ];
+/// Headers that are signed when the message has them: those a recipient or
+/// mail app acts on. One-click unsubscribe is only offered when both
+/// List-Unsubscribe headers are signed (RFC 8058 section 4).
+///
+/// Absent ones are left out of the signature. Mailing lists add these headers
+/// to messages they pass on, and that alone should not break the author's
+/// signature.
+pub const SIGNED_IF_PRESENT: &[&str] = &[
+    "Reply-To",
+    "Cc",
+    "In-Reply-To",
+    "References",
+    "List-Unsubscribe",
+    "List-Unsubscribe-Post",
+];
+
 /// Headers covered by ARC-Message-Signature: the DKIM set plus any
-/// DKIM-Signature the forwarded message carries.
+/// DKIM-Signature the forwarded message carries. [`SIGNED_IF_PRESENT`]
+/// applies to it as well.
 pub const ARC_SIGNED_HEADERS: &[&str] = &[
     "From",
     "To",
@@ -92,6 +110,30 @@ pub const ARC_SIGNED_HEADERS: &[&str] = &[
     "Content-Type",
     "DKIM-Signature",
 ];
+
+/// The headers to sign in `message`: all of `always`, and those of
+/// [`SIGNED_IF_PRESENT`] that it has.
+pub(crate) fn headers_to_sign(always: &[&'static str], message: &[u8]) -> Vec<&'static str> {
+    let present = |name: &str| {
+        message
+            .split(|byte| *byte == b'\n')
+            .take_while(|line| !(line.is_empty() || *line == b"\r"))
+            .any(|line| {
+                line.iter()
+                    .position(|byte| *byte == b':')
+                    .is_some_and(|colon| {
+                        line[..colon]
+                            .trim_ascii_end()
+                            .eq_ignore_ascii_case(name.as_bytes())
+                    })
+            })
+    };
+    always
+        .iter()
+        .chain(SIGNED_IF_PRESENT.iter().filter(|name| present(name)))
+        .copied()
+        .collect()
+}
 
 static DATABASE: RwLock<Option<PathBuf>> = RwLock::new(None);
 
