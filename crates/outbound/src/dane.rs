@@ -400,6 +400,18 @@ mod tests {
     use openssl::x509::X509NameBuilder;
     use openssl::x509::extension::{BasicConstraints, SubjectAlternativeName};
 
+    #[tokio::test(start_paused = true)]
+    async fn a_server_that_goes_silent_in_the_handshake_is_given_up_on() {
+        let (client, _server) = tokio::io::duplex(64 * 1024);
+        let attempt = connect(client, "mx.example.test", TlsRequirement::Opportunistic);
+        let error = tokio::time::timeout(2 * HANDSHAKE_TIMEOUT, attempt)
+            .await
+            .expect("the handshake has a time limit")
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("timed out"), "{error:#}");
+    }
+
     fn key() -> PKey<Private> {
         PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap()
     }

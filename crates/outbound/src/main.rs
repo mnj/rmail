@@ -217,6 +217,18 @@ impl fmt::Display for TlsUnusable {
 
 impl Error for TlsUnusable {}
 
+/// The error of a session that goes on without TLS because of `tls_failure`.
+/// A refusal may then only mean that the server insists on TLS, which works
+/// again soon, so it is not a verdict on the message unless it says so.
+fn blame_tls(error: anyhow::Error, tls_failure: &str) -> anyhow::Error {
+    match error.downcast_ref::<SmtpReplyError>() {
+        Some(reply) if reply.is_permanent() && !reply.concerns_the_message() => {
+            TlsUnusable(format!("{tls_failure}; without TLS: {reply}")).into()
+        }
+        _ => error,
+    }
+}
+
 struct DeliveryTrace<'a> {
     hub: &'a TrackingHub,
     connection_id: &'a str,
@@ -286,6 +298,10 @@ impl ConnectionPool {
     }
 
     async fn recycle(&self, key: DestinationKey, connection: SmtpConnection) {
+        // The next message tries TLS again.
+        if connection.tls_failure.is_some() {
+            return;
+        }
         // RFC 9422: a session that used up the server's MAILMAX is closed.
         if connection
             .capabilities
@@ -1813,6 +1829,18 @@ impl SmtpReplyError {
     /// until the route is corrected.
     fn is_permanent(&self) -> bool {
         self.code / 100 == 5 && !self.is_refused_login()
+    }
+
+    /// Whether the reply is about the addresses or the message, and not
+    /// about the session: a missing STARTTLS is reported as 530, as a policy
+    /// (5.7.x) or protocol (5.5.x) error, or with no enhanced code at all.
+    fn concerns_the_message(&self) -> bool {
+        self.code != 530
+            && self
+                .enhanced_status
+                .as_deref()
+                .and_then(|status| status.split('.').nth(1))
+                .is_some_and(|subject| matches!(subject, "1" | "2" | "3" | "4" | "6"))
     }
 
     fn is_refused_login(&self) -> bool {
@@ -3483,6 +3511,10 @@ async fn attempt_delivery(
                 return Ok(handoff);
             }
             Err(error) => {
+                let error = match &connection.tls_failure {
+                    Some(tls_failure) => blame_tls(error, tls_failure),
+                    None => error,
+                };
                 trace.emit("transaction", "failed", Some(error.to_string()), None);
                 // A definitive 5xx/policy failure applies to the recipient and
                 // must not be hidden by trying a lower-priority MX. Transient
@@ -3607,7 +3639,9 @@ async fn establish_smtp_connection(
         return Err(error);
     };
     log_plaintext_fallback(host, tracking_id, &failure);
-    let mut connection = open(StartTls::Skip).await?;
+    let mut connection = open(StartTls::Skip)
+        .await
+        .map_err(|error| blame_tls(error, &failure))?;
     connection.tls_failure = Some(failure);
     Ok(connection)
 }
@@ -3957,8 +3991,13 @@ mod tests {
         DB_PATH.get_or_init(|| DATABASE.path().join("rmail.db"))
     }
 
+    /// Held while a test writes to the shared database. SQLite gives up on a
+    /// lock after five seconds, which many writers on a busy disk exceed.
+    static ROUTE_WRITES: Mutex<()> = Mutex::const_new(());
+
     /// Send mail for `domain` to a loopback port instead of its MX hosts.
-    fn route_to_loopback(domain: &str, port: u16) {
+    async fn route_to_loopback(domain: &str, port: u16) {
+        let _turn = ROUTE_WRITES.lock().await;
         rmail_common::transport::set_route(
             route_database(),
             domain,
@@ -4062,7 +4101,7 @@ mod tests {
     #[tokio::test]
     async fn undeliverable_mail_is_retried_by_age_and_not_by_attempts() {
         const HOUR: i64 = 3600;
-        route_to_loopback("retry.test", closed_port().await);
+        route_to_loopback("retry.test", closed_port().await).await;
         let to = "X-RMail-Envelope-To: user@retry.test\r\n";
         let from = "X-RMail-Envelope-From: sender@example.test\r\n";
 
@@ -4114,7 +4153,7 @@ mod tests {
 
     #[tokio::test]
     async fn delay_notices_go_to_verified_senders_or_on_request() {
-        route_to_loopback("delay.test", closed_port().await);
+        route_to_loopback("delay.test", closed_port().await).await;
         let sender = "X-RMail-Envelope-From: sender@example.test\r\n";
         let to = "X-RMail-Envelope-To: user@delay.test\r\n";
         for (extra, reports) in [
@@ -4132,7 +4171,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_lost_control_record_does_not_expire_the_message() {
-        route_to_loopback("lost.test", closed_port().await);
+        route_to_loopback("lost.test", closed_port().await).await;
         let headers =
             "X-RMail-Envelope-From: a@example.test\r\nX-RMail-Envelope-To: user@lost.test\r\n";
         let claimed = Claimed::run(headers, "not json").await;
@@ -5169,9 +5208,21 @@ mod tests {
         BreaksHandshake,
     }
 
+    /// The commands a server received.
+    type Commands = Arc<std::sync::Mutex<Vec<String>>>;
+
     /// A server that offers STARTTLS but cannot deliver it, and otherwise
     /// accepts mail. Returns its port and the commands it receives.
-    async fn tls_troubled_server(trouble: TlsTrouble) -> (u16, Arc<std::sync::Mutex<Vec<String>>>) {
+    async fn tls_troubled_server(trouble: TlsTrouble) -> (u16, Commands) {
+        smtp_server(trouble, |_| None).await
+    }
+
+    /// The same, with `special` replies to some commands and to the final
+    /// dot. The server hangs up instead of sending an empty one.
+    async fn smtp_server(
+        trouble: TlsTrouble,
+        special: impl Fn(&str) -> Option<&'static str> + Send + 'static,
+    ) -> (u16, Commands) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let commands = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -5189,10 +5240,20 @@ mod tests {
                     let line = line.trim_end().to_string();
                     let reply = if in_data {
                         in_data = line != ".";
-                        if in_data { "" } else { "250 accepted\r\n" }
+                        if in_data {
+                            continue;
+                        }
+                        special(&line).unwrap_or("250 accepted\r\n")
                     } else {
                         seen.lock().unwrap().push(line.clone());
+                        if let Some(size) = line
+                            .strip_prefix("BDAT ")
+                            .and_then(|rest| rest.split(' ').next()?.parse::<usize>().ok())
+                        {
+                            let _ = stream.read_exact(&mut vec![0; size]).await;
+                        }
                         match line.split(' ').next().unwrap() {
+                            _ if special(&line).is_some() => special(&line).unwrap(),
                             "EHLO" => "250-server\r\n250-REQUIRETLS\r\n250 STARTTLS\r\n",
                             "DATA" => {
                                 in_data = true;
@@ -5210,7 +5271,9 @@ mod tests {
                             _ => "250 ok\r\n",
                         }
                     };
-                    if stream.get_mut().write_all(reply.as_bytes()).await.is_err() {
+                    if reply.is_empty()
+                        || stream.get_mut().write_all(reply.as_bytes()).await.is_err()
+                    {
                         break;
                     }
                 }
@@ -5231,7 +5294,7 @@ mod tests {
         for (index, trouble) in TLS_TROUBLES.into_iter().enumerate() {
             let (port, commands) = tls_troubled_server(trouble).await;
             let domain = format!("tls{index}.test");
-            route_to_loopback(&domain, port);
+            route_to_loopback(&domain, port).await;
             let claimed = Claimed::run(
                 &format!(
                     "X-RMail-Envelope-From: a@example.test\r\nX-RMail-Envelope-To: user@{domain}\r\n"
@@ -5244,6 +5307,165 @@ mod tests {
             assert!(commands.contains(&"STARTTLS".to_string()), "{trouble:?}");
             assert!(commands.contains(&"DATA".to_string()), "{trouble:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_server_that_insists_on_tls_does_not_refuse_mail_for_good_when_tls_fails() {
+        let mut index = 0;
+        for trouble in TLS_TROUBLES {
+            for (command, reply, spool) in [
+                (
+                    "MAIL",
+                    "530 5.7.0 Must issue a STARTTLS command first\r\n",
+                    "maildrop/queue",
+                ),
+                ("MAIL", "550 5.7.1 TLS required\r\n", "maildrop/queue"),
+                ("HELO", "554 encryption needed\r\n", "maildrop/queue"),
+                ("RCPT", "503 5.5.1 STARTTLS first\r\n", "maildrop/queue"),
+                // This is about the recipient, with or without TLS.
+                ("RCPT", "550 5.1.1 no such user\r\n", "failed"),
+            ] {
+                // Refusing the greeting only makes sense on a new connection.
+                let starttls_offered = std::sync::atomic::AtomicBool::new(command != "HELO");
+                let (port, _) = smtp_server(trouble, move |line| {
+                    if !line.starts_with(command)
+                        && (command, line.get(..4)) != ("HELO", Some("EHLO"))
+                    {
+                        return None;
+                    }
+                    starttls_offered
+                        .swap(true, Ordering::Relaxed)
+                        .then_some(reply)
+                })
+                .await;
+                if command == "HELO"
+                    && matches!(trouble, TlsTrouble::Refuses(reply) if !reply.starts_with("421"))
+                {
+                    continue;
+                }
+                index += 1;
+                let domain = format!("insists{index}.test");
+                route_to_loopback(&domain, port).await;
+                let claimed = Claimed::run(
+                    &format!(
+                        "X-RMail-Envelope-From: a@example.test\r\nX-RMail-Envelope-To: user@{domain}\r\n"
+                    ),
+                    &old_sidecar(0, 0),
+                )
+                .await;
+                let control = claimed
+                    .control(spool)
+                    .unwrap_or_else(|| panic!("{trouble:?} {reply}"));
+                let error = control.last_error.as_deref().unwrap();
+                let explained = rmail_queue_manager::spool::explain(&control).unwrap();
+                if spool == "failed" {
+                    assert!(explained.contains("does not exist"), "{explained}");
+                } else {
+                    assert!(error.contains("STARTTLS: "), "{error}");
+                    assert!(explained.contains("secure connection"), "{explained}");
+                    assert!(claimed.reports().is_empty());
+                }
+            }
+        }
+    }
+
+    /// One attempt to deliver a message to `ports` on loopback in turn.
+    async fn attempt(
+        ports: &[u16],
+        policy: Option<MtaStsPolicy>,
+        connections: &ConnectionPool,
+    ) -> anyhow::Result<Handoff> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("message.eml");
+        std::fs::write(
+            &path,
+            "X-RMail-Envelope-To: user@example.test\r\n\r\nSubject: hi\r\n\r\nbody\r\n",
+        )
+        .unwrap();
+        let hub = TrackingHub::start(dir.path(), "outbound-test").unwrap();
+        let targets = ports
+            .iter()
+            .map(|port| Target {
+                port: *port,
+                ..Target::mx("127.0.0.1")
+            })
+            .collect::<Vec<_>>();
+        Box::pin(attempt_delivery(
+            &Delivery {
+                resolver: outbound_resolver().await.unwrap(),
+                message_path: &path,
+                message: &inspect_queued_message(&path).await.unwrap(),
+                envelope_from: None,
+                recipient: "user@example.test",
+                domain: "example.test",
+                targets: &targets,
+                from_dns: false,
+                relay_route: None,
+                connections,
+                tracking: &hub,
+                tracking_id: "t",
+            },
+            policy,
+        ))
+        .await
+    }
+
+    #[tokio::test]
+    async fn an_enforced_policy_rules_out_plaintext_on_new_and_pooled_sessions() {
+        for trouble in TLS_TROUBLES {
+            let (port, commands) = tls_troubled_server(trouble).await;
+            let pool = ConnectionPool::new(1, 1);
+            // Left by a message to a domain without a policy.
+            let (client, server) = tokio::io::duplex(1024);
+            let key = DestinationKey {
+                host: "127.0.0.1".into(),
+                port,
+                user: None,
+            };
+            pool.recycle(
+                key,
+                SmtpConnection {
+                    reader: BufReader::new(Box::new(client)),
+                    capabilities: SmtpCapabilities::default(),
+                    tls: dane::TlsAuth::Plaintext,
+                    connection_id: "pooled".into(),
+                    peer_addr: None,
+                    local_addr: None,
+                    transactions: 1,
+                    tls_failure: None,
+                },
+            )
+            .await;
+            let pooled = tokio::spawn(async move {
+                let mut server = BufReader::new(server);
+                let mut line = String::new();
+                while server.read_line(&mut line).await.unwrap_or(0) != 0 {
+                    let _ = server.get_mut().write_all(b"250 ok\r\n").await;
+                }
+                line
+            });
+            let error = attempt(&[port], Some(enforced_policy("127.0.0.1")), &pool)
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("delivered in plaintext, {trouble:?}"));
+            assert!(!is_definitive(&error), "{error:#}");
+            assert_eq!(pooled.await.unwrap(), "");
+            let commands = commands.lock().unwrap();
+            assert!(!commands.iter().any(|line| line.starts_with("MAIL")));
+        }
+    }
+
+    #[tokio::test]
+    async fn tls_is_tried_again_for_the_message_after_a_failure() {
+        let (port, commands) =
+            tls_troubled_server(TlsTrouble::Refuses("454 4.7.0 not now\r\n")).await;
+        let pool = ConnectionPool::new(1, 1);
+        for _ in 0..2 {
+            attempt(&[port], None, &pool).await.unwrap();
+        }
+        let commands = commands.lock().unwrap();
+        let starttls = commands.iter().filter(|line| *line == "STARTTLS").count();
+        assert_eq!(starttls, 2, "{commands:?}");
     }
 
     #[tokio::test]
@@ -5301,7 +5523,7 @@ mod tests {
     async fn requiretls_mail_stays_queued_when_a_server_refuses_starttls() {
         let (port, commands) =
             tls_troubled_server(TlsTrouble::Refuses("554 5.7.3 no certificate\r\n")).await;
-        route_to_loopback("requiretls.test", port);
+        route_to_loopback("requiretls.test", port).await;
         let claimed = Claimed::run(
             "X-RMail-Envelope-From: a@example.test\r\nX-RMail-Require-TLS: yes\r\nX-RMail-Envelope-To: user@requiretls.test\r\n",
             &old_sidecar(0, 0),
@@ -5317,6 +5539,7 @@ mod tests {
         let hub = TrackingHub::start(dir.path(), "outbound-test").unwrap();
         let resolver = outbound_resolver().await.unwrap();
         let db = route_database();
+        let turn = ROUTE_WRITES.lock().await;
         rmail_common::transport::set_route(
             db,
             "login.test",
@@ -5329,6 +5552,7 @@ mod tests {
             },
         )
         .unwrap();
+        drop(turn);
         let route = || {
             rmail_common::transport::lookup(db, "login.test")
                 .unwrap()
@@ -5366,7 +5590,7 @@ mod tests {
             assert_eq!(session.is_ok(), shown.is_empty(), "{reply}");
             if let Err(error) = &session {
                 assert!(!is_definitive(error), "{error:#}");
-                let mut control = QueueControl::new(0);
+                let mut control = rmail_common::outbound::QueueControl::new(0);
                 control.last_error = Some(error.to_string());
                 control.last_smtp_code = error
                     .downcast_ref::<SmtpReplyError>()
@@ -5374,7 +5598,9 @@ mod tests {
                 let text = rmail_queue_manager::spool::explain(&control).unwrap();
                 assert!(text.contains(shown), "{reply}: {text}");
             }
+            let turn = ROUTE_WRITES.lock().await;
             note_relay_login(&route(), session.as_ref().err()).await;
+            drop(turn);
             assert_eq!(route().auth_failure.is_some(), noted, "{reply}");
             server.await.unwrap();
         }
