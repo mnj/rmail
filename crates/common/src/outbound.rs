@@ -1,5 +1,6 @@
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -274,20 +275,47 @@ pub fn queue_outbound_with_options(
     envelope_from: Option<&str>,
     options: QueueOptions,
 ) -> anyhow::Result<PathBuf> {
-    enqueue(maildir_root, recipient, data, envelope_from, options, false)
+    let sign = crate::mail_auth::sign_outbound;
+    enqueue(maildir_root, recipient, data, envelope_from, options, sign)
 }
 
-/// Queue a bounce or report that this server wrote. It gets a null envelope
-/// sender, so that it can never bounce, and is signed for the domain in its
-/// From header. Never pass a message, or a From address, that came from
-/// anyone else: this would sign it.
+/// Queue a report that this server wrote. It gets a null envelope sender, so
+/// that it can never bounce, and is signed for the domain in its From header;
+/// if that fails nothing is queued. Never pass a message, or a From address,
+/// that came from anyone else: this would sign it.
 pub fn queue_generated(
     maildir_root: &Path,
     recipient: &str,
     data: &[u8],
     options: QueueOptions,
 ) -> anyhow::Result<PathBuf> {
-    enqueue(maildir_root, recipient, data, None, options, true)
+    enqueue(maildir_root, recipient, data, None, options, |data, _| {
+        crate::mail_auth::sign_generated(data)
+    })
+}
+
+type Sign = for<'a> fn(&'a [u8], Option<&str>) -> anyhow::Result<Cow<'a, [u8]>>;
+
+/// Like [`queue_generated`], for a bounce: it goes out unsigned when signing
+/// fails. It is written once, and without it nobody would hear of the
+/// message it is about.
+pub fn queue_bounce(
+    maildir_root: &Path,
+    recipient: &str,
+    data: &[u8],
+    options: QueueOptions,
+) -> anyhow::Result<PathBuf> {
+    enqueue(maildir_root, recipient, data, None, options, |data, _| {
+        Ok(
+            crate::mail_auth::sign_generated(data).unwrap_or_else(|error| {
+                crate::structured_log!(
+                    "error", "outbound", "bounce_signing_failed",
+                    { "error": format!("{error:#}") }
+                );
+                Cow::Borrowed(data)
+            }),
+        )
+    })
 }
 
 fn enqueue(
@@ -296,7 +324,7 @@ fn enqueue(
     data: &[u8],
     envelope_from: Option<&str>,
     options: QueueOptions,
-    generated: bool,
+    sign: Sign,
 ) -> anyhow::Result<PathBuf> {
     let recipient = crate::domain::canonicalize_mailbox_address(recipient)?;
     let envelope_from = envelope_from
@@ -309,11 +337,7 @@ fn enqueue(
     {
         anyhow::bail!("envelope addresses must not contain line breaks");
     }
-    let data = if generated {
-        crate::mail_auth::sign_generated(data)?
-    } else {
-        crate::mail_auth::sign_outbound(data, envelope_from.as_deref())?
-    };
+    let data = sign(data, envelope_from.as_deref())?;
     let outbound_dir = maildir_root.join("outbound").join("maildrop");
     let tmp_dir = outbound_dir.join("tmp");
     let queue_dir = outbound_dir.join("queue");
@@ -636,6 +660,20 @@ mod tests {
                 .unwrap();
         let submitted = std::fs::read_to_string(submitted).unwrap();
         assert!(!submitted.contains("DKIM-Signature"), "{submitted}");
+
+        // A key that cannot be used costs a bounce its signature, no more.
+        let bounce = super::queue_bounce(temp.path(), "a@example.test", message, options());
+        let bounce = std::fs::read_to_string(bounce.unwrap()).unwrap();
+        assert!(bounce.contains("d=generated.test"), "{bounce}");
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute("UPDATE dkim_keys SET private_key = 'damaged'", [])
+            .unwrap();
+        assert!(super::queue_generated(temp.path(), "a@example.test", message, options()).is_err());
+        let bounce = super::queue_bounce(temp.path(), "a@example.test", message, options());
+        let bounce = std::fs::read_to_string(bounce.unwrap()).unwrap();
+        assert!(bounce.ends_with(std::str::from_utf8(message).unwrap()));
+        assert!(!bounce.contains("DKIM-Signature"), "{bounce}");
     }
 
     #[test]

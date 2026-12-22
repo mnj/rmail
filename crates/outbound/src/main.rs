@@ -1418,7 +1418,7 @@ async fn queue_delivery_notification(
     kind: DeliveryNotificationKind<'_>,
 ) -> anyhow::Result<()> {
     let message = inspect_queued_message(queued_message).await?;
-    let Some(original_sender) = message.envelope_from else {
+    let Some(original_sender) = message.envelope_from.clone() else {
         // RFC 5321 null reverse paths are used for bounces specifically to
         // prevent notification loops. Do not generate a second notification.
         return Ok(());
@@ -1449,7 +1449,7 @@ async fn queue_delivery_notification(
     if !requested {
         return Ok(());
     }
-    let return_full = returns_full_content(&message.dsn, message.unverified_sender);
+    let return_full = returns_full_content(&message, kind);
     let returned_content =
         match read_returned_content(queued_message, message.body_offset, return_full).await {
             Ok(content) => content,
@@ -1478,15 +1478,13 @@ async fn queue_delivery_notification(
     // RFC 6710 section 4.6: a DSN goes at the priority of its message.
     let options = rmail_common::outbound::QueueOptions {
         mt_priority: message.relay.mt_priority,
+        // RFC 8689 section 5: a report is protected like its message, even
+        // if it is lost because the way back does not support that.
+        require_tls: message.require_tls,
         ..Default::default()
     };
     tokio::task::spawn_blocking(move || {
-        rmail_common::outbound::queue_generated(
-            &mail_root,
-            &original_sender,
-            &notification,
-            options,
-        )
+        rmail_common::outbound::queue_bounce(&mail_root, &original_sender, &notification, options)
     })
     .await
     .context("joining delivery-notification queue operation")??;
@@ -1494,11 +1492,15 @@ async fn queue_delivery_notification(
 }
 
 /// Whether a report carries the whole message or only its headers. RET=HDRS
-/// asks for headers; a message from an unauthenticated sender gets headers
-/// regardless, because the report goes to an address anyone could have
-/// written into MAIL FROM.
-fn returns_full_content(dsn: &rmail_common::outbound::DsnOptions, unverified_sender: bool) -> bool {
-    !unverified_sender && dsn.return_content != Some(rmail_common::outbound::DsnReturn::Headers)
+/// asks for headers, and RET applies to failures only (RFC 3461 section 4.3).
+/// A message from an unauthenticated sender gets headers regardless, because
+/// the report goes to an address anyone could have written into MAIL FROM,
+/// and so does one sent with REQUIRETLS, to expose as little as possible.
+fn returns_full_content(message: &QueuedMessage, kind: DeliveryNotificationKind<'_>) -> bool {
+    matches!(kind, DeliveryNotificationKind::Failure)
+        && !message.unverified_sender
+        && !message.require_tls
+        && message.dsn.return_content != Some(rmail_common::outbound::DsnReturn::Headers)
 }
 
 async fn read_returned_content(
@@ -6052,9 +6054,44 @@ mod tests {
         }
     }
 
-    #[test]
-    fn reports_about_unverified_senders_return_headers_only() {
-        use rmail_common::outbound::{DsnOptions, DsnReturn};
+    #[tokio::test]
+    async fn only_failure_reports_return_the_body_and_never_of_requiretls_mail() {
+        const HOUR: i64 = 3600;
+        route_to_loopback("returned.test", closed_port().await).await;
+        for (headers, age, body, require_tls) in [
+            ("", 120 * HOUR, true, false),
+            ("X-RMail-DSN-Return: FULL\r\n", 24 * HOUR, false, false),
+            ("X-RMail-Require-TLS: yes\r\n", 24 * HOUR, false, true),
+            (
+                "X-RMail-Require-TLS: yes\r\nX-RMail-DSN-Return: FULL\r\n",
+                120 * HOUR,
+                false,
+                true,
+            ),
+        ] {
+            let claimed = Claimed::run(
+                &format!(
+                    "X-RMail-Envelope-From: a@example.test\r\n{headers}X-RMail-Envelope-To: user@returned.test\r\n"
+                ),
+                &old_sidecar(9, age),
+            )
+            .await;
+            let reports = claimed.reports();
+            let [report] = reports.as_slice() else {
+                panic!("{headers}: {reports:?}");
+            };
+            assert!(report.contains("Subject: hi\r\n"), "{report}");
+            assert_eq!(report.contains("\r\n\r\nbody\r\n"), body, "{report}");
+            assert_eq!(
+                report.contains("X-RMail-Require-TLS: yes\r\n"),
+                require_tls,
+                "{report}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn reports_about_unverified_senders_return_headers_only() {
         let (.., unverified) = parse_queue_metadata(
             b"X-RMail-Envelope-From: forged@example.net\r\nX-RMail-Unverified-Sender: yes\r\nX-RMail-Envelope-To: user@example.test\r\n\r\n",
         )
@@ -6071,21 +6108,32 @@ mod tests {
             assert!(parse_queue_metadata(invalid).is_err());
         }
 
-        let unset = DsnOptions::default();
-        let full = DsnOptions {
-            return_content: Some(DsnReturn::Full),
-            ..DsnOptions::default()
-        };
-        let headers = DsnOptions {
-            return_content: Some(DsnReturn::Headers),
-            ..DsnOptions::default()
-        };
-        assert!(returns_full_content(&unset, false));
-        assert!(returns_full_content(&full, false));
-        assert!(!returns_full_content(&headers, false));
         // RET=FULL from a client that did not authenticate is not honored.
-        assert!(!returns_full_content(&unset, true));
-        assert!(!returns_full_content(&full, true));
+        for (headers, full) in [
+            ("", true),
+            ("X-RMail-DSN-Return: FULL\r\n", true),
+            ("X-RMail-DSN-Return: HDRS\r\n", false),
+            ("X-RMail-Unverified-Sender: yes\r\n", false),
+            (
+                "X-RMail-Unverified-Sender: yes\r\nX-RMail-DSN-Return: FULL\r\n",
+                false,
+            ),
+        ] {
+            let (_dir, path) = message_file(b"");
+            std::fs::write(
+                &path,
+                format!(
+                    "{headers}X-RMail-Envelope-To: user@example.test\r\n\r\nSubject: x\r\n\r\n"
+                ),
+            )
+            .unwrap();
+            let message = inspect_queued_message(&path).await.unwrap();
+            assert_eq!(
+                returns_full_content(&message, DeliveryNotificationKind::Failure),
+                full,
+                "{headers}"
+            );
+        }
     }
 
     #[test]
