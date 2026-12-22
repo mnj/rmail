@@ -363,6 +363,9 @@ enum TwoFactorAction {
     /// Turn off ADDRESS's two-factor sign-in (a lost phone and no recovery
     /// codes); app passwords stay
     Reset { address: String },
+    /// Turn off the admin console's two-factor sign-in (a lost phone and no
+    /// recovery codes); its app passwords stay
+    ResetAdmin,
     /// Require two-factor sign-in for every account in DOMAIN
     Require { domain: String },
     /// Stop requiring it for DOMAIN
@@ -2769,6 +2772,13 @@ fn run_two_factor(
                 writeln!(out, "{address} did not have two-factor sign-in")?;
             }
         }
+        TwoFactorAction::ResetAdmin => {
+            if two_factor::disable(db, two_factor::ADMIN_ACCOUNT)? {
+                writeln!(out, "two-factor sign-in turned off for the admin console")?;
+            } else {
+                writeln!(out, "the admin console did not have two-factor sign-in")?;
+            }
+        }
         TwoFactorAction::Require { domain } => {
             two_factor::set_required(db, &domain, true)?;
             writeln!(out, "{domain} now requires two-factor sign-in")?;
@@ -2813,16 +2823,21 @@ mod two_factor_tests {
             })
             .contains("required by its domain")
         );
-        let secret = rmail_common::two_factor::begin(&db, "ann@example.test").unwrap();
-        let key = rmail_common::two_factor::base32_decode(&secret).unwrap();
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs() as i64;
-        let code = format!("{:06}", rmail_common::two_factor::code_at(&key, now / 30));
-        rmail_common::two_factor::confirm(&db, "ann@example.test", &code)
-            .unwrap()
-            .unwrap();
+        let admin = rmail_common::two_factor::ADMIN_ACCOUNT;
+        for account in ["ann@example.test", admin] {
+            let secret = rmail_common::two_factor::begin(&db, account).unwrap();
+            let key = rmail_common::two_factor::base32_decode(&secret).unwrap();
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs() as i64;
+            let code = format!("{:06}", rmail_common::two_factor::code_at(&key, now / 30));
+            rmail_common::two_factor::confirm(&db, account, &code)
+                .unwrap()
+                .unwrap();
+        }
+        assert!(run(TwoFactorAction::ResetAdmin).contains("turned off"));
+        assert!(run(TwoFactorAction::ResetAdmin).contains("did not have"));
         assert!(
             run(TwoFactorAction::Status {
                 address: "ann@example.test".into()

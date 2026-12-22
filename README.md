@@ -45,7 +45,8 @@ screenshots of every page, and a quick start.
   settings, logs, Prometheus metrics and readiness checks. The queue shows sender, recipient, subject
   and a plain-language reason for each stuck message, and the console says which services are running.
   Removing a mailbox or a domain ends its access, sharing and links and sets its data aside instead
-  of destroying it.
+  of destroying it. Two-factor sign-in with recovery codes, and app passwords for scripts and
+  Prometheus.
 - **Sign-in protection** for the console, webmail and mail apps: limits per address and per account
   that do not lock the account's owner out, connection limits, and client addresses from trusted
   reverse proxies.

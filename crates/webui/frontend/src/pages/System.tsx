@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { KeyRound, RefreshCw } from 'lucide-react';
 import { api, readiness, ReadinessCheck, Service, serviceLabels, Session, SettingsView } from '../api';
+import { AdminTwoFactorPanel } from './AdminTwoFactor';
 import { defaultPasswordPolicy, Empty, ErrorBanner, Field, formatDate, formatRelative, Panel, PasswordRules, passwordRules, SkeletonRows, useFeedback, useResource } from '../ui';
 
 const checkOrder: Record<ReadinessCheck['status'], number> = { error: 0, ok: 1, skipped: 2 };
@@ -35,7 +36,7 @@ export function AdminCredentialsForm({ session, onChanged, setup }: { session: S
   return (
     <form className="formStack padded" onSubmit={submit}>
       {setup && (
-        <Field label="Setup code" hint={<>Run <code>rmail_ctl setup-code</code> on the server, or look for <code>setup_code</code> in the <code>rmail-web</code> log.</>}>
+        <Field label="Setup code" hint={<>Run <code>rmail_ctl setup-code</code> on the server, or look for <code>setup_code</code> in the <code>rmail_web</code> log.</>}>
           <input value={code} onChange={(event) => setCode(event.target.value)} autoComplete="off" autoCapitalize="none" spellCheck={false} placeholder="xxxx-xxxx-xxxx-xxxx" autoFocus required />
         </Field>
       )}
@@ -101,6 +102,7 @@ export function SystemPage({ session, onSessionChange }: { session: Session; onS
         <Panel title="Admin account" subtitle={session.user ? `Signed in as ${session.user}` : undefined}>
           <AdminCredentialsForm session={session} onChanged={(user) => onSessionChange({ ...session, user, authenticated: true, setup_required: false })} />
         </Panel>
+        <AdminTwoFactorPanel />
       </section>
 
       <Panel title="Services" subtitle="Each service reports three times a minute; one that stops reporting shows as stopped after a minute and a half">
@@ -133,7 +135,7 @@ export function SystemPage({ session, onSessionChange }: { session: Session; onS
         <div className="endpointList">
           <div><code>/healthz</code><span>Process liveness (no authentication)</span></div>
           <div><code>/readyz</code><span>Dependency readiness (no authentication)</span></div>
-          <div><code>/metrics</code><span>Prometheus telemetry (Basic authentication)</span></div>
+          <div><code>/metrics</code><span>Prometheus telemetry (Basic authentication; an app password with two-factor sign-in on)</span></div>
           <div><code>/api/*</code><span>JSON API; state changes need the <code>X-Rmail-Admin: 1</code> header</span></div>
         </div>
       </Panel>

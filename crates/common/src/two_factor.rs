@@ -161,7 +161,14 @@ fn open(path: &Path) -> Result<crate::sqlite_pool::SqliteConnection> {
     Ok(conn)
 }
 
+/// The admin console's account in these tables. Not an address, so no
+/// mailbox can be it.
+pub const ADMIN_ACCOUNT: &str = "admin console";
+
 fn account_key(account: &str) -> Result<String> {
+    if account == ADMIN_ACCOUNT {
+        return Ok(account.to_string());
+    }
     Ok(crate::domain::canonicalize_mailbox_address(account)?.to_ascii_lowercase())
 }
 
@@ -308,6 +315,11 @@ pub fn enabled_secret(conn: &Connection, account: &str) -> Result<Option<String>
             |row| row.get(0),
         )
         .optional()?)
+}
+
+/// [`enabled_secret`] for the database at `db`.
+pub fn secret_of(db: &Path, account: &str) -> Result<Option<String>> {
+    enabled_secret(&*open(db)?, &account_key(account)?)
 }
 
 /// Start turning 2FA on: a new secret (base32) that is not enabled until a

@@ -104,6 +104,19 @@ pub fn create(conn: &mut Connection, code: &str, user: &str, hash: &str) -> Resu
             None => tx.execute("DELETE FROM settings WHERE key = ?1", params![key])?,
         };
     }
+    // Nor does the new account take over an earlier one's second factor.
+    tx.execute_batch(crate::two_factor::SCHEMA)?;
+    for table in [
+        "two_factor",
+        "recovery_codes",
+        "app_passwords",
+        "sign_in_failures",
+    ] {
+        tx.execute(
+            &format!("DELETE FROM {table} WHERE account = ?1"),
+            params![crate::two_factor::ADMIN_ACCOUNT],
+        )?;
+    }
     tx.commit()?;
     Ok(Outcome::Created)
 }

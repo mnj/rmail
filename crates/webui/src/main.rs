@@ -2374,6 +2374,123 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn admin_two_factor_holds_for_every_way_in() {
+        use rmail_common::two_factor;
+        let td = tempdir().unwrap();
+        let db_path = td.path().join("rmail.db");
+        rmail_common::db::init_db(&db_path).unwrap();
+        // Not test_admin(), whose requests get credentials added.
+        let state = Arc::new(api::AdminState::new(
+            td.path().to_path_buf(),
+            Some(db_path.to_string_lossy().into_owned()),
+            Some(("root".into(), "plain:secret".into())),
+            ReadinessConfig::default(),
+        ));
+        let send = |request: String| send_to_state(state.clone(), "t", request);
+        let basic = |password: &str| {
+            let pair = base64::Engine::encode(
+                &base64::prelude::BASE64_STANDARD,
+                format!("root:{password}"),
+            );
+            format!("Authorization: Basic {pair}\r\n")
+        };
+        let get = |auth: &str| {
+            format!("GET /api/admin/two-factor HTTP/1.1\r\nHost: localhost\r\n{auth}\r\n")
+        };
+        let field = |response: &str, name: &str| -> String {
+            let body: serde_json::Value =
+                serde_json::from_str(response.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+            body[name].as_str().unwrap().to_string()
+        };
+        let login = r#"{"username":"root","password":"secret"}"#;
+        let before = cookie_from(&send(post("/api/login", login, "")).await);
+        let cookie = format!("Cookie: {before}\r\n");
+        // Without it, Basic takes the password (and keeps it in its cache).
+        assert!(
+            send(get(&basic("secret")))
+                .await
+                .starts_with("HTTP/1.1 200")
+        );
+
+        // Only a console session, with the password, starts it.
+        let start = |body: &str, auth: &str| post("/api/admin/two-factor/start", body, auth);
+        let password = r#"{"password":"secret"}"#;
+        let refused = send(start(password, &basic("secret"))).await;
+        assert!(refused.starts_with("HTTP/1.1 403"), "{refused}");
+        let wrong = send(start(r#"{"password":"guess"}"#, &cookie)).await;
+        assert!(wrong.starts_with("HTTP/1.1 403"), "{wrong}");
+        let started = send(start(password, &cookie)).await;
+        assert!(started.contains("<svg"), "{started}");
+        let key = two_factor::base32_decode(&field(&started, "secret")).unwrap();
+        // Each code passes once, so later ones come from the next step.
+        let code = |ahead: i64| {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs() as i64;
+            format!("{:06}", two_factor::code_at(&key, now / 30 + ahead))
+        };
+        let body = json!({ "code": code(0) }).to_string();
+        let on = send(post("/api/admin/two-factor/confirm", &body, &cookie)).await;
+        assert!(on.contains("recovery_codes"), "{on}");
+        let recovery: serde_json::Value =
+            serde_json::from_str(on.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let recovery = recovery["recovery_codes"][0].as_str().unwrap().to_string();
+
+        // Earlier sessions ended, this one goes on with its new cookie.
+        assert!(send(get(&cookie)).await.starts_with("HTTP/1.1 401"));
+        let cookie = format!("Cookie: {}\r\n", cookie_from(&on));
+        assert!(send(get(&cookie)).await.starts_with("HTTP/1.1 200"));
+        // The password alone is not enough anywhere.
+        assert!(
+            send(get(&basic("secret")))
+                .await
+                .starts_with("HTTP/1.1 401")
+        );
+        let asked = send(post("/api/login", login, "")).await;
+        assert!(asked.starts_with("HTTP/1.1 401"), "{asked}");
+        assert!(asked.contains("\"two_factor\":true"), "{asked}");
+        assert!(!asked.contains("Set-Cookie: rmail_admin="), "{asked}");
+        let with_code = |code: &str| {
+            let body = json!({"username": "root", "password": "secret", "code": code});
+            post("/api/login", &body.to_string(), "")
+        };
+        let wrong = send(with_code("not-a-code")).await;
+        assert!(wrong.starts_with("HTTP/1.1 401"), "{wrong}");
+        assert!(send(with_code(&code(1))).await.starts_with("HTTP/1.1 200"));
+        assert!(send(with_code(&code(1))).await.starts_with("HTTP/1.1 401"));
+        assert!(send(with_code(&recovery)).await.starts_with("HTTP/1.1 200"));
+
+        // An app password works for scripts, not for changing the sign-in.
+        let body = r#"{"name":"Prometheus","password":"secret"}"#;
+        let made = send(post("/api/admin/app-passwords", body, &cookie)).await;
+        assert!(made.starts_with("HTTP/1.1 200"), "{made}");
+        let app = basic(&field(&made, "password"));
+        let listed = send(get(&app)).await;
+        assert!(listed.contains("Prometheus"), "{listed}");
+        for (path, body) in [
+            ("/api/admin/app-passwords", body.to_string()),
+            ("/api/admin/two-factor/disable", password.to_string()),
+            ("/api/admin/two-factor/recovery-codes", password.to_string()),
+            (
+                "/api/admin/credentials",
+                json!({"username": "root", "current_password": "secret", "new_password": "a much longer password"}).to_string(),
+            ),
+        ] {
+            let refused = send(post(path, &body, &app)).await;
+            assert!(refused.starts_with("HTTP/1.1 403"), "{path}: {refused}");
+        }
+
+        // The way back in without phone or codes: rmail_ctl.
+        assert!(two_factor::disable(&db_path, two_factor::ADMIN_ACCOUNT).unwrap());
+        assert!(
+            send(post("/api/login", login, ""))
+                .await
+                .starts_with("HTTP/1.1 200")
+        );
+    }
+
+    #[tokio::test]
     async fn updating_quota_keeps_existing_password() {
         let td = tempdir().unwrap();
         let mail_root = td.path().join("mail");

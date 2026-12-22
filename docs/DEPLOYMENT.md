@@ -1387,6 +1387,14 @@ one is made each time `rmail_web` starts without an admin account; `sudo rmail_c
 it, and it is in the `rmail_web` log (`admin_setup_mode`). Open the console as `localhost`, by
 address, or under the server's own host name; other names are refused during setup.
 
+**Two-factor sign-in** for the console is turned on under **System**: the console then asks for a
+code from an authenticator app (or a one-time recovery code) after the password. HTTP Basic cannot
+ask for one, so it stops taking the password and takes only **app passwords** made on the same
+page; give Prometheus and scripts one each, before turning it on. An app password cannot change the
+admin account, its two-factor sign-in or its app passwords. Without phone and recovery codes,
+`rmail_ctl two-factor reset-admin` on the server turns it off; app passwords stay until they are
+revoked.
+
 Prometheus metrics are available from authenticated `GET /metrics`. Each daemon publishes an
 atomic snapshot every 15 seconds, and the web service aggregates them with a bounded `component`
 label (`smtpd`, `outbound`, `imapd`, or `web`). In addition to counters, rMail exports cumulative
