@@ -912,7 +912,8 @@ Hosted models only receive a message when the user has agreed to that provider.
 
 Archive, delete, junk and move offer **Undo**, which moves the messages back; deleting from Trash is
 permanent and asks first. Mail deleted from someone else's shared folder goes to the owner's Trash,
-and only the owner can bring it back. Sending waits ten seconds for **Undo** unless the user has
+and only the owner can bring it back. An Undo that could not reach the server offers **Try again**.
+Sending waits ten seconds for **Undo** unless the user has
 chosen another delay under **Compose settings**. When the server can't be reached, a bar says so
 until it answers again.
 

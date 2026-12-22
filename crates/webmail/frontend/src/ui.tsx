@@ -8,6 +8,15 @@ export function IconButton({ label, onClick, children, disabled, active, classNa
   return <button type="button" className={`icon ${active ? 'active' : ''} ${className || ''}`} aria-label={label} title={label} disabled={disabled} onClick={onClick}>{children}</button>;
 }
 
+/**
+ * Enter held down presses a button over and over, wherever the focus goes
+ * after each press: from Delete into the dialog that asks, and through it.
+ * One key press is one answer. (Space presses when it is let go.)
+ */
+export function ignoreHeldEnter(event: KeyboardEvent) {
+  if (event.repeat && event.key === 'Enter' && !(event.target as HTMLElement).closest('textarea, [contenteditable]')) event.preventDefault();
+}
+
 // ---------------------------------------------------------------------------
 // Overlays: dialogs and menus, the newest on top. Only the top one gets
 // Escape, and mail shortcuts are off while there is any.

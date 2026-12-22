@@ -34,7 +34,9 @@ export type ComposeSeed = {
   in_reply_to?: string; references?: string;
   stored?: Stored[];
   source?: { folder: string; uid: number; kind: 'reply' | 'forward' };
+  /** The saved draft this continues, and the UIDVALIDITY of its folder. */
   draft_uid?: number;
+  draft_uidvalidity?: number;
 };
 
 function addressList(value: string): string[] {
@@ -97,7 +99,7 @@ export async function draftSeed(api: Api, message: MessageDetail, folder: string
     html: html ?? undefined, format: html ? 'html' : 'text',
     in_reply_to: message.in_reply_to || undefined, references: message.references || undefined,
     stored: message.attachments.map((a) => ({ folder, uid: message.uid, index: a.index, filename: a.filename, size: a.size })),
-    draft_uid: message.uid,
+    draft_uid: message.uid, draft_uidvalidity: message.uidvalidity,
   };
 }
 
@@ -261,6 +263,7 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
   useEffect(() => { api<FileListing>('/api/files').then(setLinkSettings).catch(() => setLinkSettings(null)); }, [api]);
   const [stored, setStored] = useState<Stored[]>(seed.stored || []);
   const [draftUid, setDraftUid] = useState<number | undefined>(seed.draft_uid);
+  const [draftUidvalidity, setDraftUidvalidity] = useState(seed.draft_uidvalidity);
   const [draftFolder, setDraftFolder] = useState<string | null>(null);
   const [busy, setBusy] = useState<'send' | 'draft' | null>(null);
   const [error, setError] = useState('');
@@ -375,7 +378,7 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
     in_reply_to: seed.in_reply_to, references: seed.references,
     attachments: uploads.map(({ filename, content_type, data }) => ({ filename, content_type, data })),
     stored_attachments: stored.map(({ folder, uid, index }) => ({ folder, uid, index })),
-    source: seed.source, draft_uid: draftUid,
+    source: seed.source, draft_uid: draftUid, draft_uidvalidity: draftUidvalidity,
   });
 
   const maxBytes = prefs.max_attachment_bytes ?? DEFAULT_MAX_BYTES;
@@ -469,6 +472,7 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
       const draft = await api<MessageDetail>(`/api/folders/${encodeURIComponent(saved.folder)}/messages/${saved.uid}`);
       setStored(draft.attachments.map((a) => ({ folder: saved.folder, uid: saved.uid, index: a.index, filename: a.filename, size: a.size })));
       setDraftUid(saved.uid);
+      setDraftUidvalidity(draft.uidvalidity);
       setDraftFolder(saved.folder);
       setUploads([]);
       setSavedAt(new Date());
@@ -509,7 +513,7 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
     for (const link of links) await api(`/api/files/${link.id}`, { method: 'DELETE' }).catch(() => undefined);
     // A draft this window saved on its own goes too; one the user opened stays.
     if (draftUid !== undefined && draftFolder && !isDraft) {
-      await api(`/api/folders/${encodeURIComponent(draftFolder)}/messages/bulk`, { method: 'POST', body: JSON.stringify({ action: 'delete', uids: [draftUid] }) }).catch(() => undefined);
+      await api(`/api/folders/${encodeURIComponent(draftFolder)}/messages/bulk`, { method: 'POST', body: JSON.stringify({ action: 'delete', uids: [draftUid], uidvalidity: draftUidvalidity }) }).catch(() => undefined);
       onSent();
     }
     onClose(isDraft ? undefined : 'Discarded');

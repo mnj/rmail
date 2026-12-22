@@ -37,22 +37,52 @@ function rowsOf(list: View, page: MessagePage, gone: Gone): { rows: Row[]; total
 }
 
 /** Lists are newest first, and by UID within a second, as the server sorts them. */
-const sortsAfter = (row: Row, other: Row) => row.internal_date < other.internal_date || (row.internal_date === other.internal_date && row.uid < other.uid);
+const sortsAfter = (row: Message, other: Message) => row.internal_date < other.internal_date || (row.internal_date === other.internal_date && row.uid < other.uid);
+
+/** Most messages the server lists at once. */
+export const MAX_PAGE = 200;
 
 /**
- * A fresh copy of the top of the list, from a refresh. It replaces the rows it
- * covers (so new mail appears, and rows gone or changed elsewhere follow) and
- * keeps those loaded below it.
+ * Everything the list shows, afresh: at least `size` messages, and on to the
+ * last row there was when new mail has pushed it down. All of it, because a
+ * row that is gone or changed elsewhere can be anywhere, and "Load more" goes
+ * on from the number of rows. Pages after the first overlap the one before by
+ * a message; when that is another one, the folder changed in between, and it
+ * starts over.
  */
+export async function fetchShown(list: MailList, size: number, fetchPage: (limit: number, offset: number) => Promise<MessagePage>): Promise<MessagePage> {
+  const last = list.loaded && !list.meaning ? list.rows[list.rows.length - 1] : undefined;
+  const wanted = Math.max(size, list.rows.length);
+  for (let attempt = 1; ; attempt += 1) {
+    const page = await fetchPage(Math.min(wanted, MAX_PAGE), 0);
+    let { messages, total } = page;
+    // The last row can only be further down while there is new mail above it.
+    const covered = () => messages.length >= total
+      || (messages.length >= wanted && (!last || page.uidvalidity !== list.uidvalidity || !sortsAfter(last, messages[messages.length - 1])));
+    let steady = true;
+    while (messages.length && !covered()) {
+      const end = messages[messages.length - 1];
+      const next = await fetchPage(Math.min(Math.max(size, wanted - messages.length + 1), MAX_PAGE), messages.length - 1);
+      steady = next.uidvalidity === page.uidvalidity && next.messages[0]?.uid === end.uid;
+      // A folder that keeps changing: the next refresh gets what this one lacks.
+      if (!steady && (attempt < 3 || next.uidvalidity !== page.uidvalidity)) break;
+      const have = new Set(messages.map((message) => message.uid));
+      const added = next.messages.filter((message) => !have.has(message.uid));
+      total = next.total;
+      if (!added.length) break;
+      messages = [...messages, ...added];
+    }
+    if (!steady && attempt < 3) continue;
+    // Not more than was asked for: a refresh every minute would grow the list.
+    let keep = wanted;
+    if (last && page.uidvalidity === list.uidvalidity) while (keep < messages.length && !sortsAfter(messages[keep], last)) keep += 1;
+    return { uidvalidity: page.uidvalidity, total, messages: messages.slice(0, keep) };
+  }
+}
+
+/** The list with what `fetchShown` answered in place of its rows. */
 export function refreshList(list: MailList, page: MessagePage, gone: Gone): MailList {
-  const { rows, total } = rowsOf(list, page, gone);
-  const next = { ...list, uidvalidity: page.uidvalidity, total, loaded: true };
-  if (!list.loaded || list.uidvalidity !== page.uidvalidity || rows.length === 0 || rows.length >= total) return { ...next, rows };
-  const fresh = new Set(rows.map(refKey));
-  const last = rows[rows.length - 1];
-  // A search by meaning is ranked, not sorted by date: what the page lacks came after it.
-  const below = list.rows.filter((row) => !fresh.has(refKey(row)) && (list.meaning || sortsAfter(row, last)));
-  return { ...next, rows: [...rows, ...below].slice(0, total) };
+  return { ...list, uidvalidity: page.uidvalidity, loaded: true, ...rowsOf(list, page, gone) };
 }
 
 /**

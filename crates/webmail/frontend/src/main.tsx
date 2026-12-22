@@ -19,8 +19,8 @@ const TasksView = lazyPart(() => import('./tasks').then((m) => m.TasksView));
 const NotesView = lazyPart(() => import('./notes').then((m) => m.NotesView));
 import { SecurityDialog } from './security';
 import { isGatewayError, reached, suspect, unreachable, useOffline } from './connection';
-import { Latest, MailList, MessageRef, OpenMessage, Row, View, appendPage, emptyList, recipients, refKey, refreshList, removeRows, rowAfter, updateRows, withFlag } from './maillist';
-import { IconButton, Menu, Modal, Part, lazyPart, overlayOpen } from './ui';
+import { Latest, MailList, MessageRef, OpenMessage, Row, View, appendPage, emptyList, fetchShown, recipients, refKey, refreshList, removeRows, rowAfter, updateRows, withFlag } from './maillist';
+import { IconButton, Menu, Modal, Part, ignoreHeldEnter, lazyPart, overlayOpen } from './ui';
 import { BookingCard, InvitationCard } from './invitation';
 import { RelatedPanel } from './related';
 import { FilterIcon, FiltersDialog, Vacation, VacationDialog, VacationIcon, vacationNote } from './rules';
@@ -31,8 +31,6 @@ import {
 import './style.css';
 
 const PAGE = 50;
-/** Most messages the server lists at once. */
-const MAX_PAGE = 200;
 
 type Notice = { text: string; action?: { label: string; run: () => void }; error?: boolean };
 
@@ -300,7 +298,7 @@ function PromptDialog({ title, label, note, initial, confirm, danger, onSubmit, 
     }
   }
   return (
-    <Modal title={title} small onClose={onClose} onSubmit={submit} footer={<><button type="button" className="secondary" onClick={onClose}>Cancel</button><button className={danger ? 'danger' : 'primary'} disabled={busy || (!!label && !value.trim())} autoFocus={!label}>{confirm}</button></>}>
+    <Modal title={title} small onClose={onClose} onSubmit={submit} footer={<><button type="button" className="secondary" autoFocus={danger} onClick={onClose}>Cancel</button><button className={danger ? 'danger' : 'primary'} disabled={busy || (!!label && !value.trim())} autoFocus={!label && !danger}>{confirm}</button></>}>
       {note && <p>{note}</p>}
       {label && <label className="field"><span>{label}</span><input autoFocus value={value} onChange={(e) => setValue(e.target.value)} placeholder="Folder name, e.g. Projects or Projects/2026" /></label>}
       {error && <p className="error">{error}</p>}
@@ -431,8 +429,15 @@ function AiPanel({ api, folder, message, organize, onLabelsChanged, onOpenSettin
     }
   }
 
+  const setLabel = (keyword: string, present: boolean) => api(base, { method: 'PATCH', body: JSON.stringify({ keywords: { [keyword]: present }, uidvalidity: message.uidvalidity }) });
+
   async function apply(keyword: string, present: boolean) {
-    await api(base, { method: 'PATCH', body: JSON.stringify({ keywords: { [keyword]: present } }) }).catch((err) => setError((err as Error).message));
+    try {
+      await setLabel(keyword, present);
+    } catch (err) {
+      setError((err as Error).message);
+      return;
+    }
     setPreview((p) => p && { ...p, labels: p.labels.map((l) => (l.keyword === keyword ? { ...l, applied: present } : l)) });
     onLabelsChanged();
   }
@@ -440,9 +445,9 @@ function AiPanel({ api, folder, message, organize, onLabelsChanged, onOpenSettin
   async function addProposed() {
     if (!preview?.proposed) return;
     try {
-      const label = await api<Label>('/api/organize/labels', { method: 'POST', body: JSON.stringify(preview.proposed) });
-      await api(base, { method: 'PATCH', body: JSON.stringify({ keywords: { [label.keyword]: true } }) });
-      setPreview({ ...preview, proposed: null, labels: [{ name: label.name, keyword: label.keyword, probability: 1, applied: true }, ...preview.labels] });
+      const made = await api<Label>('/api/organize/labels', { method: 'POST', body: JSON.stringify(preview.proposed) });
+      await setLabel(made.keyword, true);
+      setPreview({ ...preview, proposed: null, labels: [{ name: made.name, keyword: made.keyword, probability: 1, applied: true }, ...preview.labels] });
       onLabelsChanged();
     } catch (err) {
       setError((err as Error).message);
@@ -589,10 +594,12 @@ function Mailbox({ api, address, canSend, files, onLogout }: { api: Api; address
   };
 
   /** Say that something the user asked for failed. It stays until dismissed. */
-  const fail = (err: unknown, what?: string) => {
+  const fail = (err: unknown, what?: string, retry?: () => void) => {
     if (isAborted(err) || (err instanceof ApiError && err.status === 401)) return;
     const reason = (err as Error).message;
-    setNotice({ text: what ? `${what}: ${reason}` : reason, error: true });
+    // Asking again does not change a refusal.
+    const refused = err instanceof ApiError && err.status >= 400 && err.status < 500;
+    setNotice({ text: what ? `${what}: ${reason}` : reason, error: true, action: retry && !refused ? { label: 'Try again', run: retry } : undefined });
   };
 
   /** Track work nobody asked for: its failure shows above the list until some later work succeeds. */
@@ -647,25 +654,43 @@ function Mailbox({ api, address, canSend, files, onLogout }: { api: Api; address
   async function syncList(): Promise<void> {
     const ticket = requests.list.begin();
     setLoading(true);
-    const first = !listNow.current.loaded;
-    if (first) setListError('');
+    const shown = listNow.current;
+    if (!shown.loaded) setListError('');
     try {
       let page: MessagePage;
       let seen: number;
       do {
         seen = changes.current;
-        const loaded = listNow.current.rows.length;
-        page = await fetchPage(listNow.current, Math.min(Math.max(PAGE, loaded), MAX_PAGE), 0, ticket.signal);
+        page = await fetchShown(listNow.current, PAGE, (limit, offset) => fetchPage(shown, limit, offset, ticket.signal));
         if (!ticket.current()) return;
       } while (seen !== changes.current);
       updateList((current) => refreshList(current, page, gone));
     } catch (err) {
       if (!ticket.current()) return;
-      if (!first) throw err;
+      if (err instanceof ApiError && err.status === 404 && shown.folder !== 'INBOX') {
+        // Gone, or just failing?
+        const was = folderNamed(shown.folder);
+        await loadFolders().catch(() => undefined);
+        if (ticket.current() && !folderNamed(shown.folder)) {
+          await leaveFolder(shown.folder, was);
+          return;
+        }
+      }
+      if (!ticket.current()) return;
+      if (shown.loaded) throw err;
       setListError((err as Error).message);
     } finally {
       if (ticket.end()) setLoading(false);
     }
+  }
+
+  /** Go to the Inbox from a folder that was deleted or renamed elsewhere, or is not shared any more. */
+  function leaveFolder(name: string, was?: Folder): Promise<void> {
+    if (openNow.current?.folder === name) leaveMessage();
+    setQuery('');
+    flash(`The folder ${was ? folderLabel(was) : name} is no longer there. This is your Inbox.`, undefined, 10);
+    focusRow({ folder: name, uid: 0 });
+    return show({ folder: 'INBOX', query: '', meaning: false });
   }
 
   /** Show another folder or search. The rows go at once, so nothing can be done to the ones before. */
@@ -783,7 +808,13 @@ function Mailbox({ api, address, canSend, files, onLogout }: { api: Api; address
       if (!ticket.current()) return;
       const missing = err instanceof ApiError && err.status === 404;
       setOpen({ ...next, error: missing ? 'This message is no longer in this folder.' : (err as Error).message });
-      if (missing) refresh();
+      if (!missing) return;
+      // Not into `gone`: the refresh brings it back if it is there after all.
+      if (uidvalidity !== undefined) {
+        changes.current += 1;
+        updateList((now) => removeRows(now, [{ folder: name, uid, uidvalidity }]));
+      }
+      refresh();
       return;
     } finally {
       ticket.end();
@@ -929,7 +960,7 @@ function Mailbox({ api, address, canSend, files, onLogout }: { api: Api; address
         const draft = await api<{ folder: string; uid: number }>(`/api/scheduled/${scheduled.id}/cancel`, { method: 'POST' });
         await openDraft(draft.folder, draft.uid);
       } catch (err) {
-        fail(err, 'Sending could not be undone');
+        fail(err, 'Sending could not be undone', undo);
       }
     };
     const wait = scheduled.send_at - Date.now() / 1000;
@@ -956,6 +987,7 @@ function Mailbox({ api, address, canSend, files, onLogout }: { api: Api; address
     const wasOpen = now && refs.find((ref) => ref.uid === now.uid && ref.folder === now.folder && ref.uidvalidity === now.uidvalidity);
     const next = wasOpen ? rowAfter(listNow.current.rows, refs, wasOpen) : undefined;
     updateList((rows) => removeRows(rows, refs));
+    if (!listNow.current.rows.length && listNow.current.total) background(syncList());
     if (!wasOpen) return;
     // On a phone the reader is behind the list when acting from there.
     if (next && !(narrowScreen() && viewNow.current !== 'message')) openMessage(next);
@@ -1016,7 +1048,9 @@ function Mailbox({ api, address, canSend, files, onLogout }: { api: Api; address
     }
     // Those not in `done` had left the folder before.
     removed(refs);
-    setChecked([]);
+    // Only these: others may have been ticked since.
+    const acted = new Set(refs.map(refKey));
+    setChecked((keys) => keys.filter((key) => !acted.has(key)));
     const verb = action === 'archive' ? 'Archived' : action === 'junk' ? 'Moved to Junk' : action === 'move' ? `Moved to ${target === 'INBOX' ? 'Inbox' : target}` : movedTo || folderNamed(name)?.owner ? 'Deleted' : 'Deleted for good';
     const missed = refs.length - done.length;
     const text = !done.length ? `${missed === 1 ? 'That message is' : 'Those messages are'} no longer in this folder`
@@ -1033,7 +1067,7 @@ function Mailbox({ api, address, canSend, files, onLogout }: { api: Api; address
     try {
       back = await api<BulkMoved>(`${folderPath(from.folder)}/messages/bulk`, { method: 'POST', body: JSON.stringify({ action: 'move', uids: from.uids, uidvalidity: from.uidvalidity, target: to }) });
     } catch (err) {
-      fail(err, 'Could not undo');
+      fail(err, 'Could not undo', () => undoMove(from, to));
       return;
     }
     removed(from.uids.map((uid) => ({ folder: from.folder, uidvalidity: from.uidvalidity, uid })));
@@ -1121,18 +1155,20 @@ function Mailbox({ api, address, canSend, files, onLogout }: { api: Api; address
 
   // Keyboard shortcuts, like most mail clients. They act on the message on
   // screen, so not while a dialog, a menu or the compose window covers it.
+  // Compose may have closed on this very key: then only the target tells.
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       const target = event.target as HTMLElement;
       if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
-      if (mode !== 'mail' || compose || overlayOpen() || target.closest('input, textarea, select, [contenteditable]')) return;
+      if (mode !== 'mail' || compose || overlayOpen() || target.closest('input, textarea, select, [contenteditable], .compose')) return;
       const move = (delta: number) => {
         const index = openRow ? messages.indexOf(openRow) + delta : delta > 0 ? 0 : messages.length - 1;
         if (messages[index]) openMessage(messages[index]);
       };
       const refs = openRef ? [openRef] : open ? [] : checkedRows;
       // Holding a key down is not asking for the next message to go too.
-      const remove = (action: string) => { if (!event.repeat) act(action, refs); };
+      if (event.repeat && event.key !== 'j' && event.key !== 'k') return;
+      const remove = (action: string) => act(action, refs);
       const write = (kind: 'reply' | 'all' | 'forward') => { if (canSend && selected) { event.preventDefault(); answer(kind); } };
       switch (event.key) {
         case 'j': move(1); break;
@@ -1304,7 +1340,7 @@ function Mailbox({ api, address, canSend, files, onLogout }: { api: Api; address
           {!list.loaded && (listError
             ? <div className="empty-list" role="alert"><p>{listError}</p><button className="secondary" onClick={() => syncList()}>Try again</button></div>
             : <div className="empty-list part-loading" role="status">Loading…</div>)}
-          {list.loaded && messages.length === 0 && <div className="empty-list">{list.query ? 'No messages match your search.' : 'No messages here.'}</div>}
+          {list.loaded && messages.length === 0 && total === 0 && <div className="empty-list">{list.query ? 'No messages match your search.' : 'No messages here.'}</div>}
           {messages.length < total && <button className="load-more" disabled={loading} onClick={loadMore}>{loading ? 'Loading…' : `Load ${Math.min(PAGE, total - messages.length)} more`}</button>}
         </div>
         {canSend && <button className="compose-float" aria-label="Compose" title="Compose" onClick={() => setCompose({})}><PenSquare size={20} /></button>}
@@ -1546,4 +1582,5 @@ function OfflineBar() {
   return <div className="offline-region" role="status">{offline && <div className="offline-bar"><WifiOff size={15} />Offline. Trying to reach the server again…</div>}</div>;
 }
 
+document.addEventListener('keydown', ignoreHeldEnter, true);
 createRoot(document.getElementById('root')!).render(<><OfflineBar /><App /></>);
