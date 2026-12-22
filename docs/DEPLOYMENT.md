@@ -434,6 +434,7 @@ minutes; inactive database pools are evicted after fifteen minutes, and at most 
 database pools are retained. This bounds file descriptors and prevents concurrent IMAP, SMTP, and
 admin requests from creating a new connection for every command. A database that is replaced while
 the services run (one account restored from a backup) is noticed the next time it is used.
+Never copy a database over one that is in use: use `rmail_ctl backup restore`, which swaps it.
 
 Other programs may deliver into an account's Maildir (`tmp/`, then a rename into `new/`), move
 messages to `cur/` or delete them. rMail notices from the directories' timestamps, normally the
@@ -571,13 +572,20 @@ Restoring:
   restore writes belong to whoever runs it, and the services cannot read root's.
 - A whole server: stop the services, then `rmail_ctl backup restore <file>`. It refuses to write
   over an existing database or mail root; `--force` moves them aside first
-  (`<path>.before-restore-<time>`) rather than deleting them. The configuration file in place is
+  (`<path>.before-restore-<time>`) rather than deleting them. If the restore fails, for example
+  because the backup is damaged, they are moved back, and what was restored up to then is kept as
+  `<path>.failed-restore-<time>`. The configuration file in place is
   kept (the backup's is written beside it as `<config>.from-backup`), and so are TLS files that
   exist.
 - One account: `rmail_ctl backup restore <file>` restores it under its own address, or
   `--as other@example.com` under another (the mailbox must exist to sign in). With `--force` the
-  account's current data is moved aside first. Mail apps see the restored folders as they were in
-  the backup and resynchronise.
+  account's current data is moved aside (`Maildir.before-restore-<time>`, beside the new one). The
+  services can keep running: the backup is unpacked into a directory of its own, written to disk and
+  then swapped with the account's in one step, so the account is complete at every moment, and a
+  restore that fails changes nothing. A command that is running at that moment may fail once. Mail
+  delivered after the backup was made is in the data that was moved aside. Mail apps see the restored
+  folders as they were in the backup and resynchronise. A restore that is killed can leave a
+  `Maildir.restoring-…` directory, which nothing uses and which can be deleted.
 
 ## Creating, changing and deleting mailboxes
 

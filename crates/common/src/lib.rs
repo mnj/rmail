@@ -51,6 +51,7 @@ pub mod oidc;
 pub mod outbound;
 pub mod proxy;
 pub mod relay_form;
+mod replace_dir;
 pub mod resources;
 pub mod restart;
 pub mod retention;

@@ -728,6 +728,10 @@ fn spawn(role: &str, root: &Path, argument: &str) -> Child {
         std::env::current_exe().unwrap()
     };
     let mut command = Command::new(program);
+    if role == "session" {
+        // Shorter than a restore keeps the old database locked.
+        command.env("RMAIL_TEST_BUSY_MS", "200");
+    }
     command
         .args([
             "--exact",
@@ -784,6 +788,7 @@ fn child() {
                 std::thread::sleep(Duration::from_millis(3));
             }
         }
+        "session" => session(&root, &argument),
         "crash" => {
             let (operation, point, skip) = {
                 let mut parts = argument.split('/');
@@ -816,6 +821,27 @@ fn child() {
             }
         }
         other => panic!("unknown role {other}"),
+    }
+}
+
+/// Use the account in `<root>/mail` until there is a file `<root>/stop`, and
+/// note every message whose delivery succeeded.
+fn session(root: &Path, name: &str) {
+    use std::io::Write;
+    let mail = root.join("mail");
+    let mut accepted = fs::File::create(root.join(format!("accepted-{name}"))).unwrap();
+    for round in 0.. {
+        if root.join("stop").exists() {
+            break;
+        }
+        // A command may fail when the account is replaced under it.
+        for folder in ["INBOX", "Archive"] {
+            let _ = load_folder(&mail, D, L, folder);
+        }
+        let body = format!("session {name} round {round}");
+        if deliver_message(&mail, D, L, body.as_bytes()).is_ok() {
+            writeln!(accepted, "{body}").unwrap();
+        }
     }
 }
 
@@ -1150,6 +1176,98 @@ fn an_account_deleted_or_restored_while_open_is_opened_afresh() {
         load_folder(&mail, D, L, folder).unwrap();
     }
     assert_consistent(&mail);
+}
+
+/// Restore an account again and again while other processes use it. A
+/// database created or written to by one of them must never take the place of
+/// the restored one. `RMAIL_TEST_ROUNDS` sets how often.
+#[test]
+fn an_account_in_use_is_restored_whole() {
+    const MESSAGES: u64 = 40;
+    let rounds = std::env::var("RMAIL_TEST_ROUNDS")
+        .ok()
+        .and_then(|rounds| rounds.parse().ok())
+        .unwrap_or(6);
+    let td = tempfile::tempdir().unwrap();
+    let (mail, backup) = (td.path().join("mail"), td.path().join("account.tar.zst"));
+    init_account(&mail, D, L).unwrap();
+    for folder in ["INBOX", "Archive"] {
+        for index in 0..MESSAGES {
+            let body = format!("{folder} {index}");
+            let flags = vec!["\\Seen".to_string()];
+            append_message(&mail, D, L, folder, body.as_bytes(), flags).unwrap();
+        }
+    }
+    let view = |folder: &str| {
+        let (state, messages) = load_folder(&mail, D, L, folder).unwrap();
+        let messages = messages
+            .into_iter()
+            .filter(|message| message.uid <= MESSAGES)
+            .map(|message| {
+                let body = fs::read_to_string(&message.path).unwrap();
+                (message.uid, message.flags, message.email_id, body)
+            })
+            .collect::<Vec<_>>();
+        (state.uidvalidity, state.mailbox_id, messages)
+    };
+    let before = (view("INBOX"), view("Archive"));
+    assert_eq!(before.0.2.len(), MESSAGES as usize);
+    crate::backup::create_account(&mail, "user@example.test", &backup).unwrap();
+
+    let children = (0..4)
+        .map(|name| spawn("session", td.path(), &name.to_string()))
+        .collect::<Vec<_>>();
+    {
+        // Stops the sessions whatever happens.
+        struct Stop<'a>(&'a Path);
+        impl Drop for Stop<'_> {
+            fn drop(&mut self) {
+                fs::write(self.0.join("stop"), "").unwrap();
+            }
+        }
+        let _stop = Stop(td.path());
+        for round in 0..rounds {
+            // Every other time as on a file system that cannot swap.
+            crate::replace_dir::tests::NO_EXCHANGE.with(|cell| cell.set(round % 2 == 1));
+            crate::backup::restore_account(&backup, &mail, None, true).unwrap();
+            assert_eq!((view("INBOX"), view("Archive")), before, "round {round}");
+        }
+    }
+    children.into_iter().for_each(assert_finished);
+    hooks::advance_clock_ms(RECHECK_MS);
+    load_all(&mail);
+    assert_consistent(&mail);
+    assert_eq!((view("INBOX"), view("Archive")), before);
+
+    // What was delivered is in the account or in one that was moved aside.
+    let mut found = BTreeSet::new();
+    for entry in fs::read_dir(mail.join(D).join(L)).unwrap() {
+        let maildir = entry.unwrap().path();
+        let name = maildir.file_name().unwrap().to_str().unwrap().to_owned();
+        assert!(!crate::replace_dir::is_unfinished(&name), "{name}");
+        let intact: String = Connection::open(maildir.join(imap_state::STATE_DB_FILENAME))
+            .unwrap()
+            .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(intact, "ok", "{name}");
+        for subdir in ["new", "cur"] {
+            for file in fs::read_dir(maildir.join(subdir)).into_iter().flatten() {
+                found.insert(fs::read_to_string(file.unwrap().path()).unwrap());
+            }
+        }
+    }
+    let mut accepted = 0;
+    for name in 0..4 {
+        for body in fs::read_to_string(td.path().join(format!("accepted-{name}")))
+            .unwrap()
+            .lines()
+        {
+            accepted += 1;
+            assert!(found.contains(body), "{body} is lost");
+        }
+    }
+    println!("{rounds} restores, {accepted} messages accepted meanwhile");
+    assert!(accepted > 0);
 }
 
 /// From before the tables of JMAP: no message is in its record of changes.
