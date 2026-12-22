@@ -432,7 +432,15 @@ SQLite access uses shared, path-keyed connection pools. Each database is limited
 connections with a five-second acquisition/busy timeout. Idle connections are retired after five
 minutes; inactive database pools are evicted after fifteen minutes, and at most 1,024 mailbox
 database pools are retained. This bounds file descriptors and prevents concurrent IMAP, SMTP, and
-admin requests from creating a new connection for every command.
+admin requests from creating a new connection for every command. A database that is replaced while
+the services run (one account restored from a backup) is noticed the next time it is used.
+
+Other programs may deliver into an account's Maildir (`tmp/`, then a rename into `new/`), move
+messages to `cur/` or delete them. rMail notices from the directories' timestamps, normally the
+next time anything looks at the folder. A file that lands in the same instant as one of rMail's own
+deliveries can take up to a minute, because rMail lists a folder it writes to itself at most once
+in that time. The first look at a folder with many new files indexes them in steps of about half a
+second, so that deliveries continue meanwhile.
 
 ## Complaint feedback loops (ARF)
 
