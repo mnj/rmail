@@ -794,3 +794,101 @@ Content-Type: multipart/alternative;\r\n boundary=\"b1\"\r\n\r\n\
     assert!(preview.concat().contains("blåbær"), "{preview:?}");
     session.finish().await;
 }
+
+#[tokio::test]
+async fn long_headers_give_small_descriptions_and_whole_sections() {
+    let mut session = super::sync::selected_session(0).await;
+    let list = "a@b.test,\r\n ".repeat(300_000);
+    let params = "; a=b\r\n ".repeat(100_000);
+    let header = format!("Subject: s\r\nContent-Type: text/plain{params}\r\nFrom: {list}\r\n\r\n");
+    rmail_common::imap_state::append_message(
+        &session.mail_root,
+        "example.test",
+        "user",
+        "INBOX",
+        format!("{header}body\r\n").as_bytes(),
+        vec![],
+    )
+    .unwrap();
+    session.command("B1 NOOP", "B1 OK").await;
+    for (command, tag) in [
+        ("B2 FETCH 1 ENVELOPE", "B2 "),
+        ("B3 FETCH 1 BODYSTRUCTURE", "B3 "),
+        ("B4 FETCH 1 FULL", "B4 "),
+    ] {
+        let response = session.command_bytes(command, tag).await;
+        assert!(response.len() < 4 * 1024 * 1024, "{}", response.len());
+        let end = String::from_utf8_lossy(&response[response.len() - 60..]).into_owned();
+        assert!(end.contains(&format!(")\r\n{tag}OK")), "{end:?}");
+    }
+    let response = session
+        .command_bytes("B5 FETCH 1 BODY.PEEK[HEADER]", "B5 ")
+        .await;
+    let expected = format!(
+        "* 1 FETCH (BODY[HEADER] {{{}}}\r\n{header})\r\n",
+        header.len()
+    );
+    assert!(response.starts_with(expected.as_bytes()));
+    // Together, one does not limit the other.
+    let both = session
+        .command_bytes("B6 FETCH 1 (ENVELOPE BODY.PEEK[HEADER])", "B6 ")
+        .await;
+    assert!(both.len() > header.len() && both.len() < header.len() + 4 * 1024 * 1024);
+    session.finish().await;
+}
+
+#[tokio::test]
+async fn header_fields_of_embedded_messages_and_quoted_names() {
+    let mut session = super::sync::selected_session(0).await;
+    rmail_common::imap_state::append_message(
+        &session.mail_root,
+        "example.test",
+        "user",
+        "INBOX",
+        b"Subject: outer\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n\
+--b\r\nContent-Type: message/rfc822\r\n\r\nSubject: inner\r\nTo: a@b.test\r\n\r\nx\r\n--b--\r\n",
+        vec![],
+    )
+    .unwrap();
+    session.command("B1 NOOP", "B1 OK").await;
+    for (item, response) in [
+        (
+            "BODY.PEEK[1.HEADER.FIELDS (SUBJECT)]",
+            "BODY[1.HEADER.FIELDS (SUBJECT)] {18}\r\nSubject: inner\r\n\r\n",
+        ),
+        (
+            "BODY.PEEK[1.HEADER.FIELDS.NOT (\"Subject\")]<4.5>",
+            "BODY[1.HEADER.FIELDS.NOT (\"SUBJECT\")]<4> {5}\r\na@b.t",
+        ),
+        (
+            "BODY.PEEK[HEADER.FIELDS (\"Subject\" To)]",
+            "BODY[HEADER.FIELDS (\"SUBJECT\" TO)] {18}\r\nSubject: outer\r\n\r\n",
+        ),
+        // No such part.
+        (
+            "BODY.PEEK[7.HEADER.FIELDS (SUBJECT)]",
+            "BODY[7.HEADER.FIELDS (SUBJECT)] {0}\r\n",
+        ),
+    ] {
+        let lines = session
+            .command(&format!("B2 FETCH 1 {item}"), "B2 OK")
+            .await;
+        assert_eq!(
+            lines[..lines.len() - 1].concat(),
+            format!("* 1 FETCH ({response})\r\n")
+        );
+    }
+    for item in [
+        "BODY[1.HEADER.FIELDS]",
+        "BODY[1.HEADER.FIELDS ()]",
+        "BODY[1HEADER.FIELDS (TO)]",
+        "BODY[0.HEADER.FIELDS (TO)]",
+        "BODY[TEXT.HEADER.FIELDS (TO)]",
+        "BODY[.HEADER.FIELDS (TO)]",
+    ] {
+        session
+            .command(&format!("B3 FETCH 1 {item}"), "B3 BAD")
+            .await;
+    }
+    session.finish().await;
+}

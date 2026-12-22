@@ -666,11 +666,15 @@ pub fn decode_rfc2047_words(input: &str) -> String {
     out
 }
 
+/// `input` without the elements whose content is not shown as text.
+pub fn remove_unshown_html(input: &str) -> String {
+    ["head", "style", "script", "noscript"]
+        .into_iter()
+        .fold(input.to_string(), |html, tag| remove_html_block(&html, tag))
+}
+
 pub(crate) fn strip_html(input: &str) -> String {
-    let input = remove_html_block(input, "head");
-    let input = remove_html_block(&input, "style");
-    let input = remove_html_block(&input, "script");
-    let input = remove_html_block(&input, "noscript");
+    let input = remove_unshown_html(input);
     let input = remove_html_comments(&input);
     let mut out = String::new();
     let mut in_tag = false;
@@ -702,26 +706,23 @@ pub(crate) fn strip_html(input: &str) -> String {
     html_unescape(&out).trim().to_string()
 }
 
+/// `input` without its `<tag ...>...</tag>` blocks, in one pass over it.
 fn remove_html_block(input: &str, tag: &str) -> String {
     let mut out = String::with_capacity(input.len());
-    let mut rest = input;
     let open = format!("<{tag}");
     let close = format!("</{tag}>");
-    loop {
-        let lower = rest.to_ascii_lowercase();
-        let Some(start) = lower.find(&open) else {
-            out.push_str(rest);
-            break;
-        };
-        out.push_str(&rest[..start]);
-        let after_open = &rest[start..];
-        let lower_after = &lower[start..];
-        if let Some(end) = lower_after.find(&close) {
-            rest = &after_open[end + close.len()..];
-        } else {
-            break;
+    // Lower-cased once: ASCII case does not move byte offsets.
+    let lower = input.to_ascii_lowercase();
+    let mut at = 0;
+    while let Some(start) = lower[at..].find(&open).map(|i| at + i) {
+        out.push_str(&input[at..start]);
+        match lower[start..].find(&close) {
+            Some(end) => at = start + end + close.len(),
+            // Never closed: the rest of the page belongs to it.
+            None => return out,
         }
     }
+    out.push_str(&input[at..]);
     out
 }
 
@@ -884,6 +885,16 @@ pub(crate) fn html_unescape(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn removing_html_blocks_takes_linear_time() {
+        let started = std::time::Instant::now();
+        let html = "<style></style><script></script>".repeat(200_000) + "shown";
+        assert_eq!(strip_html(&html), "shown");
+        assert!(sanitize_email_html(&html, false).contains("shown"));
+        assert!(started.elapsed().as_secs() < 20, "{:?}", started.elapsed());
+        assert_eq!(remove_unshown_html("a<STYLE>x</Style>b<script>c"), "ab");
+    }
 
     #[test]
     fn parse_message_decodes_quoted_printable_html() {

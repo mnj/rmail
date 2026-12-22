@@ -2007,9 +2007,15 @@ fn validate_body_fetch_item(item: &str) -> bool {
     if section.is_empty() || matches!(section, "HEADER" | "TEXT") {
         return true;
     }
-    let header_fields = section
-        .strip_prefix("HEADER.FIELDS.NOT")
-        .or_else(|| section.strip_prefix("HEADER.FIELDS"));
+    // Of the message, or of one inside it: `2.1.HEADER.FIELDS (...)`.
+    let header_fields = section.find("HEADER.FIELDS").and_then(|start| {
+        let (path, section) = section.split_at(start);
+        (path.is_empty() || path.strip_suffix('.').is_some_and(valid_numeric_section))
+            .then_some(())?;
+        section
+            .strip_prefix("HEADER.FIELDS.NOT")
+            .or_else(|| section.strip_prefix("HEADER.FIELDS"))
+    });
     if let Some(header_fields) = header_fields {
         let Some(fields) = header_fields
             .trim_start()

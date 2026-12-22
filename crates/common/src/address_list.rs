@@ -41,7 +41,13 @@ pub enum Entry {
     GroupEnd,
 }
 
-/// Parse an unfolded address-list value.
+/// Entries of one list that are kept. A list as long as a header may be
+/// ([`crate::mime_section::MAX_PARSED_HEADER`]) reaches this only when its
+/// addresses are shorter than real ones.
+pub const MAX_ENTRIES: usize = 8_192;
+
+/// Parse an unfolded address-list value. What follows the first
+/// [`MAX_ENTRIES`] is left out.
 pub fn parse(value: &[u8]) -> Vec<Entry> {
     let mut entries = Vec::new();
     let mut in_group = false;
@@ -49,6 +55,10 @@ pub fn parse(value: &[u8]) -> Vec<Entry> {
     let mut position = 0;
     let mut has_angle = false;
     while let Some(&byte) = value.get(position) {
+        if entries.len() >= MAX_ENTRIES {
+            start = value.len();
+            break;
+        }
         match byte {
             b'"' => position = quoted_string(value, position).1,
             b'(' => position = skip_comment(value, position),
@@ -298,6 +308,18 @@ mod tests {
                 host: b"x.test".to_vec(),
             })]
         );
+    }
+
+    #[test]
+    fn a_list_is_cut_off_after_so_many_entries() {
+        let entries = parse("a@x.test,".repeat(MAX_ENTRIES + 10).as_bytes());
+        assert_eq!(entries.len(), MAX_ENTRIES);
+        assert_eq!(entries.last(), Some(&mailbox(None, "a", "x.test")));
+        // A group that is cut off is closed.
+        let group = format!("g: {}", "a@x.test,".repeat(MAX_ENTRIES + 10));
+        let entries = parse(group.as_bytes());
+        assert_eq!(entries.len(), MAX_ENTRIES + 1);
+        assert_eq!(entries.last(), Some(&Entry::GroupEnd));
     }
 
     #[test]

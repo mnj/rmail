@@ -71,34 +71,53 @@ async fn oauth_introspection_server(
     });
     (format!("http://{address}/introspect"), task)
 }
+/// How long a test waits for a response before it fails. Far more than any
+/// takes, as SQLite alone waits 5 seconds for a lock on a busy disk.
+const RESPONSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Read lines up to the one that contains `needle`, or to the end of the
+/// stream. A test must fail rather than wait for a line that cannot come any
+/// more, so it panics on another answer to the command `needle` is tagged
+/// for (`A2 NO` for `A2 OK`), and after [`RESPONSE_TIMEOUT`].
 async fn read_until_contains<R>(reader: &mut R, needle: &str) -> Vec<String>
 where
     R: tokio::io::AsyncBufRead + Unpin,
 {
-    let mut out = Vec::new();
+    let tag = needle
+        .split_once(' ')
+        .map(|(tag, _)| tag)
+        .filter(|tag| !matches!(*tag, "" | "*" | "+"));
+    let deadline = tokio::time::Instant::now() + RESPONSE_TIMEOUT;
+    let mut out: Vec<String> = Vec::new();
     loop {
         let mut line = String::new();
-        reader.read_line(&mut line).await.expect("read line");
+        tokio::time::timeout_at(deadline, reader.read_line(&mut line))
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for {needle:?} after {out:?}"))
+            .expect("read line");
         if line.is_empty() {
             break;
         }
-        out.push(line.clone());
+        out.push(line);
+        let line = out.last().expect("just added");
         if line.contains(needle) {
             return out;
         }
+        assert!(
+            tag.is_none_or(|tag| !line
+                .strip_prefix(tag)
+                .is_some_and(|rest| rest.starts_with(' '))),
+            "waiting for {needle:?}, got {out:?}"
+        );
     }
     out
 }
+/// The same; every wait has a limit.
 async fn read_until_contains_bounded<R>(reader: &mut R, needle: &str) -> Vec<String>
 where
     R: tokio::io::AsyncBufRead + Unpin,
 {
-    tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        read_until_contains(reader, needle),
-    )
-    .await
-    .unwrap_or_else(|_| panic!("timed out waiting for IMAP response containing {needle:?}"))
+    read_until_contains(reader, needle).await
 }
 async fn run_scripted_fixture(reader: &mut BufReader<tokio::io::DuplexStream>, fixture: &str) {
     let mut command_response = Vec::new();

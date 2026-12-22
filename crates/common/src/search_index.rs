@@ -33,6 +33,20 @@ const INDEX_BATCH: usize = 100;
 /// Version 1 added decoded headers and split off the body like FETCH does.
 const INDEX_VERSION: i64 = 1;
 
+const SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS docs(
+        id INTEGER PRIMARY KEY,
+        folder TEXT NOT NULL,
+        uidvalidity INTEGER NOT NULL,
+        uid INTEGER NOT NULL,
+        complete INTEGER NOT NULL,
+        UNIQUE(folder, uidvalidity, uid)
+    );
+    CREATE VIRTUAL TABLE IF NOT EXISTS msgtext USING fts5(
+        hdr, body, dec, tokenize = 'trigram case_sensitive 1'
+    );
+";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Field {
     /// Raw text after the header block (IMAP `BODY`).
@@ -109,23 +123,8 @@ impl SearchIndex {
             std::fs::create_dir_all(parent)?;
         }
         let conn = sqlite_pool::connection(&path)?;
-        conn.execute_batch(
-            "
-            PRAGMA journal_mode = WAL;
-            PRAGMA synchronous = NORMAL;
-            CREATE TABLE IF NOT EXISTS docs(
-                id INTEGER PRIMARY KEY,
-                folder TEXT NOT NULL,
-                uidvalidity INTEGER NOT NULL,
-                uid INTEGER NOT NULL,
-                complete INTEGER NOT NULL,
-                UNIQUE(folder, uidvalidity, uid)
-            );
-            CREATE VIRTUAL TABLE IF NOT EXISTS msgtext USING fts5(
-                hdr, body, dec, tokenize = 'trigram case_sensitive 1'
-            );
-            ",
-        )?;
+        conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
+        conn.execute_batch(SCHEMA)?;
         discard_other_versions(&conn)?;
         Ok(Self { conn })
     }
@@ -233,8 +232,11 @@ impl SearchIndex {
         };
         let validity = uidvalidity as i64;
         let mut hits = Hits::default();
+        // One view of the index for both questions: a message that another
+        // session drops in between would be covered and yet not match.
+        let tx = self.conn.unchecked_transaction()?;
         {
-            let mut stmt = self.conn.prepare(
+            let mut stmt = tx.prepare(
                 "SELECT uid FROM docs WHERE folder = ?1 AND uidvalidity = ?2 AND complete = 1",
             )?;
             let rows = stmt.query_map(rusqlite::params![folder, validity], |row| {
@@ -245,7 +247,7 @@ impl SearchIndex {
             }
         }
         {
-            let mut stmt = self.conn.prepare(
+            let mut stmt = tx.prepare(
                 "SELECT d.uid FROM msgtext JOIN docs d ON d.id = msgtext.rowid
                  WHERE msgtext MATCH ?3 AND d.folder = ?1 AND d.uidvalidity = ?2 AND d.complete = 1",
             )?;
@@ -256,6 +258,7 @@ impl SearchIndex {
                 hits.hits.insert(uid? as u64);
             }
         }
+        tx.commit()?;
         Ok(Some(hits))
     }
 
@@ -277,6 +280,8 @@ impl SearchIndex {
 }
 
 /// Empty an index whose text was extracted by another version of the server.
+/// The tables are dropped, not emptied: FTS5 deletes row by row and looks up
+/// every trigram of each, which a search would wait for.
 fn discard_other_versions(conn: &rusqlite::Connection) -> Result<()> {
     let version = |conn: &rusqlite::Connection| {
         conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
@@ -288,7 +293,7 @@ fn discard_other_versions(conn: &rusqlite::Connection) -> Result<()> {
     // Another process may have done it while this one waited.
     if version(&tx)? != INDEX_VERSION {
         tx.execute_batch(&format!(
-            "DELETE FROM msgtext; DELETE FROM docs; PRAGMA user_version = {INDEX_VERSION};"
+            "DROP TABLE msgtext; DROP TABLE docs; {SCHEMA} PRAGMA user_version = {INDEX_VERSION};"
         ))?;
     }
     tx.commit()?;
@@ -555,6 +560,74 @@ b"
         assert_eq!(text(&index), Some(true));
         // Opening it again keeps what is there.
         assert_eq!(text(&open(&td)), Some(true));
+    }
+
+    #[test]
+    fn a_session_searching_during_the_rebuild_gets_right_answers() {
+        let (td, _) = account();
+        let messages: Vec<(u64, PathBuf)> = (1..=200)
+            .map(|uid| {
+                let text = format!("Subject: x\r\n\r\nnumber {uid:04} here\r\n");
+                (uid, write(td.path(), &uid.to_string(), text.as_bytes()))
+            })
+            .collect();
+        let other = open(&td);
+        other.sync("INBOX", 1, &messages, 1_000).unwrap();
+        let definition = |index: &SearchIndex| -> Vec<String> {
+            let mut stmt = index
+                .conn
+                .prepare("SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL ORDER BY name")
+                .unwrap();
+            let rows = stmt.query_map([], |row| row.get(0)).unwrap();
+            rows.collect::<rusqlite::Result<_>>().unwrap()
+        };
+        let before = definition(&other);
+        // Whatever is covered has the right answer.
+        let check = |index: &SearchIndex| {
+            for needle in ["number", "0150 here"] {
+                let hits = index
+                    .query("INBOX", 1, Field::Body, needle)
+                    .unwrap()
+                    .unwrap();
+                for (uid, _) in &messages {
+                    if let Some(found) = hits.lookup(*uid) {
+                        assert_eq!(found, needle == "number" || *uid == 150, "{uid}");
+                    }
+                }
+            }
+        };
+        std::thread::scope(|scope| {
+            let (stop, stopped) = std::sync::mpsc::channel::<()>();
+            let searching = scope.spawn({
+                let index = open(&td);
+                let check = &check;
+                move || {
+                    while stopped.try_recv() == Err(std::sync::mpsc::TryRecvError::Empty) {
+                        check(&index);
+                    }
+                }
+            });
+            for _ in 0..20 {
+                other
+                    .conn
+                    .execute_batch("PRAGMA user_version = 0;")
+                    .unwrap();
+                let index = open(&td);
+                assert!(index.counts().unwrap().is_empty());
+                check(&index);
+                index.sync("INBOX", 1, &messages, 1_000).unwrap();
+            }
+            drop(stop);
+            searching.join().unwrap();
+        });
+        // The session that was open all along sees the new tables.
+        let hits = other
+            .query("INBOX", 1, Field::Body, "0150 here")
+            .unwrap()
+            .unwrap();
+        assert_eq!(hits.covered.len(), 200);
+        assert_eq!(hits.hits, HashSet::from([150]));
+        assert_eq!(definition(&other), before);
     }
 
     #[test]

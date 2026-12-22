@@ -7,8 +7,9 @@ use std::path::{Path, PathBuf};
 use crate::AsyncStream;
 use rmail_common::address_list;
 use rmail_common::mime_section::{
-    MimeNode, Structured, decode_charset, header_bytes, header_end_from, header_fields,
-    locate_mime_part, parse_mime_tree, split_header_body,
+    MAX_PARAMS, MAX_PARSED_HEADER, MimeNode, Structured, decode_charset, header_bytes,
+    header_end_from, header_fields, locate_mime_part, parse_mime_tree, parsed_header,
+    split_header_body,
 };
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt, BufReader};
 
@@ -458,6 +459,12 @@ pub(crate) fn fetch_inner_spec(spec: &str) -> &str {
         .unwrap_or(trimmed)
 }
 
+fn space_before_field_list(section: &str) -> String {
+    section
+        .replace("HEADER.FIELDS.NOT(", "HEADER.FIELDS.NOT (")
+        .replace("HEADER.FIELDS(", "HEADER.FIELDS (")
+}
+
 fn header_section_response_name(spec: &str) -> Option<String> {
     let inner = fetch_inner_spec(spec);
     let upper = inner.to_uppercase();
@@ -470,9 +477,7 @@ fn header_section_response_name(spec: &str) -> Option<String> {
     if section.to_uppercase().starts_with("BODY.PEEK[") {
         section = format!("BODY[{}", &section["BODY.PEEK[".len()..]);
     }
-    section = section
-        .replace("HEADER.FIELDS.NOT(", "HEADER.FIELDS.NOT (")
-        .replace("HEADER.FIELDS(", "HEADER.FIELDS (");
+    section = space_before_field_list(&section);
     if let Some((offset, _)) = partial_fetch_range(candidate) {
         section.push_str(&format!("<{offset}>"));
     }
@@ -494,6 +499,7 @@ fn body_section_response_name(spec: &str) -> Option<String> {
     } else {
         section.to_string()
     };
+    name = space_before_field_list(&name);
     if let Some((offset, _count)) = partial_fetch_range(candidate) {
         name.push_str(&format!("<{}>", offset));
     }
@@ -604,9 +610,10 @@ fn requested_header_fields(spec: &str) -> Option<(Vec<String>, bool)> {
         .trim_start()
         .strip_prefix('(')?;
     let end = after.find(')')?;
+    // A field name is an astring, so it may be quoted.
     let fields = after[..end]
         .split_whitespace()
-        .map(|s| s.trim().to_ascii_lowercase())
+        .map(|s| s.trim_matches('"').to_ascii_lowercase())
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>();
     Some((fields, exclude))
@@ -634,8 +641,9 @@ fn extract_header_literal(data: &[u8], requested_fields: Option<(&[String], bool
     out
 }
 
-/// Read a message up to the empty line that ends its header.
-fn read_message_header(path: &Path) -> std::io::Result<Vec<u8>> {
+/// Read a message up to the empty line that ends its header, or until there
+/// are more than `enough` bytes.
+fn read_message_header(path: &Path, enough: usize) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
 
     let mut file = std::fs::File::open(path)?;
@@ -650,6 +658,9 @@ fn read_message_header(path: &Path) -> std::io::Result<Vec<u8>> {
         out.extend_from_slice(&buf[..n]);
         if let Some(end) = header_end_from(&out, searched) {
             out.truncate(end);
+            return Ok(out);
+        }
+        if out.len() > enough {
             return Ok(out);
         }
     }
@@ -719,8 +730,9 @@ fn push_address_list(out: &mut Vec<u8>, addresses: &[address_list::Entry]) {
 
 /// Append the ENVELOPE of the message whose header block `header` starts
 /// with. Values are unfolded and otherwise as sent: encoded words are the
-/// client's to decode.
+/// client's to decode. What lies beyond [`MAX_PARSED_HEADER`] is left out.
 fn push_envelope(out: &mut Vec<u8>, header: &[u8]) {
+    let header = parsed_header(header);
     let addresses = |name: &str| {
         header_bytes(header, name)
             .map(|value| address_list::parse(&value))
@@ -785,6 +797,7 @@ fn push_part_extensions(out: &mut Vec<u8>, header: &[u8]) {
         .split(|byte| *byte == b',')
         .map(<[u8]>::trim_ascii)
         .filter(|language| !language.is_empty())
+        .take(MAX_PARAMS)
         .peekable();
     if languages.peek().is_none() {
         out.extend_from_slice(b"NIL");
@@ -849,12 +862,18 @@ fn decode_quoted_printable(input: &[u8]) -> Option<Vec<u8>> {
     Some(output)
 }
 
+/// No encoding has a name this long, so a longer one can be cut short.
+const MAX_ENCODING_NAME: usize = 127;
+
 /// The Content-Transfer-Encoding of a part, upper case.
 fn transfer_encoding(part: &MimeNode<'_>) -> String {
     header_bytes(part.header, "Content-Transfer-Encoding")
         .map(|raw| {
             String::from_utf8_lossy(&Structured::parse(&raw).value)
                 .trim()
+                .chars()
+                .take(MAX_ENCODING_NAME)
+                .collect::<String>()
                 .to_ascii_uppercase()
         })
         .filter(|encoding| !encoding.is_empty())
@@ -896,10 +915,7 @@ fn preview_text_part<'t, 'a>(
 }
 
 fn strip_html_markup(input: &str) -> String {
-    let mut input = input.to_string();
-    for tag in ["head", "style", "script", "noscript"] {
-        input = remove_html_block(&input, tag);
-    }
+    let input = rmail_common::mime::remove_unshown_html(input);
     let mut output = String::with_capacity(input.len());
     let mut in_tag = false;
     for ch in input.chars() {
@@ -920,26 +936,6 @@ fn strip_html_markup(input: &str) -> String {
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
         .replace("&#39;", "'")
-}
-
-/// Drop every `<tag ...>...</tag>`, and the rest of the text after one that
-/// is never closed. One pass: ASCII lower case keeps every offset.
-fn remove_html_block(input: &str, tag: &str) -> String {
-    let lower = input.to_ascii_lowercase();
-    let mut output = String::with_capacity(input.len());
-    let opening = format!("<{tag}");
-    let closing = format!("</{tag}>");
-    let mut position = 0;
-    while let Some(start) = lower[position..].find(&opening) {
-        let start = position + start;
-        output.push_str(&input[position..start]);
-        let Some(end) = lower[start..].find(&closing) else {
-            return output;
-        };
-        position = start + end + closing.len();
-    }
-    output.push_str(&input[position..]);
-    output
 }
 
 fn generate_preview(root: &MimeNode<'_>) -> String {
@@ -976,6 +972,20 @@ fn extract_binary_section(root: &MimeNode<'_>, item: &str) -> Option<Vec<u8>> {
     decode_transfer_encoding(locate_mime_part(root, &path)?)
 }
 
+/// The length of a structure after which parts are only listed.
+const MAX_DETAILED_STRUCTURE: usize = 2 * 1024 * 1024;
+
+/// The header and parameters to describe a part from. Once `out` is as long
+/// as [`MAX_DETAILED_STRUCTURE`] there are none, so every part of a message
+/// is listed with its type and size however much its headers hold.
+fn described<'n>(out: &[u8], node: &'n MimeNode<'_>) -> (&'n [u8], &'n [(Vec<u8>, Vec<u8>)]) {
+    if out.len() > MAX_DETAILED_STRUCTURE {
+        (&[], &[])
+    } else {
+        (parsed_header(node.header), &node.content.params)
+    }
+}
+
 /// Append the `body` of a part (RFC 3501 section 7.4.2): BODYSTRUCTURE when
 /// `extended`, else BODY, which has no extension data. The tree is at most
 /// [`rmail_common::mime_section::MAX_DEPTH`] levels deep.
@@ -988,28 +998,30 @@ fn push_body(out: &mut Vec<u8>, node: &MimeNode<'_>, extended: bool) {
         out.push(b' ');
         push_string(out, node.content.subtype.as_bytes());
         if extended {
+            let (header, params) = described(out, node);
             out.push(b' ');
-            push_params(out, &node.content.params);
-            push_part_extensions(out, node.header);
+            push_params(out, params);
+            push_part_extensions(out, header);
         }
         out.push(b')');
         return;
     }
+    let (header, params) = described(out, node);
     push_string(out, node.content.media.as_bytes());
     out.push(b' ');
     push_string(out, node.content.subtype.as_bytes());
     out.push(b' ');
-    push_params(out, &node.content.params);
+    push_params(out, params);
     for name in ["Content-ID", "Content-Description"] {
         out.push(b' ');
-        push_nstring(out, header_bytes(node.header, name).as_deref());
+        push_nstring(out, header_bytes(header, name).as_deref());
     }
     out.push(b' ');
     push_string(out, transfer_encoding(node).as_bytes());
     out.extend_from_slice(format!(" {}", node.body.len()).as_bytes());
     if let Some(message) = &node.embedded {
         out.push(b' ');
-        push_envelope(out, message.header);
+        push_envelope(out, described(out, message).0);
         out.push(b' ');
         push_body(out, message, extended);
     }
@@ -1018,8 +1030,9 @@ fn push_body(out: &mut Vec<u8>, node: &MimeNode<'_>, extended: bool) {
     }
     if extended {
         out.push(b' ');
-        push_nstring(out, header_bytes(node.header, "Content-MD5").as_deref());
-        push_part_extensions(out, node.header);
+        let (header, _) = described(out, node);
+        push_nstring(out, header_bytes(header, "Content-MD5").as_deref());
+        push_part_extensions(out, header);
     }
     out.push(b')');
 }
@@ -1046,6 +1059,26 @@ pub(crate) async fn thread_ids_for(
     .ok()
     .and_then(Result::ok)
     .unwrap_or_default()
+}
+
+/// The ENVELOPE, BODY and BODYSTRUCTURE items of a FETCH response. Long
+/// headers and many parts take a while, so this is not for a server task.
+fn describe(data: &[u8], envelope: bool, structures: &[&str]) -> Vec<Vec<u8>> {
+    let mut attrs = Vec::new();
+    if envelope {
+        let mut attr = b"ENVELOPE ".to_vec();
+        push_envelope(&mut attr, data);
+        attrs.push(attr);
+    }
+    if !structures.is_empty() {
+        let tree = parse_mime_tree(data);
+        for name in structures {
+            let mut attr = format!("{name} ").into_bytes();
+            push_body(&mut attr, &tree, *name == "BODYSTRUCTURE");
+            attrs.push(attr);
+        }
+    }
+    attrs
 }
 
 pub(crate) fn fetch_response_prefix(seq: usize, uid: u64, uidonly: bool) -> String {
@@ -1112,12 +1145,10 @@ pub(crate) async fn write_fetch_response(
             && !is_top_level_text_literal(item)
             && !is_header_only_literal(item)
     });
-    let needs_header_data = include_envelope
-        || literal_items
-            .iter()
-            .any(|item| is_top_level_text_literal(item) || is_header_only_literal(item));
-    let needs_tree =
-        has_parsed_literal || !binary_size_items.is_empty() || !structure_items.is_empty();
+    let needs_whole_header = literal_items
+        .iter()
+        .any(|item| is_top_level_text_literal(item) || is_header_only_literal(item));
+    let needs_tree = has_parsed_literal || !binary_size_items.is_empty();
     let internal_date =
         include_internaldate.then(|| format_internal_date(internal_date.0, internal_date.1));
     let metadata_len = if include_size
@@ -1136,20 +1167,25 @@ pub(crate) async fn write_fetch_response(
     } else {
         None
     };
-    let data = if needs_tree {
+    let needs_whole_message = needs_tree || !structure_items.is_empty();
+    let (data, descriptions) = if needs_whole_message || needs_whole_header || include_envelope {
         tokio::task::spawn_blocking({
             let path = path.clone();
-            move || std::fs::read(path)
-        })
-        .await??
-    } else if needs_header_data {
-        tokio::task::spawn_blocking({
-            let path = path.clone();
-            move || read_message_header(&path)
+            move || -> std::io::Result<_> {
+                let data = if needs_whole_message {
+                    std::fs::read(path)?
+                } else if needs_whole_header {
+                    read_message_header(&path, usize::MAX)?
+                } else {
+                    read_message_header(&path, MAX_PARSED_HEADER)?
+                };
+                let descriptions = describe(&data, include_envelope, &structure_items);
+                Ok((data, descriptions))
+            }
         })
         .await??
     } else {
-        Vec::new()
+        (Vec::new(), Vec::new())
     };
     let tree = parse_mime_tree(if needs_tree { &data } else { &[] });
 
@@ -1199,16 +1235,7 @@ pub(crate) async fn write_fetch_response(
         .into_iter()
         .map(String::into_bytes)
         .collect::<Vec<_>>();
-    if include_envelope {
-        let mut attr = b"ENVELOPE ".to_vec();
-        push_envelope(&mut attr, &data);
-        attrs.push(attr);
-    }
-    for name in structure_items {
-        let mut attr = format!("{name} ").into_bytes();
-        push_body(&mut attr, &tree, name == "BODYSTRUCTURE");
-        attrs.push(attr);
-    }
+    attrs.extend(descriptions);
 
     let w = reader.get_mut();
     let mut prefix = fetch_response_prefix(seq, uid, uidonly).into_bytes();
@@ -1304,7 +1331,15 @@ pub(crate) async fn write_fetch_response(
             );
             Some(apply_partial_range(&header, partial).to_vec())
         } else {
-            Some(apply_partial_range(mime_section(&tree, &response_name), partial).to_vec())
+            let section = mime_section(&tree, &response_name);
+            match requested_header_fields(item) {
+                // HEADER.FIELDS of a message inside this one.
+                Some((fields, exclude)) if !section.is_empty() => {
+                    let header = extract_header_literal(section, Some((&fields, exclude)));
+                    Some(apply_partial_range(&header, partial).to_vec())
+                }
+                _ => Some(apply_partial_range(section, partial).to_vec()),
+            }
         };
         let Some(literal) = literal else {
             w.write_all(format!("{} NIL", response_name).as_bytes())
@@ -1331,9 +1366,10 @@ pub(crate) async fn write_fetch_response(
 #[cfg(test)]
 mod tests {
     use super::{
-        FETCH_STREAM_CHUNK_BYTES, extract_header_literal, is_header_only_literal,
-        is_top_level_text_literal, is_whole_message_literal, parse_mime_tree, push_body,
-        push_envelope, read_message_header, stream_file_range, write_fetch_response,
+        FETCH_STREAM_CHUNK_BYTES, MAX_PARSED_HEADER, extract_header_literal,
+        is_header_only_literal, is_top_level_text_literal, is_whole_message_literal,
+        parse_mime_tree, push_body, push_envelope, read_message_header, stream_file_range,
+        write_fetch_response,
     };
     use tokio::io::{AsyncReadExt, BufReader};
 
@@ -1349,10 +1385,14 @@ mod tests {
         super::generate_preview(&parse_mime_tree(data))
     }
 
-    fn structure(data: &[u8], extended: bool) -> String {
+    fn structure_bytes(data: &[u8], extended: bool) -> Vec<u8> {
         let mut out = Vec::new();
         push_body(&mut out, &parse_mime_tree(data), extended);
-        String::from_utf8(out).unwrap()
+        out
+    }
+
+    fn structure(data: &[u8], extended: bool) -> String {
+        String::from_utf8(structure_bytes(data, extended)).unwrap()
     }
 
     fn envelope(data: &[u8]) -> Vec<u8> {
@@ -1568,8 +1608,141 @@ Content-Transfer-Encoding: 8bit\r\nContent-Language: da, en\r\nContent-Location:
         for padding in 300_000..300_004 {
             let header = format!("X: {}\r\nSubject: late\r\n\r\n", "x".repeat(padding));
             std::fs::write(&path, format!("{header}body\n\nmore")).unwrap();
-            assert_eq!(read_message_header(&path).unwrap(), header.as_bytes());
+            assert_eq!(
+                read_message_header(&path, usize::MAX).unwrap(),
+                header.as_bytes()
+            );
         }
+    }
+
+    /// The number of items in an IMAP parenthesized list, checked for form.
+    fn list_items(list: &[u8]) -> usize {
+        let (mut depth, mut items, mut position) = (0usize, 0, 0);
+        while position < list.len() {
+            let start = position;
+            match list[position] {
+                b'"' => {
+                    position += 1;
+                    while list[position] != b'"' {
+                        position += if list[position] == b'\\' { 2 } else { 1 };
+                    }
+                    position += 1;
+                }
+                b'{' => {
+                    let end = list[start..].iter().position(|byte| *byte == b'}').unwrap() + start;
+                    let length = std::str::from_utf8(&list[start + 1..end]).unwrap();
+                    assert_eq!(&list[end + 1..end + 3], b"\r\n");
+                    position = end + 3 + length.parse::<usize>().unwrap();
+                }
+                b'(' => {
+                    depth += 1;
+                    position += 1;
+                    items += usize::from(depth == 2);
+                    continue;
+                }
+                b')' => {
+                    depth = depth.checked_sub(1).expect("balanced");
+                    position += 1;
+                    assert!(depth != 0 || position == list.len(), "one list");
+                    continue;
+                }
+                b' ' => {
+                    position += 1;
+                    continue;
+                }
+                _ => {
+                    while !matches!(list[position], b' ' | b'(' | b')') {
+                        position += 1;
+                    }
+                }
+            }
+            items += usize::from(depth == 1);
+        }
+        assert_eq!(depth, 0, "balanced");
+        items
+    }
+
+    #[test]
+    fn an_envelope_stays_small_whatever_the_header_holds() {
+        for entry in ["a,", "g:;", "\u{e9},", "(\"\")a@b,", "<a@b>,", "\"\\\"\","] {
+            for fold in ["", "\r\n "] {
+                let list = format!("{entry}{fold}").repeat(3_000_000 / (entry.len() + fold.len()));
+                let message = format!("Subject: first\r\nFrom: {list}\r\nTo: {list}\r\n\r\nbody");
+                let envelope = envelope(message.as_bytes());
+                assert!(
+                    envelope.len() < 8 * MAX_PARSED_HEADER,
+                    "{entry:?}: {}",
+                    envelope.len()
+                );
+                assert_eq!(list_items(&envelope), 10, "{entry:?}");
+                assert!(envelope.starts_with(b"(NIL \"first\" "));
+            }
+        }
+        // An ordinary long list is complete.
+        let list = "Some Body <some.body@example.test>,\r\n ".repeat(2_000);
+        let message = format!("From: a@b.test\r\nTo: {list}\r\n\r\n");
+        let envelope = String::from_utf8(envelope(message.as_bytes())).unwrap();
+        assert_eq!(envelope.matches("\"some.body\"").count(), 2_000);
+    }
+
+    #[test]
+    fn a_structure_stays_small_whatever_the_headers_hold() {
+        let limit = super::MAX_DETAILED_STRUCTURE + 8 * MAX_PARSED_HEADER;
+        let params = "; \r\n a=\u{e9}".repeat(300_000);
+        let languages = "x,".repeat(1_000_000);
+        for header in [
+            format!("Content-Type: image/png{params}"),
+            format!("Content-Type: image/png\r\nContent-Disposition: inline{params}"),
+            format!("Content-Type: image/png\r\nContent-Language: {languages}"),
+            format!("Content-Type: image/{languages}"),
+            format!("Content-Type: image/png\r\nContent-Transfer-Encoding: {languages}"),
+        ] {
+            let message = format!("{header}\r\n\r\nbody");
+            let structure = structure_bytes(message.as_bytes(), true);
+            assert!(
+                structure.len() < 2 * MAX_PARSED_HEADER,
+                "{}",
+                structure.len()
+            );
+            assert!(list_items(&structure) >= 11);
+        }
+
+        // Many parts and messages, each with a header of its own.
+        let from = "a,".repeat(4_000);
+        let part = format!(
+            "--b\r\nContent-Type: message/rfc822{}\r\n\r\nFrom: {from}\r\n\r\nx\r\n",
+            "; a=b".repeat(50)
+        );
+        let message = format!(
+            "Content-Type: multipart/mixed; boundary=b\r\n\r\n{}--b--\r\n",
+            part.repeat(1_000)
+        );
+        for extended in [false, true] {
+            let structure = structure_bytes(message.as_bytes(), extended);
+            assert!(structure.len() < limit, "{}", structure.len());
+            // Every part is listed, the last ones without their details.
+            let after = if extended { 5 } else { 1 };
+            assert_eq!(list_items(&structure), 1_000 + after);
+        }
+    }
+
+    #[test]
+    fn an_envelope_alone_reads_only_the_header_it_uses() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("message.eml");
+        let header = format!(
+            "Subject: first\r\n{}Date: late\r\n\r\n",
+            "X: y\r\n".repeat(500_000)
+        );
+        std::fs::write(&path, format!("{header}body")).unwrap();
+        let read = read_message_header(&path, MAX_PARSED_HEADER).unwrap();
+        assert!(read.len() < 2 * MAX_PARSED_HEADER);
+        // The same as from the whole message.
+        assert_eq!(
+            envelope(&read),
+            envelope(format!("{header}body").as_bytes())
+        );
+        assert!(envelope(&read).starts_with(b"(NIL \"first\" "));
     }
 
     #[test]
