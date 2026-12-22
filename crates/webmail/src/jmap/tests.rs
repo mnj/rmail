@@ -706,6 +706,61 @@ pub(crate) async fn fake_submission(
     (address, rx)
 }
 
+#[tokio::test]
+async fn a_forwarded_message_does_not_tell_who_got_it_secretly() {
+    let td = tempfile::tempdir().unwrap();
+    let state = state(&td, None);
+    let client = Client::new(&state, USER);
+    let own = account_id(USER);
+    let drafts = client.mailbox_id(&own, "drafts").await;
+    let (localpart, domain) = USER.split_once('@').unwrap();
+    rmail_common::imap_state::deliver_message(
+        &state.mail_root,
+        domain,
+        localpart,
+        b"From: user@example.test\r\nTo: ann@x.test\r\nBcc: hidden@x.test\r\nSubject: Sent\r\n\r\nText\r\n",
+    )
+    .unwrap();
+    let found = client.one("Email/query", json!({})).await;
+    let original = found["ids"][0].clone();
+    let created = client
+        .one(
+            "Email/set",
+            json!({"create": {"d": {
+                "mailboxIds": {drafts: true},
+                "to": [{"email": "bob@x.test"}],
+                "bcc": [{"email": "secret@x.test"}],
+                "subject": "Fwd: Sent",
+                "bodyValues": {"t": {"value": "See below"}},
+                "textBody": [{"partId": "t", "type": "text/plain"}],
+                "attachments": [{"blobId": original, "type": "message/rfc822", "name": "sent.eml"}],
+            }}}),
+        )
+        .await;
+    assert!(created["created"]["d"]["id"].is_string(), "{created}");
+    let drafts =
+        rmail_common::imap_state::load_folder(&state.mail_root, domain, localpart, "Drafts")
+            .unwrap()
+            .1;
+    let data = std::fs::read(&drafts[0].path).unwrap();
+    let root = rmail_common::jmap::mime::parse(&data);
+    let attached = root
+        .sub_parts
+        .iter()
+        .find(|part| part.content_type == "message/rfc822")
+        .unwrap()
+        .decoded(&data);
+    let attached = String::from_utf8(attached).unwrap();
+    assert!(
+        attached.contains("Subject: Sent") && !attached.contains("hidden@"),
+        "{attached}"
+    );
+    assert!(
+        String::from_utf8_lossy(&data).contains("secret@x.test"),
+        "its own stay in the draft"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn submission_sends_the_draft_and_files_it_as_sent() {
     let td = tempfile::tempdir().unwrap();

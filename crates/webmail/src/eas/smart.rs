@@ -15,7 +15,7 @@ use rmail_common::jmap::mime::{self as parts, BodyPart};
 use rmail_common::mime;
 
 use super::oof::html_of;
-use crate::outgoing::{fields, is_field, with_crlf};
+use crate::outgoing::{fields, is_field, with_crlf, without_bcc};
 
 /// The most of an original that is quoted; the rest is cut off, as the
 /// message it is in has a size limit too.
@@ -264,8 +264,10 @@ fn as_text_at(message: &[u8], depth: usize) -> String {
     String::from_utf8_lossy(&out).replace('\0', "")
 }
 
-/// The device's message with the original attached.
+/// The device's message with the original attached, but for whom it was
+/// secretly sent to: that is for its sender alone.
 pub(super) fn forward(message: &[u8], original: &[u8]) -> Vec<u8> {
+    let original = &without_bcc(original)[..];
     let (all, rest) = fields(message);
     let (entity, top): (Vec<&[u8]>, Vec<&[u8]>) = all
         .into_iter()
@@ -428,5 +430,31 @@ mod tests {
         }
         let long = format!("Subject: x\r\n\r\n{}", "\u{e6}".repeat(MAX_QUOTE_BYTES));
         assert!(reply(b"\r\nhi", long.as_bytes()).len() < 8 * MAX_QUOTE_BYTES);
+    }
+
+    #[test]
+    fn who_got_the_original_secretly_is_not_forwarded() {
+        let original = [
+            &b"Bcc: hidden@remote.test,\r\n other@remote.test\r\nResent-Bcc: third@remote.test\r\n"
+                [..],
+            ORIGINAL,
+        ]
+        .concat();
+        // A signed reply has its original attached too.
+        let signed = b"To: ann@remote.test\r\nContent-Type: multipart/signed; boundary=s\r\n\r\n--s\r\nContent-Type: text/plain\r\n\r\nSigned\r\n--s--\r\n";
+        for out in [
+            forward(b"To: bob@remote.test\r\n\r\nSee\r\n", &original),
+            reply(signed, &original),
+        ] {
+            let root = parts::parse(&out);
+            assert_eq!(
+                root.sub_parts[1].decoded(&out).trim_ascii(),
+                ORIGINAL.trim_ascii()
+            );
+            let text = String::from_utf8_lossy(&out);
+            for hidden in ["hidden@", "other@", "third@"] {
+                assert!(!text.contains(hidden), "{text}");
+            }
+        }
     }
 }

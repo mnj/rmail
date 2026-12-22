@@ -39,6 +39,11 @@ fn valid_upload_id(id: &str) -> bool {
     id.len() == 25 && id.starts_with('U') && id[1..].bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
+/// Whether `blob_id` names a whole stored message.
+pub(crate) fn is_message(blob_id: &str) -> bool {
+    !blob_id.starts_with('U') && !blob_id.contains('_')
+}
+
 /// The bytes behind `blob_id`, if the user may read them in `account`.
 pub(crate) fn blob_bytes(
     ctx: &Ctx,

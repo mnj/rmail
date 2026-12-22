@@ -1320,7 +1320,15 @@ pub(crate) fn set_inner(
                     || set_error_properties("invalidProperties", "invalid date", &["receivedAt"]),
                 )?),
             };
-            let blobs = |blob_id: &str| blob::blob_bytes(ctx, account, blob_id).ok().flatten();
+            let blobs = |blob_id: &str| {
+                let data = blob::blob_bytes(ctx, account, blob_id).ok().flatten()?;
+                // A forwarded message does not tell who got it secretly.
+                Some(if blob::is_message(blob_id) {
+                    crate::outgoing::without_bcc(&data)
+                } else {
+                    data
+                })
+            };
             let data = build_message(object, &ctx.user.domain, &blobs)?;
             store_message(ctx, account, &targets, &data, &flags, received_at)
         })();

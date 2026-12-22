@@ -55,12 +55,13 @@ pub(crate) fn is_field(field: &[u8], name: &str) -> bool {
         })
 }
 
-/// The message without its Bcc fields, which recipients must not see.
+/// The message without its Bcc fields (nor those of a resent message),
+/// which recipients must not see.
 pub(crate) fn without_bcc(message: &[u8]) -> Vec<u8> {
     let (fields, rest) = fields(message);
     let mut out = Vec::with_capacity(message.len());
     for field in fields {
-        if !is_field(field, "Bcc") {
+        if !is_field(field, "Bcc") && !is_field(field, "Resent-Bcc") {
             out.extend_from_slice(field);
         }
     }
