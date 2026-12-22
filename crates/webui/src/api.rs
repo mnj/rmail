@@ -32,6 +32,7 @@ pub(crate) mod dnscheck;
 mod feedback;
 mod organization;
 mod queue;
+pub(crate) mod services;
 
 pub(crate) const SESSION_COOKIE: &str = "rmail_admin";
 const SESSION_TTL_SECS: u64 = 12 * 60 * 60;
@@ -139,6 +140,7 @@ pub(crate) fn router(state: Shared) -> Router {
             post(save_transport).delete(delete_transport),
         )
         .route("/api/settings", get(settings).put(update_settings))
+        .route("/api/services", get(services::services))
         .route("/api/services/restart", post(restart_services))
         .route("/api/admin/credentials", post(change_credentials))
         .merge(organization::routes())

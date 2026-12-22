@@ -175,6 +175,7 @@ async fn main() -> Result<()> {
 
     let poll_shared = shared.clone();
     let poller = tokio::spawn(async move { poll_loop(poll_shared).await });
+    rmail_common::heartbeat::spawn(&mail_root, "classifier");
     rmail_common::runtime::wait_for_shutdown_signal().await?;
     classifier_log!("info", "shutdown_requested", {});
     poller.abort();

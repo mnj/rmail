@@ -42,7 +42,8 @@ screenshots of every page, and a quick start.
   reports how SPF, DKIM and DMARC would come out at a receiver.
 - **Load balancers**: HAProxy PROXY protocol v1/v2 on the mail listeners.
 - **Admin console** for mailboxes, quotas, aliases, catchalls, the outbound queue, database-stored
-  settings, logs, Prometheus metrics and readiness checks.
+  settings, logs, Prometheus metrics and readiness checks. The queue shows sender, recipient, subject
+  and a plain-language reason for each stuck message, and the console says which services are running.
 - **Webmail** with folders, search, sandboxed HTML rendering, blocked remote images and a mobile
   layout. Calendar invitations show as a card with Accept, Maybe and Decline, which stores the event
   and sends the reply as a calendar app would, or **Propose a new time** (iTIP `COUNTER`); the

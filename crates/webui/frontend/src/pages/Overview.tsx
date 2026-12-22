@@ -1,7 +1,7 @@
 import React from 'react';
 import { AlertTriangle, CheckCircle2, Circle, HardDrive, HelpCircle, Lightbulb, LockKeyhole, RefreshCw, Send, Users } from 'lucide-react';
-import { api, Certificates, DnsChecks, Overview, readiness, SettingsView, SetupStep, Stats } from '../api';
-import { Empty, ErrorBanner, formatBytes, numberFmt, Panel, plural, useResource } from '../ui';
+import { api, Certificates, DnsChecks, Overview, readiness, Service, serviceLabels, SettingsView, SetupStep, Stats, stoppedServices } from '../api';
+import { Empty, ErrorBanner, formatBytes, formatRelative, numberFmt, Panel, plural, useResource } from '../ui';
 import type { Page } from '../main';
 
 type Tone = 'ok' | 'warn' | 'error';
@@ -74,6 +74,7 @@ export function OverviewPage({ navigate }: { navigate: (page: Page) => void }) {
   const stats = useResource(() => api<Stats>('/stats'), [], 30000);
   const ready = useResource(readiness, [], 60000);
   const settings = useResource(() => api<SettingsView>('/api/settings').catch(() => null), [], 60000, 'settings');
+  const services = useResource(() => api<Service[]>('/api/services').catch(() => null), [], 30000, 'services');
   const certs = useResource(() => api<Certificates>('/api/certificates').catch(() => null), [], 300000);
   const dns = useResource(() => api<DnsChecks>('/api/dns-checks').catch(() => null), [], 300000, 'dns-checks');
 
@@ -83,9 +84,17 @@ export function OverviewPage({ navigate }: { navigate: (page: Page) => void }) {
   const certDays = cert ? daysLeft(cert.not_after) : null;
 
   const attention: Attention[] = [];
+  for (const service of stoppedServices(services.data || [])) {
+    attention.push({ key: `stopped-${service.service}`, tone: service.importance === 'required' ? 'error' : 'warn', text: <><strong>{serviceLabels[service.service] || service.service}</strong> is not running{service.last_seen ? `; last seen ${formatRelative(service.last_seen)}` : ''}</>, page: 'system' });
+  }
+  for (const service of (services.data || []).filter((item) => item.status === 'unknown' && item.importance === 'required')) {
+    attention.push({ key: `silent-${service.service}`, tone: 'warn', text: <><strong>{serviceLabels[service.service] || service.service}</strong> is not reporting; it is stopped, or was not restarted after an update</>, page: 'system' });
+  }
   if (queue && queue.failed > 0) attention.push({ key: 'failed', tone: 'error', text: <>{plural(queue.failed, 'outbound message')} failed permanently</>, page: 'delivery' });
   if (queue && queue.queued > 25) attention.push({ key: 'backlog', tone: 'warn', text: <>{numberFmt.format(queue.queued)} messages are waiting for delivery</>, page: 'delivery' });
   for (const [name, check] of Object.entries(ready.data?.checks || {})) {
+    // Stopped services have their own entries above.
+    if (name === 'services' && services.data) continue;
     if (check.status === 'error') attention.push({ key: `ready-${name}`, tone: 'error', text: <>{name.replaceAll('_', ' ')} check failing: {check.error}</>, page: 'system' });
   }
   const view = settings.data;

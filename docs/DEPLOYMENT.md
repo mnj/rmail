@@ -629,7 +629,16 @@ page and `rmail_ctl acme status` show exactly what happened.
 Health probes are exposed by `rmail_web` without authentication so an orchestrator can use them:
 
 - `GET /healthz` (also `/health`) is a process-liveness check and returns `200` while the HTTP service is responsive.
-- `GET /readyz` (also `/ready`) returns JSON and `200` only when every configured dependency is ready. It verifies queue writability, SQLite access, asynchronous DNS resolution, the complete TLS certificate/key/policy/OCSP bundle, and connectivity to enabled ClamAV and Rspamd services. Unconfigured optional dependencies are reported as `skipped`; failures return `503` with per-component details.
+- `GET /readyz` (also `/ready`) returns JSON and `200` only when every configured dependency is ready. It verifies queue writability, SQLite access, asynchronous DNS resolution, the complete TLS certificate/key/policy/OCSP bundle, connectivity to enabled ClamAV and Rspamd services, and that the services this server needs are running (see below). Unconfigured optional dependencies are reported as `skipped`; failures return `503` with per-component details.
+
+Each service writes a small heartbeat file to `<mail_root>/run/heartbeat/` every 20 seconds and counts
+as stopped once that is 90 seconds old. Age is measured on the monotonic clock, so setting the clock or
+suspending the machine raises no alarm; heartbeats written on another host that shares the mail root
+are compared by wall clock with five minutes of slack. The System page shows each service as running or
+stopped with the time it was last seen, and the overview lists stopped ones. `/readyz` fails for the
+services in `global.expected_services` (by default `smtpd`, `imapd`, `outbound` and `webmail`) that ran on
+this server and stopped. Take a service off that list if you stopped using it. The classifier is
+optional and never affects readiness unless you add it.
 
 The web listener binds to loopback by default. If it is exposed on a public address, restrict these
 probe paths at the reverse proxy or firewall because readiness details are intentionally useful to

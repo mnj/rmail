@@ -37,6 +37,10 @@ pub const INTERNAL_PREFIX: &str = "internal.";
 
 pub const SERVICES: &[&str] = &["smtpd", "imapd", "outbound", "web", "webmail", "classifier"];
 
+/// What `global.expected_services` can name: everything but the admin
+/// console, which cannot report on itself while it is stopped.
+const EXPECTABLE_SERVICES: &[&str] = &["smtpd", "imapd", "outbound", "webmail", "classifier"];
+
 const SMTP: &[&str] = &["smtpd"];
 const IMAP: &[&str] = &["imapd"];
 const MAIL: &[&str] = &["smtpd", "imapd"];
@@ -172,6 +176,11 @@ pub const GROUPS: &[SettingGroup] = &[
         id: "file_links",
         label: "Large files",
         description: "Files too large to attach, sent from webmail as download links that expire. Anyone with a link can download the file until then. Changes apply without a restart.",
+    },
+    SettingGroup {
+        id: "monitoring",
+        label: "Monitoring",
+        description: "What counts as a healthy server on the Overview and System pages and in /readyz.",
     },
     SettingGroup {
         id: "logging",
@@ -1567,6 +1576,16 @@ pub const SETTINGS: &[SettingSpec] = &[
         "Days a link works",
         "The file is deleted when its link expires.",
         int(1, 365),
+        LIVE,
+    ),
+    spec(
+        "global.expected_services",
+        "monitoring",
+        "Services that should be running",
+        "When one of these stops, the Overview says so and /readyz fails. One that was never started on this server is left out. Remove a service you no longer use, such as webmail.",
+        SettingKind::MultiChoice {
+            options: EXPECTABLE_SERVICES,
+        },
         LIVE,
     ),
     spec(

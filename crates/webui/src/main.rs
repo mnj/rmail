@@ -110,6 +110,7 @@ struct ReadinessConfig {
     tls_key: Option<String>,
     tls_policy: rmail_common::config::TlsPolicy,
     security: rmail_common::config::SecurityConfig,
+    services: api::services::Expectations,
     check_dns: bool,
 }
 
@@ -157,6 +158,10 @@ async fn readiness_report(
     db_path: Option<String>,
     config: ReadinessConfig,
 ) -> ReadinessReport {
+    let (root, expectations) = (mail_root.clone(), config.services.clone());
+    let services = tokio::task::spawn_blocking(move || api::services::probe(&root, &expectations))
+        .await
+        .unwrap_or_else(|error| Some(Err(anyhow::anyhow!("service probe failed: {error}"))));
     let queue = tokio::task::spawn_blocking(move || probe_queue(&mail_root))
         .await
         .unwrap_or_else(|error| Err(anyhow::anyhow!("queue probe task failed: {error}")));
@@ -209,6 +214,10 @@ async fn readiness_report(
     checks.insert(
         "dns".to_string(),
         dns.map_or_else(ProbeResult::skipped, ProbeResult::from_result),
+    );
+    checks.insert(
+        "services".to_string(),
+        services.map_or_else(ProbeResult::skipped, ProbeResult::from_result),
     );
     checks.insert(
         "clamav".to_string(),
@@ -873,6 +882,7 @@ fn readiness_from_config(cfg: &Config) -> ReadinessConfig {
         tls_key: cfg.global.tls_key.clone(),
         tls_policy: cfg.global.tls.clone(),
         security: cfg.security.clone(),
+        services: api::services::Expectations::from_config(cfg),
         check_dns: true,
     }
 }
@@ -1092,6 +1102,7 @@ async fn main() -> Result<()> {
             shutdown.clone(),
         );
     }
+    rmail_common::heartbeat::spawn(&mail_root, "web");
     rmail_common::runtime::wait_for_shutdown_signal().await?;
     web_log!("info", "shutdown_requested", { "active_requests": shutdown.active_sessions() });
     shutdown.request();
@@ -1218,6 +1229,102 @@ mod tests {
             response.contains("\"certificates\":{\"status\":\"error\""),
             "{response}"
         );
+    }
+
+    /// A heartbeat file of a service that stopped: from an earlier boot.
+    fn stopped_heartbeat(mail_root: &Path, service: &str) {
+        rmail_common::heartbeat::beat(mail_root, service).unwrap();
+        let path = mail_root.join(format!("run/heartbeat/{service}.json"));
+        let mut beat: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        beat["boot"] = json!("an earlier boot");
+        fs::write(&path, beat.to_string()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn readiness_and_the_service_list_report_a_stopped_service() {
+        let td = tempdir().unwrap();
+        let root = td.path().to_path_buf();
+        let db_path = root.join("rmail.db");
+        rmail_common::db::init_db(&db_path).unwrap();
+        let config_file = root.join("config.toml");
+        fs::write(
+            &config_file,
+            format!("[global]\nmail_root = {root:?}\ndb_path = {db_path:?}\n"),
+        )
+        .unwrap();
+        let config = Config::load(config_file.to_str().unwrap()).unwrap();
+        let mut readiness = readiness_from_config(&config);
+        readiness.check_dns = false;
+        let get = |path: &str| {
+            send_request_with_readiness(
+                root.clone(),
+                format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+                Some(db_path.to_string_lossy().into_owned()),
+                readiness.clone(),
+            )
+        };
+
+        // Nothing was ever started: a fresh install is not an outage.
+        let ready = get("/readyz").await;
+        assert!(ready.starts_with("HTTP/1.1 200"), "{ready}");
+        assert!(ready.contains("\"services\":{\"status\":\"skipped\"}"));
+
+        rmail_common::heartbeat::beat(&root, "smtpd").unwrap();
+        let ready = get("/readyz").await;
+        assert!(
+            ready.contains("\"services\":{\"status\":\"ok\"}"),
+            "{ready}"
+        );
+
+        // The classifier is optional, so it never makes the server unready.
+        stopped_heartbeat(&root, "classifier");
+        let ready = get("/readyz").await;
+        assert!(ready.starts_with("HTTP/1.1 200"), "{ready}");
+
+        stopped_heartbeat(&root, "imapd");
+        rmail_common::settings::record_service_start(&config, "outbound").unwrap();
+        let ready = get("/readyz").await;
+        assert!(ready.starts_with("HTTP/1.1 503"), "{ready}");
+        assert!(ready.contains("not running: imapd\""), "{ready}");
+
+        let list = get("/api/services").await;
+        let list: serde_json::Value =
+            serde_json::from_str(list.split_once("\r\n\r\n").unwrap().1).unwrap();
+        let states = list
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|service| {
+                (
+                    service["service"].as_str().unwrap(),
+                    service["status"].as_str().unwrap(),
+                    service["importance"].as_str().unwrap(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            states,
+            [
+                ("smtpd", "running", "required"),
+                ("imapd", "stopped", "required"),
+                ("outbound", "unknown", "required"),
+                ("web", "running", "required"),
+                ("webmail", "never_started", "required"),
+                ("classifier", "stopped", "unused"),
+            ]
+        );
+
+        // Not needed on this server: no longer part of its health.
+        readiness.services.required = vec!["smtpd".to_string()];
+        let ready = send_request_with_readiness(
+            root.clone(),
+            "GET /readyz HTTP/1.1\r\nHost: localhost\r\n\r\n".to_string(),
+            None,
+            readiness.clone(),
+        )
+        .await;
+        assert!(ready.starts_with("HTTP/1.1 200"), "{ready}");
     }
 
     #[tokio::test]

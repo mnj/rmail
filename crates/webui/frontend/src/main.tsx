@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Activity, FolderTree, Gauge, Globe, LockKeyhole, LogOut, Menu, Monitor, Moon, Network, Send, Server, SlidersHorizontal, Sun, Users, X } from 'lucide-react';
-import { api, DnsChecks, errorMessage, failingRequired, onUnauthorized, QueueSummary, Session, SettingsView } from './api';
+import { api, DnsChecks, errorMessage, failingRequired, onUnauthorized, QueueSummary, Service, Session, SettingsView, stoppedServices } from './api';
 import { confirmLeave, FeedbackProvider, Field, useResource } from './ui';
 import { OverviewPage } from './pages/Overview';
 import { AccountsPage } from './pages/Accounts';
@@ -93,7 +93,10 @@ function useNavBadges(): Partial<Record<Page, { count: number; tone: 'warn' | 'e
   const queue = useResource(() => api<QueueSummary>('/api/queue/summary'), [], 60000, 'queue');
   const settings = useResource(() => api<SettingsView>('/api/settings'), [], 60000, 'settings');
   const dns = useResource(() => api<DnsChecks>('/api/dns-checks'), [], 300000, 'dns-checks');
+  const services = useResource(() => api<Service[]>('/api/services'), [], 60000, 'services');
   const badges: ReturnType<typeof useNavBadges> = {};
+  const stopped = stoppedServices(services.data || []);
+  if (stopped.length) badges.system = { count: stopped.length, tone: stopped.some((service) => service.importance === 'required') ? 'error' : 'warn', label: `${stopped.length} service${stopped.length === 1 ? '' : 's'} not running` };
   if (queue.data?.failed) badges.delivery = { count: queue.data.failed, tone: 'error', label: `${queue.data.failed} failed` };
   const view = settings.data;
   const restarts = view ? view.services.filter((service) => service.restart_required).length : 0;

@@ -1,16 +1,7 @@
 import React, { useState } from 'react';
 import { KeyRound, RefreshCw } from 'lucide-react';
-import { api, readiness, ReadinessCheck, Session, SettingsView } from '../api';
+import { api, readiness, ReadinessCheck, Service, serviceLabels, Session, SettingsView } from '../api';
 import { defaultPasswordPolicy, Empty, ErrorBanner, Field, formatDate, formatRelative, Panel, PasswordRules, passwordRules, SkeletonRows, useFeedback, useResource } from '../ui';
-
-const serviceLabels: Record<string, string> = {
-  smtpd: 'SMTP ingress & submission',
-  imapd: 'IMAP access',
-  outbound: 'Outbound delivery',
-  web: 'Admin console',
-  webmail: 'Webmail',
-  classifier: 'Mail organization',
-};
 
 const checkOrder: Record<ReadinessCheck['status'], number> = { error: 0, ok: 1, skipped: 2 };
 
@@ -52,11 +43,21 @@ export function AdminCredentialsForm({ session, onChanged, setup }: { session: S
   );
 }
 
+function ServicePill({ service }: { service: Service }) {
+  const seen = service.last_seen ? `Last seen ${formatRelative(service.last_seen)}` : null;
+  switch (service.status) {
+    case 'running': return <span className="pill ok">Running</span>;
+    case 'stopped': return <><span className={`pill ${service.importance === 'required' ? 'error' : service.importance === 'optional' ? 'warn' : ''}`}>Stopped</span>{seen && <small title={formatDate(service.last_seen!)}>{seen}</small>}</>;
+    case 'unknown': return <><span className="pill warn">Not reporting</span><small>Stopped, or not restarted since an update</small></>;
+    default: return <span className="pill">Never started</span>;
+  }
+}
+
 export function SystemPage({ session, onSessionChange }: { session: Session; onSessionChange: (session: Session) => void }) {
   const ready = useResource(readiness, [], 60000);
   const settings = useResource(() => api<SettingsView>('/api/settings'), [], 30000, 'settings');
-  const view = settings.data;
-  const services = view ? view.services : [];
+  const services = useResource(() => api<Service[]>('/api/services'), [], 30000, 'services');
+  const starts = new Map((settings.data?.services || []).map((start) => [start.service, start]));
   const checks = Object.entries(ready.data?.checks || {}).sort(([a, x], [b, y]) => checkOrder[x.status] - checkOrder[y.status] || a.localeCompare(b));
   const failing = checks.filter(([, check]) => check.status === 'error').length;
 
@@ -94,27 +95,30 @@ export function SystemPage({ session, onSessionChange }: { session: Session; onS
         </Panel>
       </section>
 
-      <Panel title="Services" subtitle="Last start recorded by each daemon">
-        <ErrorBanner error={settings.error} />
+      <Panel title="Services" subtitle="Each service reports three times a minute; one that stops reporting shows as stopped after a minute and a half">
+        <ErrorBanner error={services.error || settings.error} />
         <div className="tableScroll">
           <table>
-            <thead><tr><th>Service</th><th>Started</th><th>Process</th><th>Settings</th></tr></thead>
+            <thead><tr><th>Service</th><th>Status</th><th>Started</th><th>Process</th><th>Settings</th></tr></thead>
             <tbody>
-              {!view && !settings.error && <SkeletonRows rows={3} cols={4} />}
-              {services.map((service) => (
-                <tr key={service.service}>
-                  <td><strong>{serviceLabels[service.service] || service.service}</strong><small><code>{service.service}</code></small></td>
-                  <td className="nowrap" title={formatDate(service.started_at)}>{formatRelative(service.started_at)}</td>
-                  <td className="nowrap">pid {service.pid}{service.host ? <span className="muted"> · {service.host}</span> : null}</td>
-                  <td>{service.restart_required
-                    ? <span className="pill warn" title={service.pending_changes.join(', ')}>Restart needed</span>
-                    : <span className="pill ok">Current · rev {service.settings_revision}</span>}</td>
-                </tr>
-              ))}
+              {!services.data && !services.error && <SkeletonRows rows={5} cols={5} />}
+              {(services.data || []).map((service) => {
+                const start = starts.get(service.service);
+                return (
+                  <tr key={service.service}>
+                    <td><strong>{serviceLabels[service.service] || service.service}</strong><small><code>{service.service}</code>{service.importance === 'optional' ? ' · optional' : ''}</small></td>
+                    <td className="nowrap"><ServicePill service={service} /></td>
+                    <td className="nowrap" title={service.started_at ? formatDate(service.started_at) : undefined}>{formatRelative(service.started_at)}</td>
+                    <td className="nowrap">{service.pid && service.status !== 'never_started' ? `pid ${service.pid}` : '—'}{service.host ? <span className="muted"> · {service.host}</span> : null}</td>
+                    <td>{!start ? <span className="muted">—</span> : start.restart_required
+                      ? <span className="pill warn" title={start.pending_changes.join(', ')}>Restart needed</span>
+                      : <span className="pill ok">Current · rev {start.settings_revision}</span>}</td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         </div>
-        {view && !services.length && <Empty>No service has recorded a start yet.</Empty>}
       </Panel>
 
       <Panel title="Operator endpoints">

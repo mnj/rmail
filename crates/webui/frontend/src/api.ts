@@ -205,6 +205,29 @@ export type ServiceState = {
   pending_changes: string[];
 };
 
+/** Whether a daemon runs, from its heartbeat; `required` ones make the server unready when they stop. */
+export type Service = {
+  service: string;
+  status: 'running' | 'stopped' | 'unknown' | 'never_started';
+  importance: 'required' | 'optional' | 'unused';
+  last_seen: number | null;
+  started_at: number | null;
+  pid: number | null;
+  host: string | null;
+};
+/** Services that should be running and are not. */
+export function stoppedServices(services: Service[]): Service[] {
+  return services.filter((service) => service.status === 'stopped' && service.importance !== 'unused');
+}
+export const serviceLabels: Record<string, string> = {
+  smtpd: 'SMTP ingress & submission',
+  imapd: 'IMAP access',
+  outbound: 'Outbound delivery',
+  web: 'Admin console',
+  webmail: 'Webmail',
+  classifier: 'Mail organization',
+};
+
 export type SettingsView = {
       revision: number;
       groups: { id: string; label: string; description: string }[];

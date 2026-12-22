@@ -137,6 +137,7 @@ async fn main() -> Result<()> {
             }
         });
     }
+    rmail_common::heartbeat::spawn(std::path::Path::new(&cfg.global.mail_root), "webmail");
     rmail_common::runtime::wait_for_shutdown_signal().await?;
     webmail_log!("info", "shutdown_requested", { "active_requests": shutdown.active_sessions() });
     shutdown.request();
