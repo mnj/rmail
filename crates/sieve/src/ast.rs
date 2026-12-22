@@ -134,6 +134,11 @@ pub enum Test {
     },
     /// Every one of these mailboxes exists (RFC 5490 section 3.1).
     MailboxExists(Vec<Text>),
+    /// `specialuse_exists` (RFC 8579 section 3), of one mailbox or of any.
+    SpecialUseExists {
+        mailbox: Option<Text>,
+        attributes: Vec<Text>,
+    },
     /// `string` (RFC 5229 section 5).
     String {
         source: Vec<Text>,
@@ -218,6 +223,8 @@ pub enum Cmd {
     Stop,
     FileInto {
         folder: Text,
+        /// Where to file instead when a mailbox has this attribute.
+        special_use: Option<Text>,
         copy: bool,
         flags: Option<Vec<Text>>,
     },

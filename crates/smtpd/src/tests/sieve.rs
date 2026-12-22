@@ -357,3 +357,32 @@ async fn sieve_duplicate_counts_only_delivered_messages() {
         .await;
     assert_eq!(accepted(&responses), 0, "{responses:?}");
 }
+
+#[tokio::test]
+async fn sieve_files_by_special_use() {
+    let server = Server::new().script(
+        ACCOUNT,
+        "require [\"fileinto\", \"special-use\"]; if header :is \"subject\" \"junk\" { fileinto :specialuse \"\\\\Junk\" \"Spam\"; } else { fileinto :specialuse \"\\\\Archive\" \"Old\"; }",
+    );
+    // The account's own junk folder has another name than the script says.
+    let folders = |server: &Server| {
+        rmail_common::imap_state::list_folders(&server.mail_root, "example.test", "user").unwrap()
+    };
+    let named = |server: &Server, attribute: &str| {
+        folders(server)
+            .into_iter()
+            .find(|folder| folder.special_use.as_deref() == Some(attribute))
+            .map(|folder| folder.name)
+    };
+    assert_eq!(named(&server, "\\Junk").as_deref(), Some("Junk"));
+    let archived = named(&server, "\\Archive");
+    let mail = message("a@remote.test", &[ACCOUNT], "Subject: junk\r\n\r\nb")
+        + &message("a@remote.test", &[ACCOUNT], "Subject: x\r\n\r\nb");
+    let (responses, server) = server.session(&mail).await;
+    assert_eq!(accepted(&responses), 2, "{responses:?}");
+    assert_eq!(server.stored(ACCOUNT, "Junk"), 1);
+    assert!(!folders(&server).iter().any(|folder| folder.name == "Spam"));
+    let archive = archived.unwrap_or_else(|| "Old".to_string());
+    assert_eq!(named(&server, "\\Archive"), Some(archive.clone()));
+    assert_eq!(server.stored(ACCOUNT, &archive), 1);
+}

@@ -32,6 +32,7 @@ pub const SUPPORTED_EXTENSIONS: &[&str] = &[
     "reject",
     "ereject",
     "duplicate",
+    "special-use",
     "comparator-i;ascii-casemap",
     "comparator-i;octet",
     "comparator-i;ascii-numeric",
@@ -229,6 +230,7 @@ fn takes_value(tag: &str) -> bool {
             | "header"
             | "uniqueid"
             | "seconds"
+            | "specialuse"
     )
 }
 
@@ -709,6 +711,29 @@ impl Compiler {
                     "mailbox names",
                 )?))
             }
+            "specialuse_exists" => {
+                no_tests()?;
+                self.need("special-use", line)?;
+                if !parsed.tags.is_empty() {
+                    return Err(Error::syntax(line, "`specialuse_exists` takes no tags"));
+                }
+                let (mailbox, attributes) = match parsed.pos.as_slice() {
+                    [attributes] => (None, attributes),
+                    [mailbox, attributes] => {
+                        (Some(self.text(mailbox, line, "mailbox name")?), attributes)
+                    }
+                    _ => {
+                        return Err(Error::syntax(
+                            line,
+                            "`specialuse_exists` needs a list of attributes",
+                        ));
+                    }
+                };
+                Ok(Test::SpecialUseExists {
+                    mailbox,
+                    attributes: self.texts(attributes, line, "attributes")?,
+                })
+            }
             "hasflag" => {
                 no_tests()?;
                 self.need("imap4flags", line)?;
@@ -857,7 +882,7 @@ impl Compiler {
             }
             "fileinto" => {
                 self.need("fileinto", line)?;
-                only_tags(&["copy", "flags", "create"])?;
+                only_tags(&["copy", "flags", "create", "specialuse"])?;
                 if has_tag("copy") {
                     self.need("copy", line)?;
                 }
@@ -867,8 +892,18 @@ impl Compiler {
                     self.need("mailbox", line)?;
                 }
                 positional(1)?;
+                let mut special_use = None;
+                for (tag, value) in &parsed.tags {
+                    if tag == "specialuse"
+                        && let Some(attribute) = value
+                    {
+                        self.need("special-use", line)?;
+                        special_use = Some(self.text(attribute, line, ":specialuse")?);
+                    }
+                }
                 Ok(Cmd::FileInto {
                     folder: self.text(&parsed.pos[0], line, "folder")?,
+                    special_use,
                     copy: has_tag("copy"),
                     flags: self.flags_tag(&parsed, line)?,
                 })

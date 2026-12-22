@@ -19,6 +19,7 @@ fn file(folder: &str) -> Action {
     Action::FileInto {
         folder: folder.into(),
         flags: vec![],
+        special_use: None,
     }
 }
 
@@ -188,14 +189,16 @@ fileinto :flags "\\Seen" "Read";"#);
         vec![
             Action::FileInto {
                 folder: "Work".into(),
-                flags: vec!["\\Flagged".into(), "$work".into()]
+                flags: vec!["\\Flagged".into(), "$work".into()],
+                special_use: None,
             },
             Action::Keep {
                 flags: vec!["\\Flagged".into()]
             },
             Action::FileInto {
                 folder: "Read".into(),
-                flags: vec!["\\Seen".into()]
+                flags: vec!["\\Seen".into()],
+                special_use: None,
             },
         ]
     );
@@ -529,7 +532,8 @@ fn a_folder_gets_one_copy_with_the_last_flags() {
         ),
         vec![Action::FileInto {
             folder: "W".into(),
-            flags: vec!["b".into()]
+            flags: vec!["b".into()],
+            special_use: None,
         }]
     );
 }
@@ -1549,4 +1553,73 @@ fn duplicate_tests_and_what_they_track() {
     assert!(bad("duplicate :contains").contains("unknown tag"));
     assert!(bad("duplicate \"a\"").contains("needs 0"));
     assert!(err("if duplicate { keep; }").contains("\"duplicate\""));
+}
+
+/// An account with a junk folder of another name, and two archives.
+struct Uses;
+
+impl Host for Uses {
+    fn mailboxes_for(&self, special_use: &str) -> Result<Vec<String>, Error> {
+        Ok(match special_use.to_ascii_lowercase().as_str() {
+            "\\junk" => vec!["Reklame".into()],
+            "\\archive" => vec!["2024".into(), "INBOX/Archive".into()],
+            _ => Vec::new(),
+        })
+    }
+}
+
+/// The examples of RFC 8579 sections 4.2 and 6.
+#[test]
+fn special_use_folders() {
+    let run = |command: &str| {
+        run_for(
+            &format!(
+                "require [\"fileinto\", \"special-use\", \"mailbox\", \"variables\"]; {command}"
+            ),
+            &Uses,
+        )
+        .unwrap()
+    };
+    let into = |command: &str| match run(command).as_slice() {
+        [
+            Action::FileInto {
+                folder,
+                special_use,
+                ..
+            },
+        ] => (folder.clone(), special_use.clone()),
+        other => panic!("{other:?}"),
+    };
+    let junk = "fileinto :specialuse \"\\\\Junk\" \"Spam\";";
+    assert_eq!(into(junk), ("Reklame".into(), None));
+    // The folder named is preferred when it is one of them.
+    assert_eq!(
+        into("fileinto :specialuse \"\\\\Archive\" \"INBOX/Archive\";"),
+        ("INBOX/Archive".into(), None)
+    );
+    assert_eq!(
+        into("fileinto :specialuse \"\\\\Archive\" \"Old\";"),
+        ("2024".into(), None)
+    );
+    // Without one the folder named is used, and gets the attribute if new.
+    assert_eq!(
+        into("set \"use\" \"Trash\"; fileinto :specialuse \"\\\\${use}\" :create \"Bin\";"),
+        ("Bin".into(), Some("\\Trash".into()))
+    );
+    // One folder reached by two names gets one copy.
+    assert_eq!(run(&format!("fileinto \"Reklame\"; {junk}")).len(), 1);
+
+    let t = |test: &str| run(&format!("if {test} {{ discard; }}")) == vec![Action::Discard];
+    assert!(t("specialuse_exists \"\\\\Junk\""));
+    assert!(t("specialuse_exists [\"\\\\Junk\", \"\\\\archive\"]"));
+    assert!(!t("specialuse_exists [\"\\\\Junk\", \"\\\\Trash\"]"));
+    assert!(t("specialuse_exists \"Reklame\" \"\\\\Junk\""));
+    assert!(!t("specialuse_exists \"Spam\" \"\\\\Junk\""));
+    assert!(!t(
+        "specialuse_exists \"Reklame\" [\"\\\\Junk\", \"\\\\Archive\"]"
+    ));
+
+    assert!(err("if specialuse_exists \"a\" { keep; }").contains("special-use"));
+    assert!(err("require \"fileinto\"; fileinto :specialuse \"a\" \"b\";").contains("special-use"));
+    assert!(err("require \"special-use\"; if specialuse_exists { keep; }").contains("attributes"));
 }

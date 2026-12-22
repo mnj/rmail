@@ -35,6 +35,9 @@ pub enum Action {
     FileInto {
         folder: String,
         flags: Vec<String>,
+        /// The special-use attribute to give the folder if it has to be
+        /// created.
+        special_use: Option<String>,
     },
     Redirect {
         address: String,
@@ -321,12 +324,31 @@ impl Run<'_, '_> {
                 Cmd::Stop => self.stopped = true,
                 Cmd::FileInto {
                     folder,
+                    special_use,
                     copy,
                     flags,
                 } => {
                     let flags = self.flags_for(flags.as_deref())?;
-                    let folder = self.expand(folder)?;
-                    self.store(Action::FileInto { folder, flags })?;
+                    let mut folder = self.expand(folder)?;
+                    let mut special_use = match special_use {
+                        Some(attribute) => Some(self.expand(attribute)?),
+                        None => None,
+                    };
+                    if let Some(attribute) = &special_use {
+                        let found = self.mailboxes_for(attribute)?;
+                        if !found.is_empty() {
+                            // The named folder first, should it be one of them.
+                            if !found.iter().any(|name| same_mailbox(name, &folder)) {
+                                folder = found[0].clone();
+                            }
+                            special_use = None;
+                        }
+                    }
+                    self.store(Action::FileInto {
+                        folder,
+                        flags,
+                        special_use,
+                    })?;
                     if !copy {
                         self.implicit_keep = false;
                     }
@@ -391,6 +413,12 @@ impl Run<'_, '_> {
             }
         }
         Ok(())
+    }
+
+    fn mailboxes_for(&mut self, special_use: &str) -> Result<Vec<String>, Error> {
+        // A query of the account's database.
+        self.work.spend(1 << 20)?;
+        self.host.mailboxes_for(special_use)
     }
 
     fn vacation(&mut self, command: &VacationCmd) -> Result<Vacation, Error> {
@@ -660,6 +688,26 @@ impl Run<'_, '_> {
                 }
                 true
             }
+            Test::SpecialUseExists {
+                mailbox,
+                attributes,
+            } => {
+                let mailbox = match mailbox {
+                    Some(mailbox) => Some(self.expand(mailbox)?),
+                    None => None,
+                };
+                for attribute in &self.expand_all(attributes)? {
+                    let found = self.mailboxes_for(attribute)?;
+                    let exists = match &mailbox {
+                        Some(mailbox) => found.iter().any(|name| same_mailbox(name, mailbox)),
+                        None => !found.is_empty(),
+                    };
+                    if !exists {
+                        return Ok(false);
+                    }
+                }
+                true
+            }
             Test::String { source, keys, m } => {
                 let source = self.expand_all(source)?;
                 if let MatchKind::Count(rel) = m.kind {
@@ -689,6 +737,10 @@ impl Run<'_, '_> {
             }
         })
     }
+}
+
+fn same_mailbox(name: &str, other: &str) -> bool {
+    name == other || (name == "INBOX" && other.eq_ignore_ascii_case("INBOX"))
 }
 
 /// Between the user and the detail in a local part (RFC 5233 section 4

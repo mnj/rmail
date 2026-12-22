@@ -764,7 +764,11 @@ impl Session {
                     stored |= local;
                     kept |= local;
                 }
-                Action::FileInto { folder, flags } => {
+                Action::FileInto {
+                    folder,
+                    flags,
+                    special_use,
+                } => {
                     let mut target = folder.clone();
                     let mut result = self
                         .sieve_file_into(
@@ -773,6 +777,7 @@ impl Session {
                             local,
                             quota_bytes,
                             &folder,
+                            special_use.as_deref(),
                             filed,
                             flags.clone(),
                         )
@@ -937,6 +942,7 @@ impl Session {
         local: &str,
         quota_bytes: Option<u64>,
         folder: &str,
+        special_use: Option<&str>,
         data: &Bytes,
         flags: Vec<String>,
     ) -> Result<Option<u64>> {
@@ -946,7 +952,11 @@ impl Session {
             local.to_string(),
             folder.to_string(),
         );
-        store_blocking(move || filter::ensure_folder(&root, &domain_name, &user, &name)).await?;
+        let special_use = special_use.map(str::to_string);
+        store_blocking(move || {
+            filter::ensure_folder(&root, &domain_name, &user, &name, special_use.as_deref())
+        })
+        .await?;
         self.sieve_store(mail_root, domain, local, quota_bytes, folder, data, flags)
             .await
     }

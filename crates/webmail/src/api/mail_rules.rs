@@ -742,6 +742,7 @@ mod tests {
             actions.contains(&rmail_sieve::Action::FileInto {
                 folder: "News".into(),
                 flags: vec!["\\Seen".into()],
+                special_use: None,
             }),
             "{actions:?}"
         );

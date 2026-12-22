@@ -15,8 +15,14 @@ const MAX_FOLDER_NAME_BYTES: usize = 255;
 
 /// Create the folder `fileinto` names when it is missing. An error files the
 /// message in the inbox.
-pub(super) fn ensure_folder(root: &Path, domain: &str, local: &str, name: &str) -> Result<()> {
-    ensure_folder_within(MAX_FOLDERS, root, domain, local, name)
+pub(super) fn ensure_folder(
+    root: &Path,
+    domain: &str,
+    local: &str,
+    name: &str,
+    special_use: Option<&str>,
+) -> Result<()> {
+    ensure_folder_within(MAX_FOLDERS, root, domain, local, name, special_use)
 }
 
 fn ensure_folder_within(
@@ -25,6 +31,7 @@ fn ensure_folder_within(
     domain: &str,
     local: &str,
     name: &str,
+    special_use: Option<&str>,
 ) -> Result<()> {
     if imap_state::folder_exists(root, domain, local, name)? {
         return Ok(());
@@ -35,7 +42,13 @@ fn ensure_folder_within(
     if imap_state::list_folders(root, domain, local)?.len() >= max_folders {
         anyhow::bail!("the account has {max_folders} folders or more");
     }
-    imap_state::create_folder(root, domain, local, name)
+    // An attribute no folder can be given is left out (RFC 8579 section 4).
+    let special_use = special_use.filter(|attribute| {
+        imap_state::CREATABLE_SPECIAL_USES
+            .iter()
+            .any(|known| known.eq_ignore_ascii_case(attribute))
+    });
+    imap_state::create_folder_with_special_use(root, domain, local, name, special_use)
 }
 
 /// Remember the message IDs a script asked about, once its actions are done.
@@ -86,6 +99,21 @@ impl Host for Filter {
             .map_err(host_error)
     }
 
+    fn mailboxes_for(&self, special_use: &str) -> Result<Vec<String>, Error> {
+        let folders = imap_state::list_folders(&self.mail_root, &self.domain, &self.local)
+            .map_err(host_error)?;
+        Ok(folders
+            .into_iter()
+            .filter(|folder| {
+                folder
+                    .special_use
+                    .as_deref()
+                    .is_some_and(|attribute| attribute.eq_ignore_ascii_case(special_use))
+            })
+            .map(|folder| folder.name)
+            .collect())
+    }
+
     fn seen_before(&self, handle: &str, id: &str) -> Result<bool, Error> {
         sieve_duplicates::seen(Path::new(&self.db), &self.rcpt, handle, id).map_err(host_error)
     }
@@ -101,8 +129,9 @@ mod tests {
         let has = imap_state::list_folders(td.path(), "example.test", "user")
             .unwrap()
             .len();
-        let ensure =
-            |name: &str| ensure_folder_within(has + 2, td.path(), "example.test", "user", name);
+        let ensure = |name: &str| {
+            ensure_folder_within(has + 2, td.path(), "example.test", "user", name, None)
+        };
         ensure("One").unwrap();
         ensure("Two").unwrap();
         assert!(ensure("Three").is_err());

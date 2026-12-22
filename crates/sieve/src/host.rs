@@ -19,6 +19,12 @@ pub trait Host {
         Ok(false)
     }
 
+    /// The account's mailboxes with this special-use attribute, such as
+    /// `\Junk` (RFC 8579), in an order that stays the same.
+    fn mailboxes_for(&self, _special_use: &str) -> Result<Vec<String>, Error> {
+        Ok(Vec::new())
+    }
+
     /// Whether an earlier message had this ID (RFC 7352). The IDs of this one
     /// are in the outcome, to be remembered once it is delivered.
     fn seen_before(&self, _handle: &str, _id: &str) -> Result<bool, Error> {
