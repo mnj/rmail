@@ -111,11 +111,14 @@ export function QueuePanel() {
     return () => window.clearTimeout(id);
   }, [draft, filter]);
 
-  // An action may have emptied the last page.
-  const emptied = cursors.length > 0 && page !== null && page.entries.length === 0 && !page.next;
+  // Go back a page when an action or a refresh emptied the last one. One that
+  // was empty from the start is where a search ended, and says so.
+  const filled = useRef('');
   useEffect(() => {
-    if (emptied) setCursors((current) => current.slice(0, -1));
-  }, [emptied]);
+    if (!page || cursors.length === 0) return;
+    if (page.entries.length > 0) filled.current = url;
+    else if (!page.next && filled.current === url) setCursors((current) => current.slice(0, -1));
+  }, [page, url, cursors.length]);
 
   function type(next: Filter) {
     view.current += 1;
@@ -285,7 +288,7 @@ export function QueuePanel() {
           </tbody>
         </table>
       </div>
-      {page && entries.length === 0 && <Empty>{page.next ? 'Nothing on this page matches. Older messages have not been searched yet.' : filtered ? 'No messages match the filter.' : 'No messages here.'}</Empty>}
+      {page && entries.length === 0 && <Empty>{page.next ? 'Nothing on this page matches. Older messages have not been searched yet.' : cursors.length > 0 ? `No older messages ${filtered ? 'match the filter' : 'here'}.` : filtered ? 'No messages match the filter.' : 'No messages here.'}</Empty>}
       {more && (
         <div className="pager">
           <span className="muted">Page {cursors.length + 1}{page && !filtered ? ` of ${numberFmt.format(Math.max(cursors.length + 1, Math.ceil(page.total / 50)))}` : ''}</span>

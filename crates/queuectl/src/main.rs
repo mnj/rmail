@@ -445,12 +445,12 @@ fn resolve(root: &Path, target: &Target) -> Result<(Spool, Selection)> {
         anyhow::bail!("say which messages: --name, --pattern, --sender, --recipient or --domain");
     }
     let spool = spool.context("add --spool queue, --spool failed or --spool sent")?;
-    let mut selection = spool::select_all(root, spool, &filter)?;
-    if let Some(pattern) = &target.pattern {
-        selection
-            .names
-            .retain(|name| matches_pattern(name, pattern));
-    }
+    let selection = spool::select_all(root, spool, &filter, |name| {
+        target
+            .pattern
+            .as_deref()
+            .is_none_or(|pattern| matches_pattern(name, pattern))
+    })?;
     Ok((spool, selection))
 }
 
@@ -643,7 +643,8 @@ mod tests {
             serde_json::to_vec(&control).unwrap(),
         )
         .unwrap();
-        let page = spool::list(td.path(), Spool::Failed, &Filter::default(), None, 1, None).unwrap();
+        let page =
+            spool::list(td.path(), Spool::Failed, &Filter::default(), None, 1, None).unwrap();
         let shown = describe(&page.entries[0]);
         assert!(shown.last().unwrap().contains("550  ]0;owned  2J  no"));
         assert!(!shown.concat().contains(char::is_control));

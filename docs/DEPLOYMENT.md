@@ -801,7 +801,7 @@ rmail_queuectl delete --spool queue --pattern '1712*'
   in bulk.
 - Deleting removes the message and its control record for good. Nobody is notified, not even the sender
   of a message that was still queued.
-- A failed message whose sender set a deadline for its delivery (DELIVERBY with `R`) that has passed is
+- A failed or sent message whose sender set a deadline for delivery (DELIVERBY `R`) that has passed is
   not requeued: it would only fail again and send a second report.
 - `rmail_queuectl` exits with a non-zero status when a chosen message could not be changed or opened,
   when a named one had moved on, or when nothing was changed. No match for a filter is not an error.

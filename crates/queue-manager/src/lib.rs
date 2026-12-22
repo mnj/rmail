@@ -963,6 +963,35 @@ mod tests {
     }
 
     #[test]
+    fn mail_and_bounces_can_be_queued_while_a_worker_starts() {
+        use rmail_common::outbound::{QueueOptions, queue_bounce, queue_outbound};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let td = tempdir().unwrap();
+        let maildrop = td.path().join("outbound/maildrop");
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    recover_abandoned_inflight(&maildrop).unwrap();
+                }
+            });
+            let text = b"From: postmaster@example.test\r\n\r\nbody\r\n";
+            let queued = (0..100).try_for_each(|_| {
+                queue_outbound(td.path(), "a@far.test", text, Some("b@example.test"))?;
+                queue_bounce(td.path(), "b@far.test", text, QueueOptions::default())?;
+                anyhow::Ok(())
+            });
+            done.store(true, Ordering::Relaxed);
+            worker.join().unwrap();
+            queued.unwrap();
+        });
+        let entries = list_queue_entries(&maildrop).unwrap();
+        assert_eq!(entries.len(), 200);
+        assert!(entries.iter().all(|entry| entry.json_path.is_some()));
+        assert_eq!(fs::read_dir(maildrop.join("tmp")).unwrap().count(), 0);
+    }
+
+    #[test]
     fn claim_limit_allows_parallel_destinations() -> Result<()> {
         let td = tempdir()?;
         let maildrop = td.path().join("outbound/maildrop");

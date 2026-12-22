@@ -433,18 +433,26 @@ pub fn select(
         before,
         SCAN_MESSAGES,
         SCAN_TIME,
+        |_| true,
     )
 }
 
 /// [`select`] through the whole spool, however large it is and however long
-/// that takes, for the command line.
-pub fn select_all(mail_root: &Path, spool: Spool, filter: &Filter) -> Result<Selection> {
+/// that takes, for the command line. Messages whose name is not `wanted` are
+/// left out without being opened.
+pub fn select_all(
+    mail_root: &Path,
+    spool: Spool,
+    filter: &Filter,
+    wanted: impl Fn(&str) -> bool,
+) -> Result<Selection> {
     scan(
         &spool.dir(mail_root),
         filter,
         None,
         usize::MAX,
         Duration::MAX,
+        wanted,
     )
 }
 
@@ -454,22 +462,24 @@ fn scan(
     before: Option<&str>,
     messages: usize,
     time: Duration,
+    wanted: impl Fn(&str) -> bool,
 ) -> Result<Selection> {
-    let newest = newest(dir, before, messages)?;
+    let mut newest = newest(dir, before, messages)?;
+    let mut selection = Selection {
+        next: newest.names.last().filter(|_| newest.more).cloned(),
+        ..Selection::default()
+    };
+    newest.names.retain(|name| wanted(name));
     if filter.is_empty() {
-        return Ok(Selection {
-            next: newest.names.last().filter(|_| newest.more).cloned(),
-            names: newest.names,
-            unreadable: 0,
-        });
+        selection.names = newest.names;
+        return Ok(selection);
     }
     let started = Instant::now();
-    let mut selection = Selection::default();
     let mut names = newest.names.into_iter();
     while let Some(name) = names.next() {
-        // After at least one message, so that every request gets further.
-        let stop = started.elapsed() > time || names.len() == 0;
-        if stop && (newest.more || names.len() > 0) {
+        // Asked after at least one message, so that every request gets further.
+        let out_of_time = started.elapsed() > time && names.len() > 0;
+        if out_of_time {
             selection.next = Some(name.clone());
         }
         match read_start(&dir.join(&name), HEAD_BYTES) {
@@ -479,7 +489,7 @@ fn scan(
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(_) => selection.unreadable += 1,
         }
-        if stop {
+        if out_of_time {
             break;
         }
     }
@@ -1002,7 +1012,7 @@ mod tests {
             let mut before = None;
             let mut requests = 0;
             loop {
-                let part = scan(&dir, filter, before.as_deref(), 2, time).unwrap();
+                let part = scan(&dir, filter, before.as_deref(), 2, time, |_| true).unwrap();
                 found.extend(part.names);
                 requests += 1;
                 assert!(requests <= 8, "no progress past {before:?}");
@@ -1013,7 +1023,7 @@ mod tests {
             }
             assert_eq!(found, expected);
             assert!(requests > 1);
-            let all = select_all(td.path(), Spool::Failed, filter).unwrap();
+            let all = select_all(td.path(), Spool::Failed, filter, |_| true).unwrap();
             assert_eq!((all.names, all.next), (names(&expected), None));
         }
     }
@@ -1030,9 +1040,14 @@ mod tests {
             return; // root reads everything
         }
         let filter = Filter::new("", "", "d.test");
-        let selection = select_all(td.path(), Spool::Failed, &filter).unwrap();
+        let selection = select_all(td.path(), Spool::Failed, &filter, |_| true).unwrap();
         assert_eq!(selection.names, ["2.eml"]);
         assert_eq!(selection.unreadable, 1);
+        // One that was not asked for does not matter.
+        let selection = select_all(td.path(), Spool::Failed, &filter, |name| name != "1.eml");
+        let selection = selection.unwrap();
+        assert_eq!(selection.names, ["2.eml"]);
+        assert_eq!(selection.unreadable, 0);
     }
 
     #[test]
@@ -1069,7 +1084,7 @@ mod tests {
         );
         // It stays as it was.
         let kept = read_control(&Spool::Failed.dir(td.path()).join("1.eml")).unwrap();
-        assert_eq!((kept.attempts, kept.created_at), (3, 1_700_000_000));
+        assert_eq!((kept.attempts, kept.requeued_at), (3, None));
     }
 
     #[test]
@@ -1107,6 +1122,33 @@ mod tests {
         apply(td.path(), Spool::Queue, &names(&["1.eml"]), Action::Delete).unwrap();
         assert!(!Spool::Queue.dir(td.path()).join("1.eml").exists());
         assert!(!failed.join("1.eml").exists());
+    }
+
+    #[test]
+    fn bulk_actions_and_the_sent_cleanup_share_the_spool() {
+        let td = tempfile::tempdir().unwrap();
+        let all = (100..200).map(|n| format!("{n}.eml")).collect::<Vec<_>>();
+        for name in &all {
+            put(td.path(), Spool::Sent, name, "a@b.test", "c@d.test");
+        }
+        let maildrop = maildrop(td.path());
+        fs::create_dir_all(&maildrop).unwrap();
+        let start = std::sync::Barrier::new(2);
+        let (removed, outcome) = std::thread::scope(|scope| {
+            let cleanup = scope.spawn(|| {
+                start.wait();
+                crate::remove_old_sent(&maildrop, 0).unwrap()
+            });
+            start.wait();
+            let outcome = apply(td.path(), Spool::Sent, &all, Action::Delete).unwrap();
+            (cleanup.join().unwrap(), outcome)
+        });
+        // Each message was deleted by one of them, and the other took it for gone.
+        assert_eq!(removed + outcome.affected, 100);
+        assert_eq!(outcome.skipped.len(), removed);
+        assert!(outcome.skipped.iter().all(|skipped| !skipped.failed));
+        let left = fs::read_dir(Spool::Sent.dir(td.path())).unwrap().count();
+        assert_eq!(left, 0, "no control record is left behind either");
     }
 
     #[test]
