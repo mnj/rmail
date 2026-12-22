@@ -57,8 +57,7 @@ fn run_plain(feed: &mut EventFeed, dns: &ReverseDns, mut state: WatchState) -> R
                     .map(|code| format!(" [{code}]"))
                     .unwrap_or_default()
             );
-            // Details and host names come from the other side. The full-screen
-            // view needs no care: its widgets drop control characters.
+            // Details and host names come from the other side.
             println!("{}", printable(&line));
         }
     }
@@ -91,6 +90,12 @@ fn run_tui(
             }
         }
     }
+}
+
+/// Text of an event, some of which the other side wrote. The widgets drop
+/// control characters, but not those that reorder the text around them.
+fn cell(text: &str) -> Cell<'static> {
+    Cell::from(printable(text))
 }
 
 fn draw(frame: &mut Frame<'_>, state: &mut WatchState) {
@@ -143,13 +148,13 @@ fn draw(frame: &mut Frame<'_>, state: &mut WatchState) {
     let rows = active.into_iter().map(|item| {
         Row::new(vec![
             Cell::from(display_time(item.timestamp_ms)),
-            Cell::from(item.direction.clone()),
-            Cell::from(display_endpoint(
+            cell(&item.direction),
+            cell(&display_endpoint(
                 item.peer_addr.as_deref(),
                 &state.hostnames,
             )),
-            Cell::from(item.phase.clone()),
-            Cell::from(item.message_id.clone().unwrap_or_default()),
+            cell(&item.phase),
+            cell(item.message_id.as_deref().unwrap_or_default()),
             Cell::from(format!(
                 "{} / {}",
                 human_bytes(item.bytes_in),
@@ -190,15 +195,15 @@ fn draw(frame: &mut Frame<'_>, state: &mut WatchState) {
     let rows = state.events.iter().skip(start).take(visible).map(|item| {
         Row::new(vec![
             Cell::from(display_time(item.timestamp_ms)),
-            Cell::from(item.service.clone()),
-            Cell::from(item.kind.clone()),
-            Cell::from(item.phase.clone()),
+            cell(&item.service),
+            cell(&item.kind),
+            cell(&item.phase),
             Cell::from(
                 item.smtp_code
                     .map(|code| code.to_string())
                     .unwrap_or_default(),
             ),
-            Cell::from(item.detail.clone().unwrap_or_default()),
+            cell(item.detail.as_deref().unwrap_or_default()),
         ])
     });
     let mut table_state =

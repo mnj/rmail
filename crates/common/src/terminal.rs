@@ -12,7 +12,7 @@ const MAX_SECRET_BYTES: usize = 4096;
 /// show the text around it in another order, rather than as text.
 fn steers_terminal(c: char) -> bool {
     c.is_control()
-        || matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
 /// `text` on one line, safe to print whoever wrote it. The replies of remote
@@ -22,6 +22,11 @@ pub fn printable(text: &str) -> String {
     text.chars()
         .map(|c| if steers_terminal(c) { ' ' } else { c })
         .collect()
+}
+
+/// [`printable`] for text of several lines, such as an error report.
+pub fn printable_lines(text: &str) -> String {
+    text.lines().map(printable).collect::<Vec<_>>().join("\n")
 }
 
 /// Serialized JSON, safe to print. The serializer escapes only the ASCII
@@ -42,23 +47,14 @@ pub fn printable_json(json: &str) -> String {
 /// Ask for a new password: twice and without showing it on a terminal,
 /// otherwise as one line from standard input.
 pub fn read_new_password(prompt: &str) -> Result<String> {
-    read_secret(prompt, true)
-}
-
-/// Ask for a password that something else will check, so once is enough.
-pub fn read_password(prompt: &str) -> Result<String> {
-    read_secret(prompt, false)
-}
-
-fn read_secret(prompt: &str, twice: bool) -> Result<String> {
     let stdin = std::io::stdin();
     #[cfg(unix)]
     if stdin.is_terminal() {
         use std::os::fd::AsFd;
         let terminal = std::fs::File::from(stdin.as_fd().try_clone_to_owned()?);
-        return hidden::ask(&terminal, &mut std::io::stderr(), prompt, twice);
+        return hidden::ask(&terminal, &mut std::io::stderr(), prompt);
     }
-    let _ = (prompt, twice, stdin.is_terminal());
+    let _ = (prompt, stdin.is_terminal());
     Ok(read_line(&mut stdin.lock(), None)?.unwrap_or_default())
 }
 
@@ -108,17 +104,47 @@ mod hidden {
     use super::*;
     use std::fs::File;
     use std::io::BufReader;
+    use std::mem::MaybeUninit;
     use std::os::fd::AsRawFd;
+    use std::sync::atomic::{AtomicPtr, Ordering};
+    use std::sync::{Mutex, MutexGuard, PoisonError};
 
-    /// Echo turned off, until this is dropped.
+    /// What would end the process at the prompt.
+    const FATAL: [libc::c_int; 4] = [libc::SIGHUP, libc::SIGINT, libc::SIGQUIT, libc::SIGTERM];
+
+    /// The terminal to restore when a signal arrives; null outside a prompt.
+    /// What it points to is never freed, as a handler may still be reading it.
+    static PROMPTING: AtomicPtr<(libc::c_int, libc::termios)> =
+        AtomicPtr::new(std::ptr::null_mut());
+    /// Signal handlers belong to the whole process: one prompt at a time.
+    static ONE_PROMPT: Mutex<()> = Mutex::new(());
+
+    /// Restore the terminal, then let the signal do what it would have done.
+    extern "C" fn restore_and_end(signal: libc::c_int) {
+        let prompting = PROMPTING.load(Ordering::Acquire);
+        // SAFETY: only async-signal-safe calls, on data that is written
+        // before the pointer to it is published. SA_RESETHAND has put the
+        // default action back, which the raised signal gets on return.
+        unsafe {
+            if let Some((terminal, before)) = prompting.as_ref() {
+                libc::tcsetattr(*terminal, libc::TCSANOW, before);
+            }
+            libc::raise(signal);
+        }
+    }
+
+    /// Echo turned off, until this is dropped or a signal ends the process.
     struct EchoOff<'a> {
         terminal: &'a File,
         before: libc::termios,
         cancel: u8,
+        handlers: Vec<(libc::c_int, libc::sigaction)>,
+        _one_prompt: MutexGuard<'static, ()>,
     }
 
     impl<'a> EchoOff<'a> {
         fn new(terminal: &'a File) -> Result<Self> {
+            let one_prompt = ONE_PROMPT.lock().unwrap_or_else(PoisonError::into_inner);
             // SAFETY: termios is plain data, filled in by tcgetattr before
             // it is used; the descriptor is open for as long as `terminal`.
             let mut settings: libc::termios = unsafe { std::mem::zeroed() };
@@ -133,15 +159,46 @@ mod hidden {
             let cancel = settings.c_cc[libc::VINTR];
             settings.c_lflag &= !libc::ISIG;
             settings.c_cc[libc::VEOL] = cancel;
+            let mut echo = Self {
+                terminal,
+                before,
+                cancel,
+                handlers: Vec::new(),
+                _one_prompt: one_prompt,
+            };
+            echo.catch_signals();
             // SAFETY: as above.
             if unsafe { libc::tcsetattr(terminal.as_raw_fd(), libc::TCSAFLUSH, &settings) } != 0 {
                 return Err(std::io::Error::last_os_error()).context("turning off terminal echo");
             }
-            Ok(Self {
-                terminal,
-                before,
-                cancel,
-            })
+            Ok(echo)
+        }
+
+        fn catch_signals(&mut self) {
+            let prompting = Box::new((self.terminal.as_raw_fd(), self.before));
+            PROMPTING.store(Box::into_raw(prompting), Ordering::Release);
+            for signal in FATAL {
+                // SAFETY: both structures are plain data; the handler is
+                // async-signal-safe.
+                unsafe {
+                    let mut action: libc::sigaction = std::mem::zeroed();
+                    action.sa_sigaction =
+                        restore_and_end as extern "C" fn(libc::c_int) as libc::sighandler_t;
+                    action.sa_flags = libc::SA_RESETHAND;
+                    libc::sigemptyset(&mut action.sa_mask);
+                    let mut old = MaybeUninit::<libc::sigaction>::uninit();
+                    if libc::sigaction(signal, std::ptr::null(), old.as_mut_ptr()) != 0 {
+                        continue;
+                    }
+                    let old = old.assume_init();
+                    // Whoever has it ignored, such as nohup, wants that.
+                    if old.sa_sigaction != libc::SIG_IGN
+                        && libc::sigaction(signal, &action, std::ptr::null_mut()) == 0
+                    {
+                        self.handlers.push((signal, old));
+                    }
+                }
+            }
         }
     }
 
@@ -150,22 +207,25 @@ mod hidden {
             // SAFETY: as in `new`.
             unsafe {
                 libc::tcsetattr(self.terminal.as_raw_fd(), libc::TCSAFLUSH, &self.before);
+                for (signal, old) in &self.handlers {
+                    libc::sigaction(*signal, old, std::ptr::null_mut());
+                }
             }
+            PROMPTING.store(std::ptr::null_mut(), Ordering::Release);
         }
     }
 
-    pub(super) fn ask(
-        terminal: &File,
-        prompts: &mut impl Write,
-        prompt: &str,
-        twice: bool,
-    ) -> Result<String> {
+    pub(super) fn ask(terminal: &File, prompts: &mut impl Write, prompt: &str) -> Result<String> {
         let echo = EchoOff::new(terminal)?;
         let mut input = BufReader::new(terminal);
         let mut line = |prompt: &str| -> Result<String> {
             write!(prompts, "{prompt}: ")?;
             prompts.flush()?;
             match read_line(&mut input, Some(echo.cancel)) {
+                // Ctrl-Z or an arrow key, typed without seeing what it did.
+                Ok(Some(line)) if line.contains(char::is_control) => {
+                    bail!("the password holds a control character; nothing was changed")
+                }
                 Ok(Some(line)) => Ok(line),
                 // Neither Ctrl-C nor Ctrl-D moved to a new line.
                 Ok(None) => {
@@ -179,7 +239,7 @@ mod hidden {
             }
         };
         let password = line(prompt)?;
-        if twice && !password.is_empty() && line("The same again")? != password {
+        if !password.is_empty() && line("The same again")? != password {
             bail!("the two passwords are not the same; nothing was changed");
         }
         Ok(password)
@@ -200,9 +260,8 @@ mod hidden {
             settings.c_lflag & libc::ECHO != 0 && settings.c_lflag & libc::ISIG != 0
         }
 
-        /// Type each answer when its prompt appears. Returns the result and
-        /// everything the terminal showed.
-        fn session(answers: &[&'static str], twice: bool) -> (Result<String>, String) {
+        /// The two ends: what a person holds, and what the program sees.
+        fn pseudo_terminal() -> (File, File) {
             let (mut master, mut slave) = (0, 0);
             assert_eq!(
                 unsafe {
@@ -216,8 +275,13 @@ mod hidden {
                 },
                 0
             );
-            let (mut master, terminal) =
-                unsafe { (File::from_raw_fd(master), File::from_raw_fd(slave)) };
+            unsafe { (File::from_raw_fd(master), File::from_raw_fd(slave)) }
+        }
+
+        /// Type each answer when its prompt appears. Returns the result and
+        /// everything the terminal showed.
+        fn session(answers: &[&'static str]) -> (Result<String>, String) {
+            let (mut master, terminal) = pseudo_terminal();
             assert!(echoes(&terminal));
             let answers = answers.to_vec();
             let typist = std::thread::spawn(move || {
@@ -235,7 +299,7 @@ mod hidden {
                 }
                 String::from_utf8(shown).unwrap()
             });
-            let result = ask(&terminal, &mut &terminal, "Password", twice);
+            let result = ask(&terminal, &mut &terminal, "Password");
             assert!(echoes(&terminal), "the echo is back on");
             drop(terminal);
             (result, typist.join().unwrap())
@@ -243,25 +307,62 @@ mod hidden {
 
         #[test]
         fn a_password_is_asked_twice_and_never_shown() {
-            let (password, shown) = session(&["s3crét\n", "s3crét\n"], true);
+            let (password, shown) = session(&["s3crét\n", "s3crét\n"]);
             assert_eq!(password.unwrap(), "s3crét");
             assert!(!shown.contains("s3cr"), "{shown:?}");
             assert_eq!(shown.matches(": ").count(), 2);
-
-            let (password, shown) = session(&["s3cret\n"], false);
-            assert_eq!(password.unwrap(), "s3cret");
-            assert!(!shown.contains("s3cret"), "{shown:?}");
         }
 
         #[test]
         fn a_mistyped_or_cancelled_password_is_an_error() {
-            let (result, shown) = session(&["s3cret\n", "s3cert\n"], true);
+            let (result, shown) = session(&["s3cret\n", "s3cert\n"]);
             assert!(result.unwrap_err().to_string().contains("not the same"));
             assert!(!shown.contains("s3c"), "{shown:?}");
             for keys in ["s3cr\u{3}", "\u{3}", "\u{4}"] {
-                let (result, shown) = session(&[keys], true);
+                let (result, shown) = session(&[keys]);
                 assert_eq!(result.unwrap_err().to_string(), "cancelled", "{keys:?}");
                 assert!(!shown.contains("s3c"), "{shown:?}");
+            }
+            // Ctrl-Z does not suspend here, and must not end up in it.
+            let (result, _) = session(&["s3cret\u{1a}\n"]);
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("control character")
+            );
+        }
+
+        const CHILD: &str = "RMAIL_TEST_PROMPT_CHILD";
+
+        /// Not a test by itself: the process the next one ends.
+        #[test]
+        fn prompt_child() {
+            if std::env::var_os(CHILD).is_some() {
+                let _ = read_new_password("Password");
+            }
+        }
+
+        #[test]
+        fn a_signal_at_the_prompt_restores_the_terminal() {
+            use std::os::unix::process::ExitStatusExt;
+            for signal in [libc::SIGTERM, libc::SIGHUP] {
+                let (_master, terminal) = pseudo_terminal();
+                let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "terminal::hidden::tests::prompt_child"])
+                    .env(CHILD, "1")
+                    .stdin(terminal.try_clone().unwrap())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .unwrap();
+                while echoes(&terminal) {
+                    assert!(child.try_wait().unwrap().is_none(), "never asked");
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                assert_eq!(unsafe { libc::kill(child.id() as i32, signal) }, 0);
+                assert_eq!(child.wait().unwrap().signal(), Some(signal));
+                assert!(echoes(&terminal), "the echo is back on after {signal}");
             }
         }
     }
@@ -274,10 +375,10 @@ mod tests {
     #[test]
     fn remote_text_cannot_steer_the_terminal() {
         // Clear the screen, set the clipboard, a C1 introducer, reversed text.
-        let hostile = "550 \u{1b}[2J\u{1b}]52;c;eA==\u{7}\u{9b}31m\u{202e}no\r\nüser";
+        let hostile = "550 \u{1b}[2J\u{1b}]52;c;eA==\u{7}\u{9b}31m\u{202e}no\u{61c}\r\nüser";
         let shown = printable(hostile);
         assert!(!shown.chars().any(steers_terminal), "{shown:?}");
-        assert!(shown.starts_with("550  [2J") && shown.ends_with("no  üser"));
+        assert!(shown.starts_with("550  [2J") && shown.ends_with("no   üser"));
 
         let json = serde_json::to_string_pretty(&serde_json::json!({ "error": hostile })).unwrap();
         let shown = printable_json(&json);

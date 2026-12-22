@@ -75,6 +75,7 @@ async fn check(response: reqwest::Response, what: &str) -> Result<reqwest::Respo
     let status = response.status();
     let body = response.text().await.unwrap_or_default();
     let detail: String = body.chars().take(400).collect();
+    let detail = crate::terminal::printable(&detail);
     bail!("{what} failed: HTTP {status} {detail}");
 }
 

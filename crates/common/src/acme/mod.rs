@@ -366,7 +366,8 @@ impl Progress {
         let message = message.into();
         acme_log!("info", "acme_progress", { "message": message });
         if self.echo {
-            println!("{message}");
+            // It may quote the certificate authority.
+            println!("{}", crate::terminal::printable(&message));
         }
         self.record.log.push(LogLine { at: now(), message });
         if self.record.log.len() > MAX_LOG_LINES {

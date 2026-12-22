@@ -565,8 +565,21 @@ fn offsite_target(
 }
 
 #[tokio::main]
-async fn main() -> Result<()> {
-    let cli = Cli::parse();
+async fn main() -> std::process::ExitCode {
+    match run(Cli::parse()).await {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            // It may quote a server that refused something.
+            eprintln!(
+                "Error: {}",
+                terminal::printable_lines(&format!("{error:?}"))
+            );
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Commands::Hash { password } => {
             let mut rng = OsRng;
@@ -1548,9 +1561,12 @@ fn run_transport(action: TransportAction, db_path: &std::path::Path) -> Result<(
                 _ => (relay.clone(), if implicit_tls { 465 } else { 25 }),
             };
             let password = match (&user, password) {
-                (Some(_), None) => Some(terminal::read_password("Relay password")?),
+                (Some(_), None) => Some(terminal::read_new_password("Relay password")?),
                 (_, password) => password,
             };
+            if password.as_deref() == Some("") {
+                anyhow::bail!("the relay password is empty; nothing was changed");
+            }
             let route = transport::set_route(
                 db_path,
                 &domain,
@@ -1785,7 +1801,9 @@ async fn run_acme(action: AcmeAction, cfg: &Config) -> Result<()> {
                     if run.dry_run { ", test" } else { "" },
                     match run.ok {
                         Some(true) => "succeeded".to_string(),
-                        Some(false) => format!("failed: {}", run.error.unwrap_or_default()),
+                        Some(false) => {
+                            format!("failed: {}", printable(&run.error.unwrap_or_default()))
+                        }
                         None => "in progress".to_string(),
                     },
                     acme::format_time(run.started_at)
