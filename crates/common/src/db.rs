@@ -23,6 +23,8 @@ pub struct Mailbox {
     pub quota_bytes: Option<u64>,
     /// The TOTP secret while two-factor sign-in is on (`two_factor`).
     pub two_factor: Option<String>,
+    /// How often access to the address was taken away (`two_factor`).
+    pub(crate) revocations: i64,
 }
 
 impl Mailbox {
@@ -34,6 +36,18 @@ impl Mailbox {
             Some(secret) => format!("{hash}\0{secret}"),
             None => hash.clone(),
         })
+    }
+
+    /// A digest of what a signed-in connection depends on. It changes when
+    /// the password or two-factor sign-in changes, an app password is
+    /// removed, or the account is removed and made again; not when an app
+    /// password is added.
+    pub fn access_stamp(&self) -> String {
+        crate::two_factor::digest(&format!(
+            "{}|{}",
+            self.revocations,
+            self.session_credential().unwrap_or_default()
+        ))
     }
 }
 
@@ -394,7 +408,8 @@ pub struct StoredPassword {
 
 /// Create a mailbox, unless the address already has one: then nothing is
 /// changed and the result is `false`. One statement, so two admins creating
-/// the same address cannot both succeed.
+/// the same address cannot both succeed. Refused while the removal of an
+/// earlier mailbox of that address is not finished.
 pub fn create_mailbox<P: AsRef<Path>>(
     path: P,
     address: &str,
@@ -404,8 +419,10 @@ pub fn create_mailbox<P: AsRef<Path>>(
 ) -> Result<bool> {
     let address = crate::domain::canonicalize_mailbox_address(address)?;
     let quota_bytes = quota_bytes.map(i64::try_from).transpose()?;
-    let conn = Connection::open(path)?;
-    let created = conn.execute(
+    let mut conn = Connection::open(path)?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    crate::accounts::refuse_unfinished(&tx, &address)?;
+    let created = tx.execute(
         "INSERT INTO mailboxes (address, password_hash, maildir, created_at, scram, quota_bytes)
          VALUES (?1, ?2, ?3, strftime('%s','now'), ?4, ?5)
          ON CONFLICT(address) DO NOTHING",
@@ -417,6 +434,7 @@ pub fn create_mailbox<P: AsRef<Path>>(
             quota_bytes
         ],
     )?;
+    tx.commit()?;
     Ok(created == 1)
 }
 
@@ -472,8 +490,10 @@ pub fn add_mailbox<P: AsRef<Path>>(
     scram: Option<&str>,
 ) -> Result<()> {
     let address = crate::domain::canonicalize_mailbox_address(address)?;
-    let conn = Connection::open(path)?;
-    conn.execute(
+    let mut conn = Connection::open(path)?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    crate::accounts::refuse_unfinished(&tx, &address)?;
+    tx.execute(
         "INSERT INTO mailboxes (address, password_hash, maildir, created_at, scram)
          VALUES (?1, ?2, ?3, strftime('%s','now'), ?4)
          ON CONFLICT(address) DO UPDATE SET
@@ -482,6 +502,7 @@ pub fn add_mailbox<P: AsRef<Path>>(
              scram = excluded.scram",
         params![address, password_hash, maildir, scram],
     )?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -516,6 +537,7 @@ pub fn get_mailbox<P: AsRef<Path>>(path: P, address: &str) -> Result<Option<Mail
             .map(u64::try_from)
             .transpose()?;
         let two_factor = two_factor_secret(&conn, &address)?;
+        let revocations = crate::two_factor::revocations(&conn, &address)?;
         Ok(Some(Mailbox {
             scram: scram.filter(|_| two_factor.is_none()),
             address,
@@ -523,6 +545,7 @@ pub fn get_mailbox<P: AsRef<Path>>(path: P, address: &str) -> Result<Option<Mail
             maildir,
             quota_bytes,
             two_factor,
+            revocations,
         }))
     } else {
         Ok(None)
@@ -551,6 +574,7 @@ pub fn find_mailbox_by_localpart<P: AsRef<Path>>(path: P, local: &str) -> Result
             .map(u64::try_from)
             .transpose()?;
         let two_factor = two_factor_secret(&conn, &address)?;
+        let revocations = crate::two_factor::revocations(&conn, &address)?;
         found = Some(Mailbox {
             scram: scram.filter(|_| two_factor.is_none()),
             address,
@@ -558,6 +582,7 @@ pub fn find_mailbox_by_localpart<P: AsRef<Path>>(path: P, local: &str) -> Result
             maildir,
             quota_bytes,
             two_factor,
+            revocations,
         });
     }
     Ok(found)
@@ -585,6 +610,7 @@ pub fn list_mailboxes<P: AsRef<Path>>(path: P) -> Result<Vec<Mailbox>> {
             .map(u64::try_from)
             .transpose()?;
         let two_factor = two_factor_secret(&conn, &address)?;
+        let revocations = crate::two_factor::revocations(&conn, &address)?;
         out.push(Mailbox {
             scram: scram.filter(|_| two_factor.is_none()),
             address,
@@ -592,6 +618,7 @@ pub fn list_mailboxes<P: AsRef<Path>>(path: P) -> Result<Vec<Mailbox>> {
             maildir,
             quota_bytes,
             two_factor,
+            revocations,
         });
     }
     Ok(out)
@@ -622,6 +649,21 @@ fn unix_now() -> i64 {
         .map_or(0, |d| d.as_secs() as i64)
 }
 
+/// Refuse to store filters or replies for an address without a mailbox: a session that
+/// outlived its account must not leave them for the next one. Run in the
+/// transaction that stores them.
+fn require_mailbox(tx: &rusqlite::Transaction<'_>, account: &str) -> Result<()> {
+    let exists: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM mailboxes WHERE lower(address) = lower(?1))",
+        params![account],
+        |row| row.get(0),
+    )?;
+    if !exists {
+        anyhow::bail!("{account} has no mailbox");
+    }
+    Ok(())
+}
+
 /// Store (create or replace) a script. Replacing keeps its active flag.
 pub fn put_sieve_script<P: AsRef<Path>>(
     path: P,
@@ -629,12 +671,15 @@ pub fn put_sieve_script<P: AsRef<Path>>(
     name: &str,
     content: &str,
 ) -> Result<()> {
-    let conn = Connection::open(path)?;
-    conn.execute(
+    let mut conn = Connection::open(path)?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    require_mailbox(&tx, account)?;
+    tx.execute(
         "INSERT INTO sieve_scripts (account, name, content, active, updated_at) VALUES (?1, ?2, ?3, 0, ?4)
          ON CONFLICT(account, name) DO UPDATE SET content = excluded.content, updated_at = excluded.updated_at",
         params![account.to_ascii_lowercase(), name, content, unix_now()],
     )?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -677,7 +722,8 @@ pub fn set_active_sieve_script<P: AsRef<Path>>(
     name: Option<&str>,
 ) -> Result<bool> {
     let mut conn = Connection::open(path)?;
-    let tx = conn.transaction()?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    require_mailbox(&tx, account)?;
     let account = account.to_ascii_lowercase();
     if let Some(name) = name {
         let exists: bool = tx.query_row(
@@ -715,7 +761,8 @@ pub fn save_active_sieve_script<P: AsRef<Path>>(
     keep_existing: bool,
 ) -> Result<Option<String>> {
     let mut conn = Connection::open(path)?;
-    let tx = conn.transaction()?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    require_mailbox(&tx, account)?;
     let account = account.to_ascii_lowercase();
     let exists = |tx: &rusqlite::Transaction, name: &str| -> rusqlite::Result<bool> {
         tx.query_row(
@@ -830,8 +877,10 @@ pub fn set_vacation_response<P: AsRef<Path>>(
     account: &str,
     response: &VacationResponse,
 ) -> Result<()> {
-    let conn = Connection::open(path)?;
-    conn.execute(
+    let mut conn = Connection::open(path)?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    require_mailbox(&tx, account)?;
+    tx.execute(
         "INSERT INTO vacation_responses (account, enabled, from_date, to_date, subject, text_body, html_body, contacts_only)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
          ON CONFLICT(account) DO UPDATE SET enabled = excluded.enabled,
@@ -849,6 +898,7 @@ pub fn set_vacation_response<P: AsRef<Path>>(
             i64::from(response.contacts_only),
         ],
     )?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -1648,6 +1698,11 @@ mod tests {
         let db = td.path().join("sieve.db");
         init_db(&db).expect("init db");
         let acct = "Bob@Example.com";
+        // Only for an account there is, so that no later one inherits it.
+        assert!(super::put_sieve_script(&db, acct, "a", "keep;").is_err());
+        assert!(super::set_active_sieve_script(&db, acct, None).is_err());
+        assert!(super::save_active_sieve_script(&db, acct, "a", "keep;", true).is_err());
+        super::add_mailbox(&db, "bob@example.com", None, None, None).unwrap();
         super::put_sieve_script(&db, acct, "a", "keep;").unwrap();
         super::put_sieve_script(&db, acct, "b", "discard;").unwrap();
         assert_eq!(super::get_active_sieve_script(&db, acct).unwrap(), None);

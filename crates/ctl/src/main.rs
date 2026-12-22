@@ -269,6 +269,10 @@ enum Commands {
         /// Password; read from standard input when omitted
         #[arg(long)]
         password: Option<String>,
+        /// Leave the console's app passwords working; by default they stop,
+        /// as whoever knew the old password may have made some
+        #[arg(long)]
+        keep_app_passwords: bool,
         /// optional config path (defaults to RMAIL_CONFIG or /etc/rmail/config.toml)
         #[arg(long)]
         config: Option<String>,
@@ -854,6 +858,7 @@ async fn run(command: Commands, import: Option<String>) -> Result<()> {
         Commands::AdminPassword {
             user,
             password,
+            keep_app_passwords,
             config,
         } => {
             let cfg_path = config.unwrap_or_else(default_config_path);
@@ -874,12 +879,16 @@ async fn run(command: Commands, import: Option<String>) -> Result<()> {
                 .hash_password(password.as_bytes(), &salt)
                 .map_err(|e| anyhow::anyhow!(e.to_string()))?
                 .to_string();
-            let mut conn = rmail_common::settings::open(&db_path)?;
-            rmail_common::settings::write_raw(
-                &mut conn,
-                &rmail_common::admin_setup::credentials(user.trim(), &hash),
+            let revoked = rmail_common::admin_setup::change(
+                Path::new(&db_path),
+                user.trim(),
+                &hash,
+                keep_app_passwords,
             )?;
             println!("Admin credentials updated for {}", user.trim());
+            if revoked > 0 {
+                println!("Removed {revoked} app passwords");
+            }
         }
         Commands::InitDb { db_path, config } => {
             let dbp = if let Some(p) = db_path {
@@ -965,7 +974,11 @@ async fn run(command: Commands, import: Option<String>) -> Result<()> {
         } => {
             let cfg = Config::load(config.unwrap_or_else(default_config_path))?;
             let address = mailbox_address(&address)?;
-            if !rmail_common::db::mailbox_exists(&cfg.global.db_path, &address)? {
+            let db = Path::new(&cfg.global.db_path);
+            // One that was interrupted can be finished.
+            if !rmail_common::db::mailbox_exists(db, &address)?
+                && !rmail_common::accounts::removal_unfinished(db, &address)?
+            {
                 anyhow::bail!("{address} has no mailbox");
             }
             if !yes
@@ -2766,6 +2779,9 @@ fn run_two_factor(
             }
         }
         TwoFactorAction::Reset { address } => {
+            if !rmail_common::db::mailbox_exists(db, &address)? {
+                anyhow::bail!("{address} has no mailbox");
+            }
             if two_factor::disable(db, &address)? {
                 writeln!(out, "two-factor sign-in turned off for {address}")?;
             } else {
@@ -2773,7 +2789,7 @@ fn run_two_factor(
             }
         }
         TwoFactorAction::ResetAdmin => {
-            if two_factor::disable(db, two_factor::ADMIN_ACCOUNT)? {
+            if two_factor::disable(db, &two_factor::Admin)? {
                 writeln!(out, "two-factor sign-in turned off for the admin console")?;
             } else {
                 writeln!(out, "the admin console did not have two-factor sign-in")?;
@@ -2805,6 +2821,7 @@ mod two_factor_tests {
         let td = tempfile::tempdir().unwrap();
         let db = td.path().join("accounts.sqlite");
         rmail_common::db::init_db(&db).unwrap();
+        rmail_common::db::add_mailbox(&db, "ann@example.test", None, None, None).unwrap();
         let run = |action| {
             let mut out = Vec::new();
             run_two_factor(action, &db, &mut out).unwrap();
@@ -2823,18 +2840,29 @@ mod two_factor_tests {
             })
             .contains("required by its domain")
         );
-        let admin = rmail_common::two_factor::ADMIN_ACCOUNT;
-        for account in ["ann@example.test", admin] {
-            let secret = rmail_common::two_factor::begin(&db, account).unwrap();
+        fn turn_on(db: &Path, holder: &(impl rmail_common::two_factor::Holder + ?Sized)) {
+            let secret = rmail_common::two_factor::begin(db, holder).unwrap();
             let key = rmail_common::two_factor::base32_decode(&secret).unwrap();
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_secs() as i64;
             let code = format!("{:06}", rmail_common::two_factor::code_at(&key, now / 30));
-            rmail_common::two_factor::confirm(&db, account, &code)
+            rmail_common::two_factor::confirm(db, holder, &code)
                 .unwrap()
                 .unwrap();
+        }
+        turn_on(&db, "ann@example.test");
+        turn_on(&db, &rmail_common::two_factor::Admin);
+        // The administrator is not reached by name.
+        for name in ["admin console", "admin", "nobody@example.test"] {
+            let reset = TwoFactorAction::Reset {
+                address: name.into(),
+            };
+            assert!(
+                run_two_factor(reset, &db, &mut Vec::new()).is_err(),
+                "{name}"
+            );
         }
         assert!(run(TwoFactorAction::ResetAdmin).contains("turned off"));
         assert!(run(TwoFactorAction::ResetAdmin).contains("did not have"));

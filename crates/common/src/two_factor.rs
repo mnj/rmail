@@ -64,6 +64,10 @@ pub(crate) const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS two_factor_required (
         domain TEXT PRIMARY KEY
     );
+    CREATE TABLE IF NOT EXISTS access_revocations (
+        account TEXT PRIMARY KEY,
+        count INTEGER NOT NULL
+    );
 ";
 
 /// Failed checks in a row before a check is locked for an account...
@@ -90,8 +94,12 @@ impl Check {
 }
 
 /// Seconds until `check` may be tried again for `account`, if it is locked.
-pub fn locked_for(db: &Path, account: &str, check: Check) -> Result<Option<i64>> {
-    let account = account_key(account)?;
+pub fn locked_for(
+    db: &Path,
+    account: &(impl Holder + ?Sized),
+    check: Check,
+) -> Result<Option<i64>> {
+    let account = account.key()?;
     let conn = open(db)?;
     let until: Option<i64> = conn
         .query_row(
@@ -106,8 +114,8 @@ pub fn locked_for(db: &Path, account: &str, check: Check) -> Result<Option<i64>>
 /// Take one of the account's tries before checking, so that tries made at
 /// the same moment count too: the seconds left when `check` is locked, or
 /// `None` to go ahead. After [`MAX_FAILURES`] without a pass it is locked.
-pub fn reserve(db: &Path, account: &str, check: Check) -> Result<Option<i64>> {
-    let account = account_key(account)?;
+pub fn reserve(db: &Path, account: &(impl Holder + ?Sized), check: Check) -> Result<Option<i64>> {
+    let account = account.key()?;
     let mut conn = open(db)?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let (failures, until): (i64, i64) = tx
@@ -138,8 +146,8 @@ pub fn reserve(db: &Path, account: &str, check: Check) -> Result<Option<i64>> {
 }
 
 /// A passed check clears the count.
-pub fn record_success(db: &Path, account: &str, check: Check) -> Result<()> {
-    let account = account_key(account)?;
+pub fn record_success(db: &Path, account: &(impl Holder + ?Sized), check: Check) -> Result<()> {
+    let account = account.key()?;
     let conn = open(db)?;
     conn.execute(
         "DELETE FROM sign_in_failures WHERE account = ?1 AND kind = ?2",
@@ -161,18 +169,58 @@ fn open(path: &Path) -> Result<crate::sqlite_pool::SqliteConnection> {
     Ok(conn)
 }
 
-/// The admin console's account in these tables. Not an address, so no
-/// mailbox can be it.
-pub const ADMIN_ACCOUNT: &str = "admin console";
-
-fn account_key(account: &str) -> Result<String> {
-    if account == ADMIN_ACCOUNT {
-        return Ok(account.to_string());
-    }
-    Ok(crate::domain::canonicalize_mailbox_address(account)?.to_ascii_lowercase())
+/// Whose sign-in a function here is about: a mailbox, named by its address,
+/// or the admin console's [`Admin`]. They are different types, so no text
+/// someone sends as an address ever means the administrator.
+pub trait Holder {
+    /// What the rows are filed under.
+    fn key(&self) -> Result<String>;
 }
 
-fn digest(text: &str) -> String {
+impl Holder for str {
+    fn key(&self) -> Result<String> {
+        Ok(crate::domain::canonicalize_mailbox_address(self)?.to_ascii_lowercase())
+    }
+}
+
+impl Holder for String {
+    fn key(&self) -> Result<String> {
+        self.as_str().key()
+    }
+}
+
+/// The administrator of the console.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Admin;
+
+/// Not an address, so no mailbox is filed under it.
+const ADMIN_KEY: &str = "admin console";
+
+impl Holder for Admin {
+    fn key(&self) -> Result<String> {
+        Ok(ADMIN_KEY.to_string())
+    }
+}
+
+/// Forget the administrator's second factor, app passwords and counts. Run
+/// inside the transaction that makes a new admin account.
+pub(crate) fn forget_admin(conn: &Connection) -> Result<()> {
+    conn.execute_batch(SCHEMA)?;
+    for table in [
+        "two_factor",
+        "recovery_codes",
+        "app_passwords",
+        "sign_in_failures",
+    ] {
+        conn.execute(
+            &format!("DELETE FROM {table} WHERE account = ?1"),
+            params![ADMIN_KEY],
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn digest(text: &str) -> String {
     Sha256::digest(text.as_bytes())
         .iter()
         .map(|b| format!("{b:02x}"))
@@ -284,8 +332,8 @@ pub struct Status {
     pub recovery_left: usize,
 }
 
-pub fn status(db: &Path, account: &str) -> Result<Status> {
-    let account = account_key(account)?;
+pub fn status(db: &Path, account: &(impl Holder + ?Sized)) -> Result<Status> {
+    let account = account.key()?;
     let conn = open(db)?;
     let row: Option<(bool, i64)> = conn
         .query_row(
@@ -318,14 +366,14 @@ pub fn enabled_secret(conn: &Connection, account: &str) -> Result<Option<String>
 }
 
 /// [`enabled_secret`] for the database at `db`.
-pub fn secret_of(db: &Path, account: &str) -> Result<Option<String>> {
-    enabled_secret(&*open(db)?, &account_key(account)?)
+pub fn secret_of(db: &Path, account: &(impl Holder + ?Sized)) -> Result<Option<String>> {
+    enabled_secret(&*open(db)?, &account.key()?)
 }
 
 /// Start turning 2FA on: a new secret (base32) that is not enabled until a
 /// code from it is confirmed. Refused while 2FA is on.
-pub fn begin(db: &Path, account: &str) -> Result<String> {
-    let account = account_key(account)?;
+pub fn begin(db: &Path, account: &(impl Holder + ?Sized)) -> Result<String> {
+    let account = account.key()?;
     let conn = open(db)?;
     if enabled_secret(&conn, &account)?.is_some() {
         bail!("two-factor sign-in is already on");
@@ -342,8 +390,12 @@ pub fn begin(db: &Path, account: &str) -> Result<String> {
 
 /// Turn 2FA on with a code from the pending secret; the new recovery codes
 /// (shown once), or `None` when the code is wrong.
-pub fn confirm(db: &Path, account: &str, code: &str) -> Result<Option<Vec<String>>> {
-    let account = account_key(account)?;
+pub fn confirm(
+    db: &Path,
+    account: &(impl Holder + ?Sized),
+    code: &str,
+) -> Result<Option<Vec<String>>> {
+    let account = account.key()?;
     let mut conn = open(db)?;
     let tx = conn.transaction()?;
     let Some(secret): Option<String> = tx
@@ -393,7 +445,7 @@ fn replace_recovery_codes(conn: &Connection, account: &str) -> Result<Vec<String
 
 /// Whether `code` (from the app, or an unused recovery code) passes for an
 /// account with 2FA on; a passing code cannot be used again.
-pub fn verify(db: &Path, account: &str, code: &str) -> Result<bool> {
+pub fn verify(db: &Path, account: &(impl Holder + ?Sized), code: &str) -> Result<bool> {
     // Locked after too many wrong codes, whatever is tried.
     if reserve(db, account, Check::Code)?.is_some() {
         return Ok(false);
@@ -405,8 +457,8 @@ pub fn verify(db: &Path, account: &str, code: &str) -> Result<bool> {
     Ok(passed)
 }
 
-fn verify_code(db: &Path, account: &str, code: &str) -> Result<bool> {
-    let account = account_key(account)?;
+fn verify_code(db: &Path, account: &(impl Holder + ?Sized), code: &str) -> Result<bool> {
+    let account = account.key()?;
     let mut conn = open(db)?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let row: Option<(String, i64)> = tx
@@ -440,8 +492,11 @@ fn verify_code(db: &Path, account: &str, code: &str) -> Result<bool> {
 }
 
 /// New recovery codes, the old ones no longer valid.
-pub fn regenerate_recovery_codes(db: &Path, account: &str) -> Result<Vec<String>> {
-    let account = account_key(account)?;
+pub fn regenerate_recovery_codes(
+    db: &Path,
+    account: &(impl Holder + ?Sized),
+) -> Result<Vec<String>> {
+    let account = account.key()?;
     let mut conn = open(db)?;
     let tx = conn.transaction()?;
     let codes = replace_recovery_codes(&tx, &account)?;
@@ -450,8 +505,8 @@ pub fn regenerate_recovery_codes(db: &Path, account: &str) -> Result<Vec<String>
 }
 
 /// Turn 2FA off (the user, after a code and their password, or an admin).
-pub fn disable(db: &Path, account: &str) -> Result<bool> {
-    let account = account_key(account)?;
+pub fn disable(db: &Path, account: &(impl Holder + ?Sized)) -> Result<bool> {
+    let account = account.key()?;
     let conn = open(db)?;
     let removed = conn.execute(
         "DELETE FROM two_factor WHERE account = ?1",
@@ -499,8 +554,12 @@ fn normalize_app_password(text: &str) -> String {
 }
 
 /// Make an app password called `name`; the password, shown once.
-pub fn create_app_password(db: &Path, account: &str, name: &str) -> Result<(AppPassword, String)> {
-    let account = account_key(account)?;
+pub fn create_app_password(
+    db: &Path,
+    account: &(impl Holder + ?Sized),
+    name: &str,
+) -> Result<(AppPassword, String)> {
+    let account = account.key()?;
     let name = name.trim();
     if name.is_empty() || name.chars().count() > 100 || name.contains(['\r', '\n']) {
         bail!("give the app password a short name");
@@ -536,8 +595,8 @@ pub fn create_app_password(db: &Path, account: &str, name: &str) -> Result<(AppP
     ))
 }
 
-pub fn app_passwords(db: &Path, account: &str) -> Result<Vec<AppPassword>> {
-    let account = account_key(account)?;
+pub fn app_passwords(db: &Path, account: &(impl Holder + ?Sized)) -> Result<Vec<AppPassword>> {
+    let account = account.key()?;
     let conn = open(db)?;
     let mut stmt = conn.prepare(
         "SELECT id, name, created_at, last_used_at FROM app_passwords WHERE account = ?1 ORDER BY created_at, id",
@@ -553,55 +612,85 @@ pub fn app_passwords(db: &Path, account: &str) -> Result<Vec<AppPassword>> {
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
-pub fn revoke_app_password(db: &Path, account: &str, id: i64) -> Result<bool> {
-    let account = account_key(account)?;
-    let conn = open(db)?;
-    Ok(conn.execute(
+pub fn revoke_app_password(db: &Path, account: &(impl Holder + ?Sized), id: i64) -> Result<bool> {
+    let account = account.key()?;
+    let mut conn = open(db)?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let removed = tx.execute(
         "DELETE FROM app_passwords WHERE account = ?1 AND id = ?2",
         params![account, id],
-    )? == 1)
+    )?;
+    if removed > 0 {
+        note_revocation(&tx, &account)?;
+    }
+    tx.commit()?;
+    Ok(removed == 1)
 }
 
 /// Remove all of the account's app passwords; how many there were.
-pub fn revoke_app_passwords(db: &Path, account: &str) -> Result<usize> {
-    let account = account_key(account)?;
-    let conn = open(db)?;
-    Ok(conn.execute(
+pub fn revoke_app_passwords(db: &Path, account: &(impl Holder + ?Sized)) -> Result<usize> {
+    let account = account.key()?;
+    let mut conn = open(db)?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let removed = tx.execute(
         "DELETE FROM app_passwords WHERE account = ?1",
         params![account],
-    )?)
+    )?;
+    note_revocation(&tx, &account)?;
+    tx.commit()?;
+    Ok(removed)
 }
 
-/// A digest of everything that signs `account` in (password, two-factor
-/// secret, app passwords), or `None` without such an account. Connections
-/// that stay open after signing in compare it to notice that they should
-/// end; it changes when an app password is added too, and clients then
-/// simply connect again.
+/// Count that access to `account` was taken away, by removing an app
+/// password or the account. The count outlives the account, so what was
+/// signed in to it is not signed in to a later one with the same address.
+pub(crate) fn note_revocation(conn: &Connection, account: &str) -> Result<()> {
+    conn.execute_batch(SCHEMA)?;
+    conn.execute(
+        "INSERT INTO access_revocations (account, count) VALUES (?1, 1)
+         ON CONFLICT(account) DO UPDATE SET count = count + 1",
+        params![account.to_ascii_lowercase()],
+    )?;
+    Ok(())
+}
+
+/// How often access to `account` has been taken away. A database from
+/// before the table existed has no count.
+pub(crate) fn revocations(conn: &Connection, account: &str) -> Result<i64> {
+    let count = conn
+        .query_row(
+            "SELECT count FROM access_revocations WHERE account = ?1",
+            params![account.to_ascii_lowercase()],
+            |row| row.get(0),
+        )
+        .optional();
+    match count {
+        Ok(count) => Ok(count.unwrap_or(0)),
+        Err(error) if error.to_string().contains("no such table") => Ok(0),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// [`crate::db::Mailbox::access_stamp`] of `account` now, or `None` without
+/// such an account.
 pub fn access_stamp(db: &Path, account: &str) -> Result<Option<String>> {
-    let Some(mailbox) = crate::db::get_mailbox(db, account)? else {
-        return Ok(None);
-    };
-    let ids: Vec<String> = app_passwords(db, account)?
-        .iter()
-        .map(|password| password.id.to_string())
-        .collect();
-    Ok(Some(digest(&format!(
-        "{}|{}",
-        mailbox.session_credential().unwrap_or_default(),
-        ids.join(",")
-    ))))
+    Ok(crate::db::get_mailbox(db, account)?.map(|mailbox| mailbox.access_stamp()))
 }
 
 /// Whether `password` is one of the account's app passwords (and note its
 /// use). The digest is looked up, so this costs one query however many
 /// app passwords there are.
-pub fn check_app_password(db: &Path, account: &str, password: &str) -> Result<bool> {
+pub fn check_app_password(
+    db: &Path,
+    account: &(impl Holder + ?Sized),
+    password: &str,
+) -> Result<bool> {
     let normalized = normalize_app_password(password);
     // App passwords are 16 letters; anything else is not one.
     if normalized.len() != 16 || !normalized.bytes().all(|b| b.is_ascii_lowercase()) {
         return Ok(false);
     }
-    let account = account_key(account)?;
+    let account = account.key()?;
     let conn = open(db)?;
     Ok(conn.execute(
         "UPDATE app_passwords SET last_used_at = ?3 WHERE account = ?1 AND digest = ?2",
@@ -620,18 +709,20 @@ pub enum ProtocolPassword {
     CheckMain,
 }
 
-pub fn protocol_password(db: &Path, account: &str, password: &str) -> Result<ProtocolPassword> {
+pub fn protocol_password(
+    db: &Path,
+    account: &(impl Holder + ?Sized),
+    password: &str,
+) -> Result<ProtocolPassword> {
     if check_app_password(db, account, password)? {
         return Ok(ProtocolPassword::AppPassword);
     }
     let conn = open(db)?;
-    Ok(
-        if enabled_secret(&conn, &account_key(account)?)?.is_some() {
-            ProtocolPassword::Refused
-        } else {
-            ProtocolPassword::CheckMain
-        },
-    )
+    Ok(if enabled_secret(&conn, &account.key()?)?.is_some() {
+        ProtocolPassword::Refused
+    } else {
+        ProtocolPassword::CheckMain
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -666,8 +757,8 @@ pub fn required_domains(db: &Path) -> Result<Vec<String>> {
 
 /// Whether `account` must set up 2FA before using webmail: its domain
 /// requires it and it is not on yet.
-pub fn setup_required(db: &Path, account: &str) -> Result<bool> {
-    let account = account_key(account)?;
+pub fn setup_required(db: &Path, account: &(impl Holder + ?Sized)) -> Result<bool> {
+    let account = account.key()?;
     let Some((_, domain)) = account.rsplit_once('@') else {
         return Ok(false);
     };

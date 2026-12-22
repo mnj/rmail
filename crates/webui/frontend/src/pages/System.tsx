@@ -2,7 +2,7 @@ import React, { useState } from 'react';
 import { KeyRound, RefreshCw } from 'lucide-react';
 import { api, readiness, ReadinessCheck, Service, serviceLabels, Session, SettingsView } from '../api';
 import { AdminTwoFactorPanel } from './AdminTwoFactor';
-import { defaultPasswordPolicy, Empty, ErrorBanner, Field, formatDate, formatRelative, Panel, PasswordRules, passwordRules, SkeletonRows, useFeedback, useResource } from '../ui';
+import { defaultPasswordPolicy, Empty, ErrorBanner, Field, formatDate, formatRelative, invalidate, Panel, PasswordRules, passwordRules, SkeletonRows, useFeedback, useResource } from '../ui';
 
 const checkOrder: Record<ReadinessCheck['status'], number> = { error: 0, ok: 1, skipped: 2 };
 
@@ -13,6 +13,7 @@ export function AdminCredentialsForm({ session, onChanged, setup }: { session: S
   const [current, setCurrent] = useState('');
   const [next, setNext] = useState('');
   const [confirmNext, setConfirmNext] = useState('');
+  const [revoke, setRevoke] = useState(true);
   const mismatch = confirmNext !== '' && next !== confirmNext;
   const rules = passwordRules(session.password_policy ?? defaultPasswordPolicy, username, next);
   const valid = rules.every((rule) => rule.met) && next === confirmNext && username.trim() !== '';
@@ -23,8 +24,10 @@ export function AdminCredentialsForm({ session, onChanged, setup }: { session: S
     const ok = await run(async () => {
       const result = setup
         ? await api<{ user: string }>('/api/setup', 'POST', { code, username, password: next })
-        : await api<{ user: string }>('/api/admin/credentials', 'POST', { username, current_password: current, new_password: next });
+        : await api<{ user: string }>('/api/admin/credentials', 'POST', { username, current_password: current, new_password: next, keep_app_passwords: !revoke });
       onChanged(result.user);
+      // Its list of app passwords.
+      invalidate('admin-two-factor');
     }, setup ? 'Admin account created' : 'Admin credentials updated');
     if (ok) {
       setCurrent('');
@@ -47,6 +50,11 @@ export function AdminCredentialsForm({ session, onChanged, setup }: { session: S
       </Field>
       {next !== '' && <PasswordRules rules={rules} />}
       <Field label="Repeat new password" hint={mismatch ? <span className="errorText">Passwords do not match</span> : undefined}><input type="password" value={confirmNext} onChange={(event) => setConfirmNext(event.target.value)} autoComplete="new-password" required /></Field>
+      {!setup && next !== '' && (
+        <Field label="App passwords" hint={revoke ? 'Scripts and Prometheus that sign in with an app password need a new one. Keep this on if someone else may have got in.' : 'App passwords for scripts and Prometheus go on working, including any that someone else made.'}>
+          <label className="checkLabel"><input type="checkbox" checked={revoke} onChange={(event) => setRevoke(event.target.checked)} /> Remove app passwords</label>
+        </Field>
+      )}
       <button className="button primary" disabled={!valid}><KeyRound size={16} />{setup ? 'Create admin account' : 'Update credentials'}</button>
     </form>
   );

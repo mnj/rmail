@@ -7,6 +7,7 @@
 //! page open in a browser on the machine may be.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use anyhow::Result;
 use rusqlite::{Connection, TransactionBehavior, params};
@@ -105,24 +106,26 @@ pub fn create(conn: &mut Connection, code: &str, user: &str, hash: &str) -> Resu
         };
     }
     // Nor does the new account take over an earlier one's second factor.
-    tx.execute_batch(crate::two_factor::SCHEMA)?;
-    for table in [
-        "two_factor",
-        "recovery_codes",
-        "app_passwords",
-        "sign_in_failures",
-    ] {
-        tx.execute(
-            &format!("DELETE FROM {table} WHERE account = ?1"),
-            params![crate::two_factor::ADMIN_ACCOUNT],
-        )?;
-    }
+    crate::two_factor::forget_admin(&tx)?;
     tx.commit()?;
     Ok(Outcome::Created)
 }
 
+/// Give the admin account a new name and password. Its app passwords stop
+/// working unless they are kept, as whoever knew the old password may have
+/// made some; how many did.
+pub fn change(db: &Path, user: &str, hash: &str, keep_app_passwords: bool) -> Result<usize> {
+    let mut conn = settings::open(db)?;
+    settings::write_raw(&mut conn, &credentials(user, hash))?;
+    if keep_app_passwords {
+        return Ok(0);
+    }
+    // After the change, so that the old password cannot make another.
+    crate::two_factor::revoke_app_passwords(db, &crate::two_factor::Admin)
+}
+
 /// The settings that make up the admin account; storing them ends setup.
-pub fn credentials(user: &str, hash: &str) -> BTreeMap<String, Option<Value>> {
+fn credentials(user: &str, hash: &str) -> BTreeMap<String, Option<Value>> {
     BTreeMap::from([
         (USER_KEY.to_string(), Some(Value::from(user))),
         (HASH_KEY.to_string(), Some(Value::from(hash))),
@@ -133,6 +136,22 @@ pub fn credentials(user: &str, hash: &str) -> BTreeMap<String, Option<Value>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_admin_password_ends_app_passwords_unless_they_are_kept() {
+        use crate::two_factor::{self, Admin};
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("rmail.db");
+        let (_, script) = two_factor::create_app_password(&db, &Admin, "Script").unwrap();
+        let works = || two_factor::check_app_password(&db, &Admin, &script).unwrap();
+        assert_eq!(change(&db, "ann", "h1", true).unwrap(), 0);
+        assert!(works());
+        assert_eq!(change(&db, "ann", "h2", false).unwrap(), 1);
+        assert!(!works());
+        let conn = settings::open(&db).unwrap();
+        let hash = settings::get_string(&conn, "global.web_admin_password_hash").unwrap();
+        assert_eq!(hash.as_deref(), Some("h2"));
+    }
 
     #[test]
     fn the_first_admin_needs_the_latest_code_and_there_is_only_one() {

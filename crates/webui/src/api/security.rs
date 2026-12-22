@@ -21,7 +21,7 @@ pub(super) fn routes() -> Router<Shared> {
         .route("/api/admin/app-passwords/{id}", delete(revoke_app_password))
 }
 
-const ADMIN: &str = two_factor::ADMIN_ACCOUNT;
+const ADMIN: &two_factor::Admin = &two_factor::Admin;
 
 type Refusal = Box<Response>;
 

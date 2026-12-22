@@ -13,6 +13,14 @@
 //! name does not see it. What the accounts database knew (without secrets)
 //! goes next to it as `account.json`, and scheduled messages as `.eml`.
 //! Deleting the directory for good is up to the administrator.
+//!
+//! The order matters when it is interrupted. Scheduled mail is cancelled
+//! first, so none goes out for an account that is gone. Then one transaction
+//! takes the account out of the database and notes the removal in
+//! `account_removals`, and only then the directory moves: a live account
+//! always has its mail and its legal hold. Until the note is gone the
+//! address cannot be used again; removing it once more, or starting the
+//! admin console, finishes the job.
 
 use std::path::{Path, PathBuf};
 
@@ -43,6 +51,14 @@ const fn owned(
         record,
     }
 }
+
+/// Removals that have begun: the account is gone from the other tables, and
+/// its directory moves to `kept_as` next.
+const REMOVALS: &str = "CREATE TABLE IF NOT EXISTS account_removals (
+    address TEXT PRIMARY KEY,
+    kept_as TEXT NOT NULL,
+    record TEXT NOT NULL
+)";
 
 /// Every table of the accounts database keyed by account. Some are created
 /// on first use, so a table may be missing. A test finds tables that are
@@ -107,6 +123,7 @@ pub(crate) fn delete_rows(conn: &Connection, address: &str) -> Result<Value> {
             params![address],
         )?;
     }
+    crate::two_factor::note_revocation(conn, address)?;
     // Rooms it approved bookings for accept them on their own again.
     crate::resources::ensure_schema(conn)?;
     conn.execute(
@@ -160,40 +177,184 @@ pub struct Removed {
     pub unscheduled: usize,
 }
 
-/// Remove the account `address` (see the module documentation).
+/// Remove the account `address` (see the module documentation), or finish
+/// removing it.
 pub fn remove(db: &Path, mail_root: &Path, address: &str) -> Result<Removed> {
     let address = crate::domain::canonicalize_mailbox_address(address)?;
     let mut conn = crate::sqlite_pool::connection(db)?;
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     // As it was created: its directory is named after that.
-    let address: String = tx
+    let Some(stored) = stored_address(&conn, &address)? else {
+        let Some(begun) = unfinished(&conn, &address)? else {
+            bail!("there is no mailbox {address}");
+        };
+        return finish_removal(&mut conn, mail_root, &begun, 0);
+    };
+    refuse_archive(&conn, &stored)?;
+    let unscheduled = unschedule(
+        mail_root,
+        &stored,
+        account_dir(mail_root, &stored)?.as_deref(),
+    )?;
+    begin(&mut conn, mail_root, &stored)?;
+    finish_removal(&mut conn, mail_root, &stored, unscheduled)
+}
+
+/// [`finish`] for someone who asked for the removal: it is no error when
+/// another process, such as a starting `rmail_web`, got there first.
+fn finish_removal(
+    conn: &mut Connection,
+    mail_root: &Path,
+    address: &str,
+    unscheduled: usize,
+) -> Result<Removed> {
+    let finished = finish(conn, mail_root, address, unscheduled)?;
+    Ok(finished.unwrap_or_else(|| Removed {
+        address: address.to_string(),
+        kept_at: None,
+        unscheduled,
+    }))
+}
+
+fn stored_address(conn: &Connection, address: &str) -> Result<Option<String>> {
+    Ok(conn
         .query_row(
             "SELECT address FROM mailboxes WHERE lower(address) = lower(?1)",
             params![address],
             |row| row.get(0),
         )
-        .optional()?
-        .with_context(|| format!("there is no mailbox {address}"))?;
-    if let Some(domain) = journaled_by(&tx, &address)? {
+        .optional()?)
+}
+
+/// The address of a removal that has begun and is not finished.
+fn unfinished(conn: &Connection, address: &str) -> Result<Option<String>> {
+    if !table_exists(conn, "account_removals")? {
+        return Ok(None);
+    }
+    Ok(conn
+        .query_row(
+            "SELECT address FROM account_removals WHERE lower(address) = lower(?1)",
+            params![address],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+/// Whether [`remove`] still has work to do for `address`, although there is
+/// no mailbox any more.
+pub fn removal_unfinished(db: &Path, address: &str) -> Result<bool> {
+    Ok(unfinished(&*crate::sqlite_pool::connection(db)?, address)?.is_some())
+}
+
+/// Refuse to make a mailbox while an earlier one's data is still where the
+/// new one's would be. Run in the transaction that makes it.
+pub(crate) fn refuse_unfinished(conn: &Connection, address: &str) -> Result<()> {
+    if unfinished(conn, address)?.is_some() {
+        bail!(
+            "removing the earlier mailbox {address} is not finished; \
+             finish it with `rmail_ctl delete-mailbox {address}`"
+        );
+    }
+    Ok(())
+}
+
+/// Finish the removals that were interrupted. One that fails is left for the
+/// next time, and does not keep the others from finishing; one that someone
+/// else finishes meanwhile is left out.
+pub fn finish_removals(db: &Path, mail_root: &Path) -> Result<Vec<(String, Result<Removed>)>> {
+    let mut conn = crate::sqlite_pool::connection(db)?;
+    Ok(unfinished_removals(&conn)?
+        .into_iter()
+        .filter_map(|address| {
+            let finished = finish(&mut conn, mail_root, &address, 0).transpose()?;
+            Some((address, finished))
+        })
+        .collect())
+}
+
+fn unfinished_removals(conn: &Connection) -> Result<Vec<String>> {
+    if !table_exists(conn, "account_removals")? {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare("SELECT address FROM account_removals ORDER BY address")?;
+    let rows = stmt.query_map([], |row| row.get(0))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Take the account out of the database and note what is left to do.
+fn begin(conn: &mut Connection, mail_root: &Path, address: &str) -> Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if stored_address(&tx, address)?.as_deref() != Some(address) {
+        bail!("there is no mailbox {address}");
+    }
+    refuse_archive(&tx, address)?;
+    let record = delete_rows(&tx, address)?;
+    let (local, _) = address.rsplit_once('@').context("no domain")?;
+    // As the directory is called, which need not be the local part.
+    let name = account_dir(mail_root, address)?
+        .and_then(|dir| Some(dir.file_name()?.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| local.replace('/', "_"));
+    let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
+    let kept_as = free_name(
+        &removed_dir(mail_root, address)?,
+        &format!("{name}-{stamp}"),
+    );
+    let record = json!({ "address": address, "removed_at": stamp, "rows": record });
+    tx.execute_batch(REMOVALS)?;
+    tx.execute(
+        "INSERT OR REPLACE INTO account_removals (address, kept_as, record) VALUES (?1, ?2, ?3)",
+        params![address, kept_as, serde_json::to_string_pretty(&record)?],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Everything after the account is gone from the database. Each step may
+/// have been done already; `None` when all of it was.
+///
+/// The write lock is held throughout: the note is what keeps the address from
+/// being used again, so nobody may delete it, and let a new account be made,
+/// while someone else is about to move the directory of that name.
+fn finish(
+    conn: &mut Connection,
+    mail_root: &Path,
+    address: &str,
+    unscheduled: usize,
+) -> Result<Option<Removed>> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let note: Option<(String, String)> = tx
+        .query_row(
+            "SELECT kept_as, record FROM account_removals WHERE address = ?1",
+            params![address],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((kept_as, record)) = note else {
+        return Ok(None);
+    };
+    let kept_at = set_aside(mail_root, address, &kept_as, &record).with_context(|| {
+        format!("{address} is removed, but its data is not set aside yet; remove it again")
+    })?;
+    // Any that a request already under way scheduled in the meantime.
+    let unscheduled = unscheduled + unschedule(mail_root, address, kept_at.as_deref())?;
+    tx.execute(
+        "DELETE FROM account_removals WHERE address = ?1",
+        params![address],
+    )?;
+    tx.commit()?;
+    Ok(Some(Removed {
+        address: address.to_string(),
+        kept_at,
+        unscheduled,
+    }))
+}
+
+fn refuse_archive(conn: &Connection, address: &str) -> Result<()> {
+    if let Some(domain) = journaled_by(conn, address)? {
         bail!(
             "{address} keeps the journal of {domain}; stop journaling or choose another archive first"
         );
     }
-    let record = delete_rows(&tx, &address)?;
-    let moved = set_aside(mail_root, &address, &record)?;
-    if let Err(error) = tx.commit() {
-        if let Some((from, to)) = &moved {
-            std::fs::rename(to, from).with_context(|| format!("moving {} back", to.display()))?;
-        }
-        return Err(error.into());
-    }
-    let kept_at = moved.map(|(_, to)| to);
-    let unscheduled = unschedule(mail_root, &address, kept_at.as_deref())?;
-    Ok(Removed {
-        address,
-        kept_at,
-        unscheduled,
-    })
+    Ok(())
 }
 
 /// A domain whose journal goes to `address`.
@@ -210,51 +371,61 @@ fn journaled_by(conn: &Connection, address: &str) -> Result<Option<String>> {
         .optional()?)
 }
 
-/// Move the account's directory out of the way, as `(from, to)`.
+/// The account's directory, if it has one.
+fn account_dir(mail_root: &Path, address: &str) -> Result<Option<PathBuf>> {
+    let (local, domain) = address.rsplit_once('@').context("no domain")?;
+    let maildir = crate::maildir::account_maildir(mail_root, domain, local);
+    let dir = maildir.parent().context("no account directory")?;
+    Ok(dir.is_dir().then(|| dir.to_path_buf()))
+}
+
+fn removed_dir(mail_root: &Path, address: &str) -> Result<PathBuf> {
+    let (_, domain) = address.rsplit_once('@').context("no domain")?;
+    Ok(mail_root.join(REMOVED_DIR).join(domain))
+}
+
+/// `name`, or with a number when `dir` has that already.
+fn free_name(dir: &Path, name: &str) -> String {
+    (0..)
+        .map(|n| match n {
+            0 => name.to_string(),
+            n => format!("{name}-{n}"),
+        })
+        .find(|name| !dir.join(name).exists())
+        .expect("a free name")
+}
+
+/// Move the account's directory out of the way, unless that is done; where
+/// it is now.
 fn set_aside(
     mail_root: &Path,
     address: &str,
-    record: &Value,
-) -> Result<Option<(PathBuf, PathBuf)>> {
-    let (local, domain) = address.rsplit_once('@').context("no domain")?;
-    let maildir = crate::maildir::account_maildir(mail_root, domain, local);
-    let from = maildir.parent().context("no account directory")?;
-    if !from.is_dir() {
-        return Ok(None);
-    }
-    let parent = mail_root.join(REMOVED_DIR).join(domain);
+    kept_as: &str,
+    record: &str,
+) -> Result<Option<PathBuf>> {
+    let parent = removed_dir(mail_root, address)?;
+    let done = Some(parent.join(kept_as)).filter(|path| path.is_dir());
+    let Some(from) = account_dir(mail_root, address)? else {
+        return Ok(done);
+    };
     std::fs::create_dir_all(&parent)?;
-    let name = from
-        .file_name()
-        .context("no account directory")?
-        .to_string_lossy()
-        .into_owned();
-    let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ");
-    let to = (0..)
-        .map(|n| match n {
-            0 => parent.join(format!("{name}-{stamp}")),
-            n => parent.join(format!("{name}-{stamp}-{n}")),
-        })
-        .find(|path| !path.exists())
-        .expect("a free name");
-    // Written before the move: an error then leaves everything in place.
     let note = from.join("account.json");
-    let removed = json!({ "address": address, "removed_at": stamp.to_string(), "rows": record });
-    std::fs::write(&note, serde_json::to_vec_pretty(&removed)?)?;
+    std::fs::write(&note, record)?;
     crate::db::restrict_permissions_or_warn(&note);
-    std::fs::rename(from, &to)
+    let to = parent.join(free_name(&parent, kept_as));
+    std::fs::rename(&from, &to)
         .with_context(|| format!("moving {} to {}", from.display(), to.display()))?;
-    Ok(Some((from.to_path_buf(), to)))
+    Ok(done.or(Some(to)))
 }
 
 /// Cancel the account's scheduled messages, keeping copies.
-fn unschedule(mail_root: &Path, address: &str, kept_at: Option<&Path>) -> Result<usize> {
+fn unschedule(mail_root: &Path, address: &str, keep_in: Option<&Path>) -> Result<usize> {
     let mut cancelled = 0;
     for held in crate::hold::waiting_for(mail_root, address)? {
-        if let Some(kept_at) = kept_at
+        if let Some(keep_in) = keep_in
             && let Some(message) = crate::hold::message(mail_root, &held.id)?
         {
-            let dir = kept_at.join("scheduled");
+            let dir = keep_in.join("scheduled");
             std::fs::create_dir_all(&dir)?;
             std::fs::write(dir.join(format!("{}.eml", held.id)), message)?;
         }
@@ -302,9 +473,12 @@ pub fn remove_domain(db: &Path, mail_root: &Path, domain: &str) -> Result<Vec<Re
     };
     clear()?;
     let mut removed = Vec::new();
-    for mailbox in crate::db::list_mailboxes(db)? {
-        if in_domain(&mailbox.address) {
-            removed.push(remove(db, mail_root, &mailbox.address)?);
+    let begun = unfinished_removals(&*crate::sqlite_pool::connection(db)?)?;
+    let accounts = crate::db::list_mailboxes(db)?;
+    let accounts = accounts.into_iter().map(|mailbox| mailbox.address);
+    for address in begun.into_iter().chain(accounts) {
+        if in_domain(&address) {
+            removed.push(remove(db, mail_root, &address)?);
         }
     }
     Ok(removed)
@@ -433,6 +607,10 @@ mod tests {
             .collect::<rusqlite::Result<_>>()
             .unwrap();
         for table in tables {
+            // Only that sign-ins to the old account ended.
+            if table == "access_revocations" {
+                continue;
+            }
             let mut stmt = conn.prepare(&format!("SELECT * FROM {table}")).unwrap();
             let columns = stmt.column_count();
             let mut rows = stmt.query([]).unwrap();
@@ -458,6 +636,134 @@ mod tests {
         assert!(remove(&db, &root, WHO).is_err(), "gone");
     }
 
+    #[test]
+    fn an_interrupted_removal_is_finished_before_the_address_is_used_again() {
+        let Server { _dir, db, root } = server();
+        imap_state::set_legal_hold(&root, "example.test", "sales", true).unwrap();
+        let mail = crate::maildir::account_maildir(&root, "example.test", "sales").join("cur/1");
+        std::fs::write(&mail, "evidence").unwrap();
+        scheduled(&root, WHO);
+        // The data cannot be moved away.
+        let in_the_way = root.join(REMOVED_DIR);
+        std::fs::write(&in_the_way, "").unwrap();
+        let error = remove(&db, &root, WHO).unwrap_err().to_string();
+        assert!(error.contains("remove it again"), "{error}");
+        // Nothing goes out any more, nobody can sign in, and no new account
+        // gets the data.
+        assert_eq!(hold::count_for(&root, WHO).unwrap(), 0);
+        assert!(!db::mailbox_exists(&db, WHO).unwrap());
+        assert!(removal_unfinished(&db, "Sales@example.test").unwrap());
+        assert!(db::add_mailbox(&db, WHO, None, None, None).is_err());
+        let password = db::StoredPassword::default();
+        assert!(db::create_mailbox(&db, WHO, &password, "", None).is_err());
+        assert!(finish_removals(&db, &root).unwrap()[0].1.is_err());
+        assert!(mail.exists());
+
+        std::fs::remove_file(&in_the_way).unwrap();
+        let removed = remove(&db, &root, WHO).unwrap();
+        let kept = removed.kept_at.unwrap();
+        assert!(kept.join("Maildir/cur/1").exists());
+        assert_eq!(kept.join("scheduled").read_dir().unwrap().count(), 1);
+        assert!(!removal_unfinished(&db, WHO).unwrap());
+        assert!(finish_removals(&db, &root).unwrap().is_empty());
+        add(&db, &root, WHO);
+        assert!(!imap_state::legal_hold(&root, "example.test", "sales").unwrap());
+    }
+
+    #[test]
+    fn a_removal_can_stop_at_any_step() {
+        let Server { _dir, db, root } = server();
+        let mail = |user: &str| {
+            let path = crate::maildir::account_maildir(&root, "example.test", user).join("cur/1");
+            std::fs::write(&path, user).unwrap();
+        };
+        mail("sales");
+        mail("ann");
+        let mut conn = Connection::open(&db).unwrap();
+        // Before the move, and between the move and forgetting about it.
+        begin(&mut conn, &root, WHO).unwrap();
+        begin(&mut conn, &root, "ann@example.test").unwrap();
+        let (kept_as, record): (String, String) = conn
+            .query_row(
+                "SELECT kept_as, record FROM account_removals WHERE address = 'ann@example.test'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        let moved = set_aside(&root, "ann@example.test", &kept_as, &record).unwrap();
+        let finished = finish_removals(&db, &root).unwrap();
+        assert_eq!(finished.len(), 2);
+        for (address, removed) in finished {
+            let kept = removed.unwrap().kept_at.unwrap();
+            let user = address.split('@').next().unwrap();
+            let mail = std::fs::read_to_string(kept.join("Maildir/cur/1")).unwrap();
+            assert_eq!(mail, user);
+            if user == "ann" {
+                assert_eq!(Some(kept), moved);
+            }
+        }
+    }
+
+    #[test]
+    fn finishing_a_removal_again_leaves_a_new_account_alone() {
+        let Server { _dir, db, root } = server();
+        let mut conn = Connection::open(&db).unwrap();
+        begin(&mut conn, &root, WHO).unwrap();
+        assert!(finish(&mut conn, &root, WHO, 0).unwrap().is_some());
+        add(&db, &root, WHO);
+        // Someone who saw the note before it was done with.
+        assert!(finish(&mut conn, &root, WHO, 0).unwrap().is_none());
+        let removed = finish_removal(&mut conn, &root, WHO, 0).unwrap();
+        assert_eq!(removed.kept_at, None);
+        assert!(crate::maildir::account_maildir(&root, "example.test", "sales").is_dir());
+    }
+
+    #[test]
+    fn a_removal_is_finished_by_one_of_many() {
+        let Server { _dir, db, root } = server();
+        let mut conn = Connection::open(&db).unwrap();
+        conn.busy_timeout(std::time::Duration::from_secs(30))
+            .unwrap();
+        for _ in 0..10 {
+            begin(&mut conn, &root, WHO).unwrap();
+            let start = std::sync::Barrier::new(4);
+            let finished: usize = std::thread::scope(|scope| {
+                let finishers: Vec<_> = (0..4)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            start.wait();
+                            let finished = finish_removals(&db, &root).unwrap();
+                            finished
+                                .into_iter()
+                                .map(|(_, removed)| assert!(removed.unwrap().kept_at.is_some()))
+                                .count()
+                        })
+                    })
+                    .collect();
+                finishers.into_iter().map(|one| one.join().unwrap()).sum()
+            });
+            assert_eq!(finished, 1);
+            add(&db, &root, WHO);
+        }
+    }
+
+    #[test]
+    fn databases_from_before_removals_were_noted_work() {
+        let Server { _dir, db, root } = server();
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "DROP TABLE IF EXISTS access_revocations; DROP TABLE IF EXISTS account_removals;",
+        )
+        .unwrap();
+        let stamp = two_factor::access_stamp(&db, WHO).unwrap();
+        assert!(stamp.is_some());
+        assert!(!removal_unfinished(&db, WHO).unwrap());
+        assert!(finish_removals(&db, &root).unwrap().is_empty());
+        revoke_access(&db, &root, WHO).unwrap();
+        assert_ne!(two_factor::access_stamp(&db, WHO).unwrap(), stamp);
+        remove(&db, &root, WHO).unwrap();
+    }
+
     /// Tables of the accounts database that removing an account leaves.
     const STAYS: &[(&str, &str)] = &[
         (
@@ -469,6 +775,7 @@ mod tests {
             "per domain; queued mail may still need signing",
         ),
         ("transport_routes", "per domain, with commands of its own"),
+        ("relay_auth_failures", "per delivery route, and go with it"),
         ("dmarc_events", "per sending domain, sent on in reports"),
         ("dmarc_received_reports", "reports about a domain"),
         ("tlsrpt_counts", "per receiving domain"),
@@ -479,6 +786,14 @@ mod tests {
         ("feedback_unrecorded", "counts for that record"),
         ("greylist", "hashed sender and recipient pairs that expire"),
         ("outbound_queue", "mail already accepted for sending"),
+        (
+            "access_revocations",
+            "a count that open connections compare, so that none goes on in a new account of that name",
+        ),
+        (
+            "account_removals",
+            "what is left to do of a removal, deleted when it is done",
+        ),
         ("settings", "the server's"),
         ("settings_changes", "the server's"),
         ("settings_meta", "the server's"),

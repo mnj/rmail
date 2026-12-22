@@ -19,7 +19,7 @@ const titles: Record<Task, string> = {
 
 export function AdminTwoFactorPanel() {
   const { run, confirm } = useFeedback();
-  const state = useResource(() => api<AdminTwoFactor>('/api/admin/two-factor'), []);
+  const state = useResource(() => api<AdminTwoFactor>('/api/admin/two-factor'), [], undefined, 'admin-two-factor');
   const [step, setStep] = useState<Step | null>(null);
   const view = state.data;
 

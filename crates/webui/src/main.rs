@@ -481,6 +481,29 @@ fn scan_maildirs_sync(mail_root: &std::path::Path) -> Result<Stats> {
     })
 }
 
+/// Removals that were cut off, by a crash or a full disk.
+fn finish_removals(db: &Path, mail_root: &Path) {
+    match rmail_common::accounts::finish_removals(db, mail_root) {
+        Ok(removals) => {
+            for (address, removal) in removals {
+                match removal {
+                    Ok(removed) => web_log!("info", "account_removal_finished", {
+                        "address": address,
+                        "kept_at": removed.kept_at.map(|path| path.display().to_string()),
+                    }),
+                    Err(error) => web_log!("error", "account_removal_unfinished", {
+                        "address": address,
+                        "error": format!("{error:#}"),
+                    }),
+                }
+            }
+        }
+        Err(error) => {
+            web_log!("error", "account_removals_unread", { "error": format!("{error:#}") })
+        }
+    }
+}
+
 fn split_address(address: &str) -> Option<(&str, &str)> {
     let (local, domain) = address.split_once('@')?;
     if local.is_empty() || domain.is_empty() {
@@ -1009,6 +1032,9 @@ async fn run() -> Result<()> {
     }
     if let Some(code) = rmail_common::admin_setup::start(&mut conn)? {
         web_log!("warn", "admin_setup_mode", { "setup_code": code, "reason": "no admin account exists; open the console on this machine and enter the setup code (also shown by `rmail_ctl setup-code`)" });
+    }
+    if let Some(db) = &state.db_path {
+        finish_removals(Path::new(db), &state.mail_root);
     }
     let state = Arc::new(state);
     let app = api::router(state.clone());
@@ -2481,8 +2507,51 @@ mod tests {
             assert!(refused.starts_with("HTTP/1.1 403"), "{path}: {refused}");
         }
 
+        // Resetting users' does not reach the administrator's.
+        for name in [
+            "admin console",
+            "Admin Console ",
+            "root",
+            "nobody@example.test",
+        ] {
+            let body = json!({ "address": name }).to_string();
+            for auth in [&app, &cookie] {
+                let refused = send(post("/api/accounts/two-factor-reset", &body, auth)).await;
+                assert!(refused.starts_with("HTTP/1.1 400"), "{name}: {refused}");
+            }
+        }
+        assert!(
+            two_factor::status(&db_path, &two_factor::Admin)
+                .unwrap()
+                .enabled
+        );
+
+        // A new password ends app passwords too, unless told not to.
+        let change = |keep: bool| {
+            let body = json!({
+                "username": "root",
+                "current_password": "secret",
+                "new_password": "secret-but-longer-1",
+                "keep_app_passwords": keep,
+            });
+            post("/api/admin/credentials", &body.to_string(), &cookie)
+        };
+        let kept = send(change(true)).await;
+        assert!(kept.starts_with("HTTP/1.1 200"), "{kept}");
+        assert!(send(get(&app)).await.starts_with("HTTP/1.1 200"));
+        let cookie = format!("Cookie: {}\r\n", cookie_from(&kept));
+        let body = json!({
+            "username": "root",
+            "current_password": "secret-but-longer-1",
+            "new_password": "secret-but-longer-2",
+        });
+        let changed = send(post("/api/admin/credentials", &body.to_string(), &cookie)).await;
+        assert!(changed.starts_with("HTTP/1.1 200"), "{changed}");
+        assert!(send(get(&app)).await.starts_with("HTTP/1.1 401"));
+        let login = r#"{"username":"root","password":"secret-but-longer-2"}"#;
+
         // The way back in without phone or codes: rmail_ctl.
-        assert!(two_factor::disable(&db_path, two_factor::ADMIN_ACCOUNT).unwrap());
+        assert!(two_factor::disable(&db_path, &two_factor::Admin).unwrap());
         assert!(
             send(post("/api/login", login, ""))
                 .await

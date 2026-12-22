@@ -391,7 +391,7 @@ async fn admin_account(state: &AdminState) -> Result<Option<Admin>> {
         let conn = rmail_common::settings::open(&db_path)?;
         let user = rmail_common::settings::get_string(&conn, "global.web_admin_user")?;
         let hash = rmail_common::settings::get_string(&conn, "global.web_admin_password_hash")?;
-        let secret = two_factor::secret_of(Path::new(&db_path), two_factor::ADMIN_ACCOUNT)?;
+        let secret = two_factor::secret_of(Path::new(&db_path), &two_factor::Admin)?;
         Ok((user.zip(hash), secret))
     })
     .await?;
@@ -465,7 +465,7 @@ async fn authenticate(
     {
         let password = basic_password.clone();
         let passed = blocking(move || {
-            two_factor::check_app_password(Path::new(&db), two_factor::ADMIN_ACCOUNT, &password)
+            two_factor::check_app_password(Path::new(&db), &two_factor::Admin, &password)
         })
         .await
         .unwrap_or(false);
@@ -905,6 +905,9 @@ async fn reset_two_factor(State(state): State<Shared>, body: Bytes) -> Response 
     };
     outcome(
         blocking(move || {
+            if !rmail_common::db::mailbox_exists(Path::new(&db), &input.address)? {
+                anyhow::bail!("no mailbox {}", input.address);
+            }
             let removed = rmail_common::two_factor::disable(Path::new(&db), &input.address)?;
             Ok(json!({ "result": if removed { "reset" } else { "not_enabled" } }))
         })
@@ -1582,6 +1585,9 @@ struct CredentialsRequest {
     #[serde(default)]
     current_password: String,
     new_password: String,
+    /// Leave the app passwords for scripts working.
+    #[serde(default)]
+    keep_app_passwords: bool,
 }
 
 /// The username as stored, if it and the password are acceptable.
@@ -1748,17 +1754,14 @@ async fn change_credentials(
         Err(err) => return error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
     };
     let (stored_user, stored_hash) = (username.clone(), hash.clone());
+    let keep = input.keep_app_passwords;
     let result = blocking(move || {
-        let mut conn = rmail_common::settings::open(&db)?;
-        rmail_common::settings::write_raw(
-            &mut conn,
-            &rmail_common::admin_setup::credentials(&stored_user, &stored_hash),
-        )
+        rmail_common::admin_setup::change(Path::new(&db), &stored_user, &stored_hash, keep)
     })
     .await;
     match result {
-        Ok(_) => {
-            web_log!("info", "admin_credentials_changed", { "user": username });
+        Ok(revoked) => {
+            web_log!("info", "admin_credentials_changed", { "user": username, "app_passwords_removed": revoked });
             // The new hash invalidates every other session; keep this one.
             (admin.user, admin.hash) = (username.clone(), hash);
             with_cookie(
