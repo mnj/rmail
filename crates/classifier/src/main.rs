@@ -127,13 +127,16 @@ fn load_runtime(config: Config, previous: &Models) -> Runtime {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    rmail_common::logfile::record_exit(run().await)
+}
+
+async fn run() -> Result<()> {
     let cfg_path =
         std::env::var("RMAIL_CONFIG").unwrap_or_else(|_| "config/example.toml".to_string());
     let config = Config::load(&cfg_path).with_context(|| format!("loading {cfg_path}"))?;
     rmail_common::runtime::set_log_level(config.global.log_level.as_deref());
     let mail_root = PathBuf::from(&config.global.mail_root);
-    rmail_common::runtime::redirect_stdio_to_log(&mail_root, "classifier")
-        .context("redirecting logs")?;
+    rmail_common::logfile::open(&mail_root, "classifier")?;
     if let Err(error) = rmail_common::settings::record_service_start(&config, "classifier") {
         classifier_log!("warn", "service_state_failed", { "error": format!("{error:#}") });
     }

@@ -390,12 +390,6 @@ struct CatchallRequest {
     target: Option<String>,
 }
 
-fn tail_lines(s: &str, n: usize) -> String {
-    let mut out: Vec<&str> = s.lines().rev().take(n).collect();
-    out.reverse();
-    out.join("\n")
-}
-
 fn admin_app_html() -> &'static str {
     r##"<!doctype html>
 <html lang="en">
@@ -994,12 +988,16 @@ fn spawn_listener(
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    rmail_common::logfile::record_exit(run().await)
+}
+
+async fn run() -> Result<()> {
     let cfg_path =
         std::env::var("RMAIL_CONFIG").unwrap_or_else(|_| "config/example.toml".to_string());
     let cfg = Config::load(&cfg_path).with_context(|| format!("loading {cfg_path}"))?;
     rmail_common::runtime::set_log_level(cfg.global.log_level.as_deref());
     let mail_root = PathBuf::from(&cfg.global.mail_root);
-    rmail_common::runtime::redirect_stdio_to_log(&mail_root, "web").context("redirecting logs")?;
+    rmail_common::logfile::open(&mail_root, "web")?;
     if let Err(error) = rmail_common::settings::record_service_start(&cfg, "web") {
         web_log!("warn", "service_state_failed", { "error": format!("{error:#}") });
     }

@@ -70,6 +70,10 @@ pub(crate) const MAX_SASL_RESPONSE_BYTES: usize = 64 * 1024;
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    rmail_common::logfile::record_exit(run().await)
+}
+
+async fn run() -> Result<()> {
     let cfg_path =
         std::env::var("RMAIL_CONFIG").unwrap_or_else(|_| "config/example.toml".to_string());
     let cfg = Config::load(&cfg_path).context(format!("loading {}", cfg_path))?;
@@ -87,8 +91,7 @@ async fn main() -> Result<()> {
     // Host names GENURLAUTH and URLFETCH accept in IMAP URLs (RFC 4467).
     rmail_common::urlauth::set_server_names(rmail_common::urlauth::server_names_from_config(&cfg));
     let mail_root = cfg.global.mail_root.clone();
-    rmail_common::runtime::redirect_stdio_to_log(std::path::Path::new(&mail_root), "imapd")
-        .context("redirecting logs")?;
+    rmail_common::logfile::open(std::path::Path::new(&mail_root), "imapd")?;
     let _metrics_task = rmail_common::metrics::spawn_prometheus_snapshot_task(
         std::path::Path::new(&mail_root),
         "imapd",

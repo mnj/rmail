@@ -38,6 +38,7 @@ pub mod imap_state;
 pub mod jmap;
 pub mod journal;
 pub mod local_submit;
+pub mod logfile;
 pub mod mail_auth;
 pub mod maildir;
 pub mod message_size;

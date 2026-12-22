@@ -30,14 +30,10 @@ pub fn structured_log(level: &str, component: &str, event: &str, fields: serde_j
         return;
     }
     let encoded = structured_log_value(level, component, event, fields).to_string();
-    if matches!(level, "error" | "warn") {
-        eprintln!("{encoded}");
-    } else {
-        println!("{encoded}");
-    }
+    crate::logfile::write(level, &encoded);
 }
 
-fn structured_log_value(
+pub(crate) fn structured_log_value(
     level: &str,
     component: &str,
     event: &str,
@@ -161,7 +157,6 @@ pub async fn wait_for_shutdown_signal() -> Result<()> {
     Ok(())
 }
 use std::fs::OpenOptions;
-use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
 pub fn delivered_count_path(mail_root: &Path) -> PathBuf {
@@ -222,37 +217,6 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         return false;
     }
     a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
-}
-
-pub fn log_path(mail_root: &Path, component: &str) -> PathBuf {
-    mail_root.join("logs").join(format!("{}.log", component))
-}
-
-pub fn redirect_stdio_to_log(mail_root: &Path, component: &str) -> Result<()> {
-    let path = log_path(mail_root, component);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("creating log dir {}", parent.display()))?;
-    }
-
-    let file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-        .with_context(|| format!("opening log file {}", path.display()))?;
-    let fd = file.as_raw_fd();
-
-    unsafe {
-        if libc::dup2(fd, libc::STDOUT_FILENO) == -1 {
-            return Err(std::io::Error::last_os_error()).context("redirecting stdout");
-        }
-        if libc::dup2(fd, libc::STDERR_FILENO) == -1 {
-            return Err(std::io::Error::last_os_error()).context("redirecting stderr");
-        }
-    }
-
-    std::mem::forget(file);
-    Ok(())
 }
 
 #[cfg(test)]
