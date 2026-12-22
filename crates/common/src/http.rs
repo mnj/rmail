@@ -134,6 +134,9 @@ impl TrustedProxies {
 
 /// The addresses in a comma-separated forwarding header, oldest first;
 /// `None` for an entry that is not an address (`unknown`, `_hidden`).
+///
+/// Split as bytes: what a client puts to the left of the proxy's entry must
+/// not make that entry unreadable.
 fn hops<'a>(
     headers: &'a HeaderMap,
     name: &str,
@@ -142,9 +145,19 @@ fn hops<'a>(
     headers
         .get_all(name)
         .iter()
-        .flat_map(|value| value.to_str().unwrap_or("unknown").split(','))
-        .map(|hop| node(hop).and_then(node_ip))
+        .flat_map(|value| value.as_bytes().split(|byte| *byte == b','))
+        .map(|hop| {
+            std::str::from_utf8(hop)
+                .ok()
+                .and_then(&node)
+                .and_then(node_ip)
+        })
         .collect()
+}
+
+/// Whether the request says it was forwarded for someone, readable or not.
+fn is_forwarded(headers: &HeaderMap) -> bool {
+    headers.contains_key("x-forwarded-for") || headers.contains_key("forwarded")
 }
 
 /// The `for=` node of one `Forwarded` element (RFC 7239 section 4).
@@ -469,8 +482,10 @@ impl HttpServer {
             };
             request.extensions_mut().insert(Peer(Some(peer)));
             // Requests the proxy makes itself, such as health checks, are
-            // not limited: they say nothing about any client.
-            let slot = (proxied && !self.trusted.contains(client))
+            // not limited: they say nothing about any client. One that was
+            // forwarded for a client the proxy did not name counts as the
+            // proxy's, so hiding is no way around the limit.
+            let slot = (proxied && is_forwarded(request.headers()))
                 .then(|| self.clients.acquire(client).ok_or(peer));
             let slot = slot.transpose();
             if let Err(peer) = &slot {
@@ -557,7 +572,9 @@ where
         .timer(TokioTimer::new())
         .header_read_timeout(HEADER_READ_TIMEOUT)
         .keep_alive(true)
-        // Finish queued requests when the client half-closes its side.
+        // Finish queued requests when the client half-closes its side. That
+        // hides one that is gone until something is sent to it, so responses
+        // without an end have to send something now and then.
         .half_close(true)
         .title_case_headers(true)
         .serve_connection(TokioIo::new(StallGuard::new(stream)), service);
@@ -690,6 +707,11 @@ mod tests {
             resolve("127.0.0.1", &[(xff, "203.0.113.9"), (xff, "198.51.100.7")]),
             "198.51.100.7"
         );
+        // Nothing the client puts there hides what the proxy added.
+        let mut odd = HeaderMap::new();
+        odd.append(xff, HeaderValue::from_bytes(b"\xe9, 198.51.100.7").unwrap());
+        let client = trusted.client_ip("127.0.0.1".parse().unwrap(), &odd);
+        assert_eq!(client.to_string(), "198.51.100.7");
         // Something that is not an address ends the walk.
         assert_eq!(
             resolve("127.0.0.1", &[(xff, "198.51.100.7, unknown")]),
@@ -875,6 +897,53 @@ mod tests {
         assert!(other.ends_with("198.51.100.2"), "{other}");
         release.send(true).unwrap();
         assert!(answers(&mut hanging, "").await.unwrap().contains("200 OK"));
+    }
+
+    #[tokio::test]
+    async fn hiding_the_client_is_no_way_around_the_limit() {
+        let router =
+            Router::new()
+                .route("/hang", get(std::future::pending::<()>))
+                .route(
+                    "/",
+                    get(|axum::Extension(peer): axum::Extension<Peer>| async move {
+                        peer.label().unwrap()
+                    }),
+                );
+        let security = SecurityConfig {
+            http_max_connections_per_client: 1,
+            http_trusted_proxies: vec!["127.0.0.1".into()],
+            ..SecurityConfig::default()
+        };
+        let (server, _shutdown) = serve(security, router);
+        let request =
+            |path: &str, headers: &str| format!("GET {path} HTTP/1.1\r\nHost: h\r\n{headers}\r\n");
+        // Headers that say nothing certain about the client.
+        let hidden = "X-Forwarded-For: unknown\r\n";
+        let conflicting = "X-Forwarded-For: 198.51.100.7\r\nForwarded: for=203.0.113.9\r\n";
+        let mut hanging = connect(&server, "127.0.0.1:1");
+        hanging
+            .write_all(request("/hang", hidden).as_bytes())
+            .await
+            .unwrap();
+        let mut proxy = connect(&server, "127.0.0.1:2");
+        let refused = async {
+            while !answers(&mut proxy, &request("/", hidden))
+                .await
+                .unwrap()
+                .contains("503 Service Unavailable")
+            {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), refused)
+            .await
+            .expect("hidden clients count together");
+        let answer = answers(&mut proxy, &request("/", conflicting)).await;
+        assert!(answer.unwrap().contains("503 Service Unavailable"));
+        // The proxy's own requests, such as health checks, are not limited.
+        let answer = answers(&mut proxy, &request("/", "")).await.unwrap();
+        assert!(answer.contains("200 OK"), "{answer}");
     }
 
     #[tokio::test(start_paused = true)]

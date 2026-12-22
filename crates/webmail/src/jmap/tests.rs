@@ -1434,3 +1434,30 @@ async fn guesses_at_one_account_leave_those_signed_in_there_alone() {
     }
     assert_eq!(sign_in(&state, FRIEND, "secret").await, 429);
 }
+
+/// A client that has gone away is noticed also when it asked for no pings,
+/// so that it does not go on holding its connection.
+#[tokio::test(start_paused = true)]
+async fn an_event_stream_nobody_reads_ends() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let td = tempfile::tempdir().unwrap();
+    let state = state(&td, None);
+    let (mut client, server) = tokio::io::duplex(64 * 1024);
+    let served = tokio::spawn(rmail_common::http::serve_connection(
+        server,
+        None,
+        router(state.clone()),
+        None,
+    ));
+    let request = format!(
+        "GET /jmap/eventsource/?types=*&closeafter=no&ping=0 HTTP/1.1\r\nHost: h\r\nAuthorization: {}\r\n\r\n",
+        basic(USER, "secret")
+    );
+    client.write_all(request.as_bytes()).await.unwrap();
+    let mut start = [0u8; 15];
+    client.read_exact(&mut start).await.unwrap();
+    assert_eq!(&start, b"HTTP/1.1 200 OK");
+    drop(client);
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(120), served).await;
+    let _ = ended.expect("noticed").unwrap();
+}

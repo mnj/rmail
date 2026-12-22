@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use axum::Extension;
 use axum::extract::{Query, State};
 use axum::http::HeaderMap;
-use axum::response::sse::{Event, Sse};
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use futures_util::stream;
 use rmail_common::http::Peer;
@@ -26,6 +26,8 @@ use crate::api::AppState;
 
 const POLL: Duration = Duration::from_secs(3);
 const MAX_LIFETIME: Duration = Duration::from_secs(30 * 60);
+/// How often a stream with nothing to tell sends something all the same.
+const KEEP_ALIVE: Duration = Duration::from_secs(30);
 /// Polls that may fail in a row before the stream ends.
 const MAX_FAILURES: u32 = 5;
 const TYPES: &[&str] = &[
@@ -250,5 +252,9 @@ pub(crate) async fn event_source(
             }
         }
     });
-    Sse::new(events).into_response()
+    // A comment, which clients skip, also when no pings were asked for: it is
+    // how a client that has gone away is noticed.
+    Sse::new(events)
+        .keep_alive(KeepAlive::new().interval(KEEP_ALIVE))
+        .into_response()
 }

@@ -2282,20 +2282,43 @@ pub(crate) mod tests {
         state: &Arc<AppState>,
         waiting: impl Future<Output = TestResponse>,
     ) -> TestResponse {
-        // More than once, as the first may come before the request got to wait.
+        let changing = std::sync::atomic::AtomicBool::new(false);
         let change = async {
-            for n in 0..40 {
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            let phone = |n| {
                 rmail_common::two_factor::create_app_password(
                     &state.db_path,
                     "user@example.test",
                     &format!("Device {n}"),
                 )
+                .unwrap()
+            };
+            // One more way in takes nothing from the others.
+            for n in 0..8 {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                phone(n);
+            }
+            changing.store(true, std::sync::atomic::Ordering::SeqCst);
+            // More than once, as the first may come before the request got to
+            // wait.
+            for n in 8..40 {
+                let (made, _) = phone(n);
+                rmail_common::two_factor::revoke_app_password(
+                    &state.db_path,
+                    "user@example.test",
+                    made.id,
+                )
                 .unwrap();
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             }
         };
         tokio::select! {
-            answer = waiting => answer,
+            answer = waiting => {
+                assert!(
+                    changing.load(std::sync::atomic::Ordering::SeqCst),
+                    "ended by a new app password"
+                );
+                answer
+            }
             () = change => panic!("still waiting"),
         }
     }
