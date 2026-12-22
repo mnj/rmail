@@ -967,6 +967,7 @@ pub fn recent_count(
     Ok(count as usize)
 }
 
+/// A folder and its messages, by ascending UID.
 pub fn load_folder(
     maildir_root: &Path,
     domain: &str,
@@ -2543,6 +2544,16 @@ fn directory_generation(path: &Path) -> Result<i64> {
     Ok(hasher.finish() as i64)
 }
 
+/// Ascending UID is the order of IMAP sequence numbers (RFC 3501 section
+/// 2.3.1.2). File names are not: a moved message keeps an old one, and
+/// deliveries from outside choose their own. `idx_messages_folder_uid`
+/// serves the query in this order, without a sort.
+const LIST_MESSAGES_SQL: &str =
+    "SELECT uid, filename, subdir, flags, size, internaldate, internaldate_tz, save_date, modseq,
+            email_id
+     FROM messages WHERE folder_id = ?1 ORDER BY uid";
+
+/// The messages of a folder by ascending UID.
 fn list_messages_for_folder(
     conn: &Connection,
     maildir_root: &Path,
@@ -2552,11 +2563,7 @@ fn list_messages_for_folder(
 ) -> Result<Vec<Message>> {
     let dir = mailbox_dir(maildir_root, domain, localpart, &folder.name)?;
     let folder_id = folder_id(conn, &folder.name)?.context("missing folder")?;
-    let mut stmt = conn.prepare(
-        "SELECT uid, filename, subdir, flags, size, internaldate, internaldate_tz, save_date, modseq,
-                email_id
-         FROM messages WHERE folder_id = ?1 ORDER BY filename",
-    )?;
+    let mut stmt = conn.prepare(LIST_MESSAGES_SQL)?;
     let rows = stmt.query_map(params![folder_id], |row| {
         let flags_text: String = row.get(3)?;
         Ok((
@@ -2671,6 +2678,38 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(scan_count(), 3);
+    }
+
+    #[test]
+    fn folders_list_messages_by_uid_without_sorting() {
+        let td = tempfile::tempdir().unwrap();
+        init_account(td.path(), "example.test", "user").unwrap();
+        let load = || {
+            load_folder(td.path(), "example.test", "user", "INBOX")
+                .unwrap()
+                .1
+                .into_iter()
+                .map(|message| message.uid)
+                .collect::<Vec<_>>()
+        };
+        let inbox = mailbox_dir(td.path(), "example.test", "user", "INBOX").unwrap();
+        // Each later delivery sorts before the earlier ones by file name.
+        for (index, name) in ["c", "b", "a"].into_iter().enumerate() {
+            write_msg(&inbox, name, b"Subject: x\r\n\r\nbody");
+            assert_eq!(load(), (1..=index as u64 + 1).collect::<Vec<_>>());
+        }
+
+        let conn = Connection::open(state_db_path(td.path(), "example.test", "user")).unwrap();
+        let plan = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {LIST_MESSAGES_SQL}"))
+            .unwrap()
+            .query_map([1], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+            .join("\n");
+        assert!(plan.contains("idx_messages_folder_uid"), "{plan}");
+        assert!(!plan.contains("TEMP B-TREE"), "{plan}");
     }
 
     #[test]

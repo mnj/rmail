@@ -645,7 +645,7 @@ pub(crate) fn uids_from_set(
     uid_set: &str,
     msgs: &[(u64, std::path::PathBuf, Vec<String>, u64)],
 ) -> Vec<u64> {
-    let max_uid = msgs.iter().map(|(uid, _, _, _)| *uid).max().unwrap_or(0);
+    let max_uid = msgs.last().map_or(0, |message| message.0);
     SequenceSet::parse(uid_set, max_uid)
         .map(|set| {
             msgs.iter()
@@ -941,6 +941,18 @@ impl SearchCriterion {
                 left.uses_sequence_numbers() || right.uses_sequence_numbers()
             }
             SearchCriterion::And(criteria) => criteria.iter().any(Self::uses_sequence_numbers),
+            _ => false,
+        }
+    }
+
+    /// Whether a UID set in the criterion uses `*`, so what it matches
+    /// depends on the highest UID in the mailbox.
+    pub(crate) fn uses_highest_uid(&self) -> bool {
+        match self {
+            SearchCriterion::UidSet(set) => set.contains('*'),
+            SearchCriterion::Not(inner) => inner.uses_highest_uid(),
+            SearchCriterion::Or(left, right) => left.uses_highest_uid() || right.uses_highest_uid(),
+            SearchCriterion::And(criteria) => criteria.iter().any(Self::uses_highest_uid),
             _ => false,
         }
     }
@@ -1687,10 +1699,24 @@ fn has_flag(flags: &[String], wanted: &str) -> bool {
     flags.iter().any(|flag| flag.eq_ignore_ascii_case(wanted))
 }
 
+/// The values `*` stands for: the number of messages in a sequence set, the
+/// highest UID in a UID set. Both are 0 for an empty mailbox, where no set
+/// matches anything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SetBounds {
+    pub(crate) messages: u64,
+    pub(crate) highest_uid: u64,
+}
+
+/// Whether `set` holds `value`, with `*` standing for `star`.
+fn set_contains(set: &str, star: u64, value: u64) -> bool {
+    SequenceSet::parse(set, star).is_some_and(|set| set.contains(value))
+}
+
 pub(crate) fn search_matches(
     criterion: &SearchCriterion,
     msg: &SearchMessage<'_>,
-    total: usize,
+    bounds: SetBounds,
 ) -> bool {
     match criterion {
         SearchCriterion::All => true,
@@ -1710,10 +1736,8 @@ pub(crate) fn search_matches(
         SearchCriterion::New => has_flag(msg.flags, "\\Recent") && !has_flag(msg.flags, "\\Seen"),
         SearchCriterion::Keyword(keyword) => has_flag(msg.flags, keyword),
         SearchCriterion::Unkeyword(keyword) => !has_flag(msg.flags, keyword),
-        SearchCriterion::SeqSet(set) => ids_from_set(set, total as u64).contains(&(msg.seq as u64)),
-        SearchCriterion::UidSet(set) => {
-            ids_from_set(set, msg.uid.max(total as u64)).contains(&msg.uid)
-        }
+        SearchCriterion::SeqSet(set) => set_contains(set, bounds.messages, msg.seq as u64),
+        SearchCriterion::UidSet(set) => set_contains(set, bounds.highest_uid, msg.uid),
         SearchCriterion::SavedResult => msg.in_saved_result,
         SearchCriterion::Younger(seconds) => {
             let cutoff = msg
@@ -1773,11 +1797,11 @@ pub(crate) fn search_matches(
             Some(indexed) => indexed,
             None => contains_unicode_casefold(msg.data, value),
         },
-        SearchCriterion::Not(inner) => !search_matches(inner, msg, total),
+        SearchCriterion::Not(inner) => !search_matches(inner, msg, bounds),
         SearchCriterion::Or(left, right) => {
-            search_matches(left, msg, total) || search_matches(right, msg, total)
+            search_matches(left, msg, bounds) || search_matches(right, msg, bounds)
         }
-        SearchCriterion::And(items) => items.iter().all(|item| search_matches(item, msg, total)),
+        SearchCriterion::And(items) => items.iter().all(|item| search_matches(item, msg, bounds)),
     }
 }
 
@@ -2613,21 +2637,25 @@ mod tests {
             data,
             fts: None,
         };
+        let bounds = SetBounds {
+            messages: 1,
+            highest_uid: 1,
+        };
 
         assert!(search_matches(
             &SearchCriterion::Header("Subject".into(), "re\u{301}sume\u{301}".into()),
             &message,
-            1,
+            bounds,
         ));
         assert!(search_matches(
             &SearchCriterion::Body("καλημέρα".into()),
             &message,
-            1,
+            bounds,
         ));
         assert!(search_matches(
             &SearchCriterion::Text("ÅNGSTRÖM".into()),
             &message,
-            1,
+            bounds,
         ));
     }
 

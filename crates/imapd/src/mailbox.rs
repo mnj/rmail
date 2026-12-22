@@ -32,6 +32,8 @@ pub(crate) struct SelectedMailbox {
     /// RFC 8474 MAILBOXID.
     pub(crate) mailbox_id: String,
     pub(crate) read_only: bool,
+    /// `(uid, path, flags, modseq)` by ascending UID; the position is the
+    /// message sequence number (RFC 3501 section 2.3.1.2).
     pub(crate) msgs: Vec<(u64, PathBuf, Vec<String>, u64)>,
     pub(crate) internal_dates: HashMap<u64, (i64, i32)>,
     pub(crate) save_dates: HashMap<u64, i64>,
@@ -130,6 +132,20 @@ impl MailboxSyncEvent {
 }
 
 impl SelectedMailbox {
+    /// What `*` stands for in a UID set: the highest UID in the client's
+    /// view of the mailbox, or 0 when it is empty.
+    pub(crate) fn highest_uid(&self) -> u64 {
+        self.msgs.last().map_or(0, |message| message.0)
+    }
+
+    /// The values `*` takes in the sets of a search.
+    pub(crate) fn set_bounds(&self) -> crate::parser::SetBounds {
+        crate::parser::SetBounds {
+            messages: self.msgs.len() as u64,
+            highest_uid: self.highest_uid(),
+        }
+    }
+
     /// The message was expunged by another session but its expunge has not
     /// been reported yet, so it still occupies a sequence number.
     pub(crate) fn is_expunged(&self, uid: u64) -> bool {

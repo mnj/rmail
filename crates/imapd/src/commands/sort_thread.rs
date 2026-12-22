@@ -188,6 +188,7 @@ fn execute_sort(
 ) -> anyhow::Result<Vec<sort::SortRecord>> {
     let mut records = Vec::new();
     let now = chrono::Utc::now().timestamp();
+    let bounds = selected.set_bounds();
     for (index, (uid, path, flags, _)) in selected.msgs.iter().enumerate() {
         // Expunged by another session; the file may already be gone.
         if selected.is_expunged(*uid) {
@@ -221,7 +222,7 @@ fn execute_sort(
             data: &data,
             fts: None,
         };
-        if parser::search_matches(&request.search, &message, selected.msgs.len()) {
+        if parser::search_matches(&request.search, &message, bounds) {
             records.push(sort::SortRecord::from_message(
                 index as u64 + 1,
                 *uid,
@@ -242,6 +243,7 @@ fn execute_thread(
     debug_assert!(matches!(request.charset.as_str(), "UTF-8" | "US-ASCII"));
     let mut messages = Vec::new();
     let now = chrono::Utc::now().timestamp();
+    let bounds = selected.set_bounds();
     for (index, (uid, path, flags, _)) in selected.msgs.iter().enumerate() {
         // Expunged by another session; the file may already be gone.
         if selected.is_expunged(*uid) {
@@ -270,7 +272,7 @@ fn execute_thread(
             data: &data,
             fts: None,
         };
-        if parser::search_matches(&request.search, &search_message, selected.msgs.len()) {
+        if parser::search_matches(&request.search, &search_message, bounds) {
             messages.push(thread::ThreadMessage::from_message(
                 index as u64 + 1,
                 *uid,
