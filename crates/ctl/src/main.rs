@@ -1192,20 +1192,37 @@ async fn run(cli: Cli) -> Result<()> {
                 } => {
                     let path = std::path::Path::new(&file);
                     let manifest = rmail_common::backup::read_manifest(path)?;
-                    let summary = if manifest.kind == "account" {
-                        rmail_common::backup::restore_account(
+                    let (summary, moved_aside) = if manifest.kind == "account" {
+                        let restored = rmail_common::backup::restore_account(
                             path,
                             &sources.mail_root,
                             as_address.as_deref(),
                             force,
-                        )?
+                        )?;
+                        (restored.summary, restored.moved_aside)
                     } else {
                         if as_address.is_some() {
                             anyhow::bail!("--as is for account backups");
                         }
-                        rmail_common::backup::restore_full(path, &sources, force)?
+                        let summary = rmail_common::backup::restore_full(path, &sources, force)?;
+                        (summary, Vec::new())
                     };
                     println!("restored {} files, {}", summary.files, size(summary.bytes));
+                    if !moved_aside.is_empty() {
+                        println!(
+                            "The account's previous data was moved aside. Mail that arrived after \
+                             the backup was made is only there:"
+                        );
+                        for path in moved_aside {
+                            println!("  {}", path.display());
+                        }
+                    } else if force && manifest.kind != "account" {
+                        println!(
+                            "Data that was there before was moved aside, to the same names with \
+                             .before-restore-<time> added. Mail that arrived after the backup was \
+                             made is only there."
+                        );
+                    }
                 }
             }
         }

@@ -796,7 +796,7 @@ async fn related_messages(
             let Some(message) = messages.iter().find(|m| *current == validity && m.uid == u) else {
                 continue;
             };
-            let Ok(raw) = std::fs::read(&message.path) else {
+            let Ok(raw) = rmail_common::maildir::read_message_file(&message.path) else {
                 continue;
             };
             let parsed = parse_message(&raw);
@@ -1257,7 +1257,7 @@ async fn message_list(
         let labels = organize::labels(&state.mail_root, &session.domain, &session.localpart);
         messages.sort_by(|a, b| b.internaldate.cmp(&a.internaldate).then(b.uid.cmp(&a.uid)));
         let read = |message: &imap_state::Message| {
-            std::fs::read(&message.path)
+            rmail_common::maildir::read_message_file(&message.path)
                 .ok()
                 .map(|raw| parse_message(&raw))
         };
@@ -1587,7 +1587,7 @@ async fn message_detail(
             .into_iter()
             .find(|message| message.uid == uid)
             .ok_or_else(|| anyhow::anyhow!("no such message"))?;
-        let bytes = std::fs::read(&message.path)?;
+        let bytes = rmail_common::maildir::read_message_file(&message.path)?;
         let invitation = invitation_card(&state, &session, &bytes, !location.shared);
         let booking = if location.shared {
             None
@@ -1706,7 +1706,7 @@ async fn answer_invitation(
                 invitations::Refused::NotAnInvitation,
             )));
         };
-        let bytes = std::fs::read(&message.path)?;
+        let bytes = rmail_common::maildir::read_message_file(&message.path)?;
         let user = crate::jmap::User {
             address: session.address.clone(),
             domain: session.domain.clone(),
@@ -1904,8 +1904,11 @@ async fn attachment(
             .into_iter()
             .find(|message| message.uid == uid)
             .ok_or_else(|| anyhow::anyhow!("no such message"))?;
-        attachment_data(&std::fs::read(&message.path)?, index)
-            .ok_or_else(|| anyhow::anyhow!("no such attachment"))
+        attachment_data(
+            &rmail_common::maildir::read_message_file(&message.path)?,
+            index,
+        )
+        .ok_or_else(|| anyhow::anyhow!("no such attachment"))
     })
     .await;
     let Ok((meta, bytes)) = result else {
@@ -1975,7 +1978,7 @@ async fn raw_message(
             .into_iter()
             .find(|message| message.uid == uid)
             .ok_or_else(|| anyhow::anyhow!("no such message"))?;
-        Ok(std::fs::read(&message.path)?)
+        Ok(rmail_common::maildir::read_message_file(&message.path)?)
     })
     .await;
     let Ok(bytes) = result else {
@@ -3044,7 +3047,7 @@ pub(crate) mod tests {
             "the body is sent as it is"
         );
         let copy = &imap_state::load_folder(&root, d, l, "Sent").unwrap().1[0];
-        let copy = std::fs::read(&copy.path).unwrap();
+        let copy = rmail_common::maildir::read_message_file(&copy.path).unwrap();
         assert_eq!(rmail_common::mime::protection(&copy), Some("pgp-signed"));
 
         // A body that a server on the way would re-encode is refused.

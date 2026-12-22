@@ -996,7 +996,7 @@ async fn resolve_catenate_url(
         if message.size > rmail_common::message_size::max_stored_bytes() as u64 {
             anyhow::bail!("source message exceeds CATENATE size limit");
         }
-        let data = std::fs::read(message.path)?;
+        let data = rmail_common::maildir::read_message_file(&message.path)?;
         parsed.section.map_or(Ok(data.clone()), |section| {
             rmail_common::mime_section::extract_section(&data, &section)
                 .ok_or_else(|| anyhow::anyhow!("message section not found"))

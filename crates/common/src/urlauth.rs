@@ -717,7 +717,7 @@ fn read_part(
     if url.section.is_none() && url.partial.is_none() && message.size > max_bytes {
         return Err(Refusal::TooLarge);
     }
-    let data = std::fs::read(&message.path).map_err(|_| Refusal::Unresolved)?;
+    let data = crate::maildir::read_message_file(&message.path).map_err(|_| Refusal::Unresolved)?;
     let mut data = match &url.section {
         Some(section) => {
             crate::mime_section::extract_section(&data, section).ok_or(Refusal::Unresolved)?

@@ -11,18 +11,21 @@
 //!   directories (messages still being written).
 //! - A restore refuses to write over existing data unless forced, and then
 //!   moves what is there aside (`<path>.before-restore-<time>`) instead of
-//!   deleting it. Archive paths are checked, so an archive cannot write
-//!   outside its targets.
+//!   deleting it. A restore that fails puts it back. Archive paths are
+//!   checked, so an archive cannot write outside its targets.
 
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
+use crate::replace_dir::{self, Replacement};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 const MANIFEST: &str = "rmail-backup.json";
 const FORMAT: u32 = 1;
+/// What a restore adds to the name of what it replaces, followed by the time.
+const ASIDE: &str = ".before-restore-";
 const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 
 /// What a backup was made from, and what a restore writes to.
@@ -153,7 +156,11 @@ fn add_tree(
         }
         let path = entry.path();
         let target = prefix.join(text);
-        if path == scratch {
+        // Nor an account that is being restored: `mail/<domain>/<user>/…`,
+        // only there, because users choose names further down.
+        let restoring =
+            prefix.components().count() == 3 && replace_dir::is_unfinished(text) && kind.is_dir();
+        if path == scratch || restoring {
             continue;
         }
         if kind.is_dir() {
@@ -369,27 +376,56 @@ fn safe(path: &Path) -> Result<PathBuf> {
     Ok(out)
 }
 
-/// Move `path` aside when it exists and is not empty (or refuse without
-/// `force`).
-fn clear(path: &Path, force: bool, stamp: i64) -> Result<()> {
-    let present = if path.is_dir() {
-        fs::read_dir(path)?.next().is_some()
+/// Whether `path` is a file, or a directory with something in it.
+fn is_present(path: &Path) -> Result<bool> {
+    if path.is_dir() {
+        Ok(fs::read_dir(path)?.next().is_some())
     } else {
-        path.exists()
-    };
-    if !present {
-        return Ok(());
+        Ok(path.exists())
     }
-    if !force {
+}
+
+fn refuse_if_present(path: &Path) -> Result<()> {
+    if is_present(path)? {
         bail!(
             "{} already has data; restore with --force to move it aside first",
             path.display()
         );
     }
-    let mut aside = path.as_os_str().to_owned();
-    aside.push(format!(".before-restore-{stamp}"));
-    fs::rename(path, &aside).with_context(|| format!("moving {} aside", path.display()))?;
     Ok(())
+}
+
+/// What a full restore moved out of the way.
+#[derive(Default)]
+struct MovedAside {
+    /// Where each was, and is now.
+    moves: Vec<(PathBuf, PathBuf)>,
+}
+
+impl MovedAside {
+    fn add(&mut self, path: &Path, stamp: i64) -> Result<()> {
+        let aside = replace_dir::unused(path, &format!("{ASIDE}{stamp}"));
+        fs::rename(path, &aside).with_context(|| format!("moving {} aside", path.display()))?;
+        self.moves.push((path.to_path_buf(), aside));
+        Ok(())
+    }
+
+    /// Put everything back. What the restore wrote in its place is kept under
+    /// another name, since something else may have written there too.
+    fn undo(self, stamp: i64) -> Result<()> {
+        for (path, aside) in self.moves {
+            if path.exists() {
+                fs::rename(
+                    &path,
+                    replace_dir::unused(&path, &format!(".failed-restore-{stamp}")),
+                )?;
+            }
+            fs::rename(&aside, &path).with_context(|| {
+                format!("moving {} back to {}", aside.display(), path.display())
+            })?;
+        }
+        Ok(())
+    }
 }
 
 fn unpack(entry: &mut tar::Entry<'_, Reader>, target: &Path, summary: &mut Summary) -> Result<()> {
@@ -405,7 +441,13 @@ fn unpack(entry: &mut tar::Entry<'_, Reader>, target: &Path, summary: &mut Summa
         // Links and devices are never restored.
         return Ok(());
     }
-    let mut file = File::create(target).with_context(|| format!("writing {}", target.display()))?;
+    // Never into a file that is there: a service that is still running could
+    // have created and opened it.
+    let mut file = File::options()
+        .write(true)
+        .create_new(true)
+        .open(target)
+        .with_context(|| format!("creating {}", target.display()))?;
     let bytes = std::io::copy(entry, &mut file)?;
     file.flush()?;
     #[cfg(unix)]
@@ -422,7 +464,8 @@ fn unpack(entry: &mut tar::Entry<'_, Reader>, target: &Path, summary: &mut Summa
 /// Existing data is moved aside with `force`; without it, the restore
 /// refuses to start. The configuration and TLS files are restored only
 /// where none exist yet; an existing configuration gets the backup's
-/// beside it as `<config>.from-backup`.
+/// beside it as `<config>.from-backup`. If the restore fails, the data that
+/// was moved aside is put back.
 pub fn restore_full(archive_path: &Path, targets: &Sources, force: bool) -> Result<Summary> {
     let manifest = read_manifest(archive_path)?;
     if manifest.kind != "full" {
@@ -431,8 +474,31 @@ pub fn restore_full(archive_path: &Path, targets: &Sources, force: bool) -> Resu
             manifest.account.unwrap_or_default()
         );
     }
+    if !force {
+        refuse_if_present(&targets.db)?;
+        refuse_if_present(&targets.mail_root)?;
+    }
     let stamp = now();
-    clear(&targets.db, force, stamp)?;
+    let mut aside = MovedAside::default();
+    let restored = replace_all(archive_path, targets, &manifest, stamp, &mut aside);
+    if restored.is_err() {
+        aside
+            .undo(stamp)
+            .context("the restore failed, and so did putting the old data back")?;
+    }
+    restored
+}
+
+fn replace_all(
+    archive_path: &Path,
+    targets: &Sources,
+    manifest: &Manifest,
+    stamp: i64,
+    aside: &mut MovedAside,
+) -> Result<Summary> {
+    if targets.db.exists() {
+        aside.add(&targets.db, stamp)?;
+    }
     // SQLite side files left by a crash would be replayed into the restored
     // database: they go aside too, with or without one.
     for suffix in ["-wal", "-shm", "-journal"] {
@@ -440,13 +506,12 @@ pub fn restore_full(archive_path: &Path, targets: &Sources, force: bool) -> Resu
         side.push(suffix);
         let side = PathBuf::from(side);
         if side.exists() {
-            let mut aside = side.as_os_str().to_owned();
-            aside.push(format!(".before-restore-{stamp}"));
-            fs::rename(&side, &aside)
-                .with_context(|| format!("moving {} aside", side.display()))?;
+            aside.add(&side, stamp)?;
         }
     }
-    clear(&targets.mail_root, force, stamp)?;
+    if is_present(&targets.mail_root)? {
+        aside.add(&targets.mail_root, stamp)?;
+    }
     fs::create_dir_all(&targets.mail_root)?;
     let mut summary = Summary::default();
     let mut archive = open_archive(archive_path)?;
@@ -471,7 +536,12 @@ pub fn restore_full(archive_path: &Path, targets: &Sources, force: bool) -> Resu
                 Some(config) => {
                     let mut beside = config.as_os_str().to_owned();
                     beside.push(".from-backup");
-                    PathBuf::from(beside)
+                    let beside = PathBuf::from(beside);
+                    // From an earlier restore.
+                    if beside.exists() {
+                        fs::remove_file(&beside)?;
+                    }
+                    beside
                 }
                 None => continue,
             },
@@ -505,17 +575,30 @@ pub fn restore_full(archive_path: &Path, targets: &Sources, force: bool) -> Resu
         };
         unpack(&mut entry, &target, &mut summary)?;
     }
+    if targets.db.exists() {
+        File::open(&targets.db)?.sync_all()?;
+    }
+    replace_dir::sync_tree(&targets.mail_root)?;
     Ok(summary)
 }
 
+/// What an account restore did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoredAccount {
+    pub summary: Summary,
+    /// Where the account's previous data is now, if there was any.
+    pub moved_aside: Vec<PathBuf>,
+}
+
 /// Restore an account backup, as its own account or as `address`. The
-/// account's current data is moved aside with `force`.
+/// account's current data is moved aside with `force`. The services may be
+/// running; if the restore fails, nothing has changed.
 pub fn restore_account(
     archive_path: &Path,
     mail_root: &Path,
     address: Option<&str>,
     force: bool,
-) -> Result<Summary> {
+) -> Result<RestoredAccount> {
     let manifest = read_manifest(archive_path)?;
     if manifest.kind != "account" {
         bail!("this is a full backup; restore it with restore_full");
@@ -525,8 +608,13 @@ pub fn restore_account(
         .or(manifest.account.clone())
         .context("the backup names no account")?;
     let dir = account_dir(mail_root, &address)?;
-    clear(&dir, force, now())?;
-    fs::create_dir_all(&dir)?;
+    if !force {
+        refuse_if_present(&dir)?;
+    }
+    // Filled out of sight and swapped in at the end: sessions may use the
+    // account all the while, and a backup that turns out to be damaged must
+    // not cost the data that is there.
+    let replacement = Replacement::begin(&dir)?;
     let mut summary = Summary::default();
     let mut archive = open_archive(archive_path)?;
     for entry in archive.entries()? {
@@ -538,9 +626,14 @@ pub fn restore_account(
         if rest.as_os_str().is_empty() {
             continue;
         }
-        unpack(&mut entry, &dir.join(rest), &mut summary)?;
+        unpack(&mut entry, &replacement.path().join(rest), &mut summary)?;
     }
-    Ok(summary)
+    let aside = format!("{ASIDE}{}", now());
+    let moved_aside = replacement.finish(force.then_some(&aside))?;
+    Ok(RestoredAccount {
+        summary,
+        moved_aside,
+    })
 }
 
 /// A dated full backup in `dir` (`rmail-YYYYMMDD-HHMMSS.tar.zst`), keeping
@@ -679,6 +772,115 @@ mod tests {
             restore_account(&out, &sources.mail_root, None, false).is_err(),
             "the original has data"
         );
+    }
+
+    /// A backup that is good up to a point after the manifest.
+    fn damaged(backup: &Path) {
+        let data = fs::read(backup).unwrap();
+        fs::write(backup, &data[..data.len() / 2]).unwrap();
+        assert!(read_manifest(backup).is_ok());
+    }
+
+    /// A message that does not compress, larger than the archive's blocks.
+    fn deliver_large(mail_root: &Path) {
+        let data = (0..200_000)
+            .flat_map(|_| rand::random::<u128>().to_le_bytes())
+            .collect::<Vec<_>>();
+        imap_state::deliver_message(mail_root, "example.test", "user", &data).unwrap();
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_failed_account_restore_changes_nothing() {
+        let td = tempfile::tempdir().unwrap();
+        let sources = server(&td.path().join("live"));
+        deliver_large(&sources.mail_root);
+        let out = td.path().join("user.tar.zst");
+        create_account(&sources.mail_root, "user@example.test", &out).unwrap();
+        damaged(&out);
+        let view = || {
+            imap_state::load_folder(&sources.mail_root, "example.test", "user", "INBOX").unwrap()
+        };
+        let before = view();
+        assert!(restore_account(&out, &sources.mail_root, None, true).is_err());
+        assert_eq!(view(), before);
+        let domain = sources.mail_root.join("example.test");
+        assert_eq!(names(&domain.join("user")), ["Maildir"]);
+        // Nor does it leave half an account.
+        let as_other = Some("other@example.test");
+        assert!(restore_account(&out, &sources.mail_root, as_other, false).is_err());
+        assert_eq!(names(&domain), ["user"]);
+    }
+
+    #[test]
+    fn a_failed_full_restore_puts_the_old_data_back() {
+        let td = tempfile::tempdir().unwrap();
+        let sources = server(&td.path().join("live"));
+        deliver_large(&sources.mail_root);
+        let out = td.path().join("full.tar.zst");
+        create_full(&sources, &out).unwrap();
+        damaged(&out);
+        crate::db::add_mailbox(
+            &sources.db,
+            "new@example.test",
+            Some("plain:pw"),
+            None,
+            None,
+        )
+        .unwrap();
+        let mut journal = sources.db.as_os_str().to_owned();
+        journal.push("-wal");
+        fs::write(&journal, b"").unwrap();
+        assert!(restore_full(&out, &sources, true).is_err());
+        assert!(crate::db::mailbox_exists(&sources.db, "new@example.test").unwrap());
+        assert!(Path::new(&journal).exists());
+        let (_, messages) =
+            imap_state::load_folder(&sources.mail_root, "example.test", "user", "INBOX").unwrap();
+        assert_eq!(messages.len(), 2);
+        assert!(
+            !names(&td.path().join("live"))
+                .iter()
+                .any(|n| n.contains(ASIDE))
+        );
+    }
+
+    #[test]
+    fn a_restore_never_writes_into_a_file_that_is_there() {
+        let td = tempfile::tempdir().unwrap();
+        let sources = server(&td.path().join("live"));
+        let out = td.path().join("full.tar.zst");
+        create_full(&sources, &out).unwrap();
+        let mut archive = open_archive(&out).unwrap();
+        let mut entry = archive.entries().unwrap().nth(1).unwrap().unwrap();
+        let taken = td.path().join("taken");
+        fs::write(&taken, b"a service's").unwrap();
+        assert!(unpack(&mut entry, &taken, &mut Summary::default()).is_err());
+        assert_eq!(fs::read(&taken).unwrap(), b"a service's");
+    }
+
+    #[test]
+    fn a_full_backup_leaves_out_an_account_being_restored() {
+        let td = tempfile::tempdir().unwrap();
+        let sources = server(&td.path().join("live"));
+        let count = |name: &str| create_full(&sources, &td.path().join(name)).unwrap().files;
+        let before = count("before.tar.zst");
+        let account = crate::maildir::account_maildir(&sources.mail_root, "example.test", "user");
+        let restoring = Replacement::begin(&account).unwrap();
+        fs::write(restoring.path().join("half"), b"").unwrap();
+        assert_eq!(count("during.tar.zst"), before);
+        // A user's own directory of that name is not one.
+        let name = restoring.path().file_name().unwrap();
+        fs::create_dir(account.join(name)).unwrap();
+        fs::write(account.join(name).join("kept"), b"").unwrap();
+        assert_eq!(count("after.tar.zst"), before + 1);
     }
 
     #[test]

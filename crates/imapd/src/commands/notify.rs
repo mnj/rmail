@@ -478,8 +478,16 @@ pub(crate) struct Snapshot {
     server_metadata: Option<Vec<(String, String)>>,
 }
 
-/// Read the account state the groups in `spec` need.
-pub(crate) fn scan(root: &Path, domain: &str, local: &str, spec: &Spec) -> Result<Snapshot> {
+/// Read the account state the groups in `spec` need. The counts of folders
+/// that did not change since `previous` are taken from it, because counting
+/// reads every message.
+pub(crate) fn scan(
+    root: &Path,
+    domain: &str,
+    local: &str,
+    spec: &Spec,
+    previous: Option<&Snapshot>,
+) -> Result<Snapshot> {
     use rmail_common::imap_state;
 
     let subscriptions = if spec.needs_subscriptions() {
@@ -493,17 +501,23 @@ pub(crate) fn scan(root: &Path, domain: &str, local: &str, spec: &Spec) -> Resul
     let mut folders = HashMap::new();
     for folder in imap_state::list_folders(root, domain, local)? {
         let events = spec.events_for(&folder.name, &is_subscribed);
-        let counts = if events.is_some_and(Events::message_events) {
-            imap_state::folder_summary(root, domain, local, &folder.name)?.map(|summary| Counts {
-                messages: summary.messages,
-                uidnext: summary.folder.uidnext,
-                uidvalidity: summary.folder.uidvalidity,
-                unseen: summary.unseen,
-                highest_modseq: summary.folder.highest_modseq,
-            })
-        } else {
-            None
-        };
+        let counts =
+            if events.is_some_and(Events::message_events) {
+                match known_counts(root, domain, local, &folder, previous)? {
+                    Some(counts) => Some(counts),
+                    None => imap_state::folder_summary(root, domain, local, &folder.name)?.map(
+                        |summary| Counts {
+                            messages: summary.messages,
+                            uidnext: summary.folder.uidnext,
+                            uidvalidity: summary.folder.uidvalidity,
+                            unseen: summary.unseen,
+                            highest_modseq: summary.folder.highest_modseq,
+                        },
+                    ),
+                }
+            } else {
+                None
+            };
         // The selected mailbox may have a SELECTED group with metadata
         // events, so metadata is read for every group that asks for it.
         let wants_metadata = events.is_some_and(|events| events.mailbox_metadata)
@@ -534,6 +548,31 @@ pub(crate) fn scan(root: &Path, domain: &str, local: &str, spec: &Spec) -> Resul
         subscriptions,
         server_metadata,
     })
+}
+
+/// The counts `previous` has for `folder`, if they still hold.
+fn known_counts(
+    root: &Path,
+    domain: &str,
+    local: &str,
+    folder: &rmail_common::imap_state::Folder,
+    previous: Option<&Snapshot>,
+) -> Result<Option<Counts>> {
+    let Some(counts) = previous
+        .and_then(|previous| previous.folders.get(&folder.mailbox_id))
+        .and_then(|folder| folder.counts)
+    else {
+        return Ok(None);
+    };
+    let token = rmail_common::folder_sync::current_token(root, domain, local, &folder.name)?;
+    Ok(token
+        .filter(|token| {
+            token.mailbox_id == folder.mailbox_id
+                && token.uidvalidity == counts.uidvalidity
+                && token.uidnext == counts.uidnext
+                && token.highest_modseq == counts.highest_modseq
+        })
+        .map(|_| counts))
 }
 
 /// Session settings that shape notifications.
@@ -832,9 +871,11 @@ impl Notifier {
         let (local, domain) = mailbox::address_parts(account.address)?;
         let root = account.mail_root.to_string();
         let spec = self.spec.clone();
-        let scanned =
-            tokio::task::spawn_blocking(move || scan(Path::new(&root), &domain, &local, &spec))
-                .await?;
+        let previous = self.snapshot.clone();
+        let scanned = tokio::task::spawn_blocking(move || {
+            scan(Path::new(&root), &domain, &local, &spec, Some(&previous))
+        })
+        .await?;
         let snapshot = match scanned {
             Ok(snapshot) => snapshot,
             Err(error) => {
@@ -896,6 +937,13 @@ impl Notifier {
             allow_expunge: in_idle || group.filter == Filter::Selected,
             ..options
         };
+        if mailbox::is_current(mail_root, current).await {
+            let updates = contexts.refresh(Some(current), options.imap4rev2).await?;
+            if !updates.is_empty() {
+                write(reader, &updates).await?;
+            }
+            return Ok(());
+        }
         let known = current
             .msgs
             .iter()

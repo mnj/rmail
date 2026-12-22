@@ -292,7 +292,7 @@ impl UpdateContext {
             // A file that cannot be read was most likely expunged elsewhere;
             // the message stays unevaluated until synchronization drops it.
             let mut data = if needs_data {
-                match std::fs::read(path) {
+                match rmail_common::maildir::read_message_file(path) {
                     Ok(data) => Some(data),
                     Err(_) => continue,
                 }
@@ -326,7 +326,7 @@ impl UpdateContext {
                     let record = if self.sorted().is_some() {
                         let data = match data.take() {
                             Some(data) => data,
-                            None => match std::fs::read(path) {
+                            None => match rmail_common::maildir::read_message_file(path) {
                                 Ok(data) => data,
                                 Err(_) => {
                                     self.evaluated.remove(uid);
@@ -579,6 +579,7 @@ mod tests {
             uidvalidity: 1,
             uidnext: uids.last().map_or(1, |uid| uid + 1),
             highest_modseq: 1,
+            layout: 0,
             mailbox_id: "Ftest".to_string(),
             read_only: false,
             msgs: uids

@@ -110,7 +110,7 @@ pub(crate) fn get(ctx: &mut Ctx, args: Map<String, Value>) -> MethodResult {
         let body = row
             .copies
             .first()
-            .and_then(|copy| std::fs::read(&copy.path).ok())
+            .and_then(|copy| rmail_common::maildir::read_message_file(&copy.path).ok())
             .map(|data| {
                 let root = mime::parse(&data);
                 let lists = mime::body_lists(&root);

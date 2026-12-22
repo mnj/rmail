@@ -432,7 +432,16 @@ SQLite access uses shared, path-keyed connection pools. Each database is limited
 connections with a five-second acquisition/busy timeout. Idle connections are retired after five
 minutes; inactive database pools are evicted after fifteen minutes, and at most 1,024 mailbox
 database pools are retained. This bounds file descriptors and prevents concurrent IMAP, SMTP, and
-admin requests from creating a new connection for every command.
+admin requests from creating a new connection for every command. A database that is replaced while
+the services run (one account restored from a backup) is noticed the next time it is used.
+Never copy a database over one that is in use: use `rmail_ctl backup restore`, which swaps it.
+
+Other programs may deliver into an account's Maildir (`tmp/`, then a rename into `new/`), move
+messages to `cur/` or delete them. rMail notices from the directories' timestamps, normally the
+next time anything looks at the folder. A file that lands in the same instant as one of rMail's own
+deliveries can take up to a minute, because rMail lists a folder it writes to itself at most once
+in that time. The first look at a folder with many new files indexes them in steps of about half a
+second, so that deliveries continue meanwhile.
 
 ## Complaint feedback loops (ARF)
 
@@ -563,13 +572,36 @@ Restoring:
   restore writes belong to whoever runs it, and the services cannot read root's.
 - A whole server: stop the services, then `rmail_ctl backup restore <file>`. It refuses to write
   over an existing database or mail root; `--force` moves them aside first
-  (`<path>.before-restore-<time>`) rather than deleting them. The configuration file in place is
+  (`<path>.before-restore-<time>`) rather than deleting them. If the restore fails, for example
+  because the backup is damaged, they are moved back, and what was restored up to then is kept as
+  `<path>.failed-restore-<time>`. The configuration file in place is
   kept (the backup's is written beside it as `<config>.from-backup`), and so are TLS files that
   exist.
 - One account: `rmail_ctl backup restore <file>` restores it under its own address, or
   `--as other@example.com` under another (the mailbox must exist to sign in). With `--force` the
-  account's current data is moved aside first. Mail apps see the restored folders as they were in
-  the backup and resynchronise.
+  account's current data is moved aside, beside the new one, and the command prints where
+  (`Maildir.before-restore-<time>`). The
+  services can keep running: the backup is unpacked into a directory of its own, written to disk and
+  then swapped with the account's in one step, so the account is complete at every moment, and a
+  restore that fails changes nothing. A command that is running at that moment may fail once. Mail
+  delivered after the backup was made is in the data that was moved aside. Mail apps see the restored
+  folders as they were in the backup and resynchronise.
+
+A restore of one account that was killed, or cut short by a power failure, can leave directories
+beside `Maildir` in `<mail root>/<domain>/<user>/`:
+
+- `Maildir.restoring-…` is an unpacked part of the backup. Nothing uses it, and it can be deleted.
+- `Maildir.swapping` is either the account's previous data or the unpacked backup: the restore stopped
+  at the moment of the swap. The one of `Maildir` and `Maildir.swapping` that has mail newer than the
+  backup is the previous data (with no such mail, they hold the same messages, but flags and calendars
+  may differ). Do not delete it before you have checked.
+- `Maildir.before-restore-<time>` is the previous data. If there is a `Maildir.restoring-…` as well
+  and `Maildir` is missing or almost empty, the file system could not swap directories in one step
+  and the restore stopped between two renames; a service may have created an empty account since.
+  Run the restore again with `--force`: it moves that account aside too, with any mail that arrived
+  in it, and the previous data stays where it is. To go back to the previous data instead, stop the
+  services, rename `Maildir` to another name if it exists, and rename
+  `Maildir.before-restore-<time>` to `Maildir`.
 
 ## Creating, changing and deleting mailboxes
 

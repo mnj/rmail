@@ -1412,6 +1412,45 @@ async fn disabled_scanners_preserve_delivery() {
     );
 }
 
+/// A delivery that waits for the mailbox must not stop the other sessions,
+/// which on this runtime share one thread with it.
+#[tokio::test]
+async fn a_delivery_waiting_for_the_mailbox_does_not_stop_other_sessions() {
+    let (td, mail_root, db_path) = setup_mailbox();
+    rmail_common::imap_state::init_account(&mail_root, "example.test", "user").unwrap();
+    let state = rmail_common::imap_state::state_db_path(&mail_root, "example.test", "user");
+    let writer = rmail_common::sqlite_pool::connection(&state).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let delivery = tokio::spawn(run_prepared_session(
+        b"EHLO localhost\r\nMAIL FROM:<>\r\nRCPT TO:<user@example.test>\r\nDATA\r\nSubject: hi\r\n\r\nbody\r\n.\r\nQUIT\r\n".to_vec(),
+        16 * 1024,
+        SecurityConfig::default(),
+        false,
+        SmtpService::Mta,
+        td,
+        mail_root,
+        db_path,
+    ));
+    let mut longest = std::time::Duration::ZERO;
+    let started = std::time::Instant::now();
+    while started.elapsed() < std::time::Duration::from_secs(3) {
+        let slept = std::time::Instant::now();
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        longest = longest.max(slept.elapsed());
+    }
+    assert!(!delivery.is_finished(), "the delivery did not wait");
+    writer.execute_batch("COMMIT").unwrap();
+    // Blocked in SQLite's busy handler, the thread would be gone until now.
+    assert!(longest < std::time::Duration::from_secs(2), "{longest:?}");
+    let (responses, td) = delivery.await.unwrap();
+    assert!(
+        responses.iter().any(|r| r.starts_with("250 2.0.0")),
+        "{responses:?}"
+    );
+    let delivered_dir = td.path().join("mail/example.test/user/Maildir/new");
+    assert_eq!(std::fs::read_dir(delivered_dir).unwrap().count(), 1);
+}
+
 #[tokio::test]
 async fn scanner_size_limit_tempfails_by_default() {
     let (responses, td) = run_session_with_security(

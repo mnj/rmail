@@ -149,7 +149,7 @@ fn date_of(text: Option<String>) -> Option<i64> {
 
 /// A note from its message.
 fn read(folder: &str, message: &imap_state::Message) -> Option<Note> {
-    let raw = std::fs::read(&message.path).ok()?;
+    let raw = rmail_common::maildir::read_message_file(&message.path).ok()?;
     let parsed = mime::parse_message(&raw);
     let text = match &parsed.html_body {
         Some(html) => html_text(html),

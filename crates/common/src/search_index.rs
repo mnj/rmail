@@ -47,6 +47,15 @@ const SCHEMA: &str = "
     );
 ";
 
+/// The messages of a folder that match a phrase.
+///
+/// `CROSS JOIN` makes SQLite read `msgtext` first. Left to choose, it takes
+/// `docs` as the outer table, because it has an index on the folder, and runs
+/// the full-text query again for every message in it: tens of seconds instead
+/// of milliseconds.
+const HITS_SQL: &str = "SELECT d.uid FROM msgtext CROSS JOIN docs d ON d.id = msgtext.rowid
+     WHERE msgtext MATCH ?3 AND d.folder = ?1 AND d.uidvalidity = ?2 AND d.complete = 1";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Field {
     /// Raw text after the header block (IMAP `BODY`).
@@ -191,7 +200,11 @@ impl SearchIndex {
             // (they stay uncovered, so the scan decides, and reports errors).
             let extracted: Vec<(u64, Extracted)> = chunk
                 .iter()
-                .filter_map(|(uid, path)| std::fs::read(path).ok().map(|raw| (*uid, extract(&raw))))
+                .filter_map(|(uid, path)| {
+                    crate::maildir::read_message_file(path)
+                        .ok()
+                        .map(|raw| (*uid, extract(&raw)))
+                })
                 .collect();
             let tx = self.conn.unchecked_transaction()?;
             for (uid, text) in &extracted {
@@ -247,10 +260,7 @@ impl SearchIndex {
             }
         }
         {
-            let mut stmt = tx.prepare(
-                "SELECT d.uid FROM msgtext JOIN docs d ON d.id = msgtext.rowid
-                 WHERE msgtext MATCH ?3 AND d.folder = ?1 AND d.uidvalidity = ?2 AND d.complete = 1",
-            )?;
+            let mut stmt = tx.prepare(HITS_SQL)?;
             let rows = stmt.query_map(rusqlite::params![folder, validity, expression], |row| {
                 row.get::<_, i64>(0)
             })?;
@@ -384,6 +394,37 @@ mod tests {
         assert!(!usable_needle(Field::Body, "é"));
         assert!(usable_needle(Field::Body, "éa"));
         assert!(!usable_needle(Field::Decoded, "éa"));
+    }
+
+    /// The plan is the difference between milliseconds and a minute, and no
+    /// other test would notice.
+    #[test]
+    fn hits_are_looked_up_from_the_full_text_index_outwards() {
+        let (td, _) = account();
+        let index = open(&td);
+        index.sync("INBOX", 7, &files(&td), 100).unwrap();
+        let plan = |conn: &rusqlite::Connection| {
+            conn.prepare(&format!("EXPLAIN QUERY PLAN {HITS_SQL}"))
+                .unwrap()
+                .query_map(rusqlite::params!["INBOX", 7, "body : \"numbers\""], |row| {
+                    row.get::<_, String>(3)
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+        let check = |plan: Vec<String>| {
+            assert_eq!(plan.len(), 2, "{plan:?}");
+            assert!(plan[0].contains("SCAN msgtext VIRTUAL TABLE"), "{plan:?}");
+            assert!(
+                plan[1].contains("SEARCH d USING INTEGER PRIMARY KEY"),
+                "{plan:?}"
+            );
+        };
+        check(plan(&index.conn));
+        // Statistics must not change its mind either.
+        index.conn.execute_batch("ANALYZE").unwrap();
+        check(plan(&index.conn));
     }
 
     #[test]

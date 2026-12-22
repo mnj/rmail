@@ -343,7 +343,7 @@ fn submit(ctx: &mut Ctx, account: &Account, object: &Map<String, Value>) -> Resu
     let data = row
         .copies
         .iter()
-        .find_map(|copy| std::fs::read(&copy.path).ok())
+        .find_map(|copy| rmail_common::maildir::read_message_file(&copy.path).ok())
         .ok_or_else(|| set_error("invalidEmail", "the email's message is gone"))?;
     let root = mime::parse(&data);
     let addresses = |name: &str| {

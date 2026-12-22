@@ -24,5 +24,6 @@ async-compression = { version = "0.4", features = ["tokio", "deflate"] }
 tokio = { version = "1", features = ["test-util"] }
 rmail_common = { path = "../common", features = ["insecure-plaintext-passwords", "test-support"] }
 tempfile = "3.5"
+rusqlite = "0.29"
 hmac = "0.12"
 pbkdf2 = "0.12"

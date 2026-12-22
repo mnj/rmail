@@ -1235,3 +1235,61 @@ async fn notes_sync_both_ways_and_keep_their_ids() {
         Some(first.id)
     );
 }
+
+/// A waiting Ping compares only the folder's state between polls; it must
+/// still see what happens after its first look.
+#[tokio::test]
+async fn a_waiting_ping_notices_mail_that_arrives_later() {
+    let td = tempfile::tempdir().unwrap();
+    let state = state(&td);
+    let root = state.mail_root.clone();
+    imap_state::init_account(&root, "example.test", "user").unwrap();
+    let mut settings = rmail_common::settings::open(&state.db_path).unwrap();
+    rmail_common::settings::write_raw(
+        &mut settings,
+        &[("activesync.enabled".to_string(), Some(json!(true)))]
+            .into_iter()
+            .collect(),
+    )
+    .unwrap();
+    let folders = call(
+        &state,
+        "FolderSync",
+        Some(
+            &Element::new("FolderHierarchy:FolderSync")
+                .with(Element::text("FolderHierarchy:SyncKey", "0")),
+        ),
+    )
+    .await;
+    let inbox = folders
+        .child("FolderHierarchy:Changes")
+        .unwrap()
+        .children_named("FolderHierarchy:Add")
+        .find(|add| add.value("FolderHierarchy:Type").as_deref() == Some("2"))
+        .and_then(|add| add.value("FolderHierarchy:ServerId"))
+        .unwrap();
+    call(&state, "Sync", Some(&sync_request(&inbox, "0", None, None))).await;
+    call(&state, "Sync", Some(&sync_request(&inbox, "1", None, None))).await;
+    let ping = Element::new("Ping:Ping")
+        .with(Element::text("Ping:HeartbeatInterval", "480"))
+        .with(
+            Element::new("Ping:Folders").with(
+                Element::new("Ping:Folder")
+                    .with(Element::text("Ping:Id", inbox))
+                    .with(Element::text("Ping:Class", "Email")),
+            ),
+        );
+    let waiting = {
+        let state = state.clone();
+        tokio::spawn(async move { call(&state, "Ping", Some(&ping)).await })
+    };
+    // Two polls (5 seconds apart) that find nothing.
+    tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+    assert!(!waiting.is_finished());
+    imap_state::deliver_message(&root, "example.test", "user", b"Subject: late\r\n\r\n").unwrap();
+    let answer = tokio::time::timeout(std::time::Duration::from_secs(30), waiting)
+        .await
+        .expect("the ping never noticed")
+        .unwrap();
+    assert_eq!(answer.value("Ping:Status").as_deref(), Some("2"));
+}

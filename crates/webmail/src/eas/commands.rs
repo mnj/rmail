@@ -2,13 +2,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
+use rmail_common::folder_sync::FolderToken;
 use rmail_common::imap_state::{self, Folder, Message};
 use rmail_common::mime;
 use rusqlite::Connection;
@@ -429,7 +430,7 @@ fn email_data(
     message: &Message,
     preference: BodyPreference,
 ) -> anyhow::Result<Element> {
-    let raw = std::fs::read(&message.path)?;
+    let raw = rmail_common::maildir::read_message_file(&message.path)?;
     let parsed = mime::parse_message(&raw);
     let has = |flag: &str| message.flags.iter().any(|f| f.eq_ignore_ascii_case(flag));
     let mut data = Element::new(tag)
@@ -939,6 +940,57 @@ fn pending(account: &Account, db: &Connection, collection: &str) -> anyhow::Resu
     Ok(changed + gone)
 }
 
+/// Mail folders a Ping found nothing new in, with the state they had then.
+/// Comparing a folder with what the device has loads all of it, so between
+/// polls only that state is compared.
+#[derive(Default)]
+struct UnchangedFolders(BTreeMap<String, (FolderToken, Instant)>);
+
+/// Compare a folder in full at least this often: messages also leave the
+/// device's time window (its Sync filter) without the folder changing.
+const FULL_COMPARISON: Duration = Duration::from_secs(60);
+
+impl UnchangedFolders {
+    fn has_changes(
+        &mut self,
+        account: &Account,
+        db: &Connection,
+        collection: &str,
+    ) -> anyhow::Result<bool> {
+        // Read before comparing, so a change during the comparison shows as
+        // a different state next time.
+        let token = if super::notes::is_notes(collection) || super::pim::is_pim(collection) {
+            None
+        } else {
+            match state::folder_name(db, collection)? {
+                Some(folder) => rmail_common::folder_sync::current_token(
+                    account.root(),
+                    &account.user.domain,
+                    &account.user.localpart,
+                    &folder,
+                )?,
+                None => None,
+            }
+        };
+        if let (Some(token), Some((known, compared))) = (&token, self.0.get(collection))
+            && token == known
+            && compared.elapsed() < FULL_COMPARISON
+        {
+            return Ok(false);
+        }
+        if pending(account, db, collection)? > 0 {
+            return Ok(true);
+        }
+        match token {
+            Some(token) => self
+                .0
+                .insert(collection.to_string(), (token, Instant::now())),
+            None => self.0.remove(collection),
+        };
+        Ok(false)
+    }
+}
+
 fn estimate(account: &Account, request: Option<&Element>) -> anyhow::Result<Element> {
     let db = account.db()?;
     let mut response = Element::new("GetItemEstimate:GetItemEstimate");
@@ -1032,14 +1084,19 @@ async fn ping(account: Account, body: Bytes) -> Response {
     };
     let deadline = Instant::now() + Duration::from_secs(interval);
     let account = Arc::new(account);
+    let unchanged = Arc::new(Mutex::new(UnchangedFolders::default()));
     loop {
         let changed = {
             let (account, folders) = (account.clone(), folders.clone());
+            let unchanged = unchanged.clone();
             tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<String>> {
                 let db = account.db()?;
+                let mut unchanged = unchanged
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let mut out = Vec::new();
                 for folder in &folders {
-                    if pending(&account, &db, folder)? > 0 {
+                    if unchanged.has_changes(&account, &db, folder)? {
                         out.push(folder.clone());
                     }
                 }
@@ -1139,8 +1196,11 @@ fn fetch(account: &Account, db: &Connection, operation: &Element) -> anyhow::Res
             let Some(message) = messages.iter().find(|m| m.uid == uid) else {
                 return Ok(None);
             };
-            Ok(mime::attachment_data(&std::fs::read(&message.path)?, index)
-                .map(|(meta, data)| (meta.content_type, data)))
+            Ok(mime::attachment_data(
+                &rmail_common::maildir::read_message_file(&message.path)?,
+                index,
+            )
+            .map(|(meta, data)| (meta.content_type, data)))
         })()?;
         out.push(Element::text(
             "ItemOperations:Status",
@@ -1385,9 +1445,10 @@ fn send(
         None => None,
     };
     let message = match (&original, command) {
-        (Some((_, original)), "SmartForward") if !replace => {
-            with_original(&mime_bytes, &std::fs::read(&original.path)?)
-        }
+        (Some((_, original)), "SmartForward") if !replace => with_original(
+            &mime_bytes,
+            &rmail_common::maildir::read_message_file(&original.path)?,
+        ),
         _ => mime_bytes.clone(),
     };
     let recipients = recipients(&message);

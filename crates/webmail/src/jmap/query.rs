@@ -134,7 +134,7 @@ impl<'a> Bodies<'a> {
             let Some(data) = row
                 .copies
                 .first()
-                .and_then(|copy| std::fs::read(&copy.path).ok())
+                .and_then(|copy| rmail_common::maildir::read_message_file(&copy.path).ok())
             else {
                 return String::new();
             };
@@ -160,7 +160,7 @@ impl<'a> Bodies<'a> {
 fn headers_of(row: &EmailRow) -> Vec<mime::Header> {
     row.copies
         .first()
-        .and_then(|copy| std::fs::read(&copy.path).ok())
+        .and_then(|copy| rmail_common::maildir::read_message_file(&copy.path).ok())
         .map(|data| {
             let root = mime::parse(&data);
             root.headers

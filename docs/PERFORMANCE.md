@@ -14,7 +14,14 @@ The default fixture contains 10,000 messages of 4 KiB each and measures:
 
 - loading an unchanged INBOX through the authoritative SQLite index;
 - producing summaries for every account folder;
-- calculating account-wide storage quota usage.
+- calculating account-wide storage quota usage;
+- opening an account (what every command pays before it does anything);
+- the check an idle IMAP session makes every second (`unchanged_probe`);
+- delivering a message to the large INBOX, with and without a quota;
+- finding the few messages with a rare word through the full-text index.
+
+The last four must not depend on the number of messages. Compare two corpus sizes to see that
+they do not.
 
 Use a larger corpus without editing the benchmark:
 
@@ -24,6 +31,34 @@ RMAIL_BENCH_MESSAGES=100000 cargo bench -p rmail_common --bench mail_storage
 
 Fixture creation and the initial Maildir reconciliation happen before measurement. This keeps the
 benchmark focused on steady-state operations rather than mixing setup cost into every sample.
+
+### How the index scales
+
+- A folder's directories are listed only when their timestamps differ from the ones stored with the
+  index. rMail's own changes store the new timestamps in the transaction that updates the rows, and
+  schedule a listing within a minute to find a file another program dropped at that very moment. A
+  second listing confirms the first; then the folder is left alone until it changes.
+  `crates/common/src/folder_sync.rs` explains why no file is missed.
+- The schema version is read when an account is opened. Migrations run only when it is old.
+- Storage use is a running total kept by triggers. It is recounted when another program changed a
+  folder, and before a message is refused.
+
+### Why the account database does not use WAL
+
+A write-ahead log would let deliveries commit while a session reads a large folder, with one sync
+per commit instead of several. The database keeps the rollback journal for now, because:
+
+- SQLite before 3.51.3 can corrupt a WAL database when two connections write or checkpoint at the
+  same instant ("the WAL-reset bug" in SQLite's WAL documentation). rMail bundles 3.41.2, and this
+  database, written by several processes, holds flags, UIDs, calendars and contacts that exist
+  nowhere else.
+- A commit with a rollback journal creates and deletes a file, which on ext4 and XFS also makes the
+  rename of the delivered message durable. A WAL commit does not; each delivery would first have to
+  sync the Maildir directory itself.
+- WAL needs all processes on one machine, which rules out a mail root on a network file system.
+
+Backups (`VACUUM INTO`), file permissions and deleted accounts already handle a WAL database. After
+an upgrade of the bundled SQLite, with that directory sync added, the switch is worth measuring.
 
 ## Atomic queue publication
 

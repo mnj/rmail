@@ -65,7 +65,7 @@ pub(crate) fn blob_bytes(
     let Some(data) = row
         .copies
         .iter()
-        .find_map(|copy| std::fs::read(&copy.path).ok())
+        .find_map(|copy| rmail_common::maildir::read_message_file(&copy.path).ok())
     else {
         return Ok(None);
     };

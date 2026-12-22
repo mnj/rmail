@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use crate::AsyncStream;
 use rmail_common::address_list;
+use rmail_common::maildir::{open_message_file, read_message_file};
 use rmail_common::mime_section::{
     MAX_PARAMS, MAX_PARSED_HEADER, MimeNode, Structured, decode_charset, header_bytes,
     header_end_from, header_fields, locate_mime_part, parse_mime_tree, parsed_header,
@@ -30,6 +31,8 @@ pub(crate) struct SelectedMailbox {
     pub(crate) uidvalidity: u64,
     pub(crate) uidnext: u64,
     pub(crate) highest_modseq: u64,
+    /// See [`rmail_common::imap_state::Folder::layout`].
+    pub(crate) layout: u64,
     /// RFC 8474 MAILBOXID.
     pub(crate) mailbox_id: String,
     pub(crate) read_only: bool,
@@ -230,6 +233,7 @@ pub(crate) async fn load_selected_mailbox(
             uidvalidity: folder.uidvalidity,
             uidnext: folder.uidnext,
             highest_modseq: folder.highest_modseq,
+            layout: folder.layout,
             mailbox_id: folder.mailbox_id,
             read_only: false,
             msgs,
@@ -247,6 +251,32 @@ pub(crate) async fn load_selected_mailbox(
         Ok(Err(e)) => Err(e),
         Err(e) => Err(anyhow!("task join error: {}", e)),
     }
+}
+
+/// Whether synchronizing would change nothing: the folder in storage is in
+/// the state `selected` was loaded from, and no expunge waits to be reported.
+///
+/// An idle session asks this every second, so it must not load the mailbox
+/// or take the write lock. Every error counts as a change: the full
+/// synchronization then meets it again and reports it.
+pub(crate) async fn is_current(mail_root: &str, selected: &SelectedMailbox) -> bool {
+    if !selected.expunged.is_empty() {
+        return false;
+    }
+    let root = mail_root.to_string();
+    let domain = selected.domain.clone();
+    let local = selected.local.clone();
+    let mailbox = selected.mailbox.clone();
+    let token = tokio::task::spawn_blocking(move || {
+        rmail_common::folder_sync::current_token(Path::new(&root), &domain, &local, &mailbox)
+    })
+    .await;
+    matches!(token, Ok(Ok(Some(token))) if !token.recent
+        && token.mailbox_id == selected.mailbox_id
+        && token.uidvalidity == selected.uidvalidity
+        && token.uidnext == selected.uidnext
+        && token.highest_modseq == selected.highest_modseq
+        && token.layout == selected.layout)
 }
 
 pub(crate) async fn refresh_selected_mailbox(
@@ -583,7 +613,12 @@ async fn stream_file_range<W: AsyncWrite + Unpin>(
     offset: u64,
     length: usize,
 ) -> std::io::Result<usize> {
-    let mut file = tokio::fs::File::open(path).await?;
+    let file = tokio::task::spawn_blocking({
+        let path = path.to_path_buf();
+        move || open_message_file(&path)
+    })
+    .await??;
+    let mut file = tokio::fs::File::from_std(file);
     file.seek(std::io::SeekFrom::Start(offset)).await?;
     let mut remaining = length;
     let mut buffer = vec![0_u8; FETCH_STREAM_CHUNK_BYTES.min(length.max(1))];
@@ -646,7 +681,7 @@ fn extract_header_literal(data: &[u8], requested_fields: Option<(&[String], bool
 fn read_message_header(path: &Path, enough: usize) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
 
-    let mut file = std::fs::File::open(path)?;
+    let mut file = open_message_file(path)?;
     let mut out = Vec::new();
     let mut buf = [0u8; 8192];
     loop {
@@ -1160,7 +1195,7 @@ pub(crate) async fn write_fetch_response(
         Some(
             tokio::task::spawn_blocking({
                 let path = path.clone();
-                move || std::fs::metadata(path).map(|m| m.len() as usize)
+                move || Ok::<_, std::io::Error>(open_message_file(&path)?.metadata()?.len() as usize)
             })
             .await??,
         )
@@ -1173,7 +1208,7 @@ pub(crate) async fn write_fetch_response(
             let path = path.clone();
             move || -> std::io::Result<_> {
                 let data = if needs_whole_message {
-                    std::fs::read(path)?
+                    read_message_file(&path)?
                 } else if needs_whole_header {
                     read_message_header(&path, usize::MAX)?
                 } else {
@@ -1875,5 +1910,27 @@ Content-Transfer-Encoding: 8bit\r\nContent-Language: da, en\r\nContent-Location:
             tokio::fs::read(output).await.unwrap(),
             data[offset..offset + length]
         );
+    }
+
+    /// Another program marked the message as seen by moving its file, which
+    /// this session's list of messages does not show yet.
+    #[tokio::test]
+    async fn a_file_moved_from_new_to_cur_is_still_read() {
+        let td = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(td.path().join("new")).unwrap();
+        std::fs::create_dir_all(td.path().join("cur")).unwrap();
+        std::fs::write(td.path().join("cur/1"), "A: b\r\n\r\nbody").unwrap();
+        let listed = td.path().join("new/1");
+        assert_eq!(
+            read_message_header(&listed, usize::MAX).unwrap(),
+            b"A: b\r\n\r\n"
+        );
+        let mut out = Vec::new();
+        stream_file_range(&mut out, &listed, 8, 4).await.unwrap();
+        assert_eq!(out, b"body");
+        // Gone from both.
+        std::fs::remove_file(td.path().join("cur/1")).unwrap();
+        let error = read_message_header(&listed, usize::MAX).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
     }
 }
