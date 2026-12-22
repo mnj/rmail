@@ -238,14 +238,333 @@ async fn signed_in_users_are_not_held_to_their_own_dmarc_policy() {
 
 // Recipients an accepted message does not reach.
 
+const TWO: &[&str] = &["postmaster@example.test", "user@example.test"];
+
+#[tokio::test]
+async fn a_full_mailbox_is_refused_at_rcpt() {
+    // The size is declared, so it is known before the upload.
+    let fixture = Fixture::new().quota("user@example.test", 500);
+    let replies = fixture
+        .run(b"MAIL FROM:<a@sender.test> SIZE=501\r\nRCPT TO:<user@example.test>\r\nRCPT TO:<postmaster@example.test>\r\nRSET\r\nMAIL FROM:<a@sender.test> SIZE=100\r\nRCPT TO:<user@example.test>\r\n")
+        .await;
+    let rcpt: Vec<&str> = replies
+        .iter()
+        .filter(|reply| reply.starts_with("452") || reply.starts_with("250 2.1.5"))
+        .map(|reply| reply.trim_end())
+        .collect();
+    assert_eq!(
+        rcpt,
+        [
+            "452 4.2.2 Mailbox storage limit exceeded",
+            "250 2.1.5 Recipient OK",
+            "250 2.1.5 Recipient OK"
+        ]
+    );
+
+    // Full already: no size is needed. An alias with room left is accepted.
+    let fixture = Fixture::new().quota("user@example.test", 0);
+    let replies = fixture
+        .run(b"MAIL FROM:<a@sender.test>\r\nRCPT TO:<user@example.test>\r\nRCPT TO:<team@example.test>\r\n")
+        .await;
+    assert!(
+        replies.iter().any(|r| r.starts_with("452 4.2.2 ")),
+        "{replies:?}"
+    );
+    assert!(
+        replies.iter().any(|r| r.starts_with("250 2.1.5 ")),
+        "{replies:?}"
+    );
+
+    // The account may only forward its mail, which needs no room here.
+    let fixture = fixture.script("redirect \"b@them.test\";");
+    let reply = fixture
+        .send("a@sender.test", &["user@example.test"], MESSAGE)
+        .await;
+    assert_eq!(reply, ACCEPTED);
+    assert_eq!(fixture.queued_for("b@them.test").len(), 1);
+}
+
+#[tokio::test]
+async fn the_sender_hears_about_a_recipient_the_message_did_not_reach() {
+    // Small enough to pass RCPT, too large to store.
+    let fixture = Fixture::new().quota("user@example.test", 50);
+    let reply = fixture.send("a@sender.test", TWO, MESSAGE).await;
+    assert_eq!(reply, ACCEPTED);
+    assert_eq!(fixture.folder("postmaster@example.test", "INBOX").len(), 1);
+    assert!(fixture.inbox().is_empty());
+
+    let reports = fixture.queued_for("a@sender.test");
+    assert_eq!(reports.len(), 1);
+    let report = &reports[0];
+    assert!(!report.contains("X-RMail-Envelope-From: "), "{report}");
+    assert!(
+        report.contains(
+            "Final-Recipient: rfc822; user@example.test\r\nAction: failed\r\nStatus: 5.2.2\r\n"
+        ),
+        "{report}"
+    );
+    assert!(!report.contains("postmaster@example.test"), "{report}");
+    // The sender did not sign in, so the content is not sent back.
+    assert!(report.contains("Subject: hi\r\n"), "{report}");
+    assert!(!report.contains("\r\nbody\r\n"), "{report}");
+}
+
+#[tokio::test]
+async fn a_failure_report_names_the_alias_and_honours_notify() {
+    let fixture = Fixture::new()
+        .quota("user@example.test", 50)
+        .alias("desk@example.test", &["user@example.test"]);
+    let commands = [
+        b"MAIL FROM:<a@sender.test> ENVID=job7\r\nRCPT TO:<postmaster@example.test>\r\nRCPT TO:<desk@example.test> ORCPT=rfc822;d@old.test\r\nRCPT TO:<user@example.test> NOTIFY=NEVER\r\nDATA\r\n",
+        MESSAGE.as_bytes(),
+        b".\r\n",
+    ]
+    .concat();
+    let replies = fixture.run(commands).await;
+    assert!(
+        replies.iter().any(|r| r.starts_with(ACCEPTED)),
+        "{replies:?}"
+    );
+    let reports = fixture.queued_for("a@sender.test");
+    assert_eq!(reports.len(), 1);
+    let report = &reports[0];
+    assert!(
+        report.contains("Final-Recipient: rfc822; desk@example.test\r\n"),
+        "{report}"
+    );
+    assert!(
+        report.contains("Original-Recipient: rfc822; d@old.test\r\n"),
+        "{report}"
+    );
+    assert!(
+        report.contains("Original-Envelope-Id: job7\r\n"),
+        "{report}"
+    );
+    assert!(!report.contains("user@example.test"), "{report}");
+}
+
 /// Reporting to a null or repudiated sender would be backscatter, so the
 /// client keeps the message instead and nobody gets half of it.
+#[tokio::test]
+async fn senders_that_cannot_be_told_keep_the_message() {
+    let forged = "victim@sender.test";
+    for from in ["", forged] {
+        let fixture = Fixture::new().quota("user@example.test", 50);
+        fixture.results(
+            forged,
+            AuthenticationResults {
+                spf: Some("fail".into()),
+                ..Default::default()
+            },
+        );
+        let reply = fixture.send(from, TWO, MESSAGE).await;
+        assert_eq!(
+            reply, "452 4.2.2 Mailbox storage limit exceeded",
+            "{from:?}"
+        );
+        assert!(
+            fixture
+                .folder("postmaster@example.test", "INBOX")
+                .is_empty()
+        );
+        assert!(queued_messages(&fixture.td).is_empty());
+    }
+}
+
+#[tokio::test]
+async fn signed_in_senders_get_their_message_back() {
+    let fixture = Fixture::submission().quota("postmaster@example.test", 50);
+    let reply = fixture
+        .send(
+            "user@example.test",
+            TWO,
+            "From: user@example.test\r\nSubject: hi\r\n\r\nthe body\r\n",
+        )
+        .await;
+    assert_eq!(reply, ACCEPTED);
+    let reports = fixture.queued_for("user@example.test");
+    assert_eq!(reports.len(), 1);
+    assert!(
+        reports[0].contains("Content-Type: message/rfc822\r\n"),
+        "{}",
+        reports[0]
+    );
+    assert!(reports[0].contains("\r\nthe body\r\n"), "{}", reports[0]);
+}
+
+#[tokio::test]
+async fn a_message_that_reaches_nobody_is_not_reported_as_well() {
+    let fixture = Fixture::new().quota("user@example.test", 50);
+    let reply = fixture
+        .send("a@sender.test", &["user@example.test"], MESSAGE)
+        .await;
+    assert_eq!(reply, "452 4.2.2 Mailbox storage limit exceeded");
+    assert!(queued_messages(&fixture.td).is_empty());
+}
+
 // Loops.
 
+fn with_hops(count: usize) -> String {
+    "Received: from a by b; Mon, 1 Jan 2024 00:00:00 +0000\r\n".repeat(count) + MESSAGE
+}
+
+#[tokio::test]
+async fn too_many_hops_are_a_loop() {
+    for service in [SmtpService::Mta, SmtpService::Lmtp] {
+        let mut fixture = Fixture::new();
+        fixture.service = service;
+        let to = ["user@example.test"];
+        let reply = fixture.send("a@sender.test", &to, with_hops(101)).await;
+        assert!(reply.starts_with("554 5.4.6 "), "{reply}");
+        assert!(fixture.inbox().is_empty());
+        let reply = fixture.send("a@sender.test", &to, with_hops(100)).await;
+        assert!(reply.starts_with("250 "), "{reply}");
+        assert_eq!(fixture.inbox().len(), 1);
+    }
+}
+
 /// What the next hop sends back: the queued copy without our queue headers.
+fn returned(queued: &str) -> String {
+    queued
+        .split_once("\r\n\r\n")
+        .expect("queue headers")
+        .1
+        .to_string()
+}
+
+#[tokio::test]
+async fn a_forward_that_comes_back_stops() {
+    let fixture = Fixture::new().alias("a@example.test", &["b@them.test"]);
+    let reply = fixture
+        .send("x@sender.test", &["a@example.test"], MESSAGE)
+        .await;
+    assert_eq!(reply, ACCEPTED);
+    let copies = fixture.queued_for("b@them.test");
+    assert_eq!(copies.len(), 1);
+    let message = returned(&copies[0]);
+    assert!(
+        message.starts_with("Delivered-To: a@example.test\r\n"),
+        "{message}"
+    );
+
+    let reply = fixture
+        .send("x@sender.test", &["a@example.test"], &message)
+        .await;
+    assert!(reply.starts_with("554 5.4.6 "), "{reply}");
+    assert_eq!(fixture.queued_for("b@them.test").len(), 1);
+
+    // The same message to another forward, or to a mailbox, is no loop.
+    let fixture = fixture
+        .alias("c@example.test", &["d@them.test"])
+        .alias("a@example.test", &["user@example.test"]);
+    for to in ["c@example.test", "a@example.test", "user@example.test"] {
+        let reply = fixture.send("x@sender.test", &[to], &message).await;
+        assert_eq!(reply, ACCEPTED, "{to}");
+    }
+    assert_eq!(fixture.queued_for("d@them.test").len(), 1);
+    assert_eq!(fixture.inbox().len(), 2);
+}
+
 /// A list that also keeps a copy here loses nothing when the remote member
 /// sends the mail back, so nobody is told of a failure.
+#[tokio::test]
+async fn a_returning_forward_with_a_local_copy_is_no_failure() {
+    let fixture = Fixture::new().alias("list@example.test", &["user@example.test", "b@them.test"]);
+    let message = format!("Delivered-To: list@example.test\r\n{MESSAGE}");
+    let reply = fixture
+        .send("x@sender.test", &["list@example.test"], message)
+        .await;
+    assert_eq!(reply, ACCEPTED);
+    assert_eq!(fixture.inbox().len(), 1);
+    assert!(queued_messages(&fixture.td).is_empty());
+}
+
+#[tokio::test]
+async fn a_redirect_that_comes_back_is_kept() {
+    let fixture = Fixture::new().script("redirect \"b@them.test\";");
+    let to = ["user@example.test"];
+    assert_eq!(fixture.send("x@sender.test", &to, MESSAGE).await, ACCEPTED);
+    let copies = fixture.queued_for("b@them.test");
+    assert_eq!((copies.len(), fixture.inbox().len()), (1, 0));
+    let message = returned(&copies[0]);
+    assert!(
+        message.starts_with("Delivered-To: user@example.test\r\n"),
+        "{message}"
+    );
+    assert_eq!(fixture.send("x@sender.test", &to, message).await, ACCEPTED);
+    assert_eq!(fixture.queued_for("b@them.test").len(), 1);
+    assert_eq!(fixture.inbox().len(), 1);
+}
+
 // Trace headers.
+
+#[tokio::test]
+async fn delivered_mail_carries_its_return_path_and_our_results_only() {
+    let host = crate::server_hostname();
+    let from = "traced@sender.test";
+    let mut results = dmarc("pass", false);
+    results.spf = Some("pass".into());
+    let forged = format!(
+        "Return-Path: <ceo@example.test>\r\nAuthentication-Results: {host}; dmarc=pass\r\n header.from=bank.test\r\nAuthentication-Results: mx.other.test; spf=pass\r\n{MESSAGE}"
+    );
+    let fixture = Fixture::new();
+    fixture.results(from, results);
+    let reply = fixture.send(from, &["user@example.test"], &forged).await;
+    assert_eq!(reply, ACCEPTED);
+    let message = fixture.inbox().remove(0);
+    assert!(
+        message.starts_with(&format!(
+            "Return-Path: <{from}>\r\nAuthentication-Results: {host};\r\n\tdkim=none;\r\n\tspf=pass smtp.mailfrom={from};\r\n\tdmarc=pass header.from=sender.test\r\nReceived: from client.test "
+        )),
+        "{message}"
+    );
+    assert_eq!(message.matches("Return-Path:").count(), 1);
+    assert!(!message.contains("bank.test"), "{message}");
+    // Other servers' results are theirs to vouch for.
+    assert!(message.contains("Authentication-Results: mx.other.test; spf=pass\r\n"));
+    assert!(message.ends_with(MESSAGE), "{message}");
+}
+
+#[tokio::test]
+async fn bounces_and_lmtp_mail_are_traced_too() {
+    let host = crate::server_hostname();
+    let fixture = Fixture::new();
+    assert_eq!(
+        fixture.send("", &["user@example.test"], MESSAGE).await,
+        ACCEPTED
+    );
+    assert!(fixture.inbox()[0].starts_with("Return-Path: <>\r\n"));
+
+    let mut fixture = Fixture::new();
+    fixture.service = SmtpService::Lmtp;
+    let from = "lmtp@sender.test";
+    fixture.results(from, dmarc("reject", false));
+    fixture.send(from, &["user@example.test"], MESSAGE).await;
+    // The peer is this site's own relay: its address fails SPF for anyone.
+    assert!(
+        fixture.inbox()[0].starts_with(&format!(
+            "Return-Path: <{from}>\r\nAuthentication-Results: {host};\r\n\tdkim=none\r\nReceived: "
+        )),
+        "{}",
+        fixture.inbox()[0]
+    );
+}
+
+#[tokio::test]
+async fn sieve_sees_the_results_and_forwards_go_without_them() {
+    let fixture = Fixture::new().script(
+        "require [\"fileinto\", \"envelope\", \"copy\"];\r\nredirect :copy \"b@them.test\";\r\nif allof(header :contains \"Authentication-Results\" \"dkim=none\", envelope :is \"from\" \"sieve@sender.test\") { fileinto \"Seen\"; }",
+    );
+    let from = "sieve@sender.test";
+    fixture.results(from, dmarc("none", false));
+    let forged = format!("Return-Path: <x@forged.test>\r\n{MESSAGE}");
+    let reply = fixture.send(from, &["user@example.test"], forged).await;
+    assert_eq!(reply, ACCEPTED);
+    assert_eq!(fixture.folder("user@example.test", "Seen").len(), 1);
+    let copy = fixture.queued_for("b@them.test").remove(0);
+    assert!(!copy.contains("\r\nReturn-Path:"), "{copy}");
+    assert!(!copy.contains("\r\nAuthentication-Results:"), "{copy}");
+}
 
 // Submission.
 

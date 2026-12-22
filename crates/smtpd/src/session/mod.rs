@@ -66,6 +66,15 @@ pub(super) enum Flow {
     StartTls(Arc<tls::TlsContext>),
 }
 
+/// One accepted RCPT.
+pub(super) struct RecipientGroup {
+    /// The address as the client gave it.
+    pub given: String,
+    /// The mailboxes or forwarding addresses it stands for.
+    pub targets: Vec<String>,
+    pub dsn: DsnOptions,
+}
+
 /// Envelope state of the current MAIL transaction.
 struct Transaction {
     mail_from: Option<String>,
@@ -82,6 +91,11 @@ struct Transaction {
     /// The RCPT addresses as given, before alias expansion; a held message
     /// is submitted to these when it is released.
     given_rcpts: Vec<String>,
+    /// Every accepted RCPT with its targets. LMTP sends one final reply for
+    /// each, and failure reports name the address the sender used.
+    groups: Vec<RecipientGroup>,
+    /// The size the client declared (RFC 1870), or 0.
+    declared_size: usize,
     /// RFC 4865: when a held message is to be released (Unix time).
     release_at: Option<i64>,
     /// RFC 6710 priority assigned under the MIXER policy.
@@ -107,6 +121,8 @@ impl Default for Transaction {
             dsn: DsnOptions::default(),
             rcpts: Vec::new(),
             given_rcpts: Vec::new(),
+            groups: Vec::new(),
+            declared_size: 0,
             release_at: None,
             mt_priority: None,
             deliver_by: None,
@@ -153,9 +169,6 @@ pub(super) struct Session {
     recipient_dsn: HashMap<String, (u64, DsnOptions)>,
     /// Alias/catchall targets, which receive ARC seals when relayed.
     forwarded_recipient: HashMap<String, u64>,
-    /// LMTP: (generation, RCPT address as given, expanded targets). LMTP
-    /// sends one final reply per accepted RCPT.
-    lmtp_recipient_groups: Vec<(u64, String, Vec<String>)>,
 }
 
 // session_encrypted indicates whether the stream is protected by TLS (SMTPS,
@@ -260,7 +273,6 @@ pub(crate) async fn process_stream_with_bindings(
         generation: 0,
         recipient_dsn: HashMap::new(),
         forwarded_recipient: HashMap::new(),
-        lmtp_recipient_groups: Vec::new(),
     };
     session_log!(session, "info", "session_started", { "service": service.as_str(), "encrypted": session_encrypted, "tls_configured": session.tls_ctx.is_some(), "dmarc_enforced": enforce_dmarc });
     if send_greeting {
@@ -572,6 +584,7 @@ impl Session {
     fn abort_transaction(&mut self) {
         self.tx.rcpts.clear();
         self.tx.given_rcpts.clear();
+        self.tx.groups.clear();
         self.tx.release_at = None;
         self.tx.mt_priority = None;
         self.tx.deliver_by = None;
@@ -999,6 +1012,7 @@ impl Session {
             );
             return reply(reader, line.as_bytes()).await;
         }
+        self.tx.declared_size = parsed.declared_size.unwrap_or(0);
         self.tx.body = parsed.body;
         self.tx.smtp_utf8 = parsed.smtp_utf8;
         self.tx.require_tls = parsed.require_tls;
@@ -1075,6 +1089,7 @@ impl Session {
         self.tx.memory = Reservation::default();
         self.tx.bdat_started = false;
         self.tx.rcpts.clear();
+        self.tx.groups.clear();
         session_log!(self, "debug", "mail_from_accepted", { "mail_from": self.tx.mail_from, "auth_submitter": self.tx.auth_submitter, "mt_priority_requested": mt_priority.map(|(requested, _)| requested), "mt_priority": self.tx.mt_priority, "deliver_by": self.tx.deliver_by.map(|by| by.encode()) });
         match mt_priority {
             // RFC 6710 section 4.1: a changed priority is reported with
@@ -1109,14 +1124,7 @@ impl Session {
 
     /// Final reply for a message: one line, or one per RCPT group for LMTP.
     async fn complete_message(&self, reader: &mut SmtpReader, status: &str) -> Result<()> {
-        write_message_completion(
-            reader.get_mut(),
-            self.service,
-            &self.lmtp_recipient_groups,
-            self.generation,
-            status,
-        )
-        .await?;
+        write_message_completion(reader.get_mut(), self.service, &self.tx.groups, status).await?;
         Ok(())
     }
 
@@ -1131,17 +1139,13 @@ impl Session {
 async fn write_message_completion<W: AsyncWrite + Unpin>(
     writer: &mut W,
     service: SmtpService,
-    recipient_groups: &[(u64, String, Vec<String>)],
-    transaction_generation: u64,
+    recipient_groups: &[RecipientGroup],
     status: &str,
 ) -> std::io::Result<()> {
     if service == SmtpService::Lmtp {
-        for (_, original, _) in recipient_groups
-            .iter()
-            .filter(|(generation, _, _)| *generation == transaction_generation)
-        {
+        for group in recipient_groups {
             writer
-                .write_all(format!("{status} <{original}>\r\n").as_bytes())
+                .write_all(format!("{status} <{}>\r\n", group.given).as_bytes())
                 .await?;
         }
     } else {

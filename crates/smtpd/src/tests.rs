@@ -907,10 +907,14 @@ async fn smtp_data_preserves_non_utf8_bytes() {
     assert_eq!(entries.len(), 1);
     let body = std::fs::read(&entries[0]).expect("read message");
     let expected = format!(
-        "Received: from localhost by {} (rMail) with ESMTP;",
+        "\r\nReceived: from localhost by {} (rMail) with ESMTP;",
         super::server_hostname()
     );
-    assert!(body.starts_with(expected.as_bytes()));
+    assert!(body.starts_with(b"Return-Path: <>\r\n"));
+    assert!(
+        body.windows(expected.len())
+            .any(|window| window == expected.as_bytes())
+    );
     assert!(body.windows(8).any(|w| w == b"binary:\xff"));
     assert!(Path::new(&entries[0]).exists());
 }
@@ -4026,7 +4030,7 @@ async fn burl_submits_a_saved_draft_without_uploading_it() {
     );
     let inbox = inbox_messages(&mail_root);
     assert_eq!(inbox.len(), 1);
-    assert!(inbox[0].starts_with(b"Received: "));
+    assert!(inbox[0].starts_with(b"Return-Path: <user@example.test>\r\n"));
     assert!(inbox[0].ends_with(DRAFT));
     // The URL is a credential: tracking records the command without it.
     let token = &url[url.rfind(':').unwrap() + 1..];

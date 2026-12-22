@@ -5,7 +5,8 @@ use anyhow::Result;
 use rmail_common::db;
 use rmail_common::outbound::{DsnNotify, DsnOptions};
 
-use super::{Flow, Session, SmtpReader, reply, session_log};
+use super::delivery::OVER_QUOTA;
+use super::{Flow, RecipientGroup, Session, SmtpReader, reply, session_log};
 use crate::SmtpService;
 use crate::protocol::{self, parse_rcpt_to_args};
 
@@ -67,10 +68,20 @@ impl Session {
             session_log!(self, "info", "rcpt_greylisted", { "rcpt": address, "retry_after_secs": retry });
             return reply(reader, b"451 4.7.1 Greylisted, please try again later\r\n").await;
         }
-        if self.service == SmtpService::Lmtp {
-            self.lmtp_recipient_groups
-                .push((self.generation, address.clone(), targets.clone()));
+        // Refused now, a full mailbox costs the sender no upload and the
+        // other recipients nothing.
+        let mailboxes = self
+            .full_mailboxes(&targets, self.tx.declared_size as u64)
+            .await;
+        if mailboxes.len() == targets.len() && mailboxes.iter().all(|(_, full)| *full) {
+            session_log!(self, "info", "rcpt_over_quota", { "rcpt": address });
+            return reply(reader, format!("{OVER_QUOTA}\r\n").as_bytes()).await;
         }
+        self.tx.groups.push(RecipientGroup {
+            given: address.clone(),
+            targets: targets.clone(),
+            dsn: dsn.clone(),
+        });
         self.tx.given_rcpts.push(address.clone());
         for target in targets {
             if forwarded {

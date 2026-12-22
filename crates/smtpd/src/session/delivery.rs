@@ -10,19 +10,80 @@ use std::time::Instant;
 use anyhow::Result;
 use bytes::Bytes;
 use rmail_common::dav::imip::Verified;
-use rmail_common::{imap_state, metrics, relay_form};
+use rmail_common::mail_auth::{AuthenticationResults, AuthenticationScope};
+use rmail_common::{db, imap_state, metrics, relay_form, trace_headers};
 
-use super::{Session, session_log};
+use super::{RecipientGroup, Session, session_log};
 use crate::SmtpService;
-use crate::dsn::queue_local_success_notification;
+use crate::dsn::{FailedRecipient, queue_failure_notification, queue_local_success_notification};
 
-#[derive(Default)]
+const DELIVERED: &str = "250 2.1.5 Delivered";
+const TEMPORARY_FAILURE: &str = "451 4.3.0 Temporary delivery failure";
+pub(super) const OVER_QUOTA: &str = "452 4.2.2 Mailbox storage limit exceeded";
+const MAIL_LOOP: &str = "554 5.4.6 Mail loop: this message was already forwarded for the recipient";
+
+/// What became of the message, per delivery target.
 pub(super) struct DeliveryReport {
-    pub any_accepted: bool,
-    pub any_rejected: bool,
-    pub any_quota_exceeded: bool,
-    /// LMTP: per-target final status.
-    pub lmtp_status: HashMap<String, &'static str>,
+    status: HashMap<String, &'static str>,
+}
+
+impl DeliveryReport {
+    fn new(targets: &[String]) -> Self {
+        Self {
+            status: targets
+                .iter()
+                .map(|target| (target.clone(), TEMPORARY_FAILURE))
+                .collect(),
+        }
+    }
+
+    fn delivered(&mut self, target: &str) {
+        self.status.insert(target.to_string(), DELIVERED);
+    }
+
+    /// A target the message already reached stays delivered: a script may
+    /// file two copies, and reporting the second one's failure would make
+    /// the client send the message again.
+    fn failed(&mut self, target: &str, status: &'static str) {
+        if !self.reached(target) {
+            self.status.insert(target.to_string(), status);
+        }
+    }
+
+    pub(super) fn reached(&self, target: &str) -> bool {
+        self.status.get(target) == Some(&DELIVERED)
+    }
+
+    pub(super) fn any_accepted(&self) -> bool {
+        self.status.values().any(|status| *status == DELIVERED)
+    }
+
+    /// The status of the address a client gave: that of its first target
+    /// the message did not reach. A forward that leads back here is no
+    /// failure when another target of the same address got the message.
+    pub(super) fn group_status(&self, group: &RecipientGroup) -> &'static str {
+        let reached = group.targets.iter().any(|target| self.reached(target));
+        group
+            .targets
+            .iter()
+            .map(|target| {
+                self.status
+                    .get(target)
+                    .copied()
+                    .unwrap_or(TEMPORARY_FAILURE)
+            })
+            .find(|status| *status != DELIVERED && !(reached && *status == MAIL_LOOP))
+            .unwrap_or(DELIVERED)
+    }
+
+    /// The reply when the message reached nobody: temporary while any target
+    /// might still be reached.
+    pub(super) fn refusal(&self) -> &'static str {
+        [OVER_QUOTA, TEMPORARY_FAILURE]
+            .into_iter()
+            .find(|status| self.status.values().any(|found| found == status))
+            .unwrap_or(MAIL_LOOP)
+    }
 }
 
 /// Alias/catchall targets of the current transaction are forwarded mail.
@@ -49,18 +110,14 @@ impl Session {
         &self,
         data: &Bytes,
         quarantine: bool,
-        dmarc: &Option<String>,
+        auth: &AuthenticationResults,
         verified: &Verified,
     ) -> DeliveryReport {
-        let mut report = DeliveryReport {
-            lmtp_status: self
-                .tx
-                .rcpts
-                .iter()
-                .map(|recipient| (recipient.clone(), "451 4.3.0 Temporary delivery failure"))
-                .collect(),
-            ..DeliveryReport::default()
-        };
+        let dmarc = &auth.dmarc;
+        let mut report = DeliveryReport::new(&self.tx.rcpts);
+        // Mailboxes get the trace headers of final delivery; what is sent on
+        // or parsed here is the message as it came.
+        let stored = Bytes::from([self.final_headers(auth).as_bytes(), data].concat());
         // Forwarded copies share one ARC-sealed rendition of the message.
         let mut arc_sealed: Option<Vec<u8>> = None;
         let mail_root = PathBuf::from(&self.mail_root);
@@ -77,6 +134,7 @@ impl Session {
                         domain,
                         mailbox.quota_bytes,
                         data,
+                        &stored,
                         quarantine,
                         dmarc,
                         verified,
@@ -89,39 +147,199 @@ impl Session {
                 continue;
             }
             if self.service == SmtpService::Lmtp {
-                report.any_rejected = true;
-                report.lmtp_status.insert(
-                    rcpt.clone(),
-                    "550 5.1.1 LMTP recipient is not a local mailbox",
-                );
+                report.failed(rcpt, "550 5.1.1 LMTP recipient is not a local mailbox");
                 continue;
             }
             // Direct authenticated relay is queued as-is; alias/catchall
             // targets are server-side forwarding and carry an ARC set.
             let forwarded =
                 is_forwarded_recipient(&self.forwarded_recipient, rcpt, self.generation);
+            let marker = if forwarded {
+                match self.forwarding_marker(data, rcpt) {
+                    Some(marker) => marker,
+                    None => {
+                        session_log!(self, "warn", "forwarding_loop", { "message_id": self.message_id, "rcpt": rcpt });
+                        report.failed(rcpt, MAIL_LOOP);
+                        continue;
+                    }
+                }
+            } else {
+                String::new()
+            };
             if forwarded && arc_sealed.is_none() {
                 match self.arc_seal(data).await {
                     Ok(sealed) => arc_sealed = Some(sealed),
                     Err(error) => {
-                        report.any_rejected = true;
                         session_log!(self, "error", "arc_seal_failed", { "message_id": self.message_id, "rcpt": rcpt, "error": format!("{error:#}") });
                         continue;
                     }
                 }
             }
             let body = if forwarded {
-                arc_sealed.as_deref().unwrap_or(data).to_vec()
+                [marker.as_bytes(), arc_sealed.as_deref().unwrap_or(data)].concat()
             } else {
                 data.to_vec()
             };
-            self.queue_remote(&mail_root, rcpt, body, forwarded, &mut report)
-                .await;
+            if self.queue_remote(&mail_root, rcpt, body, forwarded).await {
+                report.delivered(rcpt);
+            }
         }
-        if report.any_accepted {
+        if report.any_accepted() {
             self.journal(&mail_root, data, &report).await;
         }
         report
+    }
+
+    /// `Return-Path` (RFC 5321 section 4.4) and `Authentication-Results`
+    /// (RFC 8601) for the copies stored here. Forged ones were removed when
+    /// the message came in.
+    fn final_headers(&self, auth: &AuthenticationResults) -> String {
+        let host = crate::server_hostname();
+        let results = if self.authenticated_user.is_some() {
+            // Sent from here: the login vouches for it. The account stays
+            // out of the header, since the From address may be an alias.
+            format!("Authentication-Results: {host}; auth=pass\r\n")
+        } else {
+            let scope = if self.service == SmtpService::Lmtp {
+                AuthenticationScope::HandedOver
+            } else {
+                AuthenticationScope::Direct
+            };
+            auth.header(
+                host,
+                scope,
+                self.tx.mail_from.as_deref(),
+                self.helo_name.as_deref(),
+            )
+        };
+        trace_headers::return_path(self.tx.mail_from.as_deref()) + &results
+    }
+
+    /// The loop marker for the copy that goes to `target`, or `None` when
+    /// the message carries it already: it was forwarded for this address
+    /// before and came back.
+    fn forwarding_marker(&self, data: &[u8], target: &str) -> Option<String> {
+        let mut marker = String::new();
+        for group in &self.tx.groups {
+            // The client may have named the target itself as well, which is
+            // no forward.
+            if !group.given.eq_ignore_ascii_case(target)
+                && group.targets.iter().any(|entry| entry == target)
+            {
+                if trace_headers::forwarded_before(data, &group.given) {
+                    return None;
+                }
+                marker.push_str(&trace_headers::forwarded_marker(&group.given));
+            }
+        }
+        Some(marker)
+    }
+
+    /// Whether the envelope sender may be told about a failure. A null
+    /// sender has no address, and one whose domain disowns the message (SPF
+    /// or DMARC failed) is most likely a bystander: a report would be
+    /// backscatter. Anyone else gets one, which returns only the headers
+    /// unless the sender signed in.
+    pub(super) fn sender_can_be_told(&self, auth: &AuthenticationResults) -> bool {
+        if self
+            .tx
+            .mail_from
+            .as_deref()
+            .is_none_or(|sender| sender.is_empty())
+        {
+            return false;
+        }
+        self.authenticated_user.is_some()
+            || !(auth.spf.as_deref() == Some("fail")
+                || matches!(auth.dmarc.as_deref(), Some("reject" | "quarantine")))
+    }
+
+    /// The client is about to hear that the message was accepted, so nobody
+    /// will send it again to the recipients it did not reach: tell the
+    /// sender about those.
+    pub(super) async fn report_failures(
+        &self,
+        data: &Bytes,
+        auth: &AuthenticationResults,
+        report: &DeliveryReport,
+    ) {
+        let failed: Vec<FailedRecipient> = self
+            .tx
+            .groups
+            .iter()
+            .filter_map(|group| {
+                let status = report.group_status(group);
+                (status != DELIVERED).then(|| FailedRecipient {
+                    address: group.given.clone(),
+                    status,
+                    dsn: group.dsn.clone(),
+                })
+            })
+            .collect();
+        if failed.is_empty() {
+            return;
+        }
+        let addresses: Vec<&str> = failed.iter().map(|f| f.address.as_str()).collect();
+        if !self.sender_can_be_told(auth) {
+            session_log!(self, "error", "delivery_failure_unreported", { "message_id": self.message_id, "recipients": addresses, "reason": "the sender address is not trustworthy enough for a report" });
+            return;
+        }
+        let addresses = rmail_common::serde_json::json!(addresses);
+        let sender = self.tx.mail_from.clone().unwrap_or_default();
+        let headers_only = self.authenticated_user.is_none()
+            || self.tx.dsn.return_content == Some(rmail_common::outbound::DsnReturn::Headers)
+            || self.tx.body == crate::protocol::MailBody::BinaryMime;
+        let require_tls = self.tx.require_tls;
+        let (mail_root, data) = (PathBuf::from(&self.mail_root), data.clone());
+        let queued = tokio::task::spawn_blocking(move || {
+            queue_failure_notification(
+                &mail_root,
+                &sender,
+                &failed,
+                &data,
+                headers_only,
+                require_tls,
+            )
+        })
+        .await;
+        match queued {
+            Ok(Ok(reported)) => {
+                session_log!(self, "warn", "delivery_failure_reported", { "message_id": self.message_id, "recipients": addresses, "reported": reported });
+            }
+            Ok(Err(error)) => {
+                session_log!(self, "error", "dsn_queue_failed", { "message_id": self.message_id, "recipients": addresses, "error": format!("{error:#}") });
+            }
+            Err(error) => {
+                session_log!(self, "error", "dsn_queue_failed", { "message_id": self.message_id, "recipients": addresses, "error": error.to_string() });
+            }
+        }
+    }
+
+    /// Of `targets`, the local mailboxes and whether each has no room for
+    /// `size` more bytes. An account whose Sieve script can redirect counts
+    /// as having room, since its mail may never be stored.
+    pub(super) async fn full_mailboxes(
+        &self,
+        targets: &[String],
+        size: u64,
+    ) -> Vec<(String, bool)> {
+        let Some(db_path) = self.db_path.clone() else {
+            return Vec::new();
+        };
+        let (mail_root, targets) = (PathBuf::from(&self.mail_root), targets.to_vec());
+        tokio::task::spawn_blocking(move || {
+            targets
+                .into_iter()
+                .filter_map(|target| {
+                    let mailbox = db::get_mailbox(&db_path, &target).ok()??;
+                    // An error here must not refuse mail; storing decides.
+                    let full = out_of_space(&db_path, &mail_root, &mailbox, size).unwrap_or(false);
+                    Some((target, full))
+                })
+                .collect()
+        })
+        .await
+        .unwrap_or_default()
     }
 
     /// A journal copy for each domain whose mail is archived and that
@@ -140,11 +358,7 @@ impl Session {
         // Local recipients the message reached.
         let mut receiving: Vec<String> = Vec::new();
         for rcpt in &self.tx.rcpts {
-            let delivered = report
-                .lmtp_status
-                .get(rcpt)
-                .is_some_and(|status| status.starts_with("250"));
-            if delivered
+            if report.reached(rcpt)
                 && self.local_mailbox(rcpt).await.is_some()
                 && let Some(domain) = domain_of(rcpt)
                 && !receiving.contains(&domain)
@@ -234,6 +448,7 @@ impl Session {
         domain: &str,
         quota_bytes: Option<u64>,
         data: &Bytes,
+        stored: &Bytes,
         quarantine: bool,
         dmarc: &Option<String>,
         verified: &Verified,
@@ -248,6 +463,7 @@ impl Session {
                     domain,
                     quota_bytes,
                     data,
+                    stored,
                     dmarc,
                     report,
                 )
@@ -268,7 +484,7 @@ impl Session {
         let folder = if quarantine { "Junk" } else { "INBOX" };
         let result = imap_state::set_storage_quota(mail_root, domain, local, quota_bytes)
             .and_then(|()| {
-                imap_state::deliver_message_to(mail_root, domain, local, folder, data, Vec::new())
+                imap_state::deliver_message_to(mail_root, domain, local, folder, stored, Vec::new())
             })
             .map(|(_uidvalidity, uid)| Some(uid));
         let stored = self
@@ -277,7 +493,7 @@ impl Session {
                 rcpt,
                 folder,
                 result,
-                data.len(),
+                stored.len(),
                 started,
                 dmarc,
                 report,
@@ -374,10 +590,7 @@ impl Session {
     ) -> bool {
         match result {
             Ok(uid) => {
-                report.any_accepted = true;
-                report
-                    .lmtp_status
-                    .insert(rcpt.to_string(), "250 2.1.5 Delivered");
+                report.delivered(rcpt);
                 metrics::inc_deliveries();
                 metrics::add_delivered_bytes(bytes as u64);
                 metrics::observe_delivery_latency_us(started.elapsed().as_micros() as u64);
@@ -388,15 +601,11 @@ impl Session {
                 true
             }
             Err(error) => {
-                report.any_rejected = true;
                 if error
                     .downcast_ref::<imap_state::StorageQuotaExceeded>()
                     .is_some()
                 {
-                    report.any_quota_exceeded = true;
-                    report
-                        .lmtp_status
-                        .insert(rcpt.to_string(), "452 4.2.2 Mailbox storage limit exceeded");
+                    report.failed(rcpt, OVER_QUOTA);
                 }
                 metrics::inc_failed_deliveries();
                 session_log!(self, "error", "delivery_failed", { "message_id": self.message_id, "rcpt": rcpt, "folder": folder, "error": error.to_string() });
@@ -417,6 +626,7 @@ impl Session {
         domain: &str,
         quota_bytes: Option<u64>,
         data: &Bytes,
+        filed: &Bytes,
         dmarc: &Option<String>,
         report: &mut DeliveryReport,
     ) -> Option<SieveOutcome> {
@@ -437,7 +647,7 @@ impl Session {
                 return None;
             }
         };
-        let message = Message::new(data, self.tx.mail_from.as_deref().unwrap_or(""), rcpt);
+        let message = Message::new(filed, self.tx.mail_from.as_deref().unwrap_or(""), rcpt);
         let actions = match script.run(&message) {
             Ok(actions) => actions,
             Err(error) => {
@@ -450,6 +660,9 @@ impl Session {
         // Stored in one of the account's own mailboxes (not discarded or
         // only forwarded).
         let mut kept = false;
+        // A redirect did not happen, so the message is kept instead unless
+        // another action already stored it (RFC 5228 section 2.10.6).
+        let mut undone = false;
         // Redirecting to oneself is a keep, unless the script already keeps.
         let keeps = actions
             .iter()
@@ -467,7 +680,7 @@ impl Session {
                         local,
                         quota_bytes,
                         "INBOX",
-                        data,
+                        filed,
                         Vec::new(),
                     );
                     let local = self
@@ -476,7 +689,7 @@ impl Session {
                             rcpt,
                             "INBOX",
                             result,
-                            data.len(),
+                            filed.len(),
                             started,
                             dmarc,
                             report,
@@ -492,7 +705,7 @@ impl Session {
                         local,
                         quota_bytes,
                         "INBOX",
-                        data,
+                        filed,
                         flags,
                     );
                     let local = self
@@ -501,7 +714,7 @@ impl Session {
                             rcpt,
                             "INBOX",
                             result,
-                            data.len(),
+                            filed.len(),
                             started,
                             dmarc,
                             report,
@@ -518,7 +731,7 @@ impl Session {
                         local,
                         quota_bytes,
                         &folder,
-                        data,
+                        filed,
                         flags.clone(),
                     );
                     // A folder that cannot be used falls back to the inbox
@@ -536,7 +749,7 @@ impl Session {
                             local,
                             quota_bytes,
                             "INBOX",
-                            data,
+                            filed,
                             flags,
                         );
                     }
@@ -546,7 +759,7 @@ impl Session {
                             rcpt,
                             &target,
                             result,
-                            data.len(),
+                            filed.len(),
                             started,
                             dmarc,
                             report,
@@ -556,34 +769,35 @@ impl Session {
                     kept |= local;
                 }
                 Action::Discard => {
-                    report.any_accepted = true;
-                    report
-                        .lmtp_status
-                        .insert(rcpt.to_string(), "250 2.1.5 Delivered");
+                    report.delivered(rcpt);
                     session_log!(self, "info", "sieve_discarded", { "message_id": self.message_id, "rcpt": rcpt });
                     stored = true;
                 }
                 Action::Redirect { address } => {
+                    if trace_headers::forwarded_before(data, rcpt) {
+                        session_log!(self, "warn", "forwarding_loop", { "message_id": self.message_id, "rcpt": rcpt, "to": address });
+                        undone = true;
+                        continue;
+                    }
                     // Redirected mail is forwarded mail: ARC-seal it like an alias.
                     let body = match self.arc_seal(data).await {
-                        Ok(sealed) => sealed,
+                        Ok(sealed) => [
+                            trace_headers::forwarded_marker(rcpt).as_bytes(),
+                            sealed.as_slice(),
+                        ]
+                        .concat(),
                         Err(error) => {
-                            report.any_rejected = true;
                             session_log!(self, "error", "arc_seal_failed", { "message_id": self.message_id, "rcpt": rcpt, "error": format!("{error:#}") });
+                            undone = true;
                             continue;
                         }
                     };
                     session_log!(self, "info", "sieve_redirect", { "message_id": self.message_id, "rcpt": rcpt, "to": address });
-                    if self
-                        .queue_remote(mail_root, &address, body, true, report)
-                        .await
-                    {
-                        // LMTP otherwise keeps its temporary failure and the
-                        // client retries, forwarding another copy each time.
-                        report
-                            .lmtp_status
-                            .insert(rcpt.to_string(), "250 2.1.5 Delivered");
+                    if self.queue_remote(mail_root, &address, body, true).await {
+                        report.delivered(rcpt);
                         stored = true;
+                    } else {
+                        undone = true;
                     }
                 }
                 Action::Vacation(vacation) => {
@@ -591,6 +805,31 @@ impl Session {
                         .await;
                 }
             }
+        }
+        if undone && !kept {
+            let started = Instant::now();
+            let result = self.sieve_store(
+                mail_root,
+                domain,
+                local,
+                quota_bytes,
+                "INBOX",
+                filed,
+                Vec::new(),
+            );
+            kept = self
+                .finish_local(
+                    mail_root,
+                    rcpt,
+                    "INBOX",
+                    result,
+                    filed.len(),
+                    started,
+                    dmarc,
+                    report,
+                )
+                .await;
+            stored |= kept;
         }
         Some(SieveOutcome { stored, kept })
     }
@@ -732,7 +971,6 @@ impl Session {
         rcpt: &str,
         body: Vec<u8>,
         forwarded: bool,
-        report: &mut DeliveryReport,
     ) -> bool {
         let bytes = body.len();
         let options = rmail_common::outbound::QueueOptions {
@@ -773,22 +1011,36 @@ impl Session {
         .await;
         match queued {
             Ok(Ok(path)) => {
-                report.any_accepted = true;
                 session_log!(self, "info", "queued_outbound", { "message_id": self.message_id, "rcpt": rcpt, "queue_file": path.file_name().map(|name| name.to_string_lossy().into_owned()), "bytes": bytes });
                 true
             }
             Ok(Err(error)) => {
-                report.any_rejected = true;
                 session_log!(self, "error", "queue_outbound_failed", { "message_id": self.message_id, "rcpt": rcpt, "error": error.to_string() });
                 false
             }
             Err(error) => {
-                report.any_rejected = true;
                 session_log!(self, "error", "queue_outbound_failed", { "message_id": self.message_id, "rcpt": rcpt, "error": error.to_string() });
                 false
             }
         }
     }
+}
+
+/// Whether storing `size` more bytes would take `mailbox` over its quota.
+fn out_of_space(db_path: &str, mail_root: &Path, mailbox: &db::Mailbox, size: u64) -> Result<bool> {
+    let Some(limit) = mailbox.quota_bytes else {
+        return Ok(false);
+    };
+    let Some((local, domain)) = mailbox.address.split_once('@') else {
+        return Ok(false);
+    };
+    if db::get_active_sieve_script(db_path, &mailbox.address)?
+        .is_some_and(|script| script.to_ascii_lowercase().contains("redirect"))
+    {
+        return Ok(false);
+    }
+    let (used, _) = imap_state::storage_quota(mail_root, domain, local)?;
+    Ok(used >= limit || used.saturating_add(size) > limit)
 }
 
 /// True when `address` names the recipient itself. Recipients are already

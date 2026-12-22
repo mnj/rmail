@@ -11,7 +11,7 @@ use rmail_common::trace_headers;
 use rmail_common::urlauth::{self, Refusal, Requester};
 use tokio::io::AsyncWriteExt;
 
-use super::delivery::DeliveryReport;
+use super::delivery::{DeliveryReport, OVER_QUOTA};
 use super::{Flow, Session, SmtpReader, reply, send, session_log};
 use crate::data::{
     ChunkRead, ContentLimits, DataReadResult, discard_chunk, read_chunk, read_smtp_data,
@@ -195,14 +195,30 @@ impl Session {
         }
 
         let verified = self.itip_sender(&data, &auth);
-        let report = self
-            .deliver(&data, quarantine, &auth.dmarc, &verified)
-            .await;
+        // With several recipients the message may reach some and not others.
+        // The sender is told about those, but one that must not be told
+        // would lose the message: then a full mailbox is found out first,
+        // while the client can still keep it.
+        if self.service != SmtpService::Lmtp
+            && self.tx.rcpts.len() > 1
+            && !self.sender_can_be_told(&auth)
+            && self
+                .full_mailboxes(&self.tx.rcpts, data.len() as u64)
+                .await
+                .iter()
+                .any(|(_, full)| *full)
+        {
+            return self.fail_message(reader, OVER_QUOTA).await;
+        }
+        let report = self.deliver(&data, quarantine, &auth, &verified).await;
         // Feedback loop reports are recorded only once delivered, and not
         // when the scanner quarantined them.
-        if report.any_accepted && !quarantine {
+        if report.any_accepted() && !quarantine {
             self.record_feedback(&data, &auth).await;
             self.record_dmarc_report(&data, &auth).await;
+        }
+        if report.any_accepted() && self.service != SmtpService::Lmtp {
+            self.report_failures(&data, &auth, &report).await;
         }
         self.finish_message(reader, &report).await?;
         self.reset_transaction();
@@ -388,11 +404,15 @@ impl Session {
         if self.submitting() && !self.tx.smtp_utf8 && !head.is_ascii() {
             return Err("554 5.6.7 UTF-8 headers require SMTPUTF8");
         }
+        if trace_headers::received_hops(&data) > trace_headers::MAX_RECEIVED_HOPS {
+            return Err("554 5.4.6 Too many Received headers; mail loop");
+        }
         // RFC 5322 section 3.6 allows one. With more, what a reader is shown
         // as the author need not be what was checked.
         if self.service != SmtpService::Lmtp && trace_headers::count(&data, "From") > 1 {
             return Err("554 5.6.0 Message has more than one From header field");
         }
+        data = trace_headers::strip_forged(data, crate::server_hostname());
         let mut traced = received_header(
             self.peer,
             self.helo_name.as_deref(),
@@ -647,55 +667,37 @@ impl Session {
     }
 
     async fn finish_message(&self, reader: &mut SmtpReader, report: &DeliveryReport) -> Result<()> {
+        let partial = self.tx.rcpts.iter().any(|target| !report.reached(target));
         let writer = reader.get_mut();
         if self.service == SmtpService::Lmtp {
-            let groups = self
-                .lmtp_recipient_groups
-                .iter()
-                .filter(|(generation, _, _)| *generation == self.generation);
-            if report.any_accepted {
+            if report.any_accepted() {
                 let mut event =
                     self.trace
                         .event(self.peer, self.message_id.clone(), "message", "accepted");
                 event.detail = Some(format!(
                     "lmtp recipients={} partial_failures={}",
-                    groups.clone().count(),
-                    report.any_rejected
+                    self.tx.groups.len(),
+                    partial
                 ));
                 event.smtp_code = Some(250);
                 emit_tracking(event);
                 metrics::inc_lmtp_message_received(self.peer);
             }
-            for (_, original, targets) in groups {
-                let statuses = targets
-                    .iter()
-                    .filter_map(|target| report.lmtp_status.get(target))
-                    .copied()
-                    .collect::<Vec<_>>();
-                let status = if !statuses.is_empty()
-                    && statuses.iter().all(|status| status.starts_with("250 "))
-                {
-                    "250 2.1.5 Delivered"
-                } else if let Some(status) = statuses
-                    .iter()
-                    .find(|status| status.starts_with(['4', '5']))
-                {
-                    status
-                } else {
-                    "451 4.3.0 Temporary delivery failure"
-                };
+            for group in &self.tx.groups {
                 writer
-                    .write_all(format!("{status} <{original}>\r\n").as_bytes())
+                    .write_all(
+                        format!("{} <{}>\r\n", report.group_status(group), group.given).as_bytes(),
+                    )
                     .await?;
             }
-        } else if report.any_accepted {
+        } else if report.any_accepted() {
             let mut event =
                 self.trace
                     .event(self.peer, self.message_id.clone(), "message", "accepted");
             event.detail = Some(format!(
                 "accepted recipients={} partial_failures={}",
                 self.tx.rcpts.len(),
-                report.any_rejected
+                partial
             ));
             event.smtp_code = Some(250);
             emit_tracking(event);
@@ -712,22 +714,12 @@ impl Session {
                     self.security.submission_max_messages_per_domain_per_hour,
                 );
             }
-            session_log!(self, "info", "data_completed", { "message_id": self.message_id, "result": if report.any_rejected { "partially_accepted" } else { "accepted" } });
+            session_log!(self, "info", "data_completed", { "message_id": self.message_id, "result": if partial { "partially_accepted" } else { "accepted" } });
             writer.write_all(b"250 2.0.0 Message accepted\r\n").await?;
-        } else if report.any_rejected {
-            session_log!(self, "warn", "data_completed", { "message_id": self.message_id, "result": "temporary_failure", "quota_exceeded": report.any_quota_exceeded });
-            if report.any_quota_exceeded {
-                writer
-                    .write_all(b"452 4.2.2 Mailbox storage limit exceeded\r\n")
-                    .await?;
-            } else {
-                writer
-                    .write_all(b"451 4.3.0 Temporary delivery failure\r\n")
-                    .await?;
-            }
         } else {
-            session_log!(self, "info", "data_completed", { "message_id": self.message_id, "result": "no_recipients" });
-            writer.write_all(b"250 2.0.0 Message accepted\r\n").await?;
+            let status = report.refusal();
+            session_log!(self, "warn", "data_completed", { "message_id": self.message_id, "result": "refused", "status": status });
+            writer.write_all(format!("{status}\r\n").as_bytes()).await?;
         }
         writer.flush().await?;
         Ok(())
