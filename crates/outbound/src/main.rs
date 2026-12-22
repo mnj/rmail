@@ -172,7 +172,33 @@ struct SmtpConnection {
     local_addr: Option<String>,
     /// MAIL FROM transactions started on this session (RFC 9422 MAILMAX).
     transactions: u32,
+    /// Why a server that offers TLS is spoken to without it.
+    tls_failure: Option<String>,
 }
+
+/// What to do with a server's offer of STARTTLS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StartTls {
+    /// Encrypt or fail: something demands TLS for this delivery.
+    Insist,
+    /// Encrypt if that works.
+    Prefer,
+    /// Encryption was tried on an earlier connection and failed.
+    Skip,
+}
+
+/// TLS failed in a way that ends the connection. The server may still take
+/// mail without TLS on a new one.
+#[derive(Debug)]
+struct TlsUnusable(String);
+
+impl fmt::Display for TlsUnusable {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl Error for TlsUnusable {}
 
 struct DeliveryTrace<'a> {
     hub: &'a TrackingHub,
@@ -1801,6 +1827,17 @@ impl fmt::Display for PermanentDeliveryError {
 
 impl Error for PermanentDeliveryError {}
 
+/// Whether an attempt's error is a verdict on the message, not a failure to
+/// reach or trust a server.
+fn is_definitive(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.downcast_ref::<PermanentDeliveryError>().is_some()
+            || cause
+                .downcast_ref::<SmtpReplyError>()
+                .is_some_and(SmtpReplyError::is_permanent)
+    })
+}
+
 fn permanent_delivery_error(
     message: impl Into<String>,
     enhanced_status: Option<&str>,
@@ -3216,12 +3253,15 @@ async fn deliver_to_remote(
                 }
                 // Only a `testing` policy gets here unencrypted: `enforce`
                 // refuses plaintext above. Testing exists to report this.
-                Ok(_) => {
+                Ok(connection) => {
+                    let diagnostic = connection.tls_failure.clone().unwrap_or_else(|| {
+                        format!("remote host {} does not offer STARTTLS", key.host)
+                    });
                     rmail_common::tlsrpt::record_failure(
                         domain,
                         policy_type,
                         &key.host,
-                        &format!("remote host {} does not offer STARTTLS", key.host),
+                        &diagnostic,
                     );
                 }
                 Err(error) => {
@@ -3298,14 +3338,7 @@ async fn deliver_to_remote(
                 // must not be hidden by trying a lower-priority MX. Transient
                 // replies and transport failures should fall through to the
                 // remaining MX hosts before the message is queued for retry.
-                let permanent_reply = error
-                    .chain()
-                    .find_map(|cause| cause.downcast_ref::<SmtpReplyError>())
-                    .is_some_and(SmtpReplyError::is_permanent);
-                let permanent_policy = error
-                    .chain()
-                    .any(|cause| cause.downcast_ref::<PermanentDeliveryError>().is_some());
-                if permanent_reply || permanent_policy {
+                if is_definitive(&error) {
                     return Err(error);
                 }
                 last_delivery_error = Some(error);
@@ -3336,6 +3369,13 @@ async fn smtp_noop(
     Ok(())
 }
 
+/// Open a session that satisfies `requirement`.
+///
+/// When nothing demands TLS, a server whose TLS does not work is used without
+/// it, as one that offers none would be (RFC 7435): refusing would lose mail
+/// and stop no attacker, who can hide the STARTTLS offer just as well. DANE,
+/// an enforced MTA-STS policy, REQUIRETLS and relay credentials all rule the
+/// fallback out.
 #[allow(clippy::too_many_arguments)]
 async fn establish_smtp_connection(
     resolver: &TokioAsyncResolver,
@@ -3345,6 +3385,61 @@ async fn establish_smtp_connection(
     auth: Option<&(String, String)>,
     requirement: dane::TlsRequirement<'_>,
     requiretls_message: bool,
+    tracking: &TrackingHub,
+    tracking_id: &str,
+) -> anyhow::Result<SmtpConnection> {
+    let may_fall_back =
+        !requirement.needs_tls() && auth.is_none() && !requiretls_message && !implicit_tls;
+    let open = |starttls| {
+        open_smtp_session(
+            resolver,
+            host,
+            port,
+            implicit_tls,
+            auth,
+            requirement,
+            requiretls_message,
+            starttls,
+            tracking,
+            tracking_id,
+        )
+    };
+    if !may_fall_back {
+        return open(StartTls::Insist).await;
+    }
+    let error = match open(StartTls::Prefer).await {
+        Ok(connection) => return Ok(connection),
+        Err(error) => error,
+    };
+    let Some(failure) = error
+        .downcast_ref::<TlsUnusable>()
+        .map(TlsUnusable::to_string)
+    else {
+        return Err(error);
+    };
+    log_plaintext_fallback(host, tracking_id, &failure);
+    let mut connection = open(StartTls::Skip).await?;
+    connection.tls_failure = Some(failure);
+    Ok(connection)
+}
+
+fn log_plaintext_fallback(host: &str, tracking_id: &str, failure: &str) {
+    rmail_common::structured_log!(
+        "warn", "outbound", "tls_fallback_to_plaintext",
+        { "host": host, "message_id": tracking_id, "error": failure }
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn open_smtp_session(
+    resolver: &TokioAsyncResolver,
+    host: &str,
+    port: u16,
+    implicit_tls: bool,
+    auth: Option<&(String, String)>,
+    requirement: dane::TlsRequirement<'_>,
+    requiretls_message: bool,
+    starttls: StartTls,
     tracking: &TrackingHub,
     tracking_id: &str,
 ) -> anyhow::Result<SmtpConnection> {
@@ -3405,39 +3500,57 @@ async fn establish_smtp_connection(
         parse_ehlo_capabilities(&ehlo_response)
     };
 
-    if !implicit_tls && capabilities.starttls {
+    let mut tls_failure = None;
+    if !implicit_tls && capabilities.starttls && starttls != StartTls::Skip {
         send(&mut reader, b"STARTTLS\r\n", phase::STARTTLS).await?;
         trace.command("starttls", "STARTTLS", 10);
         let (code, response) = read_response(&mut reader, phase::STARTTLS).await?;
         trace.reply("starttls", code, &response);
         if code != 220 {
-            return Err(rejected("STARTTLS", code, response));
-        }
-        let inner = reader.into_inner();
-        let started = Instant::now();
-        let handshake = dane::connect(inner, host, requirement).await;
-        rmail_common::metrics::observe_tls_handshake_duration(started.elapsed());
-        let (tls_stream, auth) = handshake.context("STARTTLS")?;
-        reader = BufReader::new(Box::new(tls_stream));
-        tls = auth;
-        trace.emit("tls", "encrypted", Some(host.to_string()), None);
-
-        send(&mut reader, ehlo.as_bytes(), phase::HELLO).await?;
-        trace.command("ehlo", ehlo.trim_end(), ehlo.len());
-        let (code, ehlo_response) = read_response(&mut reader, phase::HELLO).await?;
-        trace.reply("ehlo", code, &ehlo_response);
-        if code != 250 {
-            let helo = format!("HELO {}\r\n", helo_name());
-            send(&mut reader, helo.as_bytes(), phase::HELLO).await?;
-            trace.command("helo", helo.trim_end(), helo.len());
-            let (code, response) = read_response(&mut reader, phase::HELLO).await?;
-            trace.reply("helo", code, &response);
-            if code != 250 {
-                return Err(rejected("HELO after STARTTLS", code, response));
+            // Not a verdict on the message, so never a permanent failure,
+            // whatever the reply code.
+            let refusal = format!(
+                "remote host {host} refused STARTTLS: {}",
+                sanitize_header_value(&response)
+            );
+            if starttls == StartTls::Insist {
+                anyhow::bail!(refusal);
             }
-            capabilities = SmtpCapabilities::default();
-        } else {
-            capabilities = parse_ehlo_capabilities(&ehlo_response);
+            // After 421 the server hangs up, so this takes a new connection.
+            if code == 421 {
+                return Err(TlsUnusable(refusal).into());
+            }
+            log_plaintext_fallback(host, tracking_id, &refusal);
+            tls_failure = Some(refusal);
+        }
+        if tls_failure.is_none() {
+            let inner = reader.into_inner();
+            let started = Instant::now();
+            let handshake = dane::connect(inner, host, requirement).await;
+            rmail_common::metrics::observe_tls_handshake_duration(started.elapsed());
+            let (tls_stream, auth) =
+                handshake.map_err(|error| TlsUnusable(format!("STARTTLS: {error:#}")))?;
+            reader = BufReader::new(Box::new(tls_stream));
+            tls = auth;
+            trace.emit("tls", "encrypted", Some(host.to_string()), None);
+
+            send(&mut reader, ehlo.as_bytes(), phase::HELLO).await?;
+            trace.command("ehlo", ehlo.trim_end(), ehlo.len());
+            let (code, ehlo_response) = read_response(&mut reader, phase::HELLO).await?;
+            trace.reply("ehlo", code, &ehlo_response);
+            if code != 250 {
+                let helo = format!("HELO {}\r\n", helo_name());
+                send(&mut reader, helo.as_bytes(), phase::HELLO).await?;
+                trace.command("helo", helo.trim_end(), helo.len());
+                let (code, response) = read_response(&mut reader, phase::HELLO).await?;
+                trace.reply("helo", code, &response);
+                if code != 250 {
+                    return Err(rejected("HELO after STARTTLS", code, response));
+                }
+                capabilities = SmtpCapabilities::default();
+            } else {
+                capabilities = parse_ehlo_capabilities(&ehlo_response);
+            }
         }
     }
 
@@ -3498,6 +3611,7 @@ async fn establish_smtp_connection(
         peer_addr,
         local_addr,
         transactions: 0,
+        tls_failure,
     })
 }
 
@@ -4470,6 +4584,7 @@ mod tests {
                 peer_addr: None,
                 local_addr: None,
                 transactions: 0,
+                tls_failure: None,
             },
         )
         .await;
@@ -4484,6 +4599,7 @@ mod tests {
                 peer_addr: None,
                 local_addr: None,
                 transactions: 0,
+                tls_failure: None,
             },
         )
         .await;
@@ -4714,6 +4830,157 @@ mod tests {
             .await
             .unwrap();
         Some(line)
+    }
+
+    /// How a [`tls_troubled_server`] fails its clients.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum TlsTrouble {
+        /// Answers STARTTLS with this reply.
+        Refuses(&'static str),
+        /// Hangs up in the middle of the handshake.
+        BreaksHandshake,
+    }
+
+    /// A server that offers STARTTLS but cannot deliver it, and otherwise
+    /// accepts mail. Returns its port and the commands it receives.
+    async fn tls_troubled_server(trouble: TlsTrouble) -> (u16, Arc<std::sync::Mutex<Vec<String>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let commands = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = commands.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let mut stream = BufReader::new(stream);
+                let _ = stream.get_mut().write_all(b"220 ready\r\n").await;
+                let mut in_data = false;
+                loop {
+                    let mut line = String::new();
+                    if stream.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let line = line.trim_end().to_string();
+                    let reply = if in_data {
+                        in_data = line != ".";
+                        if in_data { "" } else { "250 accepted\r\n" }
+                    } else {
+                        seen.lock().unwrap().push(line.clone());
+                        match line.split(' ').next().unwrap() {
+                            "EHLO" => "250-server\r\n250-REQUIRETLS\r\n250 STARTTLS\r\n",
+                            "DATA" => {
+                                in_data = true;
+                                "354 go\r\n"
+                            }
+                            "STARTTLS" => match trouble {
+                                TlsTrouble::Refuses(reply) => reply,
+                                TlsTrouble::BreaksHandshake => {
+                                    let _ = stream.get_mut().write_all(b"220 go\r\n").await;
+                                    let mut hello = [0; 16];
+                                    let _ = stream.read(&mut hello).await;
+                                    break;
+                                }
+                            },
+                            _ => "250 ok\r\n",
+                        }
+                    };
+                    if stream.get_mut().write_all(reply.as_bytes()).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        (port, commands)
+    }
+
+    const TLS_TROUBLES: [TlsTrouble; 4] = [
+        TlsTrouble::Refuses("421 4.3.0 closing\r\n"),
+        TlsTrouble::Refuses("454 4.7.0 not now\r\n"),
+        TlsTrouble::Refuses("554 5.7.3 no certificate\r\n"),
+        TlsTrouble::BreaksHandshake,
+    ];
+
+    #[tokio::test]
+    async fn broken_tls_does_not_stop_mail_that_nothing_demands_tls_for() {
+        for (index, trouble) in TLS_TROUBLES.into_iter().enumerate() {
+            let (port, commands) = tls_troubled_server(trouble).await;
+            let domain = format!("tls{index}.test");
+            route_to_loopback(&domain, port);
+            let claimed = Claimed::run(
+                &format!(
+                    "X-RMail-Envelope-From: a@example.test\r\nX-RMail-Envelope-To: user@{domain}\r\n"
+                ),
+                &old_sidecar(0, 0),
+            )
+            .await;
+            assert!(claimed.control("sent").is_some(), "{trouble:?}");
+            let commands = commands.lock().unwrap();
+            assert!(commands.contains(&"STARTTLS".to_string()), "{trouble:?}");
+            assert!(commands.contains(&"DATA".to_string()), "{trouble:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn broken_tls_is_never_bypassed_when_something_demands_tls() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = TrackingHub::start(dir.path(), "outbound-test").unwrap();
+        let resolver = outbound_resolver().await.unwrap();
+        let credentials = ("relay-user".to_string(), "s3cret".to_string());
+        let pinned = [dane::TlsaRecord {
+            usage: 3,
+            selector: 0,
+            mtype: 0,
+            data: vec![1],
+        }];
+        use dane::TlsRequirement::{Dane, Mandatory, Opportunistic, Pkix};
+        for trouble in TLS_TROUBLES {
+            for (name, auth, requirement, requiretls) in [
+                ("DANE", None, Dane(&pinned), false),
+                ("unusable DANE records", None, Mandatory, false),
+                ("MTA-STS enforce", None, Pkix, false),
+                ("REQUIRETLS", None, Pkix, true),
+                // Refused by the flags alone, should the requirement ever
+                // be computed wrongly.
+                ("REQUIRETLS flag", None, Opportunistic, true),
+                (
+                    "relay credentials",
+                    Some(&credentials),
+                    Opportunistic,
+                    false,
+                ),
+            ] {
+                let (port, commands) = tls_troubled_server(trouble).await;
+                let error = establish_smtp_connection(
+                    resolver,
+                    "127.0.0.1",
+                    port,
+                    false,
+                    auth,
+                    requirement,
+                    requiretls,
+                    &hub,
+                    "t",
+                )
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("{name} fell back to plaintext after {trouble:?}"));
+                // One session, given up at STARTTLS, and tried again later.
+                assert_eq!(commands.lock().unwrap().len(), 2, "{name} {trouble:?}");
+                assert!(!is_definitive(&error), "{name} {trouble:?}: {error:#}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn requiretls_mail_stays_queued_when_a_server_refuses_starttls() {
+        let (port, commands) =
+            tls_troubled_server(TlsTrouble::Refuses("554 5.7.3 no certificate\r\n")).await;
+        route_to_loopback("requiretls.test", port);
+        let claimed = Claimed::run(
+            "X-RMail-Envelope-From: a@example.test\r\nX-RMail-Require-TLS: yes\r\nX-RMail-Envelope-To: user@requiretls.test\r\n",
+            &old_sidecar(0, 0),
+        )
+        .await;
+        assert!(claimed.control("maildrop/queue").is_some());
+        assert_eq!(commands.lock().unwrap().len(), 2);
     }
 
     #[tokio::test]

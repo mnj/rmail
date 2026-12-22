@@ -73,7 +73,7 @@ pub fn record_failure(domain: &str, policy_type: &str, mx_host: &str, diagnostic
 /// Map a delivery diagnostic to an RFC 8460 section 4.3 result type.
 pub fn classify_failure(diagnostic: &str) -> &'static str {
     let d = diagnostic.to_ascii_lowercase();
-    if d.contains("does not offer starttls") {
+    if d.contains("does not offer starttls") || d.contains("refused starttls") {
         "starttls-not-supported"
     } else if d.contains("expired") {
         "certificate-expired"
@@ -280,6 +280,10 @@ mod tests {
     fn classifies_failures_into_rfc_result_types() {
         assert_eq!(
             classify_failure("remote host x does not offer STARTTLS required by MTA-STS"),
+            "starttls-not-supported"
+        );
+        assert_eq!(
+            classify_failure("remote host x refused STARTTLS: 554 no certificate"),
             "starttls-not-supported"
         );
         assert_eq!(
