@@ -142,6 +142,31 @@ fn shared_name(place: &Place) -> Option<String> {
     }))
 }
 
+/// The `supported-report-set` (RFC 3253 3.1.5) of a resource with these
+/// reports besides expand-property, which works on every one.
+fn supported_reports(reports: &[&str]) -> String {
+    reports
+        .iter()
+        .chain(&["d:expand-property"])
+        .map(|report| {
+            format!("<d:supported-report><d:report><{report}/></d:report></d:supported-report>")
+        })
+        .collect()
+}
+
+/// CalendarServer's `email-address-set`.
+fn email_addresses(addresses: &[String]) -> String {
+    addresses
+        .iter()
+        .map(|address| {
+            format!(
+                "<cs:email-address>{}</cs:email-address>",
+                xml::escape(address)
+            )
+        })
+        .collect()
+}
+
 fn http_date(timestamp: i64) -> String {
     chrono::DateTime::from_timestamp(timestamp, 0)
         .unwrap_or_default()
@@ -187,6 +212,15 @@ pub(crate) fn value(dav: &Dav, resource: &Resource<'_>, name: &Name) -> Option<S
                 Some(hrefs(&set))
             }
             (CALDAV, "calendar-user-type") => Some("INDIVIDUAL".to_string()),
+            // Apple Calendar asks whose calendars the user may open as a
+            // delegate. Shared ones are in the user's own home, so there is
+            // no other account to add.
+            (CALSERVER, "calendar-proxy-read-for" | "calendar-proxy-write-for")
+            | (DAV, "group-membership") => Some(String::new()),
+            (CALSERVER, "email-address-set") => Some(email_addresses(&super::schedule::addresses(
+                &dav.app, &dav.user,
+            ))),
+            (DAV, "supported-report-set") => Some(supported_reports(&[])),
             (CALDAV, "schedule-inbox-URL") => Some(xml::href(&format!(
                 "{}inbox/",
                 home_href(&dav.user, Kind::Calendar)
@@ -203,6 +237,9 @@ pub(crate) fn value(dav: &Dav, resource: &Resource<'_>, name: &Name) -> Option<S
                 Some(xml::href(&format!("mailto:{}", user.address)))
             }
             (CALDAV, "calendar-user-type") => Some("INDIVIDUAL".to_string()),
+            (CALSERVER, "email-address-set") => {
+                Some(email_addresses(std::slice::from_ref(&user.address)))
+            }
             _ => None,
         },
         Resource::Outbox => match (ns, local) {
@@ -232,7 +269,13 @@ pub(crate) fn value(dav: &Dav, resource: &Resource<'_>, name: &Name) -> Option<S
                     Some(xml::href(&own_collection_href(&dav.user, &default)))
                 }
                 (CALDAV, "schedule-calendar-transp") if calendar && !collection.inbox => {
-                    Some("<c:opaque/>".to_string())
+                    // A calendar shared with the user never counts for their
+                    // own free-busy times.
+                    Some(if place.share.is_some() || collection.transparent {
+                        "<c:transparent/>".to_string()
+                    } else {
+                        "<c:opaque/>".to_string()
+                    })
                 }
                 (DAV, "resourcetype") => {
                     let mut types = if calendar {
@@ -262,32 +305,19 @@ pub(crate) fn value(dav: &Dav, resource: &Resource<'_>, name: &Name) -> Option<S
                 }
                 (DAV, "sync-token") => Some(xml::escape(&collection.sync_token())),
                 (CALSERVER, "getctag") => Some(collection.sync_seq.to_string()),
-                (DAV, "supported-report-set") => {
-                    let reports = if calendar {
-                        ["sync-collection", "c:calendar-query", "c:calendar-multiget"]
-                    } else {
-                        [
-                            "sync-collection",
-                            "card:addressbook-query",
-                            "card:addressbook-multiget",
-                        ]
-                    };
-                    Some(
-                        reports
-                            .iter()
-                            .map(|report| {
-                                let report = if report.contains(':') {
-                                    report.to_string()
-                                } else {
-                                    format!("d:{report}")
-                                };
-                                format!(
-                                    "<d:supported-report><d:report><{report}/></d:report></d:supported-report>"
-                                )
-                            })
-                            .collect(),
-                    )
-                }
+                (DAV, "supported-report-set") => Some(supported_reports(if calendar {
+                    &[
+                        "d:sync-collection",
+                        "c:calendar-query",
+                        "c:calendar-multiget",
+                    ]
+                } else {
+                    &[
+                        "d:sync-collection",
+                        "card:addressbook-query",
+                        "card:addressbook-multiget",
+                    ]
+                })),
                 (CALDAV, "calendar-description") if calendar => {
                     collection.description.as_deref().map(xml::escape)
                 }
@@ -489,14 +519,32 @@ pub(crate) fn setting(element: roxmltree::Node<'_, '_>) -> Option<Setting> {
         (APPLE, "calendar-color") => Setting::Color,
         (APPLE, "calendar-order") => Setting::SortOrder,
         (CALDAV, "calendar-timezone") => Setting::Timezone,
+        (CALDAV, "schedule-calendar-transp") => Setting::Transparency,
         _ => return None,
     })
+}
+
+/// The value a property element sets, or `None` when it is not one the
+/// property takes.
+pub(crate) fn setting_value(
+    element: roxmltree::Node<'_, '_>,
+    setting: Setting,
+) -> Option<Option<String>> {
+    if setting != Setting::Transparency {
+        return Some(Some(element.text().unwrap_or_default().to_string()));
+    }
+    if xml::child(element, CALDAV, "transparent").is_some() {
+        Some(Some(store::TRANSPARENT.to_string()))
+    } else {
+        xml::child(element, CALDAV, "opaque").map(|_| None)
+    }
 }
 
 /// PROPPATCH: all changes or none (RFC 4918 9.2). In a shared collection
 /// the name, color and order are the sharee's own (see
 /// `rmail_common::dav::share`); the description and time zone are the
-/// owner's and need read-write access.
+/// owner's and need read-write access. Whether the calendar makes its owner
+/// busy is for the owner alone to say.
 pub(crate) fn proppatch(dav: &Dav, target: Target, body: &[u8]) -> anyhow::Result<Response> {
     let Target::Collection(place) = target else {
         return Ok(super::status(match target {
@@ -534,16 +582,23 @@ pub(crate) fn proppatch(dav: &Dav, target: Target, body: &[u8]) -> anyhow::Resul
                 element.tag_name().namespace().unwrap_or_default(),
                 element.tag_name().name(),
             );
-            match setting(element) {
-                Some(setting) if personal(setting) || place.writable() => {
-                    let value = if remove {
-                        None
-                    } else {
-                        Some(element.text().unwrap_or_default().to_string())
-                    };
-                    changes.push((name, setting, value));
-                }
-                _ => refused.push(name),
+            let allowed = |setting: &Setting| {
+                personal(*setting)
+                    || place.writable()
+                        && (*setting != Setting::Transparency
+                            || place.share.is_none() && collection.kind == Kind::Calendar)
+            };
+            let change = setting(element).filter(allowed).and_then(|setting| {
+                let value = if remove {
+                    None
+                } else {
+                    setting_value(element, setting)?
+                };
+                Some((setting, value))
+            });
+            match change {
+                Some((setting, value)) => changes.push((name, setting, value)),
+                None => refused.push(name),
             }
         }
     }

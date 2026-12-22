@@ -769,12 +769,12 @@ fn clashes(
     let now = chrono::Utc::now().timestamp();
     let (from, until) = (now - 86_400, now + RESOURCE_HORIZON);
     let wanted = recur::occurrences(calendar, from, until);
-    let taken = busy_except(
+    let taken = busy(
         resource_dav,
         resource,
         from,
         until,
-        uid_of(calendar).as_deref(),
+        Counted::BesidesBooking(uid_of(calendar).as_deref()),
     )?;
     Ok(wanted.iter().any(|occurrence| {
         taken
@@ -1217,19 +1217,26 @@ pub(crate) fn post(
     ))
 }
 
-/// Busy periods of `account` between `start` and `end`: opaque, not
-/// cancelled, not declined events; tentative ones apart.
-fn busy(dav: &Dav, account: &User, start: i64, end: i64) -> anyhow::Result<Vec<(i64, i64, bool)>> {
-    busy_except(dav, account, start, end, None)
+/// Which of an account's events make it busy.
+#[derive(Clone, Copy)]
+enum Counted<'a> {
+    /// What others are told: not the calendars the account left out of its
+    /// free-busy times (RFC 6638 9.1).
+    Shown,
+    /// A room's other bookings, in any of its calendars: leaving a calendar
+    /// out must not let two bookings share the room. The one with this UID
+    /// is the one being answered.
+    BesidesBooking(Option<&'a str>),
 }
 
-/// [`busy`], leaving out the event with UID `skip` (the one being answered).
-fn busy_except(
+/// Busy periods of `account` between `start` and `end`: opaque, not
+/// cancelled, not declined events; tentative ones apart.
+fn busy(
     dav: &Dav,
     account: &User,
     start: i64,
     end: i64,
-    skip: Option<&str>,
+    counted: Counted<'_>,
 ) -> anyhow::Result<Vec<(i64, i64, bool)>> {
     let app = &dav.app;
     let conn = if account.address == dav.user.address {
@@ -1244,7 +1251,14 @@ fn busy_except(
     let conn = conn.as_deref().unwrap_or(&dav.conn);
     let own = addresses(app, account);
     let mut periods = Vec::new();
+    let skip = match counted {
+        Counted::Shown => None,
+        Counted::BesidesBooking(uid) => uid,
+    };
     for collection in store::collections(conn, store::Kind::Calendar)? {
+        if collection.transparent && matches!(counted, Counted::Shown) {
+            continue;
+        }
         for object in store::objects(conn, &collection)? {
             if object.component.as_deref() != Some("VEVENT")
                 || object.start.is_some_and(|begin| begin >= end)
@@ -1340,7 +1354,7 @@ fn freebusy_reply(
         reply.properties.push(organizer.clone());
     }
     reply.properties.push(attendee.clone());
-    for (begin, finish, tentative) in busy(dav, account, start, end)? {
+    for (begin, finish, tentative) in busy(dav, account, start, end, Counted::Shown)? {
         let mut line = text::Property::new(
             "FREEBUSY",
             &format!("{}/{}", recur::utc_text(begin), recur::utc_text(finish)),

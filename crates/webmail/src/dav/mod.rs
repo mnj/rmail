@@ -972,8 +972,9 @@ fn make_collection(
     let collection = store::create(&dav.conn, kind, &name, None, &components)?;
     if let Some(prop) = prop {
         for element in prop.children().filter(|node| node.is_element()) {
-            if let Some(setting) = props::setting(element) {
-                let value = element.text().map(str::to_string);
+            if let Some(setting) = props::setting(element)
+                && let Some(value) = props::setting_value(element, setting)
+            {
                 store::set_property(&dav.conn, &collection, setting, value.as_deref())?;
             }
         }

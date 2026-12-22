@@ -108,6 +108,14 @@ pub(crate) fn ensure_schema(conn: &Connection) -> Result<()> {
             )?;
         }
     }
+    // Databases from before calendars could be left out of free-busy lack
+    // the choice; every calendar counted then.
+    let has_transp = conn
+        .prepare("SELECT 1 FROM pragma_table_info('dav_collections') WHERE name = 'transp'")?
+        .exists([])?;
+    if !has_transp {
+        conn.execute_batch("ALTER TABLE dav_collections ADD COLUMN transp TEXT")?;
+    }
     Ok(())
 }
 
@@ -131,6 +139,9 @@ pub struct Collection {
     /// Filled by the server (a calendar subscription or the directory), so
     /// neither CalDAV/CardDAV clients nor webmail may change it.
     pub managed: bool,
+    /// The calendar's events do not make its owner busy (RFC 6638 9.1,
+    /// `schedule-calendar-transp`).
+    pub transparent: bool,
 }
 
 impl Collection {
@@ -188,6 +199,7 @@ fn row_to_collection(row: &rusqlite::Row<'_>) -> rusqlite::Result<Collection> {
         min_seq: row.get(10)?,
         inbox: kind == INBOX_KIND,
         managed: row.get::<_, i64>(11)? != 0,
+        transparent: row.get::<_, Option<String>>(12)?.as_deref() == Some(TRANSPARENT),
     })
 }
 
@@ -197,7 +209,11 @@ const INBOX_KIND: &str = "schedule-inbox";
 /// The most scheduling messages kept in the inbox; older ones go first.
 const MAX_INBOX: i64 = 500;
 
-const COLLECTION_COLUMNS: &str = "id, kind, name, displayname, description, color, sort_order, timezone, components, sync_seq, min_seq, managed";
+const COLLECTION_COLUMNS: &str = "id, kind, name, displayname, description, color, sort_order, timezone, components, sync_seq, min_seq, managed, transp";
+
+/// The value of [`Setting::Transparency`] for a calendar that is left out
+/// of free-busy; any other counts.
+pub const TRANSPARENT: &str = "transparent";
 
 /// The account's collections of `kind`, creating a default one the first
 /// time the account has none.
@@ -461,6 +477,8 @@ pub enum Setting {
     Color,
     SortOrder,
     Timezone,
+    /// Whether the calendar counts for free-busy ([`TRANSPARENT`]).
+    Transparency,
 }
 
 pub fn set_property(
@@ -475,6 +493,7 @@ pub fn set_property(
         Setting::Color => "color",
         Setting::SortOrder => "sort_order",
         Setting::Timezone => "timezone",
+        Setting::Transparency => "transp",
     };
     conn.execute(
         &format!("UPDATE dav_collections SET {column} = ?2, sync_seq = sync_seq + 1 WHERE id = ?1"),
@@ -1190,6 +1209,28 @@ mod tests {
             )
             .unwrap();
         assert_eq!(tag, None);
+    }
+
+    #[test]
+    fn older_databases_count_every_calendar_as_busy() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE dav_collections(id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL,
+                 name TEXT NOT NULL, displayname TEXT, description TEXT, color TEXT,
+                 sort_order TEXT, timezone TEXT, components TEXT,
+                 sync_seq INTEGER NOT NULL DEFAULT 1, min_seq INTEGER NOT NULL DEFAULT 0,
+                 managed INTEGER NOT NULL DEFAULT 0, UNIQUE(kind, name));
+             INSERT INTO dav_collections(kind, name) VALUES('calendar', 'default');",
+        )
+        .unwrap();
+        ensure_schema(&conn).unwrap();
+        ensure_schema(&conn).unwrap();
+        let read = || collections(&conn, Kind::Calendar).unwrap().remove(0);
+        assert!(!read().transparent);
+        set_property(&conn, &read(), Setting::Transparency, Some(TRANSPARENT)).unwrap();
+        assert!(read().transparent);
+        set_property(&conn, &read(), Setting::Transparency, None).unwrap();
+        assert!(!read().transparent);
     }
 
     #[test]

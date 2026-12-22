@@ -1871,3 +1871,161 @@ async fn moves_across_a_share_need_rights_on_both_sides() {
     let copies = objects_in(&state, third, "/dav/calendars/third@example.test/default/").await;
     assert!(!copies[0].1.contains("CANCELLED"));
 }
+
+fn free_busy_query(who: &str) -> String {
+    format!(
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:REQUEST\r\nBEGIN:VFREEBUSY\r\nUID:fb\r\n\
+         DTSTAMP:20261001T000000Z\r\nDTSTART:20261012T000000Z\r\nDTEND:20261013T000000Z\r\n\
+         ORGANIZER:mailto:{USER}\r\nATTENDEE:mailto:{who}\r\nEND:VFREEBUSY\r\nEND:VCALENDAR\r\n"
+    )
+}
+
+#[tokio::test]
+async fn a_transparent_calendar_does_not_make_its_owner_busy() {
+    let td = tempfile::tempdir().unwrap();
+    let state = state(&td);
+    let day = event("a", "Birthdays", "20261012T090000Z");
+    let put = dav(&state, "PUT", &format!("{CALENDAR}a.ics"), &[], &day).await;
+    assert_eq!(put.status, 201);
+    let patch = |inner: &str| {
+        format!(
+            r#"<d:propertyupdate xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:set><d:prop>
+               <c:schedule-calendar-transp>{inner}</c:schedule-calendar-transp></d:prop></d:set>
+               </d:propertyupdate>"#
+        )
+    };
+    let shown = async |user: &str, calendar: &str| {
+        let props = r#"<d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:prop>
+                       <c:schedule-calendar-transp/></d:prop></d:propfind>"#;
+        let depth = [("depth", "0")];
+        dav_as(&state, user, "PROPFIND", calendar, &depth, props)
+            .await
+            .body
+    };
+    let busy = async || {
+        let outbox = "/dav/calendars/user@example.test/outbox/";
+        let kind = [("content-type", "text/calendar; charset=utf-8")];
+        let reply = dav(&state, "POST", outbox, &kind, &free_busy_query(USER)).await;
+        assert_eq!(reply.status, 200, "{}", reply.body);
+        reply.body.contains("FBTYPE=BUSY")
+    };
+    assert!(shown(USER, CALENDAR).await.contains("<c:opaque/>"));
+    assert!(busy().await);
+
+    let set = dav(
+        &state,
+        "PROPPATCH",
+        CALENDAR,
+        &[],
+        &patch("<c:transparent/>"),
+    )
+    .await;
+    assert!(set.body.contains("200 OK"), "{}", set.body);
+    assert!(shown(USER, CALENDAR).await.contains("<c:transparent/>"));
+    assert!(!busy().await);
+    // Not a value the property has: refused, and nothing changes.
+    let odd = dav(&state, "PROPPATCH", CALENDAR, &[], &patch("maybe")).await;
+    assert!(odd.body.contains("403"), "{}", odd.body);
+    assert!(!busy().await);
+    let set = dav(&state, "PROPPATCH", CALENDAR, &[], &patch("<c:opaque/>")).await;
+    assert!(set.body.contains("200 OK"), "{}", set.body);
+    assert!(busy().await);
+
+    // Someone the calendar is shared with does not decide when its owner is
+    // free, and it does not make them busy.
+    let grant = share_request(OTHER, "read-write");
+    assert_eq!(dav(&state, "POST", CALENDAR, &[], &grant).await.status, 200);
+    let refused = dav_as(
+        &state,
+        OTHER,
+        "PROPPATCH",
+        SHARED,
+        &[],
+        &patch("<c:transparent/>"),
+    )
+    .await;
+    assert!(refused.body.contains("403"), "{}", refused.body);
+    assert!(busy().await);
+    assert!(shown(OTHER, SHARED).await.contains("<c:transparent/>"));
+
+    // A new calendar can start out transparent.
+    let make = r#"<c:mkcalendar xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:set><d:prop>
+                  <c:schedule-calendar-transp><c:transparent/></c:schedule-calendar-transp>
+                  </d:prop></d:set></c:mkcalendar>"#;
+    assert_eq!(dav(&state, "MKCALENDAR", WORK, &[], make).await.status, 201);
+    assert!(shown(USER, WORK).await.contains("<c:transparent/>"));
+}
+
+#[tokio::test]
+async fn expand_property_answers_what_apple_calendar_asks() {
+    let td = tempfile::tempdir().unwrap();
+    let state = state(&td);
+    let principal = "/dav/principals/user@example.test/";
+    let report = async |target: &str, properties: &str| {
+        let body = format!(r#"<A:expand-property xmlns:A="DAV:">{properties}</A:expand-property>"#);
+        dav(&state, "REPORT", target, &[("depth", "0")], &body).await
+    };
+    let delegates = report(
+        principal,
+        r#"<A:property name="calendar-proxy-read-for" namespace="http://calendarserver.org/ns/">
+             <A:property name="email-address-set" namespace="http://calendarserver.org/ns/"/>
+             <A:property name="displayname"/></A:property>
+           <A:property name="calendar-proxy-write-for" namespace="http://calendarserver.org/ns/">
+             <A:property name="displayname" namespace="DAV:"/></A:property>
+           <A:property name="nonsense" namespace="urn:x"/>"#,
+    )
+    .await;
+    assert_eq!(delegates.status, 207, "{}", delegates.body);
+    let found = |local: &str| prop_of(&delegates.body, principal, local);
+    assert_eq!(found("calendar-proxy-read-for"), "");
+    assert!(delegates.body.contains("<cs:calendar-proxy-read-for/>"));
+    assert!(delegates.body.contains("<cs:calendar-proxy-write-for/>"));
+    assert!(delegates.body.contains("404"));
+
+    // Links are followed, and a link that leads to no resource stays one.
+    let linked = report(
+        CALENDAR,
+        r#"<A:property name="owner"><A:property name="displayname"/>
+             <A:property name="calendar-user-address-set" namespace="urn:ietf:params:xml:ns:caldav">
+               <A:property name="displayname"/></A:property></A:property>
+           <A:property name="displayname"/>"#,
+    )
+    .await;
+    let owner = prop_of(&linked.body, CALENDAR, "owner");
+    assert!(
+        owner.contains(principal) && owner.contains(USER),
+        "{}",
+        linked.body
+    );
+    assert!(owner.contains("mailto:user@example.test"), "{owner}");
+    let supported = dav(
+        &state,
+        "PROPFIND",
+        principal,
+        &[("depth", "0")],
+        r#"<d:propfind xmlns:d="DAV:"><d:prop><d:supported-report-set/></d:prop></d:propfind>"#,
+    )
+    .await;
+    assert!(supported.body.contains("<d:expand-property/>"));
+
+    // Another account's principal is not reachable this way, nor can a
+    // request make the server follow links without end.
+    let hidden = report("/dav/principals/other@example.test/", "").await;
+    assert_eq!(hidden.status, 404);
+    let around = r#"<A:property name="current-user-principal">"#;
+    let looped = report(
+        principal,
+        &format!("{}{}", around.repeat(40), "</A:property>".repeat(40)),
+    )
+    .await;
+    assert_eq!(looped.status, 207);
+    assert!(looped.body.len() < 5_000, "{}", looped.body.len());
+    let wide = report(
+        principal,
+        &r#"<A:property name="displayname"/>"#.repeat(2_000),
+    )
+    .await;
+    assert_eq!(wide.status, 403);
+    let hostile = report(principal, r#"<A:property name="a/&gt;&lt;b"/>"#).await;
+    assert!(!hostile.body.contains("<b"), "{}", hostile.body);
+}

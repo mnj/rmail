@@ -1,6 +1,6 @@
 //! REPORT: calendar-query and calendar-multiget (RFC 4791 7.8, 7.9),
-//! addressbook-query and addressbook-multiget (RFC 6352 8.6, 8.7), and
-//! sync-collection (RFC 6578).
+//! addressbook-query and addressbook-multiget (RFC 6352 8.6, 8.7),
+//! sync-collection (RFC 6578) and expand-property (RFC 3253 3.8).
 
 use std::collections::HashSet;
 
@@ -94,6 +94,20 @@ pub(crate) fn report(
         };
         return sync(dav, root, &place, &wanted);
     }
+    if xml::is(root, DAV, "expand-property") {
+        let mut budget = MAX_EXPANDED;
+        return Ok(match expand(dav, &target, root, 0, &mut budget)? {
+            Some(response) => xml_response(
+                StatusCode::MULTI_STATUS,
+                xml::multistatus(&[response], None),
+            ),
+            None if budget == 0 => xml_response(
+                StatusCode::FORBIDDEN,
+                xml::error("<d:number-of-matches-within-limits/>"),
+            ),
+            None => super::status(StatusCode::NOT_FOUND),
+        });
+    }
     Ok(xml_response(
         StatusCode::FORBIDDEN,
         xml::error("<d:supported-report/>"),
@@ -104,6 +118,90 @@ pub(crate) fn report(
 /// one answer carries.
 const MAX_MULTIGET_HREFS: usize = 10_000;
 const MAX_MULTIGET_BYTES: usize = 32 * 1024 * 1024;
+
+/// The most properties one expand-property report answers, over every
+/// resource it goes through.
+const MAX_EXPANDED: usize = 1000;
+
+/// How many links deep expand-property follows.
+const MAX_EXPAND_DEPTH: usize = 3;
+
+/// The properties an expand-property element (or a `property` inside one)
+/// asks of `target`. A property with properties of its own is answered with
+/// those of the resources it links to, in place of the links (RFC 3253 3.8);
+/// a link to somewhere else stays a link. `None` when the resource does not
+/// exist or `budget` is used up.
+fn expand(
+    dav: &Dav,
+    target: &Target,
+    request: roxmltree::Node<'_, '_>,
+    depth: usize,
+    budget: &mut usize,
+) -> anyhow::Result<Option<xml::Response>> {
+    let resource = match target {
+        Target::Root => Resource::Root,
+        Target::Principals => Resource::Principals,
+        Target::Principal => Resource::Principal,
+        Target::Sharer(user) => Resource::Sharer(user),
+        Target::Home(kind) => Resource::Home(*kind),
+        Target::Collection(place) => Resource::Collection(place),
+        Target::Outbox => Resource::Outbox,
+        Target::Object(place, Some(object), _) => Resource::Object(place, object),
+        Target::Object(_, None, _) | Target::NewCollection(..) | Target::NotFound => {
+            return Ok(None);
+        }
+    };
+    let mut response = xml::Response::new(&resource.href(dav));
+    for property in xml::children(request, DAV, "property") {
+        *budget = budget.saturating_sub(1);
+        if *budget == 0 {
+            return Ok(None);
+        }
+        let name = xml::name(
+            property.attribute("namespace").unwrap_or(DAV),
+            property.attribute("name").unwrap_or_default(),
+        );
+        if !xml::is_name(&name.1) {
+            continue;
+        }
+        let Some(value) = props::value(dav, &resource, &name) else {
+            response.add(404, xml::element(&name, None));
+            continue;
+        };
+        let nested = xml::children(property, DAV, "property").next().is_some();
+        let value = if nested && depth < MAX_EXPAND_DEPTH {
+            let mut expanded = String::new();
+            let mut rest = value.as_str();
+            while let Some((before, after)) = rest.split_once("<d:href>") {
+                let Some((link, after)) = after.split_once("</d:href>") else {
+                    break;
+                };
+                expanded.push_str(before);
+                let linked = match href_segments(&xml::unescape(link)) {
+                    Some(segments) => {
+                        let target = dav.resolve(&segments)?;
+                        expand(dav, &target, property, depth + 1, budget)?
+                    }
+                    None => None,
+                };
+                if *budget == 0 {
+                    return Ok(None);
+                }
+                match linked {
+                    Some(linked) => expanded.push_str(&linked.render()),
+                    None => expanded.push_str(&format!("<d:href>{link}</d:href>")),
+                }
+                rest = after;
+            }
+            expanded.push_str(rest);
+            expanded
+        } else {
+            value
+        };
+        response.add(200, xml::element(&name, Some(&value)));
+    }
+    Ok(Some(response))
+}
 
 fn multiget(dav: &Dav, root: roxmltree::Node<'_, '_>, wanted: &Wanted) -> anyhow::Result<Response> {
     let mut responses = Vec::new();

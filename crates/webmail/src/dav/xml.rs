@@ -12,6 +12,15 @@ pub(crate) const APPLE: &str = "http://apple.com/ns/ical/";
 /// A property name: namespace and local name.
 pub(crate) type Name = (String, String);
 
+/// Whether an attribute's text can be written as an element name (ASCII
+/// ones only, as every property here has).
+pub(crate) fn is_name(text: &str) -> bool {
+    text.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
 pub(crate) fn name(ns: &str, local: &str) -> Name {
     (ns.to_string(), local.to_string())
 }
@@ -105,6 +114,14 @@ pub(crate) fn element(name: &Name, inner: Option<&str>) -> String {
     }
 }
 
+/// What [`escape`] made, read back.
+pub(crate) fn unescape(text: &str) -> String {
+    text.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&amp;", "&")
+}
+
 pub(crate) fn href(path: &str) -> String {
     format!("<d:href>{}</d:href>", escape(path))
 }
@@ -144,7 +161,7 @@ impl Response {
         self.props.entry(status).or_default().push(element);
     }
 
-    fn render(&self) -> String {
+    pub fn render(&self) -> String {
         let mut out = format!("<d:response>{}", href(&self.href));
         if let Some(status) = self.status {
             out.push_str(&status_line(status));
