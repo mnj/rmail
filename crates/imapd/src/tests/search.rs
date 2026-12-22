@@ -680,3 +680,26 @@ async fn within_younger_and_older_use_persisted_internal_dates() {
     let _logout = read_until_contains(&mut reader, "A008 OK").await;
     server_task.await.expect("join").expect("server");
 }
+
+#[tokio::test]
+async fn search_programs_nested_beyond_the_limit_are_refused() {
+    let mut session = super::sync::selected_session(1).await;
+    let nested = |count: usize| {
+        [
+            format!("SEARCH {}SEEN", "NOT ".repeat(count)),
+            format!("SEARCH {}ALL{}", "(".repeat(count), ")".repeat(count)),
+            format!("SEARCH {}SEEN", "OR SEEN ".repeat(count)),
+            format!("SORT (DATE) UTF-8 {}SEEN", "NOT ".repeat(count)),
+            format!("THREAD REFERENCES UTF-8 {}SEEN", "NOT ".repeat(count)),
+        ]
+    };
+    for command in nested(200) {
+        let lines = session.command(&format!("D1 {command}"), "D1 ").await;
+        assert!(lines.last().unwrap().starts_with("D1 OK"), "{lines:?}");
+    }
+    for command in nested(5_000) {
+        let lines = session.command(&format!("D2 {command}"), "D2 ").await;
+        assert!(lines.last().unwrap().starts_with("D2 BAD"), "{lines:?}");
+    }
+    session.finish().await;
+}
