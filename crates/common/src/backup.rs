@@ -18,7 +18,6 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
-use crate::imap_state;
 use crate::replace_dir::{self, Replacement};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -583,6 +582,14 @@ fn replace_all(
     Ok(summary)
 }
 
+/// What an account restore did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoredAccount {
+    pub summary: Summary,
+    /// Where the account's previous data is now, if there was any.
+    pub moved_aside: Vec<PathBuf>,
+}
+
 /// Restore an account backup, as its own account or as `address`. The
 /// account's current data is moved aside with `force`. The services may be
 /// running; if the restore fails, nothing has changed.
@@ -591,7 +598,7 @@ pub fn restore_account(
     mail_root: &Path,
     address: Option<&str>,
     force: bool,
-) -> Result<Summary> {
+) -> Result<RestoredAccount> {
     let manifest = read_manifest(archive_path)?;
     if manifest.kind != "account" {
         bail!("this is a full backup; restore it with restore_full");
@@ -622,8 +629,11 @@ pub fn restore_account(
         unpack(&mut entry, &replacement.path().join(rest), &mut summary)?;
     }
     let aside = format!("{ASIDE}{}", now());
-    replacement.finish(imap_state::STATE_DB_FILENAME, force.then_some(&aside))?;
-    Ok(summary)
+    let moved_aside = replacement.finish(force.then_some(&aside))?;
+    Ok(RestoredAccount {
+        summary,
+        moved_aside,
+    })
 }
 
 /// A dated full backup in `dir` (`rmail-YYYYMMDD-HHMMSS.tar.zst`), keeping
@@ -656,6 +666,7 @@ pub fn create_in_dir(sources: &Sources, dir: &Path, keep: usize) -> Result<(Path
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::imap_state;
 
     fn server(root: &Path) -> Sources {
         fs::create_dir_all(root).unwrap();

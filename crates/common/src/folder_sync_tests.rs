@@ -1083,6 +1083,21 @@ fn an_account_from_the_previous_schema_is_upgraded() {
     assert_eq!(schema(td.path()), schema(fresh.path()));
 }
 
+/// Version 3 existed only while this was developed, and lacked a column.
+#[test]
+fn an_account_from_schema_version_3_is_upgraded() {
+    let td = seeded();
+    db(td.path())
+        .execute_batch(
+            "ALTER TABLE folders DROP COLUMN listed; UPDATE schema_version SET version = 3;",
+        )
+        .unwrap();
+    load_all(td.path());
+    assert_eq!(schema(td.path()), schema(account().path()));
+    assert_eq!(bodies(td.path(), "INBOX").len(), 3);
+    assert_consistent(td.path());
+}
+
 #[test]
 fn an_upgrade_that_crashes_starts_over() {
     let td = old_account();
@@ -1140,7 +1155,7 @@ fn a_schema_change_needs_a_new_version() {
         .unwrap();
     assert_eq!(
         (version, fingerprint),
-        (3, 11_213_007_913_746_051_901),
+        (4, 11_213_007_913_746_051_901),
         "the account schema changed: raise STATE_SCHEMA_VERSION in imap_state.rs, make sure the \
          migration handles accounts from the previous version, and update this fingerprint"
     );

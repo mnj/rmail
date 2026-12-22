@@ -17,6 +17,9 @@ use std::time::Duration;
 /// the directory it is for. An account is `<domain>/<user>/Maildir` exactly,
 /// so nothing takes `Maildir.restoring-…` for one.
 const UNFINISHED: &str = ".restoring-";
+/// The name of the new directory just before the exchange, and of the old one
+/// just after it.
+const SWAPPING: &str = ".swapping";
 /// How long to wait for a change to the old account to finish.
 const WRITER_WAIT: Duration = Duration::from_secs(30);
 /// How long the old database stays locked after it was replaced (see
@@ -76,14 +79,15 @@ impl Replacement {
     }
 
     /// Put the directory in its place. What is there now is kept as
-    /// `<target><aside>`; without `aside`, anything there is an error. After an
-    /// error, the target is as it was.
-    pub(crate) fn finish(mut self, database: &str, aside: Option<&str>) -> Result<()> {
+    /// `<target><aside>`; without `aside`, anything there is an error. Returns
+    /// where that is (several when sessions created the directory again
+    /// meanwhile, the original first). After an error, the target is as it was.
+    pub(crate) fn finish(mut self, aside: Option<&str>) -> Result<Vec<PathBuf>> {
         // On disk before it replaces something that is.
         sync_tree(&self.path)?;
         let mut state = Attempt::default();
         for _ in 0..ATTEMPTS {
-            match self.attempt(database, aside, &mut state) {
+            match self.attempt(aside, &mut state) {
                 Ok(true) => {
                     self.finished = true;
                     if let Some(parent) = self.target.parent() {
@@ -92,7 +96,7 @@ impl Replacement {
                     if !state.held.is_empty() {
                         std::thread::sleep(LINGER);
                     }
-                    return Ok(());
+                    return Ok(state.moved);
                 }
                 Ok(false) => {}
                 Err(error) => {
@@ -109,10 +113,10 @@ impl Replacement {
     }
 
     /// One attempt; `false` when something got in between.
-    fn attempt(&self, database: &str, aside: Option<&str>, state: &mut Attempt) -> Result<bool> {
-        let (new, target) = (self.path.as_path(), self.target.as_path());
+    fn attempt(&mut self, aside: Option<&str>, state: &mut Attempt) -> Result<bool> {
+        let target = self.target.clone();
         // Works when there is no such directory, or an empty one.
-        match fs::rename(new, target) {
+        match fs::rename(&self.path, &target) {
             Err(error) if is_occupied(&error) => {}
             result => {
                 result.with_context(|| format!("creating {}", target.display()))?;
@@ -122,15 +126,28 @@ impl Replacement {
         let Some(aside) = aside else {
             bail!("{} has data in it", target.display());
         };
-        let aside = unused(target, aside);
-        state.held.extend(hold_writers(&target.join(database))?);
-        match exchange(new, target) {
+        hold_writers(&target, &mut state.held)?;
+        // The old directory gets the name of the new one for a moment. A
+        // process killed then must not leave it under a name that says it can
+        // be deleted, nor the new one under a name for old data.
+        let unfinished = self.path.clone();
+        self.rename_to(unused(&target, SWAPPING))?;
+        crate::folder_sync::hooks::at("replace:renamed");
+        match exchange(&self.path, &target) {
             Ok(()) => {
-                // What was the target is now at the other name.
-                if let Err(error) = fs::rename(new, &aside) {
-                    exchange(new, target).context("putting the old directory back")?;
+                // The other name now has the old data, which is not to be
+                // cleaned up whatever happens.
+                self.finished = true;
+                crate::folder_sync::hooks::at("replace:exchanged");
+                let aside = unused(&target, aside);
+                if let Err(error) = fs::rename(&self.path, &aside) {
+                    exchange(&self.path, &target).with_context(|| {
+                        format!("the old data is in {} now", self.path.display())
+                    })?;
+                    self.finished = false;
                     return Err(error).context("moving the old directory aside");
                 }
+                state.moved.push(aside);
                 Ok(true)
             }
             // The file system cannot do it in one step.
@@ -140,11 +157,13 @@ impl Replacement {
                     Some(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP)
                 ) || error.kind() == io::ErrorKind::Unsupported =>
             {
-                fs::rename(target, &aside)
+                self.rename_to(unfinished)?;
+                let aside = unused(&target, aside);
+                fs::rename(&target, &aside)
                     .with_context(|| format!("moving {} aside", target.display()))?;
-                state.original.get_or_insert(aside);
+                state.moved.push(aside);
                 crate::folder_sync::hooks::at("replace:moved_aside");
-                match fs::rename(new, target) {
+                match fs::rename(&self.path, &target) {
                     Ok(()) => Ok(true),
                     // A session created the directory in between. What it
                     // put there goes aside as well.
@@ -158,9 +177,16 @@ impl Replacement {
         }
     }
 
+    fn rename_to(&mut self, path: PathBuf) -> Result<()> {
+        fs::rename(&self.path, &path)
+            .with_context(|| format!("renaming {}", self.path.display()))?;
+        self.path = path;
+        Ok(())
+    }
+
     /// Undo what failed attempts did.
     fn put_back(&self, state: &Attempt) -> Result<()> {
-        let Some(original) = &state.original else {
+        let Some(original) = state.moved.first() else {
             return Ok(());
         };
         for _ in 0..ATTEMPTS {
@@ -188,9 +214,9 @@ impl Replacement {
 #[derive(Default)]
 struct Attempt {
     held: Vec<rusqlite::Connection>,
-    /// Where the directory that was replaced is now, while nothing has taken
-    /// its place.
-    original: Option<PathBuf>,
+    /// Where the directory that was replaced is now, followed by what sessions
+    /// created in its place.
+    moved: Vec<PathBuf>,
 }
 
 impl Drop for Replacement {
@@ -206,36 +232,46 @@ impl Drop for Replacement {
     }
 }
 
-/// Take the write lock of the account's database, if there is a usable one.
+/// Take the write locks of the account's databases.
 ///
-/// rMail changes message files only while holding it, so none of its
-/// operations is half done when the directory is replaced.
+/// rMail changes message files only while holding the one of the index, so
+/// none of its operations is half done when the directory is replaced.
 ///
-/// It must be held for a while after that. A session that borrowed its
-/// connection before still has the old database open, but SQLite looks for a
-/// journal by path, and finds the new database's. If nothing has the old
-/// database locked, that looks like the journal of a crashed writer: SQLite
-/// would play it back into the old database, which damages it, and delete it
-/// under the new one. (Every command that starts later sees that the database
-/// was replaced, and opens the new one.)
-fn hold_writers(database: &Path) -> Result<Option<rusqlite::Connection>> {
-    let opened = rusqlite::Connection::open_with_flags(
-        database,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    );
-    // Without a database, or with one that is damaged (perhaps the reason for
-    // the restore), there is nothing to wait for.
-    let Ok(conn) = opened else {
-        return Ok(None);
-    };
-    conn.busy_timeout(WRITER_WAIT)?;
-    match conn.execute_batch("BEGIN IMMEDIATE") {
-        Ok(()) => Ok(Some(conn)),
-        Err(error) if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) => {
-            Err(error).context("the account is busy; try again or stop the services")
+/// They must be held for a while after that. A session that opened a database
+/// before still has the old one, but SQLite looks for a journal by path, and
+/// finds the new database's. If nothing has the old database locked, that
+/// looks like the journal of a crashed writer: SQLite would play it back into
+/// the old database, which damages it, and delete it under the new one. (Every
+/// command that starts later opens the new one.) That goes for all databases
+/// in the directory. Those with a write-ahead log do not need it, since a
+/// connection keeps its log open, and SQLite leaves the log of a database that
+/// was moved alone.
+fn hold_writers(dir: &Path, held: &mut Vec<rusqlite::Connection>) -> Result<()> {
+    let mut databases = fs::read_dir(dir)?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<io::Result<Vec<_>>>()?;
+    databases.retain(|path| path.extension().is_some_and(|name| name == "sqlite"));
+    databases.sort();
+    for database in databases {
+        let opened = rusqlite::Connection::open_with_flags(
+            &database,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        );
+        // With one that is damaged (perhaps the reason for the restore),
+        // there is nothing to wait for.
+        let Ok(conn) = opened else {
+            continue;
+        };
+        conn.busy_timeout(WRITER_WAIT)?;
+        match conn.execute_batch("BEGIN IMMEDIATE") {
+            Ok(()) => held.push(conn),
+            Err(error) if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) => {
+                return Err(error).context("the account is busy; try again or stop the services");
+            }
+            Err(_) => {}
         }
-        Err(_) => Ok(None),
     }
+    Ok(())
 }
 
 fn suffixed(path: &Path, suffix: &str) -> PathBuf {

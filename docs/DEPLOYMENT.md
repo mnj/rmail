@@ -579,13 +579,29 @@ Restoring:
   exist.
 - One account: `rmail_ctl backup restore <file>` restores it under its own address, or
   `--as other@example.com` under another (the mailbox must exist to sign in). With `--force` the
-  account's current data is moved aside (`Maildir.before-restore-<time>`, beside the new one). The
+  account's current data is moved aside, beside the new one, and the command prints where
+  (`Maildir.before-restore-<time>`). The
   services can keep running: the backup is unpacked into a directory of its own, written to disk and
   then swapped with the account's in one step, so the account is complete at every moment, and a
   restore that fails changes nothing. A command that is running at that moment may fail once. Mail
   delivered after the backup was made is in the data that was moved aside. Mail apps see the restored
-  folders as they were in the backup and resynchronise. A restore that is killed can leave a
-  `Maildir.restoring-…` directory, which nothing uses and which can be deleted.
+  folders as they were in the backup and resynchronise.
+
+A restore of one account that was killed, or cut short by a power failure, can leave directories
+beside `Maildir` in `<mail root>/<domain>/<user>/`:
+
+- `Maildir.restoring-…` is an unpacked part of the backup. Nothing uses it, and it can be deleted.
+- `Maildir.swapping` is either the account's previous data or the unpacked backup: the restore stopped
+  at the moment of the swap. The one of `Maildir` and `Maildir.swapping` that has mail newer than the
+  backup is the previous data (with no such mail, they hold the same messages, but flags and calendars
+  may differ). Do not delete it before you have checked.
+- `Maildir.before-restore-<time>` is the previous data. If there is a `Maildir.restoring-…` as well
+  and `Maildir` is missing or almost empty, the file system could not swap directories in one step
+  and the restore stopped between two renames; a service may have created an empty account since.
+  Run the restore again with `--force`: it moves that account aside too, with any mail that arrived
+  in it, and the previous data stays where it is. To go back to the previous data instead, stop the
+  services, rename `Maildir` to another name if it exists, and rename
+  `Maildir.before-restore-<time>` to `Maildir`.
 
 ## Creating, changing and deleting mailboxes
 
