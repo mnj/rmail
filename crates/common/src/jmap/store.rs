@@ -17,7 +17,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use crate::imap_state;
 use crate::jmap::{address, mime};
@@ -133,6 +133,13 @@ pub(crate) fn ensure_schema(conn: &Connection) -> Result<()> {
         "TEXT NOT NULL DEFAULT 'final'",
     )?;
     imap_state::add_column_if_missing(conn, "jmap_submissions", "hold_id", "TEXT")?;
+    // The state up to which every email is indexed (see `index_new_emails`).
+    imap_state::add_column_if_missing(
+        conn,
+        "jmap_state",
+        "indexed_seq",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
     let email_created = |row: &str| {
         format!(
             "NOT EXISTS (SELECT 1 FROM messages o WHERE o.email_id = {row}.email_id AND o.id != {row}.id)"
@@ -433,7 +440,7 @@ pub fn sync_account(maildir_root: &Path, domain: &str, localpart: &str) -> Resul
             .collect::<rusqlite::Result<Vec<_>>>()?
     };
     for name in names {
-        imap_state::reconcile_folder(&conn, maildir_root, domain, localpart, &name)?;
+        crate::folder_sync::reconcile_folder(&conn, maildir_root, domain, localpart, &name)?;
     }
     index_new_emails(&conn, maildir_root, domain, localpart)?;
     Ok(())
@@ -522,16 +529,35 @@ fn index_new_emails(
     domain: &str,
     localpart: &str,
 ) -> Result<()> {
+    // Every new message moves the state (the triggers in `ensure_schema`), so
+    // when it is where the last run left it there is nothing to look for.
+    // Push connections call this every few seconds. The state is read before
+    // the messages: one that arrives in between is indexed now and looked at
+    // once more next time, never skipped.
+    let (seq, indexed): (i64, i64) = conn
+        .prepare_cached("SELECT seq, indexed_seq FROM jmap_state WHERE singleton = 1")?
+        .query_row([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    if seq == indexed {
+        return Ok(());
+    }
     let pending = {
-        let mut statement = conn.prepare(
+        // Emails that changed since then; at first, all (messages from before
+        // the triggers existed are in no change record).
+        let candidates = if indexed == 0 {
+            "messages m"
+        } else {
+            "jmap_changes c CROSS JOIN messages m ON m.email_id = c.object_id
+               AND c.kind = 'Email' AND c.seq > ?1 AND c.destroyed = 0"
+        };
+        let mut statement = conn.prepare(&format!(
             "SELECT m.email_id, f.name, m.subdir, m.filename, MIN(m.internaldate), m.size
-             FROM messages m JOIN folders f ON f.id = m.folder_id
-             WHERE m.email_id IS NOT NULL
+             FROM {candidates} JOIN folders f ON f.id = m.folder_id
+             WHERE m.email_id IS NOT NULL AND ?1 >= 0
                AND NOT EXISTS (SELECT 1 FROM jmap_emails e WHERE e.email_id = m.email_id)
              GROUP BY m.email_id",
-        )?;
+        ))?;
         statement
-            .query_map([], |row| {
+            .query_map(params![indexed], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
@@ -555,7 +581,8 @@ fn index_new_emails(
                     .unwrap_or_default()
             })
             .collect::<Vec<_>>();
-        let tx = conn.unchecked_transaction()?;
+        // Immediate, because it reads before it writes.
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
         for ((email_id, _, _, _, received_at, size), summary) in chunk.iter().zip(summaries) {
             let mut ids = summary.refs.clone();
             if let Some(id) = &summary.message_id {
@@ -605,6 +632,10 @@ fn index_new_emails(
         }
         tx.commit()?;
     }
+    conn.execute(
+        "UPDATE jmap_state SET indexed_seq = MAX(indexed_seq, ?1) WHERE singleton = 1",
+        params![seq],
+    )?;
     prune(conn)?;
     Ok(())
 }
@@ -1093,5 +1124,56 @@ mod tests {
         assert_eq!(row.from, "A <a@x.test>");
         assert_eq!(row.preview, "Body of 1@x");
         assert_eq!(row.sent_at, Some(1_414_678_320));
+    }
+
+    /// Push connections synchronize every few seconds: once everything is
+    /// indexed, only emails that changed since are looked at.
+    #[test]
+    fn indexing_continues_from_the_last_state() {
+        let (_dir, root) = account();
+        let conn = open(&root, "example.test", "user").unwrap();
+        let deliver = |id: &str| {
+            imap_state::deliver_message(&root, "example.test", "user", &message(id, "", id))
+                .unwrap()
+                .1
+        };
+        let indexed = || -> Vec<String> {
+            conn.prepare("SELECT subject FROM jmap_emails ORDER BY subject")
+                .unwrap()
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        let sync = || sync_account(&root, "example.test", "user").unwrap();
+        deliver("1");
+        sync();
+        assert_eq!(indexed(), ["1"]);
+        // Indexing itself moves the state; after that it stands still, and
+        // synchronizing writes nothing.
+        sync();
+        let settled = state(&conn).unwrap();
+        let writes = conn
+            .query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0))
+            .unwrap();
+        sync();
+        assert_eq!(state(&conn).unwrap(), settled);
+        let after = conn
+            .query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0))
+            .unwrap();
+        assert_eq!(after, writes);
+
+        let uid = deliver("2");
+        imap_state::copy_message_by_uid(&root, "example.test", "user", "INBOX", uid, "Archive")
+            .unwrap();
+        imap_state::set_uid_flags(&root, "example.test", "user", "INBOX", uid, vec![]).unwrap();
+        deliver("3");
+        sync();
+        assert_eq!(indexed(), ["1", "2", "3"]);
+        // Gone before it was ever indexed.
+        let gone = deliver("4");
+        imap_state::delete_message_by_uid(&root, "example.test", "user", "INBOX", gone).unwrap();
+        sync();
+        assert_eq!(indexed(), ["1", "2", "3"]);
     }
 }

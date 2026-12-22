@@ -1,0 +1,1039 @@
+//! Interleavings, crashes and concurrent processes. Every test ends by
+//! comparing the index with the files on disk.
+
+use super::*;
+use crate::imap_state::{
+    self, account_maildir, append_message, append_staging_path, copy_message_by_uid,
+    create_folder_with_special_use, delete_messages_by_uid, deliver_message, deliver_message_to,
+    init_account, load_folder, move_message_by_uid, publish_staged_append, replace_message,
+    set_uid_flags, state_db_path, transfer_messages_by_uid,
+};
+use std::cell::Cell;
+use std::collections::BTreeSet;
+use std::process::{Child, Command, Stdio};
+use std::rc::Rc;
+
+const D: &str = "example.test";
+const L: &str = "user";
+
+fn account() -> tempfile::TempDir {
+    let td = tempfile::tempdir().unwrap();
+    init_account(td.path(), D, L).unwrap();
+    td
+}
+
+fn dir(root: &Path, folder: &str) -> PathBuf {
+    mailbox_dir(root, D, L, folder).unwrap()
+}
+
+fn db(root: &Path) -> Connection {
+    let conn = Connection::open(state_db_path(root, D, L)).unwrap();
+    conn.busy_timeout(Duration::from_secs(20)).unwrap();
+    conn
+}
+
+/// What another delivery agent does.
+fn drop_file(root: &Path, folder: &str, name: &str) {
+    let dir = dir(root, folder);
+    fs::write(
+        dir.join("tmp").join(name),
+        format!("Subject: {name}\r\n\r\n"),
+    )
+    .unwrap();
+    fs::rename(dir.join("tmp").join(name), dir.join("new").join(name)).unwrap();
+}
+
+fn scans(root: &Path, folder: &str) -> i64 {
+    db(root)
+        .query_row(
+            "SELECT reconcile_count FROM folders WHERE name = ?1",
+            [folder],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+/// The bodies in a folder, each of which must be there once.
+fn bodies(root: &Path, folder: &str) -> BTreeSet<String> {
+    let (_, messages) = load_folder(root, D, L, folder).unwrap();
+    let count = messages.len();
+    let bodies = messages
+        .into_iter()
+        .map(|message| fs::read_to_string(message.path).unwrap())
+        .collect::<BTreeSet<_>>();
+    assert_eq!(
+        bodies.len(),
+        count,
+        "a message is indexed twice in {folder}"
+    );
+    bodies
+}
+
+/// The rows of every folder are exactly the files on disk, UIDs are below
+/// UIDNEXT, and the storage total is right.
+fn assert_consistent(root: &Path) {
+    let conn = db(root);
+    let folders = conn
+        .prepare("SELECT id, name, uidnext FROM folders")
+        .unwrap()
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    for (id, name, uidnext) in folders {
+        let mut rows = BTreeSet::new();
+        let mut statement = conn
+            .prepare("SELECT subdir, filename, uid FROM messages WHERE folder_id = ?1")
+            .unwrap();
+        let mut found = statement.query([id]).unwrap();
+        while let Some(row) = found.next().unwrap() {
+            rows.insert((row.get::<_, String>(0).unwrap(), row.get(1).unwrap()));
+            assert!(row.get::<_, i64>(2).unwrap() < uidnext);
+        }
+        let mut files = BTreeSet::new();
+        for subdir in ["new", "cur"] {
+            for entry in fs::read_dir(dir(root, &name).join(subdir)).unwrap() {
+                files.insert((
+                    subdir.to_string(),
+                    entry.unwrap().file_name().into_string().unwrap(),
+                ));
+            }
+        }
+        assert_eq!(rows, files, "{name}");
+    }
+    let (used, sum): (i64, i64) = conn
+        .query_row(
+            "SELECT used_bytes, (SELECT COALESCE(SUM(size), 0) FROM messages)
+             FROM account_settings",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(used, sum, "storage total");
+}
+
+fn load_all(root: &Path) {
+    for folder in ["INBOX", "Archive"] {
+        load_folder(root, D, L, folder).unwrap();
+    }
+}
+
+fn staged(root: &Path, body: &str) -> PathBuf {
+    let path = append_staging_path(root, D, L).unwrap();
+    fs::write(&path, body).unwrap();
+    path
+}
+
+/// Every way rMail changes a folder's files, on an account whose INBOX holds
+/// UIDs 1 to 3, with the folders it changes.
+type Operation = (&'static str, &'static [&'static str], fn(&Path));
+const OPERATIONS: &[Operation] = &[
+    ("deliver", &["INBOX"], |root| {
+        deliver_message(root, D, L, b"own").unwrap();
+    }),
+    ("staged append", &["INBOX"], |root| {
+        let path = staged(root, "own");
+        publish_staged_append(root, D, L, "INBOX", &path, vec![], None).unwrap();
+    }),
+    ("copy", &["Archive"], |root| {
+        copy_message_by_uid(root, D, L, "INBOX", 1, "Archive").unwrap();
+    }),
+    ("move", &["INBOX", "Archive"], |root| {
+        move_message_by_uid(root, D, L, "INBOX", 1, "Archive").unwrap();
+    }),
+    ("batch copy", &["Archive"], |root| {
+        transfer_messages_by_uid(root, D, L, "INBOX", &[1, 2], "Archive", false).unwrap();
+    }),
+    ("batch move", &["INBOX", "Archive"], |root| {
+        transfer_messages_by_uid(root, D, L, "INBOX", &[1, 2], "Archive", true).unwrap();
+    }),
+    ("expunge", &["INBOX"], |root| {
+        delete_messages_by_uid(root, D, L, "INBOX", &[1, 2]).unwrap();
+    }),
+    ("replace", &["INBOX"], |root| {
+        let staged = imap_state::StagedAppend {
+            path: staged(root, "own"),
+            flags: vec![],
+            internal_date: None,
+        };
+        replace_message(root, D, L, "INBOX", 1, "INBOX", staged).unwrap();
+    }),
+];
+
+fn seeded() -> tempfile::TempDir {
+    let td = account();
+    for index in 1..=3 {
+        append_message(
+            td.path(),
+            D,
+            L,
+            "INBOX",
+            format!("message {index}").as_bytes(),
+            vec![],
+        )
+        .unwrap();
+    }
+    load_all(td.path());
+    td
+}
+
+#[test]
+fn own_changes_need_no_scan() {
+    for (name, folders, operation) in OPERATIONS {
+        let td = seeded();
+        // Settled, so that the scan below leaves no recheck due.
+        hooks::advance_clock_ms(2 * RECHECK_MS);
+        load_all(td.path());
+        let before = folders.iter().map(|f| scans(td.path(), f)).sum::<i64>();
+        operation(td.path());
+        load_all(td.path());
+        let after = folders.iter().map(|f| scans(td.path(), f)).sum::<i64>();
+        assert_eq!(before, after, "{name} caused a scan");
+        assert_consistent(td.path());
+    }
+}
+
+/// The danger in storing a generation without a scan: another program's file
+/// lands between rMail's look at the directory and its own change.
+#[test]
+fn a_file_dropped_during_any_own_change_is_found() {
+    for coarse in [false, true] {
+        for point in ["change:begun", "change:made", "change:recorded"] {
+            for (name, folders, operation) in OPERATIONS {
+                for folder in *folders {
+                    let context = format!("{name}, {folder}, {point}, coarse: {coarse}");
+                    // On a thread of its own, for its own clock.
+                    let (folder, operation) = (folder.to_string(), *operation);
+                    std::thread::spawn(move || {
+                        if coarse {
+                            hooks::use_coarse_stamps();
+                        }
+                        let td = seeded();
+                        hooks::advance_clock_ms(2 * RECHECK_MS);
+                        load_all(td.path());
+                        let (root, dropped) = (td.path().to_path_buf(), Rc::new(Cell::new(false)));
+                        let (seen, target) = (dropped.clone(), folder.clone());
+                        hooks::set(move |at| {
+                            if at == point && !seen.replace(true) {
+                                drop_file(&root, &target, "foreign");
+                            }
+                        });
+                        operation(td.path());
+                        hooks::clear();
+                        assert!(dropped.get());
+                        hooks::advance_clock_ms(RECHECK_MS);
+                        assert!(
+                            bodies(td.path(), &folder).contains("Subject: foreign\r\n\r\n"),
+                            "not found"
+                        );
+                        load_all(td.path());
+                        assert_consistent(td.path());
+                    })
+                    .join()
+                    .unwrap_or_else(|_| panic!("{context}"));
+                }
+            }
+        }
+    }
+}
+
+/// A file that arrived before rMail's own change is not covered up by it.
+#[test]
+fn a_file_dropped_before_an_own_change_is_found_at_once() {
+    for (name, folders, operation) in OPERATIONS {
+        for folder in *folders {
+            let td = seeded();
+            // Straight to the change, past the scan that most callers do.
+            let conn = db(td.path());
+            let id = imap_state::folder_id(&conn, folder).unwrap().unwrap();
+            drop_file(td.path(), folder, "foreign");
+            let change = OwnChange::begin(&conn, &dir(td.path(), folder), id).unwrap();
+            change.record(&conn).unwrap();
+            assert!(bodies(td.path(), folder).contains("Subject: foreign\r\n\r\n"));
+            drop_file(td.path(), folder, "another");
+            operation(td.path());
+            assert!(
+                bodies(td.path(), folder).contains("Subject: another\r\n\r\n"),
+                "{name}, {folder}"
+            );
+            assert_consistent(td.path());
+        }
+    }
+}
+
+#[test]
+fn a_steady_stream_of_deliveries_does_not_hide_a_file() {
+    let td = seeded();
+    hooks::advance_clock_ms(2 * RECHECK_MS);
+    load_all(td.path());
+    let root = td.path().to_path_buf();
+    let mut dropped = false;
+    hooks::set(move |at| {
+        if at == "change:made" && !std::mem::replace(&mut dropped, true) {
+            drop_file(&root, "INBOX", "foreign");
+        }
+    });
+    let indexed = |root: &Path| -> bool {
+        db(root)
+            .prepare("SELECT 1 FROM messages WHERE filename = 'foreign'")
+            .unwrap()
+            .exists([])
+            .unwrap()
+    };
+    let before = scans(td.path(), "INBOX");
+    let mut waited = 0;
+    loop {
+        deliver_message(td.path(), D, L, b"steady").unwrap();
+        if indexed(td.path()) {
+            break;
+        }
+        hooks::advance_clock_ms(1_000);
+        waited += 1_000;
+        assert!(waited <= RECHECK_MS + 1_000, "still hidden");
+    }
+    hooks::clear();
+    assert_eq!(scans(td.path(), "INBOX"), before + 1);
+    assert_consistent(td.path());
+}
+
+#[test]
+fn a_file_dropped_during_a_scan_is_found_by_the_next() {
+    for coarse in [false, true] {
+        for point in ["scan:stamped", "scan:listed"] {
+            std::thread::spawn(move || {
+                if coarse {
+                    hooks::use_coarse_stamps();
+                }
+                let td = seeded();
+                hooks::advance_clock_ms(2 * RECHECK_MS);
+                load_all(td.path());
+                hooks::advance_clock_ms(-hooks::clock_offset_ms());
+                drop_file(td.path(), "INBOX", "first");
+                // With coarse stamps the first file may look like the seeding.
+                let forced = db(td.path());
+                forced
+                    .execute("UPDATE folders SET new_generation = 0", [])
+                    .unwrap();
+                let root = td.path().to_path_buf();
+                let mut dropped = false;
+                hooks::set(move |at| {
+                    if at == point && !std::mem::replace(&mut dropped, true) {
+                        drop_file(&root, "INBOX", "second");
+                    }
+                });
+                assert!(bodies(td.path(), "INBOX").contains("Subject: first\r\n\r\n"));
+                hooks::clear();
+                hooks::advance_clock_ms(2 * SETTLE_MS);
+                assert!(bodies(td.path(), "INBOX").contains("Subject: second\r\n\r\n"));
+                assert_consistent(td.path());
+            })
+            .join()
+            .unwrap_or_else(|_| panic!("{point}, coarse: {coarse}"));
+        }
+    }
+}
+
+#[test]
+fn a_quiet_folder_is_rechecked_once_and_then_left_alone() {
+    let td = seeded();
+    hooks::advance_clock_ms(2 * RECHECK_MS);
+    load_all(td.path());
+    let start = scans(td.path(), "INBOX");
+    deliver_message(td.path(), D, L, b"one").unwrap();
+    for _ in 0..5 {
+        load_all(td.path());
+    }
+    assert_eq!(scans(td.path(), "INBOX"), start);
+    for _ in 0..5 {
+        hooks::advance_clock_ms(RECHECK_MS);
+        load_all(td.path());
+    }
+    assert_eq!(scans(td.path(), "INBOX"), start + 1);
+}
+
+#[test]
+fn a_clock_set_back_does_not_put_off_a_recheck() {
+    let td = seeded();
+    hooks::advance_clock_ms(100 * RECHECK_MS);
+    deliver_message(td.path(), D, L, b"one").unwrap();
+    let before = scans(td.path(), "INBOX");
+    hooks::advance_clock_ms(-50 * RECHECK_MS);
+    load_all(td.path());
+    assert_eq!(scans(td.path(), "INBOX"), before + 1);
+}
+
+#[test]
+fn a_scan_touches_only_what_changed() {
+    let td = seeded();
+    let inbox = dir(td.path(), "INBOX");
+    set_uid_flags(td.path(), D, L, "INBOX", 1, vec!["\\Seen".into()]).unwrap();
+    let (before, messages) = load_folder(td.path(), D, L, "INBOX").unwrap();
+    let conn = db(td.path());
+    conn.execute_batch(
+        "CREATE TABLE touched(uid INTEGER);
+         CREATE TRIGGER touch AFTER UPDATE ON messages
+         BEGIN INSERT INTO touched VALUES (OLD.uid); END;",
+    )
+    .unwrap();
+
+    // Another client moves one message to `cur` and rewrites another.
+    let name = |uid: usize| messages[uid - 1].path.file_name().unwrap().to_owned();
+    fs::rename(
+        inbox.join("new").join(name(2)),
+        inbox.join("cur").join(name(2)),
+    )
+    .unwrap();
+    fs::write(inbox.join("tmp/x"), b"rewritten with another size").unwrap();
+    fs::rename(inbox.join("tmp/x"), inbox.join("new").join(name(3))).unwrap();
+
+    let (after, now) = load_folder(td.path(), D, L, "INBOX").unwrap();
+    let touched = conn
+        .prepare("SELECT uid FROM touched ORDER BY uid")
+        .unwrap()
+        .query_map([], |row| row.get::<_, i64>(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(touched, [2, 3]);
+    assert_eq!(now[0], messages[0]);
+    assert!(now[1].path.starts_with(inbox.join("cur")));
+    assert_eq!(now[2].size, 27);
+    // No MODSEQ tells a session about this; the layout does.
+    assert_eq!(after.highest_modseq, before.highest_modseq);
+    assert_ne!(after.layout, before.layout);
+    assert_consistent(td.path());
+}
+
+#[test]
+fn a_large_import_lets_other_writers_in_and_survives_a_stop() {
+    let td = seeded();
+    for index in 0..6 {
+        drop_file(td.path(), "INBOX", &format!("file-{index}"));
+    }
+    let conn = imap_state::open_account(td.path(), D, L).unwrap();
+    // Each step has time for one message, and between two steps the lock is
+    // free for longer than a waiting writer sleeps.
+    let root = td.path().to_path_buf();
+    let writer = std::thread::spawn(move || {
+        let (_, uid) = append_message(&root, D, L, "Archive", b"meanwhile", vec![]).unwrap();
+        uid
+    });
+    reconcile_in_slices(&conn, &dir(td.path(), "INBOX"), "INBOX", Duration::ZERO).unwrap();
+    writer.join().unwrap();
+    let (_, messages) = load_folder(td.path(), D, L, "INBOX").unwrap();
+    let mut numbered = messages
+        .iter()
+        .filter(|message| message.uid > 3)
+        .map(|message| (message.uid, message.path.file_name().unwrap().to_owned()))
+        .collect::<Vec<_>>();
+    numbered.sort();
+    assert_eq!(
+        numbered,
+        (0..6)
+            .map(|index| (index + 4, format!("file-{index}").into()))
+            .collect::<Vec<_>>()
+    );
+    load_all(td.path());
+    assert_consistent(td.path());
+}
+
+#[test]
+fn the_token_changes_with_everything_a_session_shows() {
+    let td = seeded();
+    let root = td.path();
+    let inbox = dir(root, "INBOX");
+    let token = || current_token(root, D, L, "INBOX").unwrap();
+    let start = token().unwrap();
+    assert_eq!(token().unwrap(), start);
+    let (folder, _) = load_folder(root, D, L, "INBOX").unwrap();
+    assert_eq!(
+        (start.uidnext, start.highest_modseq, start.layout),
+        (folder.uidnext, folder.highest_modseq, folder.layout)
+    );
+
+    let mut last = start;
+    let mut changed = |what: &str| {
+        let next = token().unwrap_or_else(|| panic!("{what}: needs a scan"));
+        assert_ne!(next, last, "{what}");
+        last = next;
+    };
+    set_uid_flags(root, D, L, "INBOX", 1, vec!["\\Seen".into()]).unwrap();
+    changed("flags");
+    append_message(root, D, L, "INBOX", b"x", vec![]).unwrap();
+    changed("append");
+    delete_messages_by_uid(root, D, L, "INBOX", &[2]).unwrap();
+    changed("expunge");
+    deliver_message(root, D, L, b"y").unwrap();
+    changed("delivery");
+    assert!(token().unwrap().recent);
+    imap_state::claim_recent_uids(root, D, L, "INBOX").unwrap();
+    changed("claim");
+    let file = |subdir: &str| {
+        fs::read_dir(inbox.join(subdir))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+    };
+    let moved = file("new");
+    fs::rename(moved.path(), inbox.join("cur").join(moved.file_name())).unwrap();
+    // Another program's change: unknown until something scans.
+    assert_eq!(token(), None);
+    load_folder(root, D, L, "INBOX").unwrap();
+    changed("file moved to cur");
+    db(root)
+        .execute(
+            "UPDATE folders SET uidvalidity = uidvalidity % 4294967295 + 1 WHERE name = 'INBOX'",
+            [],
+        )
+        .unwrap();
+    changed("uidvalidity");
+
+    // A folder that is renamed, deleted or replaced by one of the same name.
+    let token = |name: &str| current_token(root, D, L, name).unwrap();
+    create_folder_with_special_use(root, D, L, "Work", None).unwrap();
+    load_folder(root, D, L, "Work").unwrap();
+    let work = token("Work").unwrap();
+    imap_state::rename_folder(root, D, L, "Work", "Play").unwrap();
+    assert_eq!(token("Work"), None);
+    assert_eq!(token("Play").unwrap(), work);
+    imap_state::delete_folder(root, D, L, "Play").unwrap();
+    assert_eq!(token("Play"), None);
+    create_folder_with_special_use(root, D, L, "Play", None).unwrap();
+    load_folder(root, D, L, "Play").unwrap();
+    assert_ne!(token("Play").unwrap(), work);
+}
+
+#[test]
+fn polling_does_not_wait_for_a_writer() {
+    let td = seeded();
+    let conn = db(td.path());
+    conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let started = Instant::now();
+    assert!(current_token(td.path(), D, L, "INBOX").unwrap().is_some());
+    load_folder(td.path(), D, L, "INBOX").unwrap();
+    assert!(
+        imap_state::claim_recent_uids(td.path(), D, L, "INBOX")
+            .unwrap()
+            .is_empty()
+    );
+    // Waiting would take the whole busy timeout, 5 seconds.
+    assert!(started.elapsed() < Duration::from_secs(4));
+    conn.execute_batch("ROLLBACK").unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Other processes
+
+/// Run `role` of [`child`] in a process of its own.
+fn spawn(role: &str, root: &Path, argument: &str) -> Child {
+    Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "folder_sync::tests::child",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("RMAIL_TEST_ROLE", role)
+        .env("RMAIL_TEST_ROOT", root)
+        .env("RMAIL_TEST_ARGUMENT", argument)
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap()
+}
+
+#[test]
+#[ignore = "runs in the processes that other tests start"]
+fn child() {
+    let Ok(role) = std::env::var("RMAIL_TEST_ROLE") else {
+        return;
+    };
+    let root = PathBuf::from(std::env::var("RMAIL_TEST_ROOT").unwrap());
+    let argument = std::env::var("RMAIL_TEST_ARGUMENT").unwrap();
+    match role.as_str() {
+        "work" => work(&root, argument.parse().unwrap()),
+        "drop" => {
+            for index in 0..60 {
+                let folder = ["INBOX", "Archive"][index % 2];
+                drop_file(&root, folder, &format!("foreign-{argument}-{index}"));
+                std::thread::sleep(Duration::from_millis(3));
+            }
+        }
+        "crash" => {
+            let (operation, point, skip) = {
+                let mut parts = argument.split('/');
+                let mut next = || parts.next().unwrap().to_string();
+                (next(), next(), next().parse::<usize>().unwrap())
+            };
+            let mut seen = 0;
+            hooks::set(move |at| {
+                if at == point {
+                    if seen == skip {
+                        // No unwinding and no clean-up, and unlike `abort` no
+                        // core dump on the machine that runs the tests.
+                        // SAFETY: signals this process only.
+                        unsafe { libc::kill(libc::getpid(), libc::SIGKILL) };
+                    }
+                    seen += 1;
+                }
+            });
+            match operation.as_str() {
+                "open" => load_all(&root),
+                "import" => {
+                    let conn = imap_state::open_account(&root, D, L).unwrap();
+                    reconcile_in_slices(&conn, &dir(&root, "INBOX"), "INBOX", Duration::ZERO)
+                        .unwrap();
+                }
+                name => {
+                    let (_, _, run) = OPERATIONS.iter().find(|entry| entry.0 == name).unwrap();
+                    run(&root);
+                }
+            }
+        }
+        other => panic!("unknown role {other}"),
+    }
+}
+
+/// One of several processes that change the same two folders at once. It
+/// checks what it was promised: the UID a delivery returned stays that
+/// message's until this process itself moves or expunges it.
+fn work(root: &Path, worker: usize) {
+    let mut kept = Vec::new();
+    for round in 0..25 {
+        let body = format!("worker {worker} round {round}");
+        let folder = ["INBOX", "Archive"][round % 2];
+        let other = ["Archive", "INBOX"][round % 2];
+        let (_, uid) = deliver_message_to(root, D, L, folder, body.as_bytes(), vec![]).unwrap();
+        match round % 5 {
+            0 => {
+                let moved = move_message_by_uid(root, D, L, folder, uid, other).unwrap();
+                kept.push((other, moved.expect("own message is gone"), body));
+            }
+            1 => {
+                delete_messages_by_uid(root, D, L, folder, &[uid]).unwrap();
+            }
+            2 => {
+                let copy = copy_message_by_uid(root, D, L, folder, uid, other).unwrap();
+                kept.push((other, copy.expect("own message is gone"), body.clone()));
+                kept.push((folder, uid, body));
+            }
+            3 => {
+                set_uid_flags(root, D, L, folder, uid, vec!["\\Seen".into()]).unwrap();
+                kept.push((folder, uid, body));
+            }
+            _ => kept.push((folder, uid, body)),
+        }
+        load_folder(root, D, L, folder).unwrap();
+    }
+    for (folder, uid, body) in kept {
+        let (_, messages) = load_folder(root, D, L, folder).unwrap();
+        let message = messages
+            .iter()
+            .find(|message| message.uid == uid)
+            .unwrap_or_else(|| panic!("{folder} UID {uid} ({body}) is gone"));
+        assert_eq!(fs::read_to_string(&message.path).unwrap(), body);
+    }
+}
+
+#[test]
+fn processes_and_other_programs_share_a_mailbox() {
+    let td = account();
+    let mut children = (0..4)
+        .map(|worker| spawn("work", td.path(), &worker.to_string()))
+        .collect::<Vec<_>>();
+    children.extend((0..2).map(|dropper| spawn("drop", td.path(), &dropper.to_string())));
+    for mut child in children {
+        assert!(child.wait().unwrap().success());
+    }
+    hooks::advance_clock_ms(RECHECK_MS);
+    load_all(td.path());
+    assert_consistent(td.path());
+
+    let conn = db(td.path());
+    let foreign = |sql: &str| -> i64 { conn.query_row(sql, [], |row| row.get(0)).unwrap() };
+    assert_eq!(
+        foreign("SELECT COUNT(*) FROM messages WHERE filename LIKE 'foreign-%'"),
+        120
+    );
+    // None was expunged and imported again under a new UID: the only gaps in
+    // the UIDs are the workers' own moves and expunges (5 of each per worker).
+    assert_eq!(foreign("SELECT COUNT(*) FROM expunges"), 4 * 10);
+    assert_eq!(
+        foreign("SELECT COUNT(*) FROM messages") + foreign("SELECT COUNT(*) FROM expunges"),
+        foreign("SELECT SUM(uidnext - 1) FROM folders")
+    );
+}
+
+/// Kill a process at every interesting point of every operation. The next
+/// one must find an index that matches the files, and no message lost.
+#[test]
+fn a_crash_at_any_point_leaves_nothing_behind_that_is_not_repaired() {
+    let mut children = Vec::new();
+    for (name, folders, _) in OPERATIONS {
+        for point in ["change:begun", "change:made", "change:recorded"] {
+            for skip in 0..folders.len() {
+                let td = seeded();
+                let argument = format!("{name}/{point}/{skip}");
+                let child = spawn("crash", td.path(), &argument);
+                children.push((td, argument, child));
+            }
+        }
+        // Two dozen processes at a time are enough for a shared machine.
+        if children.len() >= 12 {
+            check_crashed(&mut children);
+        }
+    }
+    check_crashed(&mut children);
+}
+
+fn check_crashed(children: &mut Vec<(tempfile::TempDir, String, Child)>) {
+    for (td, argument, mut child) in children.drain(..) {
+        assert!(!child.wait().unwrap().success(), "{argument} did not crash");
+        // The recheck is due at the latest; most cases need no waiting.
+        hooks::advance_clock_ms(RECHECK_MS);
+        load_all(td.path());
+        assert_consistent(td.path());
+        let mut all = bodies(td.path(), "INBOX");
+        all.extend(bodies(td.path(), "Archive"));
+        let expected: &[&str] = if argument.starts_with("expunge") {
+            &["message 3"]
+        } else if argument.starts_with("replace") {
+            &["message 2", "message 3"]
+        } else {
+            &["message 1", "message 2", "message 3"]
+        };
+        for body in expected {
+            assert!(all.contains(*body), "{argument}: {body} is lost");
+        }
+        // The account still works, and a new message is not confused with
+        // what the crash left.
+        let (_, uid) = append_message(td.path(), D, L, "INBOX", b"after", vec![]).unwrap();
+        let (_, messages) = load_folder(td.path(), D, L, "INBOX").unwrap();
+        let message = messages.iter().find(|message| message.uid == uid).unwrap();
+        assert_eq!(fs::read(&message.path).unwrap(), b"after");
+        assert_consistent(td.path());
+    }
+}
+
+#[test]
+fn a_delivery_that_was_committed_survives_a_crash() {
+    let td = seeded();
+    let mut child = spawn("crash", td.path(), "deliver/append:committed/0");
+    assert!(!child.wait().unwrap().success());
+    let (_, messages) = load_folder(td.path(), D, L, "INBOX").unwrap();
+    let last = messages.iter().max_by_key(|message| message.uid).unwrap();
+    assert_eq!(
+        (last.uid, fs::read(&last.path).unwrap()),
+        (4, b"own".to_vec())
+    );
+    assert_consistent(td.path());
+}
+
+#[test]
+fn an_interrupted_import_continues_where_it_stopped() {
+    let td = seeded();
+    for index in 0..5 {
+        drop_file(td.path(), "INBOX", &format!("file-{index}"));
+    }
+    // Killed after the second step, one message each.
+    let mut child = spawn("crash", td.path(), "import/import:step/1");
+    assert!(!child.wait().unwrap().success());
+    let uids = || {
+        db(td.path())
+            .prepare("SELECT filename, uid FROM messages WHERE filename LIKE 'file-%' ORDER BY uid")
+            .unwrap()
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    };
+    let before = uids();
+    assert_eq!(before, [("file-0".into(), 4), ("file-1".into(), 5)]);
+    load_all(td.path());
+    let after = uids();
+    assert_eq!(after.len(), 5);
+    assert_eq!(after[..2], before);
+    assert_consistent(td.path());
+}
+
+// ---------------------------------------------------------------------------
+// Opening an account
+
+/// An account as schema version 2 left it, with the message files.
+fn old_account() -> tempfile::TempDir {
+    let td = tempfile::tempdir().unwrap();
+    let root = account_maildir(td.path(), D, L);
+    ensure_maildir(&root).unwrap();
+    for (index, size) in [4098, 4104, 4097].into_iter().enumerate() {
+        fs::write(
+            root.join("new").join(format!("{index:012}.bench")),
+            vec![b'x'; size],
+        )
+        .unwrap();
+    }
+    db(td.path())
+        .execute_batch(include_str!("testdata/account_schema_v2.sql"))
+        .unwrap();
+    td
+}
+
+/// Tables, columns, indexes and triggers, however they came about and however
+/// their SQL is indented.
+fn schema(root: &Path) -> BTreeSet<String> {
+    db(root)
+        .prepare(
+            "SELECT m.type || ' ' || m.name || ' ' ||
+                 CASE m.type WHEN 'table' THEN '' ELSE COALESCE(m.sql, '') END
+             FROM sqlite_master m
+             UNION ALL
+             SELECT 'column ' || m.name || '.' || c.name || ' ' || c.type || ' '
+                 || c.\"notnull\" || ' ' || COALESCE(c.dflt_value, '-') || ' ' || c.pk
+             FROM sqlite_master m, pragma_table_info(m.name) c WHERE m.type = 'table'",
+        )
+        .unwrap()
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .map(|line| {
+            let line = line.unwrap();
+            line.split_whitespace().collect::<Vec<_>>().join(" ")
+        })
+        .collect()
+}
+
+fn assert_upgraded(root: &Path) {
+    let (folder, messages) = load_folder(root, D, L, "INBOX").unwrap();
+    assert_eq!(folder.uidvalidity, 1_009_911_588);
+    assert_eq!(folder.mailbox_id, "F3ec38156c614b6be7acd138a");
+    assert_eq!(
+        messages
+            .iter()
+            .map(|message| (message.uid, message.email_id.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            (1, "Mc79dd2a15e935add88429446"),
+            (2, "Meebd8ab2b9bdcda0c4ce501b"),
+            (3, "Ma068e3985462d30b5b13ad4d")
+        ]
+    );
+    assert!(messages.iter().all(|message| message.flags == ["\\Seen"]));
+    assert_eq!(
+        imap_state::storage_quota(root, D, L).unwrap(),
+        (4098 + 4104 + 4097, None)
+    );
+    load_all(root);
+    assert_consistent(root);
+}
+
+#[test]
+fn an_account_from_the_previous_schema_is_upgraded() {
+    let td = old_account();
+    assert_upgraded(td.path());
+    let fresh = account();
+    assert_eq!(schema(td.path()), schema(fresh.path()));
+}
+
+#[test]
+fn an_upgrade_that_crashes_starts_over() {
+    let td = old_account();
+    let before = schema(td.path());
+    let mut child = spawn("crash", td.path(), "open/schema:changed/0");
+    assert!(!child.wait().unwrap().success());
+    assert_eq!(schema(td.path()), before);
+    assert_upgraded(td.path());
+}
+
+#[test]
+fn processes_that_open_an_old_account_at_once_upgrade_it_once() {
+    let td = old_account();
+    let children = (0..6)
+        .map(|_| spawn("crash", td.path(), "open/never/0"))
+        .collect::<Vec<_>>();
+    for mut child in children {
+        assert!(child.wait().unwrap().success());
+    }
+    assert_upgraded(td.path());
+}
+
+#[test]
+fn an_account_upgraded_by_a_newer_version_is_left_alone() {
+    let td = seeded();
+    db(td.path())
+        .execute_batch(
+            "UPDATE schema_version SET version = 1000;
+             DROP TRIGGER usage_message_inserted;",
+        )
+        .unwrap();
+    load_all(td.path());
+    let kept: bool = db(td.path())
+        .prepare(
+            "SELECT 1 FROM sqlite_master WHERE name = 'usage_message_inserted'
+             UNION ALL SELECT 1 FROM schema_version WHERE version != 1000",
+        )
+        .unwrap()
+        .exists([])
+        .unwrap();
+    assert!(!kept);
+}
+
+/// Accounts are upgraded only when their schema version is old. A change to
+/// the schema without a new version would reach new accounts and no others.
+#[test]
+fn a_schema_change_needs_a_new_version() {
+    let td = account();
+    // FNV-1a: stable across platforms and compiler versions.
+    let fingerprint = schema(td.path())
+        .iter()
+        .flat_map(|line| line.bytes())
+        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+        });
+    let version: i64 = db(td.path())
+        .query_row("SELECT version FROM schema_version", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(
+        (version, fingerprint),
+        (3, 17_582_893_241_882_765_780),
+        "the account schema changed: raise STATE_SCHEMA_VERSION in imap_state.rs, make sure the \
+         migration handles accounts from the previous version, and update this fingerprint"
+    );
+}
+
+#[test]
+fn an_account_deleted_or_restored_while_open_is_opened_afresh() {
+    let td = seeded();
+    let backup = td.path().join("account.tar.zst");
+    let mail = td.path().join("mail");
+    fs::create_dir(&mail).unwrap();
+    init_account(&mail, D, L).unwrap();
+    append_message(&mail, D, L, "INBOX", b"before", vec![]).unwrap();
+    let (original, _) = load_folder(&mail, D, L, "INBOX").unwrap();
+    crate::backup::create_account(&mail, "user@example.test", &backup).unwrap();
+    append_message(&mail, D, L, "INBOX", b"after the backup", vec![]).unwrap();
+
+    // Deleted under a process with pooled connections, and created again.
+    fs::remove_dir_all(mail.join(D)).unwrap();
+    let (again, messages) = load_folder(&mail, D, L, "INBOX").unwrap();
+    assert!(messages.is_empty());
+    assert_ne!(again.mailbox_id, original.mailbox_id);
+    assert!(state_db_path(&mail, D, L).is_file());
+    append_message(&mail, D, L, "INBOX", b"second life", vec![]).unwrap();
+    assert_eq!(bodies(&mail, "INBOX"), ["second life".to_string()].into());
+
+    // Restored from a backup: its messages, UIDs and identity are back.
+    crate::backup::restore_account(&backup, &mail, None, true).unwrap();
+    let (restored, messages) = load_folder(&mail, D, L, "INBOX").unwrap();
+    assert_eq!(restored.mailbox_id, original.mailbox_id);
+    assert_eq!(messages.len(), 1);
+    assert_eq!(bodies(&mail, "INBOX"), ["before".to_string()].into());
+    append_message(&mail, D, L, "INBOX", b"and on", vec![]).unwrap();
+    for folder in ["INBOX", "Archive"] {
+        load_folder(&mail, D, L, folder).unwrap();
+    }
+    assert_consistent(&mail);
+}
+
+#[test]
+fn a_missing_standard_folder_is_created_again() {
+    let td = seeded();
+    imap_state::delete_folder(td.path(), D, L, "Archive").unwrap();
+    append_message(td.path(), D, L, "Archive", b"x", vec![]).unwrap();
+    fs::remove_dir_all(dir(td.path(), "Trash")).unwrap();
+    assert!(imap_state::folder_exists(td.path(), D, L, "Trash").unwrap());
+    move_message_by_uid(td.path(), D, L, "INBOX", 1, "Trash").unwrap();
+    load_all(td.path());
+    assert_consistent(td.path());
+}
+
+// ---------------------------------------------------------------------------
+// The storage total
+
+#[test]
+fn the_storage_total_follows_every_change() {
+    for (name, _, operation) in OPERATIONS {
+        let td = seeded();
+        operation(td.path());
+        assert_consistent(td.path());
+        // A folder takes its messages with it.
+        create_folder_with_special_use(td.path(), D, L, "Work", None).unwrap();
+        append_message(td.path(), D, L, "Work", b"work", vec![]).unwrap();
+        imap_state::delete_folder(td.path(), D, L, "Work").unwrap();
+        assert_consistent(td.path());
+        assert!(
+            imap_state::storage_quota(td.path(), D, L).unwrap().0 > 0,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_wrong_storage_total_never_refuses_mail_and_is_repaired() {
+    let td = seeded();
+    let set = |bytes: i64| {
+        db(td.path())
+            .execute("UPDATE account_settings SET used_bytes = ?1", [bytes])
+            .unwrap();
+    };
+    imap_state::set_storage_quota(td.path(), D, L, Some(100)).unwrap();
+    // Too high: the exact count decides.
+    set(1_000_000);
+    append_message(td.path(), D, L, "INBOX", b"fits", vec![]).unwrap();
+    assert_consistent(td.path());
+    set(-5);
+    append_message(td.path(), D, L, "INBOX", b"fits too", vec![]).unwrap();
+    assert_consistent(td.path());
+    // Too low: found by the next scan.
+    set(1);
+    drop_file(td.path(), "INBOX", "foreign");
+    load_all(td.path());
+    assert_consistent(td.path());
+    assert!(append_message(td.path(), D, L, "INBOX", &[b'x'; 90], vec![]).is_err());
+}
+
+/// Renaming a folder while sessions look at it keeps its messages: at no
+/// moment does the index see a folder without its directory.
+#[test]
+fn a_rename_under_load_keeps_every_message() {
+    let td = account();
+    let root = td.path();
+    create_folder_with_special_use(root, D, L, "Work 0", None).unwrap();
+    for index in 0..3 {
+        append_message(root, D, L, "Work 0", format!("{index}").as_bytes(), vec![]).unwrap();
+    }
+    let (before, _) = load_folder(root, D, L, "Work 0").unwrap();
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        for _ in 0..3 {
+            scope.spawn(|| {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    for folder in imap_state::list_folders(root, D, L).unwrap() {
+                        // Fails when the folder was renamed meanwhile.
+                        let _ = imap_state::folder_summary(root, D, L, &folder.name);
+                    }
+                }
+            });
+        }
+        for index in 0..20 {
+            let (from, to) = (format!("Work {index}"), format!("Work {}", index + 1));
+            imap_state::rename_folder(root, D, L, &from, &to).unwrap();
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    });
+    let (after, messages) = load_folder(root, D, L, "Work 20").unwrap();
+    assert_eq!(after.uidvalidity, before.uidvalidity);
+    assert_eq!(
+        messages
+            .iter()
+            .map(|message| message.uid)
+            .collect::<Vec<_>>(),
+        [1, 2, 3]
+    );
+    assert_eq!(after.highest_modseq, before.highest_modseq);
+}

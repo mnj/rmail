@@ -29,6 +29,7 @@ pub mod dnscheck;
 pub mod domain;
 pub mod etrn;
 pub mod feedback;
+pub mod folder_sync;
 pub mod greylist;
 pub mod heartbeat;
 pub mod hold;
