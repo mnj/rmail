@@ -184,15 +184,36 @@ impl RotatingFile {
         }
     }
 
+    /// Every way this can fail leaves the files where another attempt, which
+    /// the next line makes, does not push older ones out.
     fn rotate(&mut self) -> io::Result<()> {
-        for index in (1..self.keep).rev() {
-            match fs::rename(rotated(&self.path, index), rotated(&self.path, index + 1)) {
-                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-                _ => {}
-            }
+        // First of all, as it needs a descriptor and room on the disk.
+        let mut name = self.path.as_os_str().to_owned();
+        name.push(".new");
+        let new = PathBuf::from(name);
+        match fs::remove_file(&new) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            _ => {}
         }
-        fs::rename(&self.path, rotated(&self.path, 1))?;
-        (self.file, self.size) = Self::append(&self.path)?;
+        let (file, size) = Self::append(&new)?;
+        // The current file is missing when someone deleted it, or when an
+        // earlier attempt got no further than this.
+        if self.path.try_exists()? {
+            // Only up to the first gap, which a failed attempt leaves.
+            let mut last = self.keep;
+            for index in 1..self.keep {
+                if !rotated(&self.path, index).try_exists()? {
+                    last = index;
+                    break;
+                }
+            }
+            for index in (1..last).rev() {
+                fs::rename(rotated(&self.path, index), rotated(&self.path, index + 1))?;
+            }
+            fs::rename(&self.path, rotated(&self.path, 1))?;
+        }
+        fs::rename(&new, &self.path)?;
+        (self.file, self.size) = (file, size);
         Ok(())
     }
 }
@@ -270,6 +291,66 @@ mod tests {
         log.write_line("new");
         assert_eq!(fs::read_to_string(&path).unwrap(), "new\n");
         assert_eq!(fs::metadata(rotated(&path, 1)).unwrap().len(), 100);
+    }
+
+    fn rotated_files(path: &Path, keep: usize) -> Vec<String> {
+        (1..=keep)
+            .map(|index| fs::read_to_string(rotated(path, index)).unwrap_or_default())
+            .collect()
+    }
+
+    #[test]
+    fn a_rotation_that_keeps_failing_loses_no_older_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("smtpd.log");
+        for index in 1..=3 {
+            fs::write(rotated(&path, index), format!("{index}\n")).unwrap();
+        }
+        let mut log = RotatingFile::open(path.clone(), 10, 3).unwrap();
+        // No new file can be opened: a directory is in the way.
+        let new = dir.path().join("smtpd.log.new");
+        fs::create_dir(&new).unwrap();
+        for n in 0..5 {
+            log.write_line(&format!("line {n}"));
+        }
+        assert_eq!(rotated_files(&path, 3), ["1\n", "2\n", "3\n"]);
+        assert_eq!(fs::read_to_string(&path).unwrap().lines().count(), 5);
+        // Once it can, everything since is one step older.
+        fs::remove_dir(&new).unwrap();
+        log.write_line("after");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "after\n");
+        let files = rotated_files(&path, 3);
+        assert_eq!(files[0].lines().count(), 5);
+        assert_eq!(files[1..], ["1\n", "2\n"]);
+    }
+
+    #[test]
+    fn a_rotation_resumes_where_a_failed_one_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("smtpd.log");
+        // The older files moved up, the current one did not.
+        fs::write(rotated(&path, 2), "1\n").unwrap();
+        fs::write(rotated(&path, 3), "2\n").unwrap();
+        fs::write(&path, "x".repeat(20)).unwrap();
+        let mut log = RotatingFile::open(path.clone(), 10, 3).unwrap();
+        log.write_line("new");
+        assert_eq!(rotated_files(&path, 3), [&"x".repeat(20), "1\n", "2\n"]);
+    }
+
+    #[test]
+    fn a_deleted_log_is_started_again_without_moving_the_older_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("smtpd.log");
+        for index in 1..=3 {
+            fs::write(rotated(&path, index), format!("{index}\n")).unwrap();
+        }
+        let mut log = RotatingFile::open(path.clone(), 10, 3).unwrap();
+        fs::remove_file(&path).unwrap();
+        for n in 0..3 {
+            log.write_line(&format!("line {n}"));
+        }
+        assert_eq!(fs::read_to_string(&path).unwrap(), "line 2\n");
+        assert_eq!(rotated_files(&path, 3), ["line 1\n", "1\n", "2\n"]);
     }
 
     #[test]
