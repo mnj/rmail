@@ -21,7 +21,7 @@ pub struct Occurrence {
 }
 
 /// The most occurrences produced for one object.
-const MAX_OCCURRENCES: u16 = 2000;
+pub const MAX_OCCURRENCES: u16 = 2000;
 
 fn zone(property: &Property) -> chrono_tz::Tz {
     property
@@ -83,6 +83,28 @@ fn length(component: &Component, start: &Property) -> i64 {
     if is_date(start) { 86_400 } else { 0 }
 }
 
+/// The rule with its UNTIL in UTC, the only form the `rrule` crate takes.
+/// All-day events have a date there (RFC 5545 3.3.10), and some clients
+/// write one, or a local time, for other events: the last day counts whole.
+fn with_utc_until(rule: &str, start: &Property) -> String {
+    let in_utc = |value: &str| {
+        let last = zoned(start, value)?;
+        let whole_day = value.trim().len() == 8 && !is_date(start);
+        Some(utc_text(
+            last.timestamp() + if whole_day { 86_399 } else { 0 },
+        ))
+    };
+    rule.split(';')
+        .map(|part| match part.split_once('=') {
+            Some((key, value)) if key.trim().eq_ignore_ascii_case("UNTIL") => {
+                in_utc(value).map_or_else(|| part.to_string(), |until| format!("UNTIL={until}"))
+            }
+            _ => part.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
 /// The start times of a component's occurrences between `from` and
 /// `until` (Unix seconds), ignoring overridden ones.
 fn starts(component: &Component, start: &Property, from: i64, until: i64) -> Vec<i64> {
@@ -98,7 +120,9 @@ fn starts(component: &Component, start: &Property, from: i64, until: i64) -> Vec
     let dt_start = dt_start.with_timezone(&tz);
     let mut set = rrule::RRuleSet::new(dt_start);
     for rule in component.properties_named("RRULE") {
-        let Ok(parsed) = rule.value.parse::<rrule::RRule<rrule::Unvalidated>>() else {
+        let Ok(parsed) =
+            with_utc_until(&rule.value, start).parse::<rrule::RRule<rrule::Unvalidated>>()
+        else {
             // An unreadable rule: the first occurrence still happens.
             return vec![dt_start.timestamp()];
         };
@@ -277,6 +301,37 @@ mod tests {
         // A range in the middle of an occurrence still finds it.
         let inside = occurrences(&weekly, at("20261005T073000"), at("20261005T074500"));
         assert_eq!(inside.len(), 1);
+    }
+
+    #[test]
+    fn a_last_day_may_be_a_date_or_a_local_time() {
+        let count = |lines: &str| {
+            let event = calendar(&format!(
+                "BEGIN:VEVENT\r\nUID:u\r\n{lines}\r\nEND:VEVENT\r\n"
+            ));
+            occurrences(&event, at("20260301T000000"), at("20260601T000000")).len()
+        };
+        for (lines, wanted) in [
+            (
+                "DTSTART;VALUE=DATE:20260325\r\nRRULE:FREQ=WEEKLY;UNTIL=20260408",
+                3,
+            ),
+            (
+                "DTSTART;TZID=Europe/Copenhagen:20260325T090000\r\nRRULE:FREQ=WEEKLY;UNTIL=20260408",
+                3,
+            ),
+            (
+                "DTSTART;TZID=Europe/Copenhagen:20260325T090000\r\nRRULE:FREQ=WEEKLY;UNTIL=20260408T085959",
+                2,
+            ),
+            (
+                "DTSTART;TZID=Europe/Copenhagen:20260325T090000\r\nRRULE:FREQ=WEEKLY;UNTIL=20260408T070000Z",
+                3,
+            ),
+            ("DTSTART:20260325T090000Z\r\nRRULE:FREQ=WEEKLY;UNTIL=x", 1),
+        ] {
+            assert_eq!(count(lines), wanted, "{lines}");
+        }
     }
 
     #[test]
