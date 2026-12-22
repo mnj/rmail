@@ -331,6 +331,14 @@ fn prepare_put(
         return Ok((unchanged(ScheduleTag::None), Vec::new()));
     }
     let mut changed = itip::strip_force_send(&mut calendar);
+    // Clients raise SEQUENCE when only a reminder changed, too.
+    if let Some(before) = &before
+        && own
+            .iter()
+            .any(|address| itip::role(&calendar, address) == Role::Organizer)
+    {
+        changed |= itip::keep_sequence(before, &mut calendar);
+    }
     // A copy stored without the guests takes nothing from one that still has
     // them.
     let after = match &other {
@@ -1584,5 +1592,44 @@ mod tests {
         ));
         assert!(!cancelled(&app));
         assert_eq!(heard(&app).1, 1);
+    }
+
+    #[test]
+    fn a_client_that_raises_the_sequence_for_an_alarm_tells_nobody() {
+        let td = tempfile::tempdir().unwrap();
+        let app = state(&td);
+        let conn = open(&app, USER);
+        let calendar = store::default_calendar(&conn).unwrap();
+        let put = |summary: &str, extra: &str| {
+            let data = meeting(&[(GUEST, "NEEDS-ACTION")], summary, extra);
+            write(
+                &app,
+                &account(USER),
+                &conn,
+                &calendar,
+                "meet.ics",
+                Notify::Send,
+                &mut |_| Ok(data.clone()),
+            )
+            .unwrap()
+            .unwrap();
+            store::object(&conn, &calendar, "meet.ics")
+                .unwrap()
+                .unwrap()
+                .data
+        };
+        put("Review", "SEQUENCE:1\r\n");
+        assert_eq!(heard(&app).1, 1);
+        let alarm =
+            "SEQUENCE:2\r\nBEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT10M\r\nEND:VALARM\r\n";
+        let stored = put("Review", alarm);
+        assert!(
+            stored.contains("VALARM") && stored.contains("SEQUENCE:1"),
+            "an answer to the first version still counts: {stored}"
+        );
+        assert_eq!(heard(&app).1, 1);
+        let stored = put("Review again", "SEQUENCE:2\r\n");
+        assert!(stored.contains("SEQUENCE:2"));
+        assert_eq!(heard(&app).1, 2);
     }
 }

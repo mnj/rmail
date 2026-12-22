@@ -359,7 +359,7 @@ impl Repeat {
 
     /// The repeat a device sent, or `None` when it makes no sense or
     /// follows a calendar without Gregorian months.
-    fn read(rule: &Element, start: &Start) -> Option<Repeat> {
+    fn read(rule: &Element, start: &Start, device: &DeviceDays) -> Option<Repeat> {
         let number = |tag: &str, range: std::ops::RangeInclusive<u32>| match rule.value(tag) {
             None => Some(None),
             Some(value) if value.trim().is_empty() => Some(None),
@@ -414,15 +414,13 @@ impl Repeat {
             let until = parse_time(&until)?;
             let time = DateTime::from_timestamp(until, 0)?.naive_utc();
             // Phones let their user pick a last day. Android writes that day
-            // as a midnight in UTC, others as a time on it.
+            // as a midnight in UTC, others as a time on it in their zone.
             let same_time = DateTime::from_timestamp(until, 0)?
                 .with_timezone(&start.tz)
                 .time()
                 == start.local.time();
             End::Until(if start.all_day {
-                nearest_midnight(until)
-                    .and_then(|at| DateTime::from_timestamp(at, 0))?
-                    .date_naive()
+                device.date(until)?
             } else if time.time() == NaiveTime::MIN && !same_time {
                 time.date()
             } else {
@@ -525,6 +523,53 @@ fn ordinal_day(day: &str) -> Option<(i32, u32)> {
 /// The nearest UTC midnight.
 fn nearest_midnight(at: i64) -> Option<i64> {
     Some(at.checked_add(DAY / 2)?.div_euclid(DAY) * DAY)
+}
+
+/// What a device means by the times of all-day events, which are on the
+/// clock of its zone.
+struct DeviceDays {
+    offsets: Vec<i64>,
+    rules: Option<Rules>,
+}
+
+impl DeviceDays {
+    /// From the time zone an event was sent with.
+    fn of(blob: &str) -> DeviceDays {
+        DeviceDays {
+            offsets: zone::offsets(blob),
+            rules: Rules::from_blob(blob),
+        }
+    }
+
+    /// The date (as a UTC midnight) of `at`, one of the device's midnights
+    /// in standard or daylight time.
+    fn exact(&self, at: i64) -> Option<i64> {
+        self.offsets
+            .iter()
+            .filter_map(|offset| at.checked_add(*offset))
+            .find(|local| local.rem_euclid(DAY) == 0)
+    }
+
+    /// The date an event starts or ends on, else the nearest one.
+    fn midnight(&self, at: i64) -> Option<i64> {
+        self.exact(at).or_else(|| nearest_midnight(at))
+    }
+
+    /// The date `at` is on, at whatever time of that day: a midnight in UTC,
+    /// as the server and some devices write dates, or a time in the
+    /// device's zone.
+    fn date(&self, at: i64) -> Option<NaiveDate> {
+        let day = if at.rem_euclid(DAY) == 0 {
+            at
+        } else if let Some(day) = self.exact(at) {
+            day
+        } else if let Some(rules) = &self.rules {
+            at.checked_add(i64::from(rules.offset(at)))?
+        } else {
+            nearest_midnight(at)?
+        };
+        Some(DateTime::from_timestamp(day, 0)?.date_naive())
+    }
 }
 
 /// The start of the last of `count` occurrences, when they can be counted.
@@ -1042,21 +1087,11 @@ fn incoming(data: &Element, previous: Option<&Component>, organizer: &str) -> Op
         None => start.checked_add(3600)?,
     };
     let all_day = data.value("Calendar:AllDayEvent").as_deref() == Some("1");
-    // All-day times are the device's local midnights in UTC: the date is
-    // taken in its zone (standard or daylight time, whichever makes a
-    // midnight), else from the nearest UTC midnight.
     let blob = data.value("Calendar:TimeZone").unwrap_or_default();
-    let offsets = zone::offsets(&blob);
-    let midnight = |at: i64| -> Option<i64> {
-        offsets
-            .iter()
-            .filter_map(|offset| at.checked_add(*offset))
-            .find(|local| local.rem_euclid(DAY) == 0)
-            .or_else(|| nearest_midnight(at))
-    };
+    let device = DeviceDays::of(&blob);
     let (start, end) = if all_day {
-        let start = midnight(start)?;
-        (start, midnight(end)?.max(start.checked_add(DAY)?))
+        let start = device.midnight(start)?;
+        (start, device.midnight(end)?.max(start.checked_add(DAY)?))
     } else {
         (start, end)
     };
@@ -1070,7 +1105,7 @@ fn incoming(data: &Element, previous: Option<&Component>, organizer: &str) -> Op
     let rule = data.child("Calendar:Recurrence");
     let kept = match (rule, &sent, &old_start) {
         (Some(rule), Some(sent), Some(start)) => {
-            Repeat::read(rule, start).is_some_and(|new| new.same(sent))
+            Repeat::read(rule, start, &device).is_some_and(|new| new.same(sent))
         }
         (None, None, _) => old_master.is_some(),
         _ => false,
@@ -1087,7 +1122,7 @@ fn incoming(data: &Element, previous: Option<&Component>, organizer: &str) -> Op
     let start = Start::new(start, tz, all_day)?;
     let repeat = match rule {
         _ if kept => None,
-        Some(rule) => Some(Some(Repeat::read(rule, &start)?)),
+        Some(rule) => Some(Some(Repeat::read(rule, &start, &device)?)),
         None => Some(None),
     };
     let mut occurrences = Vec::new();
@@ -1129,12 +1164,16 @@ fn incoming(data: &Element, previous: Option<&Component>, organizer: &str) -> Op
             attendees: attendees(exception),
         };
         if all_day {
-            one.at = midnight(one.at)?;
+            one.at = device.midnight(one.at)?;
         }
         let days = own_all_day.unwrap_or(all_day);
         if days {
-            one.start = one.start.map_or(Some(None), |at| midnight(at).map(Some))?;
-            one.end = one.end.map_or(Some(None), |at| midnight(at).map(Some))?;
+            one.start = one
+                .start
+                .map_or(Some(None), |at| device.midnight(at).map(Some))?;
+            one.end = one
+                .end
+                .map_or(Some(None), |at| device.midnight(at).map(Some))?;
             if let (Some(start), Some(end)) = (one.start, one.end) {
                 one.end = Some(end.max(start.checked_add(DAY)?));
             }
@@ -1243,17 +1282,37 @@ fn edit(incoming: &Incoming, old: Option<&Component>, calendar: &mut Component) 
     if master.property("RRULE").is_none() && master.property("RDATE").is_none() {
         return;
     }
-    if let Some((old_master, was)) = old_master.zip(was) {
-        follow_series(
+    let placed = match old_master.zip(was) {
+        Some((old_master, was)) => follow_series(
             calendar,
             (old_master, &was),
             (&master, &start),
             incoming.repeat.is_some(),
-        );
-    }
+        ),
+        None => BTreeMap::new(),
+    };
     let real = Real::new(&master, incoming.occurrences.iter().map(|one| one.at));
+    let organizer = master
+        .property("ORGANIZER")
+        .and_then(|organizer| itip::address(&organizer.value))
+        .unwrap_or_default();
     for one in &incoming.occurrences {
-        edit_occurrence(calendar, one, &start, &real);
+        // Devices send an occurrence's guests along unchanged, also when the
+        // user changed those of the series.
+        let at = placed.get(&one.at).copied().unwrap_or(one.at);
+        let same_guests = old
+            .as_ref()
+            .and_then(|old| occurrence_at(old, at).or(old_master))
+            .zip(one.attendees.as_ref())
+            .is_some_and(|(known, wanted)| {
+                let wanted: BTreeSet<String> = wanted
+                    .iter()
+                    .map(|address| address.to_ascii_lowercase())
+                    .filter(|address| !address.eq_ignore_ascii_case(&organizer))
+                    .collect();
+                events::guests_of(known, &organizer) == wanted
+            });
+        edit_occurrence(calendar, one, &start, &real, same_guests);
     }
 }
 
@@ -1290,13 +1349,17 @@ fn move_until(master: &mut Component, was: &Start, start: &Start) {
 
 /// Bring the exceptions of a series along with a change to the series:
 /// they move when only its time of day changed, those of occurrences it no
-/// longer has go, and texts they shared with the series follow it.
+/// longer has go, and texts and times they shared with the series follow
+/// it. Returns where each changed occurrence was, by where it is now.
 fn follow_series(
     calendar: &mut Component,
     (old, was): (&Component, &Start),
     (new, start): (&Component, &Start),
     new_rule: bool,
-) {
+) -> BTreeMap<i64, i64> {
+    let length = |series: &Component| span(series).map_or(0, |(from, to, _)| to - from);
+    let (old_length, new_length) = (length(old), length(new));
+    let mut placed = BTreeMap::new();
     let texts: Vec<(&str, String, Option<Property>)> = ["SUMMARY", "LOCATION", "DESCRIPTION"]
         .into_iter()
         .map(|name| {
@@ -1308,7 +1371,7 @@ fn follow_series(
         })
         .filter(|(name, before, _)| *before != events::text_of(new, name))
         .collect();
-    let moved = was != start;
+    let moved = was != start || old_length != new_length;
     let same_day = was.local.date() == start.local.date() && !was.all_day && !start.all_day;
     // An occurrence's day is kept, and its time follows the series.
     let place = |at: i64| -> i64 {
@@ -1340,17 +1403,26 @@ fn follow_series(
             }
         }
         calendar.components.retain_mut(|component| {
-            let Some(at) = component.property("RECURRENCE-ID").and_then(recur::instant) else {
+            let Some(before) = component.property("RECURRENCE-ID").and_then(recur::instant) else {
                 return true;
             };
-            let at = place(at);
+            let at = place(before);
             if !real.has(at) {
                 return false;
+            }
+            let kept = component.clone();
+            placed.insert(at, before);
+            // One that was only renamed, say, is still when the series is.
+            if span(component) == Some((before, before + old_length, was.all_day)) {
+                set_times(component, at, at + new_length, start.all_day, start.tz);
             }
             component.properties.retain(|p| p.name != "RECURRENCE-ID");
             component
                 .properties
                 .push(date_property("RECURRENCE-ID", at, start));
+            if *component != kept {
+                events::stamp(component, new);
+            }
             true
         });
     }
@@ -1358,13 +1430,18 @@ fn follow_series(
         if component.property("RECURRENCE-ID").is_none() {
             continue;
         }
+        let kept = component.clone();
         for (name, before, now) in &texts {
             if events::text_of(component, name) == *before {
                 component.properties.retain(|p| p.name != *name);
                 component.properties.extend(now.clone());
             }
         }
+        if *component != kept {
+            events::stamp(component, new);
+        }
     }
+    placed
 }
 
 /// Which starts are occurrences of a series.
@@ -1402,9 +1479,23 @@ fn date_property(name: &str, at: i64, start: &Start) -> Property {
     events::time_property(name, at, start.all_day, start.tz.name())
 }
 
+fn occurrence_at(calendar: &Component, at: i64) -> Option<&Component> {
+    calendar
+        .components
+        .iter()
+        .find(|c| c.property("RECURRENCE-ID").and_then(recur::instant) == Some(at))
+}
+
 /// Write a device's version of one occurrence. One the series does not
-/// have is passed over, or it would show as an event of its own.
-fn edit_occurrence(calendar: &mut Component, one: &Occurrence, start: &Start, real: &Real) {
+/// have is passed over, or it would show as an event of its own. With
+/// `same_guests` its guests are those of the stored version.
+fn edit_occurrence(
+    calendar: &mut Component,
+    one: &Occurrence,
+    start: &Start,
+    real: &Real,
+    same_guests: bool,
+) {
     let Some(master) = events::master(calendar).cloned() else {
         return;
     };
@@ -1480,6 +1571,7 @@ fn edit_occurrence(calendar: &mut Component, one: &Occurrence, start: &Start, re
         set_sensitivity(&mut event, wanted);
     }
     if let Some(wanted) = &one.attendees
+        && !same_guests
         && let Some(organizer) = event
             .property("ORGANIZER")
             .and_then(|organizer| itip::address(&organizer.value))
@@ -1489,11 +1581,7 @@ fn edit_occurrence(calendar: &mut Component, one: &Occurrence, start: &Start, re
     if before.as_ref() == Some(&event) {
         return;
     }
-    for name in ["SEQUENCE", "DTSTAMP"] {
-        if let Some(property) = master.property(name) {
-            event.set_property(name, &property.value);
-        }
-    }
+    events::stamp(&mut event, &master);
     match index {
         Some(index) => calendar.components[index] = event,
         None => calendar.components.push(event),
@@ -1569,9 +1657,10 @@ fn differs(data: &Element, stored: &Element) -> bool {
     let start =
         time(stored, "Calendar:StartTime").and_then(|at| Start::new(at, Tz::UTC, all_day == "1"));
     let repeat = |from: &Element| {
+        let device = DeviceDays::of(&text(from, "Calendar:TimeZone"));
         from.child("Calendar:Recurrence")
             .zip(start.as_ref())
-            .and_then(|(rule, start)| Repeat::read(rule, start))
+            .and_then(|(rule, start)| Repeat::read(rule, start, &device))
     };
     match (repeat(data), repeat(stored)) {
         (None, None) => {}
@@ -2388,6 +2477,208 @@ mod tests {
         assert_eq!(
             found.iter().map(|o| compact(o.start)).collect::<Vec<_>>(),
             ["20260705T220500Z", "20260719T220500Z"]
+        );
+    }
+
+    #[test]
+    fn an_all_day_series_ends_on_the_phones_date() {
+        for tz in [
+            Tz::Europe__Copenhagen,
+            Tz::Pacific__Auckland,
+            Tz::Pacific__Kiritimati,
+            Tz::Asia__Kolkata,
+            Tz::America__Los_Angeles,
+            Tz::Pacific__Honolulu,
+            Tz::UTC,
+        ] {
+            for last in ["20260110", "20260710"] {
+                let day = NaiveDate::parse_from_str(last, "%Y%m%d").unwrap();
+                let midnight = |day: NaiveDate| instant(tz, day.and_time(NaiveTime::MIN));
+                let first = midnight(NaiveDate::from_ymd_opt(2026, 1, 2).unwrap());
+                let phone = |until: i64| {
+                    Element::new("AirSync:ApplicationData")
+                        .with(Element::text(
+                            "Calendar:TimeZone",
+                            Rules::of(tz, first, 2026).blob(),
+                        ))
+                        .with(Element::text("Calendar:AllDayEvent", "1"))
+                        .with(Element::text("Calendar:StartTime", compact(first)))
+                        .with(Element::text("Calendar:EndTime", compact(first + DAY)))
+                        .with(Element::text("Calendar:Subject", "Bins"))
+                        .with(
+                            Element::new("Calendar:Recurrence")
+                                .with(Element::text("Calendar:Type", "0"))
+                                .with(Element::text("Calendar:Interval", "1"))
+                                .with(Element::text("Calendar:Until", compact(until))),
+                        )
+                };
+                let rule = format!("FREQ=DAILY;UNTIL={last}");
+                let utc = day.and_time(NaiveTime::MIN).and_utc().timestamp();
+                let next = midnight(day.succ_opt().unwrap());
+                for until in [utc, midnight(day), midnight(day) + 3600, next - 1] {
+                    // The same time again and again, as phones send it.
+                    let mut data = None;
+                    for _ in 0..3 {
+                        let now = stored(data.as_deref(), &phone(until)).unwrap();
+                        assert_eq!(rule_of(&now), rule, "{tz} {}", compact(until));
+                        data = Some(now.to_text());
+                    }
+                }
+            }
+        }
+        // Without a zone the nearest midnight has to do.
+        let nowhere = DeviceDays::of("");
+        assert_eq!(
+            nowhere.date(at("20260709T220000Z")),
+            NaiveDate::from_ymd_opt(2026, 7, 10)
+        );
+        assert_eq!(nowhere.date(i64::MAX), None);
+        let west = DeviceDays::of(&Rules::of(Tz::Pacific__Honolulu, 0, 2026).blob());
+        assert_eq!(west.date(i64::MIN + 1), None);
+    }
+
+    /// A weekly meeting with Bob and Carol, one occurrence of it moved.
+    fn meeting() -> String {
+        let people = "ORGANIZER:mailto:user@example.test\r\nATTENDEE;PARTSTAT=ACCEPTED:mailto:user@example.test\r\n\
+             ATTENDEE;PARTSTAT=ACCEPTED:mailto:bob@remote.test\r\nATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:carol@remote.test";
+        event(&[
+            TUESDAY,
+            TUESDAY_END,
+            "SUMMARY:Stand-up",
+            "RRULE:FREQ=WEEKLY",
+            people,
+        ])
+        .replace(
+            "END:VCALENDAR",
+            &format!(
+                "BEGIN:VEVENT\r\nUID:e\r\nRECURRENCE-ID;TZID=Europe/Copenhagen:20260203T090000\r\n\
+                 DTSTART;TZID=Europe/Copenhagen:20260203T140000\r\nDTEND;TZID=Europe/Copenhagen:20260203T150000\r\n\
+                 SUMMARY:Stand-up\r\n{}\r\nATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:guest@remote.test\r\nEND:VEVENT\r\nEND:VCALENDAR",
+                people.replace("NEEDS-ACTION", "TENTATIVE")
+            ),
+        )
+    }
+
+    fn guests(addresses: &[&str]) -> Element {
+        addresses
+            .iter()
+            .fold(Element::new("Calendar:Attendees"), |list, address| {
+                list.with(
+                    Element::new("Calendar:Attendee")
+                        .with(Element::text("Calendar:Email", *address))
+                        .with(Element::text("Calendar:Name", *address)),
+                )
+            })
+    }
+
+    #[test]
+    fn a_change_of_guests_reaches_the_moved_occurrences() {
+        let text = meeting();
+        let out = sent(&text);
+        let echoed = out.child("Calendar:Exceptions").unwrap().children[0].clone();
+        assert!(echoed.child("Calendar:Attendees").is_some());
+        let changed = with(
+            &out,
+            "Calendar:Attendees",
+            Some(guests(&["carol@remote.test", "dora@remote.test"])),
+        );
+        // Whether or not the phone sends its occurrences along.
+        for data in [with(&changed, "Calendar:Exceptions", None), changed.clone()] {
+            let now = stored(Some(&text), &data).unwrap();
+            let listed = |index: usize| events::guests_of(&now.components[index], ME);
+            let set = |all: &[&str]| all.iter().map(|a| a.to_string()).collect::<BTreeSet<_>>();
+            assert_eq!(listed(0), set(&["carol@remote.test", "dora@remote.test"]));
+            assert_eq!(
+                listed(1),
+                set(&["carol@remote.test", "dora@remote.test", "guest@remote.test"]),
+                "the one invited to this occurrence only stays"
+            );
+            assert!(now.to_text().contains("PARTSTAT=TENTATIVE:mailto:carol"));
+            let before = text::parse(&text).unwrap();
+            let messages = itip::organizer_messages(Some(&before), Some(&now), ME);
+            let to = |who: &str| {
+                messages
+                    .iter()
+                    .filter(|m| m.recipients.iter().any(|r| r == who))
+                    .collect::<Vec<_>>()
+            };
+            let bob = to("bob@remote.test");
+            assert_eq!(bob.len(), 1, "cancelled, and not invited again");
+            assert_eq!(bob[0].method, itip::Method::Cancel);
+            let dora = to("dora@remote.test");
+            assert_eq!(dora.len(), 1);
+            let invitation = dora[0].calendar.to_text();
+            assert!(
+                invitation.contains("DTSTART;TZID=Europe/Copenhagen:20260203T140000")
+                    && !invitation.contains("EXDATE"),
+                "{invitation}"
+            );
+        }
+        // Guests chosen for the one occurrence are kept as chosen.
+        let chosen = with(
+            &echoed,
+            "Calendar:Attendees",
+            Some(guests(&["bob@remote.test"])),
+        );
+        let now = stored(Some(&text), &with_exceptions(&changed, vec![chosen])).unwrap();
+        assert_eq!(
+            events::guests_of(&now.components[1], ME)
+                .into_iter()
+                .collect::<Vec<_>>(),
+            ["bob@remote.test"]
+        );
+        // The last guest gone, it is no meeting any more, nowhere.
+        let nobody = with(
+            &with(&out, "Calendar:Exceptions", None),
+            "Calendar:Attendees",
+            Some(guests(&[])),
+        );
+        let alone = text.replace(
+            "ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:guest@remote.test\r\n",
+            "",
+        );
+        let now = stored(Some(&alone), &nobody).unwrap().to_text();
+        assert!(
+            !now.contains("ATTENDEE") && !now.contains("ORGANIZER"),
+            "{now}"
+        );
+    }
+
+    #[test]
+    fn an_occurrence_that_was_only_renamed_moves_with_its_series() {
+        let text = event(&[TUESDAY, TUESDAY_END, "SUMMARY:Stand-up", "RRULE:FREQ=WEEKLY"]).replace(
+            "END:VCALENDAR",
+            "BEGIN:VEVENT\r\nUID:e\r\nRECURRENCE-ID;TZID=Europe/Copenhagen:20260203T090000\r\n\
+             DTSTART;TZID=Europe/Copenhagen:20260203T090000\r\nDURATION:PT1H\r\nSUMMARY:Review\r\nEND:VEVENT\r\nEND:VCALENDAR",
+        );
+        let out = with(&sent(&text), "Calendar:Exceptions", None);
+        let at = |start: &str, end: &str| {
+            let data = with(
+                &out,
+                "Calendar:StartTime",
+                Some(Element::text("Calendar:StartTime", start)),
+            );
+            let data = with(
+                &data,
+                "Calendar:EndTime",
+                Some(Element::text("Calendar:EndTime", end)),
+            );
+            stored(Some(&text), &data).unwrap().to_text()
+        };
+        // An hour later and half an hour longer; and only longer.
+        let now = at("20260113T090000Z", "20260113T103000Z");
+        for line in [
+            "RECURRENCE-ID;TZID=Europe/Copenhagen:20260203T100000",
+            "DTSTART;TZID=Europe/Copenhagen:20260203T100000",
+            "DTEND;TZID=Europe/Copenhagen:20260203T113000",
+            "SUMMARY:Review",
+        ] {
+            assert!(now.contains(line), "{line} in {now}");
+        }
+        let now = at("20260113T080000Z", "20260113T093000Z");
+        assert!(
+            now.contains("DTEND;TZID=Europe/Copenhagen:20260203T103000"),
+            "{now}"
         );
     }
 }

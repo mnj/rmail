@@ -16,6 +16,7 @@
 //!   not show.
 //! - Writes are conditional on the ETag the user saw.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use axum::body::Bytes;
@@ -355,6 +356,75 @@ pub(crate) fn set_attendees(
     }
 }
 
+/// Whom a series invites besides `organizer`.
+pub(crate) fn guests_of(master: &Component, organizer: &str) -> BTreeSet<String> {
+    master
+        .properties_named("ATTENDEE")
+        .filter_map(|attendee| itip::address(&attendee.value))
+        .filter(|address| !address.eq_ignore_ascii_case(organizer))
+        .collect()
+}
+
+/// Invite whom the series now invites to its changed occurrences too, and
+/// no longer those it dropped: an occurrence has a guest list of its own,
+/// from which they would be invited again. Someone invited to, or taken
+/// off, only that occurrence stays so.
+fn follow_guests(calendar: &mut Component, before: &BTreeSet<String>, organizer: &str) {
+    let Some(series) = master(calendar).cloned() else {
+        return;
+    };
+    let now = guests_of(&series, organizer);
+    if *before == now {
+        return;
+    }
+    let of = |line: &Property| itip::address(&line.value).unwrap_or_default();
+    for event in &mut calendar.components {
+        if event.property("RECURRENCE-ID").is_none() {
+            continue;
+        }
+        let kept = event.clone();
+        event.properties.retain(|p| {
+            p.name != "ATTENDEE" || {
+                let address = of(p);
+                now.contains(&address) || !before.contains(&address)
+            }
+        });
+        for line in series.properties_named("ATTENDEE") {
+            let address = of(line);
+            if now.contains(&address)
+                && !before.contains(&address)
+                && !event.properties_named("ATTENDEE").any(|p| of(p) == address)
+            {
+                event.properties.push(line.clone());
+            }
+        }
+        if guests_of(event, organizer).is_empty() && series.property("ORGANIZER").is_none() {
+            event
+                .properties
+                .retain(|p| p.name != "ATTENDEE" && p.name != "ORGANIZER");
+        } else if event.property("ORGANIZER").is_none() {
+            let own = series
+                .properties_named("ATTENDEE")
+                .filter(|line| of(line).eq_ignore_ascii_case(organizer));
+            event
+                .properties
+                .extend(series.property("ORGANIZER").into_iter().chain(own).cloned());
+        }
+        if *event != kept {
+            stamp(event, &series);
+        }
+    }
+}
+
+/// Give a changed occurrence the version of its series.
+pub(crate) fn stamp(event: &mut Component, series: &Component) {
+    for name in ["SEQUENCE", "DTSTAMP"] {
+        if let Some(property) = series.property(name) {
+            event.set_property(name, &property.value);
+        }
+    }
+}
+
 /// `existing` (a whole calendar object) with the master event's fields set
 /// from `fields`, or a new object. `organizer` is the calendar owner's
 /// address, set when there are attendees.
@@ -378,9 +448,18 @@ pub(crate) fn calendar_with(
     let Some(event) = master_mut(&mut calendar) else {
         return calendar;
     };
-    set_text(event, "SUMMARY", &fields.summary);
-    set_text(event, "LOCATION", &fields.location);
-    set_text(event, "DESCRIPTION", &fields.description);
+    for (name, value) in [
+        ("SUMMARY", &fields.summary),
+        ("LOCATION", &fields.location),
+        ("DESCRIPTION", &fields.description),
+    ] {
+        // One that stays keeps its line (and language), or it would look
+        // like a change to the guests.
+        if value.trim() != text_of(event, name).trim() {
+            set_text(event, name, value);
+        }
+    }
+    let guests = guests_of(event, organizer);
     let times_changed = previous.as_ref().is_none_or(|previous| {
         (previous.start, previous.end, previous.all_day)
             != (fields.start, fields.end, fields.all_day)
@@ -421,6 +500,7 @@ pub(crate) fn calendar_with(
         event.set_property("SEQUENCE", &(sequence + 1).to_string());
     }
     event.set_property("DTSTAMP", &recur::utc_text(chrono::Utc::now().timestamp()));
+    follow_guests(&mut calendar, &guests, organizer);
     calendar
 }
 
@@ -835,6 +915,9 @@ pub(crate) fn save_with(
             &resource_types,
         );
         edit(existing.as_ref(), &mut calendar);
+        if let Some(existing) = &existing {
+            itip::keep_sequence(existing, &mut calendar);
+        }
         Ok(calendar.to_text())
     };
     let written = schedule::write(

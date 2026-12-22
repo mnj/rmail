@@ -178,38 +178,122 @@ fn force_send(calendar: &Component, organizer: &str) -> BTreeSet<String> {
 /// Parameters only the server or the scheduling exchange set.
 const SCHEDULING_PARAMS: &[&str] = &["SCHEDULE-STATUS", "SCHEDULE-FORCE-SEND"];
 
-/// The event as the organizer's significant content: what attendees see,
-/// without alarms, time stamps, client-private properties or the attendee
-/// list (RFC 6638 3.2.8). Added attendees are invited on their own and
-/// removed ones get a cancellation, so the others are not told again.
-fn significant(calendar: &Component) -> Vec<Vec<String>> {
-    scheduled(calendar)
-        .map(|component| {
-            let mut lines = component
-                .properties
-                .iter()
-                .filter(|property| {
-                    !matches!(
-                        property.name.as_str(),
-                        "DTSTAMP" | "LAST-MODIFIED" | "CREATED" | "ATTENDEE"
-                    ) && !property.name.starts_with("X-")
-                })
-                .map(|property| {
-                    let mut property = property.clone();
-                    if property.name == "ORGANIZER" {
-                        property.value = address(&property.value).unwrap_or(property.value);
-                        for param in SCHEDULING_PARAMS {
-                            property.set_param(param, None);
-                        }
-                    }
-                    property.params.sort();
-                    format!("{}{:?}:{}", property.name, property.params, property.value)
-                })
-                .collect::<Vec<_>>();
-            lines.sort();
-            lines
+/// Whether attendees see the same event in both versions, apart from
+/// alarms, time stamps, client-private properties and the attendee list
+/// (RFC 6638 3.2.8). Added attendees are invited on their own and removed
+/// ones get a cancellation, so the others are not told again. Nor are they
+/// for a SEQUENCE alone, which some clients raise with every save, or for an
+/// override that says what the series does (one with an alarm of its own).
+fn same_for_attendees(one: &Component, other: &Component) -> bool {
+    let content = |calendar: &Component, other: &Component| {
+        let known = recurrence_ids(other);
+        let series = master(calendar);
+        scheduled(calendar)
+            .filter(|component| {
+                recurrence_key(component).is_none_or(|key| known.contains_key(&key))
+                    || !series.is_some_and(|series| repeats_series(component, series))
+            })
+            .map(|component| content_lines(component, &[]))
+            .collect::<Vec<_>>()
+    };
+    content(one, other) == content(other, one)
+}
+
+/// The properties of `component` that attendees see, in a fixed order and
+/// without those named in `except`.
+fn content_lines(component: &Component, except: &[&str]) -> Vec<String> {
+    let mut lines = component
+        .properties
+        .iter()
+        .filter(|property| {
+            !matches!(
+                property.name.as_str(),
+                "DTSTAMP" | "LAST-MODIFIED" | "CREATED" | "SEQUENCE" | "ATTENDEE"
+            ) && !property.name.starts_with("X-")
+                && !except.contains(&property.name.as_str())
         })
-        .collect()
+        .map(|property| {
+            let mut property = property.clone();
+            if property.name == "ORGANIZER" {
+                property.value = address(&property.value).unwrap_or(property.value);
+                for param in SCHEDULING_PARAMS {
+                    property.set_param(param, None);
+                }
+            }
+            property.params.sort();
+            format!("{}{:?}:{}", property.name, property.params, property.value)
+        })
+        .collect::<Vec<_>>();
+    lines.sort();
+    lines
+}
+
+/// Whether the override `component` leaves its occurrence, and who is
+/// invited to it, as `series` has it.
+fn repeats_series(component: &Component, series: &Component) -> bool {
+    /// What places a component in time, compared as instants.
+    const PLACE: &[&str] = &[
+        "DTSTART",
+        "DTEND",
+        "DURATION",
+        "RECURRENCE-ID",
+        "RRULE",
+        "RDATE",
+        "EXDATE",
+        "EXRULE",
+    ];
+    let times = |component: &Component| {
+        let start = component.property("DTSTART")?;
+        let at = super::recur::instant(start)?;
+        let length = match component.property("DURATION") {
+            Some(duration) => Some(super::text::parse_duration(&duration.value)?),
+            None => match component.property("DTEND") {
+                Some(end) => Some(super::recur::instant(end)? - at),
+                None => None,
+            },
+        };
+        Some((at, start.value.trim().len() == 8, length))
+    };
+    let invited = |component: &Component| {
+        component
+            .properties_named("ATTENDEE")
+            .filter_map(|attendee| address(&attendee.value))
+            .collect::<BTreeSet<_>>()
+    };
+    let Some(id) = component.property("RECURRENCE-ID") else {
+        return false;
+    };
+    let own = times(component);
+    own.is_some()
+        && own == times(&occurrence(series, id))
+        && invited(component) == invited(series)
+        && content_lines(component, PLACE) == content_lines(series, PLACE)
+}
+
+/// Take back a raised SEQUENCE when nothing attendees see has changed since
+/// `previous`; returns whether there was one. They are not told of such a
+/// change, so their answers to what they know would look outdated.
+pub fn keep_sequence(previous: &Component, current: &mut Component) -> bool {
+    if !same_for_attendees(previous, current) {
+        return false;
+    }
+    let mut changed = false;
+    for component in scheduled_mut(current) {
+        let key = recurrence_key(component);
+        let known = scheduled(previous)
+            .find(|known| recurrence_key(known) == key)
+            .or_else(|| master(previous))
+            .and_then(|known| known.property("SEQUENCE"));
+        if component.property("SEQUENCE").map(|s| s.value.trim()) == known.map(|s| s.value.trim()) {
+            continue;
+        }
+        changed = true;
+        match known {
+            Some(known) => component.set_property("SEQUENCE", &known.value),
+            None => component.properties.retain(|p| p.name != "SEQUENCE"),
+        }
+    }
+    changed
 }
 
 /// A copy of `calendar` to send: `METHOD` set, alarms and the server's
@@ -545,9 +629,7 @@ pub fn organizer_messages(
         // What they keep of the old version, against what they get now:
         // only a significant difference is sent again.
         let kept = attendee_view(previous, attendee, &removed);
-        if forced.contains(attendee)
-            || kept.is_none_or(|kept| significant(&kept) != significant(&new))
-        {
+        if forced.contains(attendee) || kept.is_none_or(|kept| !same_for_attendees(&kept, &new)) {
             outbox.request(&new, attendee);
         }
     }
@@ -1516,5 +1598,57 @@ mod tests {
         // A cancelled series has nothing to merge into.
         let cancelled = apply_cancel(&copy, &cancel_of(&copy));
         assert_eq!(events(&apply_request(Some(&cancelled), &update)), 1);
+    }
+
+    #[test]
+    fn a_raised_sequence_or_an_alarm_is_nothing_to_tell_guests() {
+        let guests = [("bob@example.test", "ACCEPTED")];
+        let rule = "RRULE:FREQ=WEEKLY\r\nSEQUENCE:2\r\n";
+        let before = event(&guests, "Plan", rule);
+        let mut after = before.clone();
+        let mut alone = after.components[0].clone();
+        for (component, sequence) in after.components.iter_mut().zip(["3"]) {
+            component.set_property("SEQUENCE", sequence);
+            component.components.clear();
+        }
+        // An occurrence with an alarm of its own, otherwise as the series.
+        alone.properties.retain(|p| {
+            !matches!(
+                p.name.as_str(),
+                "RRULE" | "DTSTART" | "DURATION" | "SEQUENCE"
+            )
+        });
+        for (name, value) in [
+            ("RECURRENCE-ID", "20261019T090000Z"),
+            ("DTSTART", "20261019T090000Z"),
+            ("DTEND", "20261019T100000Z"),
+            ("SEQUENCE", "3"),
+        ] {
+            alone.properties.push(Property::new(name, value));
+        }
+        after.components.push(alone);
+        assert!(organizer_messages(Some(&before), Some(&after), ORGANIZER).is_empty());
+        assert!(organizer_messages(Some(&after), Some(&before), ORGANIZER).is_empty());
+        // Their answers name the version they know.
+        let mut kept = after.clone();
+        assert!(keep_sequence(&before, &mut kept));
+        assert!(!keep_sequence(&before, &mut kept));
+        for component in &kept.components {
+            assert_eq!(component.property("SEQUENCE").unwrap().value, "2");
+        }
+
+        // An occurrence at another time, or a new title, is news.
+        let mut moved = after.clone();
+        moved.components[1].set_property("DTEND", "20261019T103000Z");
+        let mut renamed = after.clone();
+        renamed.components[0].set_property("SUMMARY", "Plans");
+        for mut news in [moved, renamed] {
+            assert_eq!(
+                organizer_messages(Some(&before), Some(&news), ORGANIZER).len(),
+                1
+            );
+            assert!(!keep_sequence(&before, &mut news));
+            assert_eq!(news.components[0].property("SEQUENCE").unwrap().value, "3");
+        }
     }
 }
