@@ -413,6 +413,16 @@ impl Session {
             return Err("554 5.6.0 Message has more than one From header field");
         }
         data = trace_headers::strip_forged(data, crate::server_hostname());
+        // RFC 6409 section 8. The message is signed when it is queued, so
+        // what is added here is covered.
+        if self.submitting() {
+            let mut added =
+                trace_headers::missing_origin_headers(&data, crate::server_hostname()).into_bytes();
+            if !added.is_empty() {
+                added.append(&mut data);
+                data = added;
+            }
+        }
         let mut traced = received_header(
             self.peer,
             self.helo_name.as_deref(),

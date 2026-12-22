@@ -24,6 +24,13 @@ fn unverified_notify(mut notify: DsnNotify) -> DsnNotify {
     notify
 }
 
+/// Every address of `domain` lives on this server. A domain with its own
+/// transport route is split: the server the route names has the rest.
+fn hosted_here(db_path: &str, domain: &str) -> Result<bool> {
+    Ok(db::is_local_domain(db_path, domain)?
+        && rmail_common::transport::get_route(std::path::Path::new(db_path), domain)?.is_none())
+}
+
 /// Outcome of resolving one RCPT address.
 enum Decision {
     Accept {
@@ -213,6 +220,7 @@ impl Session {
             Ok(None) => {}
         }
 
+        let relay_db = db_path.clone();
         let catchall = self
             .lookup(address, "catchall", {
                 let domain = domain.to_string();
@@ -238,13 +246,21 @@ impl Session {
             }
             // Not local: relay only for authenticated clients.
             Ok(None) if self.authenticated_user.is_some() => {
-                if room == 0 {
-                    Decision::Reject(TOO_MANY_RECIPIENTS)
-                } else {
-                    Decision::Accept {
+                let hosted = self
+                    .lookup(address, "domain", {
+                        let domain = domain.to_string();
+                        move || hosted_here(&relay_db, &domain)
+                    })
+                    .await;
+                match hosted {
+                    Err(()) => Decision::Reject(TEMPORARY_ERROR),
+                    // Relayed, it would only come back to be refused.
+                    Ok(true) => Decision::Reject(b"550 5.1.1 No such user\r\n"),
+                    Ok(false) if room == 0 => Decision::Reject(TOO_MANY_RECIPIENTS),
+                    Ok(false) => Decision::Accept {
                         targets: vec![address.to_string()],
                         forwarded: false,
-                    }
+                    },
                 }
             }
             Ok(None) => Decision::Reject(b"550 5.1.1 No such user\r\n"),

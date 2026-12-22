@@ -569,6 +569,63 @@ async fn sieve_sees_the_results_and_forwards_go_without_them() {
 // Submission.
 
 /// Queueing signs what it is given, so these are part of what is signed.
+#[tokio::test]
+async fn submission_adds_a_missing_date_and_message_id() {
+    let fixture = Fixture::submission();
+    let bare = "From: user@example.test\r\nSubject: hi\r\n\r\nbody\r\n";
+    let to = ["friend@them.test"];
+    assert_eq!(fixture.send("user@example.test", &to, bare).await, ACCEPTED);
+    let sent = fixture.queued_for("friend@them.test").remove(0);
+    let host = crate::server_hostname();
+    assert_eq!(sent.matches("\r\nDate: ").count(), 1, "{sent}");
+    assert_eq!(sent.matches("\r\nMessage-ID: <").count(), 1, "{sent}");
+    assert!(sent.contains(&format!("@{host}>\r\n")), "{sent}");
+    // A client that sets them keeps its own; mail from outside is left alone.
+    let complete = format!("Date: Mon, 1 Jan 2024 00:00:00 +0000\r\nMessage-ID: <1@own>\r\n{bare}");
+    let to = ["other@them.test"];
+    assert_eq!(
+        fixture.send("user@example.test", &to, complete).await,
+        ACCEPTED
+    );
+    let sent = fixture.queued_for("other@them.test").remove(0);
+    assert_eq!(sent.matches("\r\nMessage-ID: ").count(), 1);
+    assert!(sent.contains("\r\nMessage-ID: <1@own>\r\n"));
+    let fixture = Fixture::new();
+    fixture
+        .send("a@sender.test", &["user@example.test"], bare)
+        .await;
+    assert!(!fixture.inbox()[0].contains("Message-ID"));
+}
+
+#[tokio::test]
+async fn submission_refuses_unknown_users_of_hosted_domains() {
+    let fixture = Fixture::submission();
+    let rcpt = |to: &str| {
+        format!("{AUTH_USER}MAIL FROM:<user@example.test>\r\nRCPT TO:<{to}>\r\n").into_bytes()
+    };
+    let last = |replies: Vec<String>| replies[replies.len() - 2].trim_end().to_string();
+    let reply = last(fixture.run(rcpt("nobody@example.test")).await);
+    assert_eq!(reply, "550 5.1.1 No such user");
+    let reply = last(fixture.run(rcpt("anyone@them.test")).await);
+    assert_eq!(reply, "250 2.1.5 Recipient OK");
+
+    // A domain with its own route is split: another server has the rest.
+    rmail_common::transport::set_route(
+        &fixture.db_path,
+        "example.test",
+        rmail_common::transport::RouteAction::Relay {
+            host: "legacy.example.test".into(),
+            port: 25,
+            implicit_tls: false,
+            username: None,
+            password: None,
+        },
+    )
+    .unwrap();
+    let reply = last(fixture.run(rcpt("nobody@example.test")).await);
+    assert_eq!(reply, "250 2.1.5 Recipient OK");
+}
+
 // Size and form.
 
 #[tokio::test]

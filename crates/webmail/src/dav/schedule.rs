@@ -900,14 +900,23 @@ fn send_email(
         ..Default::default()
     };
     let built = rmail_common::compose::build(&outgoing, false, None)?;
-    tokio::runtime::Handle::current().block_on(crate::submit::submit_as(
+    // One attendee whose address is wrong does not keep the others from
+    // hearing about the event.
+    let refused = tokio::runtime::Handle::current().block_on(crate::submit::submit_to_accepted(
         submission,
         &app.mail_root,
         &account.address,
         sender,
         recipients,
         &built.bytes,
-    ))
+    ))?;
+    if !refused.is_empty() {
+        webmail_log!("warn", "scheduling_recipients_refused", {
+            "sender": sender,
+            "refused": refused
+        });
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
