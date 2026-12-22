@@ -3,20 +3,23 @@
 //! Mail, Android, Outlook) can sync without IMAP, when the admin turns it
 //! on (`activesync.enabled`).
 //!
-//! - Mail only for now: folder list, mail sync with read and flag state,
-//!   deletes and moves, whole messages and attachments on request, sending
-//!   (and replies and forwards), push (Ping), estimates and settings.
+//! - Mail: folder list, sync with read and flag state, deletes and moves,
+//!   whole messages and attachments on request, sending (and replies and
+//!   forwards), push (Ping), estimates and settings.
+//! - Contacts, calendars (`calendar`), tasks and notes, both ways.
 //! - Devices sign in as for JMAP and CalDAV (an app password with 2FA).
 //! - Provisioning answers with a policy that asks for nothing, and is not
 //!   enforced: rMail does not manage devices.
 //! - What each device was sent is kept per account (`state`), so changes
 //!   since its sync key can be worked out.
 
+mod calendar;
 mod commands;
 mod notes;
 mod pim;
 mod state;
 pub(crate) mod wbxml;
+mod zone;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -79,6 +82,8 @@ pub(crate) struct Params {
     pub command: String,
     pub device: String,
     pub device_type: String,
+    /// The protocol version, 141 for 14.1.
+    pub version: u8,
     pub extra: Vec<(String, String)>,
 }
 
@@ -191,6 +196,7 @@ pub(crate) fn params(query: &str) -> Option<Params> {
             command: BASE64_COMMANDS.get(command as usize)?.to_string(),
             device: String::from_utf8_lossy(&device).into_owned(),
             device_type: String::from_utf8_lossy(&device_type).into_owned(),
+            version: *bytes.first()?,
             extra,
         });
     }
@@ -212,6 +218,7 @@ pub(crate) fn params(query: &str) -> Option<Params> {
         command: command?,
         device: device?,
         device_type,
+        version: 140,
         extra,
     })
 }
@@ -253,11 +260,17 @@ async fn handle(
         Ok(user) => user,
         Err(response) => return *response,
     };
-    let Some(params) = params(uri.query().unwrap_or_default()) else {
+    let Some(mut params) = params(uri.query().unwrap_or_default()) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
     if !valid_device(&params.device) {
         return StatusCode::BAD_REQUEST.into_response();
+    }
+    if headers
+        .get("ms-asprotocolversion")
+        .is_some_and(|version| version.as_bytes() == b"14.1")
+    {
+        params.version = 141;
     }
     let limit = match params.command.as_str() {
         "SendMail" | "SmartReply" | "SmartForward" => message_body::max_body_bytes(),

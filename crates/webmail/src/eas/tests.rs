@@ -1423,3 +1423,257 @@ async fn a_waiting_ping_ends_when_the_sign_in_changes() {
     let ended = crate::api::tests::while_sign_in_changes(&state, waiting).await;
     assert_eq!(ended.status, 401);
 }
+
+/// An account whose administrator has turned ActiveSync on.
+fn phone(td: &tempfile::TempDir) -> std::sync::Arc<crate::api::AppState> {
+    let state = state(td);
+    imap_state::init_account(&state.mail_root, "example.test", "user").unwrap();
+    turn_on(&state);
+    state
+}
+
+fn turn_on(state: &crate::api::AppState) {
+    let mut settings = rmail_common::settings::open(&state.db_path).unwrap();
+    rmail_common::settings::write_raw(
+        &mut settings,
+        &[("activesync.enabled".to_string(), Some(json!(true)))]
+            .into_iter()
+            .collect(),
+    )
+    .unwrap();
+}
+
+/// The ids of the device's folders by type.
+async fn folder_ids(
+    state: &std::sync::Arc<crate::api::AppState>,
+) -> std::collections::HashMap<String, String> {
+    let folders = call(
+        state,
+        "FolderSync",
+        Some(
+            &Element::new("FolderHierarchy:FolderSync")
+                .with(Element::text("FolderHierarchy:SyncKey", "0")),
+        ),
+    )
+    .await;
+    folders
+        .child("FolderHierarchy:Changes")
+        .unwrap()
+        .children_named("FolderHierarchy:Add")
+        .map(|add| {
+            (
+                add.value("FolderHierarchy:Type").unwrap(),
+                add.value("FolderHierarchy:ServerId").unwrap(),
+            )
+        })
+        .collect()
+}
+
+/// Sync a folder with some commands; returns the answer and the next key.
+async fn exchange(
+    state: &std::sync::Arc<crate::api::AppState>,
+    folder: &str,
+    key: &str,
+    commands: Vec<Element>,
+) -> (Element, String) {
+    let commands = (!commands.is_empty()).then(|| {
+        let mut all = Element::new("AirSync:Commands");
+        all.children = commands;
+        all
+    });
+    let answer = call(
+        state,
+        "Sync",
+        Some(&sync_request(folder, key, commands, None)),
+    )
+    .await;
+    let answer = collection(&answer).clone();
+    assert_eq!(answer.value("AirSync:Status").as_deref(), Some("1"));
+    let key = answer.value("AirSync:SyncKey").unwrap();
+    (answer, key)
+}
+
+fn item(command: &str, id: (&str, &str), data: Element) -> Element {
+    Element::new(command)
+        .with(Element::text(id.0, id.1))
+        .with(data)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn recurring_events_sync_both_ways() {
+    use rmail_common::dav::store::{self, Kind};
+    let td = tempfile::tempdir().unwrap();
+    let state = phone(&td);
+    let conn = rmail_common::jmap::store::open(&state.mail_root, "example.test", "user").unwrap();
+    let default = store::collections(&conn, Kind::Calendar)
+        .unwrap()
+        .into_iter()
+        .find(|c| c.name == "default")
+        .unwrap();
+    let put = |name: &str, lines: &str| {
+        store::put(
+            &conn,
+            &default,
+            name,
+            &format!("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\n{lines}END:VEVENT\r\nEND:VCALENDAR\r\n"),
+            &|_| true,
+        )
+        .unwrap()
+        .unwrap();
+    };
+    let get = |name: &str| store::object(&conn, &default, name).unwrap().unwrap();
+    put(
+        "team.ics",
+        "UID:team\r\nDTSTART;TZID=Europe/Copenhagen:20260113T090000\r\nDTEND;TZID=Europe/Copenhagen:20260113T100000\r\nSUMMARY:Team\r\n\
+         RRULE:FREQ=MONTHLY;BYDAY=2TU\r\nEXDATE;TZID=Europe/Copenhagen:20260714T090000\r\n\
+         BEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT15M\r\nEND:VALARM\r\n",
+    );
+    put(
+        "theirs.ics",
+        "UID:theirs\r\nDTSTART:20260113T090000Z\r\nDTEND:20260113T100000Z\r\nSUMMARY:Theirs\r\n\
+         ORGANIZER:mailto:boss@remote.test\r\nATTENDEE;PARTSTAT=ACCEPTED:mailto:user@example.test\r\n",
+    );
+    let calendar = folder_ids(&state).await["8"].clone();
+    let (_, key) = exchange(&state, &calendar, "0", Vec::new()).await;
+    let (first, key) = exchange(&state, &calendar, &key, Vec::new()).await;
+    let sent = |id: &str| {
+        first
+            .child("AirSync:Commands")
+            .unwrap()
+            .children_named("AirSync:Add")
+            .find(|add| add.value("AirSync:ServerId").as_deref() == Some(id))
+            .and_then(|add| add.child("AirSync:ApplicationData"))
+            .unwrap()
+            .clone()
+    };
+    let team = sent("team.ics");
+    assert_eq!(team.value("Calendar:Reminder").as_deref(), Some("15"));
+    let rule = team.child("Calendar:Recurrence").unwrap();
+    assert_eq!(
+        ["Type", "WeekOfMonth", "DayOfWeek"]
+            .map(|tag| rule.value(&format!("Calendar:{tag}")).unwrap()),
+        ["3", "2", "4"],
+        "the second Tuesday, not the 13th"
+    );
+    assert!(
+        super::zone::offsets(&team.value("Calendar:TimeZone").unwrap()) == [3600, 7200],
+        "the zone's rules, not zeros"
+    );
+    let deleted = &team.child("Calendar:Exceptions").unwrap().children[0];
+    assert_eq!(
+        deleted.value("Calendar:ExceptionStartTime").as_deref(),
+        Some("20260714T070000Z")
+    );
+
+    // The phone renames the series, sets an alarm on the invitation (and
+    // tries to rename that too), and makes a repeat of its own.
+    let set = |data: &Element, tag: &str, value: &str| {
+        let mut data = data.clone();
+        data.children.retain(|c| !c.is(tag));
+        data.push(Element::text(tag, value));
+        data
+    };
+    let renamed = set(&team, "Calendar:Subject", "Whole team");
+    let theirs = set(
+        &set(&sent("theirs.ics"), "Calendar:Subject", "Mine"),
+        "Calendar:Reminder",
+        "30",
+    );
+    let fortnightly = Element::new("AirSync:ApplicationData")
+        .with(Element::text(
+            "Calendar:TimeZone",
+            team.value("Calendar:TimeZone").unwrap(),
+        ))
+        .with(Element::text("Calendar:StartTime", "20260302T070000Z"))
+        .with(Element::text("Calendar:EndTime", "20260302T080000Z"))
+        .with(Element::text("Calendar:Subject", "Gym"))
+        .with(
+            Element::new("Calendar:Recurrence")
+                .with(Element::text("Calendar:Type", "1"))
+                .with(Element::text("Calendar:Interval", "2"))
+                .with(Element::text("Calendar:DayOfWeek", "10"))
+                .with(Element::text("Calendar:Occurrences", "6")),
+        )
+        .with(
+            Element::new("Calendar:Exceptions").with(
+                Element::new("Calendar:Exception")
+                    .with(Element::text("Calendar:Deleted", "1"))
+                    .with(Element::text(
+                        "Calendar:ExceptionStartTime",
+                        "20260330T060000Z",
+                    )),
+            ),
+        );
+    let lunar = Element::new("AirSync:ApplicationData")
+        .with(Element::text("Calendar:StartTime", "20260302T070000Z"))
+        .with(Element::text("Calendar:EndTime", "20260302T080000Z"))
+        .with(
+            Element::new("Calendar:Recurrence")
+                .with(Element::text("Calendar:Type", "2"))
+                .with(Element::text("Calendar:CalendarType", "15")),
+        );
+    let (answer, key) = exchange(
+        &state,
+        &calendar,
+        &key,
+        vec![
+            item("AirSync:Change", ("AirSync:ServerId", "team.ics"), renamed),
+            item("AirSync:Change", ("AirSync:ServerId", "theirs.ics"), theirs),
+            item("AirSync:Add", ("AirSync:ClientId", "gym"), fortnightly),
+            item("AirSync:Add", ("AirSync:ClientId", "lunar"), lunar),
+        ],
+    )
+    .await;
+    let team = get("team.ics").data;
+    assert!(
+        team.contains("SUMMARY:Whole team")
+            && team.contains("RRULE:FREQ=MONTHLY;BYDAY=2TU\r\n")
+            && team.contains("EXDATE;TZID=Europe/Copenhagen:20260714T090000")
+            && team.contains("TRIGGER:-PT15M"),
+        "{team}"
+    );
+    let theirs = get("theirs.ics").data;
+    assert!(
+        theirs.contains("SUMMARY:Theirs") && theirs.contains("TRIGGER:-PT30M"),
+        "{theirs}"
+    );
+    // The meeting goes back as it is; the others are as the phone has them.
+    let back: Vec<_> = answer
+        .child("AirSync:Commands")
+        .map(|commands| commands.children.clone())
+        .unwrap_or_default();
+    assert_eq!(back.len(), 1, "{back:?}");
+    assert_eq!(
+        back[0].value("AirSync:ServerId").as_deref(),
+        Some("theirs.ics")
+    );
+    assert_eq!(
+        back[0]
+            .child("AirSync:ApplicationData")
+            .and_then(|data| data.value("Calendar:Subject"))
+            .as_deref(),
+        Some("Theirs")
+    );
+    let statuses: Vec<_> = answer
+        .child("AirSync:Responses")
+        .unwrap()
+        .children_named("AirSync:Add")
+        .map(|add| {
+            (
+                add.value("AirSync:Status").unwrap(),
+                add.value("AirSync:ServerId"),
+            )
+        })
+        .collect();
+    assert_eq!(statuses[0].0, "1");
+    assert_eq!(statuses[1], ("6".to_string(), None), "refused by itself");
+    let gym = get(statuses[0].1.as_deref().unwrap()).data;
+    assert!(
+        gym.contains("DTSTART;TZID=Europe/Berlin:20260302T080000")
+            && gym.contains("RRULE:FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,WE;COUNT=6")
+            && gym.contains("EXDATE;TZID=Europe/Berlin:20260330T080000"),
+        "{gym}"
+    );
+    let (quiet, _) = exchange(&state, &calendar, &key, Vec::new()).await;
+    assert!(quiet.child("AirSync:Commands").is_none(), "{quiet:?}");
+}

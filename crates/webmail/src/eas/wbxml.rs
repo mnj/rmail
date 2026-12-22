@@ -182,6 +182,9 @@ const PAGES: &[Page] = &[
             (0x34, "ResponseRequested"),
             (0x35, "AppointmentReplyTime"),
             (0x36, "ResponseType"),
+            (0x37, "CalendarType"),
+            (0x38, "IsLeapMonth"),
+            (0x39, "FirstDayOfWeek"),
         ],
     ),
     (

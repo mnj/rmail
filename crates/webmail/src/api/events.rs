@@ -183,7 +183,7 @@ pub(crate) fn master(calendar: &Component) -> Option<&Component> {
         .or_else(|| events().next())
 }
 
-fn master_mut(calendar: &mut Component) -> Option<&mut Component> {
+pub(crate) fn master_mut(calendar: &mut Component) -> Option<&mut Component> {
     let index = calendar
         .components
         .iter()
@@ -307,67 +307,15 @@ fn mailto(address: &str) -> String {
     format!("mailto:{address}")
 }
 
-/// `existing` (a whole calendar object) with the master event's fields set
-/// from `fields`, or a new object. `organizer` is the calendar owner's
-/// address, set when there are attendees.
-fn calendar_text(
-    existing: Option<&Component>,
-    fields: &EventFields,
-    uid: &str,
+/// Invite `attendees`: those kept keep their line (and answer), new ones
+/// are asked to reply; the organizer is the calendar's owner.
+pub(crate) fn set_attendees(
+    event: &mut Component,
+    attendees: &[String],
     organizer: &str,
     resources: &std::collections::HashMap<String, &'static str>,
-) -> String {
-    let mut calendar = existing.cloned().unwrap_or_else(|| {
-        let mut calendar = Component::new("VCALENDAR");
-        calendar.set_property("VERSION", "2.0");
-        calendar.set_property("PRODID", "-//rMail//webmail//EN");
-        let mut event = Component::new("VEVENT");
-        event.set_property("UID", uid);
-        calendar.components.push(event);
-        calendar
-    });
-    let previous = existing.and_then(|calendar| fields_of(calendar, Some(organizer)));
-    let Some(event) = master_mut(&mut calendar) else {
-        return calendar.to_text();
-    };
-    set_text(event, "SUMMARY", &fields.summary);
-    set_text(event, "LOCATION", &fields.location);
-    set_text(event, "DESCRIPTION", &fields.description);
-    let times_changed = previous.as_ref().is_none_or(|previous| {
-        (previous.start, previous.end, previous.all_day)
-            != (fields.start, fields.end, fields.all_day)
-            || (!fields.timezone.is_empty() && previous.timezone != fields.timezone)
-    });
-    if times_changed {
-        event
-            .properties
-            .retain(|p| !matches!(p.name.as_str(), "DTSTART" | "DTEND" | "DURATION"));
-        event.properties.push(time_property(
-            "DTSTART",
-            fields.start,
-            fields.all_day,
-            &fields.timezone,
-        ));
-        event.properties.push(time_property(
-            "DTEND",
-            fields.end,
-            fields.all_day,
-            &fields.timezone,
-        ));
-    }
-    if fields.repeat != "custom" {
-        event.properties.retain(|p| p.name != "RRULE");
-        if fields.repeat != "none" {
-            event.properties.push(Property::new(
-                "RRULE",
-                &format!("FREQ={}", fields.repeat.to_ascii_uppercase()),
-            ));
-        }
-    }
-    // Attendees: those kept keep their line (and answer); new ones are
-    // asked to reply; the organizer is the calendar's owner.
-    let wanted: Vec<String> = fields
-        .attendees
+) {
+    let wanted: Vec<String> = attendees
         .iter()
         .map(|address| address.trim().to_ascii_lowercase())
         .filter(|address| !address.is_empty() && !address.eq_ignore_ascii_case(organizer))
@@ -405,6 +353,66 @@ fn calendar_text(
         me.set_param("PARTSTAT", Some("ACCEPTED"));
         event.properties.push(me);
     }
+}
+
+/// `existing` (a whole calendar object) with the master event's fields set
+/// from `fields`, or a new object. `organizer` is the calendar owner's
+/// address, set when there are attendees.
+pub(crate) fn calendar_with(
+    existing: Option<&Component>,
+    fields: &EventFields,
+    uid: &str,
+    organizer: &str,
+    resources: &std::collections::HashMap<String, &'static str>,
+) -> Component {
+    let mut calendar = existing.cloned().unwrap_or_else(|| {
+        let mut calendar = Component::new("VCALENDAR");
+        calendar.set_property("VERSION", "2.0");
+        calendar.set_property("PRODID", "-//rMail//webmail//EN");
+        let mut event = Component::new("VEVENT");
+        event.set_property("UID", uid);
+        calendar.components.push(event);
+        calendar
+    });
+    let previous = existing.and_then(|calendar| fields_of(calendar, Some(organizer)));
+    let Some(event) = master_mut(&mut calendar) else {
+        return calendar;
+    };
+    set_text(event, "SUMMARY", &fields.summary);
+    set_text(event, "LOCATION", &fields.location);
+    set_text(event, "DESCRIPTION", &fields.description);
+    let times_changed = previous.as_ref().is_none_or(|previous| {
+        (previous.start, previous.end, previous.all_day)
+            != (fields.start, fields.end, fields.all_day)
+            || (!fields.timezone.is_empty() && previous.timezone != fields.timezone)
+    });
+    if times_changed {
+        event
+            .properties
+            .retain(|p| !matches!(p.name.as_str(), "DTSTART" | "DTEND" | "DURATION"));
+        event.properties.push(time_property(
+            "DTSTART",
+            fields.start,
+            fields.all_day,
+            &fields.timezone,
+        ));
+        event.properties.push(time_property(
+            "DTEND",
+            fields.end,
+            fields.all_day,
+            &fields.timezone,
+        ));
+    }
+    if fields.repeat != "custom" {
+        event.properties.retain(|p| p.name != "RRULE");
+        if fields.repeat != "none" {
+            event.properties.push(Property::new(
+                "RRULE",
+                &format!("FREQ={}", fields.repeat.to_ascii_uppercase()),
+            ));
+        }
+    }
+    set_attendees(event, &fields.attendees, organizer, resources);
     let sequence = event
         .property("SEQUENCE")
         .and_then(|s| s.value.trim().parse::<i64>().ok())
@@ -413,7 +421,7 @@ fn calendar_text(
         event.set_property("SEQUENCE", &(sequence + 1).to_string());
     }
     event.set_property("DTSTAMP", &recur::utc_text(chrono::Utc::now().timestamp()));
-    calendar.to_text()
+    calendar
 }
 
 /// Why `fields` cannot be saved, for the user.
@@ -745,6 +753,19 @@ pub(crate) fn save(
     name: Option<&str>,
     change: Change,
 ) -> anyhow::Result<Saved> {
+    save_with(state, session, calendar, name, change, &|_, _| {})
+}
+
+/// `save`, and `edit` what the fields do not cover in the same write: it
+/// is given the event as it was and the calendar with the fields set.
+pub(crate) fn save_with(
+    state: &std::sync::Arc<AppState>,
+    session: &Session,
+    calendar: &str,
+    name: Option<&str>,
+    change: Change,
+    edit: &dyn Fn(Option<&Component>, &mut Component),
+) -> anyhow::Result<Saved> {
     let Change {
         fields,
         etag,
@@ -806,13 +827,15 @@ pub(crate) fn save(
         }) {
             return Err(PutError::InvalidData("attendee".into()));
         }
-        Ok(calendar_text(
+        let mut calendar = calendar_with(
             existing.as_ref(),
             &fields,
             &uid,
             &place.owner.address,
             &resource_types,
-        ))
+        );
+        edit(existing.as_ref(), &mut calendar);
+        Ok(calendar.to_text())
     };
     let written = schedule::write(
         state,
@@ -833,7 +856,13 @@ pub(crate) fn save(
             StatusCode::FORBIDDEN,
             "You are invited to this event; answer it instead of editing it.",
         )),
-        Err(error) => anyhow::bail!("storing the event: {error:?}"),
+        // A UID in use elsewhere in the calendar, or not an event it takes.
+        Err(
+            PutError::UidConflict(_) | PutError::UnsupportedComponent | PutError::InvalidData(_),
+        ) => Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "This calendar cannot store the event.",
+        )),
     })
 }
 
@@ -1009,7 +1038,7 @@ mod tests {
 
     #[test]
     fn new_events_are_written_in_the_users_zone() {
-        let data = calendar_text(None, &fields(), "u-1", ME, &Default::default());
+        let data = calendar_with(None, &fields(), "u-1", ME, &Default::default()).to_text();
         let calendar = text::parse(&data).unwrap();
         let event = master(&calendar).unwrap();
         let start = event.property("DTSTART").unwrap();
@@ -1028,7 +1057,7 @@ mod tests {
             repeat: "none".into(),
             ..fields()
         };
-        let data = calendar_text(None, &all_day, "u-2", ME, &Default::default());
+        let data = calendar_with(None, &all_day, "u-2", ME, &Default::default()).to_text();
         assert!(data.contains("DTSTART;VALUE=DATE:20261020"));
         assert!(data.contains("DTEND;VALUE=DATE:20261021"));
         assert!(check(&all_day).is_ok());
@@ -1058,7 +1087,8 @@ mod tests {
         assert_eq!(edited.attendees, ["bob@example.test", "eve@example.test"]);
         edited.summary = "Standup (new room)".into();
         edited.attendees = vec!["bob@example.test".into(), "ann@example.test".into()];
-        let data = calendar_text(Some(&calendar), &edited, "ignored", ME, &Default::default());
+        let data =
+            calendar_with(Some(&calendar), &edited, "ignored", ME, &Default::default()).to_text();
         for kept in [
             "RRULE:FREQ=WEEKLY;INTERVAL=2;BYDAY=TU",
             "BEGIN:VALARM",
@@ -1075,7 +1105,8 @@ mod tests {
 
         edited.attendees.clear();
         edited.repeat = "none".into();
-        let data = calendar_text(Some(&calendar), &edited, "ignored", ME, &Default::default());
+        let data =
+            calendar_with(Some(&calendar), &edited, "ignored", ME, &Default::default()).to_text();
         assert!(
             !data.contains("ORGANIZER") && !data.contains("ATTENDEE") && !data.contains("RRULE")
         );

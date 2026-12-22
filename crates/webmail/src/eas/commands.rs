@@ -63,6 +63,8 @@ pub(super) struct Account {
     pub(super) state: Arc<AppState>,
     pub(super) user: User,
     pub(super) device: String,
+    /// The protocol version the request is in, 141 for 14.1.
+    pub(super) version: u8,
 }
 
 impl Account {
@@ -98,6 +100,7 @@ pub(super) async fn run(
         state,
         user,
         device: params.device.clone(),
+        version: params.version,
     };
     if let Err(error) = account
         .db()
@@ -1081,6 +1084,7 @@ async fn ping(account: Account, body: Bytes) -> Response {
             state: account.state.clone(),
             user: account.user.clone(),
             device: account.device.clone(),
+            version: account.version,
         };
         tokio::task::spawn_blocking(
             move || -> anyhow::Result<Result<(Vec<String>, u64), &'static str>> {
