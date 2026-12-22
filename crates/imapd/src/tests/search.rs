@@ -682,6 +682,47 @@ async fn within_younger_and_older_use_persisted_internal_dates() {
 }
 
 #[tokio::test]
+async fn searches_see_folded_and_encoded_headers_as_people_read_them() {
+    let mut session = super::sync::selected_session(1).await;
+    rmail_common::imap_state::append_message(
+        &session.mail_root,
+        "example.test",
+        "user",
+        "INBOX",
+        b"From: \"Doe, John\" <john@example.org>\r\n\
+Subject: the annual\r\n report =?utf-8?Q?bl=C3=A5b=C3=A6r?=\r\n =?utf-8?Q?gr=C3=B8d?=\r\n\
+Received: from one.test\r\nReceived: from two.test\r\n\r\nbody\r\n",
+        vec![],
+    )
+    .unwrap();
+    session.command("H0 NOOP", "H0 OK").await;
+    // Text searches are answered by a scan at first and by the index later.
+    for round in 0..2 {
+        for (criterion, matches) in [
+            ("SUBJECT \"annual report\"", true),
+            ("SUBJECT report", true),
+            ("SUBJECT \"bl\u{e5}b\u{e6}rgr\u{f8}d\"", true),
+            ("SUBJECT \"=?utf-8?Q?bl\"", true),
+            ("SUBJECT body", false),
+            ("FROM \"doe, john\"", true),
+            ("FROM \"doe, john <john@\"", true),
+            ("HEADER Received two.test", true),
+            ("HEADER Received \"\"", true),
+            ("HEADER X-Missing \"\"", false),
+            ("TEXT \"annual report\"", true),
+            ("TEXT \"bl\u{e5}b\u{e6}rgr\u{f8}d\"", true),
+            ("BODY \"annual report\"", false),
+        ] {
+            let command = format!("H1 UID SEARCH CHARSET UTF-8 {criterion}");
+            let lines = session.command(&command, "H1 ").await;
+            let expected = if matches { "* SEARCH 2" } else { "* SEARCH" };
+            assert_eq!(lines[0].trim_end(), expected, "{criterion}, round {round}");
+        }
+    }
+    session.finish().await;
+}
+
+#[tokio::test]
 async fn search_programs_nested_beyond_the_limit_are_refused() {
     let mut session = super::sync::selected_session(1).await;
     let nested = |count: usize| {

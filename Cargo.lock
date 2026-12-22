@@ -3366,6 +3366,7 @@ dependencies = [
  "instant-acme",
  "libc",
  "mail-auth",
+ "memchr",
  "moka",
  "once_cell",
  "password-hash 0.4.2",

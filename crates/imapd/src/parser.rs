@@ -1719,7 +1719,7 @@ fn message_internal_date(timestamp: i64) -> Option<chrono::NaiveDate> {
 }
 
 fn message_sent_date(data: &[u8]) -> Option<chrono::NaiveDate> {
-    let raw = crate::mailbox::header_value(data, "Date")?;
+    let raw = rmail_common::mime_section::header_value(data, "Date")?;
     chrono::DateTime::parse_from_rfc2822(&raw)
         .ok()
         .map(|dt| dt.date_naive())
@@ -1749,6 +1749,30 @@ pub(crate) struct SetBounds {
 /// Whether `set` holds `value`, with `*` standing for `star`.
 fn set_contains(set: &str, star: u64, value: u64) -> bool {
     SequenceSet::parse(set, star).is_some_and(|set| set.contains(value))
+}
+
+/// Whether a header field called `name` contains `needle` (RFC 3501 section
+/// 6.4.4). Any field of that name will do, as people read it or as written;
+/// quotes may be left out, since display names lose them on screen.
+fn header_contains(data: &[u8], name: &str, needle: &str) -> bool {
+    let needle = normalized_casefold(needle);
+    rmail_common::mime_section::header_fields(data)
+        .filter(|field| field.is(name))
+        .any(|field| {
+            let text = normalized_casefold(&field.text());
+            let raw = rmail_common::mime_section::unfold(field.value);
+            text.contains(&needle)
+                || text.replace(['\\', '"'], "").contains(&needle)
+                || normalized_casefold(&String::from_utf8_lossy(&raw)).contains(&needle)
+        })
+}
+
+/// Whether the message contains `needle`, or its header does once unfolded
+/// and decoded.
+fn text_contains(data: &[u8], needle: &str) -> bool {
+    contains_unicode_casefold(data, needle)
+        || normalized_casefold(&rmail_common::mime_section::decoded_header_lines(data))
+            .contains(&normalized_casefold(needle))
 }
 
 pub(crate) fn search_matches(
@@ -1842,16 +1866,14 @@ fn search_key_matches(
         SearchCriterion::ThreadMembers(members) => members
             .binary_search_by(|member| member.as_str().cmp(msg.email_id))
             .is_ok(),
-        SearchCriterion::Header(name, value) => crate::mailbox::header_value(msg.data, name)
-            .map(|header| normalized_casefold(&header).contains(&normalized_casefold(value)))
-            .unwrap_or(false),
+        SearchCriterion::Header(name, value) => header_contains(msg.data, name, value),
         SearchCriterion::Body(value) => match msg.fts.and_then(|f| f.get(false, value, msg.uid)) {
             Some(indexed) => indexed,
             None => contains_unicode_casefold(crate::mailbox::body_after_header(msg.data), value),
         },
         SearchCriterion::Text(value) => match msg.fts.and_then(|f| f.get(true, value, msg.uid)) {
             Some(indexed) => indexed,
-            None => contains_unicode_casefold(msg.data, value),
+            None => text_contains(msg.data, value),
         },
         SearchCriterion::Not(_) | SearchCriterion::Or(..) | SearchCriterion::And(_) => {
             unreachable!("combinations are handled by search_matches")
