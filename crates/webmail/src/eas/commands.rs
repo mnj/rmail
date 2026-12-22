@@ -496,30 +496,39 @@ fn email_data(
         "AirSyncBase:NativeBodyType",
         native.to_string(),
     ));
-    let attachments: Vec<&mime::Attachment> = parsed.attachments.iter().collect();
+    // Pictures in the HTML are listed with their Content-ID, and the device
+    // fetches the ones it shows (MS-ASAIRS 2.2.2.14).
+    let files = parsed.attachments.iter().map(|file| (file, None));
+    let images = parsed
+        .inline_images
+        .iter()
+        .map(|image| (&image.part, Some(image.cid.as_str())));
+    let attachments: Vec<(&mime::Attachment, Option<&str>)> = files.chain(images).collect();
     if !attachments.is_empty() {
         let mut list = Element::new("AirSyncBase:Attachments");
-        for attachment in attachments {
-            list.push(
-                Element::new("AirSyncBase:Attachment")
-                    .with(Element::text(
-                        "AirSyncBase:DisplayName",
-                        attachment.filename.clone(),
-                    ))
-                    .with(Element::text(
-                        "AirSyncBase:FileReference",
-                        format!("{collection}:{}:{}", message.uid, attachment.index),
-                    ))
-                    .with(Element::text("AirSyncBase:Method", "1"))
-                    .with(Element::text(
-                        "AirSyncBase:EstimatedDataSize",
-                        attachment.size.to_string(),
-                    ))
-                    .with(Element::text(
-                        "AirSyncBase:IsInline",
-                        if attachment.inline { "1" } else { "0" },
-                    )),
-            );
+        for (attachment, cid) in attachments {
+            let mut item = Element::new("AirSyncBase:Attachment")
+                .with(Element::text(
+                    "AirSyncBase:DisplayName",
+                    attachment.filename.clone(),
+                ))
+                .with(Element::text(
+                    "AirSyncBase:FileReference",
+                    format!("{collection}:{}:{}", message.uid, attachment.index),
+                ))
+                .with(Element::text("AirSyncBase:Method", "1"))
+                .with(Element::text(
+                    "AirSyncBase:EstimatedDataSize",
+                    attachment.size.to_string(),
+                ));
+            if let Some(cid) = cid {
+                item.push(Element::text("AirSyncBase:ContentId", cid));
+            }
+            item.push(Element::text(
+                "AirSyncBase:IsInline",
+                if attachment.inline { "1" } else { "0" },
+            ));
+            list.push(item);
         }
         data.push(list);
     }

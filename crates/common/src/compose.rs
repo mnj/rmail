@@ -511,7 +511,7 @@ mod tests {
 
         let parsed = parse_message(&built.bytes);
         assert!(parsed.text_body.starts_with("Hej Søren – se rapporten"));
-        let html = parsed.html_body.unwrap();
+        let html = crate::mime::display_html(&built.bytes, &parsed).unwrap();
         assert!(html.contains("<b>Søren</b>"));
         assert!(html.contains("<a href=\"https://example.test/r\">rapporten</a>"));
         assert!(

@@ -10,6 +10,11 @@ use serde::Serialize;
 /// Nested multipart levels followed; deeper parts are ignored.
 const MAX_DEPTH: usize = 12;
 
+/// The largest HTML [`display_html`] builds by putting inline images into
+/// it. One image may be referenced any number of times, so the size of the
+/// message does not bound the size of the result.
+pub const MAX_DISPLAY_HTML_BYTES: usize = 24 * 1024 * 1024;
+
 #[derive(Default)]
 pub struct ParsedMessage {
     pub from: String,
@@ -25,8 +30,12 @@ pub struct ParsedMessage {
     pub in_reply_to: String,
     pub references: String,
     pub text_body: String,
+    /// The HTML as sent: `cid:` references are not resolved. Lists, search
+    /// and the classifier parse many messages and need no pictures; what
+    /// shows one message uses [`display_html`].
     pub html_body: Option<String>,
-    pub inline_images: HashMap<String, String>,
+    /// Images the HTML refers to with `cid:`, not among `attachments`.
+    pub inline_images: Vec<InlineImage>,
     pub attachments: Vec<Attachment>,
 }
 
@@ -42,6 +51,15 @@ pub struct Attachment {
     pub size: usize,
     /// `Content-Disposition: inline` (shown in the body by some clients).
     pub inline: bool,
+}
+
+/// An image part with a `Content-ID`, for use inside the HTML.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InlineImage {
+    /// The `Content-ID` without its angle brackets.
+    pub cid: String,
+    /// Where it is and what it is, as for an attachment.
+    pub part: Attachment,
 }
 
 /// A non-multipart part: its headers and still-encoded body.
@@ -191,13 +209,16 @@ pub fn parse_message(bytes: &[u8]) -> ParsedMessage {
             && let Some(cid) = part.headers.get("content-id")
         {
             let cid = cid.trim().trim_matches(['<', '>']).to_string();
-            parsed.inline_images.insert(
+            parsed.inline_images.push(InlineImage {
                 cid,
-                format!(
-                    "data:{content_type};base64,{}",
-                    base64::engine::general_purpose::STANDARD.encode(part.decoded())
-                ),
-            );
+                part: Attachment {
+                    index,
+                    filename: filename.unwrap_or_else(|| default_filename(&content_type, index)),
+                    size: part.decoded().len(),
+                    content_type,
+                    inline: true,
+                },
+            });
         } else {
             let decoded_len = part.decoded().len();
             if decoded_len == 0 && filename.is_none() {
@@ -216,15 +237,102 @@ pub fn parse_message(bytes: &[u8]) -> ParsedMessage {
         .unwrap_or_else(|| html.as_deref().map(strip_html).unwrap_or_default())
         .trim()
         .to_string();
-    parsed.html_body = html.map(|html| apply_inline_images(html.trim(), &parsed.inline_images));
+    parsed.html_body = html.map(|html| html.trim().to_string());
     parsed
 }
 
-/// The decoded bytes of attachment `index` (see [`Attachment::index`]).
+/// The HTML of one message for showing it, with its inline images put in as
+/// `data:` URLs. `bytes` is the message `parsed` came from. Images that
+/// would take the result past [`MAX_DISPLAY_HTML_BYTES`] keep their `cid:`
+/// reference and show as missing.
+pub fn display_html(bytes: &[u8], parsed: &ParsedMessage) -> Option<String> {
+    display_html_within(bytes, parsed, MAX_DISPLAY_HTML_BYTES)
+}
+
+fn display_html_within(bytes: &[u8], parsed: &ParsedMessage, max: usize) -> Option<String> {
+    let html = parsed.html_body.as_deref()?;
+    if parsed.inline_images.is_empty() || !html.contains("cid:") {
+        return Some(html.to_string());
+    }
+    let (head, body) = split_head(bytes);
+    let mut parts = Vec::new();
+    collect_leaves(parse_headers(head), body, 0, &mut parts);
+    // Of parts sharing a Content-ID, the last one counts.
+    let by_cid: HashMap<&str, &Attachment> = parsed
+        .inline_images
+        .iter()
+        .map(|image| (image.cid.as_str(), &image.part))
+        .collect();
+    let mut data_urls: HashMap<usize, String> = HashMap::new();
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html;
+    while let Some(start) = rest.find("cid:") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 4..];
+        let (reference, length) = cid_reference(after);
+        let image = by_cid.get(reference).copied().or_else(|| {
+            let decoded = String::from_utf8(percent_decode(reference)).ok()?;
+            by_cid.get(decoded.as_str()).copied()
+        });
+        // What is left of the page is still to come, so it counts too.
+        let room = max.saturating_sub(out.len() + after.len());
+        let fits = |image: &&Attachment| {
+            image.size.div_ceil(3) * 4 + image.content_type.len() + 16 <= room
+        };
+        match image.filter(fits) {
+            Some(image) => {
+                let url = data_urls.entry(image.index).or_insert_with(|| {
+                    let data = parts.get(image.index).map(Leaf::decoded);
+                    format!(
+                        "data:{};base64,{}",
+                        safe_image_type(&image.content_type),
+                        base64::engine::general_purpose::STANDARD.encode(data.unwrap_or_default())
+                    )
+                });
+                out.push_str(url);
+            }
+            None => out.push_str(&rest[start..start + 4 + length]),
+        }
+        rest = &after[length..];
+    }
+    out.push_str(rest);
+    Some(out)
+}
+
+/// The Content-ID at the start of `text` (what follows `cid:`), and how many
+/// bytes it takes there, angle brackets included.
+fn cid_reference(text: &str) -> (&str, usize) {
+    let ends = |c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')');
+    if let Some(inner) = text.strip_prefix('<')
+        && let Some(end) = inner.find(ends)
+        && inner[end..].starts_with('>')
+    {
+        return (&inner[..end], end + 2);
+    }
+    let end = text.find(ends).unwrap_or(text.len());
+    (&text[..end], end)
+}
+
+/// `content_type` if it is made of media type characters only (RFC 6838),
+/// so it cannot end the attribute it is put in.
+fn safe_image_type(content_type: &str) -> &str {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "/!#$&-^_.+".contains(c);
+    if content_type.chars().all(plain) {
+        content_type
+    } else {
+        "image/png"
+    }
+}
+
+/// The decoded bytes of attachment or inline image `index` (see
+/// [`Attachment::index`]).
 pub fn attachment_data(bytes: &[u8], index: usize) -> Option<(Attachment, Vec<u8>)> {
-    parse_message(bytes)
+    let parsed = parse_message(bytes);
+    let images = parsed.inline_images.into_iter().map(|image| image.part);
+    parsed
         .attachments
         .into_iter()
+        .chain(images)
         .find(|attachment| attachment.index == index)
         .and_then(|attachment| {
             let (head, body) = split_head(bytes);
@@ -569,15 +677,6 @@ pub(crate) fn decode_transfer_bytes(input: &[u8], encoding: &str) -> Vec<u8> {
     } else {
         input.to_vec()
     }
-}
-
-fn apply_inline_images(html: &str, inline_images: &HashMap<String, String>) -> String {
-    let mut out = html.to_string();
-    for (cid, data_url) in inline_images {
-        out = out.replace(&format!("cid:{cid}"), data_url);
-        out = out.replace(&format!("cid:<{cid}>"), data_url);
-    }
-    out
 }
 
 fn decode_quoted_printable(input: &[u8]) -> Vec<u8> {
@@ -929,14 +1028,61 @@ mod tests {
     }
 
     #[test]
-    fn parse_message_rewrites_inline_cid_images() {
-        let parsed = parse_message(
-            b"From: a@example.test\r\nSubject: image\r\nContent-Type: multipart/related; boundary=\"rel\"\r\n\r\n--rel\r\nContent-Type: text/html; charset=UTF-8\r\n\r\n<p>Logo <img src=\"cid:logo@example.test\"></p>\r\n--rel\r\nContent-Type: image/png\r\nContent-Transfer-Encoding: base64\r\nContent-ID: <logo@example.test>\r\n\r\naGVsbG8=\r\n--rel--\r\n",
-        );
-
-        let html = parsed.html_body.unwrap();
+    fn inline_cid_images_are_put_in_for_display() {
+        let raw: &[u8] = b"From: a@example.test\r\nSubject: image\r\nContent-Type: multipart/related; boundary=\"rel\"\r\n\r\n--rel\r\nContent-Type: text/html; charset=UTF-8\r\n\r\n<p>Logo <img src=\"cid:logo@example.test\"></p>\r\n--rel\r\nContent-Type: image/png\r\nContent-Transfer-Encoding: base64\r\nContent-ID: <logo@example.test>\r\n\r\naGVsbG8=\r\n--rel--\r\n";
+        let parsed = parse_message(raw);
+        // Parsing alone leaves the reference; only showing the message
+        // puts the picture in.
+        let sent = parsed.html_body.as_deref().unwrap();
+        assert!(sent.contains("src=\"cid:logo@example.test\""), "{sent}");
+        let html = display_html(raw, &parsed).unwrap();
         assert!(html.contains("Logo"));
         assert!(html.contains("src=\"data:image/png;base64,aGVsbG8=\""));
+
+        let index = parsed.inline_images[0].part.index;
+        let (meta, data) = attachment_data(raw, index).unwrap();
+        assert_eq!(meta.content_type, "image/png");
+        assert_eq!(data, b"hello");
+    }
+
+    #[test]
+    fn inline_images_do_not_multiply_the_size_of_a_message() {
+        let image = base64::engine::general_purpose::STANDARD.encode(vec![0u8; 3_000]);
+        let raw = format!(
+            "From: a@example.test\r\nContent-Type: multipart/related; boundary=b\r\n\r\n--b\r\nContent-Type: text/html\r\n\r\n{}\r\n--b\r\nContent-Type: image/png\r\nContent-ID: <a>\r\nContent-Transfer-Encoding: base64\r\n\r\n{image}\r\n--b--\r\n",
+            "<img src=\"cid:a\">".repeat(200)
+        )
+        .into_bytes();
+        let parsed = parse_message(&raw);
+        assert!(parsed.html_body.as_deref().unwrap().len() < raw.len());
+
+        let limit = 50_000;
+        let html = display_html_within(&raw, &parsed, limit).unwrap();
+        assert!(html.len() <= limit, "{} bytes", html.len());
+        assert!(html.contains("data:image/png;base64,AAAA"));
+        assert!(html.ends_with("<img src=\"cid:a\">"), "past the limit");
+    }
+
+    #[test]
+    fn content_id_references_in_every_form() {
+        let raw = b"Content-Type: multipart/related; boundary=b\r\n\r\n--b\r\nContent-Type: text/html\r\n\r\n<img src=cid:a@x><img src='cid:<a@x>'><p style=\"background:url(cid:a%40x)\"><img src=\"cid:a@x.other\">\r\n--b\r\nContent-Type: image/png\r\nContent-ID: <a@x>\r\n\r\nabc\r\n--b--\r\n";
+        let html = display_html(raw, &parse_message(raw)).unwrap();
+        assert_eq!(html.matches("data:image/png;base64,YWJj").count(), 3);
+        assert!(html.contains("\"cid:a@x.other\""), "another part's id");
+    }
+
+    #[test]
+    fn html_blocks_are_removed_in_one_pass() {
+        assert_eq!(
+            remove_html_block("a<STYLE x>1</style>b<style>2</Style>c", "style"),
+            "abc"
+        );
+        assert_eq!(remove_html_block("a<style>never closed", "style"), "a");
+        // Going over the rest again for every block takes minutes here.
+        let many = "<style></style>".repeat(200_000);
+        let started = std::time::Instant::now();
+        assert_eq!(strip_html(&many), "");
+        assert!(started.elapsed() < std::time::Duration::from_secs(20));
     }
 
     fn mixed_message() -> Vec<u8> {

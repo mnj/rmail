@@ -24,7 +24,8 @@ use rmail_common::{
 use serde::{Deserialize, Serialize};
 
 use rmail_common::mime::{
-    Attachment, attachment_data, has_remote_content, parse_message, sanitize_email_html, snippet,
+    Attachment, attachment_data, display_html, has_remote_content, parse_message,
+    sanitize_email_html, snippet,
 };
 
 pub(crate) mod assist;
@@ -1606,6 +1607,7 @@ async fn message_detail(
         };
         let protection = rmail_common::mime::protection(&bytes);
         let parsed = parse_message(&bytes);
+        let html = display_html(&bytes, &parsed);
         let labels = labels_for(
             &organize::labels(&state.mail_root, &session.domain, &session.localpart),
             &message.flags,
@@ -1633,9 +1635,7 @@ async fn message_detail(
             booking,
             protection,
             has_remote_content: parsed.html_body.as_deref().is_some_and(has_remote_content),
-            html_body: parsed
-                .html_body
-                .map(|html| sanitize_email_html(&html, allow_remote)),
+            html_body: html.map(|html| sanitize_email_html(&html, allow_remote)),
         })
     })
     .await;
