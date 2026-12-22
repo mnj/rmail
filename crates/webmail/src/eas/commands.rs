@@ -12,6 +12,7 @@ use base64::Engine;
 use rmail_common::folder_sync::FolderToken;
 use rmail_common::imap_state::{self, Folder, Message};
 use rmail_common::mime;
+use rmail_common::two_factor;
 use rusqlite::Connection;
 
 use super::state::{self, Snapshot};
@@ -1094,7 +1095,23 @@ async fn ping(account: Account, body: Bytes) -> Response {
     let deadline = Instant::now() + Duration::from_secs(interval);
     let account = Arc::new(account);
     let unchanged = Arc::new(Mutex::new(UnchangedFolders::default()));
+    let access = |account: Arc<Account>| async move {
+        tokio::task::spawn_blocking(move || {
+            two_factor::access_stamp(&account.state.db_path, &account.user.address).ok()
+        })
+        .await
+        .ok()
+        .flatten()
+    };
+    let signed_in = access(account.clone()).await;
     loop {
+        // A changed password or a removed app password ends the wait; the
+        // device then has to sign in again.
+        if let Some(now) = access(account.clone()).await
+            && Some(now) != signed_in
+        {
+            return crate::jmap::unauthorized();
+        }
         let changed = {
             let (account, folders) = (account.clone(), folders.clone());
             let unchanged = unchanged.clone();

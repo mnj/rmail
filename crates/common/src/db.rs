@@ -485,34 +485,16 @@ pub fn add_mailbox<P: AsRef<Path>>(
     Ok(())
 }
 
-/// Remove a mailbox from the account database.
+/// Remove a mailbox and all the accounts database has for it. Use
+/// [`crate::accounts::remove`] to remove an account: it also puts away what
+/// is stored for it.
 pub fn remove_mailbox<P: AsRef<Path>>(path: P, address: &str) -> Result<()> {
     let address = crate::domain::canonicalize_mailbox_address(address)?;
-    let conn = Connection::open(path)?;
-    conn.execute("DELETE FROM mailboxes WHERE address = ?1", params![address])?;
-    conn.execute(
-        "DELETE FROM mailbox_acl WHERE owner = ?1 OR grantee = ?1",
-        params![address],
-    )?;
-    conn.execute(
-        "DELETE FROM dav_shares WHERE owner = ?1 OR grantee = ?1",
-        params![address],
-    )?;
-    conn.execute(
-        "DELETE FROM vacation_responses WHERE account = ?1",
-        params![address.to_ascii_lowercase()],
-    )?;
-    // A deleted room is no longer bookable.
-    crate::resources::ensure_schema(&conn)?;
-    conn.execute(
-        "DELETE FROM resources WHERE address = ?1",
-        params![address.to_ascii_lowercase()],
-    )?;
-    // ...and its bookings are no longer held for a deleted approver.
-    conn.execute(
-        "UPDATE resources SET approver = NULL WHERE approver = ?1",
-        params![address.to_ascii_lowercase()],
-    )?;
+    let mut conn = Connection::open(path)?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    crate::accounts::delete_rows(&tx, &address)?;
+    tx.commit()?;
     Ok(())
 }
 

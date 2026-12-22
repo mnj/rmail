@@ -18,6 +18,7 @@ use axum::response::{IntoResponse, Response};
 use futures_util::stream;
 use rmail_common::http::Peer;
 use rmail_common::jmap::store;
+use rmail_common::two_factor;
 use serde_json::{Map, Value, json};
 
 use super::{Account, User, accounts, authenticate, blocking};
@@ -86,6 +87,9 @@ struct Stream {
     done: bool,
     /// Polls that failed in a row.
     failures: u32,
+    /// What signed the user in when the stream opened (see
+    /// `two_factor::access_stamp`); the stream ends when that changes.
+    access: Option<String>,
 }
 
 pub(crate) async fn event_source(
@@ -115,12 +119,19 @@ pub(crate) async fn event_source(
         .map(|ping| Duration::from_secs(ping.clamp(5, 300)));
     let task_state = state.clone();
     let task_user = user.clone();
-    let initial = blocking(move || states(&task_state, &task_user)).await;
-    let known = match initial {
-        Ok(states) => states
-            .into_iter()
-            .map(|(id, snapshot)| (id, (snapshot.state, snapshot.seq)))
-            .collect(),
+    let initial = blocking(move || {
+        let access = two_factor::access_stamp(&task_state.db_path, &task_user.address)?;
+        Ok((states(&task_state, &task_user)?, access))
+    })
+    .await;
+    let (known, access) = match initial {
+        Ok((states, access)) => (
+            states
+                .into_iter()
+                .map(|(id, snapshot)| (id, (snapshot.state, snapshot.seq)))
+                .collect(),
+            access,
+        ),
         Err(error) => return super::internal_response(format!("{error:#}")),
     };
     let stream = Stream {
@@ -134,6 +145,7 @@ pub(crate) async fn event_source(
         last_event: Instant::now(),
         done: false,
         failures: 0,
+        access,
     };
     let events = stream::unfold(stream, |mut stream| async move {
         loop {
@@ -155,7 +167,11 @@ pub(crate) async fn event_source(
             let task_state = stream.state.clone();
             let task_user = stream.user.clone();
             let known = stream.known.clone();
+            let access = stream.access.clone();
             let polled = blocking(move || {
+                if two_factor::access_stamp(&task_state.db_path, &task_user.address)? != access {
+                    return Ok(None);
+                }
                 let current = states(&task_state, &task_user)?;
                 let delivered = current
                     .iter()
@@ -167,14 +183,16 @@ pub(crate) async fn event_source(
                     })
                     .map(|(id, _)| id.clone())
                     .collect::<Vec<_>>();
-                Ok((current, delivered))
+                Ok(Some((current, delivered)))
             })
             .await;
             let (current, delivered) = match polled {
-                Ok(polled) => {
+                Ok(Some(polled)) => {
                     stream.failures = 0;
                     polled
                 }
+                // The client has to sign in again.
+                Ok(None) => return None,
                 Err(error) => {
                     webmail_log!("warn", "jmap_push_poll_failed", {
                         "user": stream.user.address,

@@ -963,8 +963,21 @@ A **legal hold** on a mailbox (Legal hold in the console's mailbox editor, or
 `rmail_ctl hold on|off|show <address>`) stops anything in it from being permanently deleted: by
 the user in any mail app (IMAP EXPUNGE answers `NO [NOPERM]`), in webmail, over JMAP, POP3 or
 ActiveSync, and by retention, which leaves held mailboxes alone. Moving messages between folders
-still works, and a folder can only be deleted once it is empty. Removing a mailbox in the console
-removes its sign-in, not its mail on disk.
+still works, and a folder can only be deleted once it is empty.
+
+**Removing a mailbox** (in the console, or `rmail_ctl delete-mailbox <address>`) ends everything
+the account could do or had shared: its password, app passwords and two-factor sign-in, filters,
+vacation reply, shared folders and calendars in both directions, file links and scheduled
+messages. Nothing stored is destroyed, held or not: the account's directory moves to
+`<mail_root>/removed-accounts/<domain>/<name>-<time>/`, with its filters, shares and file list in
+`account.json` and unsent scheduled messages in `scheduled/`. Retention does not reach it there,
+and a new mailbox with the same address starts empty. To bring an account back, create the mailbox
+again, stop the services and put the kept `Maildir` in place of the new one; to erase it, delete
+the directory. A mailbox that is a journaling archive cannot be removed until journaling is
+changed. `rmail_ctl delete-domain <domain>` does the same for every mailbox of a domain and removes
+its aliases, catchall, retention, journaling, two-factor and directory policies; DKIM keys and
+delivery routes stay (`rmail_ctl dkim`, `rmail_ctl transport`). Aliases elsewhere that point at a
+removed address are not changed.
 
 ## Journaling
 
@@ -1541,7 +1554,15 @@ Users manage both under **Security** in webmail.
   page, or `rmail_ctl two-factor require <domain>` / `allow <domain>`). A user without it is
   then shown the setup instead of their mail at the next webmail sign-in, and webmail's API
   refuses everything else until it is on. Their mail apps keep working with the password until
-  then, so devices are not locked out before the user can make app passwords.
+  then, so devices are not locked out before the user can make app passwords. Webmail's Files
+  view is held back in the same way.
+- **Changing a user's password** as an administrator (the mailbox editor, or `rmail_ctl
+  set-password`) signs them out of webmail and removes their app passwords
+  and signed IMAP URLs, since whoever knew the old password may have made some. To keep the app
+  passwords, clear **Remove app passwords** in the editor or pass `--keep-app-passwords`. Mail
+  apps that are connected over IMAP at that moment stay connected until they next sign in; restart
+  `rmail_imapd` to end that at once. Filters are not touched: check them for forwarding you do not
+  recognise.
 - A user who lost both their phone and recovery codes gets **2FA turned off** by an administrator:
   the shield button on the Mailboxes page, or `rmail_ctl two-factor reset <address>` (their app
   passwords stay). `rmail_ctl two-factor status <address>` shows the state and app passwords.

@@ -757,8 +757,13 @@ async fn delete_account(State(state): State<Shared>, body: Bytes) -> Response {
         Ok(input) => input,
         Err(err) => return err.into_response(),
     };
+    let root = state.mail_root.clone();
     outcome(
-        blocking(move || delete_account_sync(&db, input).map(|_| json!({"result": "ok"}))).await,
+        blocking(move || {
+            delete_account_sync(&root, &db, input)
+                .map(|removed| json!({"result": "ok", "kept_at": removed.kept_at}))
+        })
+        .await,
         StatusCode::BAD_REQUEST,
     )
 }

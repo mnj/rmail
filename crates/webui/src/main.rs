@@ -350,6 +350,10 @@ struct AccountRequest {
     password_hash: Option<String>,
     /// Storage quota in MiB. Zero removes the limit; absent keeps it.
     quota_mib: Option<u64>,
+    /// With a new password: leave the mailbox's app passwords working. By
+    /// default they stop, as whoever knew the old password may have made some.
+    #[serde(default)]
+    keep_app_passwords: bool,
 }
 
 /// Whether a request creates a mailbox or changes one. Each refuses the
@@ -641,6 +645,7 @@ fn write_account_sync(
         password_hash,
         scram,
     };
+    let new_password = password.password_hash.is_some();
     let maildir_path = mail_root.join(domain).join(local).join("Maildir");
     match write {
         AccountWrite::Create => {
@@ -665,15 +670,23 @@ fn write_account_sync(
         }
     }
     rmail_common::maildir::ensure_maildir(&maildir_path)?;
+    if write == AccountWrite::Update && new_password && !req.keep_app_passwords {
+        // After the change, so that the old password cannot make another.
+        rmail_common::accounts::revoke_access(Path::new(db_path), mail_root, &address)?;
+    }
     if let Some(quota_bytes) = quota_bytes {
         rmail_common::imap_state::set_storage_quota(mail_root, domain, local, quota_bytes)?;
     }
     Ok(())
 }
 
-fn delete_account_sync(db_path: &str, req: AccountDeleteRequest) -> Result<()> {
+fn delete_account_sync(
+    mail_root: &Path,
+    db_path: &str,
+    req: AccountDeleteRequest,
+) -> Result<rmail_common::accounts::Removed> {
     let address = normalize_address(&req.address)?;
-    rmail_common::db::remove_mailbox(db_path, &address)
+    rmail_common::accounts::remove(Path::new(db_path), mail_root, &address)
 }
 
 fn upsert_alias_sync(db_path: &str, req: AliasRequest) -> Result<()> {

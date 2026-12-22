@@ -83,6 +83,11 @@ enum Commands {
         /// as one line from standard input
         #[arg(long)]
         password: Option<String>,
+        /// Leave the mailbox's app passwords and signed IMAP URLs working; by
+        /// default they stop, as whoever knew the old password may have made
+        /// some
+        #[arg(long)]
+        keep_app_passwords: bool,
         /// optional config path (defaults to RMAIL_CONFIG or /etc/rmail/config.toml)
         #[arg(long)]
         config: Option<String>,
@@ -97,11 +102,22 @@ enum Commands {
         #[arg(long)]
         config: Option<String>,
     },
-    /// Delete a mailbox: it can no longer sign in or receive mail. Its
-    /// messages stay on disk under the mail root
+    /// Delete a mailbox: it can no longer sign in or receive mail. Its data
+    /// moves to removed-accounts under the mail root; nothing stored is deleted
     DeleteMailbox {
         /// mailbox address, e.g., user@example.com
         address: String,
+        /// Do not ask for confirmation
+        #[arg(short = 'y', long)]
+        yes: bool,
+        /// optional config path (defaults to RMAIL_CONFIG or /etc/rmail/config.toml)
+        #[arg(long)]
+        config: Option<String>,
+    },
+    /// Delete a domain: its mailboxes (as delete-mailbox does), aliases,
+    /// catchall and policies. DKIM keys and routes stay
+    DeleteDomain {
+        domain: String,
         /// Do not ask for confirmation
         #[arg(short = 'y', long)]
         yes: bool,
@@ -277,6 +293,23 @@ enum Commands {
         #[arg(long, default_value_t = 500)]
         limit: usize,
     },
+}
+
+fn print_removed(removed: &rmail_common::accounts::Removed) {
+    match &removed.kept_at {
+        Some(path) => println!(
+            "Removed {}; its data is in {}",
+            removed.address,
+            path.display()
+        ),
+        None => println!("Removed {}", removed.address),
+    }
+    if removed.unscheduled > 0 {
+        println!(
+            "{} scheduled messages will not be sent",
+            removed.unscheduled
+        );
+    }
 }
 
 #[derive(Subcommand)]
@@ -745,6 +778,7 @@ impl Commands {
             | Commands::SetPassword { config, .. }
             | Commands::SetQuota { config, .. }
             | Commands::DeleteMailbox { config, .. }
+            | Commands::DeleteDomain { config, .. }
             | Commands::List { config }
             | Commands::Acme { config, .. }
             | Commands::Transport { config, .. }
@@ -880,6 +914,7 @@ async fn run(command: Commands, import: Option<String>) -> Result<()> {
         Commands::SetPassword {
             address,
             password,
+            keep_app_passwords,
             config,
         } => {
             let cfg = Config::load(config.unwrap_or_else(default_config_path))?;
@@ -890,8 +925,11 @@ async fn run(command: Commands, import: Option<String>) -> Result<()> {
                 Some(password) => password,
                 None => terminal::read_new_password(&format!("New password for {address}"))?,
             };
-            set_mailbox_password(&cfg, &address, &password)?;
+            let revoked = set_mailbox_password(&cfg, &address, &password, keep_app_passwords)?;
             println!("Password changed for {address}");
+            if revoked > 0 {
+                println!("Removed {revoked} app passwords");
+            }
         }
         Commands::SetQuota {
             address,
@@ -915,15 +953,51 @@ async fn run(command: Commands, import: Option<String>) -> Result<()> {
             if !rmail_common::db::mailbox_exists(&cfg.global.db_path, &address)? {
                 anyhow::bail!("{address} has no mailbox");
             }
-            if !yes && !confirm_deletion(&address)? {
+            if !yes
+                && !confirm_deletion(
+                    &address,
+                    &format!(
+                        "Delete the mailbox {address}? It can no longer sign in or receive mail; \
+                     its data is set aside, not destroyed."
+                    ),
+                )?
+            {
                 println!("Nothing was deleted");
                 return Ok(());
             }
-            rmail_common::db::remove_mailbox(&cfg.global.db_path, &address)?;
-            println!(
-                "Deleted mailbox {address}; its messages are still under {}",
-                cfg.global.mail_root
-            );
+            let removed = rmail_common::accounts::remove(
+                Path::new(&cfg.global.db_path),
+                Path::new(&cfg.global.mail_root),
+                &address,
+            )?;
+            print_removed(&removed);
+        }
+        Commands::DeleteDomain {
+            domain,
+            yes,
+            config,
+        } => {
+            let cfg = Config::load(config.unwrap_or_else(default_config_path))?;
+            let domain = rmail_common::domain::canonicalize_domain(domain.trim())?;
+            if !yes
+                && !confirm_deletion(
+                    &domain,
+                    &format!(
+                        "Delete {domain} with all its mailboxes and aliases? The mailboxes' \
+                         data is set aside, not destroyed."
+                    ),
+                )?
+            {
+                println!("Nothing was deleted");
+                return Ok(());
+            }
+            let removed = rmail_common::accounts::remove_domain(
+                Path::new(&cfg.global.db_path),
+                Path::new(&cfg.global.mail_root),
+                &domain,
+            )?;
+            removed.iter().for_each(print_removed);
+            println!("Deleted {domain} with {} mailboxes", removed.len());
         }
         Commands::List { config } => {
             let cfg_path = config.unwrap_or_else(default_config_path);
@@ -2088,7 +2162,13 @@ fn existing_mailbox(cfg: &Config, address: &str) -> Result<String> {
     Ok(address)
 }
 
-fn set_mailbox_password(cfg: &Config, address: &str, password: &str) -> Result<()> {
+/// Returns how many app passwords stopped working.
+fn set_mailbox_password(
+    cfg: &Config,
+    address: &str,
+    password: &str,
+    keep_app_passwords: bool,
+) -> Result<usize> {
     let address = mailbox_address(address)?;
     let change = rmail_common::db::MailboxChange {
         password: Some(store_password(password)?),
@@ -2097,7 +2177,15 @@ fn set_mailbox_password(cfg: &Config, address: &str, password: &str) -> Result<(
     if !rmail_common::db::update_mailbox(&cfg.global.db_path, &address, &change)? {
         anyhow::bail!("{address} has no mailbox; create it with `rmail_ctl add-mailbox`");
     }
-    Ok(())
+    if keep_app_passwords {
+        return Ok(0);
+    }
+    // After the change, so that the old password cannot make another.
+    rmail_common::accounts::revoke_access(
+        Path::new(&cfg.global.db_path),
+        Path::new(&cfg.global.mail_root),
+        &address,
+    )
 }
 
 fn set_mailbox_quota(cfg: &Config, address: &str, quota_mib: u64) -> Result<()> {
@@ -2119,17 +2207,14 @@ fn set_mailbox_quota(cfg: &Config, address: &str, quota_mib: u64) -> Result<()> 
     )
 }
 
-/// Ask before a mailbox is deleted. Without a terminal there is nobody to
+/// Ask before `name` is deleted. Without a terminal there is nobody to
 /// ask, so scripts have to say `--yes`.
-fn confirm_deletion(address: &str) -> Result<bool> {
+fn confirm_deletion(name: &str, question: &str) -> Result<bool> {
     use std::io::{IsTerminal, Write};
     if !std::io::stdin().is_terminal() {
-        anyhow::bail!("not deleting {address} without confirmation; pass --yes");
+        anyhow::bail!("not deleting {name} without confirmation; pass --yes");
     }
-    print!(
-        "Delete the mailbox {address}? It can no longer sign in or receive mail; \
-         its messages stay on disk. [y/N] "
-    );
+    print!("{question} [y/N] ");
     std::io::stdout().flush()?;
     let mut answer = String::new();
     std::io::stdin().read_line(&mut answer)?;
@@ -2517,7 +2602,21 @@ mod tests {
         assert_eq!(stored().scram, first.scram);
         assert_eq!(stored().quota_bytes, Some(3 * 1024 * 1024));
 
-        set_mailbox_password(&cfg, "ANN@example.test", "third").unwrap();
+        let app_password = || {
+            rmail_common::two_factor::create_app_password(&db, "ann@example.test", "Phone")
+                .unwrap()
+                .1
+        };
+        let works = |password: &str| {
+            rmail_common::two_factor::check_app_password(&db, "ann@example.test", password).unwrap()
+        };
+        let phone = app_password();
+        let change =
+            |password, keep| set_mailbox_password(&cfg, "ANN@example.test", password, keep);
+        assert_eq!(change("second", true).unwrap(), 0);
+        assert!(works(&phone));
+        assert_eq!(change("third", false).unwrap(), 1);
+        assert!(!works(&phone));
         let hash = stored().password_hash.unwrap();
         assert!(rmail_common::auth::verify_password("third", &hash).unwrap());
         assert_ne!(stored().scram, first.scram);
@@ -2530,8 +2629,8 @@ mod tests {
         assert!(set_mailbox_quota(&cfg, "ann@example.test", u64::MAX).is_err());
         assert!(set_mailbox_quota(&cfg, "bob@example.test", 1).is_err());
 
-        assert!(set_mailbox_password(&cfg, "ann@example.test", "").is_err());
-        assert!(set_mailbox_password(&cfg, "bob@example.test", "x").is_err());
+        assert!(set_mailbox_password(&cfg, "ann@example.test", "", false).is_err());
+        assert!(set_mailbox_password(&cfg, "bob@example.test", "x", false).is_err());
         assert!(add_mailbox(&cfg, "no-domain", &first, None, None).is_err());
     }
 

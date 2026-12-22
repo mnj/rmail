@@ -2265,6 +2265,30 @@ pub(crate) mod tests {
     }
 
     /// Run a request through the real router.
+    /// The answer to a request that waits for as long as the user's sign-in
+    /// stays as it is, which here it does not.
+    pub(crate) async fn while_sign_in_changes(
+        state: &Arc<AppState>,
+        waiting: impl Future<Output = TestResponse>,
+    ) -> TestResponse {
+        // More than once, as the first may come before the request got to wait.
+        let change = async {
+            for n in 0..40 {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                rmail_common::two_factor::create_app_password(
+                    &state.db_path,
+                    "user@example.test",
+                    &format!("Device {n}"),
+                )
+                .unwrap();
+            }
+        };
+        tokio::select! {
+            answer = waiting => answer,
+            () = change => panic!("still waiting"),
+        }
+    }
+
     pub(crate) async fn route(
         request: axum::http::Request<Body>,
         state: &Arc<AppState>,

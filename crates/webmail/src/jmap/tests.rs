@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 
 use super::account_id;
+use crate::api::tests::route;
 use crate::api::{AppState, router};
 
 const USER: &str = "user@example.test";
@@ -1370,4 +1371,20 @@ async fn calendars_are_jscalendar_events_over_the_caldav_store() {
         identities["list"][0]["calendarAddress"],
         format!("mailto:{USER}")
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_open_event_stream_ends_when_the_sign_in_changes() {
+    let td = tempfile::tempdir().unwrap();
+    let state = state(&td, None);
+    let mut request = Request::builder()
+        .uri("/jmap/eventsource/?types=*&closeafter=no&ping=0")
+        .header("authorization", basic(USER, "secret"))
+        .body(Body::empty())
+        .unwrap();
+    request
+        .extensions_mut()
+        .insert(Peer(Some("192.0.2.1:40000".parse().unwrap())));
+    let ended = crate::api::tests::while_sign_in_changes(&state, route(request, &state)).await;
+    assert_eq!(ended.status, 200);
 }

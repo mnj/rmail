@@ -550,6 +550,36 @@ pub fn revoke_app_password(db: &Path, account: &str, id: i64) -> Result<bool> {
     )? == 1)
 }
 
+/// Remove all of the account's app passwords; how many there were.
+pub fn revoke_app_passwords(db: &Path, account: &str) -> Result<usize> {
+    let account = account_key(account)?;
+    let conn = open(db)?;
+    Ok(conn.execute(
+        "DELETE FROM app_passwords WHERE account = ?1",
+        params![account],
+    )?)
+}
+
+/// A digest of everything that signs `account` in (password, two-factor
+/// secret, app passwords), or `None` without such an account. Connections
+/// that stay open after signing in compare it to notice that they should
+/// end; it changes when an app password is added too, and clients then
+/// simply connect again.
+pub fn access_stamp(db: &Path, account: &str) -> Result<Option<String>> {
+    let Some(mailbox) = crate::db::get_mailbox(db, account)? else {
+        return Ok(None);
+    };
+    let ids: Vec<String> = app_passwords(db, account)?
+        .iter()
+        .map(|password| password.id.to_string())
+        .collect();
+    Ok(Some(digest(&format!(
+        "{}|{}",
+        mailbox.session_credential().unwrap_or_default(),
+        ids.join(",")
+    ))))
+}
+
 /// Whether `password` is one of the account's app passwords (and note its
 /// use). The digest is looked up, so this costs one query however many
 /// app passwords there are.

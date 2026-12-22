@@ -371,16 +371,6 @@ pub fn forget_mailbox(db_path: &Path, owner: &str, mailbox_id: &str) -> Result<(
     Ok(())
 }
 
-/// Drop every grant made by or to a removed account.
-pub fn forget_account(db_path: &Path, address: &str) -> Result<()> {
-    let address = canonical(address)?;
-    open(db_path)?.execute(
-        "DELETE FROM mailbox_acl WHERE owner = ?1 OR grantee = ?1",
-        params![address],
-    )?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -477,7 +467,7 @@ mod tests {
             rights,
         )
         .unwrap();
-        forget_account(&db, "friend@example.test").unwrap();
+        crate::db::remove_mailbox(&db, "friend@example.test").unwrap();
         assert!(shared_with(&db, "friend@example.test").unwrap().is_empty());
     }
 }
