@@ -977,7 +977,7 @@ everything.
 A **legal hold** on a mailbox (Legal hold in the console's mailbox editor, or
 `rmail_ctl hold on|off|show <address>`) stops anything in it from being permanently deleted: by
 the user in any mail app (IMAP EXPUNGE answers `NO [NOPERM]`), in webmail, over JMAP, POP3 or
-ActiveSync, and by retention, which leaves held mailboxes alone. Moving messages between folders
+ActiveSync (the phone gets the message back), and by retention, which leaves held mailboxes alone. Moving messages between folders
 still works, and a folder can only be deleted once it is empty.
 
 Removing a mailbox keeps its data, held or not: see
@@ -1474,13 +1474,21 @@ password when two-factor sign-in is on) and the webmail host as the server.
 
 - Mail: the folder list (and creating, renaming and deleting folders), mail with read and flagged
   state both ways, deleting (to Trash) and moving, whole messages and attachments on request,
-  sending, replying and forwarding (with a copy in Sent), push (Ping) and the sync window the
-  phone picks.
+  sending, replying and forwarding (with a copy in Sent; the original is quoted or attached by
+  the server when the phone leaves that to it), push (Ping) and the sync window the phone picks.
+- Search on the server: mail in every folder, or one, by text and date; and people in the
+  domain's address list, if the domain has its directory turned on.
+- Out of office: the phone's automatic reply is the account's vacation response, the same one
+  webmail edits. There is one message for everyone; a phone can limit replies outside the
+  organization to people in the contacts, but asking for replies only inside, or only outside,
+  is refused.
 - Contacts and calendars: the user's own address books and event calendars, both ways, through
-  the same fields webmail edits (other vCard and iCalendar properties are kept). Events go out in
-  UTC; repeats webmail can edit (daily, weekly, monthly, yearly) are changed both ways, others
-  shown and kept unless changed. Inviting guests from the phone sends invitations as webmail
-  does. Subscribed calendars are read-only, and calendars shared with the user stay in
+  the same fields webmail edits (other vCard and iCalendar properties are kept). Events have
+  their time zone, reminder, repeats and changed or cancelled occurrences both ways. A repeat
+  ActiveSync has no words for is shown as the nearest it has, and kept unless the phone changes
+  it. Of a meeting someone else organizes, only the reminder, privacy and busy state can be
+  changed on the phone; anything else goes back as it was. Inviting guests from the phone sends
+  invitations as webmail does. Subscribed calendars are read-only, and calendars shared with the user stay in
   webmail and CalDAV.
 - Tasks: each calendar that takes to-dos is also a tasks folder (the default one is the phone's
   Tasks), with the title, notes, due date, importance (high, normal, low) and done state both ways;
@@ -1765,6 +1773,9 @@ respected.
 - A reverse proxy must pass `/.well-known/caldav`, `/.well-known/carddav` and `/dav/` through,
   with every method (PROPFIND, REPORT, MKCALENDAR and the rest), and also PROPFIND, REPORT and
   OPTIONS on `/`, where some clients start.
+- Clients can move and copy events and contacts between calendars and address books. Guests hear
+  nothing when a meeting moves between its owner's calendars. A meeting cannot be moved into
+  another account's calendar, since the guests answer to the organizer's account.
 - Calendars and contacts are stored in each account's state database next to its mail index, so
   they are backed up with the mail directory. One object may be up to 5 MiB.
 - The server schedules meetings (CalDAV scheduling, RFC 6638), so clients such as Thunderbird and
@@ -1778,7 +1789,9 @@ respected.
   domain, and for accounts in other domains here whose administrator shares the domain's
   free-busy times with the whole server (the **Free-busy** column of the console's
   **Directory and free-busy** panel, or `rmail_ctl directory free-busy <domain> on`). Free-busy
-  shows only when someone is busy, never what the events are; it is off by default.
+  shows only when someone is busy, never what the events are; it is off by default. A calendar a
+  client marks as not affecting availability (`schedule-calendar-transp`, such as birthdays) is
+  left out.
 - Invitation emails received from other servers (and from accounts in other domains here) are
   delivered as usual and their invitation, cancellation or reply is also put in the account's
   schedule inbox, where calendar clients offer it. Invitations and cancellations are never written
