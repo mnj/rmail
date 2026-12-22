@@ -829,9 +829,11 @@ fn child() {
 fn session(root: &Path, name: &str) {
     use std::io::Write;
     let mail = root.join("mail");
-    let mut accepted = fs::File::create(root.join(format!("accepted-{name}"))).unwrap();
+    let record = root.join(format!("accepted-{name}"));
+    let mut accepted = fs::File::create(&record).unwrap();
     for round in 0.. {
-        if root.join("stop").exists() {
+        // The record goes with everything else when the test fails.
+        if root.join("stop").exists() || !record.exists() {
             break;
         }
         // A command may fail when the account is replaced under it.
