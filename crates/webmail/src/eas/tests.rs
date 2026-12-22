@@ -1748,3 +1748,206 @@ async fn out_of_office_is_the_vacation_response() {
         stored
     );
 }
+
+/// A phone whose mail goes to a submission service, with `meanwhile` run
+/// for each message between its being read and its being accepted.
+async fn sending_phone(
+    td: &tempfile::TempDir,
+    meanwhile: impl Fn(&std::path::Path) + Send + 'static,
+) -> (
+    std::sync::Arc<crate::api::AppState>,
+    tokio::sync::mpsc::UnboundedReceiver<(Vec<String>, String)>,
+) {
+    let mail_root = td.path().join("mail");
+    std::fs::create_dir_all(&mail_root).unwrap();
+    let (service, received) = crate::jmap::tests::fake_submission(mail_root.clone()).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let base = phone(td);
+    let state = std::sync::Arc::new(crate::api::AppState {
+        mail_root: base.mail_root.clone(),
+        db_path: base.db_path.clone(),
+        static_dir: base.static_dir.clone(),
+        session_secret: base.session_secret.clone(),
+        secure_cookies: false,
+        throttle: Default::default(),
+        revoked: Default::default(),
+        submission: Some(address),
+        oauth: None,
+        jmap_logins: Default::default(),
+        shutdown: None,
+        assist_limiter: Default::default(),
+    });
+    tokio::spawn(async move {
+        while let Ok((mut device, _)) = listener.accept().await {
+            meanwhile(&mail_root);
+            let mut service = tokio::net::TcpStream::connect(service).await.unwrap();
+            let _ = tokio::io::copy_bidirectional(&mut device, &mut service).await;
+        }
+    });
+    (state, received)
+}
+
+fn compose(command: &str, message: &[u8], source: Option<(&str, &str)>) -> Element {
+    let mut request = Element::new(command).with(Element::text("ComposeMail:ClientId", "c1"));
+    if let Some((folder, item)) = source {
+        request.push(
+            Element::new("ComposeMail:Source")
+                .with(Element::text("ComposeMail:FolderId", folder))
+                .with(Element::text("ComposeMail:ItemId", item)),
+        );
+    }
+    request
+        .with(Element::new("ComposeMail:SaveInSentItems"))
+        .with(Element {
+            opaque: Some(message.to_vec()),
+            ..Element::new("ComposeMail:MIME")
+        })
+}
+
+fn stored(state: &crate::api::AppState, folder: &str) -> Vec<imap_state::Message> {
+    imap_state::load_folder(&state.mail_root, "example.test", "user", folder)
+        .unwrap()
+        .1
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn replies_and_forwards_carry_the_original_unharmed() {
+    const ORIGINAL: &[u8] = b"From: Ann <ann@remote.test>\r\nTo: user@example.test\r\nSubject: Lunch\r\nContent-Type: text/plain; charset=iso-8859-1\r\nContent-Transfer-Encoding: 8bit\r\n\r\nR\xF8dgr\xF8d?\r\n";
+    let td = tempfile::tempdir().unwrap();
+    // Another client flags the original while the message is being sent.
+    let (state, mut received) = sending_phone(&td, |root| {
+        let messages = imap_state::load_folder(root, "example.test", "user", "INBOX")
+            .unwrap()
+            .1;
+        for message in messages {
+            let mut flags = message.flags.clone();
+            flags.push("\\Flagged".into());
+            imap_state::set_uid_flags(root, "example.test", "user", "INBOX", message.uid, flags)
+                .unwrap();
+        }
+    })
+    .await;
+    imap_state::deliver_message(&state.mail_root, "example.test", "user", ORIGINAL).unwrap();
+    let inbox = folder_ids(&state).await["2"].clone();
+    let uid = stored(&state, "INBOX")[0].uid;
+    let item = format!("{inbox}:{uid}");
+    let send = async |command: &str, message: &Element| {
+        let response = route(request(command, Some(message)), &state).await;
+        (response.status, response.body)
+    };
+
+    // The reply, in Latin-1 with a hidden recipient.
+    let reply = b"To: ann@remote.test\r\nBcc: hidden@remote.test\r\nSubject: Re: Lunch\r\nContent-Type: text/plain; charset=iso-8859-1\r\nContent-Transfer-Encoding: 8bit\r\n\r\nJa, bl\xE5b\xE6r\r\n";
+    let message = compose("ComposeMail:SmartReply", reply, Some((&inbox, &item)));
+    assert_eq!(send("SmartReply", &message).await, (200, Vec::new()));
+    let (envelope, wire) = received.recv().await.unwrap();
+    assert_eq!(envelope.len(), 3, "{envelope:?}");
+    assert!(!wire.contains("hidden@"));
+    let text = rmail_common::mime::parse_message(wire.as_bytes()).text_body;
+    assert!(
+        text.starts_with("Ja, bl\u{e5}b\u{e6}r")
+            && text.contains("Ann <ann@remote.test> wrote:")
+            && text.contains("> R\u{f8}dgr\u{f8}d?"),
+        "{text}"
+    );
+    let flags = stored(&state, "INBOX")[0].flags.clone();
+    for flag in ["\\Flagged", "\\Answered"] {
+        assert!(flags.iter().any(|f| f == flag), "{flag} in {flags:?}");
+    }
+
+    // The same with the original already in it goes out as it is.
+    let mut whole = compose("ComposeMail:SmartReply", reply, Some((&inbox, &item)));
+    whole.push(Element::new("ComposeMail:ReplaceMime"));
+    assert_eq!(send("SmartReply", &whole).await, (200, Vec::new()));
+    let (_, wire) = received.recv().await.unwrap();
+    assert!(
+        wire.contains("Ja, bl\u{e5}b\u{e6}r") && !wire.contains("wrote:"),
+        "Latin-1 as sent: {wire}"
+    );
+    let copies = stored(&state, "Sent");
+    let copy = std::fs::read(&copies.iter().max_by_key(|m| m.uid).unwrap().path).unwrap();
+    assert!(copy.ends_with(reply), "the copy keeps its bytes and Bcc");
+
+    let message = compose(
+        "ComposeMail:SmartForward",
+        b"To: bob@remote.test\r\nSubject: Fwd: Lunch\r\n\r\nSee below\r\n",
+        Some((&inbox, &item)),
+    );
+    assert_eq!(send("SmartForward", &message).await, (200, Vec::new()));
+    let (envelope, wire) = received.recv().await.unwrap();
+    assert_eq!(envelope.len(), 2, "not the original's recipients");
+    assert!(wire.contains("message/rfc822") && wire.contains("\nR\u{f8}dgr\u{f8}d?\n"));
+    assert!(
+        stored(&state, "INBOX")[0]
+            .flags
+            .iter()
+            .any(|f| f == "$Forwarded")
+    );
+
+    // Without its original a reply is not what the user saw.
+    let gone = compose(
+        "ComposeMail:SmartReply",
+        reply,
+        Some((&inbox, &format!("{inbox}:9999"))),
+    );
+    let (status, body) = send("SmartReply", &gone).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        wbxml::decode(&body)
+            .unwrap()
+            .value("ComposeMail:Status")
+            .as_deref(),
+        Some("150")
+    );
+    assert!(received.try_recv().is_err());
+
+    // The device that asks for the message itself gets it all.
+    let fetch = Element::new("ItemOperations:ItemOperations").with(
+        Element::new("ItemOperations:Fetch")
+            .with(Element::text("ItemOperations:Store", "Mailbox"))
+            .with(Element::text("AirSync:CollectionId", inbox.clone()))
+            .with(Element::text("AirSync:ServerId", item.clone()))
+            .with(
+                Element::new("ItemOperations:Options")
+                    .with(Element::text("AirSync:MIMESupport", "2"))
+                    .with(
+                        Element::new("AirSyncBase:BodyPreference")
+                            .with(Element::text("AirSyncBase:Type", "4")),
+                    ),
+            ),
+    );
+    let fetched = call(&state, "ItemOperations", Some(&fetch)).await;
+    let mime = fetched
+        .child("ItemOperations:Response")
+        .and_then(|r| r.child("ItemOperations:Fetch"))
+        .and_then(|f| f.child("ItemOperations:Properties"))
+        .and_then(|p| p.child("AirSyncBase:Body"))
+        .and_then(|b| b.value("AirSyncBase:Data"))
+        .unwrap();
+    assert_eq!(
+        rmail_common::mime::parse_message(mime.as_bytes())
+            .text_body
+            .trim_end(),
+        "R\u{f8}dgr\u{f8}d?"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sent_message_without_a_copy_was_still_sent() {
+    let td = tempfile::tempdir().unwrap();
+    let (state, mut received) = sending_phone(&td, |root| {
+        imap_state::set_storage_quota(root, "example.test", "user", Some(1)).unwrap();
+    })
+    .await;
+    let message = compose(
+        "ComposeMail:SendMail",
+        b"To: bob@remote.test\r\nSubject: Hi\r\n\r\nHi\r\n",
+        None,
+    );
+    let response = route(request("SendMail", Some(&message)), &state).await;
+    assert_eq!((response.status, response.body.len()), (200, 0));
+    assert!(received.recv().await.unwrap().1.contains("Subject: Hi"));
+    imap_state::set_storage_quota(&state.mail_root, "example.test", "user", None).unwrap();
+    assert!(stored(&state, "Sent").is_empty(), "there was no room");
+}

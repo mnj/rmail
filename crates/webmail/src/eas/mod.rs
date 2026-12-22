@@ -18,6 +18,7 @@ mod commands;
 mod notes;
 mod oof;
 mod pim;
+mod smart;
 mod state;
 pub(crate) mod wbxml;
 mod zone;

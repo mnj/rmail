@@ -488,7 +488,7 @@ fn email_data(
         ));
     let native = if parsed.html_body.is_some() { 2 } else { 1 };
     let (kind, content) = match preference.kind {
-        4 => (4, String::from_utf8_lossy(&raw).into_owned()),
+        4 => (4, super::smart::as_text(&raw)),
         2 if parsed.html_body.is_some() => (2, parsed.html_body.clone().unwrap_or_default()),
         _ => (1, parsed.text_body.replace('\n', "\r\n")),
     };
@@ -1382,69 +1382,19 @@ fn recipients(raw: &[u8]) -> Vec<String> {
     out
 }
 
-/// The message without its Bcc header (and with CRLF line ends).
-fn without_bcc(raw: &[u8]) -> Vec<u8> {
-    let text = String::from_utf8_lossy(raw).replace("\r\n", "\n");
-    let (head, body) = text.split_once("\n\n").unwrap_or((&text, ""));
-    let mut kept = Vec::new();
-    let mut skipping = false;
-    for line in head.split('\n') {
-        if line.starts_with([' ', '\t']) {
-            if !skipping {
-                kept.push(line);
-            }
-            continue;
-        }
-        skipping = line.to_ascii_lowercase().starts_with("bcc:");
-        if !skipping {
-            kept.push(line);
-        }
-    }
-    format!("{}\n\n{}", kept.join("\n"), body)
-        .replace('\n', "\r\n")
-        .into_bytes()
-}
-
-/// A forward: the device's message with the original attached.
-fn with_original(message: &[u8], original: &[u8]) -> Vec<u8> {
-    let text = String::from_utf8_lossy(message).replace("\r\n", "\n");
-    let (head, body) = text.split_once("\n\n").unwrap_or((&text, ""));
-    let mut top = Vec::new();
-    let mut entity = Vec::new();
-    let mut current = &mut top;
-    for line in head.split('\n') {
-        if !line.starts_with([' ', '\t']) {
-            let name = line
-                .split(':')
-                .next()
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            current = if name.starts_with("content-") || name == "mime-version" {
-                &mut entity
-            } else {
-                &mut top
-            };
-        }
-        current.push(line);
-    }
-    entity.retain(|line| !line.to_ascii_lowercase().starts_with("mime-version"));
-    if !entity
-        .iter()
-        .any(|line| line.to_ascii_lowercase().starts_with("content-type"))
-    {
-        entity.push("Content-Type: text/plain; charset=utf-8");
-    }
-    let boundary = format!("=_rmail_eas_{:016x}", rand::random::<u64>());
-    let original = String::from_utf8_lossy(original).replace("\r\n", "\n");
-    format!(
-        "{}\nMIME-Version: 1.0\nContent-Type: multipart/mixed; boundary=\"{boundary}\"\n\n--{boundary}\n{}\n\n{}\n--{boundary}\nContent-Type: message/rfc822\nContent-Disposition: attachment; filename=\"forwarded.eml\"\n\n{}\n--{boundary}--\n",
-        top.join("\n"),
-        entity.join("\n"),
-        body.trim_end_matches('\n'),
-        original.trim_end_matches('\n')
-    )
-    .replace('\n', "\r\n")
-    .into_bytes()
+/// The message a reply or forward is about, as its folder's id and its own:
+/// named by both, or by the id a search result had.
+fn source(
+    collection: Option<String>,
+    item: Option<String>,
+    long: Option<String>,
+) -> Option<(String, String)> {
+    let named = |text: &Option<String>| text.clone().filter(|text| !text.is_empty());
+    named(&collection).zip(named(&item)).or_else(|| {
+        let long = named(&long)?;
+        let (collection, _) = parse_server_id(&long)?;
+        Some((collection, long))
+    })
 }
 
 fn send(
@@ -1461,10 +1411,11 @@ fn send(
     };
     // 14.x sends WBXML; 12.x the message itself with query parameters.
     let (mime_bytes, save, source, replace) = if raw_mime {
-        let source = match (params.get("CollectionId"), params.get("ItemId")) {
-            (Some(collection), Some(item)) => Some((collection.to_string(), item.to_string())),
-            _ => None,
-        };
+        let source = source(
+            params.get("CollectionId").map(str::to_string),
+            params.get("ItemId").map(str::to_string),
+            params.get("LongId").map(str::to_string),
+        );
         (
             body.to_vec(),
             params
@@ -1485,10 +1436,11 @@ fn send(
             .clone()
             .unwrap_or_else(|| mime_part.text.clone().unwrap_or_default().into_bytes());
         let source = request.child("ComposeMail:Source").and_then(|s| {
-            Some((
-                s.value("ComposeMail:FolderId")?,
-                s.value("ComposeMail:ItemId")?,
-            ))
+            source(
+                s.value("ComposeMail:FolderId"),
+                s.value("ComposeMail:ItemId"),
+                s.value("ComposeMail:LongId"),
+            )
         });
         (
             data,
@@ -1518,18 +1470,29 @@ fn send(
         },
         None => None,
     };
-    let message = match (&original, command) {
-        (Some((_, original)), "SmartForward") if !replace => with_original(
-            &mime_bytes,
-            &rmail_common::maildir::read_message_file(&original.path)?,
-        ),
-        _ => mime_bytes.clone(),
-    };
-    let recipients = recipients(&message);
+    // Who it goes to is what the device wrote, before anything is added.
+    let recipients = recipients(&mime_bytes);
     if recipients.is_empty() {
         return Ok(failure("103"));
     }
-    let wire = without_bcc(&message);
+    // The device leaves the original to the server unless it says that it
+    // put it in itself. Without one the user would send less than they saw.
+    let message = if command == "SendMail" || replace {
+        mime_bytes
+    } else {
+        let Some(original) = original.as_ref().and_then(|(_, original)| {
+            rmail_common::maildir::read_message_file(&original.path).ok()
+        }) else {
+            return Ok(failure("150"));
+        };
+        if command == "SmartForward" {
+            super::smart::forward(&mime_bytes, &original)
+        } else {
+            super::smart::reply(&mime_bytes, &original)
+        }
+    };
+    let message = crate::outgoing::with_crlf(&message);
+    let wire = crate::outgoing::without_bcc(&message);
     let user = account.user.address.clone();
     let mail_root = account.state.mail_root.clone();
     let sent = tokio::runtime::Handle::current().block_on(rmail_common::local_submit::submit_as(
@@ -1549,55 +1512,26 @@ fn send(
         &account.user.domain,
         &account.user.localpart,
     );
-    if save {
-        let sent_folder = account
-            .folders()?
-            .into_iter()
-            .find(|f| f.special_use.as_deref() == Some("\\Sent"))
-            .map(|f| f.name)
-            .unwrap_or_else(|| "Sent".to_string());
-        if !imap_state::folder_exists(root, domain, local, &sent_folder).unwrap_or(false) {
-            let _ = imap_state::create_folder_with_special_use(
-                root,
-                domain,
-                local,
-                &sent_folder,
-                Some("\\Sent"),
-            );
-        }
-        imap_state::append_message(
+    // The message is out: whatever fails from here on, the device must not
+    // send it again.
+    if save && let Err(error) = crate::outgoing::keep_copy(root, domain, local, &message) {
+        webmail_log!("warn", "sent_copy_failed", { "address": user, "error": format!("{error:#}") });
+    }
+    if let Some((folder, original)) = original
+        && command != "SendMail"
+        && let Err(error) = crate::outgoing::mark_source(
             root,
             domain,
             local,
-            &sent_folder,
-            &message.replace_crlf(),
-            vec!["\\Seen".to_string()],
-        )?;
-    }
-    if let Some((folder, original)) = original {
-        let mut flags = original.flags.clone();
-        flags.push(if command == "SmartForward" {
-            "$Forwarded".to_string()
-        } else {
-            "\\Answered".to_string()
-        });
-        let _ = imap_state::set_uid_flags(root, domain, local, &folder, original.uid, flags);
+            &folder,
+            original.uid,
+            command == "SmartForward",
+        )
+    {
+        webmail_log!("warn", "source_flag_failed", { "address": user, "error": format!("{error:#}") });
     }
     // Success is an empty response (MS-ASCMD 2.2.1.17).
     Ok(StatusCode::OK.into_response())
-}
-
-trait CrLf {
-    fn replace_crlf(&self) -> Vec<u8>;
-}
-impl CrLf for Vec<u8> {
-    /// The message with CRLF line ends, as Maildir copies elsewhere have.
-    fn replace_crlf(&self) -> Vec<u8> {
-        String::from_utf8_lossy(self)
-            .replace("\r\n", "\n")
-            .replace('\n', "\r\n")
-            .into_bytes()
-    }
 }
 
 // ---------------------------------------------------------------------------

@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 use super::{Session, Shared, blocking, internal_error};
 use crate::jmap::identity;
 use crate::message_body;
+use crate::outgoing::special_folder;
 
 const MAX_RECIPIENTS: usize = 100;
 /// Largest signature kept (it may hold a small inline logo).
@@ -139,31 +140,6 @@ struct ComposeRequest {
     /// `/api/compose/entity` made of this request; sent as it is.
     #[serde(default)]
     entity: Option<String>,
-}
-
-/// The account's folder with special-use `attribute`, else one named
-/// `fallback`, created when missing.
-fn special_folder(
-    root: &std::path::Path,
-    domain: &str,
-    local: &str,
-    attribute: &str,
-    fallback: &str,
-) -> anyhow::Result<String> {
-    let folders = imap_state::list_folders(root, domain, local)?;
-    if let Some(folder) = folders
-        .iter()
-        .find(|f| f.special_use.as_deref() == Some(attribute))
-        .or_else(|| {
-            folders
-                .iter()
-                .find(|f| f.name.eq_ignore_ascii_case(fallback))
-        })
-    {
-        return Ok(folder.name.clone());
-    }
-    imap_state::create_folder_with_special_use(root, domain, local, fallback, Some(attribute))?;
-    Ok(fallback.to_string())
 }
 
 /// The user's identities (creating the default one the first time).
@@ -457,15 +433,7 @@ async fn send(app: State<Shared>, headers: HeaderMap, body: Body) -> Response {
     let message_id = wire.message_id.clone();
     let kept = blocking(move || {
         let (root, domain, local) = (&state.mail_root, &session.domain, &session.localpart);
-        let sent = special_folder(root, domain, local, "\\Sent", "Sent")?;
-        imap_state::append_message(
-            root,
-            domain,
-            local,
-            &sent,
-            &copy.bytes,
-            vec!["\\Seen".to_string()],
-        )?;
+        crate::outgoing::keep_copy(root, domain, local, &copy.bytes)?;
         if let Some(draft) = draft {
             let drafts = special_folder(root, domain, local, "\\Drafts", "Drafts")?;
             draft.delete(root, domain, local, &drafts);
@@ -476,19 +444,13 @@ async fn send(app: State<Shared>, headers: HeaderMap, body: Body) -> Response {
             && let Ok(location) = super::locate(&state, &session, &source.folder)
             && location.rights.contains(rmail_common::acl::Rights::WRITE)
         {
-            let flag = if source.kind == "forward" {
-                "$Forwarded"
-            } else {
-                "\\Answered"
-            };
-            let _ = rmail_common::classifier_store::set_keyword(
+            let _ = crate::outgoing::mark_source(
                 root,
                 &location.domain,
                 &location.localpart,
                 &location.folder,
                 source.uid,
-                flag,
-                true,
+                source.kind == "forward",
             );
         }
         Ok(())

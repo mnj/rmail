@@ -651,12 +651,17 @@ pub(crate) async fn fake_submission(
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
             let (read, mut write) = stream.into_split();
-            let mut lines = BufReader::new(read).lines();
+            let mut lines = BufReader::new(read).split(b'\n');
             write.write_all(b"220 test\r\n").await.unwrap();
             let mut envelope = Vec::new();
             let mut data = String::new();
             let mut in_data = false;
-            while let Ok(Some(line)) = lines.next_line().await {
+            while let Ok(Some(mut line)) = lines.next_segment().await {
+                line.pop_if(|byte| *byte == b'\r');
+                // Lines that are not UTF-8 are shown as Latin-1.
+                let line = String::from_utf8(line).unwrap_or_else(|error| {
+                    error.as_bytes().iter().map(|byte| *byte as char).collect()
+                });
                 if in_data {
                     if line == "." {
                         in_data = false;
