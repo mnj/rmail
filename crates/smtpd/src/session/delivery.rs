@@ -664,6 +664,7 @@ impl Session {
 
         let db_path = self.db_path.clone()?;
         let account = rcpt.to_string();
+        let db = db_path.clone();
         let source = tokio::task::spawn_blocking(move || {
             rmail_common::db::get_active_sieve_script(&db_path, &account)
         })
@@ -672,6 +673,7 @@ impl Session {
         .ok()??;
         let mail_from = self.tx.mail_from.as_deref().unwrap_or("");
         let filter = Filter {
+            db: db.clone(),
             mail_root: mail_root.to_path_buf(),
             domain: domain.to_string(),
             local: local.to_string(),
@@ -686,8 +688,8 @@ impl Session {
                 .map(|group| group.given.clone())
                 .collect(),
         };
-        let actions = match filter.run(filed.clone()).await {
-            Ok(outcome) => outcome.actions,
+        let (actions, tracked) = match filter.run(filed.clone()).await {
+            Ok(outcome) => (outcome.actions, outcome.tracked),
             Err(error) => {
                 let event = match error {
                     rmail_sieve::Error::Syntax { .. } => "sieve_script_invalid",
@@ -888,6 +890,14 @@ impl Session {
                 )
                 .await;
             stored |= kept;
+        }
+        // Not when nothing worked or the message was refused: it may come
+        // again, and is no duplicate then.
+        if stored
+            && !tracked.is_empty()
+            && let Err(error) = filter::remember(db, rcpt.to_string(), tracked).await
+        {
+            session_log!(self, "error", "sieve_duplicate_failed", { "rcpt": rcpt, "error": format!("{error:#}") });
         }
         Some(SieveOutcome { stored, kept })
     }

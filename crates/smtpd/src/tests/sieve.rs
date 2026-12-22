@@ -310,3 +310,50 @@ async fn sieve_reject_with_another_action_keeps_the_message() {
     assert_eq!(accepted(&responses), 1, "{responses:?}");
     assert_eq!(server.stored(ACCOUNT, "INBOX"), 1);
 }
+
+#[tokio::test]
+async fn sieve_duplicate_drops_the_second_copy() {
+    let script = "require \"duplicate\"; if duplicate { discard; }";
+    let mail = |id: &str| {
+        message(
+            "a@remote.test",
+            &[ACCOUNT],
+            &format!("Message-ID: {id}\r\nSubject: x\r\n\r\nb"),
+        )
+    };
+    let commands = [mail("<1@x>"), mail("<1@x>"), mail("<2@x>")].concat();
+    let (responses, server) = Server::new()
+        .script(ACCOUNT, script)
+        .session(&commands)
+        .await;
+    assert_eq!(accepted(&responses), 3, "{responses:?}");
+    assert_eq!(server.stored(ACCOUNT, "INBOX"), 2);
+}
+
+/// A message that could not be stored comes again and is not a duplicate of
+/// itself; one the script refused is refused each time.
+#[tokio::test]
+async fn sieve_duplicate_counts_only_delivered_messages() {
+    let mail = message(
+        "a@remote.test",
+        &[ACCOUNT],
+        "Message-ID: <1@x>\r\nSubject: x\r\n\r\nb",
+    );
+    let server = Server::new().script(ACCOUNT, "require \"duplicate\"; if duplicate { discard; }");
+    rmail_common::db::set_mailbox_quota(&server.db, ACCOUNT, Some(50)).unwrap();
+    let (responses, server) = server.session(&mail).await;
+    assert_eq!(accepted(&responses), 0, "{responses:?}");
+    rmail_common::db::set_mailbox_quota(&server.db, ACCOUNT, None).unwrap();
+    let (responses, server) = server.session(&mail).await;
+    assert_eq!(accepted(&responses), 1, "{responses:?}");
+    assert_eq!(server.stored(ACCOUNT, "INBOX"), 1);
+
+    let (responses, _) = Server::new()
+        .script(
+            ACCOUNT,
+            "require [\"duplicate\", \"reject\"]; if duplicate { discard; } else { reject \"no\"; }",
+        )
+        .session(&mail.repeat(2))
+        .await;
+    assert_eq!(accepted(&responses), 0, "{responses:?}");
+}

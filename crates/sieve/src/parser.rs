@@ -10,6 +10,10 @@ use crate::{Error, Script};
 
 const MAX_DEPTH: usize = 32;
 const MAX_SCRIPT_BYTES: usize = 1 << 20;
+/// How long `duplicate` remembers a message, unless told, and at most (RFC
+/// 7352 section 3.2).
+const DUPLICATE_SECONDS: u32 = 7 * 86_400;
+const MAX_DUPLICATE_SECONDS: u32 = 90 * 86_400;
 
 /// Extensions a script may `require`, as advertised by ManageSieve.
 pub const SUPPORTED_EXTENSIONS: &[&str] = &[
@@ -27,6 +31,7 @@ pub const SUPPORTED_EXTENSIONS: &[&str] = &[
     "index",
     "reject",
     "ereject",
+    "duplicate",
     "comparator-i;ascii-casemap",
     "comparator-i;octet",
     "comparator-i;ascii-numeric",
@@ -221,6 +226,9 @@ fn takes_value(tag: &str) -> bool {
             | "content"
             | "index"
             | "zone"
+            | "header"
+            | "uniqueid"
+            | "seconds"
     )
 }
 
@@ -646,6 +654,46 @@ impl Compiler {
                     what,
                     keys: self.texts(&parsed.pos[0], line, "keys")?,
                     m,
+                })
+            }
+            "duplicate" => {
+                no_tests()?;
+                self.need("duplicate", line)?;
+                arity(0)?;
+                let mut handle = None;
+                let mut id = None;
+                let mut seconds = DUPLICATE_SECONDS;
+                let mut last = false;
+                for (tag, value) in &parsed.tags {
+                    let text = |what: &str| match value {
+                        Some(value) => self.text(value, line, what),
+                        None => Err(Error::syntax(line, format!(":{tag} needs a value"))),
+                    };
+                    match tag.as_str() {
+                        "handle" => handle = Some(text(":handle")?),
+                        "header" | "uniqueid" if id.is_some() => {
+                            return Err(Error::syntax(
+                                line,
+                                "only one :header or :uniqueid is allowed",
+                            ));
+                        }
+                        "header" => id = Some(UniqueId::Header(text(":header")?)),
+                        "uniqueid" => id = Some(UniqueId::Text(text(":uniqueid")?)),
+                        "seconds" => {
+                            let Some(Arg::Num(number)) = value else {
+                                return Err(Error::syntax(line, ":seconds needs a number"));
+                            };
+                            seconds = (*number).min(u64::from(MAX_DUPLICATE_SECONDS)) as u32;
+                        }
+                        "last" => last = true,
+                        _ => return Err(Error::syntax(line, format!("unknown tag :{tag}"))),
+                    }
+                }
+                Ok(Test::Duplicate {
+                    handle,
+                    id: id.unwrap_or_else(|| UniqueId::Header(Text::literal("message-id"))),
+                    seconds,
+                    last,
                 })
             }
             "mailboxexists" => {

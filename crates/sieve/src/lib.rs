@@ -1,7 +1,7 @@
 //! A Sieve (RFC 5228) parser and interpreter with the `fileinto`, `envelope`,
 //! `imap4flags`, `copy`, `body`, `relational`, `vacation`, `mailbox`,
-//! `variables`, `subaddress`, `date`, `index`, `reject` and `ereject`
-//! extensions.
+//! `variables`, `subaddress`, `date`, `index`, `reject`, `ereject`
+//! and `duplicate` extensions.
 //!
 //! The crate does no I/O: [`Script::parse`] validates a script and
 //! [`Script::run_for`] returns the actions a delivery agent should carry out,
@@ -33,6 +33,7 @@ pub use eval::{Action, Outcome};
 pub use host::Host;
 pub use message::Message;
 pub use parser::SUPPORTED_EXTENSIONS;
+pub use rmail_common::sieve_duplicates::TrackedId;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {

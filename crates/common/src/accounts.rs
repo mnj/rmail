@@ -74,6 +74,7 @@ const OWNED: &[Owned] = &[
     owned("uid_sequences", &["address"], None),
     owned("sieve_scripts", &["account"], Some(&[])),
     owned("sieve_vacation", &["account"], None),
+    owned("sieve_duplicate", &["account"], None),
     owned("vacation_responses", &["account"], Some(&[])),
     owned("mailbox_acl", &["owner", "grantee"], Some(&[])),
     owned("dav_shares", &["owner", "grantee"], Some(&[])),

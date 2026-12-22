@@ -63,6 +63,14 @@ pub enum ZoneArg {
     Offset(Text),
 }
 
+/// What tells one message from another in `duplicate`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UniqueId {
+    /// The content of this header field.
+    Header(Text),
+    Text(Text),
+}
+
 /// What the `body` test looks at (RFC 5173 section 5).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BodyPart {
@@ -116,6 +124,13 @@ pub enum Test {
         what: BodyPart,
         keys: Vec<Text>,
         m: Match,
+    },
+    /// `duplicate` (RFC 7352).
+    Duplicate {
+        handle: Option<Text>,
+        id: UniqueId,
+        seconds: u32,
+        last: bool,
     },
     /// Every one of these mailboxes exists (RFC 5490 section 3.1).
     MailboxExists(Vec<Text>),

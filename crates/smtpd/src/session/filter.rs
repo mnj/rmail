@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use bytes::Bytes;
-use rmail_common::imap_state;
-use rmail_sieve::{Error, Host, Message, Outcome, Script};
+use rmail_common::{imap_state, sieve_duplicates};
+use rmail_sieve::{Error, Host, Message, Outcome, Script, TrackedId};
 
 /// Folders an account may have before scripts stop adding more. Folder names
 /// can come from the message (`fileinto "lists.${1}"`), so whoever writes to
@@ -38,9 +38,16 @@ fn ensure_folder_within(
     imap_state::create_folder(root, domain, local, name)
 }
 
+/// Remember the message IDs a script asked about, once its actions are done.
+pub(super) async fn remember(db: String, account: String, ids: Vec<TrackedId>) -> Result<()> {
+    tokio::task::spawn_blocking(move || sieve_duplicates::remember(Path::new(&db), &account, &ids))
+        .await?
+}
+
 /// What a run needs, owned, so it can leave the async threads: scripts read
 /// the mail store and may compare a lot of text.
 pub(super) struct Filter {
+    pub db: String,
     pub mail_root: PathBuf,
     pub domain: String,
     pub local: String,
@@ -77,6 +84,10 @@ impl Host for Filter {
         }
         imap_state::folder_exists(&self.mail_root, &self.domain, &self.local, name)
             .map_err(host_error)
+    }
+
+    fn seen_before(&self, handle: &str, id: &str) -> Result<bool, Error> {
+        sieve_duplicates::seen(Path::new(&self.db), &self.rcpt, handle, id).map_err(host_error)
     }
 }
 

@@ -1452,3 +1452,101 @@ fn reject_excludes_other_actions() {
         }
     }
 }
+
+/// An account that had messages with these handles and IDs.
+struct Seen(&'static [(&'static str, &'static str)]);
+
+impl Host for Seen {
+    fn seen_before(&self, handle: &str, id: &str) -> Result<bool, Error> {
+        match id {
+            "broken" => Err(Error::Host("no database".into())),
+            _ => Ok(self.0.contains(&(handle, id))),
+        }
+    }
+}
+
+fn tracked(handle: &str, id: &str, seconds: u32, from_last: bool) -> TrackedId {
+    TrackedId {
+        handle: handle.into(),
+        id: id.into(),
+        seconds,
+        from_last,
+    }
+}
+
+/// RFC 7352 section 3, after the examples of its section 5.
+#[test]
+fn duplicate_tests_and_what_they_track() {
+    let raw = b"Message-ID: <1@x.test>\r\nX-Event-ID: 42\r\nX-Event-ID: 43\r\nSubject: ALERT disk\r\n\r\n";
+    let account = Seen(&[("", "<1@x.test>"), ("notifier", "42"), ("", "disk")]);
+    let run = |test: &str| {
+        let script = Script::parse(&format!(
+            "require [\"duplicate\", \"variables\"]; if header :matches \"subject\" \"ALERT *\" {{ if {test} {{ discard; }} }}"
+        ))
+        .unwrap_or_else(|e| panic!("{e}\n{test}"));
+        let outcome = script.run_for(&Message::new(raw, "", ""), &account)?;
+        Ok::<_, Error>((outcome.actions == [Action::Discard], outcome.tracked))
+    };
+    let week = 7 * 86_400;
+    for (test, duplicate, id) in [
+        ("duplicate", true, tracked("", "<1@x.test>", week, false)),
+        (
+            "duplicate :header \"message-id\"",
+            true,
+            tracked("", "<1@x.test>", week, false),
+        ),
+        (
+            "duplicate :handle \"notifier\"",
+            false,
+            tracked("notifier", "<1@x.test>", week, false),
+        ),
+        (
+            "duplicate :header \"X-Event-ID\" :handle \"notifier\" :seconds 1800 :last",
+            true,
+            tracked("notifier", "42", 1800, true),
+        ),
+        (
+            "duplicate :uniqueid \"${1}\"",
+            true,
+            tracked("", "disk", week, false),
+        ),
+        (
+            "duplicate :uniqueid \"DISK\" :seconds 4294967296",
+            false,
+            tracked("", "DISK", 90 * 86_400, false),
+        ),
+    ] {
+        assert_eq!(run(test).unwrap(), (duplicate, vec![id]), "{test}");
+    }
+    // No ID, and an ID that is forgotten at once, are never duplicates.
+    for test in [
+        "duplicate :header \"x-none\"",
+        "duplicate :seconds 0",
+        "duplicate :header \"not a header\"",
+    ] {
+        assert_eq!(run(test).unwrap(), (false, vec![]), "{test}");
+    }
+    // Asking twice gives the same answer.
+    assert_eq!(
+        run("not anyof (duplicate :uniqueid \"new\", duplicate :uniqueid \"new\")").unwrap(),
+        (true, vec![tracked("", "new", week, false)])
+    );
+    assert!(matches!(
+        run("duplicate :uniqueid \"broken\""),
+        Err(Error::Host(_))
+    ));
+    let many: Vec<String> = (0..40)
+        .map(|n| format!("duplicate :uniqueid \"{n}\""))
+        .collect();
+    assert!(matches!(
+        run(&format!("anyof ({})", many.join(", "))),
+        Err(Error::Limit(_))
+    ));
+
+    let bad = |test: &str| err(&format!("require \"duplicate\"; if {test} {{ keep; }}"));
+    assert!(bad("duplicate :header \"a\" :uniqueid \"b\"").contains("only one"));
+    assert!(bad("duplicate :seconds \"5\"").contains("number"));
+    assert!(bad("duplicate :contains").contains("unknown tag"));
+    assert!(bad("duplicate \"a\"").contains("needs 0"));
+    assert!(err("if duplicate { keep; }").contains("\"duplicate\""));
+}

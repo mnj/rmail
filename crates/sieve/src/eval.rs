@@ -11,7 +11,7 @@ use crate::matching::{Work, count_matches, matches_any, truncated};
 use crate::message::{Message, header_text, parse_addresses, split_address};
 use crate::parser::plain_address;
 use crate::text::{Piece, Text};
-use crate::{Error, Script};
+use crate::{Error, Script, TrackedId};
 
 const MAX_ACTIONS: usize = 64;
 const MAX_REDIRECTS: usize = 4;
@@ -20,6 +20,8 @@ const MAX_FLAG_BYTES: usize = 128;
 /// All flags together, so a variable holds them.
 const MAX_FLAG_LIST_BYTES: usize = 4000;
 const MAX_VARIABLES: usize = 256;
+/// Message IDs one run may leave behind.
+const MAX_TRACKED: usize = 32;
 /// What the variables in one command or test may add to its strings.
 const MAX_EXPANSION: usize = 1 << 20;
 
@@ -51,6 +53,9 @@ pub enum Action {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Outcome {
     pub actions: Vec<Action>,
+    /// What `duplicate` asked about, to be remembered once the message is
+    /// delivered.
+    pub tracked: Vec<TrackedId>,
 }
 
 struct Run<'a, 'm> {
@@ -71,6 +76,7 @@ struct Run<'a, 'm> {
     matched: Vec<String>,
     /// When the run first asked for the time.
     now: Option<DateTime<FixedOffset>>,
+    tracked: Vec<TrackedId>,
 }
 
 pub(crate) fn run(script: &Script, msg: &Message<'_>, host: &dyn Host) -> Result<Outcome, Error> {
@@ -88,6 +94,7 @@ pub(crate) fn run(script: &Script, msg: &Message<'_>, host: &dyn Host) -> Result
         variables: HashMap::new(),
         matched: Vec::new(),
         now: None,
+        tracked: Vec::new(),
     };
     state.exec(&script.commands)?;
     if state.implicit_keep {
@@ -96,6 +103,7 @@ pub(crate) fn run(script: &Script, msg: &Message<'_>, host: &dyn Host) -> Result
     }
     Ok(Outcome {
         actions: state.actions,
+        tracked: state.tracked,
     })
 }
 
@@ -414,6 +422,49 @@ impl Run<'_, '_> {
         })
     }
 
+    /// Whether an earlier message had this ID. The ones of this message do
+    /// not count, so a script gets the same answer each time it asks (RFC
+    /// 7352 section 3).
+    fn duplicate(
+        &mut self,
+        handle: Option<&Text>,
+        id: &UniqueId,
+        seconds: u32,
+        from_last: bool,
+    ) -> Result<bool, Error> {
+        let handle = match handle {
+            Some(handle) => self.expand(handle)?,
+            None => String::new(),
+        };
+        let id = match id {
+            UniqueId::Text(text) => self.expand(text)?,
+            UniqueId::Header(name) => {
+                let found = self.headers(std::slice::from_ref(name), FieldIndex::All)?;
+                match found.first().map(|value| header_text(value)) {
+                    Some(id) if !id.is_empty() => id,
+                    // Without an ID there is nothing to recognise it by.
+                    _ => return Ok(false),
+                }
+            }
+        };
+        // A query of the server's database.
+        self.work.spend(1 << 20)?;
+        let seen = seconds > 0 && self.host.seen_before(&handle, &id)?;
+        let tracked = TrackedId {
+            handle,
+            id,
+            seconds,
+            from_last,
+        };
+        if seconds > 0 && !self.tracked.contains(&tracked) {
+            if self.tracked.len() >= MAX_TRACKED {
+                return Err(Error::Limit("too many message IDs"));
+            }
+            self.tracked.push(tracked);
+        }
+        Ok(seen)
+    }
+
     /// The headers called one of `names`, as sent. `index` counts them in
     /// the order they have in the message.
     fn headers(&mut self, names: &[Text], index: FieldIndex) -> Result<Vec<String>, Error> {
@@ -593,6 +644,12 @@ impl Run<'_, '_> {
                 }
                 .is_some()
             }
+            Test::Duplicate {
+                handle,
+                id,
+                seconds,
+                last,
+            } => self.duplicate(handle.as_ref(), id, *seconds, *last)?,
             Test::MailboxExists(names) => {
                 for name in &self.expand_all(names)? {
                     // Each is a query of the account's database.

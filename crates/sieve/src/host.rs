@@ -18,6 +18,12 @@ pub trait Host {
     fn mailbox_exists(&self, _name: &str) -> Result<bool, Error> {
         Ok(false)
     }
+
+    /// Whether an earlier message had this ID (RFC 7352). The IDs of this one
+    /// are in the outcome, to be remembered once it is delivered.
+    fn seen_before(&self, _handle: &str, _id: &str) -> Result<bool, Error> {
+        Ok(false)
+    }
 }
 
 /// No account: nothing exists.
