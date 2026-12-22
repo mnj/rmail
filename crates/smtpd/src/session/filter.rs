@@ -47,6 +47,8 @@ pub(super) struct Filter {
     pub source: String,
     pub mail_from: String,
     pub rcpt: String,
+    /// The RCPT addresses that led to `rcpt`.
+    pub given: Vec<String>,
 }
 
 impl Filter {
@@ -54,7 +56,8 @@ impl Filter {
     /// if there were none.
     pub(super) async fn run(self, data: Bytes) -> Result<Outcome, Error> {
         tokio::task::spawn_blocking(move || {
-            let message = Message::new(&data, &self.mail_from, &self.rcpt);
+            let message = Message::new(&data, &self.mail_from, &self.rcpt)
+                .with_given_recipients(self.given.clone());
             Script::parse(&self.source)?.run_for(&message, &self)
         })
         .await

@@ -108,3 +108,21 @@ async fn sieve_folder_names_from_messages_are_checked() {
     assert_eq!(server.stored(ACCOUNT, "Topic"), 1);
     assert_eq!(server.stored(ACCOUNT, "INBOX"), 2);
 }
+
+/// `envelope "to"` is the address the client gave, alias or not, and never
+/// one from an earlier message.
+#[tokio::test]
+async fn sieve_sees_the_recipient_as_given() {
+    let server = Server::new().script(
+        ACCOUNT,
+        "require [\"envelope\", \"subaddress\", \"variables\", \"fileinto\"]; if envelope :matches :detail \"to\" \"*\" { fileinto \"${1}\"; }",
+    );
+    rmail_common::db::add_alias(&server.db, "user+shop@example.test", &[ACCOUNT]).unwrap();
+    let body = "Subject: x\r\n\r\nb";
+    let mail = message("a@remote.test", &["user+shop@example.test"], body)
+        + &message("a@remote.test", &[ACCOUNT], body);
+    let (responses, server) = server.session(&mail).await;
+    assert_eq!(accepted(&responses), 2, "{responses:?}");
+    assert_eq!(server.stored(ACCOUNT, "shop"), 1);
+    assert_eq!(server.stored(ACCOUNT, "INBOX"), 1);
+}

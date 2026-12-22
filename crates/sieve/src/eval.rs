@@ -453,7 +453,7 @@ impl Run<'_, '_> {
                     .headers(names)?
                     .iter()
                     .flat_map(|value| parse_addresses(value))
-                    .map(|address| part_of(*part, &address))
+                    .filter_map(|address| part_of(*part, &address))
                     .collect();
                 self.matches(m, &values, keys)?
             }
@@ -463,16 +463,15 @@ impl Run<'_, '_> {
                 keys,
                 m,
             } => {
-                let values: Vec<String> = self
-                    .expand_all(names)?
-                    .iter()
-                    .filter_map(|name| match name.to_ascii_lowercase().as_str() {
-                        "from" => Some(&self.msg.envelope_from),
-                        "to" => Some(&self.msg.envelope_to),
-                        _ => None,
-                    })
-                    .map(|address| part_of(*part, address))
-                    .collect();
+                let mut values: Vec<String> = Vec::new();
+                for name in self.expand_all(names)? {
+                    let addresses = match name.to_ascii_lowercase().as_str() {
+                        "from" => std::slice::from_ref(&self.msg.envelope_from),
+                        "to" => &self.msg.given_to,
+                        _ => &[],
+                    };
+                    values.extend(addresses.iter().filter_map(|a| part_of(*part, a)));
+                }
                 self.matches(m, &values, keys)?
             }
             Test::Body { what, keys, m } => {
@@ -537,11 +536,21 @@ impl Run<'_, '_> {
     }
 }
 
-fn part_of(part: AddrPart, address: &str) -> String {
+/// Between the user and the detail in a local part (RFC 5233 section 4
+/// leaves the choice to the server).
+const DETAIL_SEPARATOR: char = '+';
+
+/// `None` when the address has no such part, which matches nothing.
+fn part_of(part: AddrPart, address: &str) -> Option<String> {
     let (local, domain) = split_address(address);
-    match part {
-        AddrPart::All => address.to_string(),
-        AddrPart::LocalPart => local.to_string(),
-        AddrPart::Domain => domain.to_string(),
-    }
+    let part = match part {
+        AddrPart::All => address,
+        AddrPart::LocalPart => local,
+        AddrPart::Domain => domain,
+        AddrPart::User => local
+            .split_once(DETAIL_SEPARATOR)
+            .map_or(local, |(user, _)| user),
+        AddrPart::Detail => local.split_once(DETAIL_SEPARATOR)?.1,
+    };
+    Some(part.to_string())
 }

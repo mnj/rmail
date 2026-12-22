@@ -21,6 +21,7 @@ pub const SUPPORTED_EXTENSIONS: &[&str] = &[
     "vacation",
     "mailbox",
     "variables",
+    "subaddress",
     "comparator-i;ascii-casemap",
     "comparator-i;octet",
     "comparator-i;ascii-numeric",
@@ -315,7 +316,7 @@ impl Compiler {
     ) -> Result<(Match, Option<AddrPart>), Error> {
         let mut kind = MatchKind::Is;
         let mut cmp = Comparator::AsciiCasemap;
-        let mut part = None;
+        let mut part: Option<AddrPart> = None;
         let mut kind_set = false;
         for (tag, value) in &parsed.tags {
             let mut set_kind = |new: MatchKind| {
@@ -324,6 +325,15 @@ impl Compiler {
                 }
                 kind_set = true;
                 kind = new;
+                Ok(())
+            };
+            // Scripts from before subaddress may have two; the last one counts.
+            let strict = self.ext.contains("subaddress");
+            let mut set_part = |new: AddrPart| {
+                if strict && part.is_some() {
+                    return Err(Error::syntax(line, "only one address part is allowed"));
+                }
+                part = Some(new);
                 Ok(())
             };
             match tag.as_str() {
@@ -376,9 +386,17 @@ impl Compiler {
                         self.need(&ext, line)?;
                     }
                 }
-                "all" if address => part = Some(AddrPart::All),
-                "localpart" if address => part = Some(AddrPart::LocalPart),
-                "domain" if address => part = Some(AddrPart::Domain),
+                "all" if address => set_part(AddrPart::All)?,
+                "localpart" if address => set_part(AddrPart::LocalPart)?,
+                "domain" if address => set_part(AddrPart::Domain)?,
+                "user" | "detail" if address => {
+                    self.need("subaddress", line)?;
+                    set_part(if tag == "user" {
+                        AddrPart::User
+                    } else {
+                        AddrPart::Detail
+                    })?;
+                }
                 other => return Err(Error::syntax(line, format!("unknown tag :{other}"))),
             }
         }

@@ -39,6 +39,9 @@ pub enum AddrPart {
     All,
     LocalPart,
     Domain,
+    /// The local part up to the separator, and what follows it (RFC 5233).
+    User,
+    Detail,
 }
 
 /// What the `body` test looks at (RFC 5173 section 5).

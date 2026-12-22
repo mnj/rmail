@@ -664,6 +664,13 @@ impl Session {
             source,
             mail_from: mail_from.to_string(),
             rcpt: rcpt.to_string(),
+            given: self
+                .tx
+                .groups
+                .iter()
+                .filter(|group| group.targets.iter().any(|target| target == rcpt))
+                .map(|group| group.given.clone())
+                .collect(),
         };
         let actions = match filter.run(filed.clone()).await {
             Ok(outcome) => outcome.actions,

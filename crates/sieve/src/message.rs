@@ -16,7 +16,11 @@ pub struct Message<'a> {
     /// The body's parts, read when a script first asks for them.
     parts: OnceLock<Body<'a>>,
     pub envelope_from: String,
+    /// The account the message is delivered to.
     pub envelope_to: String,
+    /// The recipient addresses as the client gave them, before aliases, which
+    /// is what `envelope "to"` looks at (RFC 5228 section 5.4).
+    pub(crate) given_to: Vec<String>,
 }
 
 impl<'a> Message<'a> {
@@ -44,7 +48,16 @@ impl<'a> Message<'a> {
             parts: OnceLock::new(),
             envelope_from: envelope_from.to_string(),
             envelope_to: envelope_to.to_string(),
+            given_to: vec![envelope_to.to_string()],
         }
+    }
+
+    /// The RCPT addresses that led to this account, when they are not its own.
+    pub fn with_given_recipients(mut self, given: Vec<String>) -> Self {
+        if !given.is_empty() {
+            self.given_to = given;
+        }
+        self
     }
 
     pub fn size(&self) -> u64 {

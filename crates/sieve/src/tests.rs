@@ -1126,3 +1126,73 @@ fn vacation_headers_are_encoded() {
         "Auto: Sø"
     );
 }
+
+/// The table of RFC 5233 section 4, and the parts of its section 5.
+#[test]
+fn subaddress_parts() {
+    let t = |part: &str, to: &str, key: &str| {
+        let script =
+            format!("require \"subaddress\"; if address :{part} \"To\" \"{key}\" {{ discard; }}");
+        run_with(
+            &script,
+            format!("To: {to}\r\n\r\n").as_bytes(),
+            "",
+            "b@x.test",
+        ) == vec![Action::Discard]
+    };
+    for (to, user, detail) in [
+        ("ken+sieve@example.org", "ken", Some("sieve")),
+        ("ken@example.org", "ken", None),
+        ("ken+@example.org", "ken", Some("")),
+        ("ken+a+b@example.org", "ken", Some("a+b")),
+        ("+x@example.org", "", Some("x")),
+        (
+            "\"ken+two words\"@example.org",
+            "\"ken",
+            Some("two words\""),
+        ),
+    ] {
+        assert!(t("user", to, &user.replace('"', "\\\"")), "{to}");
+        match detail {
+            Some(detail) => assert!(t("detail", to, &detail.replace('"', "\\\"")), "{to}"),
+            None => assert!(!t("detail :matches", to, "*"), "{to}"),
+        }
+    }
+    // An address without a detail is not an empty one, and does not count.
+    let count = |to: &str| {
+        run_with(
+            "require [\"subaddress\", \"relational\", \"comparator-i;ascii-numeric\"]; if address :count \"eq\" :comparator \"i;ascii-numeric\" :detail \"To\" \"1\" { discard; }",
+            format!("To: {to}\r\n\r\n").as_bytes(),
+            "",
+            "b@x.test",
+        ) == vec![Action::Discard]
+    };
+    assert!(count("a@x.test, b+c@x.test"));
+    assert!(!count("a@x.test, b@x.test"));
+    assert!(err("if address :user \"to\" \"a\" { keep; }").contains("subaddress"));
+    assert!(
+        err("require \"subaddress\"; if address :user :detail \"to\" \"a\" { keep; }")
+            .contains("only one address part")
+    );
+}
+
+/// `envelope "to"` is the address the sender used; vacation still answers
+/// for the account.
+#[test]
+fn the_envelope_recipient_is_the_one_given() {
+    let raw = b"To: Info+shop@x.test, bob@x.test\r\nSubject: hi\r\n\r\n";
+    let message = Message::new(raw, "a@y.test", "bob@x.test")
+        .with_given_recipients(vec!["Info+shop@x.test".into()]);
+    let run = |script: &str| Script::parse(script).unwrap().run(&message).unwrap();
+    assert_eq!(
+        run(
+            "require [\"envelope\", \"subaddress\"]; if envelope :detail \"to\" \"shop\" { discard; }"
+        ),
+        vec![Action::Discard]
+    );
+    assert_eq!(
+        run("require \"envelope\"; if envelope \"to\" \"bob@x.test\" { discard; }"),
+        vec![keep()]
+    );
+    assert_eq!(vac().reply_target(&message).as_deref(), Some("a@y.test"));
+}
