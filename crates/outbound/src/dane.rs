@@ -49,6 +49,18 @@ impl TlsaRecord {
         matches!(self.usage, 2 | 3) && self.selector <= 1 && self.mtype <= 2
     }
 
+    /// The record in presentation format (RFC 6698 section 2.2), as TLS
+    /// reports name it.
+    fn presentation(&self) -> String {
+        format!(
+            "{} {} {} {}",
+            self.usage,
+            self.selector,
+            self.mtype,
+            hex::encode(&self.data)
+        )
+    }
+
     fn matches(&self, cert: &X509Ref) -> bool {
         let target = match self.selector {
             0 => cert.to_der(),
@@ -106,6 +118,15 @@ impl TlsRequirement<'_> {
             _ => None,
         }
     }
+}
+
+/// A host's usable TLSA records, one per line, for TLS reports.
+pub(crate) fn describe_records(records: &[TlsaRecord]) -> String {
+    records
+        .iter()
+        .map(TlsaRecord::presentation)
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// How an established session's peer was authenticated.

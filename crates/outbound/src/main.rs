@@ -63,6 +63,21 @@ struct MtaStsPolicy {
     max_age: Duration,
 }
 
+impl MtaStsPolicy {
+    /// The policy as TLS reports name it, a line per field.
+    fn describe(&self) -> String {
+        let mode = match self.mode {
+            MtaStsMode::Enforce => "enforce",
+            MtaStsMode::Testing => "testing",
+            MtaStsMode::None => "none",
+        };
+        let mut lines = vec!["version: STSv1".to_string(), format!("mode: {mode}")];
+        lines.extend(self.mx.iter().map(|mx| format!("mx: {mx}")));
+        lines.push(format!("max_age: {}", self.max_age.as_secs()));
+        lines.join("\n")
+    }
+}
+
 #[derive(Debug, Clone)]
 struct CachedMtaStsPolicy {
     /// The `id` in the `_mta-sts` TXT record when the policy was fetched.
@@ -2837,43 +2852,10 @@ async fn tls_report_recipients(resolver: &TokioAsyncResolver, domain: &str) -> T
         return TlsReportTargets::default();
     }
     https.truncate(10);
-    let candidates = valid_records.into_iter().flatten().take(10);
-    let mut authorized = Vec::new();
-    for recipient in candidates {
-        let Some((_, report_domain)) = recipient.rsplit_once('@') else {
-            continue;
-        };
-        if report_domain.eq_ignore_ascii_case(domain) {
-            authorized.push(recipient);
-            continue;
-        }
-        let authorization_name = format!("{domain}._report._smtp._tls.{report_domain}");
-        let permitted = resolver
-            .txt_lookup(authorization_name)
-            .await
-            .ok()
-            .is_some_and(|records| {
-                records.iter().any(|record| {
-                    let value = record
-                        .txt_data()
-                        .iter()
-                        .flat_map(|part| part.iter().copied())
-                        .map(char::from)
-                        .collect::<String>();
-                    value
-                        .split(';')
-                        .map(str::trim)
-                        .any(|field| field.eq_ignore_ascii_case("v=TLSRPTv1"))
-                })
-            });
-        if permitted {
-            authorized.push(recipient);
-        }
-    }
-    TlsReportTargets {
-        mail: authorized,
-        https,
-    }
+    // Unlike DMARC, RFC 8460 defines no record by which another domain agrees
+    // to receive the reports, so every address in the policy gets them.
+    let mail = valid_records.into_iter().flatten().take(10).collect();
+    TlsReportTargets { mail, https }
 }
 
 /// POST a gzipped report to an https: rua target; any 2xx is success.
@@ -3240,6 +3222,10 @@ async fn attempt_delivery(
         tracking_id,
     } = delivery;
     let mut targets = targets.iter().collect::<Vec<_>>();
+    let mta_sts_text = mta_sts_policy
+        .as_ref()
+        .map(MtaStsPolicy::describe)
+        .unwrap_or_default();
     let mta_sts_enforced = mta_sts_policy
         .as_ref()
         .is_some_and(|policy| policy.mode == MtaStsMode::Enforce);
@@ -3258,7 +3244,7 @@ async fn attempt_delivery(
                     "no recipient MX matches the active MTA-STS policy (rejected: {})",
                     mismatched.join(", ")
                 );
-                rmail_common::tlsrpt::record_failure(domain, "sts", "", &diagnostic);
+                rmail_common::tlsrpt::record_failure(domain, "sts", &mta_sts_text, "", &diagnostic);
                 anyhow::bail!(diagnostic);
             }
         } else if !mismatched.is_empty() {
@@ -3275,7 +3261,7 @@ async fn attempt_delivery(
         match dane::mx_is_secure(domain).await {
             Ok(secure) => secure,
             Err(error) => {
-                rmail_common::tlsrpt::record_failure(domain, "tlsa", "", &format!("{error:#}"));
+                rmail_common::tlsrpt::record_failure(domain, "tlsa", "", "", &format!("{error:#}"));
                 return Err(error);
             }
         }
@@ -3307,6 +3293,7 @@ async fn attempt_delivery(
                     rmail_common::tlsrpt::record_failure(
                         domain,
                         "tlsa",
+                        "",
                         &key.host,
                         &format!("{error:#}"),
                     );
@@ -3398,10 +3385,19 @@ async fn attempt_delivery(
                 .is_some_and(|policy| policy.mode != MtaStsMode::None)
                 .then_some("sts")
         });
+        let policy_text = match (&dane_lookup, report_policy) {
+            (dane::DaneLookup::Secure(records), Some("tlsa")) => dane::describe_records(records),
+            _ => mta_sts_text.clone(),
+        };
         if fresh_session && let Some(policy_type) = report_policy {
             match &connection {
                 Ok(connection) if connection.tls != dane::TlsAuth::Plaintext => {
-                    rmail_common::tlsrpt::record_success(domain, policy_type, &key.host);
+                    rmail_common::tlsrpt::record_success(
+                        domain,
+                        policy_type,
+                        &policy_text,
+                        &key.host,
+                    );
                 }
                 // Only a `testing` policy gets here unencrypted: `enforce`
                 // refuses plaintext above. Testing exists to report this.
@@ -3412,6 +3408,7 @@ async fn attempt_delivery(
                     rmail_common::tlsrpt::record_failure(
                         domain,
                         policy_type,
+                        &policy_text,
                         &key.host,
                         &diagnostic,
                     );
@@ -3424,6 +3421,7 @@ async fn attempt_delivery(
                         rmail_common::tlsrpt::record_failure(
                             domain,
                             policy_type,
+                            &policy_text,
                             &key.host,
                             &diagnostic,
                         );
@@ -5009,6 +5007,44 @@ mod tests {
         .await
         .unwrap();
         server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn tls_reports_go_to_addresses_in_other_domains() {
+        const DNS_TXT: u16 = 16;
+        let resolver = loopback_dns(|name, record_type| {
+            assert_eq!((name, record_type), ("_smtp._tls.reported.test.", DNS_TXT));
+            let text = b"v=TLSRPTv1; rua=mailto:tls@reports.example,mailto:tls@reported.test,https://reports.example/v1";
+            let mut rdata = vec![text.len() as u8];
+            rdata.extend_from_slice(text);
+            Some((0, vec![rdata]))
+        })
+        .await;
+        assert_eq!(
+            tls_report_recipients(&resolver, "reported.test").await,
+            TlsReportTargets {
+                mail: vec!["tls@reports.example".into(), "tls@reported.test".into()],
+                https: vec!["https://reports.example/v1".into()],
+            }
+        );
+    }
+
+    #[test]
+    fn applied_policies_are_described_for_tls_reports() {
+        assert_eq!(
+            enforced_policy("*.mail.test").describe(),
+            "version: STSv1\nmode: enforce\nmx: *.mail.test\nmax_age: 86400"
+        );
+        let record = |data: &[u8]| dane::TlsaRecord {
+            usage: 3,
+            selector: 1,
+            mtype: 1,
+            data: data.to_vec(),
+        };
+        assert_eq!(
+            dane::describe_records(&[record(&[0xab, 1]), record(&[2])]),
+            "3 1 1 ab01\n3 1 1 02"
+        );
     }
 
     #[test]
