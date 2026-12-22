@@ -102,6 +102,17 @@ struct OverviewSummary {
     queue: QueueSummary,
     used_bytes: u64,
     near_quota: Vec<QuotaPressure>,
+    /// Routes whose relay refuses the stored credentials.
+    refused_relays: Vec<RefusedRelay>,
+}
+
+#[derive(Serialize)]
+struct RefusedRelay {
+    /// The route's domain, or `*`.
+    domain: String,
+    host: String,
+    #[serde(flatten)]
+    failure: rmail_common::transport::AuthFailure,
 }
 
 #[derive(Clone, Default)]
@@ -844,7 +855,23 @@ fn overview_summary_sync(
             .then_with(|| a.address.cmp(&b.address))
     });
 
+    let refused_relays = routing
+        .routes
+        .iter()
+        .filter_map(|route| match (&route.action, &route.auth_failure) {
+            (rmail_common::transport::RouteAction::Relay { host, .. }, Some(failure)) => {
+                Some(RefusedRelay {
+                    domain: route.domain.clone(),
+                    host: host.clone(),
+                    failure: failure.clone(),
+                })
+            }
+            _ => None,
+        })
+        .collect();
+
     Ok(OverviewSummary {
+        refused_relays,
         used_bytes: accounts.iter().map(|account| account.used_bytes).sum(),
         near_quota,
         accounts: accounts.len(),
@@ -1616,6 +1643,23 @@ mod tests {
         let queue = mail_root.join("outbound/maildrop/queue");
         fs::create_dir_all(&queue).expect("queue dir");
         fs::write(queue.join("msg.eml"), b"body").expect("queue message");
+        rmail_common::transport::set_route(
+            &db_path,
+            "*",
+            rmail_common::transport::RouteAction::Relay {
+                host: "relay.example.test".into(),
+                port: 587,
+                implicit_tls: false,
+                username: Some("rmail".into()),
+                password: Some("stale-secret".into()),
+            },
+        )
+        .expect("set route");
+        let route = rmail_common::transport::lookup(&db_path, "example.net")
+            .expect("look up route")
+            .expect("route");
+        rmail_common::transport::record_auth_failure(&db_path, &route, "535 5.7.8 rejected")
+            .expect("note refusal");
 
         let request = "GET /api/overview HTTP/1.1\r\nHost: localhost\r\n\r\n".to_string();
         let response = send_request_with_db(
@@ -1638,6 +1682,10 @@ mod tests {
         assert_eq!(near_quota.len(), 1, "{response}");
         assert_eq!(near_quota[0]["address"], "alice@example.test");
         assert_eq!(near_quota[0]["quota_bytes"], 16);
+        assert_eq!(body["refused_relays"][0]["domain"], "*", "{response}");
+        assert_eq!(body["refused_relays"][0]["host"], "relay.example.test");
+        assert_eq!(body["refused_relays"][0]["error"], "535 5.7.8 rejected");
+        assert!(!response.contains("stale-secret"), "{response}");
         assert!(
             response.contains("\"domain\":\"example.test\""),
             "{response}"

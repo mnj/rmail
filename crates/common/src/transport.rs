@@ -37,11 +37,34 @@ pub struct Route {
     pub action: RouteAction,
     /// Whether a password is stored (the password itself is never returned).
     pub has_password: bool,
+    /// Set while the relay refuses the stored credentials. Its mail waits in
+    /// the queue until they are corrected.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auth_failure: Option<AuthFailure>,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AuthFailure {
+    /// The relay's reply to the latest refused attempt.
+    pub error: String,
+    /// Unix time of the first refusal since the credentials last worked.
+    pub since: i64,
+}
+
+/// Relays that refuse their credentials, by route. A table of its own, so
+/// that daemons work on a database from before it existed.
+const AUTH_FAILURES_SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS relay_auth_failures (
+        domain TEXT PRIMARY KEY,
+        error TEXT NOT NULL,
+        since INTEGER NOT NULL
+    ) WITHOUT ROWID;
+";
 
 fn open(db_path: &Path) -> Result<Connection> {
     let conn = Connection::open(db_path)?;
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    conn.execute_batch(AUTH_FAILURES_SCHEMA)?;
     Ok(conn)
 }
 
@@ -109,7 +132,8 @@ pub fn set_route(db_path: &Path, domain: &str, mut action: RouteAction) -> Resul
         *password = stored_password;
     }
     validate(&action)?;
-    let conn = open(db_path)?;
+    let mut conn = open(db_path)?;
+    let tx = conn.transaction()?;
     let (kind, host, port, implicit_tls, username, password, reply) = match &action {
         RouteAction::Relay {
             host,
@@ -130,7 +154,7 @@ pub fn set_route(db_path: &Path, domain: &str, mut action: RouteAction) -> Resul
             ("reject", None, None, false, None, None, Some(reply.clone()))
         }
     };
-    conn.execute(
+    tx.execute(
         "INSERT OR REPLACE INTO transport_routes
            (domain, kind, host, port, implicit_tls, username, password, reply, updated_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, strftime('%s','now'))",
@@ -145,18 +169,68 @@ pub fn set_route(db_path: &Path, domain: &str, mut action: RouteAction) -> Resul
             reply
         ],
     )?;
+    // Whatever was refused is in the past; the next delivery tells.
+    tx.execute(
+        "DELETE FROM relay_auth_failures WHERE domain = ?1",
+        params![domain],
+    )?;
+    tx.commit()?;
     get_route(db_path, &domain)?.context("stored route vanished")
 }
 
 pub fn delete_route(db_path: &Path, domain: &str) -> Result<bool> {
     let domain = normalize_domain(domain)?;
-    Ok(open(db_path)?.execute(
+    let mut conn = open(db_path)?;
+    let tx = conn.transaction()?;
+    let deleted = tx.execute(
         "DELETE FROM transport_routes WHERE domain = ?1",
         params![domain],
-    )? > 0)
+    )?;
+    tx.execute(
+        "DELETE FROM relay_auth_failures WHERE domain = ?1",
+        params![domain],
+    )?;
+    tx.commit()?;
+    Ok(deleted > 0)
 }
 
-const COLUMNS: &str = "domain, kind, host, port, implicit_tls, username, password, reply";
+/// Note that the relay of `route` refused its credentials with `error`.
+/// Ignored when the route was edited since `route` was looked up, so a
+/// delivery that was under way cannot blame the new credentials.
+pub fn record_auth_failure(db_path: &Path, route: &Route, error: &str) -> Result<()> {
+    let RouteAction::Relay {
+        host,
+        port,
+        username,
+        password,
+        ..
+    } = &route.action
+    else {
+        return Ok(());
+    };
+    let error: String = error.chars().take(500).collect();
+    open(db_path)?.execute(
+        "INSERT INTO relay_auth_failures (domain, error, since)
+         SELECT domain, ?2, strftime('%s','now') FROM transport_routes
+          WHERE domain = ?1 AND host IS ?3 AND port IS ?4 AND username IS ?5 AND password IS ?6
+         ON CONFLICT(domain) DO UPDATE SET error = excluded.error",
+        params![route.domain, error, host, port, username, password],
+    )?;
+    Ok(())
+}
+
+/// Note that the relay of the route for `domain` accepted its credentials.
+pub fn clear_auth_failure(db_path: &Path, domain: &str) -> Result<()> {
+    open(db_path)?.execute(
+        "DELETE FROM relay_auth_failures WHERE domain = ?1",
+        params![domain],
+    )?;
+    Ok(())
+}
+
+const SELECT: &str = "SELECT r.domain, kind, host, port, implicit_tls, username, password, reply,
+        f.error, f.since
+   FROM transport_routes r LEFT JOIN relay_auth_failures f ON f.domain = r.domain";
 
 fn row_to_route(row: &rusqlite::Row<'_>) -> rusqlite::Result<Route> {
     let kind: String = row.get(1)?;
@@ -178,13 +252,17 @@ fn row_to_route(row: &rusqlite::Row<'_>) -> rusqlite::Result<Route> {
         domain: row.get(0)?,
         action,
         has_password: password.is_some(),
+        auth_failure: row
+            .get::<_, Option<String>>(8)?
+            .zip(row.get(9)?)
+            .map(|(error, since)| AuthFailure { error, since }),
     })
 }
 
 fn get_route_with_secret(db_path: &Path, domain: &str) -> Result<Option<Route>> {
     Ok(open(db_path)?
         .query_row(
-            &format!("SELECT {COLUMNS} FROM transport_routes WHERE domain = ?1"),
+            &format!("{SELECT} WHERE r.domain = ?1"),
             params![domain],
             row_to_route,
         )
@@ -206,9 +284,8 @@ pub fn get_route(db_path: &Path, domain: &str) -> Result<Option<Route>> {
 /// Every route, without passwords.
 pub fn list_routes(db_path: &Path) -> Result<Vec<Route>> {
     let conn = open(db_path)?;
-    let mut statement = conn.prepare(&format!(
-        "SELECT {COLUMNS} FROM transport_routes ORDER BY domain = '*' DESC, domain"
-    ))?;
+    let mut statement =
+        conn.prepare(&format!("{SELECT} ORDER BY r.domain = '*' DESC, r.domain"))?;
     let routes = statement
         .query_map([], row_to_route)?
         .map(|route| route.map(without_secret))
@@ -280,6 +357,53 @@ mod tests {
         );
         assert!(delete_route(&db, "*").unwrap());
         assert_eq!(lookup(&db, "example.net").unwrap(), None);
+    }
+
+    #[test]
+    fn refused_credentials_are_noted_until_they_work_or_change() {
+        let (_dir, db) = db();
+        // A database from before the table existed.
+        Connection::open(&db)
+            .unwrap()
+            .execute_batch("DROP TABLE IF EXISTS relay_auth_failures")
+            .unwrap();
+        let noted = || get_route(&db, "*").unwrap().unwrap().auth_failure;
+        set_route(&db, "*", relay("relay.example", Some("u"), Some("old"))).unwrap();
+        let route = lookup(&db, "x.example").unwrap().unwrap();
+        assert_eq!(route.auth_failure, None);
+
+        record_auth_failure(&db, &route, "535 5.7.8 bad password").unwrap();
+        let first = noted().unwrap();
+        assert_eq!(first.error, "535 5.7.8 bad password");
+        Connection::open(&db)
+            .unwrap()
+            .execute("UPDATE relay_auth_failures SET since = 1000", [])
+            .unwrap();
+        record_auth_failure(&db, &route, "535 5.7.8 still bad").unwrap();
+        assert_eq!(
+            noted(),
+            Some(AuthFailure {
+                error: "535 5.7.8 still bad".into(),
+                since: 1000
+            })
+        );
+        assert!(list_routes(&db).unwrap()[0].auth_failure.is_some());
+        clear_auth_failure(&db, "*").unwrap();
+        assert_eq!(noted(), None);
+
+        // Correcting the password clears the note, and a delivery that still
+        // used the old one does not bring it back.
+        record_auth_failure(&db, &route, "535").unwrap();
+        set_route(&db, "*", relay("relay.example", Some("u"), Some("new"))).unwrap();
+        assert_eq!(noted(), None);
+        record_auth_failure(&db, &route, "535").unwrap();
+        assert_eq!(noted(), None);
+
+        let route = lookup(&db, "x.example").unwrap().unwrap();
+        record_auth_failure(&db, &route, "535").unwrap();
+        assert!(delete_route(&db, "*").unwrap());
+        set_route(&db, "*", relay("relay.example", None, None)).unwrap();
+        assert_eq!(noted(), None);
     }
 
     #[test]

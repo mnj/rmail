@@ -91,6 +91,9 @@ export function OverviewPage({ navigate }: { navigate: (page: Page) => void }) {
     attention.push({ key: `silent-${service.service}`, tone: 'warn', text: <><strong>{serviceLabels[service.service] || service.service}</strong> is not reporting; it is stopped, or was not restarted after an update</>, page: 'system' });
   }
   if (queue && queue.failed > 0) attention.push({ key: 'failed', tone: 'error', text: <>{plural(queue.failed, 'outbound message')} failed permanently</>, page: 'delivery' });
+  for (const relay of data?.refused_relays || []) {
+    attention.push({ key: `relay-${relay.domain}`, tone: 'error', text: <>Relay <code>{relay.host}</code> refuses the stored username or password, so mail for {relay.domain === '*' ? 'all other domains' : <strong>{relay.domain}</strong>} is waiting in the queue</>, page: 'routing' });
+  }
   if (queue && queue.queued > 25) attention.push({ key: 'backlog', tone: 'warn', text: <>{numberFmt.format(queue.queued)} messages are waiting for delivery</>, page: 'delivery' });
   for (const [name, check] of Object.entries(ready.data?.checks || {})) {
     // Stopped services have their own entries above.

@@ -632,7 +632,15 @@ fn explain_error(control: &QueueControl, error: &str) -> String {
     } else if has(&["(deliverby)"]) || detail == Some("4.7") {
         "It could not be delivered in the time allowed."
     } else if has(&["auth rejected"]) {
-        "The relay did not accept the user name and password set for it."
+        if code.is_some_and(|code| code < 500) {
+            "The relay could not check the user name and password set for it."
+        } else {
+            "The relay did not accept the user name and password set for it. Correct them on the Routing page."
+        }
+    } else if has(&["its credentials are not sent"]) {
+        "The connection to the relay is not secure, so the user name and password set for it were not sent."
+    } else if has(&["does not offer auth"]) {
+        "The relay offers no way to sign in that this server supports."
     } else if has(&["greylist", "graylist"]) {
         "The recipient's server makes unknown senders wait (greylisting). A later attempt normally succeeds."
     } else if has(&["null mx"]) {
@@ -1135,6 +1143,48 @@ mod tests {
             ),
             "Given up after 120 hours. The recipient's mailbox is full."
         );
+        // The worker's own errors, which come without a reply code.
+        for (error, status, expected) in [
+            (
+                "recipient domain far.test does not exist",
+                Some("5.1.2"),
+                "does not exist",
+            ),
+            (
+                "recipient domain far.test publishes a Null MX record",
+                Some("5.1.10"),
+                "does not accept mail",
+            ),
+            (
+                "remote host mx.far.test refused STARTTLS: 454 4.7.0 not now",
+                None,
+                "secure connection",
+            ),
+            (
+                "TLS handshake with mx.far.test timed out",
+                None,
+                "secure connection",
+            ),
+            ("timed out waiting for SMTP reply", None, "took too long"),
+            (
+                "timed out sending to the SMTP server",
+                None,
+                "took too long",
+            ),
+            (
+                "relay mx.far.test does not offer TLS, so its credentials are not sent",
+                None,
+                "were not sent",
+            ),
+            (
+                "relay mx.far.test does not offer AUTH PLAIN",
+                None,
+                "no way to sign in",
+            ),
+        ] {
+            let text = explain_with(error, None, status);
+            assert!(text.contains(expected), "{error}: {text}");
+        }
         assert!(explain_with("STARTTLS", None, None).contains("secure connection"));
         assert_eq!(explain_with("odd", None, None), "Delivery failed.");
         assert_eq!(explain(&QueueControl::new(0)), None);

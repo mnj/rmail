@@ -837,9 +837,7 @@ async fn process_claim(
             let return_deadline_passed = deliver_by.is_some_and(|by| {
                 by.mode == rmail_common::outbound::DeliverByMode::Return && now >= by.deadline
             });
-            let permanent = smtp_failure.is_some_and(SmtpReplyError::is_permanent)
-                || policy_failure.is_some()
-                || return_deadline_passed;
+            let permanent = is_definitive(&failure) || return_deadline_passed;
             control.last_smtp_code = smtp_failure.map(|failure| failure.code);
             control.last_enhanced_status = smtp_failure
                 .and_then(|failure| failure.enhanced_status.clone())
@@ -1791,8 +1789,15 @@ impl SmtpReplyError {
         }
     }
 
+    /// Whether the message was refused for good. A relay that rejects our
+    /// credentials says nothing about the message: it waits in the queue
+    /// until the route is corrected.
     fn is_permanent(&self) -> bool {
-        self.code / 100 == 5
+        self.code / 100 == 5 && !self.is_refused_login()
+    }
+
+    fn is_refused_login(&self) -> bool {
+        self.code / 100 == 5 && self.command == "AUTH"
     }
 }
 
@@ -3048,6 +3053,9 @@ async fn deliver_to_remote(
         }
         None => None,
     };
+    let relay_route = route
+        .clone()
+        .filter(|route| route.has_password && DB_PATH.get().is_some());
     match route.map(|route| route.action) {
         Some(rmail_common::transport::RouteAction::Relay {
             host,
@@ -3238,6 +3246,9 @@ async fn deliver_to_remote(
                 .await
             }
         };
+        if fresh_session && let Some(route) = relay_route.as_ref() {
+            note_relay_login(route, connection.as_ref().err()).await;
+        }
         // TLS-RPT counts sessions, not messages: a reused connection is not new.
         // Sessions are reported against the DANE or MTA-STS policy, if any.
         let report_policy = requirement.report_policy().or_else(|| {
@@ -3349,6 +3360,45 @@ async fn deliver_to_remote(
     let error = last_delivery_error
         .unwrap_or_else(|| anyhow::anyhow!("failed to connect to any MX/A host"));
     Err(error)
+}
+
+/// Keep the route's record of refused credentials current, for the admin
+/// console. `error` is why the session failed, if it did.
+async fn note_relay_login(route: &rmail_common::transport::Route, error: Option<&anyhow::Error>) {
+    let Some(db_path) = DB_PATH.get() else {
+        return;
+    };
+    let refusal = error.and_then(|error| {
+        error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<SmtpReplyError>())
+            .filter(|reply| reply.is_refused_login())
+            .map(ToString::to_string)
+    });
+    // A relay that could not be reached proves nothing either way.
+    if refusal.is_none() && (error.is_some() || route.auth_failure.is_none()) {
+        return;
+    }
+    let route = route.clone();
+    let updated = tokio::task::spawn_blocking(move || match refusal {
+        Some(refusal) => {
+            rmail_common::structured_log!(
+                "error", "outbound", "relay_login_refused",
+                { "route": route.domain, "error": refusal }
+            );
+            rmail_common::transport::record_auth_failure(db_path, &route, &refusal)
+        }
+        None => rmail_common::transport::clear_auth_failure(db_path, &route.domain),
+    })
+    .await;
+    let error = match updated {
+        Ok(Ok(())) => return,
+        Ok(Err(error)) => format!("{error:#}"),
+        Err(error) => error.to_string(),
+    };
+    rmail_common::structured_log!(
+        "error", "outbound", "relay_login_state_failed", { "error": error }
+    );
 }
 
 async fn smtp_noop(
@@ -3722,6 +3772,10 @@ mod tests {
         let permanent = SmtpReplyError::new("RCPT TO", 550, "550 5.1.1 no such user\r\n".into());
         assert!(permanent.is_permanent());
         assert_eq!(permanent.enhanced_status.as_deref(), Some("5.1.1"));
+
+        // Wrong relay credentials are the server's problem, not the message's.
+        let login = SmtpReplyError::new("AUTH", 535, "535 5.7.8 bad credentials\r\n".into());
+        assert!(!login.is_permanent());
 
         let legacy_transient = SmtpReplyError::new("DATA", 451, "451 try later\r\n".into());
         assert!(!legacy_transient.is_permanent());
@@ -4757,6 +4811,8 @@ mod tests {
         (key, cert.build())
     }
 
+    const LOGIN_ACCEPTED: &str = "235 2.7.0 Accepted\r\n";
+
     /// A relay that offers STARTTLS with `tls` (or no TLS at all) and
     /// returns the first command it receives after EHLO, if any.
     async fn fake_relay(
@@ -4765,6 +4821,7 @@ mod tests {
             openssl::pkey::PKey<openssl::pkey::Private>,
             openssl::x509::X509,
         )>,
+        login_reply: &str,
     ) -> Option<String> {
         use openssl::ssl::{Ssl, SslAcceptor, SslMethod};
         use tokio::io::AsyncBufReadExt;
@@ -4826,7 +4883,7 @@ mod tests {
         }
         secure
             .get_mut()
-            .write_all(b"235 2.7.0 Accepted\r\n")
+            .write_all(login_reply.as_bytes())
             .await
             .unwrap();
         Some(line)
@@ -4984,6 +5041,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_refused_relay_login_defers_mail_and_is_shown_to_the_admin() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = TrackingHub::start(dir.path(), "outbound-test").unwrap();
+        let resolver = outbound_resolver().await.unwrap();
+        let db = route_database();
+        rmail_common::transport::set_route(
+            db,
+            "login.test",
+            rmail_common::transport::RouteAction::Relay {
+                host: "127.0.0.1".into(),
+                port: 587,
+                implicit_tls: false,
+                username: Some("relay-user".into()),
+                password: Some("stale".into()),
+            },
+        )
+        .unwrap();
+        let route = || {
+            rmail_common::transport::lookup(db, "login.test")
+                .unwrap()
+                .unwrap()
+        };
+        for (reply, shown, noted) in [
+            ("454 4.7.0 try later\r\n", "could not check", false),
+            ("535 5.7.8 bad credentials\r\n", "Correct them", true),
+            // A temporary failure does not mean the password works again.
+            ("454 4.7.0 try later\r\n", "could not check", true),
+            (LOGIN_ACCEPTED, "", false),
+        ] {
+            let (key, cert) = relay_certificate();
+            let pinned = [dane::TlsaRecord {
+                usage: 3,
+                selector: 0,
+                mtype: 0,
+                data: cert.to_der().unwrap(),
+            }];
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = tokio::spawn(fake_relay(listener, Some((key, cert)), reply));
+            let session = establish_smtp_connection(
+                resolver,
+                "127.0.0.1",
+                port,
+                false,
+                Some(&("relay-user".to_string(), "stale".to_string())),
+                dane::TlsRequirement::Dane(&pinned),
+                false,
+                &hub,
+                "t",
+            )
+            .await;
+            assert_eq!(session.is_ok(), shown.is_empty(), "{reply}");
+            if let Err(error) = &session {
+                assert!(!is_definitive(error), "{error:#}");
+                let mut control = QueueControl::new(0);
+                control.last_error = Some(error.to_string());
+                control.last_smtp_code = error
+                    .downcast_ref::<SmtpReplyError>()
+                    .map(|reply| reply.code);
+                let text = rmail_queue_manager::spool::explain(&control).unwrap();
+                assert!(text.contains(shown), "{reply}: {text}");
+            }
+            note_relay_login(&route(), session.as_ref().err()).await;
+            assert_eq!(route().auth_failure.is_some(), noted, "{reply}");
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn relay_credentials_are_sent_only_to_a_verified_relay() {
         let dir = tempfile::tempdir().unwrap();
         let hub = TrackingHub::start(dir.path(), "outbound-test").unwrap();
@@ -5000,7 +5126,7 @@ mod tests {
         }];
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let server = tokio::spawn(fake_relay(listener, Some((key, cert))));
+        let server = tokio::spawn(fake_relay(listener, Some((key, cert)), LOGIN_ACCEPTED));
         let connection = establish_smtp_connection(
             resolver,
             "127.0.0.1",
@@ -5025,7 +5151,11 @@ mod tests {
         // self-signed certificate.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let server = tokio::spawn(fake_relay(listener, Some(relay_certificate())));
+        let server = tokio::spawn(fake_relay(
+            listener,
+            Some(relay_certificate()),
+            LOGIN_ACCEPTED,
+        ));
         let error = establish_smtp_connection(
             resolver,
             "127.0.0.1",
@@ -5048,7 +5178,7 @@ mod tests {
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let server = tokio::spawn(fake_relay(listener, None));
+        let server = tokio::spawn(fake_relay(listener, None, LOGIN_ACCEPTED));
         let error = establish_smtp_connection(
             resolver,
             "127.0.0.1",
