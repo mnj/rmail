@@ -457,6 +457,240 @@ fn copies_are_synced_before_they_are_indexed() {
     }
 }
 
+/// Run `during` once copies are on disk, before the write lock is taken.
+fn copying<T>(mut during: impl FnMut() + 'static, copy: impl FnOnce() -> T) -> T {
+    hooks::set(move |at| {
+        if at == "copies:synced" {
+            during();
+        }
+    });
+    let result = copy();
+    hooks::clear();
+    result
+}
+
+fn assert_nothing_copied(root: &Path) {
+    assert!(bodies(root, "Archive").is_empty());
+    assert_eq!(count_files(&dir(root, "Archive").join("tmp")), 0);
+    assert_consistent(root);
+}
+
+fn count_files(dir: &Path) -> usize {
+    fs::read_dir(dir).unwrap().count()
+}
+
+/// The copies are of messages of the folder that was there first. Its UIDs
+/// mean other messages in the one that took its place.
+#[test]
+fn a_copy_is_refused_once_its_folder_is_replaced() {
+    type Replace = fn(&Path);
+    let replacements: [(&str, Replace); 4] = [
+        ("an empty folder", |root| {
+            imap_state::delete_folder(root, D, L, "Projects").unwrap();
+            imap_state::create_folder(root, D, L, "Projects").unwrap();
+        }),
+        ("another folder", |root| {
+            imap_state::delete_folder(root, D, L, "Projects").unwrap();
+            imap_state::create_folder(root, D, L, "Projects").unwrap();
+            append_message(root, D, L, "Projects", b"other", vec![]).unwrap();
+        }),
+        // An account restored from a backup keeps its UIDVALIDITY.
+        ("another folder with the same UIDVALIDITY", |root| {
+            db(root)
+                .execute_batch(
+                    "PRAGMA foreign_keys = OFF;
+                     UPDATE messages SET folder_id = 999
+                     WHERE folder_id = (SELECT id FROM folders WHERE name = 'Projects');
+                     UPDATE folders SET id = 999 WHERE name = 'Projects';",
+                )
+                .unwrap();
+        }),
+        ("another message with the same UID", |root| {
+            let (_, messages) = load_folder(root, D, L, "Projects").unwrap();
+            let path = &messages[0].path;
+            fs::rename(path, path.with_file_name("other")).unwrap();
+            db(root)
+                .execute(
+                    "UPDATE messages SET filename = 'other' WHERE filename = ?1",
+                    [path.file_name().unwrap().to_str().unwrap()],
+                )
+                .unwrap();
+        }),
+    ];
+    for (what, replace) in replacements {
+        let td = account();
+        let root = td.path();
+        imap_state::create_folder(root, D, L, "Projects").unwrap();
+        let (_, uid) = append_message(root, D, L, "Projects", b"first", vec![]).unwrap();
+        let (home, mut replaced) = (root.to_path_buf(), false);
+        let during = move || {
+            if !std::mem::replace(&mut replaced, true) {
+                replace(&home);
+            }
+        };
+        let result = copying(during, || {
+            transfer_messages_by_uid(root, D, L, "Projects", &[uid], "Archive", false)
+        });
+        assert!(
+            result.is_err_and(|error| error.is::<imap_state::FolderReplaced>()),
+            "{what}"
+        );
+        assert_nothing_copied(root);
+    }
+}
+
+#[test]
+fn a_move_to_another_account_deletes_only_what_it_copied() {
+    let td = account();
+    let root = td.path();
+    init_account(root, D, "other").unwrap();
+    imap_state::create_folder(root, D, L, "Projects").unwrap();
+    let (_, uid) = append_message(root, D, L, "Projects", b"first", vec![]).unwrap();
+    let home = root.to_path_buf();
+    let during = move || {
+        imap_state::delete_folder(&home, D, L, "Projects").unwrap();
+        imap_state::create_folder(&home, D, L, "Projects").unwrap();
+        let (_, again) = append_message(&home, D, L, "Projects", b"other", vec![]).unwrap();
+        assert_eq!(again, uid);
+    };
+    let mailbox = |localpart, mailbox| imap_state::MailboxRef {
+        domain: D,
+        localpart,
+        mailbox,
+    };
+    let (from, to) = (mailbox(L, "Projects"), mailbox("other", "INBOX"));
+    let result = copying(during, || {
+        imap_state::transfer_messages_between_accounts(root, from, &[uid], to, true, |_| true)
+    });
+    assert!(result.is_err());
+    assert_eq!(bodies(root, "Projects"), BTreeSet::from(["other".into()]));
+}
+
+/// The content and size of the only message in Archive, and its size in the
+/// index before anything had a reason to look at the file.
+fn archived(root: &Path) -> (String, i64) {
+    let size = db(root)
+        .query_row(
+            "SELECT size FROM messages
+             WHERE folder_id = (SELECT id FROM folders WHERE name = 'Archive')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let bodies = bodies(root, "Archive");
+    assert_eq!(bodies.len(), 1);
+    (bodies.into_iter().next().unwrap(), size)
+}
+
+#[test]
+fn a_copy_is_of_the_file_as_it_is_when_it_is_indexed() {
+    // Longer, and the same size.
+    for content in ["a longer message than before", "MESSAGE 1"] {
+        // While it is copied, and before that, unnoticed by the index.
+        for before in [false, true] {
+            let td = seeded();
+            let root = td.path();
+            settle(root);
+            let path = load_folder(root, D, L, "INBOX").unwrap().1.remove(0).path;
+            let mut rounds = 0;
+            if before {
+                fs::write(&path, content).unwrap();
+            }
+            let during = move || {
+                rounds += 1;
+                if rounds == 1 && !before {
+                    fs::write(&path, content).unwrap();
+                }
+            };
+            let copied = copying(during, || {
+                transfer_messages_by_uid(root, D, L, "INBOX", &[1], "Archive", false).unwrap()
+            });
+            assert_eq!(copied.len(), 1);
+            assert_eq!(archived(root), (content.to_string(), content.len() as i64));
+            assert_eq!(count_files(&dir(root, "Archive").join("tmp")), 0);
+        }
+    }
+}
+
+#[test]
+fn only_messages_that_changed_are_copied_again() {
+    let td = seeded();
+    let root = td.path();
+    let (_, messages) = load_folder(root, D, L, "INBOX").unwrap();
+    let (home, seen) = (root.to_path_buf(), Rc::new(Cell::new(0)));
+    let rounds = seen.clone();
+    let during = move || {
+        rounds.set(rounds.get() + 1);
+        // The other two wait from the first round on.
+        assert_eq!(count_files(&dir(&home, "Archive").join("tmp")), 3);
+        match rounds.get() {
+            1 => fs::write(&messages[0].path, "changed").unwrap(),
+            // Expunged messages are skipped.
+            2 => drop(delete_messages_by_uid(&home, D, L, "INBOX", &[2]).unwrap()),
+            _ => panic!("copied again for nothing"),
+        }
+    };
+    let copied = copying(during, || {
+        transfer_messages_by_uid(root, D, L, "INBOX", &[1, 2, 3], "Archive", false).unwrap()
+    });
+    assert_eq!(seen.get(), 2);
+    assert_eq!(
+        copied.iter().map(|(uid, _)| *uid).collect::<Vec<_>>(),
+        [1, 3]
+    );
+    let expected = ["changed", "message 3"].map(String::from);
+    assert_eq!(bodies(root, "Archive"), BTreeSet::from(expected));
+    assert_eq!(count_files(&dir(root, "Archive").join("tmp")), 0);
+}
+
+#[test]
+fn a_message_that_keeps_changing_is_not_copied() {
+    let td = seeded();
+    let root = td.path();
+    let path = load_folder(root, D, L, "INBOX").unwrap().1.remove(0).path;
+    let mut rounds = 0;
+    let during = move || {
+        rounds += 1;
+        assert!(rounds < 100, "never gives up");
+        fs::write(&path, "x".repeat(20 + rounds)).unwrap();
+    };
+    let result = copying(during, || {
+        transfer_messages_by_uid(root, D, L, "INBOX", &[1, 2], "Archive", false)
+    });
+    assert!(result.is_err());
+    assert_nothing_copied(root);
+}
+
+/// As long as a file name can be, so there is no room for a suffix.
+#[test]
+fn messages_with_long_names_can_be_copied_and_deleted() {
+    let td = account();
+    let root = td.path();
+    init_account(root, D, "other").unwrap();
+    let name = "n".repeat(255);
+    let path = dir(root, "INBOX").join("new").join(&name);
+    fs::write(path, "long").unwrap();
+    let uid = load_folder(root, D, L, "INBOX").unwrap().1[0].uid;
+    let copy = copy_message_by_uid(root, D, L, "INBOX", uid, "Archive").unwrap();
+    assert!(copy.is_some());
+    assert_eq!(archived(root), ("long".to_string(), 4));
+    let mailbox = |localpart| imap_state::MailboxRef {
+        domain: D,
+        localpart,
+        mailbox: "INBOX",
+    };
+    let across = imap_state::transfer_messages_between_accounts(
+        root,
+        mailbox(L),
+        &[uid],
+        mailbox("other"),
+        true,
+        |_| true,
+    );
+    assert_eq!(across.unwrap().len(), 1);
+    assert_consistent(root);
+}
+
 #[test]
 fn a_steady_stream_of_deliveries_does_not_hide_a_file() {
     let td = seeded();
@@ -728,7 +962,7 @@ fn spawn(role: &str, root: &Path, argument: &str) -> Child {
         std::env::current_exe().unwrap()
     };
     let mut command = Command::new(program);
-    if role == "session" {
+    if matches!(role, "session" | "poll") {
         // Shorter than a restore keeps the old database locked.
         command.env("RMAIL_TEST_BUSY_MS", "200");
     }
@@ -789,6 +1023,13 @@ fn child() {
             }
         }
         "session" => session(&root, &argument),
+        "poll" => {
+            // This goes when the test fails; the root may be made again here.
+            while root.join("polled").exists() && !root.join("stop").exists() {
+                // Fails while the account is replaced.
+                let _ = load_folder(&root.join("mail"), D, L, "INBOX");
+            }
+        }
         "crash" => {
             let (operation, point, skip) = {
                 let mut parts = argument.split('/');
@@ -1195,6 +1436,69 @@ fn an_account_deleted_or_restored_while_open_is_opened_afresh() {
     assert_consistent(&mail);
 }
 
+/// Move an account away and create it again while other processes poll it.
+/// They have the old database open, and would delete the new one's journal
+/// under a delivery if the old one was not locked.
+#[test]
+fn an_account_created_again_takes_deliveries_while_the_old_one_is_polled() {
+    let rounds = std::env::var("RMAIL_TEST_ROUNDS")
+        .ok()
+        .and_then(|rounds| rounds.parse().ok())
+        .unwrap_or(20);
+    let td = tempfile::tempdir().unwrap();
+    let (mail, removed) = (td.path().join("mail"), td.path().join("removed"));
+    init_account(&mail, D, L).unwrap();
+    fs::create_dir(&removed).unwrap();
+    fs::write(td.path().join("polled"), "").unwrap();
+    let mut held = Vec::new();
+    let children = (0..4)
+        .map(|name| spawn("poll", td.path(), &name.to_string()))
+        .collect::<Vec<_>>();
+    {
+        let _stop = Stop(td.path());
+        for round in 0..rounds {
+            let kept = removed.join(round.to_string());
+            let maildir = account_maildir(&mail, D, L);
+            crate::replace_dir::hold_writers(&maildir, &mut held).unwrap();
+            fs::rename(mail.join(D).join(L), &kept).unwrap();
+            init_account(&mail, D, L).unwrap_or_else(|error| panic!("round {round}: {error:?}"));
+            let mut expected = BTreeSet::new();
+            for index in 0..10 {
+                let body = format!("round {round} message {index}");
+                deliver_message(&mail, D, L, body.as_bytes())
+                    .unwrap_or_else(|error| panic!("{body}: {error:?}"));
+                expected.insert(body);
+            }
+            assert_eq!(bodies(&mail, "INBOX"), expected);
+            assert_consistent(&mail);
+        }
+    }
+    children.into_iter().for_each(assert_finished);
+    drop(held);
+    for round in 1..rounds {
+        let kept = removed.join(round.to_string()).join("Maildir");
+        assert_eq!(count_files(&kept.join("new")), 10, "round {round}");
+        assert_intact(&kept);
+    }
+}
+
+fn assert_intact(maildir: &Path) {
+    let intact: String = Connection::open(maildir.join(imap_state::STATE_DB_FILENAME))
+        .unwrap()
+        .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(intact, "ok", "{}", maildir.display());
+}
+
+/// Stops the sessions whatever happens.
+struct Stop<'a>(&'a Path);
+
+impl Drop for Stop<'_> {
+    fn drop(&mut self) {
+        fs::write(self.0.join("stop"), "").unwrap();
+    }
+}
+
 /// Restore an account again and again while other processes use it. A
 /// database created or written to by one of them must never take the place of
 /// the restored one. `RMAIL_TEST_ROUNDS` sets how often.
@@ -1235,13 +1539,6 @@ fn an_account_in_use_is_restored_whole() {
         .map(|name| spawn("session", td.path(), &name.to_string()))
         .collect::<Vec<_>>();
     {
-        // Stops the sessions whatever happens.
-        struct Stop<'a>(&'a Path);
-        impl Drop for Stop<'_> {
-            fn drop(&mut self) {
-                fs::write(self.0.join("stop"), "").unwrap();
-            }
-        }
         let _stop = Stop(td.path());
         for round in 0..rounds {
             // Every other time as on a file system that cannot swap.
@@ -1262,11 +1559,7 @@ fn an_account_in_use_is_restored_whole() {
         let maildir = entry.unwrap().path();
         let name = maildir.file_name().unwrap().to_str().unwrap().to_owned();
         assert!(!crate::replace_dir::is_unfinished(&name), "{name}");
-        let intact: String = Connection::open(maildir.join(imap_state::STATE_DB_FILENAME))
-            .unwrap()
-            .query_row("PRAGMA integrity_check", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(intact, "ok", "{name}");
+        assert_intact(&maildir);
         for subdir in ["new", "cur"] {
             for file in fs::read_dir(maildir.join(subdir)).into_iter().flatten() {
                 found.insert(fs::read_to_string(file.unwrap().path()).unwrap());

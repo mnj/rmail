@@ -25,7 +25,7 @@ const WRITER_WAIT: Duration = Duration::from_secs(30);
 /// How long the old database stays locked after it was replaced (see
 /// [`hold_writers`]): longer than a session waits for the lock, so that all
 /// that wait give up instead of getting it.
-const LINGER: Duration = if cfg!(test) {
+pub(crate) const LINGER: Duration = if cfg!(test) {
     Duration::from_secs(1)
 } else {
     crate::sqlite_pool::BUSY_TIMEOUT.saturating_mul(2)
@@ -232,7 +232,9 @@ impl Drop for Replacement {
     }
 }
 
-/// Take the write locks of the account's databases.
+/// Take the write locks of the account's databases. Whatever moves the directory
+/// of an account away while the services run has to do this first, and to keep
+/// the locks for [`LINGER`] after that.
 ///
 /// rMail changes message files only while holding the one of the index, so
 /// none of its operations is half done when the directory is replaced.
@@ -246,7 +248,7 @@ impl Drop for Replacement {
 /// in the directory. Those with a write-ahead log do not need it, since a
 /// connection keeps its log open, and SQLite leaves the log of a database that
 /// was moved alone.
-fn hold_writers(dir: &Path, held: &mut Vec<rusqlite::Connection>) -> Result<()> {
+pub(crate) fn hold_writers(dir: &Path, held: &mut Vec<rusqlite::Connection>) -> Result<()> {
     let mut databases = fs::read_dir(dir)?
         .map(|entry| entry.map(|entry| entry.path()))
         .collect::<io::Result<Vec<_>>>()?;

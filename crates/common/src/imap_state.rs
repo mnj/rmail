@@ -1381,12 +1381,9 @@ fn expunge_uids_in_tx(
             continue;
         };
         let path = message_path(&dir, &subdir, &filename)?;
-        let tombstone = dir.join("tmp").join(format!(
-            "{}.expunge.{}.{}",
-            filename,
-            SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos(),
-            rand::random::<u64>()
-        ));
+        let tombstone = dir
+            .join("tmp")
+            .join(transferred_filename(&filename, "expunge")?);
         let moved = with_message_file(&path, |path| {
             fs::rename(path, &tombstone).map(|()| path.to_path_buf())
         })
@@ -1492,23 +1489,60 @@ impl Drop for FileMutationGuard {
     }
 }
 
-/// Copies of messages in the `tmp/` of the folder they are for, by source UID.
-type StagedCopies = HashMap<u64, FileMutationGuard>;
+/// How often a COPY starts again for messages that changed meanwhile.
+const COPY_ATTEMPTS: usize = 5;
 
-/// Copy messages for [`transfer_messages_by_uid`], before it takes the write
-/// lock: copying and syncing many messages can take longer than another
-/// session waits. Also, a crash in the middle must not leave half a message
-/// where it would be indexed as a new one.
+/// A copy of a message in the `tmp/` of the folder it is for.
+struct StagedCopy {
+    guard: FileMutationGuard,
+    /// The message's name when it was copied. A UID never gets another one, so
+    /// if it has, the account was replaced.
+    filename: String,
+    original: FileStamp,
+}
+
+/// By source UID.
+type StagedCopies = HashMap<u64, StagedCopy>;
+
+/// What tells that a file is still the one that was read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    size: u64,
+    identity: (u64, u64),
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+impl FileStamp {
+    fn of(path: &Path) -> std::io::Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = fs::metadata(path)?;
+        Ok(Self {
+            size: metadata.len(),
+            identity: (metadata.dev(), metadata.ino()),
+            modified: (metadata.mtime(), metadata.mtime_nsec()),
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        })
+    }
+}
+
+/// Copy the messages that `copies` lacks for [`transfer_messages`], before it
+/// takes the write lock: copying and syncing many messages can take longer
+/// than another session waits. Also, a crash in the middle must not leave half
+/// a message where it would be indexed as a new one.
+///
+/// A message that is gone or changes while it is copied is left out.
 fn stage_copies(
     conn: &Connection,
     source_dir: &Path,
     source_id: i64,
     uids: &[u64],
     destination_dir: &Path,
-) -> Result<StagedCopies> {
+    copies: &mut StagedCopies,
+) -> Result<()> {
     let mut wanted = Vec::new();
     let mut size = 0_u64;
-    for &uid in uids {
+    for &uid in uids.iter().filter(|uid| !copies.contains_key(uid)) {
         let row = conn
             .prepare_cached(
                 "SELECT filename, subdir, size FROM messages WHERE folder_id = ?1 AND uid = ?2",
@@ -1525,26 +1559,77 @@ fn stage_copies(
             size = size
                 .checked_add(u64::try_from(bytes)?)
                 .context("COPY size overflow")?;
-            wanted.push((uid, message_path(source_dir, &subdir, &filename)?));
+            let source = message_path(source_dir, &subdir, &filename)?;
+            wanted.push((uid, filename, source));
         }
     }
     // Checked again when they are published.
     enforce_storage_quota(conn, size)?;
-    let mut copies = StagedCopies::new();
     let mut paths = Vec::new();
-    for (uid, source) in wanted {
-        let staged = destination_dir.join("tmp").join(format!(
-            "{}.copy.{}.{}",
-            source.file_name().unwrap_or_default().to_string_lossy(),
-            SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos(),
-            rand::random::<u64>()
-        ));
-        copies.insert(uid, FileMutationGuard::copied(staged.clone()));
-        copy_message_file(&source, &staged).with_context(|| format!("copying message {uid}"))?;
-        paths.push(staged);
+    for (uid, filename, source) in wanted {
+        let staged = destination_dir
+            .join("tmp")
+            .join(transferred_filename(&filename, "copy")?);
+        let guard = FileMutationGuard::copied(staged.clone());
+        let original = with_message_file(&source, |path| {
+            let before = FileStamp::of(path)?;
+            let copied = fs::copy(path, &staged)?;
+            let unchanged = FileStamp::of(path)? == before && copied == before.size;
+            Ok(unchanged.then_some(before))
+        })
+        .with_context(|| format!("copying message {uid}"))?
+        .flatten();
+        if let Some(original) = original {
+            paths.push(staged);
+            copies.insert(
+                uid,
+                StagedCopy {
+                    guard,
+                    filename,
+                    original,
+                },
+            );
+        }
     }
-    sync_files(&paths)?;
-    Ok(copies)
+    sync_files(&paths)
+}
+
+/// Whether each of the messages that still exist has a copy of what it is now.
+/// Copies that are out of date are dropped. Ask under the write lock.
+fn copies_are_current(
+    conn: &Connection,
+    source_dir: &Path,
+    source_id: i64,
+    uids: &[u64],
+    copies: &mut StagedCopies,
+) -> Result<bool> {
+    let mut current = true;
+    for &uid in uids {
+        let row = conn
+            .prepare_cached(
+                "SELECT filename, subdir FROM messages WHERE folder_id = ?1 AND uid = ?2",
+            )?
+            .query_row(params![source_id, uid as i64], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .optional()?;
+        let Some((filename, subdir)) = row else {
+            copies.remove(&uid);
+            continue;
+        };
+        if let Some(copy) = copies.get(&uid) {
+            if copy.filename != filename {
+                return Err(FolderReplaced.into());
+            }
+            let path = message_path(source_dir, &subdir, &filename)?;
+            if with_message_file(&path, FileStamp::of)? == Some(copy.original) {
+                continue;
+            }
+        }
+        copies.remove(&uid);
+        current = false;
+    }
+    Ok(current)
 }
 
 fn copy_message_file(source: &Path, destination: &Path) -> Result<()> {
@@ -1585,7 +1670,7 @@ pub fn transfer_messages_between_accounts(
     move_messages: bool,
     keep_flag: impl Fn(&str) -> bool,
 ) -> Result<Vec<(u64, u64)>> {
-    let (_, messages) = load_folder(
+    let (folder, messages) = load_folder(
         maildir_root,
         source.domain,
         source.localpart,
@@ -1647,21 +1732,22 @@ pub fn transfer_messages_between_accounts(
         }
     };
     if move_messages {
-        delete_messages_by_uid(
-            maildir_root,
-            source.domain,
-            source.localpart,
-            source.mailbox,
-            &requested,
-        )
-        .context("removing moved messages from the source mailbox")?;
+        // Only the messages that were copied, not others with their UIDs.
+        let copied = Listed {
+            mailbox: source.mailbox,
+            uidvalidity: Some(folder.uidvalidity),
+            uids: &requested,
+        };
+        delete_messages(maildir_root, source.domain, source.localpart, copied)
+            .context("removing moved messages from the source mailbox")?;
     }
     Ok(requested.into_iter().zip(destination_uids).collect())
 }
 
-/// A new file name for a message moved or copied to another folder. It
-/// replaces the suffix of the transfer before: added up, a few moves back and
-/// forth would make the name longer than file systems allow.
+/// A new file name for a message moved or copied to another folder, or staged
+/// for that or to be deleted. It replaces the suffix of the transfer before:
+/// added up, a few moves back and forth would make the name longer than file
+/// systems allow.
 fn transferred_filename(filename: &str, operation: &str) -> Result<String> {
     let original = [".moved.", ".copy."]
         .iter()
@@ -1724,33 +1810,84 @@ pub fn transfer_messages(
         return Ok(Vec::new());
     }
 
+    let mut listed = Listed {
+        uids: &requested,
+        ..listed
+    };
+    let mut copies = StagedCopies::new();
+    for _ in 0..COPY_ATTEMPTS {
+        if let Some(mappings) = try_transfer(
+            maildir_root,
+            (domain, localpart),
+            &mut listed,
+            (&source, &destination),
+            move_messages,
+            &mut copies,
+        )? {
+            return Ok(mappings);
+        }
+    }
+    anyhow::bail!("messages changed or went missing each time they were copied")
+}
+
+/// One attempt of [`transfer_messages`]; `None` when messages to copy changed
+/// before the write lock was taken. `copies` has those that did not, for the
+/// next one.
+fn try_transfer(
+    maildir_root: &Path,
+    (domain, localpart): (&str, &str),
+    listed: &mut Listed<'_>,
+    (source, destination): (&str, &str),
+    move_messages: bool,
+    copies: &mut StagedCopies,
+) -> Result<Option<Vec<(u64, u64)>>> {
+    let requested = listed.uids;
     let mut conn = open_account(maildir_root, domain, localpart)?;
-    ensure_listed(&conn, maildir_root, domain, localpart, &source, &listed)?;
-    if folder_id(&conn, &destination)?.is_none() {
+    ensure_listed(&conn, maildir_root, domain, localpart, source, listed)?;
+    if folder_id(&conn, destination)?.is_none() {
         anyhow::bail!("destination mailbox does not exist");
     }
-    reconcile_folder(&conn, maildir_root, domain, localpart, &source)?;
-    if !source.eq_ignore_ascii_case(&destination) {
-        reconcile_folder(&conn, maildir_root, domain, localpart, &destination)?;
+    reconcile_folder(&conn, maildir_root, domain, localpart, source)?;
+    if !source.eq_ignore_ascii_case(destination) {
+        reconcile_folder(&conn, maildir_root, domain, localpart, destination)?;
     }
-    let source_dir = mailbox_dir(maildir_root, domain, localpart, &source)?;
-    let destination_dir = mailbox_dir(maildir_root, domain, localpart, &destination)?;
+    let source_dir = mailbox_dir(maildir_root, domain, localpart, source)?;
+    let destination_dir = mailbox_dir(maildir_root, domain, localpart, destination)?;
     ensure_maildir(&destination_dir)?;
-    let mut copies = if move_messages {
-        StagedCopies::new()
-    } else {
-        let source_id = folder_id(&conn, &source)?.context("missing source folder")?;
-        let copies = stage_copies(&conn, &source_dir, source_id, &requested, &destination_dir)?;
+    let mut staged_from = None;
+    if !move_messages {
+        // The copies are of this folder's messages, so from here on it has to
+        // be this one, whether or not the caller knows which it means.
+        let (source_id, uidvalidity) = conn
+            .query_row(
+                "SELECT id, uidvalidity FROM folders WHERE name = ?1",
+                params![source],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .optional()?
+            .context("missing source folder")?;
+        listed.uidvalidity.get_or_insert(uidvalidity as u64);
+        stage_copies(
+            &conn,
+            &source_dir,
+            source_id,
+            requested,
+            &destination_dir,
+            copies,
+        )?;
+        staged_from = Some(source_id);
         // That can take long enough for the account to be replaced.
         conn = open_account(maildir_root, domain, localpart)?;
-        copies
-    };
+    }
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let source_id = listed_folder_id(&tx, &source, &listed)?;
-    let destination_id = folder_id(&tx, &destination)?.context("missing destination folder")?;
+    let source_id = listed_folder_id(&tx, source, listed)?;
+    if staged_from.is_some_and(|staged_from| staged_from != source_id) {
+        return Err(FolderReplaced.into());
+    }
+    let destination_id = folder_id(&tx, destination)?.context("missing destination folder")?;
     if move_messages && source_id == destination_id {
         let mut existing = Vec::new();
-        for uid in requested {
+        for &uid in requested {
             if tx
                 .query_row(
                     "SELECT 1 FROM messages WHERE folder_id = ?1 AND uid = ?2",
@@ -1764,24 +1901,16 @@ pub fn transfer_messages(
             }
         }
         tx.commit()?;
-        return Ok(existing);
+        return Ok(Some(existing));
     }
     if !move_messages {
-        let mut requested_bytes = 0u64;
-        for uid in &requested {
-            let size = tx
-                .query_row(
-                    "SELECT size FROM messages WHERE folder_id = ?1 AND uid = ?2",
-                    params![source_id, *uid as i64],
-                    |row| row.get::<_, i64>(0),
-                )
-                .optional()?;
-            if let Some(size) = size {
-                requested_bytes = requested_bytes
-                    .checked_add(u64::try_from(size)?)
-                    .context("COPY size overflow")?;
-            }
+        if !copies_are_current(&tx, &source_dir, source_id, requested, copies)? {
+            return Ok(None);
         }
+        let requested_bytes = copies
+            .values()
+            .try_fold(0_u64, |total, copy| total.checked_add(copy.original.size))
+            .context("COPY size overflow")?;
         enforce_storage_quota(&tx, requested_bytes)?;
     }
 
@@ -1797,8 +1926,8 @@ pub fn transfer_messages(
     let destination_change = OwnChange::begin(&tx, &destination_dir, destination_id)?;
     let mut guards = Vec::new();
     let mut mappings = Vec::new();
-    for uid in requested {
-        let Some((filename, subdir, flags, size, internaldate, internaldate_tz, email_id)) = tx
+    for &uid in requested {
+        let Some((filename, subdir, flags, mut size, internaldate, internaldate_tz, email_id)) = tx
             .query_row(
                 "SELECT filename, subdir, flags, size, internaldate, internaldate_tz, email_id
                  FROM messages WHERE folder_id = ?1 AND uid = ?2",
@@ -1830,11 +1959,10 @@ pub fn transfer_messages(
                 })?,
             );
         } else {
-            // Without a copy it arrived after the messages were looked up.
-            let Some(copy) = copies.remove(&uid) else {
-                continue;
-            };
-            guards.push(copy.publish(&destination_path)?);
+            let copy = copies.remove(&uid).context("message was not copied")?;
+            // The index may not have noticed yet that the file changed.
+            size = i64::try_from(copy.original.size)?;
+            guards.push(copy.guard.publish(&destination_path)?);
         }
         let destination_modseq = next_modseq(&tx, destination_id)?;
         allocatable_uid(destination_uid)?;
@@ -1881,7 +2009,7 @@ pub fn transfer_messages(
     for guard in guards {
         guard.commit();
     }
-    Ok(mappings)
+    Ok(Some(mappings))
 }
 
 pub fn move_message_by_uid(
