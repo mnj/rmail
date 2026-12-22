@@ -1301,36 +1301,28 @@ async fn run(command: Commands, import: Option<String>) -> Result<()> {
                 } => {
                     let path = std::path::Path::new(&file);
                     let manifest = rmail_common::backup::read_manifest(path)?;
-                    let (summary, moved_aside) = if manifest.kind == "account" {
-                        let restored = rmail_common::backup::restore_account(
+                    let summary = if manifest.kind == "account" {
+                        rmail_common::backup::restore_account(
                             path,
                             &sources.mail_root,
                             as_address.as_deref(),
                             force,
-                        )?;
-                        (restored.summary, restored.moved_aside)
+                        )?
                     } else {
                         if as_address.is_some() {
                             anyhow::bail!("--as is for account backups");
                         }
-                        let summary = rmail_common::backup::restore_full(path, &sources, force)?;
-                        (summary, Vec::new())
+                        rmail_common::backup::restore_full(path, &sources, force)?
                     };
                     println!("restored {} files, {}", summary.files, size(summary.bytes));
-                    if !moved_aside.is_empty() {
+                    if !summary.moved_aside.is_empty() {
                         println!(
-                            "The account's previous data was moved aside. Mail that arrived after \
-                             the backup was made is only there:"
+                            "The previous data was moved aside. Mail that arrived after the backup \
+                             was made is only there:"
                         );
-                        for path in moved_aside {
+                        for path in &summary.moved_aside {
                             println!("  {}", path.display());
                         }
-                    } else if force && manifest.kind != "account" {
-                        println!(
-                            "Data that was there before was moved aside, to the same names with \
-                             .before-restore-<time> added. Mail that arrived after the backup was \
-                             made is only there."
-                        );
                     }
                     for (belongs, instead) in &summary.set_aside {
                         println!(

@@ -16,10 +16,13 @@ use std::time::Duration;
 /// What the name of an unfinished directory goes on with after the name of
 /// the directory it is for. An account is `<domain>/<user>/Maildir` exactly,
 /// so nothing takes `Maildir.restoring-…` for one.
-const UNFINISHED: &str = ".restoring-";
+pub(crate) const UNFINISHED: &str = ".restoring-";
 /// The name of the new directory just before the exchange, and of the old one
 /// just after it.
 const SWAPPING: &str = ".swapping";
+/// The name of the old directory while the new one is not in its place yet,
+/// where the two cannot be exchanged.
+const SWAPPING_OLD: &str = ".swapping-old";
 /// How long to wait for a change to the old account to finish.
 const WRITER_WAIT: Duration = Duration::from_secs(30);
 /// How long the old database stays locked after it was replaced (see
@@ -33,6 +36,13 @@ pub(crate) const LINGER: Duration = if cfg!(test) {
 /// How often to start over when a session creates the directory again just
 /// after it was moved away.
 const ATTEMPTS: usize = 50;
+
+/// Lets the tests make any one change to the file system fail.
+pub(crate) fn step() -> io::Result<()> {
+    #[cfg(test)]
+    tests::fail_when_asked()?;
+    Ok(())
+}
 
 /// Whether `name` is a directory that a [`Replacement`] is filling, or that
 /// was left by one that was killed.
@@ -68,8 +78,11 @@ impl Replacement {
             created,
             finished: false,
         };
-        fs::create_dir_all(parent)?;
-        fs::create_dir(&replacement.path)
+        step()
+            .and_then(|()| fs::create_dir_all(parent))
+            .with_context(|| format!("creating {}", parent.display()))?;
+        step()
+            .and_then(|()| fs::create_dir(&replacement.path))
             .with_context(|| format!("creating {}", replacement.path.display()))?;
         Ok(replacement)
     }
@@ -92,6 +105,9 @@ impl Replacement {
                     self.finished = true;
                     if let Some(parent) = self.target.parent() {
                         sync_directory(parent)?;
+                    }
+                    if let Some(aside) = aside {
+                        state.name_aside(&self.target, aside);
                     }
                     if !state.held.is_empty() {
                         std::thread::sleep(LINGER);
@@ -116,7 +132,7 @@ impl Replacement {
     fn attempt(&mut self, aside: Option<&str>, state: &mut Attempt) -> Result<bool> {
         let target = self.target.clone();
         // Works when there is no such directory, or an empty one.
-        match fs::rename(&self.path, &target) {
+        match step().and_then(|()| fs::rename(&self.path, &target)) {
             Err(error) if is_occupied(&error) => {}
             result => {
                 result.with_context(|| format!("creating {}", target.display()))?;
@@ -133,14 +149,14 @@ impl Replacement {
         let unfinished = self.path.clone();
         self.rename_to(unused(&target, SWAPPING))?;
         crate::folder_sync::hooks::at("replace:renamed");
-        match exchange(&self.path, &target) {
+        match step().and_then(|()| exchange(&self.path, &target)) {
             Ok(()) => {
                 // The other name now has the old data, which is not to be
                 // cleaned up whatever happens.
                 self.finished = true;
                 crate::folder_sync::hooks::at("replace:exchanged");
                 let aside = unused(&target, aside);
-                if let Err(error) = fs::rename(&self.path, &aside) {
+                if let Err(error) = step().and_then(|()| fs::rename(&self.path, &aside)) {
                     exchange(&self.path, &target).with_context(|| {
                         format!("the old data is in {} now", self.path.display())
                     })?;
@@ -158,12 +174,15 @@ impl Replacement {
                 ) || error.kind() == io::ErrorKind::Unsupported =>
             {
                 self.rename_to(unfinished)?;
-                let aside = unused(&target, aside);
-                fs::rename(&target, &aside)
+                // Called what it is only when the new one is in its place: the
+                // old one is all there is until then.
+                let old = unused(&target, SWAPPING_OLD);
+                step()
+                    .and_then(|()| fs::rename(&target, &old))
                     .with_context(|| format!("moving {} aside", target.display()))?;
-                state.moved.push(aside);
+                state.moved.push(old);
                 crate::folder_sync::hooks::at("replace:moved_aside");
-                match fs::rename(&self.path, &target) {
+                match step().and_then(|()| fs::rename(&self.path, &target)) {
                     Ok(()) => Ok(true),
                     // A session created the directory in between. What it
                     // put there goes aside as well.
@@ -178,7 +197,8 @@ impl Replacement {
     }
 
     fn rename_to(&mut self, path: PathBuf) -> Result<()> {
-        fs::rename(&self.path, &path)
+        step()
+            .and_then(|()| fs::rename(&self.path, &path))
             .with_context(|| format!("renaming {}", self.path.display()))?;
         self.path = path;
         Ok(())
@@ -217,6 +237,24 @@ struct Attempt {
     /// Where the directory that was replaced is now, followed by what sessions
     /// created in its place.
     moved: Vec<PathBuf>,
+}
+
+impl Attempt {
+    /// Give what is still named [`SWAPPING_OLD`] its last name. When that does
+    /// not work, the restore has all the same, and the name says to be careful.
+    fn name_aside(&mut self, target: &Path, aside: &str) {
+        let prefix = suffixed(target, SWAPPING_OLD);
+        let prefix = prefix.as_os_str().as_encoded_bytes();
+        for path in &mut self.moved {
+            if !path.as_os_str().as_encoded_bytes().starts_with(prefix) {
+                continue;
+            }
+            let last = unused(target, aside);
+            if step().and_then(|()| fs::rename(&*path, &last)).is_ok() {
+                *path = last;
+            }
+        }
+    }
 }
 
 impl Drop for Replacement {
@@ -334,6 +372,7 @@ fn exchange(_a: &Path, _b: &Path) -> io::Result<()> {
 
 /// Write everything under `dir` to disk.
 pub(crate) fn sync_tree(dir: &Path) -> Result<()> {
+    step().with_context(|| format!("writing {} to disk", dir.display()))?;
     // One call for the file system: syncing 100,000 files one by one can take
     // an hour on a disk.
     #[cfg(target_os = "linux")]
