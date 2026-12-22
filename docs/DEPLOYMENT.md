@@ -1758,6 +1758,17 @@ enabling.
   elsewhere (ManageSieve, or `webmail` edited by hand) is never overwritten unasked: webmail shows
   it as text and checks edits with the delivery parser, and replacing it with rules keeps it,
   switched off.
+- Hand-written scripts can use the Sieve extensions listed in the README. Some behaviour to know:
+  - `reject` and `ereject` refuse the message in the SMTP reply when none of its recipients took
+    it. When others did, a sender that signed in gets a report. Any other sender address may be
+    forged, so nothing is sent to it, and the message stays in the inbox of the account that
+    refused it (`sieve_reject_kept` in the log).
+  - `envelope "to"` and `:detail` see the address the sender wrote. Mail for `user+detail` needs
+    an alias or a catchall that leads to the account.
+  - `fileinto` creates missing folders until the account has 1000; mail for further ones goes to
+    the inbox.
+  - A script that fails while it runs is logged as `sieve_script_failed`, one that cannot be read
+    as `sieve_script_invalid`, and the message goes to the inbox.
 - Uploads are limited to the largest message (`security.max_message_bytes`, at least 16 MiB) and are removed after a day unless used.
 
 ### Calendars and contacts
