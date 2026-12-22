@@ -280,8 +280,8 @@ impl SearchIndex {
 }
 
 /// Empty an index whose text was extracted by another version of the server.
-/// The tables are dropped, not emptied: FTS5 looks up every trigram of every
-/// row it deletes, which takes longer than indexing the messages did.
+/// The tables are dropped, not emptied: FTS5 deletes row by row and looks up
+/// every trigram of each, which a search would wait for.
 fn discard_other_versions(conn: &rusqlite::Connection) -> Result<()> {
     let version = |conn: &rusqlite::Connection| {
         conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
