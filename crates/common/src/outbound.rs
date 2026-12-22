@@ -282,6 +282,37 @@ pub fn new_message_id(host: &str) -> String {
     format!("<{:032x}@{host}>", rand::random::<u128>())
 }
 
+/// Move a message and its control record, both complete and synced, from
+/// `tmp` to `queue`. `between` runs between the two steps, for tests.
+///
+/// A worker that starts between them takes the message for one whose producer
+/// was killed, and does the last step itself. The message is queued then, and
+/// may even be delivered already: reporting an error would make the client
+/// send it a second time.
+#[doc(hidden)]
+pub fn publish(tmp_path: &Path, final_path: &Path, between: impl FnOnce()) -> anyhow::Result<()> {
+    let (tmp_json, final_json) = (
+        control_path_for_eml(tmp_path),
+        control_path_for_eml(final_path),
+    );
+    fs::rename(&tmp_json, &final_json)?;
+    between();
+    match fs::rename(tmp_path, final_path) {
+        Ok(()) => Ok(()),
+        // Nothing but that worker takes messages out of `tmp`.
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound
+                && matches!(tmp_path.try_exists(), Ok(false)) =>
+        {
+            Ok(())
+        }
+        Err(error) => {
+            let _ = fs::rename(&final_json, &tmp_json);
+            Err(error).context("publishing queued message")
+        }
+    }
+}
+
 pub fn queue_outbound_with_options(
     maildir_root: &Path,
     recipient: &str,
@@ -466,12 +497,7 @@ fn enqueue(
     control_file.write_all(control_json.as_bytes())?;
     control_file.sync_all()?;
 
-    let final_json = control_path_for_eml(&final_path);
-    fs::rename(&tmp_json, &final_json)?;
-    if let Err(error) = fs::rename(&tmp_path, &final_path) {
-        let _ = fs::rename(&final_json, &tmp_json);
-        return Err(error).context("publishing queued message");
-    }
+    publish(&tmp_path, &final_path, || {})?;
     // Persist directory entries as well as file contents before acknowledging the queue write.
     File::open(&queue_dir)?.sync_all()?;
     Ok(final_path)
