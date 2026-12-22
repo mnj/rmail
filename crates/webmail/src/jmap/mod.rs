@@ -30,6 +30,7 @@ use axum::routing::{get, post};
 use base64::Engine;
 use rmail_common::acl::{self, Rights};
 use rmail_common::http::Peer;
+use rmail_common::throttle::Attempt;
 use rmail_common::{auth, db, imap_state};
 use serde_json::{Map, Value, json};
 
@@ -124,7 +125,7 @@ fn password_digest(secret: &[u8], address: &str, password: &str) -> Vec<u8> {
     mac.finalize().into_bytes().to_vec()
 }
 
-fn unauthorized() -> Response {
+pub(crate) fn unauthorized() -> Response {
     let mut response = (StatusCode::UNAUTHORIZED, "authentication required").into_response();
     response.headers_mut().insert(
         header::WWW_AUTHENTICATE,
@@ -167,56 +168,54 @@ pub(crate) async fn authenticate(
     else {
         return Err(Box::new(unauthorized()));
     };
-    if let Some(remaining) = peer.ip().and_then(|ip| state.throttle.blocked_for(ip)) {
-        let mut response = (
-            StatusCode::TOO_MANY_REQUESTS,
-            "too many failed sign-in attempts",
-        )
-            .into_response();
-        if let Ok(value) = HeaderValue::from_str(&remaining.as_secs().to_string()) {
-            response.headers_mut().insert(header::RETRY_AFTER, value);
-        }
-        return Err(Box::new(response));
-    }
-    let reject = || {
-        if let Some(ip) = peer.ip() {
-            state.throttle.record_failure(ip);
-        }
-        rmail_common::metrics::inc_auth_failures();
-        unauthorized()
-    };
     let (scheme, credentials) = value.split_once(' ').unwrap_or((value, ""));
+    let basic = scheme
+        .eq_ignore_ascii_case("Basic")
+        .then(|| {
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(credentials.trim())
+                .ok()?;
+            let text = String::from_utf8(bytes).ok()?;
+            let (name, password) = text.split_once(':')?;
+            let address = auth::normalize_login_name(name.trim()).unwrap_or_default();
+            Some((address, password.to_string()))
+        })
+        .flatten();
+    let named = basic.as_ref().map_or("", |(address, _)| address);
+    let refused = |remaining| Box::new(crate::api::too_many_attempts(remaining));
+    let mut attempt = state
+        .throttle
+        .begin(peer.ip(), named)
+        .await
+        .map_err(refused)?;
+    let reject = |attempt: Attempt<'_>| {
+        attempt.fail();
+        rmail_common::metrics::inc_auth_failures();
+        Box::new(unauthorized())
+    };
     let address = if scheme.eq_ignore_ascii_case("Bearer") {
         let Some(validator) = &state.oauth else {
-            return Err(Box::new(reject()));
+            return Err(reject(attempt));
         };
         match validator.validate(credentials.trim(), None).await {
             rmail_common::oauth::OAuthValidation::Active { identity } => {
                 auth::normalize_login_name(&identity).unwrap_or_default()
             }
-            rmail_common::oauth::OAuthValidation::Rejected => return Err(Box::new(reject())),
+            rmail_common::oauth::OAuthValidation::Rejected => return Err(reject(attempt)),
             rmail_common::oauth::OAuthValidation::Unavailable(_) => {
                 return Err(Box::new(
                     (StatusCode::SERVICE_UNAVAILABLE, "token check unavailable").into_response(),
                 ));
             }
         }
-    } else if scheme.eq_ignore_ascii_case("Basic") {
-        let decoded = base64::engine::general_purpose::STANDARD
-            .decode(credentials.trim())
-            .ok()
-            .and_then(|bytes| String::from_utf8(bytes).ok());
-        let Some((name, password)) = decoded.as_deref().and_then(|text| text.split_once(':'))
-        else {
-            return Err(Box::new(reject()));
-        };
-        let address = auth::normalize_login_name(name.trim()).unwrap_or_default();
-        if !verify_password(state, &address, password).await {
-            return Err(Box::new(reject()));
+    } else if let Some((address, password)) = basic {
+        match verify_password(state, &address, &password, &mut attempt).await {
+            Ok(true) => address,
+            Ok(false) => return Err(reject(attempt)),
+            Err(remaining) => return Err(refused(remaining)),
         }
-        address
     } else {
-        return Err(Box::new(reject()));
+        return Err(reject(attempt));
     };
     // The stored account decides the address's spelling from here on.
     let db_path = state.db_path.clone();
@@ -227,18 +226,23 @@ pub(crate) async fn authenticate(
         .flatten();
     let Some(user) = mailbox.and_then(|mailbox| user_for(&mailbox.address.to_ascii_lowercase()))
     else {
-        return Err(Box::new(reject()));
+        return Err(reject(attempt));
     };
-    if let Some(ip) = peer.ip() {
-        state.throttle.reset(ip);
-    }
+    attempt.succeed();
     Ok(user)
 }
 
-async fn verify_password(state: &AppState, address: &str, password: &str) -> bool {
+/// Whether `password` signs `address` in, or how long to wait when too many
+/// guesses were made at the account.
+async fn verify_password(
+    state: &AppState,
+    address: &str,
+    password: &str,
+    attempt: &mut Attempt<'_>,
+) -> Result<bool, Duration> {
     if address.is_empty() {
         auth::burn_password_verification(password.to_string()).await;
-        return false;
+        return Ok(false);
     }
     // Mail apps (JMAP, CalDAV, CardDAV) sign in with an app password; with
     // two-factor sign-in on, nothing else.
@@ -250,10 +254,10 @@ async fn verify_password(state: &AppState, address: &str, password: &str) -> boo
     match blocking(move || rmail_common::two_factor::protocol_password(&db_path, &account, &typed))
         .await
     {
-        Ok(rmail_common::two_factor::ProtocolPassword::AppPassword) => return true,
+        Ok(rmail_common::two_factor::ProtocolPassword::AppPassword) => return Ok(true),
         Ok(rmail_common::two_factor::ProtocolPassword::Refused) | Err(_) => {
             auth::burn_password_verification(password.to_string()).await;
-            return false;
+            return Ok(false);
         }
         Ok(rmail_common::two_factor::ProtocolPassword::CheckMain) => {}
     }
@@ -265,8 +269,9 @@ async fn verify_password(state: &AppState, address: &str, password: &str) -> boo
         .flatten()
         .and_then(|mailbox| mailbox.password_hash);
     let Some(hash) = hash else {
+        attempt.admit_to_account(false)?;
         auth::burn_password_verification(password.to_string()).await;
-        return false;
+        return Ok(false);
     };
     let digest = password_digest(&state.session_secret, address, password);
     {
@@ -276,9 +281,10 @@ async fn verify_password(state: &AppState, address: &str, password: &str) -> boo
             && *cached_hash == hash
             && at.elapsed() < LOGIN_CACHE_TTL
         {
-            return true;
+            return Ok(true);
         }
     }
+    attempt.admit_to_account(false)?;
     let verified = matches!(
         auth::verify_password_async(password.to_string(), hash.clone()).await,
         Ok(true)
@@ -288,7 +294,7 @@ async fn verify_password(state: &AppState, address: &str, password: &str) -> boo
         cache.retain(|_, (_, _, at)| at.elapsed() < LOGIN_CACHE_TTL);
         cache.insert(address.to_string(), (digest, hash, Instant::now()));
     }
-    verified
+    Ok(verified)
 }
 
 // ---------------------------------------------------------------------------

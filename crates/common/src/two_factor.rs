@@ -103,30 +103,38 @@ pub fn locked_for(db: &Path, account: &str, check: Check) -> Result<Option<i64>>
     Ok(until.map(|until| until - now()).filter(|left| *left > 0))
 }
 
-/// Count a failed check; after [`MAX_FAILURES`] in a row it is locked.
-pub fn record_failure(db: &Path, account: &str, check: Check) -> Result<()> {
+/// Take one of the account's tries before checking, so that tries made at
+/// the same moment count too: the seconds left when `check` is locked, or
+/// `None` to go ahead. After [`MAX_FAILURES`] without a pass it is locked.
+pub fn reserve(db: &Path, account: &str, check: Check) -> Result<Option<i64>> {
     let account = account_key(account)?;
-    let conn = open(db)?;
-    record_failure_on(&conn, &account, check)
-}
-
-fn record_failure_on(conn: &Connection, account: &str, check: Check) -> Result<()> {
-    conn.execute(
-        "INSERT INTO sign_in_failures (account, kind, failures) VALUES (?1, ?2, 1)
-         ON CONFLICT(account, kind) DO UPDATE SET failures = failures + 1",
-        params![account, check.as_str()],
+    let mut conn = open(db)?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let (failures, until): (i64, i64) = tx
+        .query_row(
+            "SELECT failures, locked_until FROM sign_in_failures WHERE account = ?1 AND kind = ?2",
+            params![account, check.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?
+        .unwrap_or_default();
+    let left = until - now();
+    if left > 0 {
+        return Ok(Some(left));
+    }
+    let (failures, until) = if failures + 1 >= MAX_FAILURES {
+        (0, now() + LOCKOUT_SECONDS)
+    } else {
+        (failures + 1, 0)
+    };
+    tx.execute(
+        "INSERT INTO sign_in_failures (account, kind, failures, locked_until) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(account, kind) DO UPDATE
+             SET failures = excluded.failures, locked_until = excluded.locked_until",
+        params![account, check.as_str(), failures, until],
     )?;
-    conn.execute(
-        "UPDATE sign_in_failures SET locked_until = ?3, failures = 0
-         WHERE account = ?1 AND kind = ?2 AND failures >= ?4",
-        params![
-            account,
-            check.as_str(),
-            now() + LOCKOUT_SECONDS,
-            MAX_FAILURES
-        ],
-    )?;
-    Ok(())
+    tx.commit()?;
+    Ok(None)
 }
 
 /// A passed check clears the count.
@@ -375,14 +383,12 @@ fn replace_recovery_codes(conn: &Connection, account: &str) -> Result<Vec<String
 /// account with 2FA on; a passing code cannot be used again.
 pub fn verify(db: &Path, account: &str, code: &str) -> Result<bool> {
     // Locked after too many wrong codes, whatever is tried.
-    if locked_for(db, account, Check::Code)?.is_some() {
+    if reserve(db, account, Check::Code)?.is_some() {
         return Ok(false);
     }
     let passed = verify_code(db, account, code)?;
     if passed {
         record_success(db, account, Check::Code)?;
-    } else {
-        record_failure(db, account, Check::Code)?;
     }
     Ok(passed)
 }
@@ -390,7 +396,7 @@ pub fn verify(db: &Path, account: &str, code: &str) -> Result<bool> {
 fn verify_code(db: &Path, account: &str, code: &str) -> Result<bool> {
     let account = account_key(account)?;
     let mut conn = open(db)?;
-    let tx = conn.transaction()?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let row: Option<(String, i64)> = tx
         .query_row(
             "SELECT secret, last_step FROM two_factor WHERE account = ?1 AND enabled = 1",
