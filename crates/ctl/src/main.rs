@@ -2575,3 +2575,91 @@ mod two_factor_tests {
         assert_eq!(run(TwoFactorAction::Domains), "");
     }
 }
+
+/// The files under `packaging/` and `config/` have to agree with each other
+/// and with this program; nothing else checks them before an installation.
+#[cfg(test)]
+mod packaging_tests {
+    use super::RMAIL_SYSTEMD_UNITS;
+    use std::path::PathBuf;
+
+    fn root() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+    }
+
+    fn read(path: &str) -> String {
+        let path = root().join(path);
+        std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+    }
+
+    fn unit(name: &str) -> String {
+        read(&format!("packaging/systemd/{name}"))
+    }
+
+    fn has(unit: &str, line: &str) -> bool {
+        unit.lines().any(|candidate| candidate == line)
+    }
+
+    #[test]
+    fn every_unit_file_is_packaged() {
+        let build = read("packaging/debian/build-deb.sh");
+        for entry in std::fs::read_dir(root().join("packaging/systemd")).unwrap() {
+            let name = entry.unwrap().file_name().into_string().unwrap();
+            assert!(
+                build.contains(&format!("packaging/systemd/{name}\"")),
+                "{name} is not in the package"
+            );
+        }
+        for name in RMAIL_SYSTEMD_UNITS {
+            assert!(build.contains(name), "{name} is not enabled");
+        }
+    }
+
+    #[test]
+    fn only_the_listening_services_may_bind_low_ports() {
+        let bind = "AmbientCapabilities=CAP_NET_BIND_SERVICE";
+        for name in RMAIL_SYSTEMD_UNITS {
+            let text = unit(name);
+            let listens = !matches!(*name, "rmail_outbound.service" | "rmail_classifier.service");
+            assert_eq!(has(&text, bind), listens, "{name}");
+            // An ambient capability outside the bounding set is dropped.
+            let bounds = if listens {
+                "CapabilityBoundingSet=CAP_NET_BIND_SERVICE"
+            } else {
+                "CapabilityBoundingSet="
+            };
+            assert!(has(&text, bounds), "{name} needs {bounds}");
+        }
+    }
+
+    #[test]
+    fn the_units_can_write_where_the_configuration_puts_the_data() {
+        let paths = rmail_common::config::StoragePaths::read(
+            root().join("config/example.toml").to_str().unwrap(),
+        )
+        .unwrap();
+        for name in RMAIL_SYSTEMD_UNITS {
+            let text = unit(name);
+            let writable = text
+                .lines()
+                .find_map(|line| line.strip_prefix("ReadWritePaths="))
+                .unwrap_or_else(|| panic!("{name} may write nowhere"));
+            for path in [&paths.mail_root, &paths.db_path] {
+                assert!(
+                    writable.split(' ').any(|allowed| path.starts_with(allowed)),
+                    "{name} cannot write {path}"
+                );
+            }
+            assert!(
+                has(&text, "Environment=RMAIL_CONFIG=/etc/rmail/config.toml"),
+                "{name}"
+            );
+        }
+        let request = format!("{}/restart-request", paths.mail_root);
+        assert!(unit("rmail_restart.path").contains(&format!("PathExists={request}")));
+        assert!(unit("rmail_restart.service").contains(&format!("--file {request}")));
+        let environment = format!("RMAIL_MAIL_ROOT={}", paths.mail_root);
+        assert!(has(&unit("rmail.env"), &environment));
+        assert!(unit("rmail_outbound.service").contains(&environment));
+    }
+}

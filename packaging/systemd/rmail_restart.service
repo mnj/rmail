@@ -4,5 +4,28 @@ Description=Restart rMail services requested from the admin console
 [Service]
 Type=oneshot
 ExecStart=/usr/bin/rmail_ctl service apply-request --file /opt/rmail/mail/restart-request
+# Runs as root: it asks systemd (over its Unix sockets, hence only those) to
+# restart units, and deletes a file in the rmail user's directory. Capabilities
+# are left alone, since systemd decides by them what a caller may do.
+NoNewPrivileges=true
+# Not "strict": the request must be deletable wherever the mail root is, or the
+# path unit would start this again and again.
+ProtectSystem=full
 ProtectHome=true
 PrivateTmp=true
+PrivateDevices=true
+ProtectClock=true
+ProtectControlGroups=true
+ProtectHostname=true
+ProtectKernelLogs=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM

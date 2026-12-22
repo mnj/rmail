@@ -95,7 +95,7 @@ Section: mail
 Priority: optional
 Architecture: ${ARCH}
 Maintainer: rMail Maintainers <noreply@example.invalid>
-Depends: systemd, libssl3 | libssl3t64, libgomp1, libstdc++6, libgcc-s1
+Depends: systemd, adduser, ca-certificates, libssl3 | libssl3t64, libgomp1, libstdc++6, libgcc-s1
 Description: rMail daemons and admin tools
  Minimal Rust mail stack packaged with SMTP, IMAP, web, outbound,
  webmail, mail classifier, and administrative CLI binaries for systemd-based
@@ -135,6 +135,14 @@ if [ "$1" = "configure" ] && [ -z "${2:-}" ]; then
     rmail_webmail.service \
     rmail_outbound.service \
     rmail_classifier.service >/dev/null 2>&1 || true
+elif [ "$1" = "configure" ]; then
+  # An upgrade: run the new version. Started rather than only restarted when
+  # running, because packages up to this one stopped the services in prerm.
+  for unit in rmail_smtpd rmail_imapd rmail_web rmail_webmail rmail_outbound rmail_classifier; do
+    if systemctl is-enabled --quiet "$unit.service" 2>/dev/null; then
+      systemctl restart "$unit.service" || echo "rmail: $unit did not start; see journalctl -u $unit" >&2
+    fi
+  done
 fi
 EOF
 chmod 0755 "${PKG_ROOT}/DEBIAN/postinst"
@@ -142,7 +150,10 @@ chmod 0755 "${PKG_ROOT}/DEBIAN/postinst"
 cat > "${PKG_ROOT}/DEBIAN/prerm" <<'EOF'
 #!/bin/sh
 set -e
-systemctl stop rmail_classifier.service rmail_outbound.service rmail_webmail.service rmail_web.service rmail_imapd.service rmail_smtpd.service >/dev/null 2>&1 || true
+# An upgrade keeps mail flowing; postinst restarts the services afterwards.
+if [ "$1" = "remove" ]; then
+  systemctl stop rmail_restart.path rmail_backup.timer rmail_classifier.service rmail_outbound.service rmail_webmail.service rmail_web.service rmail_imapd.service rmail_smtpd.service >/dev/null 2>&1 || true
+fi
 EOF
 chmod 0755 "${PKG_ROOT}/DEBIAN/prerm"
 

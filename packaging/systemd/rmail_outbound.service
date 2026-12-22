@@ -6,6 +6,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 EnvironmentFile=-/etc/default/rmail
+Environment=RMAIL_CONFIG=/etc/rmail/config.toml
 Environment=RMAIL_MAIL_ROOT=/opt/rmail/mail
 WorkingDirectory=/opt/rmail
 ExecStart=/usr/bin/rmail_outbound
@@ -16,11 +17,33 @@ StateDirectory=rmail
 LogsDirectory=rmail
 RuntimeDirectory=rmail
 ConfigurationDirectory=rmail
-ReadWritePaths=/opt/rmail /tmp
-PrivateTmp=true
-ProtectSystem=full
-ProtectHome=true
+# Opens no listening ports.
+CapabilityBoundingSet=
+# Sandbox. systemctl cat shows it; docs/DEPLOYMENT.md ("Where the services may
+# write") has the drop-in for a mail root or certificates outside /opt/rmail.
 NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectClock=true
+ProtectControlGroups=true
+ProtectHostname=true
+ProtectKernelLogs=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+ProtectProc=invisible
+LockPersonality=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
+MemoryDenyWriteExecute=true
+ReadWritePaths=/opt/rmail
 # Each session holds a socket plus Maildir, index and TLS files; systemd's
 # default soft limit of 1024 is below the default session caps.
 LimitNOFILE=65536

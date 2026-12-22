@@ -16,11 +16,34 @@ StateDirectory=rmail
 LogsDirectory=rmail
 RuntimeDirectory=rmail
 ConfigurationDirectory=rmail
-ReadWritePaths=/opt/rmail /tmp
-PrivateTmp=true
-ProtectSystem=full
-ProtectHome=true
+# Opens no listening ports.
+CapabilityBoundingSet=
+# Sandbox. systemctl cat shows it; docs/DEPLOYMENT.md ("Where the services may
+# write") has the drop-in for a mail root or certificates outside /opt/rmail.
 NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+# No GPU: builds with the cuda or vulkan feature need PrivateDevices=false. Their
+# drivers also map writable, executable memory, so that is not denied here.
+PrivateDevices=true
+ProtectClock=true
+ProtectControlGroups=true
+ProtectHostname=true
+ProtectKernelLogs=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+ProtectProc=invisible
+LockPersonality=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
+ReadWritePaths=/opt/rmail
 Nice=10
 CPUWeight=50
 Restart=on-failure
