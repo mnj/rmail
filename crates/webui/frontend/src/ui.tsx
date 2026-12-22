@@ -235,8 +235,8 @@ export function FeedbackProvider({ children }: { children: React.ReactNode }) {
       </div>
       {pending && (
         <Modal title={pending.title} onClose={() => close(false)} footer={<>
-          <button className="button" onClick={() => close(false)}>Cancel</button>
-          <button className={`button ${pending.danger ? 'dangerSolid' : 'primary'}`} data-autofocus onClick={() => close(true)}>{pending.confirmLabel || 'Confirm'}</button>
+          <button className="button" data-autofocus={pending.danger || undefined} onClick={() => close(false)}>Cancel</button>
+          <button className={`button ${pending.danger ? 'dangerSolid' : 'primary'}`} data-autofocus={!pending.danger || undefined} onClick={() => close(true)}>{pending.confirmLabel || 'Confirm'}</button>
         </>}>
           <div className="confirmBody">{pending.message}</div>
         </Modal>
@@ -247,6 +247,15 @@ export function FeedbackProvider({ children }: { children: React.ReactNode }) {
 
 // ---------------------------------------------------------------------------
 // Primitives
+
+/**
+ * Enter held down presses a button over and over, wherever the focus goes
+ * after each press: from Delete into the dialog that asks, and through it.
+ * One key press is one answer. (Space presses when it is let go.)
+ */
+export function ignoreHeldEnter(event: KeyboardEvent) {
+  if (event.repeat && event.key === 'Enter' && !(event.target as HTMLElement).closest('textarea, [contenteditable]')) event.preventDefault();
+}
 
 const focusable = 'a[href], button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])';
 
