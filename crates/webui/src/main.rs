@@ -2958,6 +2958,14 @@ mod tests {
         let get =
             |path: &str| format!("GET {path} HTTP/1.1\r\nAuthorization: Basic {basic}\r\n\r\n");
 
+        // What the summary of a new mailbox tells its user to enter.
+        let records = send_to_state(state.clone(), "t", get("/api/discovery")).await;
+        assert!(
+            records.contains(r#""imap":{"port":993,"security":"tls"}"#)
+                && records.contains(r#""smtp":{"port":587,"security":"starttls"}"#),
+            "{records}"
+        );
+
         let zone = send_to_state(
             state.clone(),
             "t",

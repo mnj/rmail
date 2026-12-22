@@ -314,10 +314,10 @@ td.wrap { white-space: normal; overflow-wrap: anywhere; max-width: 420px; }
 .clampText { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; line-clamp: 3; overflow: hidden; overflow-wrap: anywhere; }
 
 /* ---- Forms ----------------------------------------------------------------- */
-.formStack { display: grid; gap: 14px; }
+.formStack { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; }
 .formStack.padded { padding: 16px 18px; }
 .formStack > .button { justify-self: start; }
-.field { display: grid; gap: 6px; }
+.field { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; }
 .fieldLabel { font-size: 13px; font-weight: 650; color: var(--text-2); }
 .fieldHint { color: var(--muted); font-size: 12px; }
 .inputRow { display: flex; gap: 8px; align-items: center; }
@@ -347,6 +347,11 @@ td.wrap { white-space: normal; overflow-wrap: anywhere; max-width: 420px; }
 .modalHead h2 { margin: 0; font-size: 17px; }
 .modalBody { padding: 18px; }
 .modalFoot { display: flex; justify-content: flex-end; gap: 10px; padding: 14px 18px; border-top: 1px solid var(--border); background: var(--surface-2); }
+.summaryIntro { margin: 0; color: var(--text-3); line-height: 1.5; }
+.facts { margin: 0; display: grid; gap: 8px; font-size: 14px; }
+.facts div { display: grid; grid-template-columns: 130px minmax(0, 1fr); gap: 12px; }
+.facts dt { color: var(--muted); }
+.facts dd { margin: 0; overflow-wrap: anywhere; }
 .confirmBody { color: var(--text-3); line-height: 1.5; }
 
 /* ---- Auth screens ---------------------------------------------------------- */

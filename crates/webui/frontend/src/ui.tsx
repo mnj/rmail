@@ -1,5 +1,5 @@
 import React, { createContext, useCallback, useContext, useEffect, useId, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, ArrowDown, ArrowUp, ArrowUpDown, Check, CheckCircle2, Circle, Info, X } from 'lucide-react';
+import { AlertTriangle, ArrowDown, ArrowUp, ArrowUpDown, Check, CheckCircle2, Circle, Copy, Info, X } from 'lucide-react';
 import { errorMessage, PasswordPolicy } from './api';
 
 // ---------------------------------------------------------------------------
@@ -282,9 +282,52 @@ export function IconButton({ label, children, danger, className, ...props }: { l
   return <button type="button" {...props} className={`iconButton ${danger ? 'danger' : ''} ${className || ''}`} aria-label={label} title={label}>{children}</button>;
 }
 
-export function Toggle({ checked, onChange, label, disabled }: { checked: boolean; onChange: (value: boolean) => void; label: string; disabled?: boolean }) {
+/** Copy text, also over plain HTTP where the clipboard API does not exist. */
+async function copyText(text: string): Promise<boolean> {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    // Fall through to the selection-based way.
+  }
+  const focused = document.activeElement as HTMLElement | null;
+  const field = document.createElement('textarea');
+  field.value = text;
+  field.className = 'visuallyHidden';
+  // Next to the button: a dialog keeps focus from leaving it.
+  (focused?.parentElement ?? document.body).appendChild(field);
+  field.select();
+  let copied = false;
+  try {
+    copied = document.execCommand('copy');
+  } catch {
+    // Refused; the caller says so.
+  }
+  field.remove();
+  focused?.focus();
+  return copied;
+}
+
+/** Copies `value`. An icon named `label`, or a normal button showing `text`. */
+export function CopyButton({ value, label, text }: { value: string; label: string; text?: string }) {
+  const { notify } = useFeedback();
+  const [copied, setCopied] = useState(false);
+  async function copy() {
+    if (!await copyText(value)) {
+      notify('error', 'The browser refused to copy; select the text instead');
+      return;
+    }
+    setCopied(true);
+    window.setTimeout(() => setCopied(false), 1500);
+  }
+  const icon = copied ? <Check size={15} /> : <Copy size={15} />;
+  if (text) return <button type="button" className="button" onClick={copy}>{icon}{copied ? 'Copied' : text}</button>;
+  return <IconButton label={copied ? 'Copied' : label} disabled={!value} onClick={copy}>{icon}</IconButton>;
+}
+
+export function Toggle({ checked, onChange, label, describedBy, disabled }: { checked: boolean; onChange: (value: boolean) => void; label: string; describedBy?: string; disabled?: boolean }) {
   return (
-    <button type="button" role="switch" aria-checked={checked} aria-label={label} disabled={disabled} className={`toggle ${checked ? 'on' : ''}`} onClick={() => onChange(!checked)}>
+    <button type="button" role="switch" aria-checked={checked} aria-label={label} aria-describedby={describedBy} disabled={disabled} className={`toggle ${checked ? 'on' : ''}`} onClick={() => onChange(!checked)}>
       <i />
     </button>
   );

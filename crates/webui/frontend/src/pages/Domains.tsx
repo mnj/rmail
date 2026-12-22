@@ -1,21 +1,7 @@
 import React, { useState } from 'react';
-import { AlertTriangle, Check, CheckCircle2, CircleDashed, Copy, Download, FlaskConical, HelpCircle, KeyRound, RefreshCw, ShieldCheck, Trash2, XCircle } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, CircleDashed, Download, FlaskConical, HelpCircle, KeyRound, RefreshCw, ShieldCheck, Trash2, XCircle } from 'lucide-react';
 import { api, AuthTest, DkimKey, Discovery, DmarcReportSummary, DnsCheck, DnsChecks, DnsProvider, DnsRecord, DnsStatus, errorMessage, failingRequired } from '../api';
-import { Empty, ErrorBanner, Field, formatRelative, IconButton, Modal, numberFmt, Panel, plural, SkeletonRows, useFeedback, useResource } from '../ui';
-
-function CopyButton({ value, label }: { value: string; label: string }) {
-  const [copied, setCopied] = useState(false);
-  async function copy() {
-    try {
-      await navigator.clipboard.writeText(value);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
-    } catch {
-      // Clipboard access can be refused (e.g. plain HTTP); the value stays selectable.
-    }
-  }
-  return <IconButton label={copied ? 'Copied' : label} onClick={copy}>{copied ? <Check size={15} /> : <Copy size={15} />}</IconButton>;
-}
+import { CopyButton, Empty, ErrorBanner, Field, formatRelative, IconButton, Modal, numberFmt, Panel, plural, SkeletonRows, useFeedback, useResource } from '../ui';
 
 function AddKeyModal({ domain, onClose, onSaved }: { domain: string; onClose: () => void; onSaved: () => void }) {
   const { run } = useFeedback();

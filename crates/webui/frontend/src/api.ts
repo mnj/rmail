@@ -122,7 +122,10 @@ export type FeedbackSender = { sender: string; complaints: number; unverified: n
 export type FeedbackOverview = { addresses: string[]; threshold: number; days: number; senders: FeedbackSender[]; reports: FeedbackReport[] };
 export type DnsRecord = { name: string; type: string; value: string; purpose: string };
 export type DkimKey = { domain: string; selector: string; algorithm: 'rsa' | 'ed25519'; arc: boolean; created_at: number; dns_record: string };
-export type Discovery = { hostname: string; domains: { domain: string; records: DnsRecord[]; dkim: DkimKey[] }[] };
+export type MailEndpoint = { port: number; security: 'tls' | 'starttls' };
+/** What a mail app connects to. */
+export type MailClients = { hostname: string; imap: MailEndpoint | null; smtp: MailEndpoint | null; jmap_port: number };
+export type Discovery = { hostname: string; clients: MailClients; domains: { domain: string; records: DnsRecord[]; dkim: DkimKey[] }[] };
 export type DnsStatus = 'ok' | 'improve' | 'missing' | 'different' | 'problem' | 'unknown';
 export type Need = 'required' | 'recommended' | 'optional';
 /** The live verdict on one suggested record; name, type and value match its DnsRecord. */
