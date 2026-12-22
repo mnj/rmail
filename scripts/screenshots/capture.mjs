@@ -365,10 +365,10 @@ async function signIn(page) {
   await page.click('.compose button:has-text("Send")');
   await page.waitForSelector('.compose', { state: 'detached', timeout: 20000 });
   await page.click('button.folder-name:has-text("Inbox")');
+  // Delivery to the inbox takes a moment.
   for (let i = 0; i < 30 && !(await page.isVisible('.message-list .row:has-text("Site photos")')); i++) {
+    await page.click('.topbar button[aria-label="Refresh"]');
     await page.waitForTimeout(1000);
-    await page.click('button.folder-name:has-text("Sent")');
-    await page.click('button.folder-name:has-text("Inbox")');
   }
   await openMessage(page, 'Site photos');
   const link = await page.frameLocator('iframe.html-message').locator('a:has-text("site-photos.zip")').getAttribute('href', { timeout: 10000 });
@@ -489,9 +489,8 @@ if (process.env.DEMO_DIR) {
   await page.click('button.folder-name:has-text("Inbox")');
   // Delivery to the inbox takes a moment.
   for (let i = 0; i < 30 && !(await page.isVisible('.message-list >> text=S/MIME hello')); i++) {
+    await page.click('.topbar button[aria-label="Refresh"]');
     await page.waitForTimeout(1000);
-    await page.click('button.folder-name:has-text("Sent")');
-    await page.click('button.folder-name:has-text("Inbox")');
   }
   await openMessage(page, 'OpenPGP hello');
   await page.click('.crypto-locked button:has-text("Decrypt")');

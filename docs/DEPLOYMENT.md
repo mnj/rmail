@@ -910,6 +910,18 @@ with **Add to calendar**, and the sender's signature with **Save contact** (a kn
 opens with the new phone, company or title added). Nothing is added without the user's click.
 Hosted models only receive a message when the user has agreed to that provider.
 
+Archive, delete, junk and move offer **Undo**, which moves the messages back; deleting from Trash is
+permanent and asks first. Mail deleted from someone else's shared folder goes to the owner's Trash,
+and only the owner can bring it back. Sending waits ten seconds for **Undo** unless the user has
+chosen another delay under **Compose settings**. When the server can't be reached, a bar says so
+until it answers again.
+
+The web apps' own files are served compressed (Brotli or gzip, made by `bun run build` next to each
+file in `dist`) and cached by browsers: files under `/assets/` for good, as their names change with
+their content, and the page itself after checking that it is current. API answers are never
+compressed. A reverse proxy should pass `Accept-Encoding`, `ETag` and `If-None-Match` through and not
+compress `/api/` either.
+
 **Tasks**: webmail's Tasks view lists the to-dos (`VTODO`) of the user's calendars and of
 calendars shared with them, grouped as overdue, today, upcoming, no date and done. Tasks are added,
 ticked off, given a due date (with or without a time), a priority and notes, or deleted; other

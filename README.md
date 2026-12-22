@@ -64,8 +64,9 @@ screenshots of every page, and a quick start.
   rich-text editor (formatting, lists, quotes, links, inline images, cleaned-up pastes from Word or
   Google Docs) that sends HTML with a generated plain-text alternative, a plain-text mode,
   signatures per identity, the browser's spellchecker in a chosen language, address suggestions from
-  CardDAV contacts and recent recipients, autosaved drafts, drag-and-drop attachments, undo send and
-  send later. Opt-in AI writing suggestions (grey ghost-text continuations, accepted with Tab, and
+  CardDAV contacts and recent recipients, autosaved drafts, drag-and-drop attachments, undo send
+  (ten seconds unless the user chooses otherwise) and send later. Archiving, deleting, moving and
+  marking as junk can be undone. Opt-in AI writing suggestions (grey ghost-text continuations, accepted with Tab, and
   rewrites of a selection) come from any OpenAI-compatible endpoint the admin configures, through
   the server so the key stays there.
 - **JMAP** (RFC 8620, RFC 8621, RFC 9610, and the JMAP Calendars draft) for mail clients, served
