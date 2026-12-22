@@ -1,11 +1,19 @@
 //! What a script can ask about the account it runs for.
 
+use chrono::{DateTime, FixedOffset, Local};
+
 use crate::Error;
 
 /// The account behind a run. The engine does no I/O of its own, so tests
 /// that need the mail store go through this. An error ends the run, which
 /// keeps the message.
 pub trait Host {
+    /// The time in the server's zone. Asked once per run, so a script sees
+    /// one moment throughout (RFC 5260 section 5).
+    fn now(&self) -> DateTime<FixedOffset> {
+        Local::now().fixed_offset()
+    }
+
     /// Whether the account has this mailbox and mail can be filed in it.
     fn mailbox_exists(&self, _name: &str) -> Result<bool, Error> {
         Ok(false)

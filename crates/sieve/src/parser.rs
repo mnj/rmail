@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 
 use crate::ast::*;
+use crate::date::{DatePart, parse_offset};
 use crate::lexer::{Tok, Token, lex};
 use crate::text::{Text, is_variable_name};
 use crate::{Error, Script};
@@ -22,6 +23,8 @@ pub const SUPPORTED_EXTENSIONS: &[&str] = &[
     "mailbox",
     "variables",
     "subaddress",
+    "date",
+    "index",
     "comparator-i;ascii-casemap",
     "comparator-i;octet",
     "comparator-i;ascii-numeric",
@@ -214,6 +217,8 @@ fn takes_value(tag: &str) -> bool {
             | "handle"
             | "flags"
             | "content"
+            | "index"
+            | "zone"
     )
 }
 
@@ -306,6 +311,52 @@ impl Compiler {
             ));
         }
         Ok(name.to_ascii_lowercase())
+    }
+
+    /// Take `:index` and `:last` out of the tags.
+    fn field_index(&self, parsed: &mut Parsed, line: usize) -> Result<FieldIndex, Error> {
+        let mut number = None;
+        let mut from_end = false;
+        for (tag, value) in take_tags(parsed, &["index", "last"]) {
+            self.need("index", line)?;
+            if tag == "last" {
+                from_end = true;
+                continue;
+            }
+            match value {
+                Some(Arg::Num(n)) if n > 0 && number.is_none() => number = Some(n),
+                _ => {
+                    return Err(Error::syntax(line, ":index needs one number, from 1"));
+                }
+            }
+        }
+        match number {
+            Some(number) => Ok(FieldIndex::Nth { number, from_end }),
+            None if from_end => Err(Error::syntax(line, ":last needs :index")),
+            None => Ok(FieldIndex::All),
+        }
+    }
+
+    /// Take `:zone` and `:originalzone` out of the tags.
+    fn zone(&self, parsed: &mut Parsed, line: usize) -> Result<ZoneArg, Error> {
+        match take_tags(parsed, &["zone", "originalzone"]).as_slice() {
+            [] => Ok(ZoneArg::Local),
+            [(tag, Some(zone))] if tag == "zone" => {
+                let zone = self.text(zone, line, ":zone")?;
+                if zone.constant().is_some_and(|z| parse_offset(z).is_none()) {
+                    return Err(Error::syntax(
+                        line,
+                        ":zone needs an offset such as \"+0100\"",
+                    ));
+                }
+                Ok(ZoneArg::Offset(zone))
+            }
+            [_] => Ok(ZoneArg::Original),
+            _ => Err(Error::syntax(
+                line,
+                "only one :zone or :originalzone is allowed",
+            )),
+        }
     }
 
     fn matcher(
@@ -405,9 +456,10 @@ impl Compiler {
 
     fn test(&self, node: &Node) -> Result<Test, Error> {
         let line = node.line;
-        let parsed = split_args(node)?;
+        let mut parsed = split_args(node)?;
+        let given = parsed.pos.len();
         let arity = |n: usize| -> Result<(), Error> {
-            if parsed.pos.len() == n {
+            if given == n {
                 Ok(())
             } else {
                 Err(Error::syntax(
@@ -487,9 +539,11 @@ impl Compiler {
             "header" => {
                 no_tests()?;
                 arity(2)?;
+                let index = self.field_index(&mut parsed, line)?;
                 let (m, _) = self.matcher(&parsed, line, false)?;
                 Ok(Test::Header {
                     names: self.texts(&parsed.pos[0], line, "header names")?,
+                    index,
                     keys: self.texts(&parsed.pos[1], line, "keys")?,
                     m,
                 })
@@ -500,6 +554,10 @@ impl Compiler {
                     self.need("envelope", line)?;
                 }
                 arity(2)?;
+                let index = match node.name.as_str() {
+                    "address" => self.field_index(&mut parsed, line)?,
+                    _ => FieldIndex::All,
+                };
                 let (m, part) = self.matcher(&parsed, line, true)?;
                 let names = self.texts(&parsed.pos[0], line, "names")?;
                 let keys = self.texts(&parsed.pos[1], line, "keys")?;
@@ -525,20 +583,48 @@ impl Compiler {
                     Ok(Test::Address {
                         part,
                         names,
+                        index,
                         keys,
                         m,
                     })
                 }
             }
+            "date" | "currentdate" => {
+                no_tests()?;
+                self.need("date", line)?;
+                let current = node.name == "currentdate";
+                arity(if current { 2 } else { 3 })?;
+                let zone = self.zone(&mut parsed, line)?;
+                if current && zone == ZoneArg::Original {
+                    return Err(Error::syntax(line, "`currentdate` has no original zone"));
+                }
+                let header = if current {
+                    None
+                } else {
+                    let index = self.field_index(&mut parsed, line)?;
+                    let name = parsed.pos.remove(0);
+                    Some((self.text(&name, line, "header name")?, index))
+                };
+                let (m, _) = self.matcher(&parsed, line, false)?;
+                let part = self.text(&parsed.pos[0], line, "date part")?;
+                if let Some(name) = part.constant()
+                    && DatePart::parse(name).is_none()
+                {
+                    return Err(Error::syntax(line, format!("unknown date part {name:?}")));
+                }
+                Ok(Test::Date {
+                    header,
+                    zone,
+                    part,
+                    keys: self.texts(&parsed.pos[1], line, "keys")?,
+                    m,
+                })
+            }
             "body" => {
                 no_tests()?;
                 self.need("body", line)?;
                 arity(1)?;
-                let (transforms, tags): (Vec<_>, Vec<_>) = parsed
-                    .tags
-                    .iter()
-                    .cloned()
-                    .partition(|(tag, _)| matches!(tag.as_str(), "raw" | "text" | "content"));
+                let transforms = take_tags(&mut parsed, &["raw", "text", "content"]);
                 let what = match transforms.as_slice() {
                     [] => BodyPart::Text,
                     [(tag, Some(types))] if tag == "content" => {
@@ -553,11 +639,7 @@ impl Compiler {
                         ));
                     }
                 };
-                let rest = Parsed {
-                    tags,
-                    pos: Vec::new(),
-                };
-                let (m, _) = self.matcher(&rest, line, false)?;
+                let (m, _) = self.matcher(&parsed, line, false)?;
                 Ok(Test::Body {
                     what,
                     keys: self.texts(&parsed.pos[0], line, "keys")?,
@@ -852,6 +934,15 @@ impl Compiler {
             other => Err(Error::syntax(line, format!("unknown command `{other}`"))),
         }
     }
+}
+
+/// Take the tags called `names` out of `parsed`.
+fn take_tags(parsed: &mut Parsed, names: &[&str]) -> Vec<(String, Option<Arg>)> {
+    let (taken, rest) = std::mem::take(&mut parsed.tags)
+        .into_iter()
+        .partition(|(tag, _)| names.contains(&tag.as_str()));
+    parsed.tags = rest;
+    taken
 }
 
 /// An address `redirect` can send to.

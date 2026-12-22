@@ -2,7 +2,10 @@
 
 use std::collections::HashMap;
 
+use chrono::{DateTime, FixedOffset};
+
 use crate::ast::*;
+use crate::date::{DatePart, Zone, header_date, parse_offset};
 use crate::host::Host;
 use crate::matching::{Work, count_matches, matches_any, truncated};
 use crate::message::{Message, header_text, parse_addresses, split_address};
@@ -53,6 +56,8 @@ struct Run<'a, 'm> {
     variables: HashMap<String, String>,
     /// `${0}`, `${1}` and so on, from the last successful match.
     matched: Vec<String>,
+    /// When the run first asked for the time.
+    now: Option<DateTime<FixedOffset>>,
 }
 
 pub(crate) fn run(script: &Script, msg: &Message<'_>, host: &dyn Host) -> Result<Outcome, Error> {
@@ -69,6 +74,7 @@ pub(crate) fn run(script: &Script, msg: &Message<'_>, host: &dyn Host) -> Result
         captures: script.variables,
         variables: HashMap::new(),
         matched: Vec::new(),
+        now: None,
     };
     state.exec(&script.commands)?;
     if state.implicit_keep {
@@ -375,18 +381,32 @@ impl Run<'_, '_> {
         })
     }
 
-    /// The headers called one of `names`, as sent.
-    fn headers(&mut self, names: &[Text]) -> Result<Vec<String>, Error> {
-        let mut out = Vec::new();
-        for name in &self.expand_all(names)? {
-            self.work.spend(self.msg.header_count())?;
-            for value in self.msg.header_values(name) {
-                // Decoding and address parsing cost more than comparing.
-                self.work.spend(8 * value.len())?;
-                out.push(value.to_string());
+    /// The headers called one of `names`, as sent. `index` counts them in
+    /// the order they have in the message.
+    fn headers(&mut self, names: &[Text], index: FieldIndex) -> Result<Vec<String>, Error> {
+        let names = self.expand_all(names)?;
+        self.work.spend(names.len() * self.msg.header_count())?;
+        let mut found: Vec<&str> = match index {
+            FieldIndex::All => names
+                .iter()
+                .flat_map(|name| self.msg.header_values(name))
+                .collect(),
+            FieldIndex::Nth { number, from_end } => {
+                let found = self.msg.header_values_of(&names);
+                let index = usize::try_from(number - 1).unwrap_or(usize::MAX);
+                match from_end {
+                    false => found.get(index),
+                    true => found.iter().rev().nth(index),
+                }
+                .into_iter()
+                .copied()
+                .collect()
             }
-        }
-        Ok(out)
+        };
+        // Decoding and address parsing cost more than comparing.
+        self.work
+            .spend(found.iter().map(|value| 8 * value.len()).sum())?;
+        Ok(found.drain(..).map(str::to_string).collect())
     }
 
     fn matches<S: AsRef<str>>(
@@ -435,9 +455,14 @@ impl Run<'_, '_> {
                 let size = self.msg.size();
                 if *over { size > *limit } else { size < *limit }
             }
-            Test::Header { names, keys, m } => {
+            Test::Header {
+                names,
+                index,
+                keys,
+                m,
+            } => {
                 let values: Vec<String> = self
-                    .headers(names)?
+                    .headers(names, *index)?
                     .iter()
                     .map(|value| header_text(value))
                     .collect();
@@ -446,11 +471,12 @@ impl Run<'_, '_> {
             Test::Address {
                 part,
                 names,
+                index,
                 keys,
                 m,
             } => {
                 let values: Vec<String> = self
-                    .headers(names)?
+                    .headers(names, *index)?
                     .iter()
                     .flat_map(|value| parse_addresses(value))
                     .filter_map(|address| part_of(*part, &address))
@@ -472,6 +498,45 @@ impl Run<'_, '_> {
                     };
                     values.extend(addresses.iter().filter_map(|a| part_of(*part, a)));
                 }
+                self.matches(m, &values, keys)?
+            }
+            Test::Date {
+                header,
+                zone,
+                part,
+                keys,
+                m,
+            } => {
+                let zone = match zone {
+                    ZoneArg::Local => Zone::Local,
+                    ZoneArg::Original => Zone::Original,
+                    ZoneArg::Offset(text) => {
+                        let text = self.expand(text)?;
+                        Zone::Fixed(parse_offset(&text).ok_or_else(|| {
+                            Error::Runtime(format!("{text:?} is not a zone offset"))
+                        })?)
+                    }
+                };
+                let name = self.expand(part)?;
+                let part = DatePart::parse(&name)
+                    .ok_or_else(|| Error::Runtime(format!("unknown date part {name:?}")))?;
+                let dates: Vec<_> = match header {
+                    Some((name, index)) => self
+                        .headers(std::slice::from_ref(name), *index)?
+                        .iter()
+                        .filter_map(|value| header_date(value))
+                        .map(|date| zone.shift(date))
+                        .collect(),
+                    None => {
+                        let now = *self.now.get_or_insert_with(|| self.host.now());
+                        // The host's clock is in the server's zone already.
+                        vec![match zone {
+                            Zone::Fixed(_) => zone.shift(now),
+                            _ => now,
+                        }]
+                    }
+                };
+                let values: Vec<String> = dates.iter().map(|date| part.of(date)).collect();
                 self.matches(m, &values, keys)?
             }
             Test::Body { what, keys, m } => {

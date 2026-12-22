@@ -1196,3 +1196,193 @@ fn the_envelope_recipient_is_the_one_given() {
     );
     assert_eq!(vac().reply_target(&message).as_deref(), Some("a@y.test"));
 }
+
+/// An account whose clock stands still, in a zone an hour east.
+struct Clock(&'static str);
+
+impl Host for Clock {
+    fn now(&self) -> chrono::DateTime<chrono::FixedOffset> {
+        chrono::DateTime::parse_from_rfc3339(self.0).unwrap()
+    }
+}
+
+const DATED: &[u8] = b"Received: from a.test by b.test (x; y) with ESMTP; Tue, 01 Apr 2008 03:05:07 +0200\r\n\
+Received: from c.test; Mon, 31 Mar 2008 23:59:00 -0800 (PST)\r\n\
+Date: Mon, 31 Mar 2008 19:06:05 -0600\r\nX-Bad: yesterday\r\nX-Impossible: 31 Feb 2008 10:00:00 +0000\r\n\r\n";
+
+fn dated(test: &str) -> bool {
+    let script = format!(
+        "require [\"date\", \"index\", \"relational\", \"variables\", \"comparator-i;ascii-numeric\"]; if {test} {{ discard; }}"
+    );
+    run_with(&script, DATED, "a@x.test", "b@x.test") == vec![Action::Discard]
+}
+
+/// RFC 5260 section 4: every date part, and the zones.
+#[test]
+fn date_parts() {
+    for (part, original, shifted) in [
+        ("year", "2008", "2008"),
+        ("month", "03", "04"),
+        ("day", "31", "01"),
+        ("date", "2008-03-31", "2008-04-01"),
+        ("julian", "54556", "54557"),
+        ("hour", "19", "02"),
+        ("minute", "06", "36"),
+        ("second", "05", "05"),
+        ("time", "19:06:05", "02:36:05"),
+        (
+            "iso8601",
+            "2008-03-31T19:06:05-06:00",
+            "2008-04-01T02:36:05+01:30",
+        ),
+        (
+            "std11",
+            "Mon, 31 Mar 2008 19:06:05 -0600",
+            "Tue, 1 Apr 2008 02:36:05 +0130",
+        ),
+        ("zone", "-0600", "+0130"),
+        ("weekday", "1", "2"),
+    ] {
+        let octet = ":comparator \"i;octet\"";
+        assert!(
+            dated(&format!(
+                "date {octet} :originalzone \"date\" \"{part}\" \"{original}\""
+            )),
+            "{part}"
+        );
+        assert!(
+            dated(&format!(
+                "date {octet} :zone \"+0130\" \"Date\" \"{}\" \"{shifted}\"",
+                part.to_uppercase()
+            )),
+            "{part}"
+        );
+    }
+    // Any zone gives the same day number or a neighbour; the default is the
+    // server's own.
+    assert!(dated("date :value \"ge\" \"date\" \"date\" \"2008-03-31\""));
+    // Received has its date last, past other semicolons.
+    assert!(dated(
+        "date :originalzone \"received\" \"time\" \"03:05:07\""
+    ));
+    assert!(dated("not date :matches \"x-bad\" \"date\" \"*\""));
+    assert!(dated("not date :matches \"x-impossible\" \"date\" \"*\""));
+    assert!(dated("not date :matches \"x-none\" \"date\" \"*\""));
+}
+
+/// The examples of RFC 5260 section 5, and one moment for a whole run.
+#[test]
+fn the_current_date() {
+    let t = |now: &'static str, test: &str| {
+        let script =
+            format!("require [\"date\", \"relational\", \"variables\"]; if {test} {{ discard; }}");
+        run_for(&script, &Clock(now)).unwrap() == vec![Action::Discard]
+    };
+    let june = "allof (currentdate :value \"ge\" \"date\" \"2007-06-30\", currentdate :value \"lt\" \"date\" \"2007-07-07\")";
+    assert!(t("2007-06-30T00:00:00+01:00", june));
+    assert!(!t("2007-07-07T00:00:00+01:00", june));
+    let office = "anyof (currentdate :is \"weekday\" [\"0\", \"6\"], currentdate :value \"lt\" \"hour\" \"09\", currentdate :value \"ge\" \"hour\" \"17\")";
+    assert!(t("2024-06-01T12:00:00+01:00", office));
+    assert!(t("2024-06-03T17:00:00+01:00", office));
+    assert!(!t("2024-06-03T16:59:59+01:00", office));
+    assert!(t(
+        "2024-06-03T00:30:00+01:00",
+        "currentdate :zone \"+0000\" \"date\" \"2024-06-02\""
+    ));
+    assert!(t(
+        "2024-06-03T00:30:00+01:00",
+        "currentdate \"zone\" \"+0100\""
+    ));
+    assert!(t(
+        "2024-06-03T00:30:00+01:00",
+        "allof (currentdate :matches \"iso8601\" \"*\", string \"${1}\" \"2024-06-03T00:30:00+01:00\")"
+    ));
+
+    struct Ticks(std::cell::Cell<i64>);
+    impl Host for Ticks {
+        fn now(&self) -> chrono::DateTime<chrono::FixedOffset> {
+            self.0.set(self.0.get() + 1);
+            chrono::DateTime::from_timestamp(self.0.get(), 0)
+                .unwrap()
+                .fixed_offset()
+        }
+    }
+    let script = "require \"date\"; if allof (currentdate \"second\" \"01\", currentdate \"second\" \"01\") { discard; }";
+    assert_eq!(
+        run_for(script, &Ticks(std::cell::Cell::new(0))).unwrap(),
+        vec![Action::Discard]
+    );
+}
+
+/// RFC 5260 section 6.
+#[test]
+fn index_and_last_pick_one_field() {
+    assert!(dated(
+        "date :index 2 :originalzone \"received\" \"zone\" \"-0800\""
+    ));
+    assert!(dated(
+        "date :last :index 1 :originalzone \"received\" \"zone\" \"-0800\""
+    ));
+    assert!(!dated(
+        "date :index 1 :originalzone \"received\" \"zone\" \"-0800\""
+    ));
+    assert!(!dated("header :index 3 :matches \"received\" \"*\""));
+    assert!(!dated(
+        "header :index 18446744073709551615 :matches \"received\" \"*\""
+    ));
+    assert!(dated("header :index 2 :contains \"received\" \"c.test\""));
+    assert!(dated(
+        "header :index 2 :last :contains \"received\" \"a.test\""
+    ));
+    // Fields are counted together, in the order of the message.
+    assert!(dated(
+        "header :index 3 :contains [\"date\", \"received\"] \"19:06:05\""
+    ));
+    let raw = b"Resent-To: a@x.test, b@x.test\r\nResent-To: c@x.test\r\n\r\n";
+    let address = |index: &str, key: &str| {
+        let script =
+            format!("require \"index\"; if address {index} \"resent-to\" \"{key}\" {{ discard; }}");
+        run_with(&script, raw, "", "b@x.test") == vec![Action::Discard]
+    };
+    assert!(address(":index 1", "b@x.test"));
+    assert!(!address(":index 1", "c@x.test"));
+    assert!(address(":index 1 :last", "c@x.test"));
+}
+
+#[test]
+fn date_and_index_refuse_bad_arguments() {
+    let bad = |test: &str| {
+        err(&format!(
+            "require [\"date\", \"index\", \"envelope\"]; if {test} {{ keep; }}"
+        ))
+    };
+    assert!(bad("date \"date\" \"century\" \"20\"").contains("unknown date part"));
+    assert!(bad("date :zone \"CET\" \"date\" \"hour\" \"20\"").contains("offset"));
+    assert!(
+        bad("date :zone \"+0100\" :originalzone \"date\" \"hour\" \"20\"").contains("only one")
+    );
+    assert!(bad("currentdate :originalzone \"hour\" \"20\"").contains("original zone"));
+    assert!(bad("currentdate :index 1 \"hour\" \"20\"").contains("unknown tag"));
+    assert!(bad("date \"date\" \"hour\"").contains("needs 3"));
+    assert!(bad("date [\"date\", \"x\"] \"hour\" \"1\"").contains("header name"));
+    assert!(bad("header :last \"a\" \"b\"").contains(":last needs"));
+    assert!(bad("header :index 0 \"a\" \"b\"").contains("from 1"));
+    assert!(bad("header :index 1 :index 2 \"a\" \"b\"").contains("one number"));
+    assert!(bad("envelope :index 1 \"to\" \"b\"").contains("unknown tag"));
+    assert!(err("if header :index 1 \"a\" \"b\" { keep; }").contains("\"index\""));
+    assert!(err("if currentdate \"hour\" \"1\" { keep; }").contains("\"date\""));
+    // Arguments made from variables are checked when the script runs.
+    for test in [
+        "currentdate :zone \"${x}\" \"hour\" \"1\"",
+        "currentdate \"${x}\" \"1\"",
+    ] {
+        let script = Script::parse(&format!(
+            "require [\"date\", \"variables\"]; if {test} {{ discard; }}"
+        ))
+        .unwrap();
+        assert!(matches!(
+            script.run(&Message::new(MSG, "", "")),
+            Err(Error::Runtime(_))
+        ));
+    }
+}

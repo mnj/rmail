@@ -74,6 +74,16 @@ impl<'a> Message<'a> {
             .collect()
     }
 
+    /// Values of every header called one of `names`, in the order of the
+    /// message.
+    pub(crate) fn header_values_of(&self, names: &[String]) -> Vec<&str> {
+        self.headers
+            .iter()
+            .filter(|(n, _)| names.iter().any(|name| n.eq_ignore_ascii_case(name)))
+            .map(|(_, v)| v.as_str())
+            .collect()
+    }
+
     pub fn has_header(&self, name: &str) -> bool {
         self.first_header(name).is_some()
     }

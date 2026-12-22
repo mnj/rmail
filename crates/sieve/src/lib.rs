@@ -1,6 +1,6 @@
 //! A Sieve (RFC 5228) parser and interpreter with the `fileinto`, `envelope`,
 //! `imap4flags`, `copy`, `body`, `relational`, `vacation`, `mailbox`,
-//! `variables` and `subaddress` extensions.
+//! `variables`, `subaddress`, `date` and `index` extensions.
 //!
 //! The crate does no I/O: [`Script::parse`] validates a script and
 //! [`Script::run_for`] returns the actions a delivery agent should carry out,
@@ -13,6 +13,7 @@
 
 mod ast;
 mod body;
+mod date;
 mod eval;
 mod host;
 mod lexer;

@@ -44,6 +44,25 @@ pub enum AddrPart {
     Detail,
 }
 
+/// Which of the named header fields a test looks at (RFC 5260 section 6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FieldIndex {
+    All,
+    /// Counted from 1, at the top of the message or at its end.
+    Nth {
+        number: u64,
+        from_end: bool,
+    },
+}
+
+/// `:zone`, `:originalzone` or neither.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ZoneArg {
+    Local,
+    Original,
+    Offset(Text),
+}
+
 /// What the `body` test looks at (RFC 5173 section 5).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BodyPart {
@@ -64,18 +83,28 @@ pub enum Test {
     Exists(Vec<Text>),
     Header {
         names: Vec<Text>,
+        index: FieldIndex,
         keys: Vec<Text>,
         m: Match,
     },
     Address {
         part: AddrPart,
         names: Vec<Text>,
+        index: FieldIndex,
         keys: Vec<Text>,
         m: Match,
     },
     Envelope {
         part: AddrPart,
         names: Vec<Text>,
+        keys: Vec<Text>,
+        m: Match,
+    },
+    /// `date`, or `currentdate` when there is no header.
+    Date {
+        header: Option<(Text, FieldIndex)>,
+        zone: ZoneArg,
+        part: Text,
         keys: Vec<Text>,
         m: Match,
     },
