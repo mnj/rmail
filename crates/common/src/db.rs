@@ -382,7 +382,86 @@ pub fn load_greylist<P: AsRef<Path>>(path: P) -> Result<Vec<crate::greylist::Gre
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
-/// Add or replace mailbox
+/// A password as it is stored. Both parts are replaced together, so a mail
+/// app can never sign in with the previous password's SCRAM verifier.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StoredPassword {
+    pub password_hash: Option<String>,
+    pub scram: Option<String>,
+}
+
+/// Create a mailbox, unless the address already has one: then nothing is
+/// changed and the result is `false`. One statement, so two admins creating
+/// the same address cannot both succeed.
+pub fn create_mailbox<P: AsRef<Path>>(
+    path: P,
+    address: &str,
+    password: &StoredPassword,
+    maildir: &str,
+    quota_bytes: Option<u64>,
+) -> Result<bool> {
+    let address = crate::domain::canonicalize_mailbox_address(address)?;
+    let quota_bytes = quota_bytes.map(i64::try_from).transpose()?;
+    let conn = Connection::open(path)?;
+    let created = conn.execute(
+        "INSERT INTO mailboxes (address, password_hash, maildir, created_at, scram, quota_bytes)
+         VALUES (?1, ?2, ?3, strftime('%s','now'), ?4, ?5)
+         ON CONFLICT(address) DO NOTHING",
+        params![
+            address,
+            password.password_hash,
+            maildir,
+            password.scram,
+            quota_bytes
+        ],
+    )?;
+    Ok(created == 1)
+}
+
+/// What to change about an existing mailbox; `None` leaves that part alone.
+#[derive(Debug, Clone, Default)]
+pub struct MailboxChange {
+    pub password: Option<StoredPassword>,
+    /// `Some(None)` removes the quota.
+    pub quota_bytes: Option<Option<u64>>,
+}
+
+/// Change an existing mailbox. `false` when there is none, which is never
+/// created here.
+pub fn update_mailbox<P: AsRef<Path>>(
+    path: P,
+    address: &str,
+    change: &MailboxChange,
+) -> Result<bool> {
+    let address = crate::domain::canonicalize_mailbox_address(address)?;
+    let password = change.password.clone().unwrap_or_default();
+    let quota_bytes = change
+        .quota_bytes
+        .flatten()
+        .map(i64::try_from)
+        .transpose()?;
+    let conn = Connection::open(path)?;
+    let updated = conn.execute(
+        "UPDATE mailboxes SET
+             password_hash = CASE WHEN ?2 THEN ?3 ELSE password_hash END,
+             scram = CASE WHEN ?2 THEN ?4 ELSE scram END,
+             quota_bytes = CASE WHEN ?5 THEN ?6 ELSE quota_bytes END
+         WHERE address = ?1",
+        params![
+            address,
+            change.password.is_some(),
+            password.password_hash,
+            password.scram,
+            change.quota_bytes.is_some(),
+            quota_bytes
+        ],
+    )?;
+    Ok(updated == 1)
+}
+
+/// Add or replace mailbox. This replaces the password of an address that
+/// exists already: anything acting for a person uses [`create_mailbox`] or
+/// [`update_mailbox`].
 pub fn add_mailbox<P: AsRef<Path>>(
     path: P,
     address: &str,
@@ -1440,8 +1519,8 @@ fn add_column_if_missing(path: &Path, table: &str, column: &str, definition: &st
 #[cfg(test)]
 mod tests {
     use super::{
-        add_alias, add_mailbox, get_alias_targets, get_catchall, get_mailbox, init_db,
-        set_catchall, set_mailbox_quota,
+        MailboxChange, StoredPassword, add_alias, add_mailbox, create_mailbox, get_alias_targets,
+        get_catchall, get_mailbox, init_db, set_catchall, set_mailbox_quota, update_mailbox,
     };
     use rusqlite::Connection;
     use tempfile::tempdir;
@@ -1462,6 +1541,76 @@ mod tests {
                 assert_eq!(metadata.permissions().mode() & 0o777, 0o600, "{suffix}");
             }
         }
+    }
+
+    #[test]
+    fn creating_a_mailbox_never_replaces_one() {
+        let td = tempdir().expect("tempdir");
+        let db = td.path().join("rmail.db");
+        init_db(&db).expect("init db");
+        let password = |text: &str| StoredPassword {
+            password_hash: Some(format!("hash-{text}")),
+            scram: Some(format!("scram-{text}")),
+        };
+        assert!(create_mailbox(&db, "bob@Example.com", &password("one"), "/m", Some(5)).unwrap());
+        assert!(!create_mailbox(&db, "bob@example.com", &password("two"), "/x", None).unwrap());
+        let bob = get_mailbox(&db, "bob@example.com").unwrap().unwrap();
+        assert_eq!(bob.password_hash.as_deref(), Some("hash-one"));
+        assert_eq!(bob.scram.as_deref(), Some("scram-one"));
+        assert_eq!(bob.maildir.as_deref(), Some("/m"));
+        assert_eq!(bob.quota_bytes, Some(5));
+
+        // Of several at once, exactly one creates the mailbox.
+        let created: usize = (0..8)
+            .map(|n| {
+                let (db, password) = (db.clone(), password(&n.to_string()));
+                std::thread::spawn(move || {
+                    create_mailbox(&db, "eve@example.com", &password, "/e", None).unwrap()
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|thread| usize::from(thread.join().unwrap()))
+            .sum();
+        assert_eq!(created, 1);
+    }
+
+    #[test]
+    fn updating_a_mailbox_changes_only_what_is_given() {
+        let td = tempdir().expect("tempdir");
+        let db = td.path().join("rmail.db");
+        init_db(&db).expect("init db");
+        let password = StoredPassword {
+            password_hash: Some("hash".into()),
+            scram: Some("scram".into()),
+        };
+        create_mailbox(&db, "bob@example.com", &password, "/m", None).unwrap();
+        let quota = MailboxChange {
+            quota_bytes: Some(Some(7)),
+            ..MailboxChange::default()
+        };
+        assert!(update_mailbox(&db, "bob@example.com", &quota).unwrap());
+        let bob = get_mailbox(&db, "bob@example.com").unwrap().unwrap();
+        assert_eq!(bob.password_hash.as_deref(), Some("hash"));
+        assert_eq!(bob.scram.as_deref(), Some("scram"));
+        assert_eq!(bob.quota_bytes, Some(7));
+
+        // A new password without a SCRAM verifier drops the old verifier.
+        let change = MailboxChange {
+            password: Some(StoredPassword {
+                password_hash: Some("new".into()),
+                scram: None,
+            }),
+            quota_bytes: None,
+        };
+        assert!(update_mailbox(&db, "bob@example.com", &change).unwrap());
+        let bob = get_mailbox(&db, "bob@example.com").unwrap().unwrap();
+        assert_eq!(bob.password_hash.as_deref(), Some("new"));
+        assert_eq!(bob.scram, None);
+        assert_eq!(bob.quota_bytes, Some(7));
+
+        assert!(!update_mailbox(&db, "nobody@example.com", &change).unwrap());
+        assert!(get_mailbox(&db, "nobody@example.com").unwrap().is_none());
     }
 
     #[test]

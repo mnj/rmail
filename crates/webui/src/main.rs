@@ -331,10 +331,27 @@ struct AccountRequest {
     password_hash: Option<String>,
     /// Storage quota in MiB. Zero removes the limit; absent keeps it.
     quota_mib: Option<u64>,
-    /// Set for updates: fail instead of creating a new mailbox.
-    #[serde(skip)]
-    must_exist: bool,
 }
+
+/// Whether a request creates a mailbox or changes one. Each refuses the
+/// other's case, so creating never resets an existing user's password.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AccountWrite {
+    Create,
+    Update,
+}
+
+/// `Create` named an address that already has a mailbox.
+#[derive(Debug)]
+struct MailboxExists(String);
+
+impl std::fmt::Display for MailboxExists {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{} already has a mailbox", self.0)
+    }
+}
+
+impl std::error::Error for MailboxExists {}
 
 #[derive(Deserialize)]
 struct AccountDeleteRequest {
@@ -623,49 +640,58 @@ fn routing_summary_sync(db_path: Option<&str>) -> Result<RoutingSummary> {
     })
 }
 
-fn upsert_account_sync(
+fn write_account_sync(
     mail_root: &std::path::Path,
     db_path: &str,
     req: AccountRequest,
+    write: AccountWrite,
 ) -> Result<()> {
     let address = normalize_address(&req.address)?;
     let (local, domain) = split_address(&address).expect("validated address");
-    let existing = rmail_common::db::get_mailbox(db_path, &address)?;
-    if req.must_exist && existing.is_none() {
-        anyhow::bail!("mailbox {address} does not exist");
-    }
+    let quota_bytes = match req.quota_mib {
+        None => None,
+        Some(0) => Some(None),
+        Some(quota_mib) => Some(Some(
+            quota_mib
+                .checked_mul(1024 * 1024)
+                .filter(|bytes| i64::try_from(*bytes).is_ok())
+                .ok_or_else(|| anyhow::anyhow!("quota is too large"))?,
+        )),
+    };
     let password = req
         .password
         .as_deref()
         .filter(|password| !password.is_empty());
-    let (password_hash, scram) = match (
-        password_material(password, req.password_hash.as_deref())?,
-        &existing,
-    ) {
-        // No new password: keep the current credentials instead of clearing them.
-        ((None, None), Some(existing)) => (existing.password_hash.clone(), existing.scram.clone()),
-        (material, _) => material,
+    let (password_hash, scram) = password_material(password, req.password_hash.as_deref())?;
+    let password = rmail_common::db::StoredPassword {
+        password_hash,
+        scram,
     };
     let maildir_path = mail_root.join(domain).join(local).join("Maildir");
+    match write {
+        AccountWrite::Create => {
+            if !rmail_common::db::create_mailbox(
+                db_path,
+                &address,
+                &password,
+                &maildir_path.to_string_lossy(),
+                quota_bytes.flatten(),
+            )? {
+                return Err(MailboxExists(address).into());
+            }
+        }
+        AccountWrite::Update => {
+            let change = rmail_common::db::MailboxChange {
+                password: password.password_hash.is_some().then_some(password),
+                quota_bytes,
+            };
+            if !rmail_common::db::update_mailbox(db_path, &address, &change)? {
+                anyhow::bail!("mailbox {address} does not exist");
+            }
+        }
+    }
     rmail_common::maildir::ensure_maildir(&maildir_path)?;
-    rmail_common::db::add_mailbox(
-        db_path,
-        &address,
-        password_hash.as_deref(),
-        Some(&maildir_path.to_string_lossy()),
-        scram.as_deref(),
-    )?;
-    if let Some(quota_mib) = req.quota_mib {
-        let quota_bytes = if quota_mib == 0 {
-            None
-        } else {
-            Some(
-                quota_mib
-                    .checked_mul(1024 * 1024)
-                    .ok_or_else(|| anyhow::anyhow!("quota is too large"))?,
-            )
-        };
-        rmail_common::db::set_mailbox_quota(db_path, &address, quota_bytes)?;
+    if let Some(quota_bytes) = quota_bytes {
         rmail_common::imap_state::set_storage_quota(mail_root, domain, local, quota_bytes)?;
     }
     Ok(())
@@ -2435,16 +2461,15 @@ mod tests {
         let db_path = td.path().join("config.db");
         rmail_common::db::init_db(&db_path).unwrap();
         let db = Some(db_path.to_string_lossy().into_owned());
-        for body in [
-            r#"{"address":"keep@example.test","password":"secret-password"}"#,
-            r#"{"address":"keep@example.test","quota_mib":10}"#,
+        for (method, body) in [
+            (
+                "POST",
+                r#"{"address":"keep@example.test","password":"secret-password"}"#,
+            ),
+            ("PATCH", r#"{"address":"keep@example.test","quota_mib":10}"#),
         ] {
-            let response = send_request_with_db(
-                mail_root.clone(),
-                post("/api/accounts", body, ""),
-                db.clone(),
-            )
-            .await;
+            let request = post("/api/accounts", body, "").replacen("POST", method, 1);
+            let response = send_request_with_db(mail_root.clone(), request, db.clone()).await;
             assert!(response.starts_with("HTTP/1.1 200"), "{response}");
         }
         let mailbox = rmail_common::db::get_mailbox(&db_path, "keep@example.test")
@@ -2460,6 +2485,41 @@ mod tests {
         );
         let response = send_request_with_db(mail_root, patch, db).await;
         assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+    }
+
+    #[tokio::test]
+    async fn creating_an_existing_mailbox_is_refused_and_keeps_its_password() {
+        let td = tempdir().unwrap();
+        let mail_root = td.path().join("mail");
+        let db_path = td.path().join("config.db");
+        rmail_common::db::init_db(&db_path).unwrap();
+        let db = Some(db_path.to_string_lossy().into_owned());
+        let create = |address: &str, password: &str| {
+            let body =
+                json!({"address": address, "password": password, "quota_mib": 5}).to_string();
+            send_request_with_db(
+                mail_root.clone(),
+                post("/api/accounts", &body, ""),
+                db.clone(),
+            )
+        };
+        let response = create("taken@example.test", "first-password").await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        let before = rmail_common::db::get_mailbox(&db_path, "taken@example.test")
+            .unwrap()
+            .unwrap();
+
+        let response = create("Taken@Example.Test", "second-password").await;
+        assert!(response.starts_with("HTTP/1.1 409"), "{response}");
+        assert!(
+            response.contains("taken@example.test already has a mailbox"),
+            "{response}"
+        );
+        let after = rmail_common::db::get_mailbox(&db_path, "taken@example.test")
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.password_hash, before.password_hash);
+        assert_eq!(after.scram, before.scram);
     }
 
     #[tokio::test]

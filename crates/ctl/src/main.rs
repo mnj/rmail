@@ -43,7 +43,7 @@ enum Commands {
         #[arg(long)]
         config: Option<String>,
     },
-    /// Add a mailbox to the database
+    /// Create a mailbox; an address that already has one is refused
     AddMailbox {
         /// mailbox address, e.g., user@example.com
         address: String,
@@ -59,6 +59,39 @@ enum Commands {
         /// storage quota in MiB; zero removes the limit
         #[arg(long)]
         quota_mib: Option<u64>,
+        /// optional config path (defaults to RMAIL_CONFIG or config/example.toml)
+        #[arg(long)]
+        config: Option<String>,
+    },
+    /// Set an existing mailbox's password
+    SetPassword {
+        /// mailbox address, e.g., user@example.com
+        address: String,
+        /// New password; read from standard input when omitted
+        #[arg(long)]
+        password: Option<String>,
+        /// optional config path (defaults to RMAIL_CONFIG or config/example.toml)
+        #[arg(long)]
+        config: Option<String>,
+    },
+    /// Set or remove an existing mailbox's storage quota
+    SetQuota {
+        /// mailbox address, e.g., user@example.com
+        address: String,
+        /// Quota in MiB; 0 removes it
+        quota_mib: u64,
+        /// optional config path (defaults to RMAIL_CONFIG or config/example.toml)
+        #[arg(long)]
+        config: Option<String>,
+    },
+    /// Delete a mailbox: it can no longer sign in or receive mail. Its
+    /// messages stay on disk under the mail root
+    DeleteMailbox {
+        /// mailbox address, e.g., user@example.com
+        address: String,
+        /// Do not ask for confirmation
+        #[arg(short = 'y', long)]
+        yes: bool,
         /// optional config path (defaults to RMAIL_CONFIG or config/example.toml)
         #[arg(long)]
         config: Option<String>,
@@ -617,76 +650,66 @@ async fn main() -> Result<()> {
                 std::env::var("RMAIL_CONFIG").unwrap_or_else(|_| "config/example.toml".to_string())
             });
             let cfg = Config::load(&cfg_path)?;
-            // determine password_hash: either provided precomputed, or hash the plaintext password
-            // Also generate a SCRAM verifier if a plaintext password was provided so SCRAM-SHA-256 can be used.
-            let (ph, scram_json) = if let Some(h) = password_hash {
-                (h, None)
-            } else if let Some(p) = password {
-                let mut rng = OsRng;
-                let salt = SaltString::generate(&mut rng);
-                let phs = Argon2::default()
-                    .hash_password(p.as_bytes(), &salt)
-                    .map_err(|e| anyhow::anyhow!(e.to_string()))?
-                    .to_string();
-                // create SCRAM verifier JSON with a reasonable iteration count
-                // SASLprep rejects some passwords (e.g. control characters);
-                // those get no SCRAM verifier but can still use PLAIN/LOGIN.
-                let scram = rmail_common::auth::create_scram_verifier(&p, 4096).ok();
-                (phs, scram)
-            } else {
-                (String::new(), None)
+            let password = match (password_hash, password) {
+                (Some(hash), _) => rmail_common::db::StoredPassword {
+                    password_hash: Some(hash),
+                    scram: None,
+                },
+                (None, Some(password)) => store_password(&password)?,
+                (None, None) => rmail_common::db::StoredPassword::default(),
             };
-
-            if let Some(at) = address.find('@') {
-                let local = &address[..at];
-                let domain = &address[at + 1..];
-                let mail_root = cfg.global.mail_root.clone();
-                let maildir_path = if let Some(md) = maildir_opt {
-                    md
-                } else {
-                    format!("{}/{}/{}/Maildir", mail_root, domain, local)
-                };
-                // ensure directories exist
-                maildir::ensure_maildir(Path::new(&maildir_path))?;
-
-                {
-                    let dbp = &cfg.global.db_path;
-                    // ensure DB initialized
-                    rmail_common::db::init_db(dbp)?;
-                    rmail_common::db::add_mailbox(
-                        dbp,
-                        &address.to_ascii_lowercase(),
-                        if ph.is_empty() { None } else { Some(&ph) },
-                        Some(&maildir_path),
-                        scram_json.as_deref(),
-                    )?;
-                    if let Some(quota_mib) = quota_mib {
-                        let quota_bytes = if quota_mib == 0 {
-                            None
-                        } else {
-                            Some(
-                                quota_mib
-                                    .checked_mul(1024 * 1024)
-                                    .ok_or_else(|| anyhow::anyhow!("quota is too large"))?,
-                            )
-                        };
-                        rmail_common::db::set_mailbox_quota(
-                            dbp,
-                            &address.to_ascii_lowercase(),
-                            quota_bytes,
-                        )?;
-                        rmail_common::imap_state::set_storage_quota(
-                            Path::new(&cfg.global.mail_root),
-                            domain,
-                            local,
-                            quota_bytes,
-                        )?;
-                    }
-                    println!("Added mailbox {} into DB at {}", address, dbp);
+            add_mailbox(&cfg, &address, &password, maildir_opt, quota_mib)?;
+            println!("Added mailbox {address} into DB at {}", cfg.global.db_path);
+        }
+        Commands::SetPassword {
+            address,
+            password,
+            config,
+        } => {
+            let cfg = Config::load(config_path(config))?;
+            let password = match password {
+                Some(password) => password,
+                None => {
+                    eprint!("New password for {address}: ");
+                    let mut line = String::new();
+                    std::io::stdin().read_line(&mut line)?;
+                    line.trim_end_matches(['\r', '\n']).to_string()
                 }
-            } else {
-                eprintln!("Invalid address '{}'", address);
+            };
+            set_mailbox_password(&cfg, &address, &password)?;
+            println!("Password changed for {address}");
+        }
+        Commands::SetQuota {
+            address,
+            quota_mib,
+            config,
+        } => {
+            let cfg = Config::load(config_path(config))?;
+            set_mailbox_quota(&cfg, &address, quota_mib)?;
+            match quota_mib {
+                0 => println!("{address} has no storage quota"),
+                quota => println!("{address} may store {quota} MiB"),
             }
+        }
+        Commands::DeleteMailbox {
+            address,
+            yes,
+            config,
+        } => {
+            let cfg = Config::load(config_path(config))?;
+            let address = mailbox_address(&address)?;
+            if !rmail_common::db::mailbox_exists(&cfg.global.db_path, &address)? {
+                anyhow::bail!("{address} has no mailbox");
+            }
+            if !yes && !confirm_deletion(&address)? {
+                println!("Nothing was deleted");
+                return Ok(());
+            }
+            rmail_common::db::remove_mailbox(&cfg.global.db_path, &address)?;
+            println!(
+                "Deleted mailbox {address}; its messages are still under {}",
+                cfg.global.mail_root
+            );
         }
         Commands::List { config } => {
             let cfg_path = config.unwrap_or_else(|| {
@@ -1740,6 +1763,139 @@ async fn run_acme(action: AcmeAction, cfg: &Config) -> Result<()> {
     Ok(())
 }
 
+fn config_path(config: Option<String>) -> String {
+    config
+        .or_else(|| std::env::var("RMAIL_CONFIG").ok())
+        .unwrap_or_else(|| "config/example.toml".to_string())
+}
+
+/// The address as mailboxes are stored: canonical domain, lower case.
+fn mailbox_address(address: &str) -> Result<String> {
+    let address = rmail_common::domain::canonicalize_mailbox_address(address.trim())
+        .with_context(|| format!("invalid address {address:?}"))?
+        .to_ascii_lowercase();
+    let valid = address.split_once('@').is_some_and(|(local, domain)| {
+        !local.is_empty() && !domain.is_empty() && !address.contains(['/', '\\'])
+    });
+    if !valid {
+        anyhow::bail!("invalid address {address:?}");
+    }
+    Ok(address)
+}
+
+/// Hash a password for storage, with the SCRAM verifier mail apps use.
+fn store_password(password: &str) -> Result<rmail_common::db::StoredPassword> {
+    if password.is_empty() {
+        anyhow::bail!("the password is empty");
+    }
+    let salt = SaltString::generate(&mut OsRng);
+    let hash = Argon2::default()
+        .hash_password(password.as_bytes(), &salt)
+        .map_err(|e| anyhow::anyhow!(e.to_string()))?
+        .to_string();
+    Ok(rmail_common::db::StoredPassword {
+        password_hash: Some(hash),
+        // SASLprep rejects some passwords (e.g. control characters); those
+        // get no SCRAM verifier but can still use PLAIN/LOGIN.
+        scram: rmail_common::auth::create_scram_verifier(password, 4096).ok(),
+    })
+}
+
+/// A quota option in bytes; zero means none.
+fn quota_bytes(quota_mib: u64) -> Result<Option<u64>> {
+    if quota_mib == 0 {
+        return Ok(None);
+    }
+    quota_mib
+        .checked_mul(1024 * 1024)
+        .filter(|bytes| i64::try_from(*bytes).is_ok())
+        .map(Some)
+        .context("quota is too large")
+}
+
+fn add_mailbox(
+    cfg: &Config,
+    address: &str,
+    password: &rmail_common::db::StoredPassword,
+    maildir_path: Option<String>,
+    quota_mib: Option<u64>,
+) -> Result<()> {
+    let address = mailbox_address(address)?;
+    let (local, domain) = address.split_once('@').expect("validated address");
+    let quota_bytes = quota_bytes(quota_mib.unwrap_or(0))?;
+    let mail_root = Path::new(&cfg.global.mail_root);
+    let maildir_path = maildir_path.unwrap_or_else(|| {
+        format!(
+            "{}/{domain}/{local}/Maildir",
+            cfg.global.mail_root.trim_end_matches('/')
+        )
+    });
+    let db = &cfg.global.db_path;
+    rmail_common::db::init_db(db)?;
+    if !rmail_common::db::create_mailbox(db, &address, password, &maildir_path, quota_bytes)? {
+        anyhow::bail!(
+            "{address} already has a mailbox and was not changed; \
+             use `rmail_ctl set-password` or `rmail_ctl set-quota` to change it"
+        );
+    }
+    maildir::ensure_maildir(Path::new(&maildir_path))?;
+    if quota_mib.is_some() {
+        rmail_common::imap_state::set_storage_quota(mail_root, domain, local, quota_bytes)?;
+    }
+    Ok(())
+}
+
+fn set_mailbox_password(cfg: &Config, address: &str, password: &str) -> Result<()> {
+    let address = mailbox_address(address)?;
+    let change = rmail_common::db::MailboxChange {
+        password: Some(store_password(password)?),
+        quota_bytes: None,
+    };
+    if !rmail_common::db::update_mailbox(&cfg.global.db_path, &address, &change)? {
+        anyhow::bail!("{address} has no mailbox; create it with `rmail_ctl add-mailbox`");
+    }
+    Ok(())
+}
+
+fn set_mailbox_quota(cfg: &Config, address: &str, quota_mib: u64) -> Result<()> {
+    let address = mailbox_address(address)?;
+    let quota_bytes = quota_bytes(quota_mib)?;
+    let change = rmail_common::db::MailboxChange {
+        password: None,
+        quota_bytes: Some(quota_bytes),
+    };
+    if !rmail_common::db::update_mailbox(&cfg.global.db_path, &address, &change)? {
+        anyhow::bail!("{address} has no mailbox; create it with `rmail_ctl add-mailbox`");
+    }
+    let (local, domain) = address.split_once('@').expect("validated address");
+    rmail_common::imap_state::set_storage_quota(
+        Path::new(&cfg.global.mail_root),
+        domain,
+        local,
+        quota_bytes,
+    )
+}
+
+/// Ask before a mailbox is deleted. Without a terminal there is nobody to
+/// ask, so scripts have to say `--yes`.
+fn confirm_deletion(address: &str) -> Result<bool> {
+    use std::io::{IsTerminal, Write};
+    if !std::io::stdin().is_terminal() {
+        anyhow::bail!("not deleting {address} without confirmation; pass --yes");
+    }
+    print!(
+        "Delete the mailbox {address}? It can no longer sign in or receive mail; \
+         its messages stay on disk. [y/N] "
+    );
+    std::io::stdout().flush()?;
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    Ok(matches!(
+        answer.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    ))
+}
+
 fn now_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1984,6 +2140,55 @@ mod tests {
         std::fs::write(&file, "sshd\n").unwrap();
         assert!(take_restart_request(file.to_str().unwrap()).is_err());
         assert!(!file.exists());
+    }
+
+    #[test]
+    fn adding_a_mailbox_refuses_an_existing_one_and_set_password_changes_it() {
+        use super::{add_mailbox, set_mailbox_password, set_mailbox_quota, store_password};
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("rmail.db");
+        let file = dir.path().join("config.toml");
+        std::fs::write(
+            &file,
+            format!(
+                "[global]\nmail_root = {:?}\ndb_path = {db:?}\n",
+                dir.path().join("mail")
+            ),
+        )
+        .unwrap();
+        let cfg = super::Config::load(file.to_str().unwrap()).unwrap();
+        let first = store_password("first").unwrap();
+        add_mailbox(&cfg, "Ann@Example.test", &first, None, Some(3)).unwrap();
+        assert!(dir.path().join("mail/example.test/ann/Maildir").is_dir());
+
+        let second = store_password("second").unwrap();
+        let error = add_mailbox(&cfg, "ann@example.test", &second, None, Some(9)).unwrap_err();
+        assert!(error.to_string().contains("set-password"), "{error}");
+        let stored = || {
+            rmail_common::db::get_mailbox(&db, "ann@example.test")
+                .unwrap()
+                .unwrap()
+        };
+        assert_eq!(stored().password_hash, first.password_hash);
+        assert_eq!(stored().scram, first.scram);
+        assert_eq!(stored().quota_bytes, Some(3 * 1024 * 1024));
+
+        set_mailbox_password(&cfg, "ANN@example.test", "third").unwrap();
+        let hash = stored().password_hash.unwrap();
+        assert!(rmail_common::auth::verify_password("third", &hash).unwrap());
+        assert_ne!(stored().scram, first.scram);
+        assert_eq!(stored().quota_bytes, Some(3 * 1024 * 1024));
+
+        let hash = stored().password_hash;
+        set_mailbox_quota(&cfg, "ann@example.test", 0).unwrap();
+        assert_eq!(stored().quota_bytes, None);
+        assert_eq!(stored().password_hash, hash);
+        assert!(set_mailbox_quota(&cfg, "ann@example.test", u64::MAX).is_err());
+        assert!(set_mailbox_quota(&cfg, "bob@example.test", 1).is_err());
+
+        assert!(set_mailbox_password(&cfg, "ann@example.test", "").is_err());
+        assert!(set_mailbox_password(&cfg, "bob@example.test", "x").is_err());
+        assert!(add_mailbox(&cfg, "no-domain", &first, None, None).is_err());
     }
 
     #[test]

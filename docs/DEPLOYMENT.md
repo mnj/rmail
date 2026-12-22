@@ -448,16 +448,27 @@ Restoring:
   account's current data is moved aside first. Mail apps see the restored folders as they were in
   the backup and resynchronise.
 
+## Creating, changing and deleting mailboxes
+
+Mailboxes are managed on the console's **Mailboxes** page or with `rmail_ctl`:
+
+```bash
+rmail_ctl add-mailbox user@example.com --password '…' --quota-mib 10240
+rmail_ctl set-password user@example.com       # reads the new password from standard input
+rmail_ctl set-quota user@example.com 20480    # 0 removes the quota
+rmail_ctl delete-mailbox user@example.com     # asks first; --yes in scripts
+```
+
+`add-mailbox` only creates: an address that already has a mailbox is refused with a non-zero exit
+status and left as it is. Scripts that ran it again to change a password or quota should use
+`set-password` and `set-quota`. A deleted mailbox can no longer sign in or receive mail; its messages
+stay on disk under the mail root.
+
 ## Account storage quotas
 
 Storage quotas are optional and account-wide across every IMAP folder. Configure them from the
-admin portal's Accounts page or while provisioning from the CLI:
-
-```bash
-rmail_ctl add-mailbox user@example.com --quota-mib 10240
-```
-
-Use `--quota-mib 0` to remove an existing limit. Quota admission and message-index publication
+admin console's Mailboxes page, with `rmail_ctl add-mailbox --quota-mib` or later with
+`rmail_ctl set-quota`; a quota of 0 removes the limit. Quota admission and message-index publication
 share one immediate SQLite transaction, so concurrent SMTP deliveries and IMAP APPEND/COPY
 operations cannot overrun a limit through a check-then-write race. SMTP reports `452 4.2.2` and
 IMAP reports `[OVERQUOTA]`; IMAP clients can inspect usage with GETQUOTA/GETQUOTAROOT. MOVE does

@@ -827,29 +827,29 @@ async fn accounts(State(state): State<Shared>) -> Response {
 }
 
 async fn save_account(State(state): State<Shared>, body: Bytes) -> Response {
-    write_account(&state, &body, false).await
+    write_account(&state, &body, AccountWrite::Create).await
 }
 
 async fn update_account(State(state): State<Shared>, body: Bytes) -> Response {
-    write_account(&state, &body, true).await
+    write_account(&state, &body, AccountWrite::Update).await
 }
 
-async fn write_account(state: &AdminState, body: &Bytes, must_exist: bool) -> Response {
+async fn write_account(state: &AdminState, body: &Bytes, write: AccountWrite) -> Response {
     let db = match require_db(state) {
         Ok(db) => db,
         Err(err) => return err.into_response(),
     };
-    let mut input: AccountRequest = match parse(body) {
+    let input: AccountRequest = match parse(body) {
         Ok(input) => input,
         Err(err) => return err.into_response(),
     };
-    input.must_exist = must_exist;
     let root = state.mail_root.clone();
-    outcome(
-        blocking(move || upsert_account_sync(&root, &db, input).map(|_| json!({"result": "ok"})))
-            .await,
-        StatusCode::BAD_REQUEST,
-    )
+    let result = blocking(move || write_account_sync(&root, &db, input, write)).await;
+    let failure = match &result {
+        Err(err) if err.is::<MailboxExists>() => StatusCode::CONFLICT,
+        _ => StatusCode::BAD_REQUEST,
+    };
+    outcome(result.map(|_| json!({"result": "ok"})), failure)
 }
 
 async fn delete_account(State(state): State<Shared>, body: Bytes) -> Response {
