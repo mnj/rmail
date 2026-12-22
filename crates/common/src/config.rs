@@ -243,6 +243,9 @@ pub struct Config {
     pub global: Global,
     #[serde(default)]
     pub security: SecurityConfig,
+    /// How long outbound mail is retried.
+    #[serde(default)]
+    pub outbound: OutboundConfig,
     /// Local-model mail organization (the `rmail_classifier` daemon).
     #[serde(default)]
     pub classifier: ClassifierConfig,
@@ -1101,6 +1104,72 @@ fn default_classifier_autofile_confidence() -> u32 {
 }
 fn default_classifier_min_examples() -> u32 {
     5
+}
+
+/// The outbound queue: how long undelivered mail is retried, and how often.
+#[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq)]
+pub struct OutboundConfig {
+    /// Hours a message is retried before it is returned to its sender.
+    /// RFC 5321 section 4.5.4.1 asks for at least 4 to 5 days.
+    #[serde(default = "default_outbound_message_lifetime_hours")]
+    pub message_lifetime_hours: u32,
+    /// The same for mail with a null sender (bounces, reports), which nobody
+    /// waits for and which often goes to an address that cannot be reached.
+    #[serde(default = "default_outbound_bounce_lifetime_hours")]
+    pub bounce_lifetime_hours: u32,
+    /// The longest wait between two attempts, in minutes.
+    #[serde(default = "default_outbound_max_retry_interval_minutes")]
+    pub max_retry_interval_minutes: u32,
+    /// Hours before the sender is told that a message is delayed; zero
+    /// sends no such notice.
+    #[serde(default = "default_outbound_delay_notice_hours")]
+    pub delay_notice_hours: u32,
+}
+
+fn default_outbound_message_lifetime_hours() -> u32 {
+    120
+}
+fn default_outbound_bounce_lifetime_hours() -> u32 {
+    48
+}
+fn default_outbound_max_retry_interval_minutes() -> u32 {
+    120
+}
+fn default_outbound_delay_notice_hours() -> u32 {
+    4
+}
+
+impl Default for OutboundConfig {
+    fn default() -> Self {
+        Self {
+            message_lifetime_hours: default_outbound_message_lifetime_hours(),
+            bounce_lifetime_hours: default_outbound_bounce_lifetime_hours(),
+            max_retry_interval_minutes: default_outbound_max_retry_interval_minutes(),
+            delay_notice_hours: default_outbound_delay_notice_hours(),
+        }
+    }
+}
+
+impl OutboundConfig {
+    /// Seconds a message may stay in the queue. A bounce is never kept
+    /// longer than ordinary mail.
+    pub fn lifetime_seconds(&self, null_sender: bool) -> i64 {
+        let hours = if null_sender {
+            self.bounce_lifetime_hours.min(self.message_lifetime_hours)
+        } else {
+            self.message_lifetime_hours
+        };
+        i64::from(hours) * 3600
+    }
+
+    pub fn max_retry_interval_seconds(&self) -> i64 {
+        i64::from(self.max_retry_interval_minutes) * 60
+    }
+
+    /// Age at which the sender hears about a delay, if at all.
+    pub fn delay_notice_seconds(&self) -> Option<i64> {
+        (self.delay_notice_hours > 0).then(|| i64::from(self.delay_notice_hours) * 3600)
+    }
 }
 
 /// AI writing suggestions while composing in webmail (ghost-text

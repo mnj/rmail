@@ -92,9 +92,9 @@ export type Overview = {
   used_bytes: number;
   near_quota: { address: string; used_bytes: number; quota_bytes: number }[];
 };
-export type QueueControl = { attempts?: number; max_attempts?: number; priority?: number; next_try?: number | null; last_error?: string | null };
-/** One spooled message; `name` identifies it in an action, `problem` is the last error in plain words. */
-export type QueueItem = { name: string; sender: string | null; recipient: string | null; subject: string | null; size: number; queued_at: number | null; control: QueueControl | null; problem: string | null };
+export type QueueControl = { attempts?: number; priority?: number; next_try?: number | null; last_error?: string | null };
+/** One spooled message; `name` identifies it in an action, `problem` is the last error in plain words, `gives_up_at` when a waiting one is returned to its sender. */
+export type QueueItem = { name: string; sender: string | null; recipient: string | null; subject: string | null; size: number; queued_at: number | null; control: QueueControl | null; problem: string | null; gives_up_at: number | null };
 /** `total` ignores the filter; `next` goes into `before` for the page after this one. */
 export type QueuePage = { entries: QueueItem[]; total: number; next: string | null };
 export type QueueSelection = { names: string[]; complete: boolean };

@@ -40,9 +40,9 @@ function question(action: Action, spool: Spool, count: number): { title: string;
       return { title: 'Send this message again?', message: 'It was already delivered. The recipient gets a second copy.', confirmLabel: 'Send again' };
     }
     if (spool === 'failed') {
-      return { title: `Try ${messages} again?`, message: `${they} ${count === 1 ? 'goes' : 'go'} back to the queue with a fresh set of delivery attempts.`, confirmLabel: `Try ${messages} again` };
+      return { title: `Try ${messages} again?`, message: `${they} ${count === 1 ? 'goes' : 'go'} back to the queue and ${count === 1 ? 'is' : 'are'} tried for the full time again.`, confirmLabel: `Try ${messages} again` };
     }
-    return { title: `Retry ${messages} now?`, message: `${they} will be attempted right away, and the count of attempts starts over.`, confirmLabel: `Retry ${messages}` };
+    return { title: `Retry ${messages} now?`, message: `${they} will be attempted right away, and the time until delivery is given up starts over.`, confirmLabel: `Retry ${messages}` };
   }
   const consequence = {
     queue: `${they} will not be delivered, and the ${count === 1 ? 'sender is' : 'senders are'} not told.`,
@@ -229,8 +229,8 @@ export function QueuePanel() {
                     <small>{item.sender || 'Mail system'} → {item.recipient || 'unknown recipient'}</small>
                   </td>
                   <td className="nowrap" data-label="Queued" title={item.queued_at ? formatDate(item.queued_at) : undefined}>{formatRelative(item.queued_at)}</td>
-                  <td className="num" data-label="Attempts">{item.control?.attempts ?? 0}{item.control?.max_attempts ? ` / ${item.control.max_attempts}` : ''}</td>
-                  {spool === 'queue' && <td className="nowrap" data-label="Next attempt" title={item.control?.next_try ? formatDate(item.control.next_try) : undefined}>{item.control?.next_try && item.control.next_try * 1000 > Date.now() ? formatRelative(item.control.next_try) : 'As soon as possible'}</td>}
+                  <td className="num" data-label="Attempts">{item.control?.attempts ?? 0}</td>
+                  {spool === 'queue' && <td className="nowrap" data-label="Next attempt" title={item.control?.next_try ? formatDate(item.control.next_try) : undefined}>{item.control?.next_try && item.control.next_try * 1000 > Date.now() ? formatRelative(item.control.next_try) : 'As soon as possible'}{item.gives_up_at && <small title={formatDate(item.gives_up_at)}>gives up {formatRelative(item.gives_up_at)}</small>}</td>}
                   <td className="queueProblem" data-label="Last problem"><Problem item={item} /></td>
                   {editable && <td className="rowActions">
                     <IconButton label={retryLabel[spool]} disabled={busy} onClick={() => (spool === 'sent' ? ask('retry', [item.name]) : act('retry', [item.name]))}><RotateCcw size={15} /></IconButton>

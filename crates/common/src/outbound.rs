@@ -10,7 +10,6 @@ pub struct QueueControl {
     #[serde(default = "new_message_tracking_id")]
     pub tracking_id: String,
     pub attempts: u32,
-    pub max_attempts: u32,
     pub priority: i32,
     pub next_try: Option<i64>,
     pub last_error: Option<String>,
@@ -24,37 +23,29 @@ pub struct QueueControl {
     #[serde(default)]
     pub deliver_by_notified: bool,
     pub created_at: i64,
+    /// When an administrator last put the message back in the queue, which
+    /// starts its time to live again.
+    #[serde(default)]
+    pub requeued_at: Option<i64>,
 }
 
 impl QueueControl {
-    pub fn new(max_attempts: u32, priority: i32) -> Self {
-        Self::new_with_tracking_id(max_attempts, priority, new_message_tracking_id())
+    pub fn new(priority: i32) -> Self {
+        Self::new_with_tracking_id(priority, new_message_tracking_id())
     }
 
-    pub fn new_with_tracking_id(max_attempts: u32, priority: i32, tracking_id: String) -> Self {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64;
+    pub fn new_with_tracking_id(priority: i32, tracking_id: String) -> Self {
         QueueControl {
             tracking_id,
-            attempts: 0,
-            max_attempts,
             priority,
-            next_try: None,
-            last_error: None,
-            last_smtp_code: None,
-            last_enhanced_status: None,
-            delay_notification_sent: false,
-            deliver_by_notified: false,
-            created_at: now,
+            ..Self::default_with_timestamp(unix_now())
         }
     }
+
     pub fn default_with_timestamp(ts: i64) -> Self {
         QueueControl {
             tracking_id: new_message_tracking_id(),
             attempts: 0,
-            max_attempts: 5,
             priority: 0,
             next_try: None,
             last_error: None,
@@ -63,8 +54,31 @@ impl QueueControl {
             delay_notification_sent: false,
             deliver_by_notified: false,
             created_at: ts,
+            requeued_at: None,
         }
     }
+
+    /// Start of the message's time to live in the queue.
+    pub fn queued_since(&self) -> i64 {
+        self.requeued_at.unwrap_or(self.created_at)
+    }
+
+    /// Try the message again as if it had just been queued. Its arrival time
+    /// is kept for reports; without a new time to live, a message that
+    /// already expired would fail for good on the next attempt.
+    pub fn requeue(&mut self) {
+        self.attempts = 0;
+        self.next_try = None;
+        self.delay_notification_sent = false;
+        self.requeued_at = Some(unix_now());
+    }
+}
+
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
 }
 
 fn new_message_tracking_id() -> String {
@@ -372,7 +386,6 @@ pub fn queue_outbound_with_options(
     // Higher MT-PRIORITY values are claimed first (the queue orders by
     // `priority`, highest first).
     let control = QueueControl::new_with_tracking_id(
-        5,
         options.mt_priority.map_or(0, i32::from),
         options.tracking_id.unwrap_or_else(new_message_tracking_id),
     );
@@ -409,6 +422,24 @@ mod tests {
             control_path_for_eml(path),
             Path::new("/tmp/message.eml.json")
         );
+    }
+
+    #[test]
+    fn sidecars_from_versions_with_an_attempt_limit_still_load() {
+        let mut control: QueueControl = serde_json::from_str(
+            r#"{"tracking_id":"message-1","attempts":4,"max_attempts":5,"priority":2,
+                "next_try":1700000900,"last_error":"450 later","created_at":1700000000}"#,
+        )
+        .unwrap();
+        assert_eq!((control.attempts, control.priority), (4, 2));
+        assert_eq!(control.queued_since(), 1_700_000_000);
+
+        control.delay_notification_sent = true;
+        control.requeue();
+        assert_eq!((control.attempts, control.next_try), (0, None));
+        assert!(!control.delay_notification_sent);
+        assert_eq!(control.created_at, 1_700_000_000);
+        assert!(control.queued_since() > 1_700_000_000);
     }
 
     #[test]

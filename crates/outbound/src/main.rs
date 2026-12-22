@@ -1,6 +1,7 @@
 use anyhow::Context;
 use chrono::Utc;
 use once_cell::sync::Lazy;
+use rmail_common::config::OutboundConfig;
 use rmail_common::tracking::{TrackingEvent, TrackingHub, new_tracking_id};
 use std::collections::HashMap;
 use std::io::SeekFrom;
@@ -278,6 +279,7 @@ async fn main() -> anyhow::Result<()> {
     tokio::fs::create_dir_all(&failed_dir).await?;
     let mut tls_report_setup: Option<(PathBuf, String)> = None;
     let mut submission_address = None;
+    let mut queue_policy = OutboundConfig::default();
     let tracking_config = match std::env::var("RMAIL_CONFIG") {
         Ok(path) => {
             let cfg = rmail_common::config::Config::load(&path)
@@ -288,6 +290,7 @@ async fn main() -> anyhow::Result<()> {
                 rmail_common::structured_log!("warn", "outbound", "service_state_failed", { "error": format!("{error:#}") });
             }
             DANE_ENABLED.store(cfg.security.dane_enabled, Ordering::Relaxed);
+            queue_policy = cfg.outbound;
             // DSNs and TLS reports are DKIM-signed like any queued mail.
             rmail_common::dkim::use_database(&cfg.global.db_path);
             let _ = DB_PATH.set(PathBuf::from(&cfg.global.db_path));
@@ -423,6 +426,7 @@ async fn main() -> anyhow::Result<()> {
                 failed_dir.clone(),
                 connections.clone(),
                 tracking.clone(),
+                queue_policy,
             ));
         }
 
@@ -563,14 +567,30 @@ fn positive_env(name: &str, default: usize) -> usize {
 /// for conditions that are unlikely to clear quickly. The three-digit reply is
 /// authoritative for transient/permanent classification; enhanced status only
 /// refines retry pacing for transient replies.
-fn retry_backoff_seconds(attempts: u32, enhanced_status: Option<&str>) -> i64 {
-    let exponential = rmail_queue_manager::next_backoff_seconds(attempts);
-    match enhanced_status {
+fn retry_backoff_seconds(attempts: u32, enhanced_status: Option<&str>, longest: i64) -> i64 {
+    let exponential = rmail_queue_manager::next_backoff_seconds(attempts, longest);
+    let delay = match enhanced_status {
         Some(status) if status.starts_with("4.2.") => exponential.max(15 * 60),
         Some(status) if status.starts_with("4.7.") => exponential.max(5 * 60),
         Some(status) if status.starts_with("4.4.") => exponential.max(2 * 60),
         _ => exponential,
-    }
+    };
+    delay.min(longest)
+}
+
+/// When a message whose control record has no arrival time was queued: its
+/// file's modification time. Without this, a lost or damaged record would
+/// read as a message from 1970 and expire at once.
+async fn arrival_from_file(path: &Path) -> i64 {
+    let now = Utc::now().timestamp();
+    tokio::fs::metadata(path)
+        .await
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
+        .map(|age| age.as_secs() as i64)
+        .filter(|modified| (1..=now).contains(modified))
+        .unwrap_or(now)
 }
 
 async fn claim_one(maildrop_dir: &Path, per_dest_limit: usize) -> Option<(PathBuf, PathBuf)> {
@@ -631,6 +651,7 @@ async fn process_claim(
     failed_dir: PathBuf,
     connections: ConnectionPool,
     tracking: Arc<TrackingHub>,
+    policy: OutboundConfig,
 ) {
     let fname = inflight_eml
         .file_name()
@@ -648,8 +669,10 @@ async fn process_claim(
             .unwrap_or_default()
             .as_secs();
         rmail_common::metrics::observe_queue_delay(Duration::from_secs(
-            now.saturating_sub(control.created_at as u64),
+            now.saturating_sub(control.queued_since() as u64),
         ));
+    } else {
+        control.created_at = arrival_from_file(&inflight_eml).await;
     }
     control.attempts = control.attempts.saturating_add(1);
     let connection_id = new_tracking_id("outbound");
@@ -697,6 +720,9 @@ async fn process_claim(
         .as_ref()
         .ok()
         .and_then(|message| message.relay.deliver_by);
+    let null_sender = inspected
+        .as_ref()
+        .is_ok_and(|message| message.envelope_from.is_none());
     let outcome = match inspected {
         Ok(message) => {
             process_file(
@@ -779,6 +805,18 @@ async fn process_claim(
                 control.last_enhanced_status = Some("5.4.7".to_string());
                 error_message = format!("delivery time expired (DELIVERBY); {error_message}");
             }
+            // RFC 5321 section 4.5.4.1: what counts is how long the message
+            // has been tried, not how often.
+            let age = now.saturating_sub(control.queued_since());
+            let lifetime = policy.lifetime_seconds(null_sender);
+            let expires_at = control.queued_since().saturating_add(lifetime);
+            let terminal = permanent || now >= expires_at;
+            if terminal && !permanent {
+                error_message = format!(
+                    "not delivered within {} hours; {error_message}",
+                    lifetime / 3600
+                );
+            }
             control.last_error = Some(error_message.clone());
             rmail_common::structured_log!(
                 "warn", "outbound", "delivery_failed",
@@ -793,7 +831,6 @@ async fn process_claim(
                 }
             );
 
-            let terminal = permanent || control.attempts >= control.max_attempts;
             emit(
                 "delivery",
                 if terminal {
@@ -812,7 +849,11 @@ async fn process_claim(
                     + retry_backoff_seconds(
                         control.attempts,
                         control.last_enhanced_status.as_deref(),
+                        policy.max_retry_interval_seconds(),
                     );
+                // The last attempt is made when the message expires, not up
+                // to a whole interval later.
+                next_try = next_try.min(expires_at);
                 // Try again when a DELIVERBY deadline falls before the next
                 // retry, so its DSN goes out on time.
                 if let Some(by) = deliver_by.filter(|by| by.deadline > now) {
@@ -821,8 +862,11 @@ async fn process_claim(
                 control.next_try = Some(next_try);
                 queue_dir.join(&fname)
             };
-            let send_delay_notification =
-                !terminal && control.attempts >= 2 && !control.delay_notification_sent;
+            let send_delay_notification = !terminal
+                && !control.delay_notification_sent
+                && policy
+                    .delay_notice_seconds()
+                    .is_some_and(|notice_after| age >= notice_after);
             if send_delay_notification {
                 control.delay_notification_sent = true;
             }
@@ -1320,7 +1364,11 @@ async fn queue_delivery_notification(
         (None, DeliveryNotificationKind::Failure | DeliveryNotificationKind::DeadlinePassed) => {
             true
         }
-        (None, _) => false,
+        // RFC 3461 section 4.1 leaves delay reports to the server when no
+        // NOTIFY was given. With days of retries the sender should hear of a
+        // delay, but only a verified one: anyone can forge the others.
+        (None, DeliveryNotificationKind::Delay) => !message.unverified_sender,
+        (None, DeliveryNotificationKind::Relayed { .. }) => false,
     };
     if !requested {
         return Ok(());
@@ -3427,14 +3475,205 @@ mod tests {
             "450 5.1.1 temporary transport error\r\n".into(),
         );
         assert!(!contradictory.is_permanent());
-        assert_eq!(retry_backoff_seconds(1, Some("4.2.2")), 15 * 60);
-        assert_eq!(retry_backoff_seconds(1, Some("4.7.0")), 5 * 60);
-        assert_eq!(retry_backoff_seconds(2, Some("4.1.0")), 120);
+        assert_eq!(retry_backoff_seconds(1, Some("4.2.2"), 7200), 15 * 60);
+        assert_eq!(retry_backoff_seconds(1, Some("4.7.0"), 7200), 5 * 60);
+        assert_eq!(retry_backoff_seconds(2, Some("4.1.0"), 7200), 120);
+        assert_eq!(retry_backoff_seconds(1, Some("4.2.2"), 300), 300);
+    }
+
+    /// The settings database the delivery code looks routes up in, shared by
+    /// the tests of this process. Each test routes domains of its own.
+    fn route_database() -> &'static Path {
+        static DATABASE: Lazy<tempfile::TempDir> = Lazy::new(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("rmail.db");
+            rmail_common::db::init_db(&path).unwrap();
+            dir
+        });
+        DB_PATH.get_or_init(|| DATABASE.path().join("rmail.db"))
+    }
+
+    /// Send mail for `domain` to a loopback port instead of its MX hosts.
+    fn route_to_loopback(domain: &str, port: u16) {
+        rmail_common::transport::set_route(
+            route_database(),
+            domain,
+            rmail_common::transport::RouteAction::Relay {
+                host: "127.0.0.1".into(),
+                port,
+                implicit_tls: false,
+                username: None,
+                password: None,
+            },
+        )
+        .unwrap();
+    }
+
+    /// A loopback port nothing listens on.
+    async fn closed_port() -> u16 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        listener.local_addr().unwrap().port()
+    }
+
+    struct Claimed {
+        _dir: tempfile::TempDir,
+        base: PathBuf,
+        name: String,
+    }
+
+    impl Claimed {
+        /// Run one delivery attempt for a message with these spool headers
+        /// and this control sidecar.
+        async fn run(headers: &str, control: &str) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let base = dir.path().to_path_buf();
+            let maildrop = base.join("outbound").join("maildrop");
+            let (queue, inflight) = (maildrop.join("queue"), maildrop.join("inflight"));
+            let (sent, failed) = (base.join("outbound/sent"), base.join("outbound/failed"));
+            for dir in [&queue, &inflight, &sent, &failed] {
+                std::fs::create_dir_all(dir).unwrap();
+            }
+            let name = "claimed.eml".to_string();
+            let eml = inflight.join(&name);
+            std::fs::write(&eml, format!("{headers}\r\nSubject: hi\r\n\r\nbody\r\n")).unwrap();
+            let json = rmail_common::outbound::control_path_for_eml(&eml);
+            std::fs::write(&json, control).unwrap();
+            let hub = Arc::new(TrackingHub::start(&base, "outbound-test").unwrap());
+            // On the heap, as the worker's own tasks are: a test that makes
+            // several attempts would overflow its stack.
+            Box::pin(process_claim(
+                eml,
+                json,
+                base.clone(),
+                queue,
+                sent,
+                failed,
+                ConnectionPool::new(1, 1),
+                hub,
+                OutboundConfig::default(),
+            ))
+            .await;
+            Self {
+                _dir: dir,
+                base,
+                name,
+            }
+        }
+
+        /// The message's control record if it is in `spool` now.
+        fn control(&self, spool: &str) -> Option<rmail_common::outbound::QueueControl> {
+            let eml = self.base.join("outbound").join(spool).join(&self.name);
+            eml.exists().then(|| {
+                let json = rmail_common::outbound::control_path_for_eml(&eml);
+                serde_json::from_str(&std::fs::read_to_string(json).unwrap()).unwrap()
+            })
+        }
+
+        /// Reports queued by the attempt.
+        fn reports(&self) -> Vec<String> {
+            std::fs::read_dir(self.base.join("outbound/maildrop/queue"))
+                .unwrap()
+                .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+                .filter(|path| path.extension().is_some_and(|extension| extension == "eml"))
+                .filter(|path| !path.ends_with(&self.name))
+                .map(|path| std::fs::read_to_string(path).unwrap())
+                .collect()
+        }
+    }
+
+    /// A sidecar as written before expiry went by age, `age` seconds ago.
+    fn old_sidecar(attempts: u32, age: i64) -> String {
+        serde_json::json!({
+            "tracking_id": "message-test",
+            "attempts": attempts,
+            "max_attempts": 5,
+            "priority": 0,
+            "next_try": null,
+            "last_error": null,
+            "created_at": Utc::now().timestamp() - age,
+        })
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn undeliverable_mail_is_retried_by_age_and_not_by_attempts() {
+        const HOUR: i64 = 3600;
+        route_to_loopback("retry.test", closed_port().await);
+        let to = "X-RMail-Envelope-To: user@retry.test\r\n";
+        let from = "X-RMail-Envelope-From: sender@example.test\r\n";
+
+        // The old fifth and last attempt is now one of many, and the sender
+        // is not bothered yet.
+        let claimed = Claimed::run(&format!("{from}{to}"), &old_sidecar(4, 15 * 60)).await;
+        let control = claimed.control("maildrop/queue").expect("still queued");
+        assert_eq!(control.attempts, 5);
+        assert!(control.next_try.unwrap() > Utc::now().timestamp());
+        assert!(claimed.reports().is_empty());
+
+        // After a day the waits are capped and the sender knows.
+        let claimed = Claimed::run(&format!("{from}{to}"), &old_sidecar(30, 24 * HOUR)).await;
+        let control = claimed.control("maildrop/queue").expect("still queued");
+        let wait = control.next_try.unwrap() - Utc::now().timestamp();
+        assert!((2 * HOUR - 60..=2 * HOUR).contains(&wait), "{wait}");
+        assert!(control.delay_notification_sent);
+        let reports = claimed.reports();
+        assert_eq!(reports.len(), 1);
+        assert!(reports[0].contains("Action: delayed\r\n"), "{}", reports[0]);
+
+        // The last attempt is made at the expiry time.
+        let claimed = Claimed::run(&format!("{from}{to}"), &old_sidecar(60, 119 * HOUR)).await;
+        let control = claimed.control("maildrop/queue").expect("still queued");
+        assert_eq!(control.next_try, Some(control.created_at + 120 * HOUR));
+
+        let claimed = Claimed::run(&format!("{from}{to}"), &old_sidecar(61, 120 * HOUR)).await;
+        let control = claimed.control("failed").expect("expired");
+        assert_eq!(
+            rmail_queue_manager::spool::explain(&control).as_deref(),
+            Some("Given up after 120 hours. The recipient's server could not be reached.")
+        );
+        let reports = claimed.reports();
+        assert_eq!(reports.len(), 1);
+        assert!(reports[0].contains("Action: failed\r\n"), "{}", reports[0]);
+
+        // Bounces are given up on earlier, without a further report.
+        let claimed = Claimed::run(to, &old_sidecar(10, 47 * HOUR)).await;
+        assert!(claimed.control("maildrop/queue").is_some());
+        let claimed = Claimed::run(to, &old_sidecar(10, 48 * HOUR)).await;
+        assert!(claimed.control("failed").is_some());
+        assert!(claimed.reports().is_empty());
+    }
+
+    #[tokio::test]
+    async fn delay_notices_go_to_verified_senders_or_on_request() {
+        route_to_loopback("delay.test", closed_port().await);
+        let sender = "X-RMail-Envelope-From: sender@example.test\r\n";
+        let to = "X-RMail-Envelope-To: user@delay.test\r\n";
+        for (extra, reports) in [
+            ("", 1),
+            ("X-RMail-Unverified-Sender: yes\r\n", 0),
+            ("X-RMail-DSN-Notify: FAILURE\r\n", 0),
+            ("X-RMail-DSN-Notify: DELAY\r\n", 1),
+            ("X-RMail-DSN-Notify: NEVER\r\n", 0),
+        ] {
+            let claimed =
+                Claimed::run(&format!("{sender}{extra}{to}"), &old_sidecar(9, 5 * 3600)).await;
+            assert_eq!(claimed.reports().len(), reports, "{extra}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lost_control_record_does_not_expire_the_message() {
+        route_to_loopback("lost.test", closed_port().await);
+        let headers =
+            "X-RMail-Envelope-From: a@example.test\r\nX-RMail-Envelope-To: user@lost.test\r\n";
+        let claimed = Claimed::run(headers, "not json").await;
+        let control = claimed.control("maildrop/queue").expect("still queued");
+        assert!(Utc::now().timestamp() - control.created_at < 60);
     }
 
     #[test]
     fn relayed_notification_names_both_mtas_and_the_arrival_time() {
-        let mut control = rmail_common::outbound::QueueControl::new(5, 0);
+        let mut control = rmail_common::outbound::QueueControl::new(0);
         control.created_at = 1_700_000_000;
         let notification = build_failure_notification(
             "sender@example.test",
@@ -3459,7 +3698,7 @@ mod tests {
 
     #[test]
     fn failure_notification_is_a_loop_safe_delivery_status_report() {
-        let mut control = rmail_common::outbound::QueueControl::new(5, 0);
+        let mut control = rmail_common::outbound::QueueControl::new(0);
         control.last_smtp_code = Some(550);
         control.last_enhanced_status = Some("5.1.1".to_string());
         control.last_error = Some("RCPT TO rejected: 550 5.1.1 no such user".to_string());
@@ -4386,7 +4625,7 @@ mod tests {
 
     #[test]
     fn passed_notify_deadline_produces_a_delayed_dsn_with_deliver_by_date() {
-        let control = rmail_common::outbound::QueueControl::new(5, 0);
+        let control = rmail_common::outbound::QueueControl::new(0);
         let notification = String::from_utf8(build_failure_notification(
             "sender@example.test",
             "user@remote.test",
@@ -4428,7 +4667,7 @@ mod tests {
         let json = rmail_common::outbound::control_path_for_eml(&eml);
         std::fs::write(
             &json,
-            serde_json::to_string(&rmail_common::outbound::QueueControl::new(5, 4)).unwrap(),
+            serde_json::to_string(&rmail_common::outbound::QueueControl::new(4)).unwrap(),
         )
         .unwrap();
         let hub = Arc::new(TrackingHub::start(temporary.path(), "outbound-test").unwrap());
@@ -4441,6 +4680,7 @@ mod tests {
             failed.clone(),
             ConnectionPool::new(1, 1),
             hub,
+            OutboundConfig::default(),
         )
         .await;
 

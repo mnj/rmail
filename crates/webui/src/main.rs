@@ -1683,7 +1683,7 @@ mod tests {
 
         let eml = failed.join("msg.eml");
         fs::write(&eml, b"X-RMail-Envelope-To: user@example.com\r\n\r\nbody").expect("write eml");
-        let mut control = QueueControl::new(5, 0);
+        let mut control = QueueControl::new(0);
         control.attempts = 3;
         control.next_try = Some(123);
         let sidecar = control_path_for_eml(&eml);
@@ -1719,6 +1719,8 @@ mod tests {
                 .expect("parse sidecar");
         assert_eq!(updated.attempts, 0);
         assert_eq!(updated.next_try, None);
+        // An expired message gets a new time to live, not one last attempt.
+        assert!(updated.requeued_at.is_some());
     }
 
     #[tokio::test]

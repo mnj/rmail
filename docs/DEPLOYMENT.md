@@ -665,7 +665,7 @@ rmail_queuectl delete --spool queue --pattern '1712*'
 
 - `--pattern` has to match the whole file name, with `*` for any characters, and needs `--spool`.
   `--sender` and `--recipient` match part of the address, `--domain` the whole recipient domain.
-- Requeueing a failed message gives it a fresh set of attempts and a new age. Requeueing a sent message
+- Requeueing a queued or failed message gives it the full time to be delivered again. Requeueing a sent message
   sends it again; that works for one named message at a time, never in bulk.
 - Deleting removes the message and its control record for good. Nobody is notified, not even the sender
   of a message that was still queued.
