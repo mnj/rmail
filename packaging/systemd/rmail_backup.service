@@ -1,5 +1,8 @@
 [Unit]
 Description=Nightly rMail backup
+# For the off-site copy, when one is set up.
+After=network-online.target
+Wants=network-online.target
 
 [Service]
 Type=oneshot
@@ -11,6 +14,27 @@ ExecStart=/bin/sh -c 'exec /usr/bin/rmail_ctl backup rotate "$RMAIL_BACKUP_DIR" 
 User=rmail
 Group=rmail
 UMask=0077
-ReadWritePaths=/opt/rmail /var/backups/rmail
-PrivateTmp=true
+CapabilityBoundingSet=
+NoNewPrivileges=true
+# Not "strict", as for the daemons: RMAIL_BACKUP_DIR may be anywhere, and a
+# backup that fails at night is worse.
+ProtectSystem=full
 ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectClock=true
+ProtectControlGroups=true
+ProtectHostname=true
+ProtectKernelLogs=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+ProtectProc=invisible
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM

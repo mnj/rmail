@@ -3,6 +3,74 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
 
+/// Where the package (and the documented source install) puts the
+/// configuration file.
+pub const INSTALLED_CONFIG: &str = "/etc/rmail/config.toml";
+/// The sample used when running from the source tree without an installation.
+const SOURCE_TREE_CONFIG: &str = "config/example.toml";
+
+/// The configuration file the command-line tools use when none is named:
+/// `RMAIL_CONFIG`, else the installed one, else the source tree's sample.
+pub fn default_config_path() -> String {
+    pick_config_path(
+        std::env::var("RMAIL_CONFIG").ok(),
+        Path::new(INSTALLED_CONFIG),
+    )
+}
+
+fn pick_config_path(from_env: Option<String>, installed: &Path) -> String {
+    match from_env {
+        Some(path) => path,
+        // One that cannot be looked at is there: reading it then says why,
+        // where the sample would quietly name other data.
+        None if installed.try_exists().unwrap_or(true) => installed.display().to_string(),
+        None => SOURCE_TREE_CONFIG.to_string(),
+    }
+}
+
+/// The mail root the command-line tools use when none is named:
+/// `RMAIL_MAIL_ROOT`, else the configured one, else `./mail` in a source tree.
+pub fn default_mail_root() -> anyhow::Result<String> {
+    if let Ok(root) = std::env::var("RMAIL_MAIL_ROOT") {
+        return Ok(root);
+    }
+    let path = default_config_path();
+    if path == SOURCE_TREE_CONFIG {
+        return Ok("./mail".to_string());
+    }
+    Ok(StoragePaths::read(&path)?.mail_root)
+}
+
+/// The storage locations a configuration file names, read without touching
+/// the database (which [`Config::load`] creates when it is missing).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoragePaths {
+    pub mail_root: String,
+    pub db_path: String,
+}
+
+impl StoragePaths {
+    pub fn read(config_path: &str) -> anyhow::Result<Self> {
+        #[derive(Deserialize)]
+        struct File {
+            global: Paths,
+        }
+        #[derive(Deserialize)]
+        struct Paths {
+            mail_root: String,
+            db_path: String,
+        }
+        let text = fs::read_to_string(config_path)
+            .map_err(|error| anyhow::anyhow!("reading {config_path}: {error}"))?;
+        let file: File = toml::from_str(&text)
+            .map_err(|error| anyhow::anyhow!("parsing {config_path}: {error}"))?;
+        Ok(Self {
+            mail_root: file.global.mail_root,
+            db_path: file.global.db_path,
+        })
+    }
+}
+
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct Global {
     pub mail_root: String,
@@ -1507,6 +1575,33 @@ mod tests {
     use super::{Config, ScannerFailureAction, TlsMinimumVersion};
 
     #[test]
+    fn the_installed_configuration_is_the_default_when_there_is_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let installed = dir.path().join("config.toml");
+        let pick = |env: Option<&str>| super::pick_config_path(env.map(str::to_string), &installed);
+        assert_eq!(pick(None), "config/example.toml");
+        std::fs::write(&installed, "").unwrap();
+        assert_eq!(pick(None), installed.display().to_string());
+        assert_eq!(pick(Some("mine.toml")), "mine.toml");
+    }
+
+    #[test]
+    fn storage_paths_are_read_without_creating_the_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        let db = dir.path().join("rmail.db");
+        std::fs::write(
+            &config,
+            format!("[global]\nmail_root = \"m\"\ndb_path = {db:?}\n[acme]\nenabled = true\n"),
+        )
+        .unwrap();
+        let paths = super::StoragePaths::read(config.to_str().unwrap()).unwrap();
+        assert_eq!(paths.mail_root, "m");
+        assert_eq!(paths.db_path, db.display().to_string());
+        assert!(!db.exists());
+    }
+
+    #[test]
     fn security_defaults_when_absent() {
         let cfg: Config =
             toml::from_str("[global]\nmail_root = \"mail\"\ndb_path = \"rmail.db\"\n")
@@ -1573,12 +1668,12 @@ timeout_ms = 2500
     #[test]
     fn tls_policy_parses_ocsp_response_path() {
         let cfg: Config = toml::from_str(
-            "[global]\nmail_root = \"mail\"\ndb_path = \"rmail.db\"\n[global.tls]\nocsp_response = \"/run/rmail/ocsp.der\"\n",
+            "[global]\nmail_root = \"mail\"\ndb_path = \"rmail.db\"\n[global.tls]\nocsp_response = \"/etc/rmail/ocsp.der\"\n",
         )
         .expect("config");
         assert_eq!(
             cfg.global.tls.ocsp_response.as_deref(),
-            Some("/run/rmail/ocsp.der")
+            Some("/etc/rmail/ocsp.der")
         );
     }
 

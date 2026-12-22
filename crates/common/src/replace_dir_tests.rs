@@ -5,6 +5,20 @@ use std::rc::Rc;
 thread_local! {
     /// Pretend that the file system cannot swap two directories.
     pub(crate) static NO_EXCHANGE: Cell<bool> = const { Cell::new(false) };
+    /// How many more changes to the file system succeed.
+    pub(crate) static STEPS_LEFT: Cell<usize> = const { Cell::new(usize::MAX) };
+}
+
+pub(super) fn fail_when_asked() -> io::Result<()> {
+    crate::folder_sync::hooks::at("replace:step");
+    STEPS_LEFT.with(|left| match left.get() {
+        0 => Err(io::Error::other("injected")),
+        usize::MAX => Ok(()),
+        n => {
+            left.set(n - 1);
+            Ok(())
+        }
+    })
 }
 
 const ASIDE: &str = ".aside";
@@ -158,6 +172,30 @@ fn no_name_is_wrong_when_it_is_killed() {
     assert_eq!(seen.get(), 2);
     assert_eq!(moved, [td.path().join("Maildir.aside")]);
     assert_eq!(read(&moved[0]), "old");
+}
+
+/// The same where the two cannot be exchanged.
+#[test]
+fn the_old_directory_is_not_called_deletable_before_the_new_one_is_there() {
+    NO_EXCHANGE.with(|cell| cell.set(true));
+    let td = tempfile::tempdir().unwrap();
+    let target = td.path().join("Maildir");
+    write(&target, "old");
+    let new = Replacement::begin(&target).unwrap();
+    write(new.path(), "new");
+    let (home, seen) = (td.path().to_path_buf(), Rc::new(Cell::new(0)));
+    let count = seen.clone();
+    crate::folder_sync::hooks::set(move |_| {
+        if !home.join("Maildir").exists() {
+            assert_eq!(read(&home.join("Maildir.swapping-old")), "old");
+            count.set(count.get() + 1);
+        }
+    });
+    let moved = new.finish(Some(ASIDE)).unwrap();
+    crate::folder_sync::hooks::clear();
+    assert!(seen.get() > 0);
+    assert_eq!(moved, [td.path().join("Maildir.aside")]);
+    assert_eq!(names(td.path()), ["Maildir", "Maildir.aside"]);
 }
 
 #[test]

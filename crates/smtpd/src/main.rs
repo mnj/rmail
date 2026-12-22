@@ -109,6 +109,10 @@ impl SmtpService {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    rmail_common::logfile::record_exit(run().await)
+}
+
+async fn run() -> Result<()> {
     let cfg_path =
         std::env::var("RMAIL_CONFIG").unwrap_or_else(|_| "config/example.toml".to_string());
     let cfg = Config::load(&cfg_path).context(format!("loading {}", cfg_path))?;
@@ -130,8 +134,7 @@ async fn main() -> Result<()> {
     }
 
     let mail_root = cfg.global.mail_root.clone();
-    rmail_common::runtime::redirect_stdio_to_log(std::path::Path::new(&mail_root), "smtpd")
-        .context("redirecting logs")?;
+    rmail_common::logfile::open(std::path::Path::new(&mail_root), "smtpd")?;
     let tracking = Arc::new(
         TrackingHub::start_with_config(
             std::path::Path::new(&mail_root),

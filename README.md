@@ -77,9 +77,10 @@ screenshots of every page, and a quick start.
   scheduling (RFC 6638): invitations, replies and free-busy between accounts, by email for
   everyone else. Calendars and address books can be shared between accounts, read-only or
   read-write.
-- **Operations**: structured JSON logs, live `rmail_ctl watch`, per-message tracking, built-in
-  ACME certificates (Let's Encrypt over HTTP or DNS, renewed and hot-reloaded), and `.deb`
-  packages for amd64 and arm64 published on every merge.
+- **Operations**: structured JSON logs (in the systemd journal, and in size-limited files the
+  console shows), live `rmail_ctl watch`, per-message tracking, built-in ACME certificates (Let's
+  Encrypt over HTTP or DNS, renewed and hot-reloaded), sandboxed systemd units, and `.deb` packages
+  for amd64 and arm64 published on every merge.
 
 ## Screenshots
 
@@ -113,8 +114,8 @@ The configuration file only needs to bootstrap the storage locations:
 
 ```toml
 [global]
-mail_root = "/var/lib/rmail"
-db_path = "/var/lib/rmail/rmail.db"
+mail_root = "/opt/rmail/mail"
+db_path = "/opt/rmail/config/rmail.db"
 ```
 
 Everything else (listeners, TLS, SASL mechanisms, rate limits, content filtering, OAuth, DKIM keys,
@@ -124,7 +125,12 @@ ignored. Services pick up changes on restart; the console shows which services a
 one. `scripts/dev-settings.sh` stores the settings of the local test instance (`config/test.toml`).
 
 Set the admin console password with `rmail_ctl admin-password`, or open the console on its loopback
-address and create the admin account in the browser.
+address (`https://localhost:8080`, with a self-signed certificate at first) and create the admin
+account in the browser.
+
+`rmail_ctl` and `rmail_queuectl` use `/etc/rmail/config.toml` when it exists, otherwise
+`config/example.toml` in the source tree; `RMAIL_CONFIG` or `--config` names another file. Run with
+`sudo`, they work as the user that owns the mail data, so the services can use what they write.
 
 Test TLS certificates for local runs go in config/certs/ (ignored by git); the test suite generates
 its own.

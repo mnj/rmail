@@ -30,12 +30,15 @@ use rmail_common::local_submit as submit;
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    rmail_common::logfile::record_exit(run().await)
+}
+
+async fn run() -> Result<()> {
     let cfg_path = env::var("RMAIL_CONFIG").unwrap_or_else(|_| "config/example.toml".to_string());
     let cfg = Config::load(&cfg_path).with_context(|| format!("loading {cfg_path}"))?;
     rmail_common::runtime::set_log_level(cfg.global.log_level.as_deref());
     let mail_root = PathBuf::from(&cfg.global.mail_root);
-    rmail_common::runtime::redirect_stdio_to_log(&mail_root, "webmail")
-        .context("redirecting logs")?;
+    rmail_common::logfile::open(&mail_root, "webmail")?;
     let db_path = PathBuf::from(&cfg.global.db_path);
     rmail_common::message_size::set_max_message_bytes(cfg.security.max_message_bytes);
     if let Err(error) = rmail_common::settings::record_service_start(&cfg, "webmail") {

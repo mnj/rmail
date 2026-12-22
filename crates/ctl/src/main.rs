@@ -6,10 +6,15 @@ use argon2::{
 use clap::{Parser, Subcommand};
 use rand::rngs::OsRng;
 use rmail_common::terminal::{self, printable};
-use rmail_common::{config::Config, maildir};
-use std::path::Path;
+use rmail_common::{
+    config::{Config, StoragePaths, default_config_path, default_mail_root},
+    maildir, privileges,
+};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+mod unit_paths;
 
 const RMAIL_SYSTEMD_UNITS: &[&str] = &[
     "rmail_smtpd.service",
@@ -40,7 +45,7 @@ enum Commands {
         /// optional db path (defaults to config global.db_path)
         #[arg(long)]
         db_path: Option<String>,
-        /// optional config path
+        /// optional config path (defaults to RMAIL_CONFIG or /etc/rmail/config.toml)
         #[arg(long)]
         config: Option<String>,
     },
@@ -65,7 +70,7 @@ enum Commands {
         /// storage quota in MiB; zero removes the limit
         #[arg(long)]
         quota_mib: Option<u64>,
-        /// optional config path (defaults to RMAIL_CONFIG or config/example.toml)
+        /// optional config path (defaults to RMAIL_CONFIG or /etc/rmail/config.toml)
         #[arg(long)]
         config: Option<String>,
     },
@@ -78,7 +83,7 @@ enum Commands {
         /// as one line from standard input
         #[arg(long)]
         password: Option<String>,
-        /// optional config path (defaults to RMAIL_CONFIG or config/example.toml)
+        /// optional config path (defaults to RMAIL_CONFIG or /etc/rmail/config.toml)
         #[arg(long)]
         config: Option<String>,
     },
@@ -88,7 +93,7 @@ enum Commands {
         address: String,
         /// Quota in MiB; 0 removes it
         quota_mib: u64,
-        /// optional config path (defaults to RMAIL_CONFIG or config/example.toml)
+        /// optional config path (defaults to RMAIL_CONFIG or /etc/rmail/config.toml)
         #[arg(long)]
         config: Option<String>,
     },
@@ -100,13 +105,13 @@ enum Commands {
         /// Do not ask for confirmation
         #[arg(short = 'y', long)]
         yes: bool,
-        /// optional config path (defaults to RMAIL_CONFIG or config/example.toml)
+        /// optional config path (defaults to RMAIL_CONFIG or /etc/rmail/config.toml)
         #[arg(long)]
         config: Option<String>,
     },
     /// List mailboxes
     List {
-        /// optional config path
+        /// optional config path (defaults to RMAIL_CONFIG or /etc/rmail/config.toml)
         #[arg(long)]
         config: Option<String>,
     },
@@ -114,7 +119,7 @@ enum Commands {
     Acme {
         #[command(subcommand)]
         action: AcmeAction,
-        /// optional config path (defaults to RMAIL_CONFIG or config/example.toml)
+        /// optional config path (defaults to RMAIL_CONFIG or /etc/rmail/config.toml)
         #[arg(long, global = true)]
         config: Option<String>,
     },
@@ -123,7 +128,7 @@ enum Commands {
     Transport {
         #[command(subcommand)]
         action: TransportAction,
-        /// optional config path (defaults to RMAIL_CONFIG or config/example.toml)
+        /// optional config path (defaults to RMAIL_CONFIG or /etc/rmail/config.toml)
         #[arg(long, global = true)]
         config: Option<String>,
     },
@@ -132,7 +137,7 @@ enum Commands {
     Share {
         #[command(subcommand)]
         action: ShareAction,
-        /// optional config path (defaults to RMAIL_CONFIG or config/example.toml)
+        /// optional config path (defaults to RMAIL_CONFIG or /etc/rmail/config.toml)
         #[arg(long, global = true)]
         config: Option<String>,
     },
@@ -140,7 +145,7 @@ enum Commands {
     TwoFactor {
         #[command(subcommand)]
         action: TwoFactorAction,
-        /// optional config path (defaults to RMAIL_CONFIG or config/example.toml)
+        /// optional config path (defaults to RMAIL_CONFIG or /etc/rmail/config.toml)
         #[arg(long, global = true)]
         config: Option<String>,
     },
@@ -148,7 +153,7 @@ enum Commands {
     Retention {
         #[command(subcommand)]
         action: RetentionAction,
-        /// optional config path (defaults to RMAIL_CONFIG or config/example.toml)
+        /// optional config path (defaults to RMAIL_CONFIG or /etc/rmail/config.toml)
         #[arg(long, global = true)]
         config: Option<String>,
     },
@@ -156,7 +161,7 @@ enum Commands {
     Hold {
         #[command(subcommand)]
         action: HoldAction,
-        /// optional config path (defaults to RMAIL_CONFIG or config/example.toml)
+        /// optional config path (defaults to RMAIL_CONFIG or /etc/rmail/config.toml)
         #[arg(long, global = true)]
         config: Option<String>,
     },
@@ -164,7 +169,7 @@ enum Commands {
     Journal {
         #[command(subcommand)]
         action: JournalAction,
-        /// optional config path (defaults to RMAIL_CONFIG or config/example.toml)
+        /// optional config path (defaults to RMAIL_CONFIG or /etc/rmail/config.toml)
         #[arg(long, global = true)]
         config: Option<String>,
     },
@@ -172,7 +177,7 @@ enum Commands {
     Backup {
         #[command(subcommand)]
         action: BackupAction,
-        /// optional config path (defaults to RMAIL_CONFIG or config/example.toml)
+        /// optional config path (defaults to RMAIL_CONFIG or /etc/rmail/config.toml)
         #[arg(long, global = true)]
         config: Option<String>,
     },
@@ -180,7 +185,7 @@ enum Commands {
     Resource {
         #[command(subcommand)]
         action: ResourceAction,
-        /// optional config path (defaults to RMAIL_CONFIG or config/example.toml)
+        /// optional config path (defaults to RMAIL_CONFIG or /etc/rmail/config.toml)
         #[arg(long, global = true)]
         config: Option<String>,
     },
@@ -188,7 +193,7 @@ enum Commands {
     Directory {
         #[command(subcommand)]
         action: DirectoryAction,
-        /// optional config path (defaults to RMAIL_CONFIG or config/example.toml)
+        /// optional config path (defaults to RMAIL_CONFIG or /etc/rmail/config.toml)
         #[arg(long, global = true)]
         config: Option<String>,
     },
@@ -196,7 +201,7 @@ enum Commands {
     Dkim {
         #[command(subcommand)]
         action: DkimAction,
-        /// optional config path (defaults to RMAIL_CONFIG or config/example.toml)
+        /// optional config path (defaults to RMAIL_CONFIG or /etc/rmail/config.toml)
         #[arg(long, global = true)]
         config: Option<String>,
     },
@@ -205,13 +210,13 @@ enum Commands {
     Feedback {
         #[command(subcommand)]
         action: FeedbackAction,
-        /// optional config path (defaults to RMAIL_CONFIG or config/example.toml)
+        /// optional config path (defaults to RMAIL_CONFIG or /etc/rmail/config.toml)
         #[arg(long, global = true)]
         config: Option<String>,
     },
     /// Aggregate and enqueue DMARC RUA reports for unreported events in the DB
     SendDmarcReports {
-        /// optional config path (defaults to RMAIL_CONFIG or config/example.toml)
+        /// optional config path (defaults to RMAIL_CONFIG or /etc/rmail/config.toml)
         #[arg(long)]
         config: Option<String>,
     },
@@ -219,7 +224,7 @@ enum Commands {
     Settings {
         #[command(subcommand)]
         action: SettingsAction,
-        /// optional config path (defaults to RMAIL_CONFIG or config/example.toml)
+        /// optional config path (defaults to RMAIL_CONFIG or /etc/rmail/config.toml)
         #[arg(long, global = true)]
         config: Option<String>,
     },
@@ -230,7 +235,7 @@ enum Commands {
         /// Reset every account
         #[arg(long)]
         all: bool,
-        /// optional config path (defaults to RMAIL_CONFIG or config/example.toml)
+        /// optional config path (defaults to RMAIL_CONFIG or /etc/rmail/config.toml)
         #[arg(long)]
         config: Option<String>,
     },
@@ -242,7 +247,7 @@ enum Commands {
         /// Password; read from standard input when omitted
         #[arg(long)]
         password: Option<String>,
-        /// optional config path (defaults to RMAIL_CONFIG or config/example.toml)
+        /// optional config path (defaults to RMAIL_CONFIG or /etc/rmail/config.toml)
         #[arg(long)]
         config: Option<String>,
     },
@@ -253,7 +258,7 @@ enum Commands {
     },
     /// Watch live inbound and outbound SMTP activity
     Watch {
-        /// Mail root (defaults to RMAIL_MAIL_ROOT or ./mail)
+        /// Mail root (defaults to RMAIL_MAIL_ROOT or the configured one)
         #[arg(long)]
         mail_root: Option<String>,
         /// Print a stream instead of opening the full-screen interface
@@ -266,7 +271,7 @@ enum Commands {
     /// Show durable tracking events for a message ID
     Track {
         message_id: String,
-        /// Mail root (defaults to RMAIL_MAIL_ROOT or ./mail)
+        /// Mail root (defaults to RMAIL_MAIL_ROOT or the configured one)
         #[arg(long)]
         mail_root: Option<String>,
         #[arg(long, default_value_t = 500)]
@@ -516,6 +521,10 @@ enum AcmeAction {
         /// Test against Let's Encrypt staging (or the configured CA) without installing anything
         #[arg(long)]
         test: bool,
+        /// Exit with status 75 when the services need a restart to use the
+        /// certificate, instead of offering one
+        #[arg(long, hide = true)]
+        report_restart: bool,
     },
     /// Renew the certificate if it is due (rmail_web also does this hourly)
     Renew,
@@ -535,6 +544,20 @@ enum ServiceAction {
     Reload(ServiceCommandOptions),
     /// Show rMail service status
     Status(ServiceCommandOptions),
+    /// Let the services write where the data is: after moving the mail root or
+    /// the database out of /opt/rmail, and once when upgrading such a server
+    /// (the package does it)
+    Paths {
+        /// Also a directory that a link in the mail root or a certificate
+        /// setting leads to. These are not opened up by themselves, because
+        /// the services can change them; the approval is remembered
+        #[arg(long, value_name = "DIRECTORY")]
+        allow: Vec<PathBuf>,
+        /// Print the certificate directories outside the mail root that
+        /// renewals write to, instead
+        #[arg(long, hide = true)]
+        certificates: bool,
+    },
     /// Restart the services named in a request file written by the admin console
     /// (run by rmail_restart.service; the file is consumed)
     ApplyRequest {
@@ -564,9 +587,12 @@ fn offsite_target(
     })
 }
 
-#[tokio::main]
-async fn main() -> std::process::ExitCode {
-    match run(Cli::parse()).await {
+/// The exit status of a run that got its first certificate installed and
+/// leaves restarting the services to the run that started it.
+const RESTART_WANTED: i32 = 75;
+
+fn main() -> std::process::ExitCode {
+    match start(Cli::parse().command) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
             // It may quote a server that refused something.
@@ -579,8 +605,178 @@ async fn main() -> std::process::ExitCode {
     }
 }
 
-async fn run(cli: Cli) -> Result<()> {
-    match cli.command {
+fn start(command: Commands) -> Result<()> {
+    if let Commands::Acme {
+        action:
+            AcmeAction::Issue {
+                test: false,
+                report_restart: false,
+            },
+        ..
+    } = &command
+        && privileges::is_root()
+    {
+        return issue_as_root();
+    }
+    // A key to import may be one only root can read.
+    let import = match &command {
+        Commands::Dkim {
+            action:
+                DkimAction::Add {
+                    private_key: Some(path),
+                    ..
+                },
+            ..
+        } => Some(std::fs::read_to_string(path).with_context(|| format!("reading {path}"))?),
+        _ => None,
+    };
+    let switched = match command.data()? {
+        Some(data) => privileges::become_data_owner(
+            data.mail_root.as_deref().map(Path::new),
+            data.db_path.as_deref().map(Path::new),
+        )?,
+        None => false,
+    };
+    let backup_file = command.backup_file();
+    let result = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(run(command, import));
+    match result {
+        Err(error) if switched && permission_denied(&error) => {
+            Err(error.context(denied_hint(backup_file.as_deref())))
+        }
+        result => result,
+    }
+}
+
+fn permission_denied(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied)
+    })
+}
+
+/// Why root, having become the owner of the data, was denied something. The
+/// error itself names the path; only when that is the backup file the command
+/// was given is choosing another place the answer.
+fn denied_hint(backup_file: Option<&Path>) -> String {
+    let user = std::env::var("USER").unwrap_or_else(|_| "another user".into());
+    let mut hint = format!(
+        "run by root, this works as {user}, the owner of the mail data, who was denied access"
+    );
+    if backup_file.is_some_and(|path| !privileges::can_read_or_create(path)) {
+        hint.push_str(
+            "; keep backup files where that user can reach them, such as /var/backups/rmail",
+        );
+    }
+    hint
+}
+
+/// Request a certificate in a process of its own, which gives up root for the
+/// owner of the data, and stay root here to restart the services after it.
+fn issue_as_root() -> Result<()> {
+    let status = Command::new(std::env::current_exe()?)
+        .args(std::env::args_os().skip(1))
+        .arg("--report-restart")
+        .status()
+        .context("starting the certificate request")?;
+    match status.code() {
+        Some(0) => Ok(()),
+        Some(RESTART_WANTED) => restart_for_tls(),
+        // It has printed why.
+        code => std::process::exit(code.unwrap_or(1)),
+    }
+}
+
+/// The data a command works on.
+struct Data {
+    mail_root: Option<String>,
+    db_path: Option<String>,
+}
+
+impl Commands {
+    /// The backup file or directory a command names.
+    fn backup_file(&self) -> Option<PathBuf> {
+        let Commands::Backup { action, .. } = self else {
+            return None;
+        };
+        match action {
+            BackupAction::Create { file, .. }
+            | BackupAction::Upload { file }
+            | BackupAction::Fetch { file, .. }
+            | BackupAction::Show { file }
+            | BackupAction::Restore { file, .. } => Some(file.into()),
+            BackupAction::Rotate { dir, .. } => Some(dir.into()),
+            BackupAction::Remote => None,
+        }
+    }
+
+    /// The data this command reads or writes, whose owner it runs as when
+    /// started by root. `None` for the ones that touch none, among them the
+    /// service commands, which need root for systemctl.
+    fn data(&self) -> Result<Option<Data>> {
+        let config = match self {
+            Commands::Service {
+                action:
+                    ServiceAction::Paths {
+                        certificates: true, ..
+                    },
+            } => &None,
+            Commands::Hash { .. } | Commands::Service { .. } => return Ok(None),
+            Commands::InitDb {
+                db_path: Some(path),
+                ..
+            } => {
+                return Ok(Some(Data {
+                    mail_root: None,
+                    db_path: Some(path.clone()),
+                }));
+            }
+            Commands::Watch { mail_root, .. } | Commands::Track { mail_root, .. } => {
+                return Ok(Some(Data {
+                    mail_root: Some(mail_root_or_default(mail_root.clone())?),
+                    db_path: None,
+                }));
+            }
+            Commands::InitDb { config, .. }
+            | Commands::AddMailbox { config, .. }
+            | Commands::SetPassword { config, .. }
+            | Commands::SetQuota { config, .. }
+            | Commands::DeleteMailbox { config, .. }
+            | Commands::List { config }
+            | Commands::Acme { config, .. }
+            | Commands::Transport { config, .. }
+            | Commands::Share { config, .. }
+            | Commands::TwoFactor { config, .. }
+            | Commands::Retention { config, .. }
+            | Commands::Hold { config, .. }
+            | Commands::Journal { config, .. }
+            | Commands::Backup { config, .. }
+            | Commands::Resource { config, .. }
+            | Commands::Directory { config, .. }
+            | Commands::Dkim { config, .. }
+            | Commands::Feedback { config, .. }
+            | Commands::SendDmarcReports { config }
+            | Commands::Settings { config, .. }
+            | Commands::SearchReindex { config, .. }
+            | Commands::AdminPassword { config, .. } => config,
+        };
+        let paths = StoragePaths::read(&config.clone().unwrap_or_else(default_config_path))?;
+        Ok(Some(Data {
+            mail_root: Some(paths.mail_root),
+            db_path: Some(paths.db_path),
+        }))
+    }
+}
+
+fn mail_root_or_default(mail_root: Option<String>) -> Result<String> {
+    mail_root.map_or_else(default_mail_root, Ok)
+}
+
+async fn run(command: Commands, import: Option<String>) -> Result<()> {
+    match command {
         Commands::Hash { password } => {
             let mut rng = OsRng;
             let salt = SaltString::generate(&mut rng);
@@ -592,9 +788,7 @@ async fn run(cli: Cli) -> Result<()> {
             println!("{}", ph);
         }
         Commands::Settings { action, config } => {
-            let cfg_path = config.unwrap_or_else(|| {
-                std::env::var("RMAIL_CONFIG").unwrap_or_else(|_| "config/example.toml".to_string())
-            });
+            let cfg_path = config.unwrap_or_else(default_config_path);
             let cfg = Config::load(&cfg_path)?;
             let mut conn = rmail_common::settings::open(&cfg.global.db_path)?;
             run_settings(&mut conn, action)?;
@@ -604,9 +798,7 @@ async fn run(cli: Cli) -> Result<()> {
             password,
             config,
         } => {
-            let cfg_path = config.unwrap_or_else(|| {
-                std::env::var("RMAIL_CONFIG").unwrap_or_else(|_| "config/example.toml".to_string())
-            });
+            let cfg_path = config.unwrap_or_else(default_config_path);
             let cfg = Config::load(&cfg_path)?;
             let db_path = cfg.global.db_path.clone();
             let password = match password {
@@ -644,10 +836,7 @@ async fn run(cli: Cli) -> Result<()> {
             let dbp = if let Some(p) = db_path {
                 p
             } else {
-                let cfg_path = config.unwrap_or_else(|| {
-                    std::env::var("RMAIL_CONFIG")
-                        .unwrap_or_else(|_| "config/example.toml".to_string())
-                });
+                let cfg_path = config.unwrap_or_else(default_config_path);
                 let cfg = Config::load(&cfg_path)?;
                 cfg.global.db_path
             };
@@ -663,9 +852,7 @@ async fn run(cli: Cli) -> Result<()> {
             quota_mib,
             config,
         } => {
-            let cfg_path = config.unwrap_or_else(|| {
-                std::env::var("RMAIL_CONFIG").unwrap_or_else(|_| "config/example.toml".to_string())
-            });
+            let cfg_path = config.unwrap_or_else(default_config_path);
             let cfg = Config::load(&cfg_path)?;
             let password = match (password_hash, password) {
                 (Some(hash), _) => rmail_common::db::StoredPassword {
@@ -695,7 +882,7 @@ async fn run(cli: Cli) -> Result<()> {
             password,
             config,
         } => {
-            let cfg = Config::load(config_path(config))?;
+            let cfg = Config::load(config.unwrap_or_else(default_config_path))?;
             // Before asking, so that a typing error in the address is not
             // reported only after a password was typed twice.
             let address = existing_mailbox(&cfg, &address)?;
@@ -711,7 +898,7 @@ async fn run(cli: Cli) -> Result<()> {
             quota_mib,
             config,
         } => {
-            let cfg = Config::load(config_path(config))?;
+            let cfg = Config::load(config.unwrap_or_else(default_config_path))?;
             set_mailbox_quota(&cfg, &address, quota_mib)?;
             match quota_mib {
                 0 => println!("{address} has no storage quota"),
@@ -723,7 +910,7 @@ async fn run(cli: Cli) -> Result<()> {
             yes,
             config,
         } => {
-            let cfg = Config::load(config_path(config))?;
+            let cfg = Config::load(config.unwrap_or_else(default_config_path))?;
             let address = mailbox_address(&address)?;
             if !rmail_common::db::mailbox_exists(&cfg.global.db_path, &address)? {
                 anyhow::bail!("{address} has no mailbox");
@@ -739,9 +926,7 @@ async fn run(cli: Cli) -> Result<()> {
             );
         }
         Commands::List { config } => {
-            let cfg_path = config.unwrap_or_else(|| {
-                std::env::var("RMAIL_CONFIG").unwrap_or_else(|_| "config/example.toml".to_string())
-            });
+            let cfg_path = config.unwrap_or_else(default_config_path);
             let cfg = Config::load(&cfg_path)?;
             for m in rmail_common::db::list_mailboxes(&cfg.global.db_path)? {
                 match m.quota_bytes {
@@ -755,9 +940,7 @@ async fn run(cli: Cli) -> Result<()> {
             all,
             config,
         } => {
-            let cfg_path = config.unwrap_or_else(|| {
-                std::env::var("RMAIL_CONFIG").unwrap_or_else(|_| "config/example.toml".to_string())
-            });
+            let cfg_path = config.unwrap_or_else(default_config_path);
             let cfg = Config::load(&cfg_path)?;
             let root = Path::new(&cfg.global.mail_root);
             let mut removed = 0usize;
@@ -787,9 +970,7 @@ async fn run(cli: Cli) -> Result<()> {
             plain,
             history,
         } => {
-            let root = mail_root
-                .or_else(|| std::env::var("RMAIL_MAIL_ROOT").ok())
-                .unwrap_or_else(|| "./mail".into());
+            let root = mail_root_or_default(mail_root)?;
             #[cfg(unix)]
             rmail_queuectl::watch::run(Path::new(&root), plain, history)?;
             #[cfg(not(unix))]
@@ -800,9 +981,7 @@ async fn run(cli: Cli) -> Result<()> {
             mail_root,
             limit,
         } => {
-            let root = mail_root
-                .or_else(|| std::env::var("RMAIL_MAIL_ROOT").ok())
-                .unwrap_or_else(|| "./mail".into());
+            let root = mail_root_or_default(mail_root)?;
             for event in
                 rmail_common::tracking::recent_events(Path::new(&root), limit, Some(&message_id))?
             {
@@ -813,9 +992,7 @@ async fn run(cli: Cli) -> Result<()> {
             }
         }
         Commands::SendDmarcReports { config } => {
-            let cfg_path = config.unwrap_or_else(|| {
-                std::env::var("RMAIL_CONFIG").unwrap_or_else(|_| "config/example.toml".to_string())
-            });
+            let cfg_path = config.unwrap_or_else(default_config_path);
             let cfg = Config::load(&cfg_path)?;
             let dbp = cfg.global.db_path.to_string();
             // Reports are DKIM-signed like other queued mail.
@@ -939,18 +1116,28 @@ async fn run(cli: Cli) -> Result<()> {
             ServiceAction::Reload(opts) => reload_services(opts)?,
             ServiceAction::Status(opts) => run_service_action("status", opts)?,
             ServiceAction::ApplyRequest { file } => apply_restart_request(&file)?,
+            ServiceAction::Paths {
+                certificates: true, ..
+            } => {
+                let db_path = StoragePaths::read(&default_config_path())?.db_path;
+                use std::io::Write;
+                use std::os::unix::ffi::OsStrExt;
+                for dir in rmail_common::acme::own_certificate_directories(db_path.as_ref())? {
+                    // A setting can hold a line break.
+                    let mut out = std::io::stdout();
+                    out.write_all(dir.as_os_str().as_bytes())?;
+                    out.write_all(b"\0")?;
+                }
+            }
+            ServiceAction::Paths { allow, .. } => allow_data_paths(&allow)?,
         },
         Commands::Transport { action, config } => {
-            let cfg_path = config.unwrap_or_else(|| {
-                std::env::var("RMAIL_CONFIG").unwrap_or_else(|_| "config/example.toml".to_string())
-            });
+            let cfg_path = config.unwrap_or_else(default_config_path);
             let cfg = Config::load(&cfg_path)?;
             run_transport(action, std::path::Path::new(&cfg.global.db_path))?;
         }
         Commands::Share { action, config } => {
-            let cfg_path = config.unwrap_or_else(|| {
-                std::env::var("RMAIL_CONFIG").unwrap_or_else(|_| "config/example.toml".to_string())
-            });
+            let cfg_path = config.unwrap_or_else(default_config_path);
             let cfg = Config::load(&cfg_path)?;
             run_share(
                 action,
@@ -959,9 +1146,7 @@ async fn run(cli: Cli) -> Result<()> {
             )?;
         }
         Commands::TwoFactor { action, config } => {
-            let cfg_path = config.unwrap_or_else(|| {
-                std::env::var("RMAIL_CONFIG").unwrap_or_else(|_| "config/example.toml".to_string())
-            });
+            let cfg_path = config.unwrap_or_else(default_config_path);
             let cfg = Config::load(&cfg_path)?;
             run_two_factor(
                 action,
@@ -970,9 +1155,7 @@ async fn run(cli: Cli) -> Result<()> {
             )?;
         }
         Commands::Retention { action, config } => {
-            let cfg_path = config.unwrap_or_else(|| {
-                std::env::var("RMAIL_CONFIG").unwrap_or_else(|_| "config/example.toml".to_string())
-            });
+            let cfg_path = config.unwrap_or_else(default_config_path);
             let cfg = Config::load(&cfg_path)?;
             let db = std::path::Path::new(&cfg.global.db_path);
             let days = |d: Option<u32>| d.map_or("keep".to_string(), |d| format!("{d} days"));
@@ -1027,9 +1210,7 @@ async fn run(cli: Cli) -> Result<()> {
             }
         }
         Commands::Hold { action, config } => {
-            let cfg_path = config.unwrap_or_else(|| {
-                std::env::var("RMAIL_CONFIG").unwrap_or_else(|_| "config/example.toml".to_string())
-            });
+            let cfg_path = config.unwrap_or_else(default_config_path);
             let cfg = Config::load(&cfg_path)?;
             let db = std::path::Path::new(&cfg.global.db_path);
             let root = std::path::Path::new(&cfg.global.mail_root);
@@ -1056,9 +1237,7 @@ async fn run(cli: Cli) -> Result<()> {
             );
         }
         Commands::Journal { action, config } => {
-            let cfg_path = config.unwrap_or_else(|| {
-                std::env::var("RMAIL_CONFIG").unwrap_or_else(|_| "config/example.toml".to_string())
-            });
+            let cfg_path = config.unwrap_or_else(default_config_path);
             let cfg = Config::load(&cfg_path)?;
             let db = std::path::Path::new(&cfg.global.db_path);
             match action {
@@ -1078,9 +1257,7 @@ async fn run(cli: Cli) -> Result<()> {
             }
         }
         Commands::Backup { action, config } => {
-            let cfg_path = config.unwrap_or_else(|| {
-                std::env::var("RMAIL_CONFIG").unwrap_or_else(|_| "config/example.toml".to_string())
-            });
+            let cfg_path = config.unwrap_or_else(default_config_path);
             // A restore, and a fetch on a machine without a database yet,
             // read the configuration file alone: loading it would create the
             // database a restore is about to write. (A fresh machine then
@@ -1192,44 +1369,41 @@ async fn run(cli: Cli) -> Result<()> {
                 } => {
                     let path = std::path::Path::new(&file);
                     let manifest = rmail_common::backup::read_manifest(path)?;
-                    let (summary, moved_aside) = if manifest.kind == "account" {
-                        let restored = rmail_common::backup::restore_account(
+                    let summary = if manifest.kind == "account" {
+                        rmail_common::backup::restore_account(
                             path,
                             &sources.mail_root,
                             as_address.as_deref(),
                             force,
-                        )?;
-                        (restored.summary, restored.moved_aside)
+                        )?
                     } else {
                         if as_address.is_some() {
                             anyhow::bail!("--as is for account backups");
                         }
-                        let summary = rmail_common::backup::restore_full(path, &sources, force)?;
-                        (summary, Vec::new())
+                        rmail_common::backup::restore_full(path, &sources, force)?
                     };
                     println!("restored {} files, {}", summary.files, size(summary.bytes));
-                    if !moved_aside.is_empty() {
+                    if !summary.moved_aside.is_empty() {
                         println!(
-                            "The account's previous data was moved aside. Mail that arrived after \
-                             the backup was made is only there:"
+                            "The previous data was moved aside. Mail that arrived after the backup \
+                             was made is only there:"
                         );
-                        for path in moved_aside {
+                        for path in &summary.moved_aside {
                             println!("  {}", path.display());
                         }
-                    } else if force && manifest.kind != "account" {
+                    }
+                    for (belongs, instead) in &summary.set_aside {
                         println!(
-                            "Data that was there before was moved aside, to the same names with \
-                             .before-restore-<time> added. Mail that arrived after the backup was \
-                             made is only there."
+                            "{} could not be written; it is in {}",
+                            belongs.display(),
+                            instead.display()
                         );
                     }
                 }
             }
         }
         Commands::Resource { action, config } => {
-            let cfg_path = config.unwrap_or_else(|| {
-                std::env::var("RMAIL_CONFIG").unwrap_or_else(|_| "config/example.toml".to_string())
-            });
+            let cfg_path = config.unwrap_or_else(default_config_path);
             let cfg = Config::load(&cfg_path)?;
             let db = std::path::Path::new(&cfg.global.db_path);
             match action {
@@ -1274,9 +1448,7 @@ async fn run(cli: Cli) -> Result<()> {
             }
         }
         Commands::Directory { action, config } => {
-            let cfg_path = config.unwrap_or_else(|| {
-                std::env::var("RMAIL_CONFIG").unwrap_or_else(|_| "config/example.toml".to_string())
-            });
+            let cfg_path = config.unwrap_or_else(default_config_path);
             let cfg = Config::load(&cfg_path)?;
             let db = std::path::Path::new(&cfg.global.db_path);
             let root = std::path::Path::new(&cfg.global.mail_root);
@@ -1321,9 +1493,7 @@ async fn run(cli: Cli) -> Result<()> {
             }
         }
         Commands::Feedback { action, config } => {
-            let cfg_path = config.unwrap_or_else(|| {
-                std::env::var("RMAIL_CONFIG").unwrap_or_else(|_| "config/example.toml".to_string())
-            });
+            let cfg_path = config.unwrap_or_else(default_config_path);
             let cfg = Config::load(&cfg_path)?;
             let db_path = std::path::Path::new(&cfg.global.db_path);
             // Creates the table on databases from before feedback reports.
@@ -1331,17 +1501,13 @@ async fn run(cli: Cli) -> Result<()> {
             run_feedback(action, db_path, &mut std::io::stdout())?;
         }
         Commands::Dkim { action, config } => {
-            let cfg_path = config.unwrap_or_else(|| {
-                std::env::var("RMAIL_CONFIG").unwrap_or_else(|_| "config/example.toml".to_string())
-            });
+            let cfg_path = config.unwrap_or_else(default_config_path);
             let cfg = Config::load(&cfg_path)?;
             let db_path = cfg.global.db_path.as_str();
-            run_dkim(action, std::path::Path::new(db_path))?;
+            run_dkim(action, std::path::Path::new(db_path), import.as_deref())?;
         }
         Commands::Acme { action, config } => {
-            let cfg_path = config.unwrap_or_else(|| {
-                std::env::var("RMAIL_CONFIG").unwrap_or_else(|_| "config/example.toml".to_string())
-            });
+            let cfg_path = config.unwrap_or_else(default_config_path);
             let cfg = Config::load(&cfg_path)?;
             run_acme(action, &cfg).await?;
         }
@@ -1687,7 +1853,8 @@ fn run_feedback(
     Ok(())
 }
 
-fn run_dkim(action: DkimAction, db_path: &std::path::Path) -> Result<()> {
+/// `import` is the private key an `add` names, already read.
+fn run_dkim(action: DkimAction, db_path: &std::path::Path, import: Option<&str>) -> Result<()> {
     use rmail_common::dkim;
     let print = |key: &dkim::DkimKey| {
         println!(
@@ -1710,19 +1877,14 @@ fn run_dkim(action: DkimAction, db_path: &std::path::Path) -> Result<()> {
             domain,
             selector,
             algorithm,
-            private_key,
+            private_key: _,
         } => {
-            let pem = private_key
-                .map(|path| {
-                    std::fs::read_to_string(&path).with_context(|| format!("reading {path}"))
-                })
-                .transpose()?;
             let key = dkim::add_key(
                 db_path,
                 &domain,
                 &selector,
                 dkim::Algorithm::parse(&algorithm)?,
-                pem.as_deref(),
+                import,
             )?;
             println!(
                 "Publish this record, then mail from {} is signed with it:",
@@ -1748,7 +1910,10 @@ async fn run_acme(action: AcmeAction, cfg: &Config) -> Result<()> {
     // Progress is printed as text; keep the JSON log for problems only.
     rmail_common::runtime::set_log_level(Some("warn"));
     match action {
-        AcmeAction::Issue { test } => {
+        AcmeAction::Issue {
+            test,
+            report_restart,
+        } => {
             if !test && !cfg.acme.enabled {
                 anyhow::bail!(
                     "automatic certificates are off; enable them with `rmail_ctl settings set acme.enabled true` (or run with --test)"
@@ -1764,6 +1929,9 @@ async fn run_acme(action: AcmeAction, cfg: &Config) -> Result<()> {
             )
             .await?;
             if outcome.settings_updated {
+                if report_restart {
+                    std::process::exit(RESTART_WANTED);
+                }
                 restart_for_tls()?;
             }
         }
@@ -1829,12 +1997,6 @@ async fn run_acme(action: AcmeAction, cfg: &Config) -> Result<()> {
         }
     }
     Ok(())
-}
-
-fn config_path(config: Option<String>) -> String {
-    config
-        .or_else(|| std::env::var("RMAIL_CONFIG").ok())
-        .unwrap_or_else(|| "config/example.toml".to_string())
 }
 
 /// The address as mailboxes are stored: canonical domain, lower case.
@@ -2035,17 +2197,18 @@ fn take_restart_request(file: &str) -> Result<Vec<&'static str>> {
 }
 
 fn apply_restart_request(file: &str) -> Result<()> {
-    for unit in take_restart_request(file)? {
+    let units = take_restart_request(file)?;
+    for unit in &units {
         run_systemctl("restart", unit, false)?;
     }
-    Ok(())
+    confirm_running(&units)
 }
 
 /// A first certificate needs one restart of the TLS services; offer it
 /// (or print the command when there is nobody to ask).
 fn restart_for_tls() -> Result<()> {
     use std::io::{IsTerminal, Write};
-    let command = "rmail_ctl service restart";
+    let command = "sudo rmail_ctl service restart";
     if !std::io::stdin().is_terminal() {
         println!("Restart the services once to enable TLS: {command}");
         return Ok(());
@@ -2070,14 +2233,113 @@ fn restart_for_tls() -> Result<()> {
 
 fn run_service_action(action: &str, opts: ServiceCommandOptions) -> Result<()> {
     let units = selected_units(&opts, action == "stop")?;
-    for unit in units {
+    for unit in &units {
         run_systemctl(action, unit, opts.dry_run)?;
+    }
+    if action == "stop" || opts.dry_run {
+        return Ok(());
+    }
+    confirm_running(&units)
+}
+
+/// Whether `units`, started just now, still run. systemd reports success as
+/// soon as the process exists, before it has read its settings or bound a
+/// port.
+fn confirm_running(units: &[&str]) -> Result<()> {
+    if units.is_empty() {
+        return Ok(());
+    }
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    let stopped = not_running(units, |unit| {
+        Command::new("systemctl")
+            .args(["is-active", "--quiet", unit])
+            .status()
+            .is_ok_and(|status| status.success())
+    });
+    match stopped {
+        None => Ok(()),
+        Some(message) => anyhow::bail!(message),
+    }
+}
+
+/// What to tell about those of `units` that are not `active`.
+fn not_running(units: &[&str], active: impl Fn(&str) -> bool) -> Option<String> {
+    let stopped: Vec<&str> = units.iter().copied().filter(|unit| !active(unit)).collect();
+    if stopped.is_empty() {
+        return None;
+    }
+    let journal: Vec<String> = stopped.iter().map(|unit| format!("-u {unit}")).collect();
+    Some(format!(
+        "started, but not running: {}. To see why: sudo journalctl -n 30 {}",
+        stopped.join(", "),
+        journal.join(" ")
+    ))
+}
+
+fn allow_data_paths(allow: &[PathBuf]) -> Result<()> {
+    // The services' configuration, which is not always this process's.
+    let environment = std::fs::read_to_string("/etc/default/rmail").unwrap_or_default();
+    let config = unit_paths::environment_value(&environment, "RMAIL_CONFIG")
+        .unwrap_or_else(|| rmail_common::config::INSTALLED_CONFIG.to_string());
+    let paths = StoragePaths::read(&config)?;
+    let mut mail_roots = vec![PathBuf::from(&paths.mail_root)];
+    // rmail_outbound takes it from there.
+    mail_roots
+        .extend(unit_paths::environment_value(&environment, "RMAIL_MAIL_ROOT").map(PathBuf::from));
+    let db_path = Path::new(&paths.db_path);
+    // The settings are in the database, which root must not open: SQLite
+    // would leave files there. A process that becomes its owner does.
+    let mut certificates = Vec::new();
+    if db_path.exists() {
+        let output = Command::new(std::env::current_exe()?)
+            .args(["service", "paths", "--certificates"])
+            .env("RMAIL_CONFIG", &config)
+            .output()
+            .context("reading the certificate settings")?;
+        if output.status.success() {
+            let list = String::from_utf8_lossy(&output.stdout);
+            certificates.extend(list.split_terminator('\0').map(PathBuf::from));
+        } else {
+            eprint!(
+                "Certificate directories were not checked. {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+    let (uid, gid) = privileges::service_ids()?.context("there is no rmail user")?;
+    let mut backups = vec![PathBuf::from("/var/backups/rmail")];
+    backups.extend(
+        unit_paths::environment_value(&environment, "RMAIL_BACKUP_DIR")
+            .map(PathBuf::from)
+            .map(|dir| dir.canonicalize().unwrap_or(dir)),
+    );
+    let rules = unit_paths::Rules {
+        uid,
+        gid,
+        config: Path::new(&config).canonicalize()?,
+        backups,
+        owner: unit_paths::owner,
+    };
+    let outcome = unit_paths::apply(
+        Path::new("/etc/systemd/system"),
+        RMAIL_SYSTEMD_UNITS,
+        &unit_paths::Data::of(&mail_roots, db_path),
+        &certificates,
+        allow,
+        &rules,
+    )?;
+    if outcome.changed {
+        let _ = Command::new("systemctl").arg("daemon-reload").status();
+        println!("Restart the services to apply this: sudo rmail_ctl service restart");
+    } else if outcome.closed.is_empty() {
+        println!("The services can write where the data is; nothing to change");
     }
     Ok(())
 }
 
 fn reload_services(opts: ServiceCommandOptions) -> Result<()> {
     let units = selected_units(&opts, false)?;
+    let mut restarted = Vec::new();
     for unit in units {
         if opts.dry_run {
             println!("systemctl reload {unit}");
@@ -2090,10 +2352,11 @@ fn reload_services(opts: ServiceCommandOptions) -> Result<()> {
             Ok(_) | Err(_) => {
                 eprintln!("reload unsupported or failed for {unit}; restarting");
                 run_systemctl("restart", unit, false)?;
+                restarted.push(unit);
             }
         }
     }
-    Ok(())
+    confirm_running(&restarted)
 }
 
 fn run_systemctl(action: &str, unit: &str, dry_run: bool) -> Result<()> {
@@ -2471,5 +2734,135 @@ mod two_factor_tests {
             domain: "example.test".into(),
         });
         assert_eq!(run(TwoFactorAction::Domains), "");
+    }
+}
+
+#[cfg(test)]
+mod message_tests {
+    use super::*;
+
+    #[test]
+    fn services_that_stopped_again_are_named_with_where_to_look() {
+        let units = ["rmail_smtpd.service", "rmail_web.service"];
+        assert_eq!(not_running(&units, |_| true), None);
+        assert_eq!(
+            not_running(&units, |unit| unit != "rmail_web.service").unwrap(),
+            "started, but not running: rmail_web.service. \
+             To see why: sudo journalctl -n 30 -u rmail_web.service"
+        );
+    }
+
+    #[test]
+    fn only_an_unreachable_backup_file_is_blamed_on_its_place() {
+        use std::os::unix::fs::PermissionsExt;
+        if privileges::is_root() {
+            return; // root can reach anything
+        }
+        let td = tempfile::tempdir().unwrap();
+        let closed = td.path().join("root");
+        std::fs::create_dir(&closed).unwrap();
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let about_the_file = |path: &Path| denied_hint(Some(path)).contains("/var/backups/rmail");
+        assert!(about_the_file(&closed.join("x.tar.zst")));
+        assert!(!about_the_file(&td.path().join("new/x.tar.zst")));
+        assert!(!denied_hint(None).contains("/var/backups/rmail"));
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+/// The files under `packaging/` and `config/` have to agree with each other
+/// and with this program; nothing else checks them before an installation.
+#[cfg(test)]
+mod packaging_tests {
+    use super::RMAIL_SYSTEMD_UNITS;
+    use std::path::PathBuf;
+
+    fn root() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+    }
+
+    fn read(path: &str) -> String {
+        let path = root().join(path);
+        std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+    }
+
+    fn unit(name: &str) -> String {
+        read(&format!("packaging/systemd/{name}"))
+    }
+
+    fn has(unit: &str, line: &str) -> bool {
+        unit.lines().any(|candidate| candidate == line)
+    }
+
+    #[test]
+    fn every_unit_file_is_packaged() {
+        let build = read("packaging/debian/build-deb.sh");
+        for entry in std::fs::read_dir(root().join("packaging/systemd")).unwrap() {
+            let name = entry.unwrap().file_name().into_string().unwrap();
+            assert!(
+                build.contains(&format!("packaging/systemd/{name}\"")),
+                "{name} is not in the package"
+            );
+        }
+        for name in RMAIL_SYSTEMD_UNITS {
+            assert!(build.contains(name), "{name} is not enabled");
+        }
+    }
+
+    /// systemd deletes a `RuntimeDirectory` when its service stops. Shared by
+    /// all of them, it goes while the next one is being set up, which fails.
+    #[test]
+    fn the_units_share_no_directory_that_systemd_deletes() {
+        for unit in RMAIL_SYSTEMD_UNITS {
+            assert!(!self::unit(unit).contains("RuntimeDirectory="), "{unit}");
+        }
+    }
+
+    #[test]
+    fn only_the_listening_services_may_bind_low_ports() {
+        let bind = "AmbientCapabilities=CAP_NET_BIND_SERVICE";
+        for name in RMAIL_SYSTEMD_UNITS {
+            let text = unit(name);
+            let listens = !matches!(*name, "rmail_outbound.service" | "rmail_classifier.service");
+            assert_eq!(has(&text, bind), listens, "{name}");
+            // An ambient capability outside the bounding set is dropped.
+            let bounds = if listens {
+                "CapabilityBoundingSet=CAP_NET_BIND_SERVICE"
+            } else {
+                "CapabilityBoundingSet="
+            };
+            assert!(has(&text, bounds), "{name} needs {bounds}");
+        }
+    }
+
+    #[test]
+    fn the_units_can_write_where_the_configuration_puts_the_data() {
+        let paths = rmail_common::config::StoragePaths::read(
+            root().join("config/example.toml").to_str().unwrap(),
+        )
+        .unwrap();
+        for name in RMAIL_SYSTEMD_UNITS {
+            let text = unit(name);
+            let writable = text
+                .lines()
+                .find_map(|line| line.strip_prefix("ReadWritePaths="))
+                .unwrap_or_else(|| panic!("{name} may write nowhere"));
+            for path in [&paths.mail_root, &paths.db_path] {
+                assert!(
+                    writable.split(' ').any(|allowed| path.starts_with(allowed)),
+                    "{name} cannot write {path}"
+                );
+            }
+            assert!(
+                has(&text, "Environment=RMAIL_CONFIG=/etc/rmail/config.toml"),
+                "{name}"
+            );
+        }
+        let request = format!("{}/restart-request", paths.mail_root);
+        assert!(unit("rmail_restart.path").contains(&format!("PathExists={request}")));
+        assert!(unit("rmail_restart.service").contains(&format!("--file {request}")));
+        let environment = format!("RMAIL_MAIL_ROOT={}", paths.mail_root);
+        assert!(has(&unit("rmail.env"), &environment));
+        assert!(unit("rmail_outbound.service").contains(&environment));
     }
 }

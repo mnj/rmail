@@ -1,0 +1,328 @@
+//! Running the command-line tools as root.
+//!
+//! The daemons run as an unprivileged user that owns the mail root and the
+//! database. A tool run by root would leave files there which that user cannot
+//! open (a new database, a mailbox directory), so it takes on the owner's
+//! identity before it touches any of them.
+
+use std::ffi::{CStr, CString};
+use std::io;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+
+/// The account the package and the documented source install create.
+const SERVICE_USER: &str = "rmail";
+
+/// Whether this process runs as root.
+pub fn is_root() -> bool {
+    // SAFETY: geteuid has no preconditions.
+    unsafe { libc::geteuid() == 0 }
+}
+
+/// When running as root, become the user that owns the mail root and the
+/// database, for good and with that user's groups. Returns whether it did.
+///
+/// Root stays root when the data is root's on a machine without an `rmail`
+/// user (a container that runs everything as root). Other users stay who they
+/// are; one who cannot reach the data is told to use sudo. When it is not
+/// clear whom the data belongs to this fails, having changed nothing.
+///
+/// Call it before starting threads: it also changes the environment.
+pub fn become_data_owner(mail_root: Option<&Path>, db_path: Option<&Path>) -> Result<bool> {
+    if !is_root() {
+        for path in [mail_root, db_path].into_iter().flatten() {
+            if let Err(error) = path.try_exists()
+                && error.kind() == io::ErrorKind::PermissionDenied
+            {
+                bail!("no access to {}: run this with sudo", path.display());
+            }
+        }
+        return Ok(false);
+    }
+    let mut data = Vec::new();
+    if let Some(mail_root) = mail_root {
+        data.push(existing(mail_root)?);
+    }
+    if let Some(db_path) = db_path {
+        let db_path = existing(db_path)?;
+        // SQLite creates files beside the database.
+        if let Some(parent) = db_path.parent().filter(|_| db_path.is_file()) {
+            data.push(parent.to_path_buf());
+        }
+        data.push(db_path);
+    }
+    let owned = data
+        .into_iter()
+        .map(|path| owner_of(&path).map(|uid| (path, uid)))
+        .collect::<Result<Vec<_>>>()?;
+    let service = Account::by_name(SERVICE_USER)?.map(|account| account.uid);
+    let uid = common_owner(&owned, service)?;
+    if uid == 0 {
+        return Ok(false);
+    }
+    Account::by_uid(uid)?
+        .with_context(|| {
+            format!("the server's data belongs to user id {uid}, which has no account")
+        })?
+        .assume()
+        .with_context(|| format!("switching from root to user id {uid}, the owner of the data"))?;
+    Ok(true)
+}
+
+/// Whether this process can read `path`, or create it when it is not there.
+pub fn can_read_or_create(path: &Path) -> bool {
+    let writable = |dir: &Path| {
+        use std::os::unix::ffi::OsStrExt;
+        CString::new(dir.as_os_str().as_bytes())
+            // SAFETY: the path is a valid C string for the whole call.
+            .is_ok_and(|dir| unsafe { libc::access(dir.as_ptr(), libc::W_OK | libc::X_OK) == 0 })
+    };
+    match path.try_exists() {
+        Ok(true) if path.is_dir() => writable(path),
+        Ok(true) => std::fs::File::open(path).is_ok(),
+        Ok(false) => existing(path).is_ok_and(|dir| writable(&dir)),
+        Err(_) => false,
+    }
+}
+
+/// `path`, or the nearest directory above it that exists.
+fn existing(path: &Path) -> Result<PathBuf> {
+    let path =
+        std::path::absolute(path).with_context(|| format!("resolving {}", path.display()))?;
+    for candidate in path.ancestors() {
+        if candidate
+            .try_exists()
+            .with_context(|| format!("reading {}", candidate.display()))?
+        {
+            return Ok(candidate.to_path_buf());
+        }
+    }
+    bail!("{} is not on this machine", path.display())
+}
+
+/// The user id `path` belongs to. A symbolic link on the way must belong to
+/// root or to that same user: otherwise whoever may change the link would be
+/// choosing the user root turns into.
+fn owner_of(path: &Path) -> Result<u32> {
+    let read = |error: io::Error| anyhow::anyhow!("reading {}: {error}", path.display());
+    let uid = std::fs::metadata(path).map_err(read)?.uid();
+    for part in path.ancestors() {
+        let link = std::fs::symlink_metadata(part).map_err(read)?;
+        if link.is_symlink() && link.uid() != 0 && link.uid() != uid {
+            bail!(
+                "{} is a link made by user id {} to data of user id {uid}; refusing to follow it as root",
+                part.display(),
+                link.uid()
+            );
+        }
+    }
+    Ok(uid)
+}
+
+/// The one user id that owns everything in `owned`. `service` is the service
+/// user's id, on a machine that has that account.
+fn common_owner(owned: &[(PathBuf, u32)], service: Option<u32>) -> Result<u32> {
+    let fix = format!(
+        "give the data to the user the services run as: chown -R {SERVICE_USER}:{SERVICE_USER} <directory>"
+    );
+    let Some((first, uid)) = owned.first() else {
+        bail!("no data directory to take the owner of");
+    };
+    if let Some((path, other)) = owned.iter().find(|(_, other)| other != uid) {
+        bail!(
+            "{} belongs to user id {uid} but {} to user id {other}; {fix}",
+            first.display(),
+            path.display()
+        );
+    }
+    if *uid == 0 && service.is_some() {
+        bail!(
+            "{} belongs to root, so the services could not use what this command writes; \
+             create the data directories and {fix}",
+            first.display()
+        );
+    }
+    Ok(*uid)
+}
+
+/// The user and group id of the user the services run as, where there is one.
+pub fn service_ids() -> Result<Option<(u32, u32)>> {
+    Ok(Account::by_name(SERVICE_USER)?.map(|account| (account.uid, account.gid)))
+}
+
+struct Account {
+    uid: libc::uid_t,
+    gid: libc::gid_t,
+    name: CString,
+    home: CString,
+}
+
+impl Account {
+    fn by_name(name: &str) -> Result<Option<Self>> {
+        let name = CString::new(name)?;
+        // SAFETY: the name is a valid C string that outlives the call, and
+        // the result is read before another passwd lookup.
+        unsafe { Self::from_passwd(|| libc::getpwnam(name.as_ptr())) }
+    }
+
+    fn by_uid(uid: u32) -> Result<Option<Self>> {
+        // SAFETY: getpwuid has no preconditions; the result is read before
+        // another passwd lookup.
+        unsafe { Self::from_passwd(|| libc::getpwuid(uid)) }
+    }
+
+    /// # Safety
+    /// `lookup` returns null or a valid passwd entry.
+    unsafe fn from_passwd(lookup: impl FnOnce() -> *mut libc::passwd) -> Result<Option<Self>> {
+        // SAFETY: errno is this thread's own. A null entry with errno unset
+        // means there is no such account.
+        unsafe {
+            *libc::__errno_location() = 0;
+            let entry = lookup();
+            if entry.is_null() {
+                let error = io::Error::last_os_error();
+                return match error.raw_os_error() {
+                    Some(0 | libc::ENOENT | libc::ESRCH) => Ok(None),
+                    _ => Err(error).context("looking up the service account"),
+                };
+            }
+            Ok(Some(Self {
+                uid: (*entry).pw_uid,
+                gid: (*entry).pw_gid,
+                name: CStr::from_ptr((*entry).pw_name).to_owned(),
+                home: CStr::from_ptr((*entry).pw_dir).to_owned(),
+            }))
+        }
+    }
+
+    /// Become this account irrevocably. The caller exits when this fails, so
+    /// a half-made switch is never used.
+    fn assume(&self) -> Result<()> {
+        let check = |result: libc::c_int, what: &'static str| {
+            if result == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error()).context(what)
+            }
+        };
+        // SAFETY: plain system calls with valid arguments. Groups go first,
+        // while there is still the privilege to set them.
+        unsafe {
+            check(
+                libc::initgroups(self.name.as_ptr(), self.gid as _),
+                "setting the groups",
+            )?;
+            check(
+                libc::setresgid(self.gid, self.gid, self.gid),
+                "setting the group",
+            )?;
+            check(
+                libc::setresuid(self.uid, self.uid, self.uid),
+                "setting the user",
+            )?;
+            if libc::geteuid() != self.uid || libc::getegid() != self.gid || libc::setuid(0) == 0 {
+                bail!("the switch did not take effect");
+            }
+            // As the services' units set it: mail is nobody else's to read.
+            libc::umask(0o077);
+        }
+        // Child processes (sftp for off-site backups) must not look in root's
+        // home directory.
+        for (key, value) in [
+            ("HOME", &self.home),
+            ("USER", &self.name),
+            ("LOGNAME", &self.name),
+        ] {
+            use std::os::unix::ffi::OsStrExt;
+            // SAFETY: the caller has started no other threads.
+            unsafe { std::env::set_var(key, std::ffi::OsStr::from_bytes(value.to_bytes())) };
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn owned(entries: &[(&str, u32)]) -> Vec<(PathBuf, u32)> {
+        entries
+            .iter()
+            .map(|(path, uid)| (PathBuf::from(path), *uid))
+            .collect()
+    }
+
+    #[test]
+    fn the_owner_is_the_one_all_the_data_belongs_to() {
+        let data = owned(&[("/opt/rmail/mail", 990), ("/opt/rmail/config", 990)]);
+        assert_eq!(common_owner(&data, Some(990)).unwrap(), 990);
+        // Another service user is fine as long as the data agrees.
+        assert_eq!(common_owner(&data, Some(5)).unwrap(), 990);
+    }
+
+    #[test]
+    fn a_database_root_created_is_refused_with_the_way_to_fix_it() {
+        let data = owned(&[
+            ("/opt/rmail/mail", 990),
+            ("/opt/rmail/config", 990),
+            ("/opt/rmail/config/rmail.db", 0),
+        ]);
+        let error = common_owner(&data, Some(990)).unwrap_err().to_string();
+        assert!(
+            error.contains("/opt/rmail/config/rmail.db to user id 0"),
+            "{error}"
+        );
+        assert!(error.contains("chown -R rmail:rmail"), "{error}");
+    }
+
+    #[test]
+    fn data_owned_by_root_is_refused_only_where_there_is_a_service_user() {
+        let data = owned(&[("/opt/rmail/mail", 0)]);
+        assert!(common_owner(&data, Some(990)).is_err());
+        assert_eq!(common_owner(&data, None).unwrap(), 0);
+        assert!(common_owner(&[], None).is_err());
+    }
+
+    #[test]
+    fn a_user_without_access_to_the_data_is_told_to_use_sudo() {
+        use std::os::unix::fs::PermissionsExt;
+        if is_root() {
+            return; // root can look anywhere
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config");
+        std::fs::create_dir(&config).unwrap();
+        let db = config.join("rmail.db");
+        assert!(!become_data_owner(Some(dir.path()), Some(&db)).unwrap());
+        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let refused = become_data_owner(Some(dir.path()), Some(&db));
+        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(refused.unwrap_err().to_string().contains("with sudo"));
+    }
+
+    #[test]
+    fn missing_paths_go_by_the_directory_they_would_be_created_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::path::absolute(dir.path()).unwrap();
+        assert_eq!(existing(&root.join("a/b")).unwrap(), root);
+        assert_eq!(existing(&root).unwrap(), root);
+    }
+
+    #[test]
+    fn links_are_followed_only_when_their_owner_could_have_changed_the_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let me = std::fs::metadata(dir.path()).unwrap().uid();
+        let target = dir.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert_eq!(owner_of(&link).unwrap(), me);
+        if me != 0 {
+            let to_root = dir.path().join("to-root");
+            std::os::unix::fs::symlink("/", &to_root).unwrap();
+            assert!(owner_of(&to_root).is_err());
+        }
+    }
+}

@@ -1,96 +1,556 @@
 # Deployment Guide
 
-This document covers:
-
-- installing `rmail_*` daemons as systemd services on Ubuntu 24.04 or newer
-- building a `.deb` package from this repository, even if your development host is not Debian-based
+[Set up a server](#set-up-a-server) goes from an empty machine to one that sends and receives
+mail, in order. What follows it is reference: how the services run, other ways to install, and
+each feature in turn.
 
 ## Overview
 
 The daemons are:
 
-- `rmail_smtpd`: inbound SMTP
-- `rmail_imapd`: IMAP
-- `rmail_web`: admin/status web UI
-- `rmail_webmail`: user-facing mailbox webmail UI
+- `rmail_smtpd`: inbound SMTP, authenticated submission and LMTP
+- `rmail_imapd`: IMAP, POP3 and ManageSieve
+- `rmail_web`: admin console
+- `rmail_webmail`: webmail, and the HTTP services for apps (JMAP, CalDAV, CardDAV, ActiveSync, WebDAV)
 - `rmail_outbound`: outbound queue worker
 - `rmail_classifier`: optional folder suggestions from local or hosted models (see [Mail organization](#mail-organization))
 
 Administrative tools:
 
-- `rmail_ctl`: mailbox/password/cert/service management CLI
-- `rmail_queuectl`: queue and alias management CLI
+- `rmail_ctl`: mailboxes, settings, certificates, backups and services
+- `rmail_queuectl`: queue and alias management
 
-The runtime model is:
+Where things are:
 
-- `/etc/rmail/config.toml` names `mail_root` and `db_path`; every other setting lives in that
-  database and is edited in the admin console or with `rmail_ctl settings`
-- service environment lives in `/etc/default/rmail`
-- mail and queue state live under `/var/lib/rmail`
-- logs can be read from `journalctl`; the units also allow `/var/log/rmail` if you later add file logging
+| Path | Holds |
+| --- | --- |
+| `/etc/rmail/config.toml` | `mail_root` and `db_path`, nothing else |
+| `/opt/rmail/config/rmail.db` | the database: mailboxes, every other setting, DKIM keys |
+| `/opt/rmail/mail` | the mail root: mail, queues, managed certificates (`tls/`), logs (`logs/`) |
+| `/var/backups/rmail` | nightly backups, once turned on |
+| `/etc/default/rmail` | environment variables for the services |
+| `/usr/share/rmail` | the console's and webmail's browser files |
 
-## Manual Install On Ubuntu 24.04+
+Settings are edited in the admin console or with `rmail_ctl settings`. The services run as the
+`rmail` user, which owns everything under `/opt/rmail`.
 
-### 1. Build the binaries
+## Set up a server
 
-From the repository root:
+The examples set up `mail.example.com` for the domain `example.com`. Everything done here with
+`rmail_ctl` can also be done in the console once it is open (step 3).
+
+### 1. Before you start
+
+- A server running Ubuntu 24.04, Debian 12 or newer with a fixed public IP address. (For other
+  distributions, see [Installing from source](#installing-from-source).)
+- A DNS name for it: an `A` record (and `AAAA` if it has IPv6) for `mail.example.com` pointing at
+  the server. The certificate in step 6 needs it, so create it now.
+- Outbound port 25. Many cloud and home providers block it until you ask; without it the server
+  receives mail but must send through a [smarthost](#delivery-routes-and-smarthost).
+- No other mail server on the machine: `sudo ss -ltnp 'sport = :25'` should list nothing. Ubuntu's
+  `postfix` or Debian's `exim4` must be removed or stopped first.
+
+### 2. Install the package
 
 ```bash
-cargo build --release
+curl -LO https://github.com/mnj/rmail/releases/download/latest/rmail_latest_amd64.deb
+sudo apt install ./rmail_latest_amd64.deb
 ```
 
-### 2. Create the service user and directories
+Use `arm64` in place of `amd64` on ARM. The package creates the `rmail` user and the directories
+above, and enables the six services without starting them.
+
+### 3. Start the services and open the console
+
+Choose the admin console's password first, so that nobody else can:
 
 ```bash
-sudo addgroup --system rmail
-sudo adduser --system --ingroup rmail --home /var/lib/rmail --no-create-home --disabled-login rmail
-sudo install -d -o rmail -g rmail /var/lib/rmail /var/log/rmail /etc/rmail
+sudo rmail_ctl admin-password          # asks for the password; the user name is "admin"
+sudo rmail_ctl service start
+sudo rmail_ctl service status
 ```
 
-### 3. Install binaries
+The console listens on the server's loopback address only. Open an SSH tunnel to it from your own
+computer:
 
 ```bash
-sudo install -m 0755 target/release/rmail_smtpd /usr/bin/rmail_smtpd
-sudo install -m 0755 target/release/rmail_imapd /usr/bin/rmail_imapd
-sudo install -m 0755 target/release/rmail_web /usr/bin/rmail_web
-sudo install -m 0755 target/release/rmail_webmail /usr/bin/rmail_webmail
-sudo install -m 0755 target/release/rmail_outbound /usr/bin/rmail_outbound
-sudo install -m 0755 target/release/rmail_classifier /usr/bin/rmail_classifier
-sudo install -m 0755 target/release/rmail_ctl /usr/bin/rmail_ctl
-sudo install -m 0755 target/release/rmail_queuectl /usr/bin/rmail_queuectl
+ssh -L 8080:127.0.0.1:8080 you@mail.example.com
 ```
 
-### 4. Install config and environment files
+and browse to `https://localhost:8080` (with `https://`; it does not answer plain HTTP). The
+certificate is self-signed until step 6, so the browser warns once. The **Setup checklist** on the
+overview tracks the rest of this guide, looking up your DNS records and checking port 25 and the
+blocklists itself.
+
+Keep the console on loopback. If you must expose it, put it on an address only you can reach with
+`global.listeners.admin`.
+
+### 4. Name the server and open its ports
 
 ```bash
+sudo rmail_ctl settings set global.hostname mail.example.com
+sudo rmail_ctl settings set global.listeners.http '["0.0.0.0:80", "[::]:80"]'
+sudo rmail_ctl settings set global.listeners.smtp '["0.0.0.0:25", "[::]:25"]'
+sudo rmail_ctl settings set global.listeners.submission '["0.0.0.0:587", "[::]:587"]'
+sudo rmail_ctl settings set global.listeners.smtps '["0.0.0.0:465", "[::]:465"]'
+sudo rmail_ctl settings set global.listeners.imaps '["0.0.0.0:993", "[::]:993"]'
+sudo rmail_ctl settings set global.listeners.imap '["127.0.0.1:143"]'
+sudo rmail_ctl settings set global.listeners.webmail '["0.0.0.0:443", "[::]:443"]'
+sudo rmail_ctl service restart
+```
+
+`0.0.0.0` is every IPv4 address and `[::]` every IPv6 one; each needs its own entry. (Turning off
+**IPv6-only wildcards** makes `[::]` cover both, and then the `0.0.0.0` entries must go.) On a
+machine without IPv6, leave out the `[::]` entries. Webmail sends its users' mail through the
+submission service on the same machine, so keep a submission listener on `0.0.0.0`, `[::]` or
+loopback. Port 143 (IMAP with STARTTLS) is not needed by current mail apps, which use 993. Ports 465
+and 993 open once there is a certificate (step 6). The packaged units may bind these low ports
+without running as root.
+
+If a service does not come up, `journalctl -u rmail_smtpd` (or the unit in question) says why.
+
+### 5. Open the firewall
+
+| Port | For | From |
+| --- | --- | --- |
+| 25 | mail from other servers | everywhere |
+| 80 | certificate checks, and the redirect to HTTPS | everywhere |
+| 443 | webmail, calendars, contacts, phones | everywhere |
+| 465, 587 | mail apps sending | your users |
+| 993 | mail apps reading | your users |
+
+With `ufw`:
+
+```bash
+sudo ufw allow OpenSSH
+sudo ufw allow 25,80,443,465,587,993/tcp
+sudo ufw enable
+```
+
+Open the same ports in the provider's own firewall if it has one. Leave 8080 (the console) closed.
+
+### 6. Get a certificate
+
+```bash
+sudo rmail_ctl settings set acme.enabled true
+sudo rmail_ctl settings set acme.email you@example.com
+sudo rmail_ctl acme issue --test       # a rehearsal; installs nothing
+sudo rmail_ctl acme issue
+```
+
+The second run installs a Let's Encrypt certificate and offers to restart the services, which they
+need once to start using it. Renewals are automatic and need no restart. When port 80 cannot be
+reached, use DNS validation; see
+[Automatic certificates](#automatic-certificates-acme--lets-encrypt).
+
+### 7. Add mailboxes
+
+Every domain needs a `postmaster` address (RFC 5321), and DMARC reports go there too. Create your
+own mailbox on the console's **Mailboxes** page, then make `postmaster` an alias of it on the
+**Routing** page. From the command line:
+
+```bash
+sudo rmail_ctl add-mailbox alice@example.com      # asks for the password
+sudo rmail_queuectl alias add postmaster@example.com alice@example.com
+sudo rmail_queuectl alias add abuse@example.com alice@example.com
+```
+
+### 8. Publish the DNS records
+
+Create a DKIM key, or add one on **Domains & DNS**:
+
+```bash
+sudo rmail_ctl dkim add example.com mail1
+```
+
+**Domains & DNS** then lists every record to publish for the domain, with the exact values, and
+checks what is published. These are the ones that matter:
+
+| Name | Type | Value | Why |
+| --- | --- | --- | --- |
+| `example.com` | `MX` | `10 mail.example.com.` | where to deliver the domain's mail |
+| `example.com` | `TXT` | `v=spf1 mx -all` | which servers may send for it |
+| `mail1._domainkey.example.com` | `TXT` | as printed by `dkim add` | checks the signatures |
+| `_dmarc.example.com` | `TXT` | `v=DMARC1; p=none; rua=mailto:postmaster@example.com` | what to do with forgeries |
+| the server's IP address | `PTR` | `mail.example.com.` | large providers refuse mail without it |
+
+The `PTR` record (reverse DNS) is set where you rent the server, not in your own zone. Give an IPv6
+address one too, or large providers will refuse mail sent over IPv6. Start DMARC at `p=none`; the
+console suggests tightening it once reports show your mail passing.
+
+### 9. Filter spam
+
+These need nothing installed:
+
+```bash
+sudo rmail_ctl settings set global.enforce_dmarc true
+sudo rmail_ctl settings set security.submission_require_from_alignment true
+```
+
+The first acts on forged mail as the forged domain asks, the second stops one user writing as
+another. For scoring, install Rspamd, and ClamAV for viruses if the server has 2 GB of memory to
+spare. rMail's defaults match where Ubuntu and Debian run them:
+
+```bash
+sudo apt install rspamd redis-server
+sudo rmail_ctl settings set security.rspamd_enabled true
+sudo rmail_ctl settings set security.rspamd_reject_actions '["reject"]'
+
+sudo apt install clamav-daemon
+sudo rmail_ctl settings set security.clamav_enabled true
+
+sudo rmail_ctl service restart --unit smtpd
+```
+
+Mail that Rspamd marks as spam goes to the recipient's Junk folder. While an enabled scanner is
+down, incoming mail is deferred rather than let through (`security.scanner_failure_action`); the
+console's **System** page shows whether each one answers.
+
+### 10. Turn on backups
+
+```bash
+sudo systemctl enable --now rmail_backup.timer
+sudo systemctl start rmail_backup.service      # make one now
+sudo ls -l /var/backups/rmail
+```
+
+These are on the same disk as the mail. Set up a copy elsewhere under **Backup upload** in the
+console's settings; see [Backup and restore](#backup-and-restore).
+
+### 11. Check that it works
+
+- Sign in at `https://mail.example.com` and write to an address at another provider, then answer
+  it from there.
+- The console's **Setup checklist** should have nothing required left. DNS changes can take until
+  the old record's TTL runs out to show.
+- **Domains & DNS → Test a message** checks the DKIM, SPF and DMARC of what you send.
+- `sudo rmail_ctl watch` shows SMTP connections as they happen, and `journalctl -u 'rmail_*' -p
+  warning` what has gone wrong.
+
+Mail apps sign in with the full address: IMAP `mail.example.com` port 993, SMTP
+`mail.example.com` port 465, both with SSL/TLS.
+
+## Running the command-line tools
+
+Run `rmail_ctl` and `rmail_queuectl` with `sudo`. They read `/etc/rmail/config.toml` (or the file
+in `RMAIL_CONFIG` or `--config`), then switch to the user that owns the mail root and the database,
+normally `rmail`, before touching either: a file root created there would be unreadable to the
+services. They refuse to continue, naming the path, when the mail root, the database and its
+directory do not all belong to one user, or belong to root although there is an `rmail` user.
+`sudo -u rmail rmail_ctl ...` works as well.
+
+Files named on the command line are therefore opened as `rmail` too. Write backups to
+`/var/backups/rmail` and restore them from there; root's home directory will not do. A DKIM key to
+import is the exception: root reads it first.
+
+`rmail_ctl service ...` stays root, to talk to systemd:
+
+```bash
+sudo rmail_ctl service status                              # also start, stop, restart, reload
+sudo rmail_ctl service restart --unit smtpd --unit imapd   # some of them
+```
+
+`start` and `restart` look again after a few seconds and fail, naming the service, when one has
+stopped again.
+
+## Logs
+
+Each service logs JSON lines, one per event, in two places:
+
+- the systemd journal: `journalctl -u rmail_smtpd -f`, or `journalctl -u 'rmail_*' -p warning` for
+  the problems of all of them. An error that keeps a service from starting is there too.
+- `<mail_root>/logs/<service>.log`, which the console's **Logs & metrics** page shows. A file is
+  rotated at 10 MiB and four older ones are kept (`smtpd.log.1` is the newest), so the logs of all
+  six services stay below 300 MiB. No logrotate configuration is needed.
+
+A service started without systemd writes its events only to the file.
+
+## Where the services may write
+
+The units run the services as `rmail` in a systemd sandbox. The whole file system is read-only to
+them except `/opt/rmail` (and private `/tmp`); home directories, devices and most system calls are
+closed off. `systemd-analyze security rmail_smtpd` lists it all.
+
+A **mail root or database elsewhere** must be made writable for the services, or they stop with
+`Read-only file system`. To move existing mail to `/srv/mail`, stop the services and take the files
+along with their owner:
+
+```bash
+sudo rmail_ctl service stop
+sudo mkdir -p /srv/mail
+sudo cp -a /opt/rmail/mail/. /srv/mail/      # copies the owner too; keep the original until all is well
+```
+
+Set the new `mail_root` in `/etc/rmail/config.toml` **and** as `RMAIL_MAIL_ROOT` in
+`/etc/default/rmail` (which `rmail_outbound` reads), then:
+
+```bash
+sudo rmail_ctl service paths      # lets the services write where the data now is
+sudo rmail_ctl service restart
+```
+
+`service paths` reads both files and writes a drop-in for each unit
+(`/etc/systemd/system/rmail_*.service.d/50-rmail-paths.conf`) that names the directories outside
+`/opt/rmail`. Only directories that belong to `rmail` are opened up, in a place that only root can
+change; when only a parent such as `/srv/rmail` is in such a place, the parent is opened up. System
+directories, the backups and what belongs to someone else are refused, and the command says why. A
+drop-in of your own with `ReadWritePaths=` allows one all the same.
+
+What a **symbolic link** leads to, or a certificate setting, is only printed: the services own the
+mail root and the settings, and a compromised one must not get into the rest of the system by
+planting a link there. If it is your doing, a domain moved to another disk, say, approve the
+directory by name:
+
+```bash
+sudo rmail_ctl service stop
+sudo mkdir -p /mnt/disk2/example.org
+sudo cp -a /opt/rmail/mail/example.org/. /mnt/disk2/example.org/
+sudo mv /opt/rmail/mail/example.org /opt/rmail/example.org.old      # delete it once all is well
+sudo ln -s /mnt/disk2/example.org /opt/rmail/mail/example.org
+sudo rmail_ctl service paths --allow /mnt/disk2/example.org
+sudo rmail_ctl service restart
+```
+
+Approvals are kept in the drop-ins (`# Allowed:`) for later runs; to take one back, delete that line
+and run `sudo rmail_ctl service paths` again. After an upgrade from a version without this, mail for
+a domain behind a link waits with the senders until you have approved it.
+
+`service paths` leaves other drop-ins alone, removes its own when they are
+no longer needed, and is run by the package at every installation and upgrade. For the console's
+restart button, also change `/opt/rmail/mail/restart-request` in `rmail_restart.path` and
+`rmail_restart.service` (`systemctl edit --full`). `/opt/rmail` itself must continue to exist.
+
+**Certificates** outside the mail root only need to be readable by `rmail`, and not under `/home`
+or `/root`. When rMail itself is to renew them there, give the directory to `rmail` (`chown`)
+and approve it for `rmail_web`: `sudo rmail_ctl service paths --allow <directory>`.
+
+**GPU models**: a classifier built with the `cuda` or `vulkan` feature needs the GPU's devices, so
+give `rmail_classifier.service` a drop-in with `PrivateDevices=false`. The packaged build uses the
+CPU only.
+
+The backup service may write anywhere `rmail` can outside `/usr`, `/boot`, `/etc` and home
+directories, so `RMAIL_BACKUP_DIR` needs no drop-in.
+
+The low ports (25, 80, 143, 443, 465, 993 and so on) need `CAP_NET_BIND_SERVICE`, which the units of
+the four services that listen are given; it is the only privilege they have. There are no `.socket`
+units: the daemons do not implement socket activation.
+
+## Behind a reverse proxy
+
+Webmail can serve port 443 itself, as set up above, and that is the better choice when nothing else
+needs the port. **Client addresses are not passed through a proxy yet**: rMail ignores
+`X-Forwarded-For`, so every web user appears to come from the proxy. Five failed sign-ins by anyone
+then lock out everybody for 30 minutes, and logs do not show who connected.
+
+If another web server owns port 443, leave webmail on loopback and forward to it. It speaks HTTPS
+there, with rMail's certificate or a self-signed one:
+
+```bash
+sudo rmail_ctl settings set global.listeners.webmail '["127.0.0.1:8081"]'
+sudo rmail_ctl settings set global.listeners.http '[]'
+sudo rmail_ctl service restart --unit webmail --unit web
+```
+
+nginx, using the certificate rMail gets (reload nginx after renewals, for example from a weekly
+timer):
+
+```nginx
+server {
+    listen 80;
+    listen [::]:80;
+    server_name mail.example.com;
+
+    # rMail's own certificate requests, answered by the console's listener.
+    location /.well-known/acme-challenge/ {
+        proxy_pass https://127.0.0.1:8080;
+        proxy_set_header Host $host;
+    }
+    location / {
+        return 301 https://$host$request_uri;
+    }
+}
+
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    server_name mail.example.com;
+    ssl_certificate     /opt/rmail/mail/tls/fullchain.pem;
+    ssl_certificate_key /opt/rmail/mail/tls/privkey.pem;
+
+    location / {
+        proxy_pass https://127.0.0.1:8081;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header Connection "";
+        # rMail has its own limits; phones hold push requests open for 30 minutes.
+        client_max_body_size 0;
+        proxy_request_buffering off;
+        proxy_buffering off;
+        proxy_read_timeout 35m;
+    }
+}
+```
+
+Those certificate files exist only once rMail has obtained them, so start with the first `server`
+block, run `rmail_ctl acme issue`, then add the second.
+
+Caddy gets a certificate of its own for the web side. SMTP and IMAP still need rMail's, and Caddy
+holds port 80, so set `acme.challenge` to `dns-01` for it:
+
+```caddyfile
+mail.example.com {
+    reverse_proxy https://127.0.0.1:8081 {
+        header_up Host {host}
+        flush_interval -1
+        transport http {
+            tls_insecure_skip_verify
+        }
+    }
+}
+```
+
+Skipping verification is acceptable only because the connection stays on the machine. Forward every
+path and method unchanged. Do not forward to the console (port 8080) other than the challenge path
+above, and never before it has a password: until then its first visitor chooses one.
+
+## Installing from source
+
+This produces the same layout as the package, on any distribution with systemd. You need a current
+stable Rust toolchain, [Bun](https://bun.sh) for the two browser frontends, and `cmake` with a C and
+C++ compiler for the classifier (`sudo apt install build-essential cmake` on Debian and Ubuntu).
+
+Build, from the repository root:
+
+```bash
+for app in webmail webui; do
+  (cd crates/$app/frontend && bun install --frozen-lockfile && bun run build)
+done
+cargo build --release --locked
+```
+
+Create the user and the directories:
+
+```bash
+sudo groupadd --system rmail
+sudo useradd --system --gid rmail --home-dir /opt/rmail --no-create-home --shell /usr/sbin/nologin rmail
+sudo install -d -m 0755 /etc/rmail /usr/share/rmail/admin /usr/share/rmail/webmail
+sudo install -d -m 0755 -o rmail -g rmail /opt/rmail /opt/rmail/mail
+sudo install -d -m 0700 -o rmail -g rmail /opt/rmail/config /var/backups/rmail
+```
+
+Install the programs, the frontends, the configuration and the units:
+
+```bash
+for program in smtpd imapd web webmail outbound classifier ctl queuectl; do
+  sudo install -m 0755 target/release/rmail_$program /usr/bin/
+done
+sudo cp -r crates/webui/frontend/dist/. /usr/share/rmail/admin/
+sudo cp -r crates/webmail/frontend/dist/. /usr/share/rmail/webmail/
 sudo install -m 0644 config/example.toml /etc/rmail/config.toml
-sudo install -m 0644 packaging/systemd/rmail.env /etc/default/rmail
+sudo install -D -m 0644 packaging/systemd/rmail.env /etc/default/rmail
+sudo install -m 0644 packaging/systemd/*.service packaging/systemd/*.path \
+  packaging/systemd/*.timer /etc/systemd/system/
+sudo systemctl daemon-reload
 ```
 
-Then:
-
-- check `mail_root` and `db_path` in `/etc/rmail/config.toml` (the only two keys it holds)
-- set `RMAIL_CONFIG=/etc/rmail/config.toml` and `RMAIL_MAIL_ROOT` (the same directory as
-  `mail_root`) in `/etc/default/rmail`
-- create the database with `rmail_ctl init-db`, then store the rest, for example:
+Enable the services, and the helper that lets the console restart them:
 
 ```bash
-rmail_ctl settings set global.hostname mail.example.com
-rmail_ctl settings set global.listeners.smtp '["[::]:25"]'
-rmail_ctl settings set global.listeners.submission '["[::]:587"]'
-rmail_ctl settings set global.listeners.imaps '["[::]:993"]'
-rmail_ctl settings set global.tls_cert /etc/rmail/tls/fullchain.pem
-rmail_ctl settings set global.tls_key /etc/rmail/tls/privkey.pem
-rmail_ctl settings list      # every setting with its default
+sudo systemctl enable rmail_smtpd rmail_imapd rmail_web rmail_webmail rmail_outbound rmail_classifier
+sudo systemctl enable --now rmail_restart.path
 ```
 
-  or open the admin console on its loopback address and use the **Settings** page.
+Then continue at [step 3](#3-start-the-services-and-open-the-console).
 
-Important:
+## Prebuilt releases
 
-- `rmail_outbound` reads `RMAIL_MAIL_ROOT` for spool placement and, when `RMAIL_CONFIG` is set,
-  reads the shared tracking-retention policy and the `outbound.*` settings from the configuration
-- `rmail_web` binds to `127.0.0.1` by default and refuses non-loopback addresses until admin
+Every merge to `main` runs CI and, when it passes, publishes packages for `amd64` and `arm64`
+(`.deb`, a plain `.tar.gz` of the same payload, and `SHA256SUMS`) to two GitHub releases:
+
+- `vX.Y.Z`: an immutable SemVer release, marked as the repository's latest release.
+- `latest`: a rolling release that always points at the newest build, with version-less asset
+  names such as `rmail_latest_amd64.deb`, so download URLs stay stable.
+
+The `.tar.gz` holds the package's files for other distributions: unpack it over `/` (check the list
+first with `tar tzf`), then create the user and directories and enable the services as in
+[Installing from source](#installing-from-source). `rmail_classifier` needs the C++ runtime and
+OpenMP (`libstdc++6` and `libgomp1` on Debian and Ubuntu, `libstdc++` and `libgomp` on Fedora and
+RHEL); without libgomp it exits with `libgomp.so.1: cannot open shared object file`. The `.deb`
+pulls these in itself.
+
+The version is the last `vX.Y.Z` tag plus a bump chosen from the merged PR:
+
+- label `release:major`, `release:minor` or `release:patch`, otherwise
+- the PR title: `feat!:` (or `BREAKING CHANGE`) is major, `feat:` is minor, anything else is patch.
+
+Label a PR `release:skip`, or put `[skip release]` in the merge commit message, to merge without
+releasing. To jump to a specific version, set it in the crates' `Cargo.toml` files with
+`scripts/set-rust-version.sh`; a version ahead of the last tag is released as-is. A release can
+also be started by hand from the Actions tab (Release workflow, "Run workflow").
+
+## Building the Debian package
+
+`packaging/debian/build-deb.sh` builds the frontends and the binaries and assembles the `.deb` and
+the `.tar.gz`, on any distribution. Besides the tools [a source build](#installing-from-source)
+needs, it takes `dpkg-deb` (`dpkg-dev` on Debian and Ubuntu, `dpkg` on Arch):
+
+```bash
+./packaging/debian/build-deb.sh 0.1.0 amd64
+```
+
+The result is `target/debian/rmail_0.1.0_amd64.deb`. A third argument packages a specific Cargo
+target, for example `x86_64-unknown-linux-gnu`.
+
+On installation the package creates the `rmail` user and its directories, enables the six services
+without starting them, and starts `rmail_restart.path`, which lets the console restart services.
+
+## Upgrading the package
+
+```bash
+sudo apt install ./rmail_latest_amd64.deb
+```
+
+If you changed `/etc/rmail/config.toml` or `/etc/default/rmail` and the new version ships a different
+one, `apt` stops and asks: press Enter to **keep your version**. To upgrade without being asked, use
+`sudo apt install -o Dpkg::Options::=--force-confold ./rmail_latest_amd64.deb`. Early versions
+stopped the services at the start of an upgrade; coming from one of those, answer promptly, because
+mail is down until the upgrade is through.
+
+The services keep running during
+the upgrade and are then restarted into the new version; one you disabled stays off, one you only
+stopped is started. The database is brought up to date as the services start.
+
+Each service is checked a few seconds after its restart; `apt` prints a warning naming those that are
+not running, with their last error. Look there first when something is wrong after an upgrade.
+
+**When the mail root or the database is outside `/opt/rmail`**, the sandbox of the newer units would
+stop the services from writing to it. The package sees to that by running `rmail_ctl service paths`
+(see [Where the services may write](#where-the-services-may-write)) and prints what it allowed. On an
+installation without the package, run it yourself after installing the new units and before
+restarting:
+
+```bash
+sudo systemctl daemon-reload
+sudo rmail_ctl service paths
+sudo rmail_ctl service restart
+```
+
+If `apt` says `Download is performed unsandboxed as root`, the file is somewhere its `_apt` user
+cannot read, such as `/root`. That is harmless; `/tmp` avoids it.
+
+## Removing the package
+
+`sudo apt remove rmail` stops and disables the services and leaves everything else; installing the
+package again enables the same ones. `sudo apt purge rmail` also deletes the files in `/etc/rmail` and
+`/etc/default/rmail` that came with the package. The mail and the database under `/opt/rmail` (or
+where you moved them), the backups in `/var/backups/rmail` and the `rmail` user who owns them are kept
+on purpose, even then; delete them yourself once you are sure.
+
+## Listeners, limits and sign-in
+
+- `rmail_outbound` takes the mail root from `RMAIL_MAIL_ROOT`, not from the configuration file, and
+  reads its settings from the database when `RMAIL_CONFIG` is set; `/etc/default/rmail` sets both
+- `rmail_web` binds to `127.0.0.1:8080` by default and refuses non-loopback addresses until admin
   credentials exist
 - port 25 listeners use MTA policy; port 587 and implicit-TLS port 465 use submission policy
 - submission requires TLS, authentication, and an envelope sender matching the authenticated mailbox
@@ -142,7 +602,7 @@ Mail-protocol resource limits are the `security.*` settings:
 - `admin_password_policy` — rules for the admin console password, applied when it is set or changed: `min_length` (default `10`), `max_length` (`128`), `require_lowercase`, `require_uppercase`, `require_digit`, `require_symbol` (all `false`) and `forbid_username` (`true`). Also editable in the console under Settings → Authentication.
 
 OAuth bearer authentication uses an RFC 7662 token-introspection authority configured under
-`[security.oauth]`. The endpoint must use HTTPS unless `allow_insecure_http = true` is explicitly
+the `security.oauth.*` settings. The endpoint must use HTTPS unless `allow_insecure_http = true` is explicitly
 set for a trusted development environment. Configure `client_id` and `client_secret` together,
 select the claim (`username`, `sub`, or `email`) that contains the local mailbox address, and use
 `required_scopes`, `issuer`, and `audience` to constrain accepted tokens. Client secrets and access
@@ -306,7 +766,7 @@ rMail a host name of its own if its results are to be kept. Over LMTP the header
 and no DMARC failure, because the peer is not the sender's server.
 
 Outbound messages are signed immediately before their atomic queue publication, with the keys
-stored in the database. Create them with `rmail_ctl dkim` (or the admin console's **DKIM** page),
+stored in the database. Create them with `rmail_ctl dkim` (or on the admin console's **Domains & DNS** page),
 which prints the TXT record to publish:
 
 ```bash
@@ -568,54 +1028,69 @@ and restore it; the restored database brings the console's settings back.
 
 Restoring:
 
-- Run restores as the services' user (`sudo -u rmail rmail_ctl backup restore …`): files a
-  restore writes belong to whoever runs it, and the services cannot read root's.
-- A whole server: stop the services, then `rmail_ctl backup restore <file>`. It refuses to write
-  over an existing database or mail root; `--force` moves them aside first
-  (`<path>.before-restore-<time>`) rather than deleting them. If the restore fails, for example
-  because the backup is damaged, they are moved back, and what was restored up to then is kept as
-  `<path>.failed-restore-<time>`. The configuration file in place is
-  kept (the backup's is written beside it as `<config>.from-backup`), and so are TLS files that
-  exist.
-- One account: `rmail_ctl backup restore <file>` restores it under its own address, or
+- Run by root, `rmail_ctl` works as the services' user (see
+  [Running the command-line tools](#running-the-command-line-tools)), so what it restores belongs to
+  them. The backup must be somewhere that user can read, such as `/var/backups/rmail`.
+- **A whole server**: `sudo rmail_ctl service stop`, then `sudo rmail_ctl backup restore <file>`. It
+  refuses to write over an existing database or mail root; `--force` moves them aside first rather
+  than deleting them, and is needed as soon as the services have been started once.
+- **One account**: `sudo rmail_ctl backup restore <file>` restores it under its own address, or
   `--as other@example.com` under another (the mailbox must exist to sign in). With `--force` the
-  account's current data is moved aside, beside the new one, and the command prints where
-  (`Maildir.before-restore-<time>`). The
-  services can keep running: the backup is unpacked into a directory of its own, written to disk and
-  then swapped with the account's in one step, so the account is complete at every moment, and a
-  restore that fails changes nothing. A command that is running at that moment may fail once. Mail
-  delivered after the backup was made is in the data that was moved aside. Mail apps see the restored
-  folders as they were in the backup and resynchronise.
+  account's current data is moved aside. The services can keep running: the new data is swapped with
+  the old in one step, so the account is complete at every moment. A command that is running just then
+  may fail once. Mail apps see the restored folders as they were in the backup and resynchronise.
+- Either way the backup is unpacked in full and written to disk before anything in place is touched,
+  so there has to be room for both. A restore that fails says why and leaves the data as it was; it
+  can simply be run again.
+- The configuration file in place is kept (the backup's is written beside it as
+  `<config>.from-backup`), and so are TLS files that exist. Where the services' user may not write, as
+  in `/etc/rmail`, both go next to the database instead and the command names them.
 
-A restore of one account that was killed, or cut short by a power failure, can leave directories
-beside `Maildir` in `<mail root>/<domain>/<user>/`:
+The command prints where the previous data is: `<database>.before-restore-<time>` and
+`.before-restore-<time>` inside the mail root for a server, `Maildir.before-restore-<time>` beside the
+new `Maildir` for an account. **Mail that arrived after the backup was made is only there.** Delete it
+once you are sure that you need nothing from it. (Backups of the server leave out the first two, but not
+those beside an account.)
 
-- `Maildir.restoring-…` is an unpacked part of the backup. Nothing uses it, and it can be deleted.
-- `Maildir.swapping` is either the account's previous data or the unpacked backup: the restore stopped
-  at the moment of the swap. The one of `Maildir` and `Maildir.swapping` that has mail newer than the
-  backup is the previous data (with no such mail, they hold the same messages, but flags and calendars
-  may differ). Do not delete it before you have checked.
-- `Maildir.before-restore-<time>` is the previous data. If there is a `Maildir.restoring-…` as well
-  and `Maildir` is missing or almost empty, the file system could not swap directories in one step
-  and the restore stopped between two renames; a service may have created an empty account since.
-  Run the restore again with `--force`: it moves that account aside too, with any mail that arrived
-  in it, and the previous data stays where it is. To go back to the previous data instead, stop the
-  services, rename `Maildir` to another name if it exists, and rename
-  `Maildir.before-restore-<time>` to `Maildir`.
+### After a restore that was killed
+
+A restore that was killed, or cut short by a power failure, can leave more. The names are the same
+beside the database, the configuration and the certificates, in the mail root (where they start with
+the dot) and beside an account's `Maildir`:
+
+- `….restoring-…` is an unpacked part of the backup. Nothing uses it, and it can be deleted.
+- `….before-restore-<time>` is previous data whose replacement is complete, as above.
+- `….swapping…` means that the restore stopped during the exchange. Delete nothing with such a name
+  before you have the data you want in its place:
+  - `….swapping-old…` is the previous data. For a server it can be a part of it, the rest being where
+    it always was.
+  - `….swapping-new-<time>` is what of the backup was not in its place yet.
+  - `Maildir.swapping` is either the account's previous data or the unpacked backup. The one of `Maildir`
+    and `Maildir.swapping` that has mail newer than the backup is the previous data (with no such
+    mail, they hold the same messages, but flags and calendars may differ).
+
+To go on, run the restore again with `--force`, for a server before you start its services. What is in
+place by then goes aside too, with any mail that a service put there in the meantime, and what has
+`swapping` in its name stays where it is. To go back to the previous data of an account instead, stop
+the services, rename `Maildir` to another name if it exists, and rename `Maildir.swapping-old` (or
+`Maildir.swapping`, if that is the previous data) to `Maildir`. For a server, finish the restore
+first. Then stop the services, move what is in the mail root to another directory, and move there what
+is in `.swapping-old-<time>`, and what that lacks from the new `.before-restore-<time>`; the database
+goes the same way.
 
 ## Creating, changing and deleting mailboxes
 
 Mailboxes are managed on the console's **Mailboxes** page or with `rmail_ctl`:
 
 ```bash
-rmail_ctl add-mailbox user@example.com --quota-mib 10240   # asks for the password
-rmail_ctl set-password user@example.com       # asks for the new password
-rmail_ctl set-quota user@example.com 20480    # 0 removes the quota
-rmail_ctl delete-mailbox user@example.com     # asks first; --yes in scripts
+sudo rmail_ctl add-mailbox user@example.com --quota-mib 10240   # asks for the password
+sudo rmail_ctl set-password user@example.com       # asks for the new password
+sudo rmail_ctl set-quota user@example.com 20480    # 0 removes the quota
+sudo rmail_ctl delete-mailbox user@example.com     # asks first; --yes in scripts
 ```
 
 Both ask for the password twice without showing it. In a script, pipe it in as one line:
-`pass show mail/user | rmail_ctl set-password user@example.com`. `--password` also works, but other
+`pass show mail/user | sudo rmail_ctl set-password user@example.com`. `--password` also works, but other
 users of the machine can see it in the process list while the command runs, and it ends up in the
 shell history. `add-mailbox --no-password` creates a mailbox that only receives mail until a
 password is set.
@@ -720,7 +1195,8 @@ set incompatible with the selected protocol versions, partial cert/key configura
 replacement certificates fail validation.
 
 Set `ocsp_response` to a DER-encoded OCSP response file to staple it on every TLS service. The file
-must be non-empty and no larger than 1 MiB. SMTP, IMAP, admin web, and webmail load the same
+must be non-empty and no larger than 1 MiB; keep it with the certificate rather than under `/run`,
+which is emptied at every boot. SMTP, IMAP, admin web, and webmail load the same
 certificate, private key, policy, and optional OCSP response.
 
 When `tls_cert` and `tls_key` are configured, SMTP, IMAP, admin web, and webmail share those
@@ -749,7 +1225,7 @@ it on the admin console's **Certificates** page, or with `rmail_ctl settings set
 - `acme.ca` is `letsencrypt` (default), `letsencrypt-staging`, `zerossl` (needs `acme.eab_kid` and
   `acme.eab_hmac_key`), or `custom` with `acme.directory_url` (for example step-ca).
 - `acme.challenge = "http-01"` needs the names to reach this server on port 80. Add
-  `global.listeners.http = ["[::]:80"]`: `rmail_web` then answers challenges there and redirects every
+  `0.0.0.0:80` and `[::]:80` to `global.listeners.http`: `rmail_web` then answers challenges there and redirects every
   other request to HTTPS (to `global.http_redirect_url` when set, otherwise the requested host). The
   packaged unit grants `rmail_web` `CAP_NET_BIND_SERVICE` for this. If another web server owns port 80,
   forward `/.well-known/acme-challenge/` to the admin listener instead, which answers the same paths.
@@ -774,8 +1250,8 @@ The services run sandboxed and can only write under their mail root, so certific
 `<mail_root>/tls` by default. If `global.tls_cert`/`global.tls_key` point somewhere rMail cannot write
 (for example a leftover certbot path under `/etc/letsencrypt`), issuing installs into `<mail_root>/tls`
 instead and points both settings there; the old certificate keeps serving until the services are
-restarted once. To keep a custom directory, add `ReadWritePaths=<dir>` to `rmail_web.service` with a
-drop-in and make the directory writable by the `rmail` user. The directory is checked before the CA is
+restarted once. To keep a custom directory, give it to the `rmail` user (`chown`) and run
+`sudo rmail_ctl service paths --allow <directory>`, which lets `rmail_web` write there. The directory is checked before the CA is
 asked for a certificate, so a failure never wastes an issuance.
 
 `rmail_web` checks hourly and renews when the CA's ACME Renewal Information (RFC 9773) window opens,
@@ -785,7 +1261,7 @@ keys, pending challenges and the last run's log live in the settings database, s
 page and `rmail_ctl acme status` show exactly what happened.
 
 - `rmail_ctl acme issue` requests a certificate now (`--test` issues from Let's Encrypt staging and
-  installs nothing). When run as root, installed files are handed to the owner of their directory.
+  installs nothing).
 - `rmail_ctl acme renew` renews only if due; `rmail_ctl acme status` shows the certificate and last run.
 
 Health probes are exposed by `rmail_web` without authentication so an orchestrator can use them:
@@ -807,8 +1283,8 @@ probe paths at the reverse proxy or firewall because readiness details are inten
 operators.
 
 The admin console uses dedicated browser routes for its main operating areas: `/` (overview),
-`/accounts`, `/routing`, `/delivery`, `/settings`, `/certificates`, `/observability`, and `/system`. These routes are
-served through the same single-page frontend, so a reverse proxy should pass unknown non-API paths to
+`/accounts`, `/routing`, `/domains`, `/delivery`, `/organization`, `/settings`, `/certificates`,
+`/observability`, and `/system`. These routes are served through the same single-page frontend, so a reverse proxy should pass unknown non-API paths to
 `rmail_web` rather than returning its own 404 page.
 
 ### The outbound queue
@@ -818,11 +1294,11 @@ failed ones and copies of sent ones. Every action applies to exactly the message
 these, never to messages being delivered:
 
 ```bash
-rmail_queuectl list --spool failed --domain example.org
-rmail_queuectl requeue --name 1712345678.12.ab.user_example.org     # one message, wherever it is
-rmail_queuectl requeue --spool failed --domain example.org          # asks, with the count
-rmail_queuectl delete --spool failed --sender news@example.com --yes
-rmail_queuectl delete --spool queue --pattern '1712*'
+sudo rmail_queuectl list --spool failed --domain example.org
+sudo rmail_queuectl requeue --name 1712345678.12.ab.user_example.org     # one message, wherever it is
+sudo rmail_queuectl requeue --spool failed --domain example.org          # asks, with the count
+sudo rmail_queuectl delete --spool failed --sender news@example.com --yes
+sudo rmail_queuectl delete --spool queue --pattern '1712*'
 ```
 
 - `--pattern` has to match the whole file name, with `*` for any characters, and needs `--spool`.
@@ -852,7 +1328,8 @@ The configuration file only bootstraps `mail_root` and `db_path`. Every other se
 - The Settings page's **Restart** button queues `<mail_root>/restart-request`; the root-owned
   `rmail_restart.path` unit (enabled by the package) runs `rmail_ctl service apply-request`, which
   restarts only the services waiting on saved changes. The packaged units watch `/opt/rmail/mail`;
-  edit `rmail_restart.path` and `rmail_restart.service` if `mail_root` differs. Without the unit the
+  edit `rmail_restart.path` and `rmail_restart.service` if `mail_root` differs (see
+  [Where the services may write](#where-the-services-may-write)). Without the unit the
   page shows the `rmail_ctl service restart` command instead.
 - Secrets (admin password hash, OAuth client secret, session signing keys) are stored in the same
   database and are never returned by the API.
@@ -862,7 +1339,7 @@ accept HTTP Basic authentication for scripts and Prometheus. State-changing API 
 `X-Rmail-Admin: 1` header (CSRF protection). Repeated failed sign-ins lock the client out for 30
 minutes.
 
-Set the admin credentials with `rmail_ctl admin-password` (or on the System page). Without
+Set the admin credentials with `sudo rmail_ctl admin-password` (or on the System page). Without
 credentials, `rmail_web` refuses to listen on non-loopback addresses; on loopback it starts in
 first-run setup mode, where the first visitor creates the admin account.
 
@@ -881,53 +1358,6 @@ histograms for:
 SMTP reply counts are exported as `rmail_smtp_responses_total` with bounded `direction` and `code`
 labels. No hostname, address, mailbox, message ID, or command label is used in Prometheus metrics;
 those high-cardinality details belong in message tracking instead.
-
-### 5. Install systemd units
-
-```bash
-sudo install -m 0644 packaging/systemd/rmail_smtpd.service /usr/lib/systemd/system/rmail_smtpd.service
-sudo install -m 0644 packaging/systemd/rmail_imapd.service /usr/lib/systemd/system/rmail_imapd.service
-sudo install -m 0644 packaging/systemd/rmail_web.service /usr/lib/systemd/system/rmail_web.service
-sudo install -m 0644 packaging/systemd/rmail_webmail.service /usr/lib/systemd/system/rmail_webmail.service
-sudo install -m 0644 packaging/systemd/rmail_outbound.service /usr/lib/systemd/system/rmail_outbound.service
-sudo install -m 0644 packaging/systemd/rmail_classifier.service /usr/lib/systemd/system/rmail_classifier.service
-sudo systemctl daemon-reload
-```
-
-### 6. Enable and start services
-
-```bash
-sudo systemctl enable --now rmail_smtpd.service
-sudo systemctl enable --now rmail_imapd.service
-sudo systemctl enable --now rmail_web.service
-sudo systemctl enable --now rmail_webmail.service
-sudo systemctl enable --now rmail_outbound.service
-sudo systemctl enable --now rmail_classifier.service   # optional
-```
-
-After the units are enabled, `rmail_ctl` can control the whole service set:
-
-```bash
-sudo rmail_ctl service start
-sudo rmail_ctl service stop
-sudo rmail_ctl service restart
-sudo rmail_ctl service reload
-sudo rmail_ctl service status
-```
-
-To operate on a subset, pass short names or full unit names:
-
-```bash
-sudo rmail_ctl service restart --unit smtpd --unit imapd
-sudo rmail_ctl service stop --unit rmail_web.service
-```
-
-### 7. Verify
-
-```bash
-sudo rmail_ctl service status
-journalctl -u rmail_smtpd.service -u rmail_imapd.service -u rmail_web.service -u rmail_webmail.service -u rmail_outbound.service -u rmail_classifier.service -n 200 --no-pager
-```
 
 ## Webmail
 
@@ -1499,160 +1929,3 @@ agreed to in webmail's **Organize my mail** dialog:
   to the browser.
 
 Suggestions from either fallback never move mail automatically, same as the local chat model.
-
-## Notes On Privileged Ports
-
-The service units use:
-
-```ini
-AmbientCapabilities=CAP_NET_BIND_SERVICE
-```
-
-That allows binding privileged ports like `25`, `143`, `465`, and `993` without running the daemons as root.
-
-## Why There Are No `.socket` Units
-
-Older packaging in this repository included systemd socket units, but the daemons do not currently implement socket activation. Shipping `.socket` units would be misleading and would not work correctly. If socket activation is wanted later, the daemons need explicit support for inherited listeners.
-
-## Prebuilt Releases
-
-Every merge to `main` runs CI and, when it passes, publishes packages for `amd64` and `arm64`
-(`.deb`, a plain `.tar.gz` of the same payload, and `SHA256SUMS`) to two GitHub releases:
-
-- `vX.Y.Z`: an immutable SemVer release, marked as the repository's latest release.
-- `latest`: a rolling release that always points at the newest build, with version-less asset
-  names such as `rmail_latest_amd64.deb`, so download URLs stay stable.
-
-The `.deb` pulls in its runtime libraries. When installing from the `.tar.gz`, make sure
-`rmail_classifier`'s are present too: the C++ runtime and OpenMP (`libstdc++6` and `libgomp1`
-on Debian and Ubuntu, `libstdc++` and `libgomp` on Fedora and RHEL). Without libgomp the
-classifier exits with `libgomp.so.1: cannot open shared object file`.
-
-The version is the last `vX.Y.Z` tag plus a bump chosen from the merged PR:
-
-- label `release:major`, `release:minor` or `release:patch`, otherwise
-- the PR title: `feat!:` (or `BREAKING CHANGE`) is major, `feat:` is minor, anything else is patch.
-
-Label a PR `release:skip`, or put `[skip release]` in the merge commit message, to merge without
-releasing. To jump to a specific version, set it in the crates' `Cargo.toml` files with
-`scripts/set-rust-version.sh`; a version ahead of the last tag is released as-is. A release can
-also be started by hand from the Actions tab (Release workflow, "Run workflow").
-
-## Building A Debian Package
-
-This repository includes:
-
-```text
-packaging/debian/build-deb.sh
-```
-
-### 1. Ensure `dpkg-deb` is available
-
-On Debian/Ubuntu:
-
-```bash
-sudo apt-get update
-sudo apt-get install -y dpkg-dev
-```
-
-On Arch, install the Debian packaging toolchain:
-
-```bash
-sudo pacman -S dpkg
-```
-
-You also need a working Rust toolchain with `cargo`.
-
-### 2. Build the package
-
-```bash
-./packaging/debian/build-deb.sh 0.1.0 amd64
-```
-
-That script now:
-
-- runs `cargo build --release`
-- assembles the package payload
-- emits the final `.deb`
-
-Optional third argument:
-
-```bash
-./packaging/debian/build-deb.sh 0.1.0 amd64 x86_64-unknown-linux-gnu
-```
-
-Use that if you want to package from a specific Cargo target directory.
-
-That emits:
-
-```text
-target/debian/rmail_0.1.0_amd64.deb
-```
-
-### 3. Install on Ubuntu
-
-```bash
-sudo apt install ./target/debian/rmail_0.1.0_amd64.deb
-```
-
-Avoid installing a local `.deb` from `/root/...` with `apt install` if possible. Put it in a world-readable path like your normal home directory or `/tmp`, otherwise `apt` may warn that download/acquire ran unsandboxed because the `_apt` user cannot read the file.
-
-Then check `/etc/default/rmail` and store the server's settings with `rmail_ctl settings set` (or
-in the admin console); `/etc/rmail/config.toml` already points at `/opt/rmail`.
-
-On first package install, the maintainer script will also try to:
-
-- create the `rmail` system user/group if missing
-- `enable` the four systemd services
-
-After editing the config, start them:
-
-```bash
-sudo systemctl start rmail_smtpd.service
-sudo systemctl start rmail_imapd.service
-sudo systemctl start rmail_web.service
-sudo systemctl start rmail_outbound.service
-```
-
-## Upgrading The Debian Package
-
-If you installed `0.1.0` and build `0.2.0`, upgrade with:
-
-```bash
-sudo apt install ./target/debian/rmail_0.2.0_amd64.deb
-```
-
-or:
-
-```bash
-sudo dpkg -i ./target/debian/rmail_0.2.0_amd64.deb
-```
-
-`apt install ./...deb` is preferred on Ubuntu.
-
-If you see:
-
-```text
-Download is performed unsandboxed as root as file '/root/...' couldn't be accessed by user '_apt'
-```
-
-that is not a package bug. It means the `.deb` file is stored somewhere `_apt` cannot read, typically `/root`. Move it to a readable path before installing, for example:
-
-```bash
-cp target/debian/rmail_0.2.0_amd64.deb /tmp/
-sudo apt install /tmp/rmail_0.2.0_amd64.deb
-```
-
-The package now marks these as Debian conffiles:
-
-- `/etc/rmail/config.toml`
-- `/etc/default/rmail`
-
-That means your local edits are preserved across upgrades unless you explicitly replace them.
-
-On upgrades, the package does not auto-enable services again; it only does `enable` on the initial install path.
-
-## Current Limits
-
-- The generated `.deb` is simple and does not yet declare library/runtime dependencies beyond `systemd`.
-- The package installs a sample config; you still need to provision real TLS certs, mailbox config, and any DNS/MX records yourself.

@@ -277,8 +277,10 @@ db_path = "/opt/rmail/config/rmail.db"</pre>
         </article>
         <article class="feature">
           <h3>3. Start it and open the console</h3>
-          <p>The console listens on <code>127.0.0.1:8080</code>. Reach it through an SSH tunnel, create the admin account, then add mailboxes and review the Settings page.</p>
-<pre>sudo rmail_ctl service start
+          <p>The console listens on <code>127.0.0.1:8080</code>. Reach it through an SSH tunnel at <code>https://localhost:8080</code> (the certificate is self-signed at first, so the browser warns once), sign in, then follow the setup checklist.</p>
+<pre>sudo rmail_ctl admin-password
+sudo rmail_ctl service start
+# on your own computer
 ssh -L 8080:127.0.0.1:8080 your-server</pre>
         </article>
       </div>

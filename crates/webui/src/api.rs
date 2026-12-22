@@ -700,13 +700,12 @@ async fn logs(
     ) {
         return error(StatusCode::BAD_REQUEST, "invalid component");
     }
-    let path = rmail_common::runtime::log_path(&state.mail_root, component);
-    match tokio::fs::read(&path).await {
-        Ok(bytes) => tail_lines(&String::from_utf8_lossy(&bytes), lines).into_response(),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new().into_response(),
+    let (root, component) = (state.mail_root.clone(), component.to_string());
+    match blocking(move || Ok(rmail_common::logfile::tail(&root, &component, lines)?)).await {
+        Ok(text) => text.into_response(),
         Err(err) => error(
             StatusCode::INTERNAL_SERVER_ERROR,
-            format!("reading {}: {err}", path.display()),
+            format!("reading the log: {err:#}"),
         ),
     }
 }

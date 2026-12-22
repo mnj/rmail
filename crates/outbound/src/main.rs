@@ -329,9 +329,13 @@ impl ConnectionPool {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    rmail_common::logfile::record_exit(run().await)
+}
+
+async fn run() -> anyhow::Result<()> {
     let mail_root = std::env::var("RMAIL_MAIL_ROOT").unwrap_or_else(|_| "./mail".to_string());
     let base = PathBuf::from(mail_root);
-    rmail_common::runtime::redirect_stdio_to_log(&base, "outbound").context("redirecting logs")?;
+    rmail_common::logfile::open(&base, "outbound")?;
     let _metrics_task = rmail_common::metrics::spawn_prometheus_snapshot_task(&base, "outbound")?;
     let maildrop_dir = base.join("outbound").join("maildrop");
     let queue_dir = maildrop_dir.join("queue");

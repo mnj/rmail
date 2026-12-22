@@ -170,6 +170,9 @@ async fn fetch_unbounded(url: &reqwest::Url) -> Result<String> {
             .header("Accept", "text/calendar, */*;q=0.5")
             .send()
             .await
+            // The address of a private calendar is what protects it, and
+            // the error is logged.
+            .map_err(reqwest::Error::without_url)
             .with_context(|| format!("{host} did not answer"))?;
         let status = response.status();
         if status.is_redirection() {
@@ -185,7 +188,11 @@ async fn fetch_unbounded(url: &reqwest::Url) -> Result<String> {
             bail!("the calendar's server answered {status}");
         }
         let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await? {
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(reqwest::Error::without_url)?
+        {
             if body.len() + chunk.len() > MAX_FEED_BYTES {
                 bail!(
                     "the calendar is larger than {} MB",

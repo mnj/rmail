@@ -225,10 +225,20 @@ pub(crate) fn router(state: Shared) -> Router {
 // ---------------------------------------------------------------------------
 // Middleware
 
+/// A request's path as it is logged. A file link (`/f/<token>`) needs nothing
+/// else to open the file; no other path is a secret, and queries are not
+/// logged at all.
+fn logged_path(path: &str) -> String {
+    match path.trim_start_matches('/').split_once('/') {
+        Some(("f", token)) if !token.is_empty() => "/f/[REDACTED]".to_string(),
+        _ => path.to_string(),
+    }
+}
+
 async fn log_request(request: Request, next: Next) -> Response {
     let request_id = rmail_common::tracking::new_tracking_id("webmail-http");
     let method = request.method().clone();
-    let path = request.uri().path().to_string();
+    let path = logged_path(request.uri().path());
     let peer = request
         .extensions()
         .get::<Peer>()
@@ -2876,6 +2886,23 @@ pub(crate) mod tests {
         )
         .await;
         assert_eq!(stale.status, 401);
+    }
+
+    #[test]
+    fn file_links_are_not_logged() {
+        for path in ["/f/00ff", "//f/00ff", "/f/00ff/", "/f/00ff/more"] {
+            assert_eq!(super::logged_path(path), "/f/[REDACTED]", "{path}");
+        }
+        for path in [
+            "/",
+            "/f",
+            "/f/",
+            "/files/a",
+            "/api/files/a/finish",
+            "/jmap/f/a",
+        ] {
+            assert_eq!(super::logged_path(path), path);
+        }
     }
 
     #[tokio::test]
