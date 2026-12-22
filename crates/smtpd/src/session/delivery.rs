@@ -51,7 +51,6 @@ impl Session {
         dmarc: &Option<String>,
         verified: &Verified,
     ) -> DeliveryReport {
-        let quarantine = quarantine || dmarc.as_deref() == Some("quarantine");
         let mut report = DeliveryReport {
             lmtp_status: self
                 .tx
@@ -708,6 +707,7 @@ impl Session {
             .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
         let sealed = rmail_common::mail_auth::seal_forwarded(
             self.db_path.as_deref().map(Path::new),
+            data,
             data,
             peer_ip,
             self.helo_name.as_deref().unwrap_or("unknown"),

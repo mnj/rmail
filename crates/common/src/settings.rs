@@ -993,7 +993,7 @@ pub const SETTINGS: &[SettingSpec] = &[
         "global.enforce_dmarc",
         "policy",
         "Enforce DMARC",
-        "Apply sender DMARC reject/quarantine policies at SMTP time.",
+        "Refuse mail that fails the sender's DMARC policy when that policy is reject. Off, such mail goes to the Junk folder, as mail failing a quarantine policy always does.",
         SettingKind::Bool,
         SMTP,
     ),

@@ -7,6 +7,7 @@ use rmail_common::config::ScannerFailureAction;
 use rmail_common::mail_auth::AuthenticationResults;
 use rmail_common::metrics;
 use rmail_common::scanner::{ScanAction, ScanEnvelope};
+use rmail_common::trace_headers;
 use rmail_common::urlauth::{self, Refusal, Requester};
 use tokio::io::AsyncWriteExt;
 
@@ -144,7 +145,10 @@ impl Session {
             return self.hold_message(reader, data, release_at).await;
         }
 
-        let mut quarantine = false;
+        // Over LMTP this site's relay took the message already, and refusing
+        // it would only make the relay send a bounce.
+        let mut quarantine =
+            self.service == SmtpService::Lmtp && trace_headers::count(&data, "From") > 1;
         if self.security.scanners_enabled() {
             match self.scan(data.clone()).await {
                 Scan::Deliver(scanned) => data = scanned,
@@ -163,10 +167,23 @@ impl Session {
         if self.service == SmtpService::Mta && self.authenticated_user.is_none() {
             self.report_dmarc(&auth, &data).await;
         }
-        if self.enforce_dmarc && auth.dmarc.as_deref() == Some("reject") {
-            return self
-                .fail_message(reader, "554 5.7.1 Message rejected by DMARC policy")
-                .await;
+        match self.dmarc_action(&auth) {
+            DmarcAction::Deliver => {}
+            DmarcAction::Junk => quarantine = true,
+            DmarcAction::Defer => {
+                session_log!(self, "info", "message_deferred_by_dmarc", { "message_id": self.message_id, "spf": auth.spf, "dkim": auth.dkim });
+                return self
+                    .fail_message(
+                        reader,
+                        "451 4.7.1 DNS failure while checking the sender's DMARC policy",
+                    )
+                    .await;
+            }
+            DmarcAction::Reject => {
+                return self
+                    .fail_message(reader, "554 5.7.1 Message rejected by DMARC policy")
+                    .await;
+            }
         }
 
         let verified = self.itip_sender(&data, &auth);
@@ -328,6 +345,11 @@ impl Session {
         if !self.tx.smtp_utf8 && data[..header_end].iter().any(|byte| !byte.is_ascii()) {
             return Err("554 5.6.7 UTF-8 headers require SMTPUTF8");
         }
+        // RFC 5322 section 3.6 allows one. With more, what a reader is shown
+        // as the author need not be what was checked.
+        if self.service != SmtpService::Lmtp && trace_headers::count(&data, "From") > 1 {
+            return Err("554 5.6.0 Message has more than one From header field");
+        }
         let mut traced = received_header(
             self.peer,
             self.helo_name.as_deref(),
@@ -476,8 +498,29 @@ impl Session {
         }
     }
 
+    /// What to do with the message under the policy of its From domain. The
+    /// policy is about mail arriving from outside: a signed-in user's message
+    /// comes from their own computer, and LMTP mail from this site's relay,
+    /// so SPF says nothing about either.
+    fn dmarc_action(&self, auth: &AuthenticationResults) -> DmarcAction {
+        if self.service != SmtpService::Mta || self.authenticated_user.is_some() {
+            return DmarcAction::Deliver;
+        }
+        match auth.dmarc.as_deref() {
+            _ if auth.dmarc_undecided && self.enforce_dmarc => DmarcAction::Defer,
+            _ if auth.dmarc_undecided => DmarcAction::Junk,
+            Some("reject") if self.enforce_dmarc => DmarcAction::Reject,
+            Some("reject" | "quarantine") => DmarcAction::Junk,
+            _ => DmarcAction::Deliver,
+        }
+    }
+
     /// SPF, DKIM, DMARC and ARC evaluation, recorded in metrics.
     async fn authenticate_sender(&self, data: &Bytes) -> AuthenticationResults {
+        #[cfg(test)]
+        if let Some(results) = test_results::of(&self.mail_root, self.tx.mail_from.as_deref()) {
+            return results;
+        }
         let auth = match rmail_common::mail_auth::analyze_message(
             data,
             self.peer.map(|peer| peer.ip()),
@@ -654,6 +697,16 @@ enum Intake {
     Handled(Flow),
 }
 
+enum DmarcAction {
+    Deliver,
+    /// The policy asks for quarantine, or for a refusal this server is not
+    /// set to give.
+    Junk,
+    /// A DNS failure hid a result that could have passed; try again later.
+    Defer,
+    Reject,
+}
+
 enum Scan {
     /// Clean; deliver (possibly with scanner headers added).
     Deliver(Bytes),
@@ -662,4 +715,29 @@ enum Scan {
     /// Scanner failed and policy says accept anyway.
     Accept,
     Reject(&'static str),
+}
+
+/// Authentication results for the session tests, which cannot publish DNS
+/// records: set per envelope sender in a test's own mail root.
+#[cfg(test)]
+pub(crate) mod test_results {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{LazyLock, Mutex};
+
+    use rmail_common::mail_auth::AuthenticationResults;
+
+    type Key = (PathBuf, String);
+    static RESULTS: LazyLock<Mutex<HashMap<Key, AuthenticationResults>>> =
+        LazyLock::new(Mutex::default);
+
+    pub(crate) fn set(mail_root: &Path, mail_from: &str, results: AuthenticationResults) {
+        let key = (mail_root.to_path_buf(), mail_from.to_string());
+        RESULTS.lock().unwrap().insert(key, results);
+    }
+
+    pub(super) fn of(mail_root: &str, mail_from: Option<&str>) -> Option<AuthenticationResults> {
+        let key = (PathBuf::from(mail_root), mail_from?.to_string());
+        RESULTS.lock().unwrap().get(&key).cloned()
+    }
 }

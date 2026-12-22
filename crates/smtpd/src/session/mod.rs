@@ -40,6 +40,8 @@ use crate::{
 
 #[cfg(test)]
 pub(crate) use delivery::is_forwarded_recipient;
+#[cfg(test)]
+pub(crate) use message::test_results;
 
 pub(crate) type SmtpReader = BufReader<ReplyTrackingStream>;
 
