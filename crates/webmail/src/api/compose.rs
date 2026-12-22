@@ -382,13 +382,11 @@ async fn send(app: State<Shared>, headers: HeaderMap, body: Body) -> Response {
                 hold::hold(
                     &state.mail_root,
                     hold::Held {
-                        id: String::new(),
                         user: session.address.clone(),
                         mail_from,
                         recipients,
                         release_at,
-                        submission_id: None,
-                        last_error: None,
+                        ..Default::default()
                     },
                     &data,
                 )
@@ -566,7 +564,8 @@ async fn save_draft(app: State<Shared>, headers: HeaderMap, body: Body) -> Respo
 // ---------------------------------------------------------------------------
 // Scheduled messages
 
-/// The signed-in user's waiting messages, soonest first.
+/// The signed-in user's waiting messages, soonest first. One that went to
+/// some of its recipients counts as sent.
 async fn scheduled(app: State<Shared>, headers: HeaderMap) -> Response {
     let state = app.0;
     let session = match Session::signed_in(&state, &headers).await {
@@ -576,6 +575,9 @@ async fn scheduled(app: State<Shared>, headers: HeaderMap) -> Response {
     let result = blocking(move || {
         let mut out = Vec::new();
         for held in hold::waiting_for(&state.mail_root, &session.address)? {
+            if held.partly_sent {
+                continue;
+            }
             let subject = hold::message(&state.mail_root, &held.id)?
                 .map(|data| rmail_common::mime::parse_message(&data).subject)
                 .unwrap_or_default();
@@ -622,6 +624,10 @@ async fn cancel_scheduled(
         };
         if !held.user.eq_ignore_ascii_case(&session.address) {
             return Ok(Err(StatusCode::NOT_FOUND));
+        }
+        if held.partly_sent {
+            // Too late for some: it is only tried again for the others.
+            return Ok(Err(StatusCode::CONFLICT));
         }
         let Some(data) = hold::message(root, &id)? else {
             return Ok(Err(StatusCode::CONFLICT));

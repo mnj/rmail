@@ -913,7 +913,7 @@ fn send_email(
     if !refused.is_empty() {
         webmail_log!("warn", "scheduling_recipients_refused", {
             "sender": sender,
-            "refused": refused
+            "refused": refused.iter().map(ToString::to_string).collect::<Vec<_>>()
         });
     }
     Ok(())

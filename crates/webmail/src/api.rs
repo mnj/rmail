@@ -3285,6 +3285,19 @@ pub(crate) mod tests {
         )
         .await;
         assert_ne!(stranger.status, 200, "only the sender may cancel");
+        // Once some recipients have it, it can no longer be taken back.
+        let entry = root.join("outbound/held").join(format!("{held_id}.json"));
+        let waiting = std::fs::read_to_string(&entry).unwrap();
+        std::fs::write(
+            &entry,
+            waiting.replace("\"partly_sent\":false", "\"partly_sent\":true"),
+        )
+        .unwrap();
+        let list = json(&call("GET", "/api/scheduled".into(), vec![]).await.body);
+        assert_eq!(list.as_array().unwrap().len(), 0);
+        let late = call("POST", format!("/api/scheduled/{held_id}/cancel"), vec![]).await;
+        assert_eq!(late.status, 409);
+        std::fs::write(&entry, waiting).unwrap();
         let draft = json(
             &call("POST", format!("/api/scheduled/{held_id}/cancel"), vec![])
                 .await

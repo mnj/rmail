@@ -1057,8 +1057,10 @@ Scheduled sending (SMTP `FUTURERELEASE`, JMAP delayed send) keeps messages in
 `<mail_root>/outbound/held/` until their release time, up to 30 days ahead. The outbound worker
 then submits each one to the submission service as its sender, the same way webmail does, so it
 needs the same loopback submission listener; without one, neither form of scheduling is offered. A
-message refused at release (an address that no longer exists, say) is reported to the sender in
-their inbox.
+recipient refused at release (an address that no longer exists, say) does not keep the message from
+the others: the sender gets a notice in their inbox with the message attached. Temporary refusals,
+such as a full mailbox, are tried again for two days first. The message is deleted only when
+everyone has it or the sender got it back.
 
 A copy of each sent message (including Bcc) is saved to Sent; replies mark the original
 `\Answered` and forwards `$Forwarded`. Drafts are saved to Drafts and can be reopened and sent.

@@ -643,13 +643,11 @@ impl Session {
     ) -> Result<Flow> {
         let user = self.authenticated_user.clone().unwrap_or_default();
         let held = rmail_common::hold::Held {
-            id: String::new(),
             mail_from: self.tx.mail_from.clone().unwrap_or_else(|| user.clone()),
             user,
             recipients: self.tx.given_rcpts.clone(),
             release_at,
-            submission_id: None,
-            last_error: None,
+            ..Default::default()
         };
         let mail_root = std::path::PathBuf::from(&self.mail_root);
         let stored =
