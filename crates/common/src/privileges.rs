@@ -71,6 +71,22 @@ pub fn become_data_owner(mail_root: Option<&Path>, db_path: Option<&Path>) -> Re
     Ok(true)
 }
 
+/// Whether this process can read `path`, or create it when it is not there.
+pub fn can_read_or_create(path: &Path) -> bool {
+    let writable = |dir: &Path| {
+        use std::os::unix::ffi::OsStrExt;
+        CString::new(dir.as_os_str().as_bytes())
+            // SAFETY: the path is a valid C string for the whole call.
+            .is_ok_and(|dir| unsafe { libc::access(dir.as_ptr(), libc::W_OK | libc::X_OK) == 0 })
+    };
+    match path.try_exists() {
+        Ok(true) if path.is_dir() => writable(path),
+        Ok(true) => std::fs::File::open(path).is_ok(),
+        Ok(false) => existing(path).is_ok_and(|dir| writable(&dir)),
+        Err(_) => false,
+    }
+}
+
 /// `path`, or the nearest directory above it that exists.
 fn existing(path: &Path) -> Result<PathBuf> {
     let path =

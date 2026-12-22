@@ -250,6 +250,9 @@ sudo rmail_ctl service status                              # also start, stop, r
 sudo rmail_ctl service restart --unit smtpd --unit imapd   # some of them
 ```
 
+`start` and `restart` look again after a few seconds and fail, naming the service, when one has
+stopped again.
+
 ## Logs
 
 Each service logs JSON lines, one per event, in two places:
@@ -268,26 +271,34 @@ The units run the services as `rmail` in a systemd sandbox. The whole file syste
 them except `/opt/rmail` (and private `/tmp`); home directories, devices and most system calls are
 closed off. `systemd-analyze security rmail_smtpd` lists it all.
 
-A **mail root or database elsewhere** must be made writable for every service, or they stop with
-`Read-only file system`. For `/srv/mail`:
+A **mail root or database elsewhere** must be made writable for the services, or they stop with
+`Read-only file system`. To move existing mail to `/srv/mail`, stop the services and take the files
+along with their owner:
 
 ```bash
-sudo install -d -o rmail -g rmail -m 0750 /srv/mail
-for unit in smtpd imapd web webmail outbound classifier; do
-  sudo install -d /etc/systemd/system/rmail_$unit.service.d
-  printf '[Service]\nReadWritePaths=/srv/mail\n' |
-    sudo tee /etc/systemd/system/rmail_$unit.service.d/paths.conf
-done
-sudo systemctl daemon-reload
+sudo rmail_ctl service stop
+sudo mkdir -p /srv/mail
+sudo cp -a /opt/rmail/mail/. /srv/mail/      # copies the owner too; keep the original until all is well
 ```
 
 Set the new `mail_root` in `/etc/rmail/config.toml` **and** as `RMAIL_MAIL_ROOT` in
-`/etc/default/rmail`, which `rmail_outbound` reads, and change `/opt/rmail/mail/restart-request` in
-`rmail_restart.path` and `rmail_restart.service` (`systemctl edit --full`). `/opt/rmail` itself must
-continue to exist.
+`/etc/default/rmail` (which `rmail_outbound` reads), then:
+
+```bash
+sudo rmail_ctl service paths      # lets the services write where the data now is
+sudo rmail_ctl service restart
+```
+
+`service paths` reads both files and writes a drop-in for each unit
+(`/etc/systemd/system/rmail_*.service.d/50-rmail-paths.conf`) that names the directories outside
+`/opt/rmail`, following symbolic links. It leaves other drop-ins alone, removes its own when they are
+no longer needed, and is run by the package at every installation and upgrade. For the console's
+restart button, also change `/opt/rmail/mail/restart-request` in `rmail_restart.path` and
+`rmail_restart.service` (`systemctl edit --full`). `/opt/rmail` itself must continue to exist.
 
 **Certificates** outside the mail root only need to be readable by `rmail`, and not under `/home`
-or `/root`. For rMail to write them there itself, give `rmail_web.service` such a `ReadWritePaths`.
+or `/root`. When rMail itself renews them there, and `rmail` may write to that directory,
+`service paths` includes it for `rmail_web`.
 
 **GPU models**: a classifier built with the `cuda` or `vulkan` feature needs the GPU's devices, so
 give `rmail_classifier.service` a drop-in with `PrivateDevices=false`. The packaged build uses the
@@ -475,12 +486,40 @@ without starting them, and starts `rmail_restart.path`, which lets the console r
 sudo apt install ./rmail_latest_amd64.deb
 ```
 
-Your `/etc/rmail/config.toml` and `/etc/default/rmail` are kept. The services keep running during
+If you changed `/etc/rmail/config.toml` or `/etc/default/rmail` and the new version ships a different
+one, `apt` stops and asks: press Enter to **keep your version**. To upgrade without being asked, use
+`sudo apt install -o Dpkg::Options::=--force-confold ./rmail_latest_amd64.deb`. Early versions
+stopped the services at the start of an upgrade; coming from one of those, answer promptly, because
+mail is down until the upgrade is through.
+
+The services keep running during
 the upgrade and are then restarted into the new version; one you disabled stays off, one you only
 stopped is started. The database is brought up to date as the services start.
 
+Each service is checked a few seconds after its restart; `apt` prints a warning naming those that are
+not running, with their last error. Look there first when something is wrong after an upgrade.
+
+**When the mail root or the database is outside `/opt/rmail`**, the sandbox of the newer units would
+stop the services from writing to it. The package sees to that by running `rmail_ctl service paths`
+(see [Where the services may write](#where-the-services-may-write)) and prints what it allowed. On an
+installation without the package, run it yourself after installing the new units and before
+restarting:
+
+```bash
+sudo systemctl daemon-reload
+sudo rmail_ctl service paths
+sudo rmail_ctl service restart
+```
+
 If `apt` says `Download is performed unsandboxed as root`, the file is somewhere its `_apt` user
 cannot read, such as `/root`. That is harmless; `/tmp` avoids it.
+
+## Removing the package
+
+`sudo apt remove rmail` stops the services and leaves everything else. `sudo apt purge rmail` also
+deletes the files in `/etc/rmail` and `/etc/default/rmail` that came with the package. The mail and
+the database under `/opt/rmail` (or where you moved them), the backups in `/var/backups/rmail` and the
+`rmail` user who owns them are kept on purpose, even then; delete them yourself once you are sure.
 
 ## Listeners, limits and sign-in
 
@@ -967,39 +1006,52 @@ Restoring:
 - Run by root, `rmail_ctl` works as the services' user (see
   [Running the command-line tools](#running-the-command-line-tools)), so what it restores belongs to
   them. The backup must be somewhere that user can read, such as `/var/backups/rmail`.
-- A whole server: `sudo rmail_ctl service stop`, then `sudo rmail_ctl backup restore <file>`. It refuses to write
-  over an existing database or mail root; `--force` moves them aside first
-  (`<path>.before-restore-<time>`) rather than deleting them. If the restore fails, for example
-  because the backup is damaged, they are moved back, and what was restored up to then is kept as
-  `<path>.failed-restore-<time>`. The configuration file in place is
-  kept (the backup's is written beside it as `<config>.from-backup`), and so are TLS files that
-  exist. Where the services' user may not write, as in `/etc/rmail`, both go next to the database
-  instead and the command names them.
-- One account: `rmail_ctl backup restore <file>` restores it under its own address, or
+- **A whole server**: `sudo rmail_ctl service stop`, then `sudo rmail_ctl backup restore <file>`. It
+  refuses to write over an existing database or mail root; `--force` moves them aside first rather
+  than deleting them, and is needed as soon as the services have been started once.
+- **One account**: `sudo rmail_ctl backup restore <file>` restores it under its own address, or
   `--as other@example.com` under another (the mailbox must exist to sign in). With `--force` the
-  account's current data is moved aside, beside the new one, and the command prints where
-  (`Maildir.before-restore-<time>`). The
-  services can keep running: the backup is unpacked into a directory of its own, written to disk and
-  then swapped with the account's in one step, so the account is complete at every moment, and a
-  restore that fails changes nothing. A command that is running at that moment may fail once. Mail
-  delivered after the backup was made is in the data that was moved aside. Mail apps see the restored
-  folders as they were in the backup and resynchronise.
+  account's current data is moved aside. The services can keep running: the new data is swapped with
+  the old in one step, so the account is complete at every moment. A command that is running just then
+  may fail once. Mail apps see the restored folders as they were in the backup and resynchronise.
+- Either way the backup is unpacked in full and written to disk before anything in place is touched,
+  so there has to be room for both. A restore that fails says why and leaves the data as it was; it
+  can simply be run again.
+- The configuration file in place is kept (the backup's is written beside it as
+  `<config>.from-backup`), and so are TLS files that exist. Where the services' user may not write, as
+  in `/etc/rmail`, both go next to the database instead and the command names them.
 
-A restore of one account that was killed, or cut short by a power failure, can leave directories
-beside `Maildir` in `<mail root>/<domain>/<user>/`:
+The command prints where the previous data is: `<database>.before-restore-<time>` and
+`.before-restore-<time>` inside the mail root for a server, `Maildir.before-restore-<time>` beside the
+new `Maildir` for an account. **Mail that arrived after the backup was made is only there.** Delete it
+once you are sure that you need nothing from it. (Backups of the server leave out its own two, but not
+those of accounts.)
 
-- `Maildir.restoring-…` is an unpacked part of the backup. Nothing uses it, and it can be deleted.
-- `Maildir.swapping` is either the account's previous data or the unpacked backup: the restore stopped
-  at the moment of the swap. The one of `Maildir` and `Maildir.swapping` that has mail newer than the
-  backup is the previous data (with no such mail, they hold the same messages, but flags and calendars
-  may differ). Do not delete it before you have checked.
-- `Maildir.before-restore-<time>` is the previous data. If there is a `Maildir.restoring-…` as well
-  and `Maildir` is missing or almost empty, the file system could not swap directories in one step
-  and the restore stopped between two renames; a service may have created an empty account since.
-  Run the restore again with `--force`: it moves that account aside too, with any mail that arrived
-  in it, and the previous data stays where it is. To go back to the previous data instead, stop the
-  services, rename `Maildir` to another name if it exists, and rename
-  `Maildir.before-restore-<time>` to `Maildir`.
+### After a restore that was killed
+
+A restore that was killed, or cut short by a power failure, can leave more. The names are the same
+beside the database, in the mail root (where they start with the dot) and beside an account's
+`Maildir`:
+
+- `….restoring-…` is an unpacked part of the backup. Nothing uses it, and it can be deleted.
+- `….before-restore-<time>` is previous data whose replacement is complete, as above.
+- `….swapping…` means that the restore stopped during the exchange. Delete nothing with such a name
+  before you have the data you want in its place:
+  - `….swapping-old…` is the previous data. For a server it can be a part of it, the rest being where
+    it always was.
+  - `….swapping-new-<time>` is what of the backup was not in its place yet.
+  - `Maildir.swapping` is either the account's previous data or the unpacked backup. The one of `Maildir`
+    and `Maildir.swapping` that has mail newer than the backup is the previous data (with no such
+    mail, they hold the same messages, but flags and calendars may differ).
+
+To go on, run the restore again with `--force`, for a server before you start its services. What is in
+place by then goes aside too, with any mail that a service put there in the meantime, and what has
+`swapping` in its name stays where it is. To go back to the previous data of an account instead, stop
+the services, rename `Maildir` to another name if it exists, and rename `Maildir.swapping-old` (or
+`Maildir.swapping`, if that is the previous data) to `Maildir`. For a server, finish the restore
+first. Then stop the services, move what is in the mail root to another directory, and move there what
+is in `.swapping-old-<time>`, and what that lacks from the new `.before-restore-<time>`; the database
+goes the same way.
 
 ## Creating, changing and deleting mailboxes
 
@@ -1118,7 +1170,8 @@ set incompatible with the selected protocol versions, partial cert/key configura
 replacement certificates fail validation.
 
 Set `ocsp_response` to a DER-encoded OCSP response file to staple it on every TLS service. The file
-must be non-empty and no larger than 1 MiB. SMTP, IMAP, admin web, and webmail load the same
+must be non-empty and no larger than 1 MiB; keep it with the certificate rather than under `/run`,
+which is emptied at every boot. SMTP, IMAP, admin web, and webmail load the same
 certificate, private key, policy, and optional OCSP response.
 
 When `tls_cert` and `tls_key` are configured, SMTP, IMAP, admin web, and webmail share those
@@ -1172,8 +1225,8 @@ The services run sandboxed and can only write under their mail root, so certific
 `<mail_root>/tls` by default. If `global.tls_cert`/`global.tls_key` point somewhere rMail cannot write
 (for example a leftover certbot path under `/etc/letsencrypt`), issuing installs into `<mail_root>/tls`
 instead and points both settings there; the old certificate keeps serving until the services are
-restarted once. To keep a custom directory, add `ReadWritePaths=<dir>` to `rmail_web.service` with a
-drop-in and make the directory writable by the `rmail` user. The directory is checked before the CA is
+restarted once. To keep a custom directory, make it writable by the `rmail` user and run
+`sudo rmail_ctl service paths`, which lets `rmail_web` write there. The directory is checked before the CA is
 asked for a certificate, so a failure never wastes an issuance.
 
 `rmail_web` checks hourly and renews when the CA's ACME Renewal Information (RFC 9773) window opens,

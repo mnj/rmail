@@ -14,7 +14,6 @@ Group=rmail
 UMask=0077
 StateDirectory=rmail
 LogsDirectory=rmail
-RuntimeDirectory=rmail
 ConfigurationDirectory=rmail
 # Ports 25, 465 and 587 (and 24 for LMTP).
 AmbientCapabilities=CAP_NET_BIND_SERVICE

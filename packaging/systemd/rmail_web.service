@@ -14,7 +14,6 @@ Group=rmail
 UMask=0077
 StateDirectory=rmail
 LogsDirectory=rmail
-RuntimeDirectory=rmail
 ConfigurationDirectory=rmail
 # Port 80 for ACME http-01 challenges (global.listeners.http), and 443 for the
 # console itself.

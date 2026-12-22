@@ -181,6 +181,42 @@ pub fn certificate_paths(config: &Config) -> (PathBuf, PathBuf, bool) {
     }
 }
 
+/// Directories outside the managed one that renewals install into, going by
+/// the settings in `db_path` alone and by what this process may write.
+pub fn own_certificate_directories(db_path: &Path) -> Result<Vec<PathBuf>> {
+    // Not `settings::open`, which would create a missing database or schema.
+    let conn = Connection::open_with_flags(
+        db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .with_context(|| format!("opening {}", db_path.display()))?;
+    conn.busy_timeout(Duration::from_secs(5))?;
+    let settings = crate::settings::load_all(&conn)?;
+    let text = |key: &str| settings.get(key).and_then(|value| value.as_str());
+    let (true, Some(cert), Some(key)) = (
+        settings
+            .get("acme.enabled")
+            .and_then(|value| value.as_bool())
+            == Some(true),
+        text("global.tls_cert"),
+        text("global.tls_key"),
+    ) else {
+        return Ok(Vec::new());
+    };
+    let mut directories: Vec<PathBuf> = [cert, key]
+        .into_iter()
+        .filter_map(|path| Path::new(path).parent().map(Path::to_path_buf))
+        // Missing ones are not made just to find out.
+        .filter(|dir| {
+            dir.is_dir()
+                && write_temporary(&dir.join("probe"), b"", true)
+                    .is_ok_and(|probe| fs::remove_file(probe).is_ok())
+        })
+        .collect();
+    directories.dedup();
+    Ok(directories)
+}
+
 fn lock_path(config: &Config) -> PathBuf {
     Path::new(&config.global.mail_root)
         .join("tls")
@@ -967,7 +1003,7 @@ fn write_temporary(path: &Path, contents: &[u8], private: bool) -> Result<PathBu
             // mail root, so a certificate directory elsewhere (such as /etc/letsencrypt) is refused.
             Some(30) | Some(13) => format!(
                 "; the rMail services may only write under their mail root. Unset global.tls_cert and global.tls_key to \
-                 keep certificates in <mail_root>/tls, or add ReadWritePaths={} to rmail_web.service (and make it writable by the rmail user)",
+                 keep certificates in <mail_root>/tls, or make {} writable by the rmail user and run: sudo rmail_ctl service paths",
                 parent.display()
             ),
             _ => String::new(),
@@ -1243,6 +1279,33 @@ mod tests {
     }
 
     #[test]
+    fn certificate_directories_of_ones_own_are_found_without_touching_the_database() {
+        let td = tempfile::tempdir().unwrap();
+        let db = td.path().join("rmail.db");
+        assert!(own_certificate_directories(&db).is_err());
+        assert!(!db.exists(), "a missing database is not created");
+
+        let own = td.path().join("certs");
+        fs::create_dir(&own).unwrap();
+        let mut conn = crate::settings::open(&db).unwrap();
+        let mut set = |values: serde_json::Value| {
+            let changes = values.as_object().unwrap().clone();
+            let changes = changes.into_iter().map(|(k, v)| (k, Some(v))).collect();
+            crate::settings::write_raw(&mut conn, &changes).unwrap();
+            own_certificate_directories(&db).unwrap()
+        };
+        let missing = td.path().join("missing/key.pem");
+        let files = serde_json::json!({
+            "global.tls_cert": own.join("cert.pem"),
+            "global.tls_key": missing,
+        });
+        assert!(set(files).is_empty(), "renewals are off");
+        let on = serde_json::json!({ "acme.enabled": true });
+        assert_eq!(set(on), [own.as_path()]);
+        assert_eq!(fs::read_dir(&own).unwrap().count(), 0);
+    }
+
+    #[test]
     fn names_default_to_the_hostname_and_are_canonicalized() {
         let cfg = config("");
         assert_eq!(certificate_names(&cfg).unwrap(), ["mail.example.com"]);
@@ -1393,7 +1456,7 @@ mod tests {
         let error = write_temporary(&dir.path().join("fullchain.pem"), b"", false).unwrap_err();
         let text = format!("{error:#}");
         assert!(text.contains("is the directory writable?"), "{text}");
-        assert!(text.contains("ReadWritePaths="), "{text}");
+        assert!(text.contains("rmail_ctl service paths"), "{text}");
         assert!(text.contains("global.tls_cert"), "{text}");
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
     }

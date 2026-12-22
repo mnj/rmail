@@ -124,10 +124,15 @@ chmod 0700 /opt/rmail/config
 mkdir -p /var/backups/rmail
 chown rmail:rmail /var/backups/rmail
 chmod 0700 /var/backups/rmail
+# The units may write only under /opt/rmail. For a server whose data is
+# elsewhere this writes the drop-ins that allow it there too.
+if [ "$1" = "configure" ]; then
+  /usr/bin/rmail_ctl service paths || echo "rmail: could not check where the data is; if it is outside /opt/rmail, see \"Where the services may write\" in the deployment guide" >&2
+fi
 systemctl daemon-reload || true
-# Lets the admin console restart services after settings changes.
-systemctl enable --now rmail_restart.path >/dev/null 2>&1 || true
 if [ "$1" = "configure" ] && [ -z "${2:-}" ]; then
+  # Lets the admin console restart services after settings changes.
+  systemctl enable --now rmail_restart.path >/dev/null 2>&1 || true
   systemctl enable \
     rmail_smtpd.service \
     rmail_imapd.service \
@@ -135,14 +140,44 @@ if [ "$1" = "configure" ] && [ -z "${2:-}" ]; then
     rmail_webmail.service \
     rmail_outbound.service \
     rmail_classifier.service >/dev/null 2>&1 || true
-elif [ "$1" = "configure" ]; then
+elif [ "$1" = "configure" ] && [ -d /run/systemd/system ]; then
   # An upgrade: run the new version. Started rather than only restarted when
   # running, because packages up to this one stopped the services in prerm.
-  for unit in rmail_smtpd rmail_imapd rmail_web rmail_webmail rmail_outbound rmail_classifier; do
-    if systemctl is-enabled --quiet "$unit.service" 2>/dev/null; then
-      systemctl restart "$unit.service" || echo "rmail: $unit did not start; see journalctl -u $unit" >&2
+  # What the administrator disabled stays off.
+  for unit in rmail_restart.path rmail_backup.timer; do
+    if systemctl is-enabled --quiet "$unit" 2>/dev/null; then
+      systemctl restart "$unit" || true
     fi
   done
+  started=
+  for unit in rmail_smtpd rmail_imapd rmail_web rmail_webmail rmail_outbound rmail_classifier; do
+    if systemctl is-enabled --quiet "$unit.service" 2>/dev/null; then
+      systemctl restart "$unit.service" || true
+      started="$started $unit"
+    fi
+  done
+  # systemd calls a service started before it has read its settings, so one
+  # that cannot run shows only afterwards.
+  failed=
+  if [ -n "$started" ]; then
+    sleep 4
+  fi
+  for unit in $started; do
+    restarts=$(systemctl show -p NRestarts --value "$unit.service" 2>/dev/null || true)
+    if ! systemctl is-active --quiet "$unit.service" || [ "${restarts:-0}" != 0 ]; then
+      failed="$failed $unit"
+    fi
+  done
+  if [ -n "$failed" ]; then
+    {
+      echo "rmail: WARNING: not running after the upgrade:$failed"
+      for unit in $failed; do
+        journalctl -u "$unit.service" -p err -n 2 -o cat --no-pager 2>/dev/null | sed "s/^/rmail:   $unit: /" || true
+      done
+      echo "rmail: see journalctl -u <service>. \"Read-only file system\" means that the data is outside"
+      echo "rmail: /opt/rmail: run 'rmail_ctl service paths', then 'rmail_ctl service restart'."
+    } >&2
+  fi
 fi
 EOF
 chmod 0755 "${PKG_ROOT}/DEBIAN/postinst"
@@ -160,6 +195,19 @@ chmod 0755 "${PKG_ROOT}/DEBIAN/prerm"
 cat > "${PKG_ROOT}/DEBIAN/postrm" <<'EOF'
 #!/bin/sh
 set -e
+if [ "$1" = "purge" ]; then
+  # Written by postinst through rmail_ctl service paths.
+  for unit in rmail_smtpd rmail_imapd rmail_web rmail_webmail rmail_outbound rmail_classifier rmail_backup; do
+    rm -f "/etc/systemd/system/$unit.service.d/50-rmail-paths.conf"
+    rmdir "/etc/systemd/system/$unit.service.d" 2>/dev/null || true
+    # systemctl disable no longer knows the units: their files are gone.
+    rm -f "/etc/systemd/system/multi-user.target.wants/$unit.service"
+  done
+  rm -f /etc/systemd/system/multi-user.target.wants/rmail_restart.path
+  rm -f /etc/systemd/system/timers.target.wants/rmail_backup.timer
+  # /opt/rmail (mail, database, keys), /var/backups/rmail and the user who
+  # owns them stay: removing a package should not delete anyone's mail.
+fi
 systemctl daemon-reload || true
 EOF
 chmod 0755 "${PKG_ROOT}/DEBIAN/postrm"

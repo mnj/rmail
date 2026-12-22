@@ -10,9 +10,11 @@ use rmail_common::{
     config::{Config, StoragePaths, default_config_path, default_mail_root},
     maildir, privileges,
 };
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+mod unit_paths;
 
 const RMAIL_SYSTEMD_UNITS: &[&str] = &[
     "rmail_smtpd.service",
@@ -542,6 +544,15 @@ enum ServiceAction {
     Reload(ServiceCommandOptions),
     /// Show rMail service status
     Status(ServiceCommandOptions),
+    /// Let the services write where the data is: after moving the mail root or
+    /// the database out of /opt/rmail, and once when upgrading such a server
+    /// (the package does it)
+    Paths {
+        /// Print the certificate directories outside the mail root that
+        /// renewals write to, instead
+        #[arg(long, hide = true)]
+        certificates: bool,
+    },
     /// Restart the services named in a request file written by the admin console
     /// (run by rmail_restart.service; the file is consumed)
     ApplyRequest {
@@ -621,15 +632,15 @@ fn start(command: Commands) -> Result<()> {
         )?,
         None => false,
     };
+    let backup_file = command.backup_file();
     let result = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
         .block_on(run(command, import));
     match result {
-        Err(error) if switched && permission_denied(&error) => Err(error.context(
-            "run by root, this command works as the user that owns the mail data; \
-             choose files that user can reach, for example in /var/backups/rmail",
-        )),
+        Err(error) if switched && permission_denied(&error) => {
+            Err(error.context(denied_hint(backup_file.as_deref())))
+        }
         result => result,
     }
 }
@@ -640,6 +651,22 @@ fn permission_denied(error: &anyhow::Error) -> bool {
             .downcast_ref::<std::io::Error>()
             .is_some_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied)
     })
+}
+
+/// Why root, having become the owner of the data, was denied something. The
+/// error itself names the path; only when that is the backup file the command
+/// was given is choosing another place the answer.
+fn denied_hint(backup_file: Option<&Path>) -> String {
+    let user = std::env::var("USER").unwrap_or_else(|_| "another user".into());
+    let mut hint = format!(
+        "run by root, this works as {user}, the owner of the mail data, who was denied access"
+    );
+    if backup_file.is_some_and(|path| !privileges::can_read_or_create(path)) {
+        hint.push_str(
+            "; keep backup files where that user can reach them, such as /var/backups/rmail",
+        );
+    }
+    hint
 }
 
 /// Request a certificate in a process of its own, which gives up root for the
@@ -665,11 +692,30 @@ struct Data {
 }
 
 impl Commands {
+    /// The backup file or directory a command names.
+    fn backup_file(&self) -> Option<PathBuf> {
+        let Commands::Backup { action, .. } = self else {
+            return None;
+        };
+        match action {
+            BackupAction::Create { file, .. }
+            | BackupAction::Upload { file }
+            | BackupAction::Fetch { file, .. }
+            | BackupAction::Show { file }
+            | BackupAction::Restore { file, .. } => Some(file.into()),
+            BackupAction::Rotate { dir, .. } => Some(dir.into()),
+            BackupAction::Remote => None,
+        }
+    }
+
     /// The data this command reads or writes, whose owner it runs as when
     /// started by root. `None` for the ones that touch none, among them the
     /// service commands, which need root for systemctl.
     fn data(&self) -> Result<Option<Data>> {
         let config = match self {
+            Commands::Service {
+                action: ServiceAction::Paths { certificates: true },
+            } => &None,
             Commands::Hash { .. } | Commands::Service { .. } => return Ok(None),
             Commands::InitDb {
                 db_path: Some(path),
@@ -1062,6 +1108,13 @@ async fn run(command: Commands, import: Option<String>) -> Result<()> {
             ServiceAction::Reload(opts) => reload_services(opts)?,
             ServiceAction::Status(opts) => run_service_action("status", opts)?,
             ServiceAction::ApplyRequest { file } => apply_restart_request(&file)?,
+            ServiceAction::Paths { certificates: true } => {
+                let db_path = StoragePaths::read(&default_config_path())?.db_path;
+                for dir in rmail_common::acme::own_certificate_directories(db_path.as_ref())? {
+                    println!("{}", dir.display());
+                }
+            }
+            ServiceAction::Paths { .. } => allow_data_paths()?,
         },
         Commands::Transport { action, config } => {
             let cfg_path = config.unwrap_or_else(default_config_path);
@@ -2129,10 +2182,11 @@ fn take_restart_request(file: &str) -> Result<Vec<&'static str>> {
 }
 
 fn apply_restart_request(file: &str) -> Result<()> {
-    for unit in take_restart_request(file)? {
+    let units = take_restart_request(file)?;
+    for unit in &units {
         run_systemctl("restart", unit, false)?;
     }
-    Ok(())
+    confirm_running(&units)
 }
 
 /// A first certificate needs one restart of the TLS services; offer it
@@ -2164,14 +2218,97 @@ fn restart_for_tls() -> Result<()> {
 
 fn run_service_action(action: &str, opts: ServiceCommandOptions) -> Result<()> {
     let units = selected_units(&opts, action == "stop")?;
-    for unit in units {
+    for unit in &units {
         run_systemctl(action, unit, opts.dry_run)?;
+    }
+    if action == "stop" || opts.dry_run {
+        return Ok(());
+    }
+    confirm_running(&units)
+}
+
+/// Whether `units`, started just now, still run. systemd reports success as
+/// soon as the process exists, before it has read its settings or bound a
+/// port.
+fn confirm_running(units: &[&str]) -> Result<()> {
+    if units.is_empty() {
+        return Ok(());
+    }
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    let stopped = not_running(units, |unit| {
+        Command::new("systemctl")
+            .args(["is-active", "--quiet", unit])
+            .status()
+            .is_ok_and(|status| status.success())
+    });
+    match stopped {
+        None => Ok(()),
+        Some(message) => anyhow::bail!(message),
+    }
+}
+
+/// What to tell about those of `units` that are not `active`.
+fn not_running(units: &[&str], active: impl Fn(&str) -> bool) -> Option<String> {
+    let stopped: Vec<&str> = units.iter().copied().filter(|unit| !active(unit)).collect();
+    if stopped.is_empty() {
+        return None;
+    }
+    let journal: Vec<String> = stopped.iter().map(|unit| format!("-u {unit}")).collect();
+    Some(format!(
+        "started, but not running: {}. To see why: sudo journalctl -n 30 {}",
+        stopped.join(", "),
+        journal.join(" ")
+    ))
+}
+
+fn allow_data_paths() -> Result<()> {
+    // The services' configuration, which is not always this process's.
+    let environment = std::fs::read_to_string("/etc/default/rmail").unwrap_or_default();
+    let config = unit_paths::environment_value(&environment, "RMAIL_CONFIG")
+        .unwrap_or_else(|| rmail_common::config::INSTALLED_CONFIG.to_string());
+    let paths = StoragePaths::read(&config)?;
+    let mut mail_roots = vec![PathBuf::from(&paths.mail_root)];
+    // rmail_outbound takes it from there.
+    mail_roots
+        .extend(unit_paths::environment_value(&environment, "RMAIL_MAIL_ROOT").map(PathBuf::from));
+    let db_path = Path::new(&paths.db_path);
+    // The settings are in the database, which root must not open: SQLite
+    // would leave files there. A process that becomes its owner does.
+    let mut certificates = Vec::new();
+    if db_path.exists() {
+        let output = Command::new(std::env::current_exe()?)
+            .args(["service", "paths", "--certificates"])
+            .env("RMAIL_CONFIG", &config)
+            .output()
+            .context("reading the certificate settings")?;
+        if output.status.success() {
+            let list = String::from_utf8_lossy(&output.stdout);
+            certificates.extend(list.lines().map(PathBuf::from));
+        } else {
+            eprint!(
+                "Certificate directories were not checked. {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+    let changed = unit_paths::apply(
+        Path::new("/etc/systemd/system"),
+        RMAIL_SYSTEMD_UNITS,
+        &unit_paths::data_directories(&mail_roots, db_path),
+        &certificates,
+    )?;
+    if changed {
+        let _ = Command::new("systemctl").arg("daemon-reload").status();
+        println!("Restart the services to apply this: sudo rmail_ctl service restart");
+    } else {
+        println!("The services can write where the data is; nothing to change");
     }
     Ok(())
 }
 
 fn reload_services(opts: ServiceCommandOptions) -> Result<()> {
     let units = selected_units(&opts, false)?;
+    let mut restarted = Vec::new();
     for unit in units {
         if opts.dry_run {
             println!("systemctl reload {unit}");
@@ -2184,10 +2321,11 @@ fn reload_services(opts: ServiceCommandOptions) -> Result<()> {
             Ok(_) | Err(_) => {
                 eprintln!("reload unsupported or failed for {unit}; restarting");
                 run_systemctl("restart", unit, false)?;
+                restarted.push(unit);
             }
         }
     }
-    Ok(())
+    confirm_running(&restarted)
 }
 
 fn run_systemctl(action: &str, unit: &str, dry_run: bool) -> Result<()> {
@@ -2568,6 +2706,39 @@ mod two_factor_tests {
     }
 }
 
+#[cfg(test)]
+mod message_tests {
+    use super::*;
+
+    #[test]
+    fn services_that_stopped_again_are_named_with_where_to_look() {
+        let units = ["rmail_smtpd.service", "rmail_web.service"];
+        assert_eq!(not_running(&units, |_| true), None);
+        assert_eq!(
+            not_running(&units, |unit| unit != "rmail_web.service").unwrap(),
+            "started, but not running: rmail_web.service. \
+             To see why: sudo journalctl -n 30 -u rmail_web.service"
+        );
+    }
+
+    #[test]
+    fn only_an_unreachable_backup_file_is_blamed_on_its_place() {
+        use std::os::unix::fs::PermissionsExt;
+        if privileges::is_root() {
+            return; // root can reach anything
+        }
+        let td = tempfile::tempdir().unwrap();
+        let closed = td.path().join("root");
+        std::fs::create_dir(&closed).unwrap();
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let about_the_file = |path: &Path| denied_hint(Some(path)).contains("/var/backups/rmail");
+        assert!(about_the_file(&closed.join("x.tar.zst")));
+        assert!(!about_the_file(&td.path().join("new/x.tar.zst")));
+        assert!(!denied_hint(None).contains("/var/backups/rmail"));
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
 /// The files under `packaging/` and `config/` have to agree with each other
 /// and with this program; nothing else checks them before an installation.
 #[cfg(test)]
@@ -2604,6 +2775,15 @@ mod packaging_tests {
         }
         for name in RMAIL_SYSTEMD_UNITS {
             assert!(build.contains(name), "{name} is not enabled");
+        }
+    }
+
+    /// systemd deletes a `RuntimeDirectory` when its service stops. Shared by
+    /// all of them, it goes while the next one is being set up, which fails.
+    #[test]
+    fn the_units_share_no_directory_that_systemd_deletes() {
+        for unit in RMAIL_SYSTEMD_UNITS {
+            assert!(!self::unit(unit).contains("RuntimeDirectory="), "{unit}");
         }
     }
 

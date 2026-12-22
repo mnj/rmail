@@ -14,7 +14,6 @@ Group=rmail
 UMask=0077
 StateDirectory=rmail
 LogsDirectory=rmail
-RuntimeDirectory=rmail
 ConfigurationDirectory=rmail
 # Opens no listening ports.
 CapabilityBoundingSet=

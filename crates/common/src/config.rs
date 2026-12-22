@@ -1668,12 +1668,12 @@ timeout_ms = 2500
     #[test]
     fn tls_policy_parses_ocsp_response_path() {
         let cfg: Config = toml::from_str(
-            "[global]\nmail_root = \"mail\"\ndb_path = \"rmail.db\"\n[global.tls]\nocsp_response = \"/run/rmail/ocsp.der\"\n",
+            "[global]\nmail_root = \"mail\"\ndb_path = \"rmail.db\"\n[global.tls]\nocsp_response = \"/etc/rmail/ocsp.der\"\n",
         )
         .expect("config");
         assert_eq!(
             cfg.global.tls.ocsp_response.as_deref(),
-            Some("/run/rmail/ocsp.der")
+            Some("/etc/rmail/ocsp.der")
         );
     }
 
