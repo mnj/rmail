@@ -98,13 +98,11 @@ impl Fixture {
         let mut out = Vec::new();
         loop {
             let start = out.len();
-            let read = tokio::time::timeout(
-                std::time::Duration::from_secs(5),
-                self.reader.read_until(b'\n', &mut out),
-            )
-            .await
-            .expect("timed out")
-            .expect("read");
+            let read =
+                tokio::time::timeout(RESPONSE_TIMEOUT, self.reader.read_until(b'\n', &mut out))
+                    .await
+                    .expect("timed out")
+                    .expect("read");
             if read == 0 || out[start..].starts_with(done.as_bytes()) {
                 return out;
             }

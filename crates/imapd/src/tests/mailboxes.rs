@@ -590,7 +590,7 @@ async fn noop_and_idle_send_unsolicited_exists_for_new_delivery() {
     let status = read_until_contains_bounded(&mut reader, "A009 OK").await;
     assert!(status.iter().any(|line| line.contains("(RECENT 0)")));
     let _logout = read_until_contains_bounded(&mut reader, "A010 OK").await;
-    tokio::time::timeout(std::time::Duration::from_secs(5), server_task)
+    tokio::time::timeout(RESPONSE_TIMEOUT, server_task)
         .await
         .expect("server join timeout")
         .expect("join")

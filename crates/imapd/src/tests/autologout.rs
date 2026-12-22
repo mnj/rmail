@@ -55,7 +55,7 @@ async fn expect_bye_and_close(
         "* BYE Autologout; idle for too long"
     );
     let mut rest = String::new();
-    let read = tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut rest))
+    let read = tokio::time::timeout(RESPONSE_TIMEOUT, reader.read_line(&mut rest))
         .await
         .expect("connection closes");
     assert_eq!(read.expect("read"), 0, "unexpected data: {rest:?}");
