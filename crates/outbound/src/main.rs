@@ -65,6 +65,8 @@ struct MtaStsPolicy {
 
 #[derive(Debug, Clone)]
 struct CachedMtaStsPolicy {
+    /// The `id` in the `_mta-sts` TXT record when the policy was fetched.
+    id: String,
     policy: MtaStsPolicy,
     expires: Instant,
 }
@@ -2627,12 +2629,71 @@ async fn mta_sts_policy_for_domain(
     resolver: &TokioAsyncResolver,
     domain: &str,
 ) -> Option<MtaStsPolicy> {
-    let now = Instant::now();
-    if let Some(cached) = MTA_STS_CACHE.lock().await.get(domain).cloned()
-        && cached.expires > now
-    {
+    if let Some(cached) = cached_mta_sts_policy(domain).await {
         return Some(cached.policy);
     }
+    let id = mta_sts_dns_id(resolver, domain).await?;
+    let policy = fetch_mta_sts_policy(domain).await?;
+    cache_mta_sts_policy(domain, id, &policy).await;
+    Some(policy)
+}
+
+async fn cached_mta_sts_policy(domain: &str) -> Option<CachedMtaStsPolicy> {
+    MTA_STS_CACHE
+        .lock()
+        .await
+        .get(domain)
+        .filter(|cached| cached.expires > Instant::now())
+        .cloned()
+}
+
+/// The policy that replaced the cached one, if `dns_id` names another. A
+/// policy that cannot be fetched leaves the cached one in force (RFC 8461
+/// section 3.3).
+async fn updated_mta_sts_policy(
+    domain: &str,
+    dns_id: Option<String>,
+    fetch: impl Future<Output = Option<MtaStsPolicy>>,
+) -> Option<MtaStsPolicy> {
+    let id = dns_id?;
+    if cached_mta_sts_policy(domain)
+        .await
+        .is_some_and(|cached| cached.id == id)
+    {
+        return None;
+    }
+    let policy = fetch.await?;
+    cache_mta_sts_policy(domain, id, &policy).await;
+    Some(policy)
+}
+
+/// Attempt a delivery under `policy`. When an enforced policy may be what
+/// stopped it, ask for a `newer` one and try again under that: RFC 8461
+/// section 5.1 forbids giving up on a message before this check. Without it,
+/// a domain that moved its mail would be unreachable until the old policy's
+/// `max_age` ran out.
+async fn attempt_with_current_policy<T, F>(
+    policy: Option<MtaStsPolicy>,
+    attempt: impl Fn(Option<MtaStsPolicy>) -> F,
+    newer: impl Future<Output = Option<MtaStsPolicy>>,
+) -> anyhow::Result<T>
+where
+    F: Future<Output = anyhow::Result<T>>,
+{
+    let enforced = policy
+        .as_ref()
+        .is_some_and(|policy| policy.mode == MtaStsMode::Enforce);
+    let error = match attempt(policy).await {
+        Err(error) if enforced && !is_definitive(&error) => error,
+        result => return result,
+    };
+    match newer.await {
+        Some(policy) => attempt(Some(policy)).await,
+        None => Err(error),
+    }
+}
+
+async fn mta_sts_dns_id(resolver: &TokioAsyncResolver, domain: &str) -> Option<String> {
     let lookup = resolver
         .txt_lookup(format!("_mta-sts.{domain}"))
         .await
@@ -2648,7 +2709,10 @@ async fn mta_sts_policy_for_domain(
                 .collect::<String>()
         })
         .collect::<Vec<_>>();
-    let _id = parse_mta_sts_dns_id(&records)?;
+    parse_mta_sts_dns_id(&records)
+}
+
+async fn fetch_mta_sts_policy(domain: &str) -> Option<MtaStsPolicy> {
     let response = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::none())
@@ -2683,7 +2747,11 @@ async fn mta_sts_policy_for_domain(
     if bytes.len() > MAX_MTA_STS_POLICY_BYTES {
         return None;
     }
-    let policy = parse_mta_sts_policy(std::str::from_utf8(&bytes).ok()?).ok()?;
+    parse_mta_sts_policy(std::str::from_utf8(&bytes).ok()?).ok()
+}
+
+async fn cache_mta_sts_policy(domain: &str, id: String, policy: &MtaStsPolicy) {
+    let now = Instant::now();
     let mut cache = MTA_STS_CACHE.lock().await;
     cache.retain(|_, entry| entry.expires > now);
     if cache.len() >= MAX_MTA_STS_CACHE_ENTRIES
@@ -2698,11 +2766,11 @@ async fn mta_sts_policy_for_domain(
     cache.insert(
         domain.to_string(),
         CachedMtaStsPolicy {
+            id,
             policy: policy.clone(),
             expires,
         },
     );
-    Some(policy)
 }
 
 /// Where a domain wants its TLS reports (RFC 8460 section 3).
@@ -3099,6 +3167,72 @@ async fn deliver_to_remote(
     } else {
         None
     };
+    let delivery = Delivery {
+        resolver,
+        message_path,
+        message: &message,
+        envelope_from: envelope_from.as_deref(),
+        recipient: &recipient,
+        domain,
+        targets: &targets,
+        from_dns,
+        relay_route: relay_route.as_ref(),
+        connections,
+        tracking,
+        tracking_id,
+    };
+    attempt_with_current_policy(
+        mta_sts_policy,
+        // On the heap: the future of an attempt takes some 70 KB, and there
+        // may be two.
+        |policy| Box::pin(attempt_delivery(&delivery, policy)),
+        async {
+            let id = mta_sts_dns_id(resolver, domain).await;
+            updated_mta_sts_policy(domain, id, fetch_mta_sts_policy(domain)).await
+        },
+    )
+    .await
+}
+
+/// One message on its way to the hosts that take its recipient's mail.
+struct Delivery<'a> {
+    resolver: &'a TokioAsyncResolver,
+    message_path: &'a Path,
+    message: &'a QueuedMessage,
+    envelope_from: Option<&'a str>,
+    recipient: &'a str,
+    domain: &'a str,
+    targets: &'a [Target],
+    /// The targets are the domain's own MX hosts, not a delivery route.
+    from_dns: bool,
+    /// The route in use, when it carries relay credentials.
+    relay_route: Option<&'a rmail_common::transport::Route>,
+    connections: &'a ConnectionPool,
+    tracking: &'a TrackingHub,
+    tracking_id: &'a str,
+}
+
+/// Try the targets in turn until one accepts the message or refuses it for
+/// good.
+async fn attempt_delivery(
+    delivery: &Delivery<'_>,
+    mta_sts_policy: Option<MtaStsPolicy>,
+) -> anyhow::Result<Handoff> {
+    let &Delivery {
+        resolver,
+        message_path,
+        message,
+        envelope_from,
+        recipient,
+        domain,
+        targets,
+        from_dns,
+        relay_route,
+        connections,
+        tracking,
+        tracking_id,
+    } = delivery;
+    let mut targets = targets.iter().collect::<Vec<_>>();
     let mta_sts_enforced = mta_sts_policy
         .as_ref()
         .is_some_and(|policy| policy.mode == MtaStsMode::Enforce);
@@ -3147,7 +3281,7 @@ async fn deliver_to_remote(
     // task limit bounds simultaneous connections and transactions.
     let mut last_delivery_error = None;
     let started = Instant::now();
-    for target in &targets {
+    for target in targets {
         // A domain can list many hosts that each stall in every phase.
         if last_delivery_error.is_some() && started.elapsed() >= phase::ATTEMPT {
             break;
@@ -3246,7 +3380,7 @@ async fn deliver_to_remote(
                 .await
             }
         };
-        if fresh_session && let Some(route) = relay_route.as_ref() {
+        if fresh_session && let Some(route) = relay_route {
             note_relay_login(route, connection.as_ref().err()).await;
         }
         // TLS-RPT counts sessions, not messages: a reused connection is not new.
@@ -3317,9 +3451,9 @@ async fn deliver_to_remote(
         match smtp_send_file_with_reader(
             &mut connection.reader,
             message_path,
-            &message,
-            envelope_from.as_deref(),
-            &recipient,
+            message,
+            envelope_from,
+            recipient,
             &capabilities,
             Some(&mut trace),
         )
@@ -3329,7 +3463,7 @@ async fn deliver_to_remote(
                 trace.emit(
                     "transaction",
                     "delivered",
-                    Some(recipient.clone()),
+                    Some(recipient.to_string()),
                     Some(250),
                 );
                 let handoff = Handoff {
@@ -4475,6 +4609,80 @@ mod tests {
         assert!(!mta_sts_matches_mx(&policy, "evilmail.example.test"));
         assert!(parse_mta_sts_policy("version: STSv1\nmode: enforce\nmax_age: 1\n").is_err());
         assert!(parse_mta_sts_policy("version: STSv2\nmode: none\nmax_age: 1\n").is_err());
+    }
+
+    fn enforced_policy(mx: &str) -> MtaStsPolicy {
+        parse_mta_sts_policy(&format!(
+            "version: STSv1\nmode: enforce\nmx: {mx}\nmax_age: 86400\n"
+        ))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_cached_mta_sts_policy_is_replaced_only_when_the_dns_id_changes() {
+        let domain = "sts-cache.test";
+        let new = enforced_policy("new.test");
+        cache_mta_sts_policy(domain, "1".into(), &enforced_policy("old.test")).await;
+        let cached = || async { cached_mta_sts_policy(domain).await.unwrap().policy.mx };
+
+        let unexpected = async { panic!("fetched without need") };
+        assert!(
+            updated_mta_sts_policy(domain, Some("1".into()), unexpected)
+                .await
+                .is_none()
+        );
+        // No usable record, or no policy behind it: the cached policy stays.
+        let unexpected = async { panic!("fetched without an id") };
+        assert!(
+            updated_mta_sts_policy(domain, None, unexpected)
+                .await
+                .is_none()
+        );
+        assert!(
+            updated_mta_sts_policy(domain, Some("2".into()), async { None })
+                .await
+                .is_none()
+        );
+        assert_eq!(cached().await, ["old.test"]);
+
+        let updated = updated_mta_sts_policy(domain, Some("2".into()), async { Some(new) }).await;
+        assert_eq!(updated.unwrap().mx, ["new.test"]);
+        assert_eq!(cached().await, ["new.test"]);
+    }
+
+    #[tokio::test]
+    async fn a_delivery_stopped_by_an_outdated_policy_is_tried_under_the_new_one() {
+        // The domain's MX is now new.test.
+        let attempt = |policy: Option<MtaStsPolicy>| async move {
+            if policy.is_some_and(|policy| mta_sts_matches_mx(&policy, "new.test")) {
+                Ok("delivered")
+            } else {
+                anyhow::bail!("no recipient MX matches")
+            }
+        };
+        let old = || Some(enforced_policy("old.test"));
+        assert_eq!(
+            attempt_with_current_policy(old(), attempt, async {
+                Some(enforced_policy("new.test"))
+            })
+            .await
+            .unwrap(),
+            "delivered"
+        );
+        assert!(
+            attempt_with_current_policy(old(), attempt, async { None })
+                .await
+                .is_err()
+        );
+        // A recipient's refusal has nothing to do with the policy.
+        let refused =
+            |_| async { Err::<(), _>(rejected("RCPT TO", 550, "550 5.1.1 unknown\r\n".into())) };
+        let unexpected = async { panic!("policy checked without need") };
+        assert!(
+            attempt_with_current_policy(old(), refused, unexpected)
+                .await
+                .is_err()
+        );
     }
 
     #[test]
