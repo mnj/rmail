@@ -491,11 +491,17 @@ impl Session {
         // Quarantined mail (a DMARC quarantine policy, a scanner verdict) is
         // filed in the account's Junk folder, where every client shows it.
         let folder = if quarantine { "Junk" } else { "INBOX" };
-        let result = imap_state::set_storage_quota(mail_root, domain, local, quota_bytes)
-            .and_then(|()| {
-                imap_state::deliver_message_to(mail_root, domain, local, folder, stored, Vec::new())
-            })
-            .map(|(_uidvalidity, uid)| Some(uid));
+        let result = self
+            .sieve_store(
+                mail_root,
+                domain,
+                local,
+                quota_bytes,
+                folder,
+                stored,
+                Vec::new(),
+            )
+            .await;
         let stored = self
             .finish_local(
                 mail_root,
@@ -683,15 +689,17 @@ impl Session {
                     if keeps {
                         continue;
                     }
-                    let result = self.sieve_store(
-                        mail_root,
-                        domain,
-                        local,
-                        quota_bytes,
-                        "INBOX",
-                        filed,
-                        Vec::new(),
-                    );
+                    let result = self
+                        .sieve_store(
+                            mail_root,
+                            domain,
+                            local,
+                            quota_bytes,
+                            "INBOX",
+                            filed,
+                            Vec::new(),
+                        )
+                        .await;
                     let local = self
                         .finish_local(
                             mail_root,
@@ -708,15 +716,9 @@ impl Session {
                     kept |= local;
                 }
                 Action::Keep { flags } => {
-                    let result = self.sieve_store(
-                        mail_root,
-                        domain,
-                        local,
-                        quota_bytes,
-                        "INBOX",
-                        filed,
-                        flags,
-                    );
+                    let result = self
+                        .sieve_store(mail_root, domain, local, quota_bytes, "INBOX", filed, flags)
+                        .await;
                     let local = self
                         .finish_local(
                             mail_root,
@@ -734,15 +736,17 @@ impl Session {
                 }
                 Action::FileInto { folder, flags } => {
                     let mut target = folder.clone();
-                    let mut result = self.sieve_file_into(
-                        mail_root,
-                        domain,
-                        local,
-                        quota_bytes,
-                        &folder,
-                        filed,
-                        flags.clone(),
-                    );
+                    let mut result = self
+                        .sieve_file_into(
+                            mail_root,
+                            domain,
+                            local,
+                            quota_bytes,
+                            &folder,
+                            filed,
+                            flags.clone(),
+                        )
+                        .await;
                     // A folder that cannot be used falls back to the inbox
                     // (RFC 5228 section 4.1); a full mailbox does not.
                     if let Err(error) = &result
@@ -752,15 +756,17 @@ impl Session {
                     {
                         session_log!(self, "warn", "sieve_fileinto_failed", { "rcpt": rcpt, "folder": folder, "error": format!("{error:#}") });
                         target = "INBOX".to_string();
-                        result = self.sieve_store(
-                            mail_root,
-                            domain,
-                            local,
-                            quota_bytes,
-                            "INBOX",
-                            filed,
-                            flags,
-                        );
+                        result = self
+                            .sieve_store(
+                                mail_root,
+                                domain,
+                                local,
+                                quota_bytes,
+                                "INBOX",
+                                filed,
+                                flags,
+                            )
+                            .await;
                     }
                     let local = self
                         .finish_local(
@@ -818,15 +824,17 @@ impl Session {
         }
         if undone && !kept {
             let started = Instant::now();
-            let result = self.sieve_store(
-                mail_root,
-                domain,
-                local,
-                quota_bytes,
-                "INBOX",
-                filed,
-                Vec::new(),
-            );
+            let result = self
+                .sieve_store(
+                    mail_root,
+                    domain,
+                    local,
+                    quota_bytes,
+                    "INBOX",
+                    filed,
+                    Vec::new(),
+                )
+                .await;
             kept = self
                 .finish_local(
                     mail_root,
@@ -844,7 +852,9 @@ impl Session {
         Some(SieveOutcome { stored, kept })
     }
 
-    fn sieve_store(
+    /// Store the message in `folder`, off the async workers: this syncs the
+    /// file and the database, and may wait for another session's write.
+    async fn sieve_store(
         &self,
         mail_root: &Path,
         domain: &str,
@@ -854,15 +864,23 @@ impl Session {
         data: &Bytes,
         flags: Vec<String>,
     ) -> Result<Option<u64>> {
-        imap_state::set_storage_quota(mail_root, domain, local, quota_bytes)
-            .and_then(|()| {
-                imap_state::deliver_message_to(mail_root, domain, local, folder, data, flags)
-            })
-            .map(|(_uidvalidity, uid)| Some(uid))
+        let (root, domain, local) = (
+            mail_root.to_path_buf(),
+            domain.to_string(),
+            local.to_string(),
+        );
+        let (folder, data) = (folder.to_string(), data.clone());
+        store_blocking(move || {
+            imap_state::set_storage_quota(&root, &domain, &local, quota_bytes)?;
+            let (_uidvalidity, uid) =
+                imap_state::deliver_message_to(&root, &domain, &local, &folder, &data, flags)?;
+            Ok(Some(uid))
+        })
+        .await
     }
 
     /// `fileinto`: create the folder when it is missing, then store.
-    fn sieve_file_into(
+    async fn sieve_file_into(
         &self,
         mail_root: &Path,
         domain: &str,
@@ -872,10 +890,23 @@ impl Session {
         data: &Bytes,
         flags: Vec<String>,
     ) -> Result<Option<u64>> {
-        if !imap_state::folder_exists(mail_root, domain, local, folder)? {
-            imap_state::create_folder(mail_root, domain, local, folder)?;
+        {
+            let (root, domain, local) = (
+                mail_root.to_path_buf(),
+                domain.to_string(),
+                local.to_string(),
+            );
+            let folder = folder.to_string();
+            store_blocking(move || {
+                if !imap_state::folder_exists(&root, &domain, &local, &folder)? {
+                    imap_state::create_folder(&root, &domain, &local, &folder)?;
+                }
+                Ok(())
+            })
+            .await?;
         }
         self.sieve_store(mail_root, domain, local, quota_bytes, folder, data, flags)
+            .await
     }
 
     /// Send a vacation auto-reply at most once per sender and period.
@@ -1051,6 +1082,26 @@ fn out_of_space(db_path: &str, mail_root: &Path, mailbox: &db::Mailbox, size: u6
     }
     let (used, _) = imap_state::storage_quota(mail_root, domain, local)?;
     Ok(used >= limit || used.saturating_add(size) > limit)
+}
+
+/// Mailbox writes that may run at once. Tokio's blocking threads also serve
+/// DNS, file and database work, so a burst of deliveries must not take them
+/// all; the rest wait here without holding a thread.
+const MAX_CONCURRENT_STORES: usize = 64;
+static STORES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(MAX_CONCURRENT_STORES);
+
+/// Run a mailbox write on a blocking thread, at most
+/// [`MAX_CONCURRENT_STORES`] at a time.
+async fn store_blocking<T: Send + 'static>(
+    write: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let permit = STORES.acquire().await?;
+    tokio::task::spawn_blocking(move || {
+        // Held by the write itself: it goes on when the session is dropped.
+        let _permit = permit;
+        write()
+    })
+    .await?
 }
 
 /// True when `address` names the recipient itself. Recipients are already
