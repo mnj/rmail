@@ -26,6 +26,8 @@ impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + ?Sized> As
 
 const MAX_QUEUE_METADATA_BYTES: usize = 64 * 1024;
 const BDAT_CHUNK_BYTES: usize = 64 * 1024;
+/// Message lines are sent with DATA in blocks of about this size.
+const DATA_BLOCK_BYTES: usize = 32 * 1024;
 const MAX_MTA_STS_POLICY_BYTES: usize = 64 * 1024;
 const MAX_MTA_STS_CACHE_ENTRIES: usize = 1_024;
 const DNS_CACHE_ENTRIES: usize = 4_096;
@@ -1639,15 +1641,87 @@ fn sanitize_header_value(value: &str) -> String {
     sanitized.trim().to_string()
 }
 
+/// How long to wait for the server in each phase of a session, from the
+/// minimums in RFC 5321 section 4.5.3.2. Giving up sooner after the message
+/// was sent makes duplicates: the server may be about to accept it.
+mod phase {
+    use std::time::Duration;
+
+    pub const GREETING: Duration = Duration::from_secs(5 * 60);
+    /// EHLO, HELO and AUTH, for which the RFC names no limit.
+    pub const HELLO: Duration = Duration::from_secs(5 * 60);
+    /// The reply to STARTTLS, and then the handshake.
+    pub const STARTTLS: Duration = Duration::from_secs(2 * 60);
+    pub const MAIL: Duration = Duration::from_secs(5 * 60);
+    pub const RCPT: Duration = Duration::from_secs(5 * 60);
+    pub const DATA_START: Duration = Duration::from_secs(2 * 60);
+    /// Sending one block of the message.
+    pub const DATA_BLOCK: Duration = Duration::from_secs(3 * 60);
+    /// After the final dot or BDAT LAST.
+    pub const DATA_DONE: Duration = Duration::from_secs(10 * 60);
+    /// Checking that an idle session still works; a new one is cheap.
+    pub const NOOP: Duration = Duration::from_secs(60);
+    /// No further MX host is tried once an attempt has taken this long.
+    pub const ATTEMPT: Duration = Duration::from_secs(30 * 60);
+}
+
+/// The time allowed for sending a message. Every block has a limit of its
+/// own, but a server that takes each one just in time could still hold the
+/// delivery slot for days, so the whole transfer must average 4 KiB/s after
+/// a head start of ten minutes.
+struct TransferDeadline(tokio::time::Instant);
+
+impl TransferDeadline {
+    fn for_size(bytes: u64) -> Self {
+        const HEAD_START_SECS: u64 = 600;
+        const MIN_BYTES_PER_SEC: u64 = 4096;
+        // A size that needs more than a year is not a real one.
+        let seconds = (HEAD_START_SECS + bytes / MIN_BYTES_PER_SEC).min(31_536_000);
+        Self(tokio::time::Instant::now() + Duration::from_secs(seconds))
+    }
+
+    /// `limit`, or what is left of the whole transfer's time if that is less.
+    fn cap(&self, limit: Duration) -> Duration {
+        limit.min(
+            self.0
+                .saturating_duration_since(tokio::time::Instant::now()),
+        )
+    }
+}
+
+/// Send `data` and flush it, giving up when the server has not taken it all
+/// within `limit`.
+async fn send(
+    reader: &mut BufReader<Box<dyn AsyncStream>>,
+    data: &[u8],
+    limit: Duration,
+) -> anyhow::Result<()> {
+    tokio::time::timeout(limit, async {
+        reader.get_mut().write_all(data).await?;
+        reader.get_mut().flush().await
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("timed out sending to the SMTP server"))??;
+    Ok(())
+}
+
+/// Read one reply, all of whose lines must arrive within `limit`.
 async fn read_response<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    limit: Duration,
+) -> anyhow::Result<(u16, String)> {
+    tokio::time::timeout(limit, read_reply(reader))
+        .await
+        .map_err(|_| anyhow::anyhow!("timed out waiting for SMTP reply"))?
+}
+
+async fn read_reply<R: tokio::io::AsyncBufRead + Unpin>(
     reader: &mut R,
 ) -> anyhow::Result<(u16, String)> {
     let mut full = String::new();
     let mut expected_code = None;
     for _ in 0..100 {
-        let line = tokio::time::timeout(Duration::from_secs(60), read_reply_line(reader))
-            .await
-            .map_err(|_| anyhow::anyhow!("timed out waiting for SMTP reply"))??;
+        let line = read_reply_line(reader).await?;
         let line = std::str::from_utf8(&line)
             .map_err(|_| anyhow::anyhow!("SMTP reply is not valid ASCII/UTF-8"))?;
         full.push_str(line);
@@ -1823,7 +1897,7 @@ async fn smtp_send_with_reader(
         reader.get_mut().write_all(command.as_bytes()).await?;
         reader.get_mut().write_all(body).await?;
         reader.get_mut().flush().await?;
-        let (code, resp) = read_response(&mut *reader).await?;
+        let (code, resp) = read_response(&mut *reader, phase::DATA_DONE).await?;
         if code / 100 != 2 {
             return Err(rejected("BDAT", code, resp));
         }
@@ -1831,7 +1905,7 @@ async fn smtp_send_with_reader(
         // DATA fallback for servers that do not advertise RFC 3030 CHUNKING.
         reader.get_mut().write_all(b"DATA\r\n").await?;
         reader.get_mut().flush().await?;
-        let (code, resp) = read_response(&mut *reader).await?;
+        let (code, resp) = read_response(&mut *reader, phase::DATA_DONE).await?;
         if code != 354 {
             return Err(rejected("DATA", code, resp));
         }
@@ -1853,7 +1927,7 @@ async fn smtp_send_with_reader(
         reader.get_mut().write_all(b".\r\n").await?;
         reader.get_mut().flush().await?;
 
-        let (code, resp) = read_response(&mut *reader).await?;
+        let (code, resp) = read_response(&mut *reader, phase::DATA_DONE).await?;
         if code / 100 != 2 {
             return Err(rejected("DATA body", code, resp));
         }
@@ -1909,7 +1983,14 @@ async fn smtp_send_file_with_reader(
         )
         .await
     } else {
-        stream_data_file(reader, message_path, message.body_offset, trace).await
+        stream_data_file(
+            reader,
+            message_path,
+            message.body_offset,
+            message.body_len,
+            trace,
+        )
+        .await
     }
 }
 
@@ -1938,17 +2019,18 @@ async fn smtp_begin_transaction(
     if capabilities.pipelining {
         // RFC 2920: send MAIL and RCPT in one group, then read both replies
         // in order so the session stays in step even when MAIL fails.
-        reader
-            .get_mut()
-            .write_all(format!("{mailcmd}{rcptcmd}").as_bytes())
-            .await?;
+        send(
+            reader,
+            format!("{mailcmd}{rcptcmd}").as_bytes(),
+            phase::MAIL,
+        )
+        .await?;
         if let Some(trace) = trace.as_deref_mut() {
             trace.command("mail", &mailcmd, mailcmd.len());
             trace.command("rcpt", &rcptcmd, rcptcmd.len());
         }
-        reader.get_mut().flush().await?;
-        let (mail_code, mail_reply) = read_response(&mut *reader).await?;
-        let (rcpt_code, rcpt_reply) = read_response(&mut *reader).await?;
+        let (mail_code, mail_reply) = read_response(&mut *reader, phase::MAIL).await?;
+        let (rcpt_code, rcpt_reply) = read_response(&mut *reader, phase::RCPT).await?;
         if let Some(trace) = trace {
             trace.reply("mail", mail_code, &mail_reply);
             trace.reply("rcpt", rcpt_code, &rcpt_reply);
@@ -1962,12 +2044,11 @@ async fn smtp_begin_transaction(
         return Ok(());
     }
 
-    reader.get_mut().write_all(mailcmd.as_bytes()).await?;
+    send(reader, mailcmd.as_bytes(), phase::MAIL).await?;
     if let Some(trace) = trace.as_deref_mut() {
         trace.command("mail", &mailcmd, mailcmd.len());
     }
-    reader.get_mut().flush().await?;
-    let (code, resp) = read_response(&mut *reader).await?;
+    let (code, resp) = read_response(&mut *reader, phase::MAIL).await?;
     if let Some(trace) = trace.as_deref_mut() {
         trace.reply("mail", code, &resp);
     }
@@ -1975,12 +2056,11 @@ async fn smtp_begin_transaction(
         return Err(rejected("MAIL FROM", code, resp));
     }
 
-    reader.get_mut().write_all(rcptcmd.as_bytes()).await?;
+    send(reader, rcptcmd.as_bytes(), phase::RCPT).await?;
     if let Some(trace) = trace.as_deref_mut() {
         trace.command("rcpt", &rcptcmd, rcptcmd.len());
     }
-    reader.get_mut().flush().await?;
-    let (code, resp) = read_response(&mut *reader).await?;
+    let (code, resp) = read_response(&mut *reader, phase::RCPT).await?;
     if let Some(trace) = trace {
         trace.reply("rcpt", code, &resp);
     }
@@ -2033,7 +2113,7 @@ async fn smtp_quit(reader: &mut BufReader<Box<dyn AsyncStream>>) {
     if reader.get_mut().write_all(b"QUIT\r\n").await.is_ok()
         && reader.get_mut().flush().await.is_ok()
     {
-        let _ = read_response(&mut *reader).await;
+        let _ = read_response(&mut *reader, phase::DATA_DONE).await;
     }
 }
 
@@ -2045,6 +2125,7 @@ async fn stream_bdat_file(
     mut trace: Option<&mut DeliveryTrace<'_>>,
 ) -> anyhow::Result<()> {
     let mut file = open_message_body(message_path, body_offset).await?;
+    let deadline = TransferDeadline::for_size(body_len);
     let mut remaining = body_len;
     let mut buffer = [0u8; BDAT_CHUNK_BYTES];
     loop {
@@ -2055,19 +2136,28 @@ async fn stream_bdat_file(
         } else {
             format!("BDAT {chunk_len}\r\n")
         };
-        reader.get_mut().write_all(command.as_bytes()).await?;
+        send(reader, command.as_bytes(), deadline.cap(phase::DATA_BLOCK)).await?;
         if let Some(trace) = trace.as_deref_mut() {
             trace.command("bdat", &command, command.len());
         }
         if chunk_len != 0 {
             file.read_exact(&mut buffer[..chunk_len]).await?;
-            reader.get_mut().write_all(&buffer[..chunk_len]).await?;
+            send(
+                reader,
+                &buffer[..chunk_len],
+                deadline.cap(phase::DATA_BLOCK),
+            )
+            .await?;
             if let Some(trace) = trace.as_deref_mut() {
                 trace.bytes_out = trace.bytes_out.saturating_add(chunk_len as u64);
             }
         }
-        reader.get_mut().flush().await?;
-        let (code, response) = read_response(&mut *reader).await?;
+        let limit = if last {
+            phase::DATA_DONE
+        } else {
+            deadline.cap(phase::DATA_BLOCK)
+        };
+        let (code, response) = read_response(&mut *reader, limit).await?;
         if let Some(trace) = trace.as_deref_mut() {
             trace.reply("bdat", code, &response);
         }
@@ -2085,16 +2175,16 @@ async fn stream_data_file(
     reader: &mut BufReader<Box<dyn AsyncStream>>,
     message_path: &Path,
     body_offset: u64,
+    body_len: u64,
     mut trace: Option<&mut DeliveryTrace<'_>>,
 ) -> anyhow::Result<()> {
     let file = open_message_body(message_path, body_offset).await?;
     let mut body = BufReader::new(file);
-    reader.get_mut().write_all(b"DATA\r\n").await?;
+    send(reader, b"DATA\r\n", phase::DATA_START).await?;
     if let Some(trace) = trace.as_deref_mut() {
         trace.command("data", "DATA", 6);
     }
-    reader.get_mut().flush().await?;
-    let (code, response) = read_response(&mut *reader).await?;
+    let (code, response) = read_response(&mut *reader, phase::DATA_START).await?;
     if let Some(trace) = trace.as_deref_mut() {
         trace.reply("data", code, &response);
     }
@@ -2102,6 +2192,8 @@ async fn stream_data_file(
         return Err(rejected("DATA", code, response));
     }
 
+    let deadline = TransferDeadline::for_size(body_len);
+    let mut block = Vec::with_capacity(DATA_BLOCK_BYTES + 1_002);
     let mut line = Vec::with_capacity(1_000);
     loop {
         if !read_data_line(&mut body, &mut line).await? {
@@ -2118,23 +2210,24 @@ async fn stream_data_file(
             line.as_slice()
         };
         if line.starts_with(b".") {
-            reader.get_mut().write_all(b".").await?;
+            block.push(b'.');
+        }
+        block.extend_from_slice(line);
+        block.extend_from_slice(b"\r\n");
+        if block.len() >= DATA_BLOCK_BYTES {
+            send(reader, &block, deadline.cap(phase::DATA_BLOCK)).await?;
             if let Some(trace) = trace.as_deref_mut() {
-                trace.bytes_out += 1;
+                trace.bytes_out = trace.bytes_out.saturating_add(block.len() as u64);
             }
-        }
-        reader.get_mut().write_all(line).await?;
-        reader.get_mut().write_all(b"\r\n").await?;
-        if let Some(trace) = trace.as_deref_mut() {
-            trace.bytes_out = trace.bytes_out.saturating_add((line.len() + 2) as u64);
+            block.clear();
         }
     }
-    reader.get_mut().write_all(b".\r\n").await?;
+    block.extend_from_slice(b".\r\n");
+    send(reader, &block, deadline.cap(phase::DATA_BLOCK)).await?;
     if let Some(trace) = trace.as_deref_mut() {
-        trace.bytes_out = trace.bytes_out.saturating_add(3);
+        trace.bytes_out = trace.bytes_out.saturating_add(block.len() as u64);
     }
-    reader.get_mut().flush().await?;
-    let (code, response) = read_response(&mut *reader).await?;
+    let (code, response) = read_response(&mut *reader, phase::DATA_DONE).await?;
     if let Some(trace) = trace {
         trace.reply("data_complete", code, &response);
     }
@@ -3008,7 +3101,12 @@ async fn deliver_to_remote(
     // connection stays owned by one delivery task at a time, while the worker's
     // task limit bounds simultaneous connections and transactions.
     let mut last_delivery_error = None;
+    let started = Instant::now();
     for target in &targets {
+        // A domain can list many hosts that each stall in every phase.
+        if last_delivery_error.is_some() && started.elapsed() >= phase::ATTEMPT {
+            break;
+        }
         let port = target.port;
         let key = DestinationKey {
             host: target.host.trim_end_matches('.').to_ascii_lowercase(),
@@ -3224,12 +3322,11 @@ async fn smtp_noop(
     connection: &mut SmtpConnection,
     mut trace: Option<&mut DeliveryTrace<'_>>,
 ) -> anyhow::Result<()> {
-    connection.reader.get_mut().write_all(b"NOOP\r\n").await?;
+    send(&mut connection.reader, b"NOOP\r\n", phase::NOOP).await?;
     if let Some(trace) = trace.as_deref_mut() {
         trace.command("noop", "NOOP", 6);
     }
-    connection.reader.get_mut().flush().await?;
-    let (code, response) = read_response(&mut connection.reader).await?;
+    let (code, response) = read_response(&mut connection.reader, phase::NOOP).await?;
     if let Some(trace) = trace {
         trace.reply("noop", code, &response);
     }
@@ -3283,24 +3380,22 @@ async fn establish_smtp_connection(
     };
     let mut reader = BufReader::new(boxed_stream);
 
-    let (code, banner) = read_response(&mut reader).await?;
+    let (code, banner) = read_response(&mut reader, phase::GREETING).await?;
     trace.reply("greeting", code, &banner);
     if code != 220 {
         return Err(rejected("connection greeting", code, banner));
     }
 
     let ehlo = format!("EHLO {}\r\n", helo_name());
-    reader.get_mut().write_all(ehlo.as_bytes()).await?;
+    send(&mut reader, ehlo.as_bytes(), phase::HELLO).await?;
     trace.command("ehlo", ehlo.trim_end(), ehlo.len());
-    reader.get_mut().flush().await?;
-    let (code, ehlo_response) = read_response(&mut reader).await?;
+    let (code, ehlo_response) = read_response(&mut reader, phase::HELLO).await?;
     trace.reply("ehlo", code, &ehlo_response);
     let mut capabilities = if code != 250 {
         let helo = format!("HELO {}\r\n", helo_name());
-        reader.get_mut().write_all(helo.as_bytes()).await?;
+        send(&mut reader, helo.as_bytes(), phase::HELLO).await?;
         trace.command("helo", helo.trim_end(), helo.len());
-        reader.get_mut().flush().await?;
-        let (code, response) = read_response(&mut reader).await?;
+        let (code, response) = read_response(&mut reader, phase::HELLO).await?;
         trace.reply("helo", code, &response);
         if code != 250 {
             return Err(rejected("HELO", code, response));
@@ -3311,10 +3406,9 @@ async fn establish_smtp_connection(
     };
 
     if !implicit_tls && capabilities.starttls {
-        reader.get_mut().write_all(b"STARTTLS\r\n").await?;
+        send(&mut reader, b"STARTTLS\r\n", phase::STARTTLS).await?;
         trace.command("starttls", "STARTTLS", 10);
-        reader.get_mut().flush().await?;
-        let (code, response) = read_response(&mut reader).await?;
+        let (code, response) = read_response(&mut reader, phase::STARTTLS).await?;
         trace.reply("starttls", code, &response);
         if code != 220 {
             return Err(rejected("STARTTLS", code, response));
@@ -3328,17 +3422,15 @@ async fn establish_smtp_connection(
         tls = auth;
         trace.emit("tls", "encrypted", Some(host.to_string()), None);
 
-        reader.get_mut().write_all(ehlo.as_bytes()).await?;
+        send(&mut reader, ehlo.as_bytes(), phase::HELLO).await?;
         trace.command("ehlo", ehlo.trim_end(), ehlo.len());
-        reader.get_mut().flush().await?;
-        let (code, ehlo_response) = read_response(&mut reader).await?;
+        let (code, ehlo_response) = read_response(&mut reader, phase::HELLO).await?;
         trace.reply("ehlo", code, &ehlo_response);
         if code != 250 {
             let helo = format!("HELO {}\r\n", helo_name());
-            reader.get_mut().write_all(helo.as_bytes()).await?;
+            send(&mut reader, helo.as_bytes(), phase::HELLO).await?;
             trace.command("helo", helo.trim_end(), helo.len());
-            reader.get_mut().flush().await?;
-            let (code, response) = read_response(&mut reader).await?;
+            let (code, response) = read_response(&mut reader, phase::HELLO).await?;
             trace.reply("helo", code, &response);
             if code != 250 {
                 return Err(rejected("HELO after STARTTLS", code, response));
@@ -3384,13 +3476,14 @@ async fn establish_smtp_connection(
         use base64::Engine;
         let token =
             base64::engine::general_purpose::STANDARD.encode(format!("\0{user}\0{password}"));
-        reader
-            .get_mut()
-            .write_all(format!("AUTH PLAIN {token}\r\n").as_bytes())
-            .await?;
+        send(
+            &mut reader,
+            format!("AUTH PLAIN {token}\r\n").as_bytes(),
+            phase::HELLO,
+        )
+        .await?;
         trace.command("auth", "AUTH PLAIN ****", 0);
-        reader.get_mut().flush().await?;
-        let (code, response) = read_response(&mut reader).await?;
+        let (code, response) = read_response(&mut reader, phase::HELLO).await?;
         trace.reply("auth", code, &response);
         if code != 235 {
             return Err(rejected("AUTH", code, response));
@@ -3899,6 +3992,113 @@ mod tests {
         assert!(stream.peer_addr().unwrap().is_ipv6());
     }
 
+    /// A queued message whose body is `body`, for the streaming functions.
+    fn message_file(body: &[u8]) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("message.eml");
+        std::fs::write(&path, body).unwrap();
+        (dir, path)
+    }
+
+    fn client(stream: tokio::io::DuplexStream) -> BufReader<Box<dyn AsyncStream>> {
+        BufReader::new(Box::new(stream))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_server_gets_the_time_the_standard_allows() {
+        // Accepting a message may take nearly ten minutes.
+        let (ours, theirs) = tokio::io::duplex(4096);
+        let server = tokio::spawn(async move {
+            let mut server = BufReader::new(theirs);
+            let mut line = String::new();
+            server.read_line(&mut line).await.unwrap();
+            assert_eq!(line, "DATA\r\n");
+            tokio::time::sleep(Duration::from_secs(110)).await;
+            server.get_mut().write_all(b"354 go\r\n").await.unwrap();
+            while line != ".\r\n" {
+                line.clear();
+                server.read_line(&mut line).await.unwrap();
+            }
+            tokio::time::sleep(Duration::from_secs(590)).await;
+            server.get_mut().write_all(b"250 done\r\n").await.unwrap();
+        });
+        let body = b"Subject: x\r\n\r\n.dot\r\n";
+        let (_dir, path) = message_file(body);
+        stream_data_file(&mut client(ours), &path, 0, body.len() as u64, None)
+            .await
+            .unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reply_that_trickles_in_does_not_extend_its_time() {
+        let (ours, mut theirs) = tokio::io::duplex(4096);
+        tokio::spawn(async move {
+            // A new line every 59 seconds, without ever finishing the reply.
+            while theirs.write_all(b"250-more\r\n").await.is_ok() {
+                tokio::time::sleep(Duration::from_secs(59)).await;
+            }
+        });
+        let started = tokio::time::Instant::now();
+        let error = read_response(&mut client(ours), phase::RCPT)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("timed out"), "{error:#}");
+        assert_eq!(started.elapsed().as_secs(), 300);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_server_that_stops_reading_releases_the_delivery() {
+        let (ours, theirs) = tokio::io::duplex(1024);
+        let started = tokio::time::Instant::now();
+        let body = vec![b'x'; 100_000];
+        let (_dir, path) = message_file(&body);
+        let error = tokio::time::timeout(
+            Duration::from_secs(3600),
+            stream_bdat_file(&mut client(ours), &path, 0, body.len() as u64, None),
+        )
+        .await
+        .expect("the write gave up by itself")
+        .unwrap_err();
+        assert!(error.to_string().contains("timed out sending"), "{error:#}");
+        assert!(started.elapsed() <= phase::DATA_BLOCK + Duration::from_secs(1));
+        drop(theirs);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_server_that_takes_each_block_just_in_time_is_cut_off() {
+        let (ours, theirs) = tokio::io::duplex(1024);
+        let server = tokio::spawn(async move {
+            // Read a chunk, then answer it as late as is allowed.
+            let mut server = BufReader::new(theirs);
+            let mut chunk = vec![0; BDAT_CHUNK_BYTES];
+            let mut chunks = 0;
+            loop {
+                let mut command = String::new();
+                if server.read_line(&mut command).await.unwrap_or(0) == 0
+                    || server.read_exact(&mut chunk).await.is_err()
+                {
+                    return chunks;
+                }
+                chunks += 1;
+                tokio::time::sleep(Duration::from_secs(170)).await;
+                if server.get_mut().write_all(b"250 ok\r\n").await.is_err() {
+                    return chunks;
+                }
+            }
+        });
+        let body = vec![b'x'; 40 * BDAT_CHUNK_BYTES];
+        let (_dir, path) = message_file(&body);
+        let started = tokio::time::Instant::now();
+        let error = stream_bdat_file(&mut client(ours), &path, 0, body.len() as u64, None)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("timed out"), "{error:#}");
+        // Ten minutes and 2.5 MiB at 4 KiB/s, not 40 times 170 seconds.
+        assert_eq!(started.elapsed().as_secs(), 600 + 640);
+        assert!(server.await.unwrap() < 10);
+    }
+
     #[test]
     fn relayed_notification_names_both_mtas_and_the_arrival_time() {
         let mut control = rmail_common::outbound::QueueControl::new(0);
@@ -4125,17 +4325,17 @@ mod tests {
     #[tokio::test]
     async fn reply_parser_enforces_crlf_bounds_and_multiline_code_consistency() {
         let mut valid = BufReader::new(&b"250-mail.example\r\n250-8BITMIME\r\n250 OK\r\n"[..]);
-        let (code, response) = read_response(&mut valid).await.unwrap();
+        let (code, response) = read_reply(&mut valid).await.unwrap();
         assert_eq!(code, 250);
         assert!(response.contains("8BITMIME"));
 
         let mut inconsistent = BufReader::new(&b"250-first\r\n251 second\r\n"[..]);
-        assert!(read_response(&mut inconsistent).await.is_err());
+        assert!(read_reply(&mut inconsistent).await.is_err());
         let mut bare_lf = BufReader::new(&b"250 OK\n"[..]);
-        assert!(read_response(&mut bare_lf).await.is_err());
+        assert!(read_reply(&mut bare_lf).await.is_err());
         let overlong = format!("250 {}\r\n", "x".repeat(509));
         let mut overlong = BufReader::new(overlong.as_bytes());
-        assert!(read_response(&mut overlong).await.is_err());
+        assert!(read_reply(&mut overlong).await.is_err());
     }
 
     #[tokio::test]

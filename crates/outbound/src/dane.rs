@@ -119,6 +119,7 @@ pub(crate) enum TlsAuth {
 
 static NAME_SERVERS: OnceCell<Vec<IpAddr>> = OnceCell::const_new();
 const DNS_TIMEOUT: Duration = Duration::from_secs(10);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(120);
 
 async fn name_servers() -> Result<&'static [IpAddr]> {
     NAME_SERVERS
@@ -337,9 +338,9 @@ where
     builder.set_verify(SslVerifyMode::NONE);
     let ssl = builder.build().configure()?.into_ssl(host)?;
     let mut tls = SslStream::new(ssl, stream)?;
-    Pin::new(&mut tls)
-        .connect()
+    tokio::time::timeout(HANDSHAKE_TIMEOUT, Pin::new(&mut tls).connect())
         .await
+        .map_err(|_| anyhow::anyhow!("TLS handshake with {host} timed out"))?
         .map_err(|error| anyhow::anyhow!("TLS handshake with {host} failed: {error}"))?;
 
     let pkix = tls.ssl().verify_result();
