@@ -1475,7 +1475,9 @@ password when two-factor sign-in is on) and the webmail host as the server.
 - Mail: the folder list (and creating, renaming and deleting folders), mail with read and flagged
   state both ways, deleting (to Trash) and moving, whole messages and attachments on request,
   sending, replying and forwarding (with a copy in Sent; the original is quoted or attached by
-  the server when the phone leaves that to it), push (Ping) and the sync window the phone picks.
+  the server when the phone leaves that to it, without whom it was secretly sent to), push (Ping)
+  and the sync window the phone picks. A message the phone sends again because it got no answer
+  goes out once.
 - Search on the server: mail in every folder, or one, by text and date; and people in the
   domain's address list, if the domain has its directory turned on.
 - Out of office: the phone's automatic reply is the account's vacation response, the same one
@@ -1488,8 +1490,8 @@ password when two-factor sign-in is on) and the webmail host as the server.
   ActiveSync has no words for is shown as the nearest it has, and kept unless the phone changes
   it. Of a meeting someone else organizes, only the reminder, privacy and busy state can be
   changed on the phone; anything else goes back as it was. Inviting guests from the phone sends
-  invitations as webmail does. Subscribed calendars are read-only, and calendars shared with the user stay in
-  webmail and CalDAV.
+  invitations as webmail does, and a change only the user sees (a reminder) tells nobody.
+  Subscribed calendars are read-only, and calendars shared with the user stay in webmail and CalDAV.
 - Tasks: each calendar that takes to-dos is also a tasks folder (the default one is the phone's
   Tasks), with the title, notes, due date, importance (high, normal, low) and done state both ways;
   repeat rules and alarms stay as they are.
