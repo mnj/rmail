@@ -30,7 +30,7 @@ const MAX_CONDITIONS: usize = 20;
 const MAX_ACTIONS: usize = 10;
 const MAX_VALUE_CHARS: usize = 500;
 const MAX_SUBJECT_CHARS: usize = 200;
-const MAX_REPLY_CHARS: usize = 20_000;
+pub(crate) const MAX_REPLY_CHARS: usize = 20_000;
 /// A hand-edited script; as ManageSieve allows.
 const MAX_SCRIPT_BYTES: usize = 1 << 20;
 

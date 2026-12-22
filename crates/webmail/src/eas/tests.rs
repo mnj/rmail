@@ -1677,3 +1677,74 @@ async fn recurring_events_sync_both_ways() {
     let (quiet, _) = exchange(&state, &calendar, &key, Vec::new()).await;
     assert!(quiet.child("AirSync:Commands").is_none(), "{quiet:?}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn out_of_office_is_the_vacation_response() {
+    let td = tempfile::tempdir().unwrap();
+    let state = phone(&td);
+    let oof = |inner: Element| {
+        Element::new("Settings:Settings").with(Element::new("Settings:Oof").with(inner))
+    };
+    let mut set = Element::new("Settings:Set")
+        .with(Element::text("Settings:OofState", "2"))
+        .with(Element::text(
+            "Settings:StartTime",
+            "2026-12-24T08:00:00.000Z",
+        ))
+        .with(Element::text(
+            "Settings:EndTime",
+            "2027-01-04T08:00:00.000Z",
+        ));
+    for (audience, enabled) in [
+        ("Settings:AppliesToInternal", "1"),
+        ("Settings:AppliesToExternalKnown", "1"),
+        ("Settings:AppliesToExternalUnknown", "0"),
+    ] {
+        set.push(
+            Element::new("Settings:OofMessage")
+                .with(Element::new(audience))
+                .with(Element::text("Settings:Enabled", enabled))
+                .with(Element::text("Settings:ReplyMessage", "Back in January."))
+                .with(Element::text("Settings:BodyType", "Text")),
+        );
+    }
+    let answer = call(&state, "Settings", Some(&oof(set.clone()))).await;
+    let status = |answer: &Element| {
+        answer
+            .child("Settings:Oof")
+            .and_then(|oof| oof.value("Settings:Status"))
+            .unwrap()
+    };
+    assert_eq!(status(&answer), "1");
+    let stored =
+        rmail_common::db::get_vacation_response(&state.db_path, "user@example.test").unwrap();
+    assert!(stored.enabled && stored.contacts_only);
+    assert_eq!(stored.text_body.as_deref(), Some("Back in January."));
+    assert_eq!(
+        (stored.from_date, stored.to_date),
+        (Some(1_798_099_200), Some(1_799_049_600))
+    );
+
+    let get = Element::new("Settings:Get").with(Element::text("Settings:BodyType", "HTML"));
+    let answer = call(&state, "Settings", Some(&oof(get))).await;
+    let shown = answer
+        .child("Settings:Oof")
+        .and_then(|oof| oof.child("Settings:Get"))
+        .unwrap();
+    assert_eq!(shown.value("Settings:OofState").as_deref(), Some("2"));
+    let messages: Vec<_> = shown.children_named("Settings:OofMessage").collect();
+    assert_eq!(messages.len(), 3);
+    assert_eq!(
+        messages[0].value("Settings:ReplyMessage").as_deref(),
+        Some("Back in January.")
+    );
+
+    // Refused as a whole: no end.
+    set.children.retain(|c| !c.is("Settings:EndTime"));
+    let answer = call(&state, "Settings", Some(&oof(set))).await;
+    assert_eq!(status(&answer), "2");
+    assert_eq!(
+        rmail_common::db::get_vacation_response(&state.db_path, "user@example.test").unwrap(),
+        stored
+    );
+}

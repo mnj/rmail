@@ -38,7 +38,7 @@ mod crypto;
 pub(crate) mod events;
 mod files;
 pub(crate) mod invitations;
-mod mail_rules;
+pub(crate) mod mail_rules;
 mod notes;
 mod oidc;
 mod organize;

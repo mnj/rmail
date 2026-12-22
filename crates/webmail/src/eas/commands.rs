@@ -1681,9 +1681,8 @@ fn settings(account: &Account, request: Option<&Element>) -> anyhow::Result<Elem
                 ),
         );
     }
-    if request.child("Settings:Oof").is_some() {
-        // Out of office is set in webmail.
-        response.push(Element::new("Settings:Oof").with(Element::text("Settings:Status", "1")));
+    if let Some(oof) = request.child("Settings:Oof") {
+        response.push(super::oof::oof(account, oof)?);
     }
     Ok(response)
 }

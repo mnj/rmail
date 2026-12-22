@@ -16,6 +16,7 @@
 mod calendar;
 mod commands;
 mod notes;
+mod oof;
 mod pim;
 mod state;
 pub(crate) mod wbxml;
