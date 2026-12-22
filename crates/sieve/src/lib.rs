@@ -1,6 +1,6 @@
 //! A Sieve (RFC 5228) parser and interpreter with the `fileinto`, `envelope`,
-//! `imap4flags`, `copy`, `body`, `relational`, `vacation` and `mailbox`
-//! extensions.
+//! `imap4flags`, `copy`, `body`, `relational`, `vacation`, `mailbox` and
+//! `variables` extensions.
 //!
 //! The crate does no I/O: [`Script::parse`] validates a script and
 //! [`Script::run_for`] returns the actions a delivery agent should carry out,
@@ -19,6 +19,7 @@ mod lexer;
 mod matching;
 mod message;
 mod parser;
+mod text;
 mod vacation;
 
 use std::fmt;
@@ -33,10 +34,16 @@ pub use parser::SUPPORTED_EXTENSIONS;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
-    Syntax { line: usize, message: String },
+    Syntax {
+        line: usize,
+        message: String,
+    },
     Limit(&'static str),
     /// The account could not be asked.
     Host(String),
+    /// Something only the running script could find out, such as an address
+    /// put together from variables that is none.
+    Runtime(String),
 }
 
 impl Error {
@@ -53,6 +60,7 @@ impl fmt::Display for Error {
         match self {
             Self::Syntax { line, message } => write!(f, "line {line}: {message}"),
             Self::Limit(what) => write!(f, "script limit exceeded: {what}"),
+            Self::Runtime(message) => f.write_str(message),
             Self::Host(error) => write!(f, "looking up the account: {error}"),
         }
     }
@@ -64,6 +72,8 @@ impl std::error::Error for Error {}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Script {
     pub(crate) commands: Vec<Cmd>,
+    /// `variables` is in effect.
+    pub(crate) variables: bool,
 }
 
 impl Script {

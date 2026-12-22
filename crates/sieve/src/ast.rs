@@ -1,5 +1,7 @@
 //! Typed representation of a compiled script.
 
+use crate::text::Text;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Rel {
     Gt,
@@ -44,7 +46,7 @@ pub enum AddrPart {
 pub enum BodyPart {
     Raw,
     /// Parts of these types, decoded.
-    Content(Vec<String>),
+    Content(Vec<Text>),
     /// The text parts, decoded.
     Text,
 }
@@ -56,22 +58,22 @@ pub enum Test {
     Not(Box<Test>),
     AllOf(Vec<Test>),
     AnyOf(Vec<Test>),
-    Exists(Vec<String>),
+    Exists(Vec<Text>),
     Header {
-        names: Vec<String>,
-        keys: Vec<String>,
+        names: Vec<Text>,
+        keys: Vec<Text>,
         m: Match,
     },
     Address {
         part: AddrPart,
-        names: Vec<String>,
-        keys: Vec<String>,
+        names: Vec<Text>,
+        keys: Vec<Text>,
         m: Match,
     },
     Envelope {
         part: AddrPart,
-        names: Vec<String>,
-        keys: Vec<String>,
+        names: Vec<Text>,
+        keys: Vec<Text>,
         m: Match,
     },
     Size {
@@ -80,17 +82,26 @@ pub enum Test {
     },
     Body {
         what: BodyPart,
-        keys: Vec<String>,
+        keys: Vec<Text>,
         m: Match,
     },
     /// Every one of these mailboxes exists (RFC 5490 section 3.1).
-    MailboxExists(Vec<String>),
+    MailboxExists(Vec<Text>),
+    /// `string` (RFC 5229 section 5).
+    String {
+        source: Vec<Text>,
+        keys: Vec<Text>,
+        m: Match,
+    },
     HasFlag {
-        keys: Vec<String>,
+        /// Variables to look in; empty for the current flags.
+        variables: Vec<String>,
+        keys: Vec<Text>,
         m: Match,
     },
 }
 
+/// A `vacation` action, ready to be carried out.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Vacation {
     pub reason: String,
@@ -102,6 +113,49 @@ pub struct Vacation {
     pub handle: Option<String>,
 }
 
+/// A `vacation` command as written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VacationCmd {
+    pub reason: Text,
+    pub subject: Option<Text>,
+    pub from: Option<Text>,
+    pub days: u32,
+    pub addresses: Vec<Text>,
+    pub mime: bool,
+    pub handle: Option<Text>,
+}
+
+/// What `set` does to a value before storing it (RFC 5229 section 4.1), in
+/// the order they apply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Modifier {
+    Lower,
+    Upper,
+    LowerFirst,
+    UpperFirst,
+    QuoteWildcard,
+    Length,
+}
+
+impl Modifier {
+    /// Modifiers of one group exclude each other.
+    pub fn group(self) -> u8 {
+        match self {
+            Self::Lower | Self::Upper => 40,
+            Self::LowerFirst | Self::UpperFirst => 30,
+            Self::QuoteWildcard => 20,
+            Self::Length => 10,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlagChange {
+    Set,
+    Add,
+    Remove,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Cmd {
     /// `if` and its `elsif`s in order, then `else`. A list, not one nested
@@ -111,21 +165,29 @@ pub enum Cmd {
         otherwise: Vec<Cmd>,
     },
     Keep {
-        flags: Option<Vec<String>>,
+        flags: Option<Vec<Text>>,
     },
     Discard,
     Stop,
     FileInto {
-        folder: String,
+        folder: Text,
         copy: bool,
-        flags: Option<Vec<String>>,
+        flags: Option<Vec<Text>>,
     },
     Redirect {
-        address: String,
+        address: Text,
         copy: bool,
     },
-    SetFlag(Vec<String>),
-    AddFlag(Vec<String>),
-    RemoveFlag(Vec<String>),
-    Vacation(Vacation),
+    Set {
+        name: String,
+        value: Text,
+        modifiers: Vec<Modifier>,
+    },
+    Flags {
+        change: FlagChange,
+        /// The variable changed; the current flags when there is none.
+        variable: Option<String>,
+        flags: Vec<Text>,
+    },
+    Vacation(VacationCmd),
 }

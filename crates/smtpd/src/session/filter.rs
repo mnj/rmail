@@ -1,11 +1,42 @@
 //! Running the recipient's Sieve script: the account it asks about.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use bytes::Bytes;
 use rmail_common::imap_state;
 use rmail_sieve::{Error, Host, Message, Outcome, Script};
+
+/// Folders an account may have before scripts stop adding more. Folder names
+/// can come from the message (`fileinto "lists.${1}"`), so whoever writes to
+/// the account would otherwise decide how many there are.
+const MAX_FOLDERS: usize = 1000;
+const MAX_FOLDER_NAME_BYTES: usize = 255;
+
+/// Create the folder `fileinto` names when it is missing. An error files the
+/// message in the inbox.
+pub(super) fn ensure_folder(root: &Path, domain: &str, local: &str, name: &str) -> Result<()> {
+    ensure_folder_within(MAX_FOLDERS, root, domain, local, name)
+}
+
+fn ensure_folder_within(
+    max_folders: usize,
+    root: &Path,
+    domain: &str,
+    local: &str,
+    name: &str,
+) -> Result<()> {
+    if imap_state::folder_exists(root, domain, local, name)? {
+        return Ok(());
+    }
+    if name.len() > MAX_FOLDER_NAME_BYTES || name.contains(char::is_control) {
+        anyhow::bail!("not a folder name");
+    }
+    if imap_state::list_folders(root, domain, local)?.len() >= max_folders {
+        anyhow::bail!("the account has {max_folders} folders or more");
+    }
+    imap_state::create_folder(root, domain, local, name)
+}
 
 /// What a run needs, owned, so it can leave the async threads: scripts read
 /// the mail store and may compare a lot of text.
@@ -43,5 +74,27 @@ impl Host for Filter {
         }
         imap_state::folder_exists(&self.mail_root, &self.domain, &self.local, name)
             .map_err(host_error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scripts_stop_adding_folders_at_the_limit() {
+        let td = tempfile::tempdir().unwrap();
+        let has = imap_state::list_folders(td.path(), "example.test", "user")
+            .unwrap()
+            .len();
+        let ensure =
+            |name: &str| ensure_folder_within(has + 2, td.path(), "example.test", "user", name);
+        ensure("One").unwrap();
+        ensure("Two").unwrap();
+        assert!(ensure("Three").is_err());
+        // One that is there can still be used.
+        ensure("One").unwrap();
+        assert!(ensure(&"x".repeat(300)).is_err());
+        assert!(ensure("a\nb").is_err());
     }
 }

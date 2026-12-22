@@ -4,6 +4,7 @@ use std::collections::HashSet;
 
 use crate::ast::*;
 use crate::lexer::{Tok, Token, lex};
+use crate::text::{Text, is_variable_name};
 use crate::{Error, Script};
 
 const MAX_DEPTH: usize = 32;
@@ -19,6 +20,7 @@ pub const SUPPORTED_EXTENSIONS: &[&str] = &[
     "relational",
     "vacation",
     "mailbox",
+    "variables",
     "comparator-i;ascii-casemap",
     "comparator-i;octet",
     "comparator-i;ascii-numeric",
@@ -273,6 +275,38 @@ impl Compiler {
         }
     }
 
+    /// A string argument with its variable references found.
+    fn compile(&self, source: &str, line: usize) -> Result<Text, Error> {
+        if self.ext.contains("variables") {
+            Text::with_variables(source).map_err(|message| Error::syntax(line, message))
+        } else {
+            Ok(Text::literal(source))
+        }
+    }
+
+    fn text(&self, arg: &Arg, line: usize, what: &str) -> Result<Text, Error> {
+        self.compile(&one_string(arg, line, what)?, line)
+    }
+
+    fn texts(&self, arg: &Arg, line: usize, what: &str) -> Result<Vec<Text>, Error> {
+        strings(arg, line, what)?
+            .iter()
+            .map(|source| self.compile(source, line))
+            .collect()
+    }
+
+    /// The name of a variable a command writes or a test reads.
+    fn variable(&self, name: &str, line: usize) -> Result<String, Error> {
+        self.need("variables", line)?;
+        if !is_variable_name(name) {
+            return Err(Error::syntax(
+                line,
+                format!("invalid variable name {name:?}"),
+            ));
+        }
+        Ok(name.to_ascii_lowercase())
+    }
+
     fn matcher(
         &self,
         parsed: &Parsed,
@@ -413,7 +447,11 @@ impl Compiler {
             "exists" => {
                 arity(1)?;
                 no_tests()?;
-                Ok(Test::Exists(strings(&parsed.pos[0], line, "header names")?))
+                Ok(Test::Exists(self.texts(
+                    &parsed.pos[0],
+                    line,
+                    "header names",
+                )?))
             }
             "size" => {
                 no_tests()?;
@@ -433,8 +471,8 @@ impl Compiler {
                 arity(2)?;
                 let (m, _) = self.matcher(&parsed, line, false)?;
                 Ok(Test::Header {
-                    names: strings(&parsed.pos[0], line, "header names")?,
-                    keys: strings(&parsed.pos[1], line, "keys")?,
+                    names: self.texts(&parsed.pos[0], line, "header names")?,
+                    keys: self.texts(&parsed.pos[1], line, "keys")?,
                     m,
                 })
             }
@@ -445,12 +483,13 @@ impl Compiler {
                 }
                 arity(2)?;
                 let (m, part) = self.matcher(&parsed, line, true)?;
-                let names = strings(&parsed.pos[0], line, "names")?;
-                let keys = strings(&parsed.pos[1], line, "keys")?;
+                let names = self.texts(&parsed.pos[0], line, "names")?;
+                let keys = self.texts(&parsed.pos[1], line, "keys")?;
                 let part = part.unwrap_or(AddrPart::All);
                 if node.name == "envelope" {
                     if names
                         .iter()
+                        .filter_map(Text::constant)
                         .any(|n| !n.eq_ignore_ascii_case("from") && !n.eq_ignore_ascii_case("to"))
                     {
                         return Err(Error::syntax(
@@ -485,7 +524,7 @@ impl Compiler {
                 let what = match transforms.as_slice() {
                     [] => BodyPart::Text,
                     [(tag, Some(types))] if tag == "content" => {
-                        BodyPart::Content(strings(types, line, ":content")?)
+                        BodyPart::Content(self.texts(types, line, ":content")?)
                     }
                     [(tag, _)] if tag == "raw" => BodyPart::Raw,
                     [_] => BodyPart::Text,
@@ -503,7 +542,7 @@ impl Compiler {
                 let (m, _) = self.matcher(&rest, line, false)?;
                 Ok(Test::Body {
                     what,
-                    keys: strings(&parsed.pos[0], line, "keys")?,
+                    keys: self.texts(&parsed.pos[0], line, "keys")?,
                     m,
                 })
             }
@@ -514,7 +553,7 @@ impl Compiler {
                 if !parsed.tags.is_empty() {
                     return Err(Error::syntax(line, "`mailboxexists` takes no tags"));
                 }
-                Ok(Test::MailboxExists(strings(
+                Ok(Test::MailboxExists(self.texts(
                     &parsed.pos[0],
                     line,
                     "mailbox names",
@@ -523,10 +562,32 @@ impl Compiler {
             "hasflag" => {
                 no_tests()?;
                 self.need("imap4flags", line)?;
-                arity(1)?;
                 let (m, _) = self.matcher(&parsed, line, false)?;
+                let (variables, keys) = match parsed.pos.as_slice() {
+                    [keys] => (Vec::new(), keys),
+                    [names, keys] => (
+                        strings(names, line, "variable names")?
+                            .iter()
+                            .map(|name| self.variable(name, line))
+                            .collect::<Result<_, _>>()?,
+                        keys,
+                    ),
+                    _ => return Err(Error::syntax(line, "`hasflag` needs a list of flags")),
+                };
                 Ok(Test::HasFlag {
-                    keys: strings(&parsed.pos[0], line, "flags")?,
+                    variables,
+                    keys: self.texts(keys, line, "flags")?,
+                    m,
+                })
+            }
+            "string" => {
+                no_tests()?;
+                self.need("variables", line)?;
+                arity(2)?;
+                let (m, _) = self.matcher(&parsed, line, false)?;
+                Ok(Test::String {
+                    source: self.texts(&parsed.pos[0], line, "source")?,
+                    keys: self.texts(&parsed.pos[1], line, "keys")?,
                     m,
                 })
             }
@@ -534,11 +595,11 @@ impl Compiler {
         }
     }
 
-    fn flags_tag(&self, parsed: &Parsed, line: usize) -> Result<Option<Vec<String>>, Error> {
+    fn flags_tag(&self, parsed: &Parsed, line: usize) -> Result<Option<Vec<Text>>, Error> {
         for (tag, value) in &parsed.tags {
             if tag == "flags" {
                 self.need("imap4flags", line)?;
-                return Ok(Some(strings(value.as_ref().unwrap(), line, ":flags")?));
+                return Ok(Some(self.texts(value.as_ref().unwrap(), line, ":flags")?));
             }
         }
         Ok(None)
@@ -657,7 +718,7 @@ impl Compiler {
                 }
                 positional(1)?;
                 Ok(Cmd::FileInto {
-                    folder: one_string(&parsed.pos[0], line, "folder")?,
+                    folder: self.text(&parsed.pos[0], line, "folder")?,
                     copy: has_tag("copy"),
                     flags: self.flags_tag(&parsed, line)?,
                 })
@@ -668,8 +729,9 @@ impl Compiler {
                     self.need("copy", line)?;
                 }
                 positional(1)?;
-                let address = one_string(&parsed.pos[0], line, "address")?;
-                if !address.contains('@') || address.contains(['\r', '\n', ' ', '<', '>']) {
+                let address = self.text(&parsed.pos[0], line, "address")?;
+                // One with variables is checked when the script runs.
+                if address.constant().is_some_and(|a| !plain_address(a)) {
                     return Err(Error::syntax(line, "redirect needs a plain email address"));
                 }
                 Ok(Cmd::Redirect {
@@ -680,20 +742,68 @@ impl Compiler {
             "setflag" | "addflag" | "removeflag" => {
                 self.need("imap4flags", line)?;
                 only_tags(&[])?;
-                positional(1)?;
-                let flags = strings(&parsed.pos[0], line, "flags")?;
-                Ok(match node.name.as_str() {
-                    "setflag" => Cmd::SetFlag(flags),
-                    "addflag" => Cmd::AddFlag(flags),
-                    _ => Cmd::RemoveFlag(flags),
+                let (variable, flags) = match parsed.pos.as_slice() {
+                    [flags] => (None, flags),
+                    [name, flags] => {
+                        let name = one_string(name, line, "variable name")?;
+                        (Some(self.variable(&name, line)?), flags)
+                    }
+                    _ => {
+                        return Err(Error::syntax(
+                            line,
+                            format!("`{}` needs a list of flags", node.name),
+                        ));
+                    }
+                };
+                Ok(Cmd::Flags {
+                    change: match node.name.as_str() {
+                        "setflag" => FlagChange::Set,
+                        "addflag" => FlagChange::Add,
+                        _ => FlagChange::Remove,
+                    },
+                    variable,
+                    flags: self.texts(flags, line, "flags")?,
+                })
+            }
+            "set" => {
+                self.need("variables", line)?;
+                positional(2)?;
+                let name = one_string(&parsed.pos[0], line, "variable name")?;
+                let mut modifiers = Vec::new();
+                for (tag, _) in &parsed.tags {
+                    let modifier = match tag.as_str() {
+                        "lower" => Modifier::Lower,
+                        "upper" => Modifier::Upper,
+                        "lowerfirst" => Modifier::LowerFirst,
+                        "upperfirst" => Modifier::UpperFirst,
+                        "quotewildcard" => Modifier::QuoteWildcard,
+                        "length" => Modifier::Length,
+                        _ => return Err(Error::syntax(line, format!("unknown tag :{tag}"))),
+                    };
+                    if modifiers
+                        .iter()
+                        .any(|other: &Modifier| other.group() == modifier.group())
+                    {
+                        return Err(Error::syntax(
+                            line,
+                            format!(":{tag} does not go with another modifier given"),
+                        ));
+                    }
+                    modifiers.push(modifier);
+                }
+                modifiers.sort();
+                Ok(Cmd::Set {
+                    name: self.variable(&name, line)?,
+                    value: self.text(&parsed.pos[1], line, "value")?,
+                    modifiers,
                 })
             }
             "vacation" => {
                 self.need("vacation", line)?;
                 only_tags(&["days", "subject", "from", "addresses", "mime", "handle"])?;
                 positional(1)?;
-                let mut vacation = Vacation {
-                    reason: one_string(&parsed.pos[0], line, "reason")?,
+                let mut vacation = VacationCmd {
+                    reason: self.text(&parsed.pos[0], line, "reason")?,
                     subject: None,
                     from: None,
                     days: 7,
@@ -710,10 +820,12 @@ impl Compiler {
                             };
                             vacation.days = (*days).clamp(1, 365) as u32;
                         }
-                        "subject" => vacation.subject = Some(one_string(value, line, ":subject")?),
-                        "from" => vacation.from = Some(one_string(value, line, ":from")?),
-                        "handle" => vacation.handle = Some(one_string(value, line, ":handle")?),
-                        "addresses" => vacation.addresses = strings(value, line, ":addresses")?,
+                        "subject" => vacation.subject = Some(self.text(value, line, ":subject")?),
+                        "from" => vacation.from = Some(self.text(value, line, ":from")?),
+                        "handle" => vacation.handle = Some(self.text(value, line, ":handle")?),
+                        "addresses" => {
+                            vacation.addresses = self.texts(value, line, ":addresses")?
+                        }
                         _ => {}
                     }
                 }
@@ -722,6 +834,12 @@ impl Compiler {
             other => Err(Error::syntax(line, format!("unknown command `{other}`"))),
         }
     }
+}
+
+/// An address `redirect` can send to.
+pub(crate) fn plain_address(address: &str) -> bool {
+    address.contains('@')
+        && !address.contains(|c: char| c.is_control() || matches!(c, ' ' | '<' | '>'))
 }
 
 fn single_test(node: &Node) -> Result<&Node, Error> {
@@ -788,5 +906,8 @@ pub(crate) fn parse(source: &str) -> Result<Script, Error> {
     }
     let compiler = Compiler { ext };
     let commands = compiler.block(&nodes, true)?;
-    Ok(Script { commands })
+    Ok(Script {
+        commands,
+        variables: compiler.ext.contains("variables"),
+    })
 }

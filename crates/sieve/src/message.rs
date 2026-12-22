@@ -83,9 +83,14 @@ impl<'a> Message<'a> {
 }
 
 /// A header value as a reader sees it: RFC 2047 encoded words decoded into
-/// UTF-8, whitespace around it removed (RFC 5228 section 2.7.2).
+/// UTF-8, whitespace around it removed (RFC 5228 section 2.7.2). An encoded
+/// word can hold line breaks; they become spaces, since variables carry the
+/// value into other headers, folder names and addresses.
 pub(crate) fn header_text(value: &str) -> String {
     mime::as_text(value)
+        .replace(|c: char| c.is_control() && c != '\t', " ")
+        .trim()
+        .to_string()
 }
 
 /// Offsets of the end of the header block and the start of the body.
@@ -113,7 +118,7 @@ pub(crate) fn find_header_end(raw: &[u8]) -> Option<(usize, usize)> {
 pub fn parse_addresses(value: &str) -> Vec<String> {
     address::parse(value)
         .into_iter()
-        .map(|parsed| plain_address(&parsed.email))
+        .map(|parsed| plain_address(&parsed.email).replace(char::is_control, ""))
         .filter(|address| !address.is_empty())
         .collect()
 }

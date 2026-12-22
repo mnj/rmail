@@ -1,15 +1,21 @@
 //! Match types and comparators (RFC 5228 section 2.7, RFC 5231).
 
 use std::cmp::Ordering;
+use std::ops::Range;
 
 use crate::Error;
 use crate::ast::{Comparator, Match, MatchKind, Rel};
+use crate::text::MAX_MATCH_VALUES;
 
 /// How much a script may read and compare in one run, about one unit per
 /// byte. Scripts come from users and messages from strangers, and a megabyte
 /// of tests over a large body would otherwise hold a delivery for hours. A
 /// run that reaches the limit fails, which keeps the message.
 const MAX_WORK: u64 = 2 << 30;
+
+/// Characters a variable holds; longer values are cut (RFC 5229 section 6
+/// asks for 4000).
+const MAX_VALUE_CHARS: usize = 4096;
 
 #[derive(Default)]
 pub(crate) struct Work(u64);
@@ -24,15 +30,20 @@ impl Work {
     }
 }
 
-/// Whether one of `values` matches one of `keys`.
+/// The text `${0}`, `${1}` and so on stand for after a match.
+pub(crate) type Captured = Vec<String>;
+
+/// Whether one of `values` matches one of `keys`: `None` when none does,
+/// otherwise what the wildcards of the first match stood for (empty for
+/// match types without any).
 pub(crate) fn matches_any<S: AsRef<str>>(
     work: &mut Work,
     m: &Match,
     values: &[S],
     keys: &[String],
-) -> Result<bool, Error> {
+) -> Result<Option<Captured>, Error> {
     if let MatchKind::Count(rel) = m.kind {
-        return Ok(count_matches(rel, values.len(), keys));
+        return Ok(count_matches(rel, values.len(), keys).then(Vec::new));
     }
     let fold = |s: &str| match m.cmp {
         Comparator::Octet => s.to_string(),
@@ -54,18 +65,38 @@ pub(crate) fn matches_any<S: AsRef<str>>(
         for key in &keys {
             work.spend(value.len() + key.len() + 1)?;
             let found = match m.kind {
+                MatchKind::Matches => {
+                    if let Some(wildcards) = glob(work, &folded, key)? {
+                        // Folding ASCII case moves nothing, so the positions
+                        // hold in the value as it was.
+                        let runs = wildcards.iter().take(MAX_MATCH_VALUES);
+                        let captured = std::iter::once(value)
+                            .chain(runs.map(|run| &value[run.clone()]))
+                            .map(|text| truncated(text).to_string())
+                            .collect();
+                        return Ok(Some(captured));
+                    }
+                    false
+                }
                 MatchKind::Is => order(m.cmp, value, key) == Ordering::Equal,
                 MatchKind::Value(rel) => rel_holds(rel, order(m.cmp, value, key)),
                 MatchKind::Contains => folded.contains(key.as_str()),
-                MatchKind::Matches => glob(work, &folded, key)?,
                 MatchKind::Count(_) => false,
             };
             if found {
-                return Ok(true);
+                return Ok(Some(Vec::new()));
             }
         }
     }
-    Ok(false)
+    Ok(None)
+}
+
+/// As much of `text` as a variable holds.
+pub(crate) fn truncated(text: &str) -> &str {
+    match text.char_indices().nth(MAX_VALUE_CHARS) {
+        Some((end, _)) => &text[..end],
+        None => text,
+    }
 }
 
 /// `:count` against `keys`, which are numbers.
@@ -112,19 +143,25 @@ fn order(cmp: Comparator, a: &str, b: &str) -> Ordering {
     }
 }
 
-/// `*` matches any run, `?` any one character, `\x` a literal `x`.
-fn glob(work: &mut Work, text: &str, pattern: &str) -> Result<bool, Error> {
+/// `*` matches any run, `?` any one character, `\x` a literal `x`. Returns
+/// where each wildcard matched; every `*` takes as little as it can.
+fn glob(work: &mut Work, text: &str, pattern: &str) -> Result<Option<Vec<Range<usize>>>, Error> {
     enum P {
-        Star,
-        Any,
+        /// The wildcards are numbered.
+        Star(usize),
+        Any(usize),
         Lit(char),
     }
+    let mut wildcards: Vec<Range<usize>> = Vec::new();
     let mut tokens = Vec::new();
     let mut chars = pattern.chars();
     while let Some(c) = chars.next() {
+        if matches!(c, '*' | '?') {
+            wildcards.push(0..0);
+        }
         tokens.push(match c {
-            '*' => P::Star,
-            '?' => P::Any,
+            '*' => P::Star(wildcards.len() - 1),
+            '?' => P::Any(wildcards.len() - 1),
             '\\' => P::Lit(chars.next().unwrap_or('\\')),
             c => P::Lit(c),
         });
@@ -142,11 +179,13 @@ fn glob(work: &mut Work, text: &str, pattern: &str) -> Result<bool, Error> {
             steps = 0;
         }
         match tokens.get(p) {
-            Some(P::Star) => {
+            Some(P::Star(n)) => {
                 star = Some((p, t));
+                wildcards[*n] = t..t;
                 p += 1;
             }
-            Some(P::Any) => {
+            Some(P::Any(n)) => {
+                wildcards[*n] = t..t + c.len_utf8();
                 t += c.len_utf8();
                 p += 1;
             }
@@ -161,12 +200,21 @@ fn glob(work: &mut Work, text: &str, pattern: &str) -> Result<bool, Error> {
                     star = Some((star_p, star_t + skipped));
                     t = star_t + skipped;
                     p = star_p + 1;
+                    if let P::Star(n) = tokens[star_p] {
+                        wildcards[n].end = t;
+                    }
                 }
-                None => return Ok(false),
+                None => return Ok(None),
             },
         }
     }
-    Ok(tokens[p..].iter().all(|token| matches!(token, P::Star)))
+    for token in &tokens[p..] {
+        match token {
+            P::Star(n) => wildcards[*n] = t..t,
+            _ => return Ok(None),
+        }
+    }
+    Ok(Some(wildcards))
 }
 
 #[cfg(test)]
@@ -174,7 +222,27 @@ mod tests {
     use super::*;
 
     fn glob(text: &str, pattern: &str) -> bool {
-        super::glob(&mut Work::default(), text, pattern).unwrap()
+        super::glob(&mut Work::default(), text, pattern)
+            .unwrap()
+            .is_some()
+    }
+
+    #[test]
+    fn wildcards_take_as_little_as_they_can() {
+        let runs = |text: &str, pattern: &str| {
+            super::glob(&mut Work::default(), text, pattern)
+                .unwrap()
+                .unwrap()
+                .into_iter()
+                .map(|run| text[run].to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(runs("a-b-c", "*-*"), ["a", "b-c"]);
+        assert_eq!(runs("a-b-c", "*-?"), ["a-b", "c"]);
+        assert_eq!(runs("blå bær", "bl? b*"), ["å", "ær"]);
+        assert_eq!(runs("abc", "**c*"), ["", "ab", ""]);
+        assert_eq!(runs("", "**"), ["", ""]);
+        assert_eq!(runs("xaxbxax", "*a*a*"), ["x", "xbx", "x"]);
     }
 
     #[test]

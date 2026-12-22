@@ -13,7 +13,7 @@ use rmail_common::dav::imip::Verified;
 use rmail_common::mail_auth::{AuthenticationResults, AuthenticationScope};
 use rmail_common::{db, imap_state, metrics, relay_form, trace_headers};
 
-use super::filter::Filter;
+use super::filter::{self, Filter};
 use super::{RecipientGroup, Session, session_log};
 use crate::SmtpService;
 use crate::dsn::{FailedRecipient, queue_failure_notification, queue_local_success_notification};
@@ -897,21 +897,13 @@ impl Session {
         data: &Bytes,
         flags: Vec<String>,
     ) -> Result<Option<u64>> {
-        {
-            let (root, domain, local) = (
-                mail_root.to_path_buf(),
-                domain.to_string(),
-                local.to_string(),
-            );
-            let folder = folder.to_string();
-            store_blocking(move || {
-                if !imap_state::folder_exists(&root, &domain, &local, &folder)? {
-                    imap_state::create_folder(&root, &domain, &local, &folder)?;
-                }
-                Ok(())
-            })
-            .await?;
-        }
+        let (root, domain_name, user, name) = (
+            mail_root.to_path_buf(),
+            domain.to_string(),
+            local.to_string(),
+            folder.to_string(),
+        );
+        store_blocking(move || filter::ensure_folder(&root, &domain_name, &user, &name)).await?;
         self.sieve_store(mail_root, domain, local, quota_bytes, folder, data, flags)
             .await
     }

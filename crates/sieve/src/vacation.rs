@@ -1,7 +1,11 @@
 //! Vacation auto-reply rules (RFC 5230) and reply construction.
 
+use rmail_common::jmap::{address, mime};
+
 use crate::ast::Vacation;
-use crate::message::{Message, parse_addresses, split_address};
+use crate::message::{Message, header_text, parse_addresses, split_address};
+
+const MAX_SUBJECT_CHARS: usize = 400;
 
 impl Vacation {
     /// Key for "already replied to this sender" tracking: the handle if given,
@@ -9,13 +13,13 @@ impl Vacation {
     pub fn dedupe_key(&self) -> String {
         match &self.handle {
             Some(handle) => handle.clone(),
-            None => format!(
-                "{}\n{}\n{}",
-                self.subject.as_deref().unwrap_or(""),
-                self.mime,
-                self.reason
-            ),
+            None => Self::key(self.subject.as_deref(), self.mime, &self.reason),
         }
+    }
+
+    /// The key of a reply without a handle.
+    pub(crate) fn key(subject: Option<&str>, mime: bool, reason: &str) -> String {
+        format!("{}\n{mime}\n{reason}", subject.unwrap_or(""))
     }
 
     /// The address to reply to, or `None` when RFC 5230 section 4.6 and 4.5
@@ -88,16 +92,30 @@ impl Vacation {
         message_id: &str,
     ) -> Vec<u8> {
         let clean = |s: &str| s.replace(['\r', '\n'], " ");
-        let subject = self
-            .subject
-            .clone()
-            .unwrap_or_else(|| format!("Auto: {}", msg.first_header("subject").unwrap_or("")));
-        let from = self.from.as_deref().unwrap_or(my_address);
+        let subject: String = match &self.subject {
+            Some(subject) => subject.clone(),
+            None => format!(
+                "Auto: {}",
+                header_text(msg.first_header("subject").unwrap_or(""))
+            ),
+        }
+        .chars()
+        .take(MAX_SUBJECT_CHARS)
+        .collect();
+        // Encoded words go on lines of their own.
+        let subject = mime::encode_text(&subject).replace("?= =?", "?=\r\n =?");
+        let from = match self.from.as_deref() {
+            None => my_address.to_string(),
+            Some(from) if from.is_ascii() => clean(from),
+            Some(from) => address::parse(from)
+                .first()
+                .map_or_else(|| clean(from), |from| clean(&address::format(from))),
+        };
         let mut out = format!(
             "From: {}\r\nTo: {}\r\nSubject: {}\r\nDate: {}\r\nMessage-ID: {}\r\n",
-            clean(from),
+            from,
             clean(to),
-            clean(&subject),
+            subject,
             clean(date),
             clean(message_id)
         );

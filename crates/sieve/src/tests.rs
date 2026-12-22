@@ -763,3 +763,366 @@ fn mailbox_tests_and_creates() {
     assert!(err("require \"fileinto\"; fileinto :create \"A\";").contains("mailbox"));
     assert!(err("if mailboxexists \"A\" { keep; }").contains("mailbox"));
 }
+
+/// Run `script` with everything variables need and return the folder it
+/// files in.
+fn folder_of(script: &str, raw: &[u8]) -> String {
+    let script = format!(
+        "require [\"variables\", \"fileinto\", \"envelope\", \"body\", {FLAGS}];\n{script}"
+    );
+    match run_with(&script, raw, "a@x.test", "bob@example.com").as_slice() {
+        [Action::FileInto { folder, .. }] => folder.clone(),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// What `text` expands to after `setup`. The markers keep it from being
+/// empty.
+fn expands(setup: &str, text: &str) -> String {
+    let folder = folder_of(&format!("{setup} fileinto \"<{text}>\";"), MSG);
+    folder[1..folder.len() - 1].to_string()
+}
+
+/// The examples of RFC 5229 sections 3 and 3.1.
+#[test]
+fn variable_references() {
+    let company = "set \"company\" \"ACME\"; set \"foo\" \"bar\";";
+    for (text, expected) in [
+        ("&%${}!", "&%${}!"),
+        ("${doh!}", "${doh!}"),
+        ("${full}", ""),
+        ("${company}", "ACME"),
+        ("${COMPANY}", "ACME"),
+        ("${BAD${Company}", "${BADACME"),
+        ("${President, ${Company} Inc.}", "${President, ACME Inc.}"),
+        (r"${fo\o}", "bar"),
+        (r"${fo\\o}", r"${fo\o}"),
+        (r"\${foo}", "bar"),
+        (r"\\${foo}", r"\bar"),
+        ("${foo", "${foo"),
+        ("$${foo}$", "$bar$"),
+        ("${1x}", "${1x}"),
+        ("${.x}${x.}${1.x}", "${.x}${x.}${1.x}"),
+        ("${7}${007}", ""),
+    ] {
+        assert_eq!(expands(company, text), expected, "{text}");
+    }
+    // One pass: what a variable holds is not looked at again.
+    let dollar =
+        "set \"dollar\" \"$\"; set \"text\" \"regarding ${dollar}{beep}\"; set \"beep\" \"no\";";
+    assert_eq!(expands(dollar, "${text}"), "regarding ${beep}");
+    // Without the extension a reference is text.
+    assert_eq!(
+        run("require \"fileinto\"; fileinto \"${x}\";"),
+        vec![file("${x}")]
+    );
+    let bad = |command: &str| err(&format!("require [\"variables\", \"fileinto\"]; {command}"));
+    assert!(bad("fileinto \"${env.x}\";").contains("namespace"));
+    assert!(bad("fileinto \"${100}\";").contains("limit"));
+    assert!(err("set \"a\" \"b\";").contains("variables"));
+}
+
+/// The examples of RFC 5229 section 4.1, and what is refused.
+#[test]
+fn set_and_its_modifiers() {
+    let a = "set \"a\" \"juMBlEd lETteRS\";";
+    for (modifiers, value, expected) in [
+        (":length", "${a}", "15"),
+        (":lower", "${a}", "jumbled letters"),
+        (":upperfirst", "${a}", "JuMBlEd lETteRS"),
+        (":upperfirst :lower", "${a}", "Jumbled letters"),
+        (":lower :upperfirst", "${a}", "Jumbled letters"),
+        (":quotewildcard", "Rock*", r"Rock\*"),
+        (":quotewildcard :length", "a*?", "5"),
+        (":lowerfirst :upper", "${a}", "jUMBLED LETTERS"),
+        (":length", "blåbær", "6"),
+        (":upper", "blå", "BLå"),
+        (":upperfirst", "ål", "ål"),
+        (":length", "", "0"),
+    ] {
+        let set = format!("{a} set {modifiers} \"b\" \"{value}\";");
+        assert_eq!(expands(&set, "${b}"), expected, "{modifiers} {value}");
+    }
+    let bad = |command: &str| err(&format!("require \"variables\"; {command}"));
+    assert!(bad("set :lower :upper \"a\" \"b\";").contains("does not go with"));
+    assert!(bad("set :length :length \"a\" \"b\";").contains("does not go with"));
+    assert!(bad("set :bogus \"a\" \"b\";").contains("unknown tag"));
+    for name in ["1", "a.b", "${a}", "", "a b", "é"] {
+        assert!(bad(&format!("set \"{name}\" \"b\";")).contains("invalid variable name"));
+    }
+    // `set` leaves the implicit keep alone.
+    assert_eq!(run("require \"variables\"; set \"a\" \"b\";"), vec![keep()]);
+}
+
+/// The examples of RFC 5229 section 3.2.
+#[test]
+fn matches_set_the_numbered_variables() {
+    let raw = b"List-ID: Sieve <ietf-mta-filters.imc.test@x>\r\nSubject: [acme-users] [fwd] version 1.0 is out\r\n\
+To: coyote@ACME.Example.COM\r\n\r\nbody";
+    let folder = |script: &str| folder_of(script, raw);
+    assert_eq!(
+        folder("if header :matches \"List-ID\" \"*<*@*\" { fileinto \"INBOX.lists.${2}\"; }"),
+        "INBOX.lists.ietf-mta-filters.imc.test"
+    );
+    assert_eq!(
+        folder("if header :matches \"Subject\" \"[*] *\" { fileinto \"${1}|${2}|${3}|${0}\"; }"),
+        "acme-users|[fwd] version 1.0 is out||[acme-users] [fwd] version 1.0 is out"
+    );
+    let address = "if address :matches [\"To\", \"Cc\"] [\"coyote@**.com\", \"wile@**.com\"] { fileinto \"${0}|${1}|${2}\"; }";
+    assert_eq!(folder(address), "coyote@ACME.Example.COM||ACME.Example");
+    // A test that is never reached, one that fails, and one of another match
+    // type leave what the last successful :matches set.
+    assert_eq!(
+        folder(
+            "if anyof (true, address :domain :matches \"To\" \"*.com\") { fileinto \"<${1}>\"; }"
+        ),
+        "<>"
+    );
+    assert_eq!(
+        folder(
+            "if header :matches \"Subject\" \"[*]*\" { if header :matches \"Subject\" \"x*\" { stop; } if header :contains \"Subject\" \"acme\" { fileinto \"${1}\"; } }"
+        ),
+        "acme-users"
+    );
+    // The body test sets none (RFC 5173 section 6).
+    assert_eq!(
+        folder("if body :matches \"b*\" { fileinto \"<${1}>\"; }"),
+        "<>"
+    );
+    // Encoded words are decoded first, and their line breaks do not get out.
+    assert_eq!(
+        folder_of(
+            "if header :matches \"subject\" \"*\" { fileinto \"${1}\"; }",
+            b"Subject: =?UTF-8?Q?f=C3=B8r=0D=0ABcc:_x?=\r\n\r\n"
+        ),
+        "før  Bcc: x"
+    );
+}
+
+/// RFC 5229 section 5.
+#[test]
+fn string_tests() {
+    let t = |script: &str| {
+        run(&format!(
+            "require [\"variables\", {FLAGS}]; set \"state\" \"${{state}} pending\"; {script} {{ discard; }}"
+        )) == vec![Action::Discard]
+    };
+    assert!(t("if string :matches \" ${state} \" \"* pending *\""));
+    assert!(t("if string [\"a\", \"${state}\"] \" pending\""));
+    assert!(!t("if string \"${state}\" \"pending\""));
+    assert!(t(
+        "if string :count \"eq\" [\"\", \"${none}\", \"x\"] \"1\""
+    ));
+    assert!(t("if string :count \"eq\" \"\" \"0\""));
+    assert!(err("if string \"a\" \"a\" { keep; }").contains("variables"));
+}
+
+/// The examples of RFC 5232 sections 3 to 5, with variables.
+#[test]
+fn flags_in_variables() {
+    let flags = |script: &str| {
+        let script = format!(
+            "require [\"variables\", \"fileinto\", {FLAGS}]; {script} fileinto :flags \"${{flagvar}}\" \"F\";"
+        );
+        match run(&script).as_slice() {
+            [Action::FileInto { flags, .. }] => flags.join(" "),
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!(flags(r#"setflag "flagvar" "\\Flagged";"#), "\\Flagged");
+    for add in [
+        r#"addflag "flagvar" "\\Deleted"; addflag "flagvar" "\\Answered";"#,
+        r#"addflag "flagvar" ["\\Deleted", "\\Answered"];"#,
+        r#"addflag "flagvar" "\\Deleted \\Answered";"#,
+    ] {
+        assert_eq!(flags(add), "\\Deleted \\Answered", "{add}");
+    }
+    assert_eq!(
+        flags(
+            r#"addflag "flagvar" ["$MDNRequired", "x"]; removeflag "flagvar" "$mdnrequired"; removeflag "flagvar" "never";"#
+        ),
+        "x"
+    );
+    // `set` writes one too, and the current flags are another set.
+    assert_eq!(
+        flags(r#"addflag "$Internal"; set "flagvar" "\\Flagged $Work \\Recent";"#),
+        "\\Flagged $Work"
+    );
+    let t = |test: &str| {
+        run(&format!(
+            "require [\"variables\", {FLAGS}]; setflag \"MyFlags\" \"A B\"; setflag \"Other\" \"B C\"; if hasflag {test} {{ discard; }}"
+        )) == vec![Action::Discard]
+    };
+    assert!(t("\"MyFlags\" \"b\""));
+    assert!(t("[\"Other\", \"MyFlags\"] \"a\""));
+    assert!(!t("\"MyFlags\" \"c\""));
+    assert!(!t("\"A\""));
+    assert!(t(
+        ":count \"ge\" :comparator \"i;ascii-numeric\" \"MyFlags\" \"2\""
+    ));
+    assert!(t(":count \"eq\" [\"MyFlags\", \"Other\"] \"4\""));
+    assert!(err("require \"imap4flags\"; addflag \"v\" \"x\";").contains("variables"));
+    assert!(err("require \"imap4flags\"; if hasflag \"v\" \"x\" { keep; }").contains("variables"));
+}
+
+/// Growth through variables stops: values are cut, strings refused.
+#[test]
+fn variables_are_bounded() {
+    let mut double = String::from("set \"a\" \"0123456789abcdef\";");
+    for _ in 0..40 {
+        double.push_str("set \"a\" \"${a}${a}${a}${a}\";");
+    }
+    double.push_str("set :length \"b\" \"${a}\";");
+    assert_eq!(expands(&double, "${b}"), "4096");
+    // Whole characters are kept.
+    let wide = format!(
+        "set \"a\" \"{}\"; set :length \"b\" \"${{a}}\";",
+        "å".repeat(5000)
+    );
+    assert_eq!(expands(&wide, "${b}"), "4096");
+
+    let run = |script: String| {
+        Script::parse(&format!(
+            "require [\"variables\", \"fileinto\", \"vacation\"]; {script}"
+        ))
+        .unwrap()
+        .run(&Message::new(MSG, "a@b.test", "c@d.test"))
+    };
+    let long = format!("set \"a\" \"{}\";", "x".repeat(4096));
+    let references = "${a}".repeat(100_000);
+    assert!(matches!(
+        run(format!("{long} vacation \"{references}\";")),
+        Err(Error::Limit(_))
+    ));
+    let list = "\"${a}\",".repeat(100_000);
+    assert!(matches!(
+        run(format!(
+            "{long} if header \"subject\" [{list} \"x\"] {{ stop; }}"
+        )),
+        Err(Error::Limit(_))
+    ));
+    let many: String = (0..300).map(|n| format!("set \"v{n}\" \"x\";")).collect();
+    assert!(matches!(run(many), Err(Error::Limit(_))));
+}
+
+/// Addresses, folders and flags put together from a stranger's message.
+#[test]
+fn variables_in_actions_are_checked() {
+    let run = |script: &str, raw: &[u8]| {
+        Script::parse(&format!(
+            "require [\"variables\", \"fileinto\", {FLAGS}]; if header :matches \"subject\" \"*\" {{ {script} }}"
+        ))
+        .unwrap()
+        .run(&Message::new(raw, "a@b.test", "c@d.test"))
+    };
+    assert_eq!(
+        run("redirect \"${1}@x.test\";", b"Subject: jo\r\n\r\n").unwrap(),
+        vec![Action::Redirect {
+            address: "jo@x.test".into()
+        }]
+    );
+    assert!(matches!(
+        run("redirect \"${1}@x.test\";", b"Subject: jo smith\r\n\r\n"),
+        Err(Error::Runtime(_))
+    ));
+    assert_eq!(
+        run(
+            "keep :flags \"${1}\";",
+            b"Subject: a (b) $c \\Recent\r\n\r\n"
+        )
+        .unwrap(),
+        vec![Action::Keep {
+            flags: vec!["a".into(), "$c".into()]
+        }]
+    );
+    // The redirect limit counts addresses made from variables as well.
+    let redirects: String = (0..5)
+        .map(|n| format!("redirect \"${{1}}{n}@x.test\";"))
+        .collect();
+    assert!(matches!(
+        run(&redirects, b"Subject: jo\r\n\r\n"),
+        Err(Error::Limit(_))
+    ));
+}
+
+/// A reply or handle that quotes the message is still one reply, so a
+/// sender gets one per period however the subject changes.
+#[test]
+fn vacation_counts_replies_before_variables_are_filled_in() {
+    let key = |vacation: &str, subject: &str| {
+        let script = format!(
+            "require [\"variables\", \"vacation\"]; if header :matches \"subject\" \"*\" {{ vacation {vacation}; }}"
+        );
+        let raw = format!("Subject: {subject}\r\n\r\n");
+        run_with(&script, raw.as_bytes(), "a@x.test", "b@x.test")
+            .into_iter()
+            .find_map(|action| match action {
+                Action::Vacation(vacation) => Some((vacation.dedupe_key(), vacation)),
+                _ => None,
+            })
+            .unwrap()
+    };
+    for vacation in [
+        ":subject \"Re: ${1}\" \"away\"",
+        "\"You wrote ${1}\"",
+        ":handle \"${1}\" \"away\"",
+    ] {
+        let (one, reply) = key(vacation, "one");
+        let (two, _) = key(vacation, "two");
+        assert_eq!(one, two, "{vacation}");
+        assert!(
+            [
+                &reply.reason,
+                reply.subject.as_ref().unwrap_or(&reply.reason)
+            ]
+            .iter()
+            .any(|text| text.contains("one") || text.as_str() == "away")
+        );
+    }
+    // Replies already counted keep their key.
+    let (plain, _) = key(":subject \"Out\" \"away\"", "one");
+    assert_eq!(plain, "Out\nfalse\naway");
+}
+
+#[test]
+fn vacation_headers_are_encoded() {
+    let v = vacation_action(
+        "require [\"variables\", \"vacation\"]; if header :matches \"subject\" \"*\" { vacation :subject \"Væk: ${1} og så en længere tekst der ikke kan stå i ét ord\" :from \"Jørgen <me@example.com>\" \"x\"; }",
+    );
+    let reply = v.build_reply(
+        &Message::new(MSG, "a@x.test", "b@e.test"),
+        "b@e.test",
+        "a@x.test",
+        "d",
+        "<m>",
+    );
+    let text = String::from_utf8(reply.clone()).unwrap();
+    let head = text.split("\r\n\r\n").next().unwrap();
+    assert!(head.is_ascii(), "{head}");
+    assert!(head.lines().all(|line| line.len() < 100), "{head}");
+    let read = Message::new(&reply, "", "");
+    assert_eq!(
+        crate::message::header_text(read.first_header("subject").unwrap()),
+        "Væk: Weekly REPORT og så en længere tekst der ikke kan stå i ét ord"
+    );
+    assert_eq!(
+        crate::message::header_text(read.first_header("from").unwrap()),
+        "Jørgen <me@example.com>"
+    );
+    // The default subject quotes one that was encoded.
+    let auto = vac().build_reply(
+        &Message::new(
+            b"Subject: =?utf-8?q?S=C3=B8?=\r\n\r\n",
+            "a@x.test",
+            "b@e.test",
+        ),
+        "b@e.test",
+        "a@x.test",
+        "d",
+        "<m>",
+    );
+    assert_eq!(
+        crate::message::header_text(Message::new(&auto, "", "").first_header("subject").unwrap()),
+        "Auto: Sø"
+    );
+}
