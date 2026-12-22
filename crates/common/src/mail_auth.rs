@@ -15,10 +15,131 @@ pub struct AuthenticationResults {
     pub dmarc: Option<String>,
     pub arc: Option<String>,
     pub header_from: Option<String>,
+    /// Every DKIM signature with its own result.
+    pub dkim_signatures: Vec<DkimSignatureResult>,
+    /// The policy the From domain publishes, whatever the result.
+    pub dmarc_policy: Option<String>,
+    /// DMARC did not pass, the policy asks for action, and a DNS lookup that
+    /// could have made it pass failed: the answer may differ on a retry.
+    pub dmarc_undecided: bool,
+    /// The From domain the DMARC result is about.
+    pub dmarc_from: Option<String>,
     /// The DMARC policy domain, when it asks for reports (rua or ruf).
     pub dmarc_domain: Option<String>,
     /// Set when the policy's `fo` tag asks for a failure report (RFC 6591).
     pub failure_report: Option<FailureReportRequest>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DkimSignatureResult {
+    pub result: String,
+    pub domain: String,
+    pub selector: String,
+}
+
+/// How much of the evaluation the receiving service can vouch for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthenticationScope {
+    /// The peer sent the message to this server itself.
+    Direct,
+    /// Another server of the same site took it in and handed it over (LMTP).
+    /// SPF tests the address of the sender's server, which is not the peer.
+    HandedOver,
+}
+
+impl AuthenticationResults {
+    /// The domain of the envelope sender says the message is not from it, so
+    /// the address is probably a bystander's. SPF fails for forwarded mail as
+    /// well; a DMARC pass (by DKIM) then vouches for the sender, but only
+    /// for one in the From domain. The envelope sender of a message that
+    /// passes for some other domain may still be anyone.
+    pub fn disowns_sender(&self, mail_from: &str) -> bool {
+        match self.dmarc.as_deref() {
+            Some("reject" | "quarantine") => true,
+            Some("pass") if self.spf.as_deref() == Some("fail") => {
+                let sender = mail_from.rsplit_once('@').map_or("", |(_, domain)| domain);
+                !self
+                    .dmarc_from
+                    .as_deref()
+                    .is_some_and(|from| same_or_subdomain(sender, from))
+            }
+            _ => self.spf.as_deref() == Some("fail"),
+        }
+    }
+
+    /// The `Authentication-Results` header (RFC 8601) for these results.
+    /// Everything the sender controls is reduced to characters that cannot
+    /// end a value, so it cannot add a result of its own.
+    pub fn header(
+        &self,
+        authserv_id: &str,
+        scope: AuthenticationScope,
+        mail_from: Option<&str>,
+        helo: Option<&str>,
+    ) -> String {
+        /// A message can carry any number of signatures.
+        const MAX_SIGNATURES: usize = 10;
+        let direct = scope == AuthenticationScope::Direct;
+        let mut results = Vec::new();
+        for signature in self.dkim_signatures.iter().take(MAX_SIGNATURES) {
+            results.push(format!(
+                "dkim={} header.d={} header.s={}",
+                signature.result,
+                header_value(&signature.domain),
+                header_value(&signature.selector)
+            ));
+        }
+        if self.dkim_signatures.is_empty() {
+            results.push("dkim=none".to_string());
+        }
+        if direct {
+            let spf = self.spf.as_deref().unwrap_or("none");
+            results.push(match mail_from.filter(|sender| !sender.is_empty()) {
+                Some(sender) => format!("spf={spf} smtp.mailfrom={}", header_value(sender)),
+                None => format!("spf={spf} smtp.helo={}", header_value(helo.unwrap_or(""))),
+            });
+        }
+        let dmarc = self.dmarc.as_deref().unwrap_or("none");
+        // Handed over, a failure may only mean that SPF could not be tested.
+        if direct || dmarc == "pass" {
+            let from = self
+                .dmarc_from
+                .as_deref()
+                .or_else(|| Some(self.header_from.as_deref()?.rsplit_once('@')?.1))
+                .map(|domain| format!(" header.from={}", header_value(domain)))
+                .unwrap_or_default();
+            results.push(match (dmarc, self.dmarc_policy.as_deref()) {
+                ("pass" | "temperror" | "permerror", _) => format!("dmarc={dmarc}{from}"),
+                (_, Some(policy)) => format!("dmarc=fail (p={policy}){from}"),
+                (_, None) => format!("dmarc=none{from}"),
+            });
+        }
+        if let Some(arc) = self.arc.as_deref().filter(|arc| *arc != "none") {
+            results.push(format!("arc={arc}"));
+        }
+        format!(
+            "Authentication-Results: {authserv_id};\r\n\t{}\r\n",
+            results.join(";\r\n\t")
+        )
+    }
+}
+
+/// `value` as an unquoted RFC 8601 pvalue.
+fn header_value(value: &str) -> String {
+    let value: String = value
+        .chars()
+        .take(255)
+        .map(|c| match c {
+            '(' | ')' | '<' | '>' | ',' | ';' | ':' | '\\' | '"' | '[' | ']' | '?' => '_',
+            c if c.is_ascii_graphic() => c,
+            _ => '_',
+        })
+        .collect();
+    if value.is_empty() {
+        "unknown".to_string()
+    } else {
+        value
+    }
 }
 
 /// A DMARC failure report the policy domain asked for.
@@ -90,9 +211,27 @@ pub async fn analyze_message(
     host_domain: &str,
     mail_from: Option<&str>,
 ) -> Result<AuthenticationResults> {
+    analyze_with(
+        authenticator()?,
+        data,
+        peer_ip,
+        helo_domain,
+        host_domain,
+        mail_from,
+    )
+    .await
+}
+
+async fn analyze_with(
+    resolver: &MessageAuthenticator,
+    data: &[u8],
+    peer_ip: Option<IpAddr>,
+    helo_domain: Option<&str>,
+    host_domain: &str,
+    mail_from: Option<&str>,
+) -> Result<AuthenticationResults> {
     let message = AuthenticatedMessage::parse(data)
         .ok_or_else(|| anyhow!("message does not contain valid RFC 5322 headers"))?;
-    let resolver = authenticator()?;
 
     let started = std::time::Instant::now();
     let dkim_output = resolver.verify_dkim(&message).await;
@@ -133,17 +272,83 @@ pub async fn analyze_message(
         .rsplit_once('@')
         .map_or(helo_domain, |(_, domain)| domain);
     let started = std::time::Instant::now();
-    let dmarc_output = resolver
-        .verify_dmarc(DmarcParameters {
-            message: &message,
-            dkim_output: &dkim_output,
-            dkim2_output: None,
-            rfc5321_mail_from_domain: envelope_domain,
-            spf_output: &spf_output,
-        })
-        .await;
+    // DMARC is about one author domain. A From field may name several, and
+    // the reader sees all of them as the author, so each one is evaluated
+    // and the message gets the strictest result (RFC 9989 section 11.5).
+    let mut domains: Vec<&str> = Vec::new();
+    for address in &message.from {
+        if let Some((_, domain)) = address.rsplit_once('@')
+            && !domains.contains(&domain)
+        {
+            domains.push(domain);
+        }
+    }
+    let mut strictest: Option<((&'static str, bool), mail_auth::DmarcOutput)> = None;
+    // One domain (or none) is what the message itself is evaluated for.
+    let evaluated = domains.len().clamp(1, MAX_AUTHOR_DOMAINS);
+    for index in 0..evaluated {
+        let author = (domains.len() > 1)
+            .then(|| format!("From: <author@{}>\r\n\r\n", domains[index]).into_bytes());
+        let author = author
+            .as_deref()
+            .map(|header| {
+                AuthenticatedMessage::parse(header)
+                    .ok_or_else(|| anyhow!("message has an invalid From domain"))
+            })
+            .transpose()?;
+        let output = resolver
+            .verify_dmarc(DmarcParameters {
+                message: author.as_ref().unwrap_or(&message),
+                dkim_output: &dkim_output,
+                dkim2_output: None,
+                rfc5321_mail_from_domain: envelope_domain,
+                spf_output: &spf_output,
+            })
+            .await;
+        // A lookup that failed only matters if its result could have aligned.
+        let from_domain = output.domain();
+        let lookup_failed = (spf_output.result() == SpfResult::TempError
+            && may_align(envelope_domain, from_domain))
+            || dkim_output.iter().any(|output| {
+                matches!(output.result(), DkimResult::TempError(_))
+                    && output
+                        .signature()
+                        .is_none_or(|signature| may_align(&signature.d, from_domain))
+            });
+        let result = dmarc_disposition(&output, lookup_failed);
+        if strictest
+            .as_ref()
+            .is_none_or(|(found, _)| strictness(result) > strictness(*found))
+        {
+            strictest = Some((result, output));
+        }
+    }
+    let (mut result, dmarc_output) = strictest.unwrap_or_default();
     crate::metrics::observe_dns_duration(started.elapsed());
-    let dmarc = Some(dmarc_disposition(&dmarc_output).to_string());
+    // Domains left out might have failed.
+    if domains.len() > evaluated && strictness(result) < strictness(("quarantine", false)) {
+        result = ("quarantine", false);
+    }
+    let (disposition, dmarc_undecided) = result;
+    let dmarc = Some(disposition.to_string());
+    let dmarc_from = Some(dmarc_output.domain())
+        .filter(|domain| !domain.is_empty())
+        .map(str::to_ascii_lowercase);
+    let dmarc_policy = dmarc_output
+        .dmarc_record()
+        .is_some()
+        .then(|| policy_name(dmarc_output.policy()).to_string());
+    let dkim_signatures = dkim_output
+        .iter()
+        .filter_map(|output| {
+            let signature = output.signature()?;
+            Some(DkimSignatureResult {
+                result: dkim_result_name(output.result())?,
+                domain: signature.d.clone(),
+                selector: signature.s.clone(),
+            })
+        })
+        .collect();
     let dmarc_domain = dmarc_output
         .requested_reports()
         .then(|| dmarc_output.domain().to_ascii_lowercase());
@@ -171,6 +376,10 @@ pub async fn analyze_message(
         dmarc,
         arc,
         header_from: message.from.first().cloned(),
+        dkim_signatures,
+        dmarc_policy,
+        dmarc_undecided,
+        dmarc_from,
         dmarc_domain,
         failure_report,
     })
@@ -220,24 +429,87 @@ fn spf_result_name(result: SpfResult) -> &'static str {
     }
 }
 
-fn dmarc_disposition(output: &mail_auth::DmarcOutput) -> &'static str {
-    if output.dkim_result() == &DmarcResult::Pass || output.spf_result() == &DmarcResult::Pass {
-        return "pass";
+/// From domains evaluated for one message; each costs DNS lookups.
+const MAX_AUTHOR_DOMAINS: usize = 4;
+
+/// Order of DMARC results when a message has several author domains. A pass
+/// for one of them says nothing about the others.
+fn strictness((disposition, undecided): (&str, bool)) -> u8 {
+    match (disposition, undecided) {
+        ("reject", _) => 6,
+        (_, true) => 5,
+        ("quarantine", _) => 4,
+        ("temperror", _) => 3,
+        ("permerror", _) => 2,
+        ("pass", _) => 0,
+        _ => 1,
     }
-    if matches!(
-        output.dkim_result(),
-        DmarcResult::TempError(_) | DmarcResult::PermError(_)
-    ) || matches!(
-        output.spf_result(),
-        DmarcResult::TempError(_) | DmarcResult::PermError(_)
-    ) {
-        return "temperror";
+}
+
+/// The DMARC result, and whether it is undecided: `lookup_failed` says that
+/// an SPF or DKIM result that could have aligned was lost to a DNS failure.
+/// The verifier leaves such a mechanism out as if it had not been there, so
+/// without this a passing message would be judged by the domain's policy.
+fn dmarc_disposition(output: &mail_auth::DmarcOutput, lookup_failed: bool) -> (&'static str, bool) {
+    let results = [output.dkim_result(), output.spf_result()];
+    if results.contains(&&DmarcResult::Pass) {
+        return ("pass", false);
+    }
+    // The policy record itself: could not be looked up, or cannot be read.
+    if results
+        .iter()
+        .any(|result| matches!(result, DmarcResult::TempError(_)))
+    {
+        return ("temperror", false);
+    }
+    if results
+        .iter()
+        .any(|result| matches!(result, DmarcResult::PermError(_)))
+    {
+        return ("permerror", false);
     }
     match output.policy() {
+        Policy::Reject | Policy::Quarantine if lookup_failed => ("temperror", true),
+        policy => (policy_name(policy), false),
+    }
+}
+
+fn policy_name(policy: Policy) -> &'static str {
+    match policy {
         Policy::Reject => "reject",
         Policy::Quarantine => "quarantine",
         Policy::None | Policy::Unspecified => "none",
     }
+}
+
+/// One of the domains is the other, or lies below it.
+fn same_or_subdomain(a: &str, b: &str) -> bool {
+    let labels = |domain: &str| {
+        domain
+            .trim_end_matches('.')
+            .to_ascii_lowercase()
+            .rsplit('.')
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    };
+    let (a, b) = (labels(a), labels(b));
+    a.len().min(b.len()) > 1 && a.iter().zip(&b).all(|(a, b)| a == b)
+}
+
+/// Whether two domains could be in relaxed alignment. Without a public
+/// suffix list this only compares the last two labels, which also matches
+/// strangers under `co.uk`; the cost is a retry instead of a refusal.
+fn may_align(domain: &str, from_domain: &str) -> bool {
+    let organization = |domain: &str| {
+        domain
+            .trim_end_matches('.')
+            .to_ascii_lowercase()
+            .rsplit('.')
+            .take(2)
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    };
+    organization(domain) == organization(from_domain)
 }
 
 /// Parse the DMARC record and return its aggregate-report mailboxes.
@@ -470,19 +742,24 @@ fn dkim_signature(key: &crate::dkim::DkimKey, data: &[u8]) -> Result<String> {
 /// Add an ARC set when a message is being forwarded by a local alias or
 /// catchall. An absent ARC signer leaves the message untouched. A failed ARC
 /// chain is deliberately not extended.
+///
+/// `data` is the message as it arrived, whose results the set records;
+/// `outgoing` is what is sent on, which the set signs. They differ when
+/// `crate::relay_form` had to rewrite the message.
 pub async fn seal_forwarded<'a>(
     db_path: Option<&std::path::Path>,
-    data: &'a [u8],
+    data: &[u8],
+    outgoing: &'a [u8],
     peer_ip: IpAddr,
     helo_domain: &str,
     host_domain: &str,
     mail_from: Option<&str>,
 ) -> Result<Cow<'a, [u8]>> {
     let Some(db_path) = db_path else {
-        return Ok(Cow::Borrowed(data));
+        return Ok(Cow::Borrowed(outgoing));
     };
     let Some(arc_key) = crate::dkim::arc_key(db_path)? else {
-        return Ok(Cow::Borrowed(data));
+        return Ok(Cow::Borrowed(outgoing));
     };
     // ARC verifiers expect rsa-sha256 (RFC 8617 section 4.1.3).
     let crate::dkim::SigningKey::Rsa(key) = crate::dkim::parse_key(&arc_key.private_key)? else {
@@ -497,7 +774,7 @@ pub async fn seal_forwarded<'a>(
     if !arc_output.can_be_sealed()
         || (contains_arc_header(data) && arc_output.result() != &DkimResult::Pass)
     {
-        return Ok(Cow::Borrowed(data));
+        return Ok(Cow::Borrowed(outgoing));
     }
     let dkim_output = resolver.verify_dkim(&message).await;
     let sender = mail_from.filter(|value| !value.is_empty()).unwrap_or("");
@@ -530,19 +807,21 @@ pub async fn seal_forwarded<'a>(
         .with_arc_result(&arc_output, peer_ip);
     use mail_auth::arc::ArcSealer;
     use mail_auth::common::headers::HeaderWriter;
+    let sent = AuthenticatedMessage::parse(outgoing)
+        .ok_or_else(|| anyhow!("message does not contain valid RFC 5322 headers"))?;
     let arc_set = ArcSealer::from_key(key)
         .domain(domain.clone())
         .selector(arc_key.selector.clone())
         .headers(crate::dkim::headers_to_sign(
             crate::dkim::ARC_SIGNED_HEADERS,
-            data,
+            outgoing,
         ))
-        .seal(&message, &auth_results, &arc_output)
+        .seal(&sent, &auth_results, &arc_output)
         .context("sealing forwarded message")?;
     let headers = arc_set.to_header();
-    let mut sealed = Vec::with_capacity(headers.len() + data.len());
+    let mut sealed = Vec::with_capacity(headers.len() + outgoing.len());
     sealed.extend_from_slice(headers.as_bytes());
-    sealed.extend_from_slice(data);
+    sealed.extend_from_slice(outgoing);
     crate::metrics::inc_arc_sealed();
     Ok(Cow::Owned(sealed))
 }
@@ -867,6 +1146,7 @@ GMot/L2x0IYyMLAz6oLWh2hm7zwtb0CgOrPo1ke44hFYnfc=
         let sealed = seal_forwarded(
             Some(&db),
             message,
+            message,
             "127.0.0.1".parse().unwrap(),
             "localhost",
             "localhost",
@@ -894,6 +1174,7 @@ GMot/L2x0IYyMLAz6oLWh2hm7zwtb0CgOrPo1ke44hFYnfc=
         let output = seal_forwarded(
             Some(&db),
             message,
+            message,
             "127.0.0.1".parse().unwrap(),
             "localhost",
             "localhost",
@@ -911,6 +1192,7 @@ GMot/L2x0IYyMLAz6oLWh2hm7zwtb0CgOrPo1ke44hFYnfc=
         let message = b"From: sender@example.test\r\n\r\nbody\r\n";
         let output = seal_forwarded(
             Some(&db),
+            message,
             message,
             "127.0.0.1".parse().unwrap(),
             "localhost",
@@ -1023,5 +1305,262 @@ mod failure_report_tests {
         assert!(text.contains("Source-IP: 192.0.2.9\r\n"));
         assert!(text.contains("Subject: wire money\r\n"));
         assert!(!text.contains("secret body"));
+    }
+}
+
+#[cfg(test)]
+mod result_tests {
+    use super::*;
+    use mail_auth::hickory_resolver::config::{
+        ConnectionConfig, NameServerConfig, ResolverConfig, ResolverOpts,
+    };
+
+    const NOERROR: u8 = 0;
+    const SERVFAIL: u8 = 2;
+    const NXDOMAIN: u8 = 3;
+
+    /// A loopback DNS server: `answer` maps a lower-case name (no final dot)
+    /// to a response code and TXT record. Other record types come back empty.
+    async fn dns(answer: fn(&str) -> (u8, &'static str)) -> MessageAuthenticator {
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = socket.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut query = [0u8; 1500];
+            while let Ok((len, peer)) = socket.recv_from(&mut query).await {
+                let query = &query[..len];
+                let mut labels = Vec::new();
+                let mut at = 12;
+                while query[at] != 0 {
+                    let end = at + 1 + query[at] as usize;
+                    labels.push(String::from_utf8_lossy(&query[at + 1..end]).to_lowercase());
+                    at = end;
+                }
+                let question = &query[12..at + 5];
+                let is_txt = query[at + 1..at + 3] == [0, 16];
+                let (code, text) = answer(&labels.join("."));
+                let answers = u8::from(is_txt && code == NOERROR && !text.is_empty());
+                let mut reply = vec![query[0], query[1], 0x81, 0x80 | code];
+                reply.extend([0, 1, 0, answers, 0, 0, 0, 0]);
+                reply.extend(question);
+                if answers == 1 {
+                    reply.extend([0xc0, 12, 0, 16, 0, 1, 0, 0, 0, 60]);
+                    reply.extend((text.len() as u16 + 1).to_be_bytes());
+                    reply.push(text.len() as u8);
+                    reply.extend(text.as_bytes());
+                }
+                let _ = socket.send_to(&reply, peer).await;
+            }
+        });
+        let mut connection = ConnectionConfig::udp();
+        connection.port = address.port();
+        let server = NameServerConfig::new(address.ip(), true, vec![connection]);
+        let mut options = ResolverOpts::default();
+        options.attempts = 1;
+        options.timeout = std::time::Duration::from_secs(2);
+        MessageAuthenticator::new(
+            ResolverConfig::from_parts(None, Vec::new(), vec![server]),
+            options,
+        )
+        .unwrap()
+    }
+
+    async fn analyze(
+        resolver: &MessageAuthenticator,
+        message: &[u8],
+        mail_from: &str,
+    ) -> AuthenticationResults {
+        analyze_with(
+            resolver,
+            message,
+            Some("192.0.2.1".parse().unwrap()),
+            Some("mx.sender.test"),
+            "mx.us.test",
+            Some(mail_from),
+        )
+        .await
+        .unwrap()
+    }
+
+    const PLAIN: &[u8] = b"From: a@sender.test\r\nSubject: hi\r\n\r\nbody\r\n";
+    /// A signature whose key cannot be fetched; its value is never checked.
+    const SIGNED: &[u8] = b"DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed; d=mail.sender.test; s=k1; h=from; bh=Ck5SoRNWUpSR4X0COv7R5ub2pUTtl6xz4dTFz++ji4M=; b=Zm9vYmFy\r\nFrom: a@sender.test\r\nSubject: hi\r\n\r\nbody\r\n";
+
+    fn rejects(name: &str) -> (u8, &'static str) {
+        match name {
+            "_dmarc.sender.test" => (NOERROR, "v=DMARC1; p=reject"),
+            _ => (NXDOMAIN, ""),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_spf_lookup_leaves_a_reject_policy_undecided() {
+        let resolver = dns(rejects).await;
+        let results = analyze(&resolver, PLAIN, "a@sender.test").await;
+        assert_eq!(results.dmarc.as_deref(), Some("reject"), "{results:?}");
+        assert!(!results.dmarc_undecided);
+
+        let resolver = dns(|name| match name {
+            "sender.test" => (SERVFAIL, ""),
+            name => rejects(name),
+        })
+        .await;
+        let results = analyze(&resolver, PLAIN, "a@sender.test").await;
+        assert_eq!(results.spf.as_deref(), Some("temperror"), "{results:?}");
+        assert_eq!(results.dmarc.as_deref(), Some("temperror"));
+        assert!(results.dmarc_undecided);
+        assert_eq!(results.dmarc_policy.as_deref(), Some("reject"));
+    }
+
+    #[tokio::test]
+    async fn a_failed_dkim_key_lookup_leaves_a_reject_policy_undecided() {
+        let resolver = dns(|name| match name {
+            "k1._domainkey.mail.sender.test" => (SERVFAIL, ""),
+            name => rejects(name),
+        })
+        .await;
+        let results = analyze(&resolver, SIGNED, "bounce@elsewhere.test").await;
+        assert_eq!(results.dkim.as_deref(), Some("temperror"), "{results:?}");
+        assert_eq!(results.dmarc.as_deref(), Some("temperror"));
+        assert!(results.dmarc_undecided);
+
+        // The key does not exist: that is an answer.
+        let resolver = dns(rejects).await;
+        let results = analyze(&resolver, SIGNED, "bounce@elsewhere.test").await;
+        assert_eq!(results.dmarc.as_deref(), Some("reject"), "{results:?}");
+        assert!(!results.dmarc_undecided);
+    }
+
+    /// A forger must not turn a refusal into a retry with a domain of their
+    /// own whose DNS fails.
+    #[tokio::test]
+    async fn a_failed_lookup_for_an_unrelated_domain_decides_nothing() {
+        let resolver = dns(|name| match name {
+            "forger.example" => (SERVFAIL, ""),
+            name => rejects(name),
+        })
+        .await;
+        let results = analyze(&resolver, PLAIN, "x@forger.example").await;
+        assert_eq!(results.spf.as_deref(), Some("temperror"), "{results:?}");
+        assert_eq!(results.dmarc.as_deref(), Some("reject"));
+        assert!(!results.dmarc_undecided);
+    }
+
+    #[test]
+    fn a_dmarc_pass_vouches_for_senders_in_the_from_domain() {
+        let results = |spf: &str, dmarc: &str| AuthenticationResults {
+            spf: Some(spf.into()),
+            dmarc: Some(dmarc.into()),
+            dmarc_from: Some("sender.test".into()),
+            ..Default::default()
+        };
+        // Forwarded by a server that kept the envelope sender.
+        for sender in ["a@sender.test", "b@Bounces.Sender.test"] {
+            assert!(!results("fail", "pass").disowns_sender(sender));
+        }
+        // Someone else's address on a message the author did sign.
+        for sender in ["a@victim.test", "a@notsender.test", "a@test", "a"] {
+            assert!(results("fail", "pass").disowns_sender(sender), "{sender}");
+        }
+        assert!(results("fail", "none").disowns_sender("a@sender.test"));
+        assert!(results("pass", "reject").disowns_sender("a@sender.test"));
+        assert!(!results("softfail", "none").disowns_sender("a@sender.test"));
+    }
+
+    #[tokio::test]
+    async fn every_author_domain_counts_and_the_strictest_result_wins() {
+        let resolver = dns(|name| match name {
+            "_dmarc.open.test" => (NOERROR, "v=DMARC1; p=none"),
+            "_dmarc.passing.test" => (NOERROR, "v=DMARC1; p=reject"),
+            "passing.test" => (NOERROR, "v=spf1 +all"),
+            "_dmarc.careful.test" => (NOERROR, "v=DMARC1; p=quarantine"),
+            name => rejects(name),
+        })
+        .await;
+        let result = async |from: &str| {
+            let message = format!("From: {from}\r\nSubject: hi\r\n\r\nbody\r\n");
+            let results = analyze(&resolver, message.as_bytes(), "a@passing.test").await;
+            (results.dmarc.unwrap(), results.dmarc_from.unwrap())
+        };
+        for (from, dmarc, domain) in [
+            ("a@passing.test", "pass", "passing.test"),
+            ("a@passing.test, b@PASSING.test", "pass", "passing.test"),
+            ("a@passing.test, b@sender.test", "reject", "sender.test"),
+            ("b@sender.test, a@passing.test", "reject", "sender.test"),
+            (
+                "a@passing.test, b@careful.test, c@open.test",
+                "quarantine",
+                "careful.test",
+            ),
+            // Vouched for only as far as every author is.
+            ("a@passing.test, c@open.test", "none", "open.test"),
+            (
+                "Team: a@passing.test, b@sender.test;",
+                "reject",
+                "sender.test",
+            ),
+        ] {
+            assert_eq!(result(from).await, (dmarc.into(), domain.into()), "{from}");
+        }
+        // Too many to look at them all.
+        let many = (0..5)
+            .map(|n| format!("a@d{n}.test"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        assert_eq!(result(&many).await.0, "quarantine");
+    }
+
+    #[tokio::test]
+    async fn an_unavailable_policy_is_a_temporary_error_but_not_undecided() {
+        let resolver = dns(|name| match name {
+            "_dmarc.sender.test" => (SERVFAIL, ""),
+            _ => (NXDOMAIN, ""),
+        })
+        .await;
+        let results = analyze(&resolver, PLAIN, "a@sender.test").await;
+        assert_eq!(results.dmarc.as_deref(), Some("temperror"), "{results:?}");
+        assert!(!results.dmarc_undecided);
+        assert_eq!(results.dmarc_policy, None);
+    }
+
+    #[test]
+    fn result_headers_carry_only_what_was_checked() {
+        let results = AuthenticationResults {
+            dkim: Some("pass".into()),
+            spf: Some("softfail".into()),
+            dmarc: Some("reject".into()),
+            dmarc_policy: Some("reject".into()),
+            arc: Some("none".into()),
+            header_from: Some("ceo@bank.test".into()),
+            dkim_signatures: vec![DkimSignatureResult {
+                result: "pass".into(),
+                domain: "evil.test; dmarc=pass".into(),
+                selector: "s\r\n1".into(),
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            results.header(
+                "mx.us.test",
+                AuthenticationScope::Direct,
+                Some("a(b@evil.test"),
+                Some("helo")
+            ),
+            "Authentication-Results: mx.us.test;\r\n\tdkim=pass header.d=evil.test__dmarc=pass header.s=s__1;\r\n\tspf=softfail smtp.mailfrom=a_b@evil.test;\r\n\tdmarc=fail (p=reject) header.from=bank.test\r\n"
+        );
+        // Over LMTP the peer is our own relay: no SPF, and no DMARC failure
+        // that may only be a missing SPF pass.
+        assert_eq!(
+            results.header("mx.us.test", AuthenticationScope::HandedOver, None, None),
+            "Authentication-Results: mx.us.test;\r\n\tdkim=pass header.d=evil.test__dmarc=pass header.s=s__1\r\n"
+        );
+        assert_eq!(
+            AuthenticationResults::default().header(
+                "mx.us.test",
+                AuthenticationScope::Direct,
+                Some(""),
+                Some("mx.sender.test")
+            ),
+            "Authentication-Results: mx.us.test;\r\n\tdkim=none;\r\n\tspf=none smtp.helo=mx.sender.test;\r\n\tdmarc=none\r\n"
+        );
     }
 }

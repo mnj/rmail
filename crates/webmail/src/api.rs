@@ -4,6 +4,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::message_body;
 use anyhow::Result;
 use axum::body::Bytes;
 use axum::extract::{Path, Query, Request, State};
@@ -41,7 +42,7 @@ pub(crate) mod tasks;
 
 const SESSION_COOKIE: &str = "rmail_webmail";
 pub(crate) const SESSION_TTL_SECS: u64 = 12 * 60 * 60;
-/// Room for a 10 MiB message as base64 attachments in JSON.
+/// For everything but whole messages, which `message_body` reads.
 pub(crate) const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 /// State-changing requests must carry this header; browsers cannot add it to
 /// cross-site form posts.
@@ -186,25 +187,35 @@ pub(crate) fn router(state: Shared) -> Router {
         .merge(mail_rules::routes())
         .merge(crate::jmap::routes())
         .merge(crate::dav::routes())
-        .fallback(fallback)
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            require_two_factor_setup,
-        ))
-        .layer(middleware::from_fn(reject_cross_site))
-        // axum's own 2 MB default would cut uploads (attachments, file
-        // chunks) well short of the limit `harden` sets.
-        .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))
-        .layer(middleware::from_fn(security_headers))
-        .layer(middleware::from_fn(log_request))
-        .with_state(state.clone());
+        .fallback(fallback);
+    let messages = Router::new()
+        .merge(compose::message_routes())
+        .merge(crate::jmap::upload_routes());
+    let guard = |router: Router<Shared>| {
+        router
+            .layer(middleware::from_fn_with_state(
+                state.clone(),
+                require_two_factor_setup,
+            ))
+            .layer(middleware::from_fn(reject_cross_site))
+            // axum's own 2 MB default would cut uploads (attachments, file
+            // chunks) well short of the limit `harden` sets.
+            .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))
+            .layer(middleware::from_fn(security_headers))
+            .layer(middleware::from_fn(log_request))
+            .with_state(state.clone())
+    };
+    let app = rmail_common::http::harden(guard(app), MAX_BODY_BYTES);
+    let messages = rmail_common::http::harden_with(
+        guard(messages),
+        message_body::max_body_bytes(),
+        message_body::TIMEOUT,
+    );
     // WebDAV file storage streams large uploads: its own limits, not these.
     let webdav = crate::webdav::routes(state.clone()).layer(middleware::from_fn(security_headers));
     // ActiveSync holds requests open for push (Ping): its own deadline.
     let activesync = crate::eas::routes(state.clone()).layer(middleware::from_fn(security_headers));
-    rmail_common::http::harden(app, MAX_BODY_BYTES)
-        .merge(webdav)
-        .merge(activesync)
+    app.merge(messages).merge(webdav).merge(activesync)
 }
 
 // ---------------------------------------------------------------------------
@@ -2985,6 +2996,51 @@ pub(crate) mod tests {
         assert_eq!(request["query"], "boats");
     }
 
+    /// Compose takes what the server takes (`security.max_message_bytes`),
+    /// and says so to the page.
+    #[tokio::test]
+    async fn compose_follows_the_message_size_limit() {
+        use rmail_common::message_size::{max_attachment_bytes, max_message_bytes};
+        let td = tempfile::tempdir().unwrap();
+        let state = Arc::new(state(&td));
+        imap_state::init_account(&state.mail_root, "example.test", "user").unwrap();
+        let cookie = Some(format!(
+            "{SESSION_COOKIE}={}",
+            sign_session(&state, "user@example.test")
+        ));
+        let call = |method: &'static str, path: &'static str, body: Vec<u8>| {
+            let (state, cookie) = (state.clone(), cookie.clone());
+            async move { route(req(method, path, &body, cookie), &state).await }
+        };
+        let settings = call("GET", "/api/compose/settings", vec![]).await.body;
+        let settings: serde_json::Value = serde_json::from_slice(&settings).unwrap();
+        assert_eq!(settings["max_attachment_bytes"], max_attachment_bytes());
+        assert!(max_attachment_bytes() >= 25 * 1024 * 1024);
+
+        // More than the request body limit of the other routes.
+        let draft = |size: usize| {
+            let data = "A".repeat(size / 4 * 4);
+            format!(
+                r#"{{"to":["a@b.test"],"attachments":[{{"filename":"f","content_type":"image/png","data":"{data}"}}]}}"#
+            )
+            .into_bytes()
+        };
+        let saved = call("POST", "/api/drafts", draft(MAX_BODY_BYTES + 1024)).await;
+        assert_eq!(
+            saved.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&saved.body)
+        );
+        let refused = call("POST", "/api/drafts", draft(max_message_bytes() + 1024)).await;
+        assert!(refused.status >= 400, "{}", refused.status);
+        let refused = call("POST", "/api/drafts", draft(max_message_bytes() * 2)).await;
+        assert_eq!(refused.status, 413);
+        // The others keep the small limit.
+        let refused = call("PUT", "/api/compose/settings", draft(MAX_BODY_BYTES + 1024)).await;
+        assert_eq!(refused.status, 413);
+    }
+
     #[tokio::test]
     async fn sending_goes_through_submission_and_keeps_a_copy() {
         use base64::Engine;
@@ -3229,6 +3285,19 @@ pub(crate) mod tests {
         )
         .await;
         assert_ne!(stranger.status, 200, "only the sender may cancel");
+        // Once some recipients have it, it can no longer be taken back.
+        let entry = root.join("outbound/held").join(format!("{held_id}.json"));
+        let waiting = std::fs::read_to_string(&entry).unwrap();
+        std::fs::write(
+            &entry,
+            waiting.replace("\"partly_sent\":false", "\"partly_sent\":true"),
+        )
+        .unwrap();
+        let list = json(&call("GET", "/api/scheduled".into(), vec![]).await.body);
+        assert_eq!(list.as_array().unwrap().len(), 0);
+        let late = call("POST", format!("/api/scheduled/{held_id}/cancel"), vec![]).await;
+        assert_eq!(late.status, 409);
+        std::fs::write(&entry, waiting).unwrap();
         let draft = json(
             &call("POST", format!("/api/scheduled/{held_id}/cancel"), vec![])
                 .await

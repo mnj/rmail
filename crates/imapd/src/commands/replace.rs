@@ -20,7 +20,7 @@ use super::append::{
     write_response,
 };
 use crate::{
-    AsyncStream, MAX_APPEND_LITERAL_BYTES,
+    AsyncStream,
     mailbox::{self, SelectedMailbox},
     parser,
     response::{Response, Status, StatusLine},
@@ -107,7 +107,7 @@ pub(crate) async fn handle(
     };
 
     if let Payload::Literal(request) = &payload
-        && request.literal_len > MAX_APPEND_LITERAL_BYTES
+        && request.literal_len > rmail_common::message_size::max_stored_bytes()
     {
         // A synchronizing literal is simply refused. The data of an
         // oversized non-synchronizing literal is already on its way and is

@@ -5,7 +5,8 @@ use anyhow::Result;
 use rmail_common::db;
 use rmail_common::outbound::{DsnNotify, DsnOptions};
 
-use super::{Flow, Session, SmtpReader, reply, session_log};
+use super::delivery::OVER_QUOTA;
+use super::{Flow, RecipientGroup, Session, SmtpReader, reply, session_log};
 use crate::SmtpService;
 use crate::protocol::{self, parse_rcpt_to_args};
 
@@ -23,7 +24,18 @@ fn unverified_notify(mut notify: DsnNotify) -> DsnNotify {
     notify
 }
 
+/// Every address of `domain` lives on this server. A domain with its own
+/// transport route is split: the server the route names has the rest.
+fn hosted_here(db_path: &str, domain: &str) -> Result<bool> {
+    Ok(db::is_local_domain(db_path, domain)?
+        && rmail_common::transport::get_route(std::path::Path::new(db_path), domain)?.is_none())
+}
+
 /// Outcome of resolving one RCPT address.
+/// For signed-in senders, who may be colleagues of the recipient and of the
+/// administrator who can fix it.
+const UNKNOWN_HERE: &[u8] = b"550 5.1.1 No such user. Administrator: create the mailbox, or if another server also has users of this domain, add a delivery route to it\r\n";
+
 enum Decision {
     Accept {
         targets: Vec<String>,
@@ -67,10 +79,20 @@ impl Session {
             session_log!(self, "info", "rcpt_greylisted", { "rcpt": address, "retry_after_secs": retry });
             return reply(reader, b"451 4.7.1 Greylisted, please try again later\r\n").await;
         }
-        if self.service == SmtpService::Lmtp {
-            self.lmtp_recipient_groups
-                .push((self.generation, address.clone(), targets.clone()));
+        // Refused now, a full mailbox costs the sender no upload and the
+        // other recipients nothing.
+        let mailboxes = self
+            .full_mailboxes(&targets, self.tx.declared_size as u64)
+            .await;
+        if mailboxes.len() == targets.len() && mailboxes.iter().all(|(_, full)| *full) {
+            session_log!(self, "info", "rcpt_over_quota", { "rcpt": address });
+            return reply(reader, format!("{OVER_QUOTA}\r\n").as_bytes()).await;
         }
+        self.tx.groups.push(RecipientGroup {
+            given: address.clone(),
+            targets: targets.clone(),
+            dsn: dsn.clone(),
+        });
         self.tx.given_rcpts.push(address.clone());
         for target in targets {
             if forwarded {
@@ -88,10 +110,7 @@ impl Session {
     /// Greylisting applies only to unauthenticated inbound SMTP from a known
     /// peer; authenticated submission and LMTP are never delayed.
     fn greylist_defer(&self, address: &str) -> Option<u64> {
-        if !self.security.greylist_enabled
-            || self.service != SmtpService::Mta
-            || self.authenticated_user.is_some()
-        {
+        if !self.security.greylist_enabled || !self.is_inbound() {
             return None;
         }
         let ip = self.peer?.ip();
@@ -202,6 +221,7 @@ impl Session {
             Ok(None) => {}
         }
 
+        let relay_db = db_path.clone();
         let catchall = self
             .lookup(address, "catchall", {
                 let domain = domain.to_string();
@@ -227,13 +247,21 @@ impl Session {
             }
             // Not local: relay only for authenticated clients.
             Ok(None) if self.authenticated_user.is_some() => {
-                if room == 0 {
-                    Decision::Reject(TOO_MANY_RECIPIENTS)
-                } else {
-                    Decision::Accept {
+                let hosted = self
+                    .lookup(address, "domain", {
+                        let domain = domain.to_string();
+                        move || hosted_here(&relay_db, &domain)
+                    })
+                    .await;
+                match hosted {
+                    Err(()) => Decision::Reject(TEMPORARY_ERROR),
+                    // Relayed, it would only come back to be refused.
+                    Ok(true) => Decision::Reject(UNKNOWN_HERE),
+                    Ok(false) if room == 0 => Decision::Reject(TOO_MANY_RECIPIENTS),
+                    Ok(false) => Decision::Accept {
                         targets: vec![address.to_string()],
                         forwarded: false,
-                    }
+                    },
                 }
             }
             Ok(None) => Decision::Reject(b"550 5.1.1 No such user\r\n"),

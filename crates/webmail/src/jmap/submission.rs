@@ -457,13 +457,12 @@ fn submit(ctx: &mut Ctx, account: &Account, object: &Map<String, Value>) -> Resu
         let held = rmail_common::hold::hold(
             &mail_root,
             rmail_common::hold::Held {
-                id: String::new(),
                 user,
                 mail_from,
                 recipients,
                 release_at,
                 submission_id: Some(id.clone()),
-                last_error: None,
+                ..Default::default()
             },
             &message,
         )

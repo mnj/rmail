@@ -29,6 +29,7 @@ mod data;
 mod dsn;
 mod limits;
 mod listener;
+mod memory;
 mod protocol;
 mod session;
 #[cfg(test)]
@@ -53,7 +54,7 @@ use {
 pub(crate) trait AsyncStream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin {}
 impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + ?Sized> AsyncStream for T {}
 
-pub(crate) const MAX_MESSAGE_BYTES: usize = 10 * 1024 * 1024;
+/// RFC 5321 section 4.5.3.1.6, CRLF included. Held to in submitted mail.
 pub(crate) const MAX_DATA_LINE_BYTES: usize = 1000;
 pub(crate) const COMMAND_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 pub(crate) const AUTH_CONTINUATION_TIMEOUT: Duration = Duration::from_secs(60);
@@ -114,6 +115,7 @@ async fn main() -> Result<()> {
     rmail_common::runtime::set_log_level(cfg.global.log_level.as_deref());
     rmail_common::proxy::set_trusted_networks(&cfg.security.proxy_protocol_trusted_networks)
         .context("security.proxy_protocol_trusted_networks")?;
+    memory::set_limit(cfg.security.max_message_bytes);
     let _ = SERVER_HOSTNAME.set(cfg.global.server_hostname());
     // Host names BURL accepts in IMAP URLs: this server's own (RFC 4468).
     rmail_common::urlauth::set_server_names(rmail_common::urlauth::server_names_from_config(&cfg));
@@ -220,13 +222,13 @@ async fn main() -> Result<()> {
     };
     let tcp = cfg.global.tcp_listener.clone();
     let mut listeners = JoinSet::new();
-    // Port 25: MTA policy, DMARC enforcement as configured.
+    // Port 25: MTA policy.
     spawn_listeners(
         &mut listeners,
         cfg.global.smtp_listeners(),
         "smtp",
         &tcp,
-        ListenerContext { ..template.clone() },
+        template.serving(SmtpService::Mta, false),
     )?;
     // RFC 2033 LMTP: local delivery only; never authenticates or relays.
     spawn_listeners(
@@ -234,11 +236,7 @@ async fn main() -> Result<()> {
         cfg.global.lmtp_listeners(),
         "lmtp",
         &tcp,
-        ListenerContext {
-            service: SmtpService::Lmtp,
-            enforce_dmarc: false,
-            ..template.clone()
-        },
+        template.serving(SmtpService::Lmtp, false),
     )?;
     // RFC 8314 implicit-TLS submission.
     let smtps = cfg.global.smtps_listeners();
@@ -248,11 +246,7 @@ async fn main() -> Result<()> {
             smtps,
             "smtps",
             &tcp,
-            ListenerContext {
-                service: SmtpService::Submission,
-                implicit_tls: true,
-                ..template.clone()
-            },
+            template.serving(SmtpService::Submission, true),
         )?;
     } else if !smtps.is_empty() {
         smtp_log!("warn", "implicit_tls_listener_disabled", { "reason": "TLS certificate or key unavailable" });
@@ -263,11 +257,7 @@ async fn main() -> Result<()> {
         cfg.global.submission_listeners(),
         "submission",
         &tcp,
-        ListenerContext {
-            service: SmtpService::Submission,
-            enforce_dmarc: false,
-            ..template
-        },
+        template.serving(SmtpService::Submission, false),
     )?;
 
     rmail_common::heartbeat::spawn(std::path::Path::new(&cfg.global.mail_root), "smtpd");

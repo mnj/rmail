@@ -34,15 +34,62 @@ pub fn local_submission_address(listeners: &[String]) -> Option<SocketAddr> {
 /// A refusal from the submission service, with its reply text, which is
 /// meant for the user (such as a refused recipient or a rate limit).
 #[derive(Debug)]
-pub struct Refused(pub String);
+pub struct Refused {
+    reason: String,
+    /// The reply code, when the message as a whole was refused.
+    code: Option<u16>,
+    /// The recipients refused, when it was for them: all of them, or with
+    /// [`submit_as`] at least one.
+    pub recipients: Vec<RefusedRecipient>,
+}
+
+impl Refused {
+    fn message(what: &str, code: u16, text: &str) -> Self {
+        Self {
+            reason: format!("{what}: {code} {text}"),
+            code: Some(code),
+            recipients: Vec::new(),
+        }
+    }
+
+    /// The message was refused as a whole, but might be taken later.
+    pub fn is_temporary(&self) -> bool {
+        self.code.is_some_and(temporary)
+    }
+}
 
 impl std::fmt::Display for Refused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.reason)
     }
 }
 
 impl std::error::Error for Refused {}
+
+/// A recipient the submission service refused, with its reply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefusedRecipient {
+    pub address: String,
+    pub code: u16,
+    pub text: String,
+}
+
+impl RefusedRecipient {
+    /// A full mailbox, say: trying again later may work.
+    pub fn is_temporary(&self) -> bool {
+        temporary(self.code)
+    }
+}
+
+impl std::fmt::Display for RefusedRecipient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} ({} {})", self.address, self.code, self.text)
+    }
+}
+
+fn temporary(code: u16) -> bool {
+    (400..500).contains(&code)
+}
 
 struct Client {
     stream: BufReader<TcpStream>,
@@ -76,7 +123,7 @@ impl Client {
     async fn expect(&mut self, line: &str, code: u16, what: &str) -> anyhow::Result<()> {
         let (got, text) = self.command(line).await?;
         if got != code {
-            return Err(Refused(format!("{what}: {got} {text}")).into());
+            return Err(Refused::message(what, got, &text).into());
         }
         Ok(())
     }
@@ -104,11 +151,43 @@ pub async fn submit_as(
     recipients: &[String],
     data: &[u8],
 ) -> anyhow::Result<()> {
+    exchange(address, mail_root, user, mail_from, recipients, data, false)
+        .await
+        .map(|_| ())
+}
+
+/// [`submit_as`] for messages nobody is waiting to correct: recipients the
+/// service refuses are left out, and returned with its replies. Fails when
+/// it refuses all of them.
+pub async fn submit_to_accepted(
+    address: SocketAddr,
+    mail_root: &Path,
+    user: &str,
+    mail_from: &str,
+    recipients: &[String],
+    data: &[u8],
+) -> anyhow::Result<Vec<RefusedRecipient>> {
+    exchange(address, mail_root, user, mail_from, recipients, data, true).await
+}
+
+async fn exchange(
+    address: SocketAddr,
+    mail_root: &Path,
+    user: &str,
+    mail_from: &str,
+    recipients: &[String],
+    data: &[u8],
+    leave_out_refused: bool,
+) -> anyhow::Result<Vec<RefusedRecipient>> {
     // Addresses go into SMTP commands; a line break would start another.
-    for address in std::iter::once(mail_from).chain(recipients.iter().map(String::as_str)) {
-        if !envelope_address(address) {
-            return Err(Refused(format!("invalid envelope address {address:?}")).into());
-        }
+    // Bad recipients are refused one by one below.
+    if !envelope_address(mail_from) {
+        return Err(Refused::message(
+            "sender refused",
+            553,
+            &format!("invalid address {mail_from:?}"),
+        )
+        .into());
     }
     let key = {
         let mail_root = mail_root.to_path_buf();
@@ -149,18 +228,32 @@ pub async fn submit_as(
             .await?;
         let mut refused = Vec::new();
         for recipient in recipients {
-            let (code, text) = client.command(&format!("RCPT TO:<{recipient}>")).await?;
+            let (code, text) = if envelope_address(recipient) {
+                client.command(&format!("RCPT TO:<{recipient}>")).await?
+            } else {
+                (553, "5.1.3 invalid address".to_string())
+            };
             if code != 250 && code != 251 {
-                refused.push(format!("{recipient} ({code} {text})"));
+                refused.push(RefusedRecipient {
+                    address: recipient.clone(),
+                    code,
+                    text,
+                });
             }
         }
-        if !refused.is_empty() {
+        if !refused.is_empty() && (!leave_out_refused || refused.len() == recipients.len()) {
             let _ = client.command("RSET").await;
-            return Err(Refused(format!("recipients refused: {}", refused.join(", "))).into());
+            let list: Vec<String> = refused.iter().map(ToString::to_string).collect();
+            return Err(Refused {
+                reason: format!("recipients refused: {}", list.join(", ")),
+                code: None,
+                recipients: refused,
+            }
+            .into());
         }
         let (code, text) = client.command("DATA").await?;
         if code != 354 {
-            return Err(Refused(format!("message refused: {code} {text}")).into());
+            return Err(Refused::message("message refused", code, &text).into());
         }
         let mut body = Vec::with_capacity(data.len() + 64);
         for line in data.split_inclusive(|&b| b == b'\n') {
@@ -176,10 +269,10 @@ pub async fn submit_as(
         client.stream.get_mut().write_all(&body).await?;
         let (code, text) = client.reply().await?;
         if code != 250 {
-            return Err(Refused(format!("message refused: {code} {text}")).into());
+            return Err(Refused::message("message refused", code, &text).into());
         }
         let _ = client.command("QUIT").await;
-        Ok(())
+        Ok(refused)
     };
     tokio::time::timeout(EXCHANGE_TIMEOUT, exchange)
         .await
@@ -216,6 +309,73 @@ mod tests {
         );
         assert_eq!(pick(&["192.0.2.5:587"]), None);
         assert_eq!(pick(&[]), None);
+    }
+
+    /// A submission service that knows no `nobody@example.test`.
+    async fn service() -> (SocketAddr, tokio::task::JoinHandle<Vec<String>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let mut commands = Vec::new();
+            stream.get_mut().write_all(b"220 test\r\n").await.unwrap();
+            loop {
+                let mut line = String::new();
+                if stream.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    return commands;
+                }
+                let reply: &[u8] = match line.split([' ', '\r']).next().unwrap() {
+                    "AUTH" => b"235 ok\r\n",
+                    "DATA" => {
+                        stream.get_mut().write_all(b"354 go\r\n").await.unwrap();
+                        let mut content = String::new();
+                        while content != ".\r\n" {
+                            content.clear();
+                            stream.read_line(&mut content).await.unwrap();
+                        }
+                        b"250 sent\r\n"
+                    }
+                    "RCPT" if line.contains("nobody@") => b"550 5.1.1 No such user\r\n",
+                    _ => b"250 ok\r\n",
+                };
+                commands.push(line.trim_end().to_string());
+                stream.get_mut().write_all(reply).await.unwrap();
+            }
+        });
+        (address, task)
+    }
+
+    #[tokio::test]
+    async fn a_refused_recipient_stops_the_message_or_is_left_out() {
+        let td = tempfile::tempdir().unwrap();
+        let to = ["a@example.test", "nobody@example.test"].map(String::from);
+        let me = "me@example.test";
+        let data = b"Subject: x\r\n\r\nx\r\n";
+
+        let (address, commands) = service().await;
+        let error = submit_as(address, td.path(), me, me, &to, data)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("nobody@example.test"), "{error}");
+        assert!(!commands.await.unwrap().contains(&"DATA".to_string()));
+
+        let (address, commands) = service().await;
+        let refused = submit_to_accepted(address, td.path(), me, me, &to, data)
+            .await
+            .unwrap();
+        assert_eq!(refused.len(), 1);
+        assert_eq!(
+            refused[0].to_string(),
+            "nobody@example.test (550 5.1.1 No such user)"
+        );
+        assert!(!refused[0].is_temporary());
+        assert!(commands.await.unwrap().contains(&"DATA".to_string()));
+
+        let (address, commands) = service().await;
+        let refused = submit_to_accepted(address, td.path(), me, me, &to[1..], data).await;
+        assert!(refused.unwrap_err().downcast_ref::<Refused>().is_some());
+        assert!(!commands.await.unwrap().contains(&"DATA".to_string()));
     }
 
     #[test]

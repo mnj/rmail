@@ -26,20 +26,24 @@ use rmail_common::oauth::OAuthValidator;
 use rmail_common::outbound::{DELIVERBY_MIN_SECONDS, DeliverBy, DeliverByMode, DsnOptions};
 use rmail_common::tracking::new_tracking_id;
 use tokio::io::{AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::time::timeout;
+use tokio::time::{timeout, timeout_at};
 
+use crate::data::Pace;
 use crate::limits::{
     SenderLimit, auth_block_remaining, sender_limit_reached, submission_quota_available,
 };
+use crate::memory::{Client, Reservation};
 use crate::protocol::{self, Command as SmtpCommand, parse_command, parse_mail_from_args};
 use crate::trace::{ConnectionTrace, ReplyTrackingStream, emit_tracking};
 use crate::{
-    AsyncStream, COMMAND_IDLE_TIMEOUT, MAX_MESSAGE_BYTES, STARTTLS_HANDSHAKE_TIMEOUT, SmtpService,
-    authenticate, server_hostname, tls,
+    AsyncStream, COMMAND_IDLE_TIMEOUT, STARTTLS_HANDSHAKE_TIMEOUT, SmtpService, authenticate,
+    server_hostname, tls,
 };
 
 #[cfg(test)]
 pub(crate) use delivery::is_forwarded_recipient;
+#[cfg(test)]
+pub(crate) use message::test_results;
 
 pub(crate) type SmtpReader = BufReader<ReplyTrackingStream>;
 
@@ -63,6 +67,15 @@ pub(super) enum Flow {
     StartTls(Arc<tls::TlsContext>),
 }
 
+/// One accepted RCPT.
+pub(super) struct RecipientGroup {
+    /// The address as the client gave it.
+    pub given: String,
+    /// The mailboxes or forwarding addresses it stands for.
+    pub targets: Vec<String>,
+    pub dsn: DsnOptions,
+}
+
 /// Envelope state of the current MAIL transaction.
 struct Transaction {
     mail_from: Option<String>,
@@ -79,6 +92,11 @@ struct Transaction {
     /// The RCPT addresses as given, before alias expansion; a held message
     /// is submitted to these when it is released.
     given_rcpts: Vec<String>,
+    /// Every accepted RCPT with its targets. LMTP sends one final reply for
+    /// each, and failure reports name the address the sender used.
+    groups: Vec<RecipientGroup>,
+    /// The size the client declared (RFC 1870), or 0.
+    declared_size: usize,
     /// RFC 4865: when a held message is to be released (Unix time).
     release_at: Option<i64>,
     /// RFC 6710 priority assigned under the MIXER policy.
@@ -87,6 +105,11 @@ struct Transaction {
     deliver_by: Option<DeliverBy>,
     bdat_buffer: Vec<u8>,
     bdat_started: bool,
+    /// The time left for the BDAT chunks, the waits between them included.
+    pace: Option<Pace>,
+    /// What the message being received holds of the shared memory budget,
+    /// until it is delivered.
+    memory: Reservation,
 }
 
 impl Default for Transaction {
@@ -101,11 +124,15 @@ impl Default for Transaction {
             dsn: DsnOptions::default(),
             rcpts: Vec::new(),
             given_rcpts: Vec::new(),
+            groups: Vec::new(),
+            declared_size: 0,
             release_at: None,
             mt_priority: None,
             deliver_by: None,
             bdat_buffer: Vec::new(),
             bdat_started: false,
+            pace: None,
+            memory: Reservation::new(Client::Site),
         }
     }
 }
@@ -146,9 +173,6 @@ pub(super) struct Session {
     recipient_dsn: HashMap<String, (u64, DsnOptions)>,
     /// Alias/catchall targets, which receive ARC seals when relayed.
     forwarded_recipient: HashMap<String, u64>,
-    /// LMTP: (generation, RCPT address as given, expanded targets). LMTP
-    /// sends one final reply per accepted RCPT.
-    lmtp_recipient_groups: Vec<(u64, String, Vec<String>)>,
 }
 
 // session_encrypted indicates whether the stream is protected by TLS (SMTPS,
@@ -253,7 +277,6 @@ pub(crate) async fn process_stream_with_bindings(
         generation: 0,
         recipient_dsn: HashMap::new(),
         forwarded_recipient: HashMap::new(),
-        lmtp_recipient_groups: Vec::new(),
     };
     session_log!(session, "info", "session_started", { "service": service.as_str(), "encrypted": session_encrypted, "tls_configured": session.tls_ctx.is_some(), "dmarc_enforced": enforce_dmarc });
     if send_greeting {
@@ -268,8 +291,12 @@ pub(crate) async fn process_stream_with_bindings(
     }
 
     loop {
-        let line = match timeout(
-            COMMAND_IDLE_TIMEOUT,
+        let mut deadline = tokio::time::Instant::now() + COMMAND_IDLE_TIMEOUT;
+        if let Some(pace) = session.tx.pace {
+            deadline = deadline.min(pace.deadline());
+        }
+        let line = match timeout_at(
+            deadline,
             protocol::read_bounded_line(&mut reader, protocol::MAX_AUTH_LINE_BYTES),
         )
         .await
@@ -565,13 +592,25 @@ impl Session {
     fn abort_transaction(&mut self) {
         self.tx.rcpts.clear();
         self.tx.given_rcpts.clear();
+        self.tx.groups.clear();
         self.tx.release_at = None;
         self.tx.mt_priority = None;
         self.tx.deliver_by = None;
         self.tx.mail_from = None;
         self.tx.active = false;
-        self.tx.bdat_buffer.clear();
+        self.tx.bdat_buffer = Vec::new();
         self.tx.bdat_started = false;
+        self.tx.pace = None;
+        self.tx.memory.release();
+    }
+
+    /// Whose share of the memory for large messages this session uses.
+    fn memory_client(&self) -> Client {
+        match &self.authenticated_user {
+            Some(user) => Client::User(user.to_ascii_lowercase()),
+            None if self.service == SmtpService::Lmtp => Client::Site,
+            None => Client::peer(self.peer.map(|peer| peer.ip())),
+        }
     }
 
     /// This TLS session has channel-binding data for SCRAM-SHA-256-PLUS.
@@ -606,6 +645,14 @@ impl Session {
     /// signing in there must not be a way around them.
     fn submitting(&self) -> bool {
         self.service == SmtpService::Submission || self.authenticated_user.is_some()
+    }
+
+    /// The mail comes from outside: port 25, not signed in. Only then do the
+    /// policies about strangers apply (DMARC, blocklists, greylisting). A
+    /// signed-in user's message comes from their own computer, and LMTP mail
+    /// from this site's relay, so the peer's address says nothing about either.
+    fn is_inbound(&self) -> bool {
+        self.service == SmtpService::Mta && self.authenticated_user.is_none()
     }
 
     /// The AUTH extension is offered on this session (EHLO lists it until
@@ -643,7 +690,7 @@ impl Session {
                     )
                 ));
             }
-            response.push_str(&format!("250-SIZE {MAX_MESSAGE_BYTES}\r\n"));
+            response.push_str(&format!("250-SIZE {}\r\n", self.security.max_message_bytes));
             // RFC 9422: the per-transaction recipient limit enforced at RCPT.
             response.push_str(&format!(
                 "250-LIMITS RCPTMAX={}\r\n",
@@ -854,10 +901,7 @@ impl Session {
 
     /// Blocklist check for unauthenticated inbound (port 25) clients only.
     async fn dnsbl_listing(&self) -> Option<rmail_common::dnsbl::Listing> {
-        if self.security.dnsbl_zones.is_empty()
-            || self.service != SmtpService::Mta
-            || self.authenticated_user.is_some()
-        {
+        if self.security.dnsbl_zones.is_empty() || !self.is_inbound() {
             return None;
         }
         rmail_common::dnsbl::check(
@@ -977,7 +1021,7 @@ impl Session {
         }
         if parsed
             .declared_size
-            .is_some_and(|size| size > MAX_MESSAGE_BYTES)
+            .is_some_and(|size| size > self.security.max_message_bytes)
         {
             return reply(reader, b"552 5.3.4 Message size exceeds fixed maximum\r\n").await;
         }
@@ -991,6 +1035,7 @@ impl Session {
             );
             return reply(reader, line.as_bytes()).await;
         }
+        self.tx.declared_size = parsed.declared_size.unwrap_or(0);
         self.tx.body = parsed.body;
         self.tx.smtp_utf8 = parsed.smtp_utf8;
         self.tx.require_tls = parsed.require_tls;
@@ -1063,9 +1108,12 @@ impl Session {
             }
         }
         self.tx.active = true;
-        self.tx.bdat_buffer.clear();
+        self.tx.bdat_buffer = Vec::new();
+        self.tx.memory = Reservation::new(self.memory_client());
+        self.tx.pace = None;
         self.tx.bdat_started = false;
         self.tx.rcpts.clear();
+        self.tx.groups.clear();
         session_log!(self, "debug", "mail_from_accepted", { "mail_from": self.tx.mail_from, "auth_submitter": self.tx.auth_submitter, "mt_priority_requested": mt_priority.map(|(requested, _)| requested), "mt_priority": self.tx.mt_priority, "deliver_by": self.tx.deliver_by.map(|by| by.encode()) });
         match mt_priority {
             // RFC 6710 section 4.1: a changed priority is reported with
@@ -1100,14 +1148,7 @@ impl Session {
 
     /// Final reply for a message: one line, or one per RCPT group for LMTP.
     async fn complete_message(&self, reader: &mut SmtpReader, status: &str) -> Result<()> {
-        write_message_completion(
-            reader.get_mut(),
-            self.service,
-            &self.lmtp_recipient_groups,
-            self.generation,
-            status,
-        )
-        .await?;
+        write_message_completion(reader.get_mut(), self.service, &self.tx.groups, status).await?;
         Ok(())
     }
 
@@ -1122,17 +1163,13 @@ impl Session {
 async fn write_message_completion<W: AsyncWrite + Unpin>(
     writer: &mut W,
     service: SmtpService,
-    recipient_groups: &[(u64, String, Vec<String>)],
-    transaction_generation: u64,
+    recipient_groups: &[RecipientGroup],
     status: &str,
 ) -> std::io::Result<()> {
     if service == SmtpService::Lmtp {
-        for (_, original, _) in recipient_groups
-            .iter()
-            .filter(|(generation, _, _)| *generation == transaction_generation)
-        {
+        for group in recipient_groups {
             writer
-                .write_all(format!("{status} <{original}>\r\n").as_bytes())
+                .write_all(format!("{status} <{}>\r\n", group.given).as_bytes())
                 .await?;
         }
     } else {

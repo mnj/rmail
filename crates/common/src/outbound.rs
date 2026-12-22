@@ -129,6 +129,20 @@ pub struct QueueOptions {
     pub unverified_sender: bool,
 }
 
+/// Whether a report about a message that failed carries the whole message or
+/// only its headers ([`crate::trace_headers::returned_headers`]). RET=HDRS
+/// asks for headers. A message from an unauthenticated sender gets headers
+/// regardless, because the report goes to an address anyone could have
+/// written into MAIL FROM, and so does one sent with REQUIRETLS, to expose as
+/// little as possible.
+pub fn failure_returns_content(
+    unverified_sender: bool,
+    require_tls: bool,
+    dsn: &DsnOptions,
+) -> bool {
+    !unverified_sender && !require_tls && dsn.return_content != Some(DsnReturn::Headers)
+}
+
 /// The smallest BY time accepted with the R (return) mode, advertised as
 /// the DELIVERBY min-by-time. A delivery attempt, including DNS, MTA-STS
 /// and TLS set-up, needs some time; shorter deadlines could not be met.

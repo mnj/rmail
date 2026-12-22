@@ -68,6 +68,8 @@ export type ComposePrefs = {
   ai_suggestions: boolean;
   /** Whether the server offers them, and the AI service's host (read-only). */
   ai?: { available: boolean; provider: string | null };
+  /** What a message's attachments may add up to (read-only). */
+  max_attachment_bytes?: number;
 };
 export type Contact = { name: string; email: string; source: 'contacts' | 'recent' };
 export type Scheduled = { id: string; send_at: number; recipients: string[]; subject: string };

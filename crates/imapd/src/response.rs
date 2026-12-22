@@ -307,7 +307,10 @@ pub(crate) fn capability_tokens_with_policy(
         CapabilityPhase::Authenticated | CapabilityPhase::Selected
     ) {
         // RFC 7889: the largest message APPEND accepts.
-        caps.push_str(&format!(" APPENDLIMIT={}", crate::MAX_APPEND_LITERAL_BYTES));
+        caps.push_str(&format!(
+            " APPENDLIMIT={}",
+            rmail_common::message_size::max_stored_bytes()
+        ));
         if let Some(limit) = auth_policy.message_limit() {
             caps.push_str(&format!(" MESSAGELIMIT={limit}"));
         }

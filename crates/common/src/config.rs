@@ -431,6 +431,9 @@ pub struct SecurityConfig {
     pub imap_max_connections_per_minute: usize,
     #[serde(default = "default_imap_max_commands_per_minute")]
     pub imap_max_commands_per_minute: usize,
+    /// See [`crate::message_size`].
+    #[serde(default = "default_max_message_bytes")]
+    pub max_message_bytes: usize,
     #[serde(default = "default_smtp_max_concurrent_sessions")]
     pub smtp_max_concurrent_sessions: usize,
     #[serde(default = "default_smtp_max_connections_per_minute")]
@@ -467,7 +470,9 @@ pub struct SecurityConfig {
     pub scanner_failure_action: ScannerFailureAction,
     #[serde(default = "default_scanner_timeout_ms")]
     pub scanner_timeout_ms: u64,
-    #[serde(default = "default_scanner_max_message_bytes")]
+    /// Larger messages count as a scanner failure; 0 follows
+    /// `max_message_bytes`.
+    #[serde(default)]
     pub scanner_max_message_bytes: usize,
     #[serde(default)]
     pub clamav_enabled: bool,
@@ -546,6 +551,7 @@ impl Default for SecurityConfig {
             imap_max_concurrent_sessions: default_imap_max_concurrent_sessions(),
             imap_max_connections_per_minute: default_imap_max_connections_per_minute(),
             imap_max_commands_per_minute: default_imap_max_commands_per_minute(),
+            max_message_bytes: default_max_message_bytes(),
             smtp_max_concurrent_sessions: default_smtp_max_concurrent_sessions(),
             smtp_max_connections_per_minute: default_smtp_max_connections_per_minute(),
             smtp_max_commands_per_minute: default_smtp_max_commands_per_minute(),
@@ -561,7 +567,7 @@ impl Default for SecurityConfig {
             admin_password_policy: AdminPasswordPolicy::default(),
             scanner_failure_action: default_scanner_failure_action(),
             scanner_timeout_ms: default_scanner_timeout_ms(),
-            scanner_max_message_bytes: default_scanner_max_message_bytes(),
+            scanner_max_message_bytes: 0,
             clamav_enabled: false,
             clamav_endpoint: default_clamav_endpoint(),
             rspamd_enabled: false,
@@ -801,8 +807,8 @@ fn default_scanner_timeout_ms() -> u64 {
     5000
 }
 
-fn default_scanner_max_message_bytes() -> usize {
-    10 * 1024 * 1024
+fn default_max_message_bytes() -> usize {
+    crate::message_size::DEFAULT_MAX_MESSAGE_BYTES
 }
 
 fn default_clamav_endpoint() -> String {
@@ -1510,7 +1516,8 @@ mod tests {
             ScannerFailureAction::Tempfail
         );
         assert_eq!(cfg.security.scanner_timeout_ms, 5000);
-        assert_eq!(cfg.security.scanner_max_message_bytes, 10 * 1024 * 1024);
+        assert_eq!(cfg.security.scanner_max_message_bytes, 0);
+        assert_eq!(cfg.security.max_message_bytes, 35 * 1024 * 1024);
         assert_eq!(cfg.security.smtp_max_concurrent_sessions, 1_000);
         assert_eq!(cfg.security.imap_max_concurrent_sessions, 1_000);
         assert_eq!(cfg.security.imap_max_connections_per_minute, 60);

@@ -12,7 +12,7 @@ use rmail_common::urlauth::{self, Refusal, Requester};
 
 use crate::parser;
 use crate::response::{Response, Status, StatusLine};
-use crate::{MAX_APPEND_LITERAL_BYTES, mailbox, shared};
+use crate::{mailbox, shared};
 
 /// The response code naming the supported mechanisms (RFC 4467 section 8).
 pub(crate) const URLMECH: &str = "URLMECH INTERNAL";
@@ -95,7 +95,7 @@ pub(crate) fn urlfetch(
             db_path,
             url,
             Requester::Imap(address),
-            MAX_APPEND_LITERAL_BYTES as u64,
+            rmail_common::message_size::max_stored_bytes() as u64,
         ) {
             // A literal cannot carry NUL without the BINARY extension.
             Ok(data) if !data.contains(&0) => {

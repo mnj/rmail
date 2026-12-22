@@ -1003,6 +1003,9 @@ fn explain_test(
             "Neither DKIM nor SPF passed for the From domain. Its policy tells receivers to put such mail in the junk folder."
         }
         "temperror" => "A DNS lookup failed while evaluating; try again.",
+        "permerror" => {
+            "The From domain's DMARC record cannot be read, so receivers treat the domain as if it had none."
+        }
         _ => {
             "Neither DKIM nor SPF passed for the From domain, or it has no DMARC record. Receivers decide for themselves what to do with such mail."
         }

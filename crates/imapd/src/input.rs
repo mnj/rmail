@@ -4,8 +4,8 @@ use std::io::ErrorKind;
 
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
-use crate::MAX_APPEND_LITERAL_BYTES;
 use crate::transport::AsyncStream;
+use rmail_common::message_size::max_stored_bytes;
 
 pub(crate) enum BoundedLine {
     Eof,
@@ -126,7 +126,7 @@ pub(crate) async fn read_textual_command_literals(
         total_literal_bytes = total_literal_bytes
             .checked_add(marker.size)
             .ok_or(CommandLiteralError::TooLarge)?;
-        if total_literal_bytes > MAX_APPEND_LITERAL_BYTES {
+        if total_literal_bytes > max_stored_bytes() {
             return Err(CommandLiteralError::TooLarge);
         }
         if !marker.non_sync {

@@ -98,14 +98,35 @@ Important:
   submission ports and is held to the same rules: its own envelope sender, From alignment when
   `security.submission_require_from_alignment` is on, and the submission sending caps
 - without authentication, port 25 accepts mail only for local mailboxes, aliases and catchalls
+- a submitted message without a `Date` or `Message-ID` gets one before it is signed, and a recipient
+  that does not exist in a hosted domain is refused at `RCPT` with `550 5.1.1`. If another server
+  still has users of the domain, [add a delivery route first](#domains-shared-with-another-server)
 - mail the scanners or a sender's DMARC policy quarantine is delivered to the recipient's Junk
-  folder. Earlier versions set it aside under `<mail_root>/quarantine/`, where no mail app could
+  folder. So is mail that fails a `p=reject` policy while `global.enforce_dmarc` is off. Earlier versions set it aside under `<mail_root>/quarantine/`, where no mail app could
   see it; `rmail_smtpd` moves what is still there into the Junk folders when it starts and logs
   `quarantine_recovered`
 - optional `global.listeners.lmtp` endpoints provide RFC 2033 local delivery; bind them only to
   loopback or a private service network because LMTP deliberately has no authentication or relay
 
 Mail-protocol resource limits are the `security.*` settings:
+
+- `max_message_bytes` — the largest message, for mail received, submitted and delivered over LMTP
+  (advertised as `SIZE`), IMAP `APPEND`, webmail, JMAP and ActiveSync (default: `36700160`, 35 MiB).
+  Base64 encoding makes attachments 37% larger, so the default carries 25 MiB of files and leaves
+  room for the text. IMAP takes 64 KiB more (`APPENDLIMIT`), because delivery adds headers and a
+  message that arrived must fit when a mail app moves it to another account. Raise it before
+  copying an old mailbox with larger messages to this server. Restart `rmail_smtpd`, `rmail_imapd`
+  and `rmail_webmail` after a change
+
+  Messages being received are held in memory. Each may use 256 KiB freely; what is beyond that
+  comes from a budget shared by all sessions, 256 MiB or four messages of the largest size,
+  whichever is more. When it is used up, further large messages get `452 4.3.1` and the sender
+  tries again later, while small ones still come in. One client (an account, or an IP address or
+  IPv6 /64 that did not sign in) gets a quarter of the budget at most, and the last quarter is kept
+  for signed-in users. Processing a complete message takes a few times its size for a moment
+
+  A client may pause for five minutes in all while it sends a message, and earns that time back at
+  2 KiB per second; one that stays slower is disconnected with `421 4.4.2`
 
 - `imap_max_concurrent_sessions` — process-wide concurrent IMAP/IMAPS sessions (default: `1000`)
 - `imap_max_connections_per_minute` — accepted IMAP/IMAPS connections per source IP in a rolling minute (default: `60`)
@@ -155,6 +176,24 @@ The console lists the relay under **Needs attention** and marks the route on the
 and `rmail_outbound` logs `relay_login_refused`. Correct the route and the waiting messages go out
 at their next retry, or at once with **Retry now** on the **Delivery** page.
 
+### Domains shared with another server
+
+A domain counts as hosted here as soon as it has one mailbox, alias or catchall. Mail that signed-in
+users send to any other address in it is refused with `550 5.1.1 No such user`. While mailboxes are
+moving here one by one, or when a domain is split for good, tell rMail where the others are:
+
+```bash
+rmail_ctl transport relay example.com old-server.example.com:25
+```
+
+Mail to addresses that do not exist here then goes to that server. Its mailbox names are not known
+here, so a mistyped address is accepted and bounces from there. Remove the route after the last
+mailbox has moved (`rmail_ctl transport remove example.com`).
+
+**Upgrading:** earlier versions relayed such mail by the domain's MX records. If the MX still points
+at the other server, add the route before you upgrade, or your users cannot write to colleagues who
+have no mailbox here yet.
+
 ## Outbound queue
 
 A message that cannot be delivered yet is tried again after growing pauses until it is too old,
@@ -192,6 +231,45 @@ pointing at this server and an SPF record that authorizes it (for example `v=spf
 Senders in hosted domains and null senders are not rewritten. The signing key is generated on
 first start and kept in the settings database.
 
+### Mail loops
+
+A message with more than 100 `Received` headers is refused with `554 5.4.6`. To stop most loops
+long before that, a forwarded copy (alias, catchall or Sieve `redirect`) carries an
+`X-RMail-Forwarded` header. It is computed from the address the copy was forwarded for and the
+message's `Message-ID` with the server's own key, so senders cannot make one up. When such a copy
+comes back to the same address it is not forwarded again: a `redirect` keeps it in the inbox, and an
+alias refuses it with `554 5.4.6`, unless the alias also delivers to someone here. Loops are logged
+as `forwarding_loop`. Delivery to a mailbox never looks at the header, so resent mail and mailing
+list copies arrive as usual.
+
+### When some recipients fail
+
+A full mailbox is refused at `RCPT` with `452 4.2.2` when the message size is declared or nothing
+fits any more, so the other recipients are not affected. (Accounts with a Sieve script that
+redirects are not judged until the message is there.) If a message reaches some recipients and then
+fails for others, it is accepted, and the envelope sender gets one failure report that names the
+addresses they wrote to. When an alias reached some of its members, the report says only that, not
+who they are or what went wrong. Who gets a report follows the rules for outbound mail:
+
+- a sender who signed in gets the message back, or only its headers with `RET=HDRS`;
+- any other sender gets the headers only (32 KiB at most), and no report of a mail loop;
+- a null sender, and one whose domain disowns the message (SPF `fail`, or a failed DMARC policy of
+  quarantine or reject), gets no report, since it would go to a bystander. SPF `fail` does not count
+  when the message passes DMARC and the envelope sender is in the `From` domain. For these senders,
+  the space in every mailbox is checked before anything is delivered, and when an address they wrote
+  to has no room at all, the server answers `452 4.2.2` for the whole message, so the client keeps
+  it. Other failures, such as one full mailbox behind an alias or a disk error in the middle of
+  delivery, are only logged, as `delivery_failure_unreported`.
+
+### Malformed mail from other servers
+
+Port 25 and LMTP accept lines longer than 1000 bytes, 8-bit text without `BODY=8BITMIME` and raw
+8-bit headers without `SMTPUTF8`, as other servers do, and store them as they came. A forwarded copy
+is put right for the next hop: long lines are folded and 8-bit header text is encoded (RFC 2047).
+That breaks a DKIM signature over the original, which is what the ARC seal is for. Signed-in clients
+are held to the standard. Bare CR and LF are refused everywhere, and an end-of-data sequence that
+another server might read differently closes the connection (SMTP smuggling).
+
 ## LMTP local delivery
 
 LMTP is disabled by default. Enable a TCP endpoint with, for example,
@@ -208,8 +286,24 @@ tracking, and graceful shutdown as SMTP delivery.
 
 ## DKIM signing and inbound authentication
 
-Inbound SMTP verifies SPF, DKIM, DMARC, and ARC with the system asynchronous DNS resolver. DNS
-failures remain authentication temporary errors and do not turn into DMARC policy rejections.
+Inbound SMTP verifies SPF, DKIM, DMARC, and ARC with the system asynchronous DNS resolver. The DMARC
+policy applies to mail from other servers on port 25, not to signed-in users or LMTP:
+
+- with `global.enforce_dmarc` on, mail that fails a `p=reject` policy is refused with `554 5.7.1`;
+  off, it goes to the Junk folder. `p=quarantine` always means the Junk folder;
+- when a DNS failure hides an SPF or DKIM result that could have made DMARC pass, the message is
+  deferred with `451 4.7.1` (or filed in Junk when not enforcing). If the policy itself cannot be
+  looked up, the message is delivered;
+- a message has one `From` header; more are refused with `554 5.6.0` (also from signed-in clients;
+  over LMTP the message goes to Junk). If that header names authors in several domains, each
+  domain is evaluated and the strictest result counts.
+
+Mail stored in a mailbox starts with `Return-Path` (the envelope sender) and
+`Authentication-Results` (RFC 8601) under this server's host name. Incoming `Return-Path` headers
+and `Authentication-Results` that claim to be from this server are removed, so a mail app or Sieve
+script can rely on what it finds under that name. This also goes for LMTP: give a relay in front of
+rMail a host name of its own if its results are to be kept. Over LMTP the header has no SPF result
+and no DMARC failure, because the peer is not the sender's server.
 
 Outbound messages are signed immediately before their atomic queue publication, with the keys
 stored in the database. Create them with `rmail_ctl dkim` (or the admin console's **DKIM** page),
@@ -881,7 +975,7 @@ password when two-factor sign-in is on.
 ### Large files as links
 
 With **Large files** turned on in the console's settings (`file_links.enabled`, off by default),
-webmail offers files too large to attach (10 MB in all) as download links instead. The file is
+webmail offers files too large to attach (25 MB in all by default) as download links instead. The file is
 uploaded in 8 MB pieces and kept in the account's directory (outside its mail folders); the
 message gets a link (`https://<webmail host>/f/<token>`) that anyone who has it can use until it
 expires, after which the file is deleted. Downloads are always offered as a file to save, never
@@ -971,7 +1065,7 @@ provider, with `https://<webmail host>/api/oidc/callback` as its redirect URI an
 
 ### Sending
 
-Compose, reply, reply all and forward (with attachments up to 10 MB in total) go through this
+Compose, reply, reply all and forward (with attachments up to 25 MB in total by default, see `security.max_message_bytes`) go through this
 server's own submission service. Webmail does not hold users' passwords, so it signs in to submission
 over loopback with SASL `X-RMAIL-WEBMAIL`, presenting a shared secret and acting as the signed-in user:
 
@@ -990,8 +1084,10 @@ Scheduled sending (SMTP `FUTURERELEASE`, JMAP delayed send) keeps messages in
 `<mail_root>/outbound/held/` until their release time, up to 30 days ahead. The outbound worker
 then submits each one to the submission service as its sender, the same way webmail does, so it
 needs the same loopback submission listener; without one, neither form of scheduling is offered. A
-message refused at release (an address that no longer exists, say) is reported to the sender in
-their inbox.
+recipient refused at release (an address that no longer exists, say) does not keep the message from
+the others: the sender gets a notice in their inbox with the message attached. Temporary refusals,
+such as a full mailbox, are tried again for two days first. The message is deleted only when
+everyone has it or the sender got it back.
 
 A copy of each sent message (including Bcc) is saved to Sent; replies mark the original
 `\Answered` and forwards `$Forwarded`. Drafts are saved to Drafts and can be reopened and sent.
@@ -1099,7 +1195,7 @@ enabling.
   elsewhere (ManageSieve, or `webmail` edited by hand) is never overwritten unasked: webmail shows
   it as text and checks edits with the delivery parser, and replacing it with rules keeps it,
   switched off.
-- Uploads are limited to webmail's 16 MiB request size and are removed after a day unless used.
+- Uploads are limited to the largest message (`security.max_message_bytes`, at least 16 MiB) and are removed after a day unless used.
 
 ### Calendars and contacts
 

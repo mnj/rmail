@@ -65,7 +65,12 @@ async fn scan_message_inner(
     message: Bytes,
     envelope: &ScanEnvelope,
 ) -> Result<ScanVerdict> {
-    if message.len() > cfg.scanner_max_message_bytes {
+    // Unset, everything the server accepts is scanned.
+    let limit = match cfg.scanner_max_message_bytes {
+        0 => crate::message_size::stored_bytes(cfg.max_message_bytes),
+        limit => limit,
+    };
+    if message.len() > limit {
         bail!("message exceeds scanner_max_message_bytes");
     }
 

@@ -8,7 +8,7 @@ async fn unauthenticate_returns_to_the_not_authenticated_state() {
     let mut session = authenticated_session(1).await;
     let caps = session.command("C1 CAPABILITY", "C1 OK").await;
     assert!(caps[0].contains(" UNAUTHENTICATE"), "{caps:?}");
-    assert!(caps[0].contains(" APPENDLIMIT=104857600"), "{caps:?}");
+    assert!(caps[0].contains(" APPENDLIMIT=36765696"), "{caps:?}");
     session.command("E1 ENABLE CONDSTORE", "E1 OK").await;
     session.command("S1 SELECT INBOX", "S1 OK").await;
 

@@ -7,18 +7,22 @@ use rmail_common::config::ScannerFailureAction;
 use rmail_common::mail_auth::AuthenticationResults;
 use rmail_common::metrics;
 use rmail_common::scanner::{ScanAction, ScanEnvelope};
+use rmail_common::trace_headers;
 use rmail_common::urlauth::{self, Refusal, Requester};
 use tokio::io::AsyncWriteExt;
 
-use super::delivery::DeliveryReport;
+use super::delivery::{DeliveryReport, OVER_QUOTA};
 use super::{Flow, Session, SmtpReader, reply, send, session_log};
 use crate::data::{
-    DataReadResult, read_exact_chunk, read_smtp_data, received_header, valid_text_message_form,
+    ChunkRead, ContentLimits, DataReadResult, Pace, discard_chunk, read_chunk, read_smtp_data,
+    received_header, valid_text_message_form,
 };
 use crate::limits::record_submission_message;
 use crate::protocol::{self, MailBody};
 use crate::trace::emit_tracking;
-use crate::{MAX_MESSAGE_BYTES, SmtpService};
+use crate::{MAX_DATA_LINE_BYTES, SmtpService};
+
+const NO_MEMORY: &str = "452 4.3.1 Too many large messages are being received, try again later";
 
 /// How the client sends (part of) the message.
 pub(super) enum Chunk<'a> {
@@ -62,7 +66,8 @@ impl Session {
                 }
                 session_log!(self, "debug", "data_started", { "recipient_count": self.tx.rcpts.len() });
                 send(reader, b"354 End data with <CR><LF>.<CR><LF>\r\n").await?;
-                read_smtp_data(reader).await?
+                let limits = self.content_limits();
+                read_smtp_data(reader, limits, &mut self.tx.memory).await?
             }
             Chunk::Bdat(args) => match self.bdat_chunk(reader, args).await? {
                 Intake::Message(incoming) => incoming,
@@ -83,6 +88,10 @@ impl Session {
                 return self
                     .fail_message(reader, "552 5.3.4 Message size exceeds fixed maximum")
                     .await;
+            }
+            DataReadResult::NoMemory => {
+                session_log!(self, "warn", "message_memory_exhausted", { "message_id": self.message_id });
+                return self.fail_message(reader, NO_MEMORY).await;
             }
             DataReadResult::LineTooLong => {
                 return self
@@ -144,7 +153,10 @@ impl Session {
             return self.hold_message(reader, data, release_at).await;
         }
 
-        let mut quarantine = false;
+        // Over LMTP this site's relay took the message already, and refusing
+        // it would only make the relay send a bounce.
+        let mut quarantine =
+            self.service == SmtpService::Lmtp && trace_headers::count(&data, "From") > 1;
         if self.security.scanners_enabled() {
             match self.scan(data.clone()).await {
                 Scan::Deliver(scanned) => data = scanned,
@@ -160,24 +172,62 @@ impl Session {
         metrics::add_bytes_received(data.len() as u64);
         session_log!(self, "info", "message_received", { "message_id": self.message_id, "bytes": data.len(), "recipient_count": self.tx.rcpts.len() });
         let auth = self.authenticate_sender(&data).await;
-        if self.service == SmtpService::Mta && self.authenticated_user.is_none() {
+        if self.is_inbound() {
             self.report_dmarc(&auth, &data).await;
         }
-        if self.enforce_dmarc && auth.dmarc.as_deref() == Some("reject") {
-            return self
-                .fail_message(reader, "554 5.7.1 Message rejected by DMARC policy")
-                .await;
+        match self.dmarc_action(&auth) {
+            DmarcAction::Deliver => {}
+            DmarcAction::Junk => quarantine = true,
+            DmarcAction::Defer => {
+                session_log!(self, "info", "message_deferred_by_dmarc", { "message_id": self.message_id, "spf": auth.spf, "dkim": auth.dkim });
+                return self
+                    .fail_message(
+                        reader,
+                        "451 4.7.1 DNS failure while checking the sender's DMARC policy",
+                    )
+                    .await;
+            }
+            DmarcAction::Reject => {
+                return self
+                    .fail_message(reader, "554 5.7.1 Message rejected by DMARC policy")
+                    .await;
+            }
         }
 
         let verified = self.itip_sender(&data, &auth);
-        let report = self
-            .deliver(&data, quarantine, &auth.dmarc, &verified)
-            .await;
+        // With several recipients the message may reach some and not others.
+        // The sender is told about those, but one that must not be told
+        // would lose the message: then a recipient with no room is found out
+        // first, while the client can still keep it. An alias that reaches
+        // someone is no reason to hold everyone's mail back.
+        if self.service != SmtpService::Lmtp
+            && self.tx.rcpts.len() > 1
+            && !self.sender_can_be_told(&auth)
+        {
+            let mailboxes = self.full_mailboxes(&self.tx.rcpts, data.len() as u64).await;
+            let full = |target: &String| {
+                mailboxes
+                    .iter()
+                    .any(|(mailbox, full)| *full && mailbox == target)
+            };
+            if self
+                .tx
+                .groups
+                .iter()
+                .any(|group| group.targets.iter().all(full))
+            {
+                return self.fail_message(reader, OVER_QUOTA).await;
+            }
+        }
+        let report = self.deliver(&data, quarantine, &auth, &verified).await;
         // Feedback loop reports are recorded only once delivered, and not
         // when the scanner quarantined them.
-        if report.any_accepted && !quarantine {
+        if report.any_accepted() && !quarantine {
             self.record_feedback(&data, &auth).await;
             self.record_dmarc_report(&data, &auth).await;
+        }
+        if report.any_accepted() && self.service != SmtpService::Lmtp {
+            self.report_failures(&data, &auth, &report).await;
         }
         self.finish_message(reader, &report).await?;
         self.reset_transaction();
@@ -196,7 +246,7 @@ impl Session {
         let Some(chunk) = protocol::parse_bdat_args(args) else {
             return Ok(true);
         };
-        if read_exact_chunk(reader, chunk.size, false).await?.is_some() {
+        if discard_chunk(reader, chunk.size).await? {
             return Ok(true);
         }
         let writer = reader.get_mut();
@@ -220,8 +270,22 @@ impl Session {
             .bdat_buffer
             .len()
             .checked_add(chunk.size)
-            .is_some_and(|total| total <= MAX_MESSAGE_BYTES);
-        let Some(bytes) = read_exact_chunk(reader, chunk.size, retain).await? else {
+            .is_some_and(|total| total <= self.security.max_message_bytes);
+        let read = if retain {
+            read_chunk(
+                reader,
+                chunk.size,
+                &mut self.tx.bdat_buffer,
+                &mut self.tx.memory,
+                self.tx.pace.get_or_insert_with(Pace::start),
+            )
+            .await?
+        } else if discard_chunk(reader, chunk.size).await? {
+            ChunkRead::Kept
+        } else {
+            ChunkRead::Timeout
+        };
+        if matches!(read, ChunkRead::Timeout) {
             let writer = reader.get_mut();
             let _ = writer
                 .write_all(b"421 4.4.2 Timeout while reading BDAT chunk\r\n")
@@ -236,7 +300,9 @@ impl Session {
                     .await?,
             ));
         }
-        self.tx.bdat_buffer.extend_from_slice(&bytes);
+        if matches!(read, ChunkRead::NoMemory) {
+            return Ok(Intake::Message(DataReadResult::NoMemory));
+        }
         if !chunk.last {
             return Ok(Intake::Handled(
                 reply(reader, b"250 2.0.0 BDAT chunk received\r\n").await?,
@@ -258,7 +324,11 @@ impl Session {
             ));
         };
         self.tx.bdat_started = true;
-        let remaining = MAX_MESSAGE_BYTES.saturating_sub(self.tx.bdat_buffer.len()) as u64;
+        self.tx.pace.get_or_insert_with(Pace::start);
+        let remaining = self
+            .security
+            .max_message_bytes
+            .saturating_sub(self.tx.bdat_buffer.len()) as u64;
         let mail_root = self.mail_root.clone();
         let db_path = self.db_path.clone();
         let user = self.authenticated_user.clone().unwrap_or_default();
@@ -293,7 +363,9 @@ impl Session {
             }
         };
         session_log!(self, "debug", "burl_resolved", { "message_id": self.message_id, "bytes": bytes.len(), "last": chunk.last });
-        self.tx.bdat_buffer.extend_from_slice(&bytes);
+        if !self.tx.memory.extend(&mut self.tx.bdat_buffer, &bytes) {
+            return Ok(Intake::Message(DataReadResult::NoMemory));
+        }
         if !chunk.last {
             return Ok(Intake::Handled(
                 reply(
@@ -308,25 +380,59 @@ impl Session {
         ))))
     }
 
+    /// Mail from other servers is taken as it comes: lines over 1000 bytes
+    /// and undeclared 8-bit text are common mistakes that lose mail when
+    /// refused, and harmless in a mailbox (`rmail_common::relay_form` puts
+    /// them right in forwarded copies). Submitted mail is sent on in this
+    /// server's name, so its client has to follow the rules.
+    fn content_limits(&self) -> ContentLimits {
+        ContentLimits {
+            message_bytes: self.security.max_message_bytes,
+            line_bytes: self.submitting().then_some(MAX_DATA_LINE_BYTES),
+        }
+    }
+
     /// Validate the declared body type against the content and prepend the
     /// Received header. Errors carry the rejection status.
     fn check_content(&self, mut data: Vec<u8>) -> std::result::Result<Bytes, &'static str> {
         let body = self.tx.body;
-        if self.tx.bdat_started && body != MailBody::BinaryMime && !valid_text_message_form(&data) {
+        if self.tx.bdat_started
+            && body != MailBody::BinaryMime
+            && !valid_text_message_form(&data, self.content_limits().line_bytes)
+        {
             return Err("554 5.6.0 BDAT content requires canonical CRLF lines or BODY=BINARYMIME");
         }
         if data.contains(&0) && body != MailBody::BinaryMime {
             return Err("554 5.6.3 NUL requires BINARYMIME");
         }
-        if body == MailBody::SevenBit && data.iter().any(|byte| !byte.is_ascii()) {
+        if self.submitting()
+            && body == MailBody::SevenBit
+            && data.iter().any(|byte| !byte.is_ascii())
+        {
             return Err("554 5.6.3 8-bit content requires BODY=8BITMIME");
         }
-        let header_end = data
-            .windows(4)
-            .position(|window| window == b"\r\n\r\n")
-            .map_or(data.len(), |position| position + 4);
-        if !self.tx.smtp_utf8 && data[..header_end].iter().any(|byte| !byte.is_ascii()) {
+        let head = &data[..trace_headers::header_len(&data)];
+        if self.submitting() && !self.tx.smtp_utf8 && !head.is_ascii() {
             return Err("554 5.6.7 UTF-8 headers require SMTPUTF8");
+        }
+        if trace_headers::received_hops(&data) > trace_headers::MAX_RECEIVED_HOPS {
+            return Err("554 5.4.6 Too many Received headers; mail loop");
+        }
+        // RFC 5322 section 3.6 allows one. With more, what a reader is shown
+        // as the author need not be what was checked.
+        if self.service != SmtpService::Lmtp && trace_headers::count(&data, "From") > 1 {
+            return Err("554 5.6.0 Message has more than one From header field");
+        }
+        data = trace_headers::strip_forged(data, crate::server_hostname());
+        // RFC 6409 section 8. The message is signed when it is queued, so
+        // what is added here is covered.
+        if self.submitting() {
+            let mut added =
+                trace_headers::missing_origin_headers(&data, crate::server_hostname()).into_bytes();
+            if !added.is_empty() {
+                added.append(&mut data);
+                data = added;
+            }
         }
         let mut traced = received_header(
             self.peer,
@@ -467,7 +573,12 @@ impl Session {
             }
             let mail_root = mail_root.clone();
             let queued = tokio::task::spawn_blocking(move || {
-                rmail_common::outbound::queue_outbound(&mail_root, &recipient, &message, None)
+                rmail_common::outbound::queue_generated(
+                    &mail_root,
+                    &recipient,
+                    &message,
+                    Default::default(),
+                )
             })
             .await;
             if !matches!(queued, Ok(Ok(_))) {
@@ -476,8 +587,26 @@ impl Session {
         }
     }
 
+    /// What to do with the message under the policy of its From domain.
+    fn dmarc_action(&self, auth: &AuthenticationResults) -> DmarcAction {
+        if !self.is_inbound() {
+            return DmarcAction::Deliver;
+        }
+        match auth.dmarc.as_deref() {
+            _ if auth.dmarc_undecided && self.enforce_dmarc => DmarcAction::Defer,
+            _ if auth.dmarc_undecided => DmarcAction::Junk,
+            Some("reject") if self.enforce_dmarc => DmarcAction::Reject,
+            Some("reject" | "quarantine") => DmarcAction::Junk,
+            _ => DmarcAction::Deliver,
+        }
+    }
+
     /// SPF, DKIM, DMARC and ARC evaluation, recorded in metrics.
     async fn authenticate_sender(&self, data: &Bytes) -> AuthenticationResults {
+        #[cfg(test)]
+        if let Some(results) = test_results::of(&self.mail_root, self.tx.mail_from.as_deref()) {
+            return results;
+        }
         let auth = match rmail_common::mail_auth::analyze_message(
             data,
             self.peer.map(|peer| peer.ip()),
@@ -527,13 +656,11 @@ impl Session {
     ) -> Result<Flow> {
         let user = self.authenticated_user.clone().unwrap_or_default();
         let held = rmail_common::hold::Held {
-            id: String::new(),
             mail_from: self.tx.mail_from.clone().unwrap_or_else(|| user.clone()),
             user,
             recipients: self.tx.given_rcpts.clone(),
             release_at,
-            submission_id: None,
-            last_error: None,
+            ..Default::default()
         };
         let mail_root = std::path::PathBuf::from(&self.mail_root);
         let stored =
@@ -561,55 +688,37 @@ impl Session {
     }
 
     async fn finish_message(&self, reader: &mut SmtpReader, report: &DeliveryReport) -> Result<()> {
+        let partial = self.tx.rcpts.iter().any(|target| !report.reached(target));
         let writer = reader.get_mut();
         if self.service == SmtpService::Lmtp {
-            let groups = self
-                .lmtp_recipient_groups
-                .iter()
-                .filter(|(generation, _, _)| *generation == self.generation);
-            if report.any_accepted {
+            if report.any_accepted() {
                 let mut event =
                     self.trace
                         .event(self.peer, self.message_id.clone(), "message", "accepted");
                 event.detail = Some(format!(
                     "lmtp recipients={} partial_failures={}",
-                    groups.clone().count(),
-                    report.any_rejected
+                    self.tx.groups.len(),
+                    partial
                 ));
                 event.smtp_code = Some(250);
                 emit_tracking(event);
                 metrics::inc_lmtp_message_received(self.peer);
             }
-            for (_, original, targets) in groups {
-                let statuses = targets
-                    .iter()
-                    .filter_map(|target| report.lmtp_status.get(target))
-                    .copied()
-                    .collect::<Vec<_>>();
-                let status = if !statuses.is_empty()
-                    && statuses.iter().all(|status| status.starts_with("250 "))
-                {
-                    "250 2.1.5 Delivered"
-                } else if let Some(status) = statuses
-                    .iter()
-                    .find(|status| status.starts_with(['4', '5']))
-                {
-                    status
-                } else {
-                    "451 4.3.0 Temporary delivery failure"
-                };
+            for group in &self.tx.groups {
                 writer
-                    .write_all(format!("{status} <{original}>\r\n").as_bytes())
+                    .write_all(
+                        format!("{} <{}>\r\n", report.group_status(group), group.given).as_bytes(),
+                    )
                     .await?;
             }
-        } else if report.any_accepted {
+        } else if report.any_accepted() {
             let mut event =
                 self.trace
                     .event(self.peer, self.message_id.clone(), "message", "accepted");
             event.detail = Some(format!(
                 "accepted recipients={} partial_failures={}",
                 self.tx.rcpts.len(),
-                report.any_rejected
+                partial
             ));
             event.smtp_code = Some(250);
             emit_tracking(event);
@@ -626,22 +735,12 @@ impl Session {
                     self.security.submission_max_messages_per_domain_per_hour,
                 );
             }
-            session_log!(self, "info", "data_completed", { "message_id": self.message_id, "result": if report.any_rejected { "partially_accepted" } else { "accepted" } });
+            session_log!(self, "info", "data_completed", { "message_id": self.message_id, "result": if partial { "partially_accepted" } else { "accepted" } });
             writer.write_all(b"250 2.0.0 Message accepted\r\n").await?;
-        } else if report.any_rejected {
-            session_log!(self, "warn", "data_completed", { "message_id": self.message_id, "result": "temporary_failure", "quota_exceeded": report.any_quota_exceeded });
-            if report.any_quota_exceeded {
-                writer
-                    .write_all(b"452 4.2.2 Mailbox storage limit exceeded\r\n")
-                    .await?;
-            } else {
-                writer
-                    .write_all(b"451 4.3.0 Temporary delivery failure\r\n")
-                    .await?;
-            }
         } else {
-            session_log!(self, "info", "data_completed", { "message_id": self.message_id, "result": "no_recipients" });
-            writer.write_all(b"250 2.0.0 Message accepted\r\n").await?;
+            let status = report.refusal();
+            session_log!(self, "warn", "data_completed", { "message_id": self.message_id, "result": "refused", "status": status });
+            writer.write_all(format!("{status}\r\n").as_bytes()).await?;
         }
         writer.flush().await?;
         Ok(())
@@ -654,6 +753,16 @@ enum Intake {
     Handled(Flow),
 }
 
+enum DmarcAction {
+    Deliver,
+    /// The policy asks for quarantine, or for a refusal this server is not
+    /// set to give.
+    Junk,
+    /// A DNS failure hid a result that could have passed; try again later.
+    Defer,
+    Reject,
+}
+
 enum Scan {
     /// Clean; deliver (possibly with scanner headers added).
     Deliver(Bytes),
@@ -662,4 +771,29 @@ enum Scan {
     /// Scanner failed and policy says accept anyway.
     Accept,
     Reject(&'static str),
+}
+
+/// Authentication results for the session tests, which cannot publish DNS
+/// records: set per envelope sender in a test's own mail root.
+#[cfg(test)]
+pub(crate) mod test_results {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{LazyLock, Mutex};
+
+    use rmail_common::mail_auth::AuthenticationResults;
+
+    type Key = (PathBuf, String);
+    static RESULTS: LazyLock<Mutex<HashMap<Key, AuthenticationResults>>> =
+        LazyLock::new(Mutex::default);
+
+    pub(crate) fn set(mail_root: &Path, mail_from: &str, results: AuthenticationResults) {
+        let key = (mail_root.to_path_buf(), mail_from.to_string());
+        RESULTS.lock().unwrap().insert(key, results);
+    }
+
+    pub(super) fn of(mail_root: &str, mail_from: Option<&str>) -> Option<AuthenticationResults> {
+        let key = (PathBuf::from(mail_root), mail_from?.to_string());
+        RESULTS.lock().unwrap().get(&key).cloned()
+    }
 }

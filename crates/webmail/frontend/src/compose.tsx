@@ -9,7 +9,8 @@ import {
   Api, Attachment, ComposePrefs, Contact, Identity, MessageDetail, SendResult, formatAddress, formatFullDate, formatSize, splitAddress,
 } from './types';
 
-const MAX_BYTES = 10 * 1024 * 1024;
+/** Until the server's own limit is known. */
+const DEFAULT_MAX_BYTES = 10 * 1024 * 1024;
 /** Seconds between automatic draft saves while there are unsaved changes. */
 const AUTOSAVE_SECONDS = 20;
 /** Longest selection a rewrite takes (rmail_common::compose_ai::MAX_SELECTION_CHARS). */
@@ -377,11 +378,14 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
     source: seed.source, draft_uid: draftUid,
   });
 
+  const maxBytes = prefs.max_attachment_bytes ?? DEFAULT_MAX_BYTES;
+  const maxSize = `${Math.floor(maxBytes / (1024 * 1024))} MB`;
+
   async function addFiles(files: File[]) {
     if (!files.length) return;
-    if (total + files.reduce((sum, f) => sum + f.size, 0) > MAX_BYTES) {
+    if (total + files.reduce((sum, f) => sum + f.size, 0) > maxBytes) {
       if (linkSettings?.enabled) setOffer(files);
-      else setError('Attachments can be at most 10 MB in total.');
+      else setError(`Attachments can be at most ${maxSize} in total.`);
       return;
     }
     const added = await Promise.all(files.map(readFile));
@@ -604,7 +608,7 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
       {offer && (
         <div className="link-offer" role="alert">
           <Link2 size={15} />
-          <span>{offer.length === 1 ? `${offer[0].name} is` : 'These files are'} too large to attach (10 MB in all). Send {offer.length === 1 ? 'it' : 'them'} as a download link instead? Links work for {linkSettings?.days ?? 30} days.</span>
+          <span>{offer.length === 1 ? `${offer[0].name} is` : 'These files are'} too large to attach ({maxSize} in all). Send {offer.length === 1 ? 'it' : 'them'} as a download link instead? Links work for {linkSettings?.days ?? 30} days.</span>
           <button type="button" className="primary small-button" onClick={() => sendAsLinks(offer)}>Send as link</button>
           <button type="button" className="secondary small-button" onClick={() => setOffer(null)}>Cancel</button>
         </div>
