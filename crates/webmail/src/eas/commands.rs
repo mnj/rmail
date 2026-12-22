@@ -131,6 +131,7 @@ pub(super) async fn run(
             "SendMail" | "SmartReply" | "SmartForward" => {
                 send(&account, &params, request.as_ref(), &body, raw_mime)?
             }
+            "Search" => wbxml_response(&super::search::search(&account, request.as_ref())?),
             "Provision" => wbxml_response(&provision(&account, request.as_ref())?),
             "Settings" => wbxml_response(&settings(&account, request.as_ref())?),
             "FolderCreate" | "FolderDelete" | "FolderUpdate" => {
@@ -410,12 +411,12 @@ fn date(seconds: i64) -> String {
 
 /// How the device wants bodies: (type, truncation), from its options.
 #[derive(Clone, Copy)]
-struct BodyPreference {
+pub(super) struct BodyPreference {
     kind: u8,
     truncation: Option<usize>,
 }
 
-fn body_preference(options: Option<&Element>) -> BodyPreference {
+pub(super) fn body_preference(options: Option<&Element>) -> BodyPreference {
     let preferences: Vec<BodyPreference> = options
         .map(|o| {
             o.children_named("AirSyncBase:BodyPreference")
@@ -460,7 +461,7 @@ fn truncated(text: String, limit: Option<usize>) -> (String, bool) {
 }
 
 /// The ApplicationData (or ItemOperations Properties) of a message.
-fn email_data(
+pub(super) fn email_data(
     tag: &str,
     collection: &str,
     message: &Message,
@@ -606,11 +607,11 @@ fn apply_change(
     Ok(flags)
 }
 
-fn server_id(collection: &str, uid: u64) -> String {
+pub(super) fn server_id(collection: &str, uid: u64) -> String {
     format!("{collection}:{uid}")
 }
 
-fn parse_server_id(id: &str) -> Option<(String, u64)> {
+pub(super) fn parse_server_id(id: &str) -> Option<(String, u64)> {
     let (collection, uid) = id.split_once(':')?;
     Some((collection.to_string(), uid.parse().ok()?))
 }
@@ -1293,8 +1294,15 @@ fn fetch(account: &Account, db: &Connection, operation: &Element) -> anyhow::Res
         }
         return Ok(out);
     }
-    let collection = operation.value("AirSync:CollectionId").unwrap_or_default();
-    let id = operation.value("AirSync:ServerId").unwrap_or_default();
+    // By its folder and id, or by the one id a search result had.
+    let long = operation.value("Search:LongId");
+    let (collection, id) = match long.as_deref().and_then(parse_server_id) {
+        Some((collection, _)) => (collection, long.clone().unwrap_or_default()),
+        None => (
+            operation.value("AirSync:CollectionId").unwrap_or_default(),
+            operation.value("AirSync:ServerId").unwrap_or_default(),
+        ),
+    };
     let preference = body_preference(operation.child("ItemOperations:Options"));
     let message = match (state::folder_name(db, &collection)?, parse_server_id(&id)) {
         (Some(folder), Some((_, uid))) => account
@@ -1308,8 +1316,13 @@ fn fetch(account: &Account, db: &Connection, operation: &Element) -> anyhow::Res
         "ItemOperations:Status",
         if message.is_some() { "1" } else { "6" },
     ));
-    out.push(Element::text("AirSync:CollectionId", collection.clone()));
-    out.push(Element::text("AirSync:ServerId", id));
+    match long {
+        Some(long) => out.push(Element::text("Search:LongId", long)),
+        None => {
+            out.push(Element::text("AirSync:CollectionId", collection.clone()));
+            out.push(Element::text("AirSync:ServerId", id));
+        }
+    }
     out.push(Element::text("AirSync:Class", "Email"));
     if let Some(message) = message {
         out.push(email_data(

@@ -18,6 +18,7 @@ mod commands;
 mod notes;
 mod oof;
 mod pim;
+mod search;
 mod smart;
 mod state;
 pub(crate) mod wbxml;
@@ -48,7 +49,8 @@ const MAX_HEARTBEAT: u64 = 30 * 60;
 /// limited like any other message): lists of items, contacts with a picture.
 const MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
 const VERSIONS: &str = "14.0,14.1";
-const COMMANDS: &str = "Sync,SendMail,SmartForward,SmartReply,GetAttachment,GetHierarchy,CreateCollection,DeleteCollection,MoveCollection,FolderSync,FolderCreate,FolderDelete,FolderUpdate,MoveItems,GetItemEstimate,MeetingResponse,Search,Settings,Ping,ItemOperations,Provision,ResolveRecipients,ValidateCert";
+/// What `commands::run` answers; a device may use anything named here.
+const COMMANDS: &str = "Sync,SendMail,SmartForward,SmartReply,FolderSync,FolderCreate,FolderDelete,FolderUpdate,MoveItems,GetItemEstimate,MeetingResponse,Search,Settings,Ping,ItemOperations,Provision";
 
 pub(crate) fn routes(state: Arc<AppState>) -> Router {
     Router::new()
@@ -123,6 +125,7 @@ fn decode_query(text: &str, plus_is_space: bool) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// The commands by their number in the base64 form, also those not served.
 const BASE64_COMMANDS: &[&str] = &[
     "Sync",
     "SendMail",

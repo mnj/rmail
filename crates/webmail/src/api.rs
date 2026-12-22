@@ -1232,7 +1232,7 @@ fn own_folder_id(state: &AppState, session: &Session, name: &str) -> Result<Opti
 
 /// Whether `parsed` matches a webmail search (`needle` is lowercase): the
 /// text the index stores for [`search_index::Field::Decoded`].
-fn searchable(parsed: &rmail_common::mime::ParsedMessage, needle: &str) -> bool {
+pub(crate) fn searchable(parsed: &rmail_common::mime::ParsedMessage, needle: &str) -> bool {
     format!(
         "{} {} {} {} {}",
         parsed.from, parsed.to, parsed.cc, parsed.subject, parsed.text_body
@@ -1246,7 +1246,7 @@ const INDEX_BUDGET: usize = 1000;
 
 /// Full-text index answers for `needle` in this folder, or `None` to scan (the
 /// needle is too short for the index, or the index failed: it is only a cache).
-fn decoded_hits(
+pub(crate) fn decoded_hits(
     mail_root: &std::path::Path,
     domain: &str,
     localpart: &str,

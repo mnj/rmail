@@ -1070,10 +1070,16 @@ pub(super) fn meeting_response(
         })
         .unwrap_or_default()
     {
-        let request_id = item.value("MeetingResponse:RequestId").unwrap_or_default();
-        let collection = item
+        let mut request_id = item.value("MeetingResponse:RequestId").unwrap_or_default();
+        let mut collection = item
             .value("MeetingResponse:CollectionId")
             .unwrap_or_default();
+        // An invitation found with Search is named by one id.
+        if let Some(long) = item.value("Search:LongId")
+            && let Some((folder, _)) = super::commands::parse_server_id(&long)
+        {
+            (request_id, collection) = (long, folder);
+        }
         let action = match item.value("MeetingResponse:UserResponse").as_deref() {
             Some("1") => "accepted",
             Some("2") => "tentative",

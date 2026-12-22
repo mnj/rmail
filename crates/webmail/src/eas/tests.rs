@@ -1951,3 +1951,207 @@ async fn a_sent_message_without_a_copy_was_still_sent() {
     imap_state::set_storage_quota(&state.mail_root, "example.test", "user", None).unwrap();
     assert!(stored(&state, "Sent").is_empty(), "there was no room");
 }
+
+fn search(name: &str, query: Element, range: Option<&str>) -> Element {
+    let mut options = Element::new("Search:Options").with(
+        Element::new("AirSyncBase:BodyPreference").with(Element::text("AirSyncBase:Type", "1")),
+    );
+    if let Some(range) = range {
+        options.push(Element::text("Search:Range", range));
+    }
+    Element::new("Search:Search").with(
+        Element::new("Search:Store")
+            .with(Element::text("Search:Name", name))
+            .with(query)
+            .with(options),
+    )
+}
+
+/// The store of a search's answer.
+async fn found(state: &std::sync::Arc<crate::api::AppState>, request: &Element) -> Element {
+    let answer = call(state, "Search", Some(request)).await;
+    assert_eq!(answer.value("Search:Status").as_deref(), Some("1"));
+    answer
+        .child("Search:Response")
+        .and_then(|response| response.child("Search:Store"))
+        .unwrap()
+        .clone()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn search_finds_mail_in_every_folder() {
+    let td = tempfile::tempdir().unwrap();
+    let state = phone(&td);
+    let root = &state.mail_root;
+    for (folder, subject, text) in [
+        ("INBOX", "Lunch", "See you at the harbour"),
+        ("INBOX", "Invoice", "Nothing else"),
+        ("Archive", "Boats in the Harbour", "x"),
+        ("Archive/2025", "Old", "harbour dues"),
+    ] {
+        if folder != "INBOX"
+            && !imap_state::folder_exists(root, "example.test", "user", folder).unwrap()
+        {
+            imap_state::create_folder(root, "example.test", "user", folder).unwrap();
+        }
+        let message = format!("From: ann@remote.test\r\nSubject: {subject}\r\n\r\n{text}\r\n");
+        imap_state::append_message(
+            root,
+            "example.test",
+            "user",
+            folder,
+            message.as_bytes(),
+            Vec::new(),
+        )
+        .unwrap();
+    }
+    let text = |text: &str, more: Vec<Element>| {
+        let mut all = Element::new("Search:And").with(Element::text("AirSync:Class", "Email"));
+        all.children.extend(more);
+        all.push(Element::text("Search:FreeText", text));
+        Element::new("Search:Query").with(all)
+    };
+    let subjects = |store: &Element| {
+        let mut subjects: Vec<String> = store
+            .children_named("Search:Result")
+            .filter_map(|result| result.child("Search:Properties"))
+            .map(|data| data.value("Email:Subject").unwrap())
+            .collect();
+        subjects.sort();
+        subjects
+    };
+    let all = found(
+        &state,
+        &search("Mailbox", text("HARBOUR", Vec::new()), None),
+    )
+    .await;
+    assert_eq!(all.value("Search:Status").as_deref(), Some("1"));
+    assert_eq!(subjects(&all), ["Boats in the Harbour", "Lunch", "Old"]);
+    assert_eq!(all.value("Search:Total").as_deref(), Some("3"));
+    assert_eq!(all.value("Search:Range").as_deref(), Some("0-2"));
+    // A page of them.
+    let page = found(
+        &state,
+        &search("Mailbox", text("harbour", Vec::new()), Some("1-1")),
+    )
+    .await;
+    assert_eq!(subjects(&page).len(), 1);
+    assert_eq!(page.value("Search:Range").as_deref(), Some("1-1"));
+    assert_eq!(page.value("Search:Total").as_deref(), Some("3"));
+
+    // Too short for the index: read from the messages.
+    let short = found(&state, &search("Mailbox", text("du", Vec::new()), None)).await;
+    assert_eq!(subjects(&short), ["Old"]);
+    // One folder, and with those below it.
+    let db =
+        super::state::open(&imap_state::account_maildir(root, "example.test", "user")).unwrap();
+    let archive = super::state::folder_id(&db, "Archive").unwrap();
+    let only = || vec![Element::text("AirSync:CollectionId", archive.clone())];
+    let one = found(&state, &search("Mailbox", text("harbour", only()), None)).await;
+    assert_eq!(subjects(&one), ["Boats in the Harbour"]);
+    let mut deep = search("Mailbox", text("harbour", only()), None);
+    deep.children[0]
+        .children
+        .last_mut()
+        .unwrap()
+        .push(Element::new("Search:DeepTraversal"));
+    assert_eq!(
+        subjects(&found(&state, &deep).await),
+        ["Boats in the Harbour", "Old"]
+    );
+
+    // A result is opened by its own id.
+    let long = one
+        .child("Search:Result")
+        .unwrap()
+        .value("Search:LongId")
+        .unwrap();
+    let fetch = Element::new("ItemOperations:ItemOperations").with(
+        Element::new("ItemOperations:Fetch")
+            .with(Element::text("ItemOperations:Store", "Mailbox"))
+            .with(Element::text("Search:LongId", long.clone())),
+    );
+    let fetched = call(&state, "ItemOperations", Some(&fetch)).await;
+    let fetched = fetched
+        .child("ItemOperations:Response")
+        .and_then(|r| r.child("ItemOperations:Fetch"))
+        .unwrap();
+    assert_eq!(fetched.value("Search:LongId"), Some(long));
+    assert_eq!(
+        fetched
+            .child("ItemOperations:Properties")
+            .and_then(|p| p.value("Email:Subject"))
+            .as_deref(),
+        Some("Boats in the Harbour")
+    );
+
+    // Nothing found, and what is refused.
+    let none = found(
+        &state,
+        &search("Mailbox", text("zeppelin", Vec::new()), None),
+    )
+    .await;
+    assert_eq!(none.value("Search:Status").as_deref(), Some("1"));
+    assert_eq!(none.children_named("Search:Result").count(), 1);
+    assert!(none.child("Search:Result").unwrap().children.is_empty());
+    for (request, code) in [
+        (
+            search("Mailbox", text("x", Vec::new()), Some("0-5000")),
+            "12",
+        ),
+        (
+            search(
+                "Mailbox",
+                text("x", vec![Element::text("AirSync:CollectionId", "nope")]),
+                None,
+            ),
+            "11",
+        ),
+        (search("DocumentLibrary", text("x", Vec::new()), None), "2"),
+        (search("Mailbox", Element::new("Search:Query"), None), "2"),
+    ] {
+        let refused = found(&state, &request).await;
+        assert_eq!(refused.value("Search:Status").as_deref(), Some(code));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn search_finds_people_where_the_domain_has_a_directory() {
+    let td = tempfile::tempdir().unwrap();
+    let state = phone(&td);
+    let people = async |name: &str| {
+        let query = Element::text("Search:Query", name);
+        let store = found(&state, &search("GAL", query, None)).await;
+        assert_eq!(store.value("Search:Status").as_deref(), Some("1"));
+        store
+            .children_named("Search:Result")
+            .filter_map(|result| result.child("Search:Properties"))
+            .map(|person| person.value("GAL:EmailAddress").unwrap())
+            .collect::<Vec<_>>()
+    };
+    let publish = |on: bool| {
+        rmail_common::directory::set_enabled(&state.db_path, "example.test", on).unwrap();
+    };
+    assert!(people("user").await.is_empty(), "off by default");
+    publish(true);
+    rmail_common::directory::sync_all(&state.db_path, &state.mail_root).unwrap();
+    assert_eq!(people("USE").await, ["user@example.test"]);
+    assert!(people("ser").await.is_empty(), "only from the start");
+    // Turned off again, it is closed at once.
+    publish(false);
+    assert!(people("user").await.is_empty());
+}
+
+#[tokio::test]
+async fn only_commands_that_are_answered_are_advertised() {
+    let td = tempfile::tempdir().unwrap();
+    let state = phone(&td);
+    for command in super::COMMANDS.split(',') {
+        let response = route(request(command, None), &state).await;
+        assert_ne!(response.status, 501, "{command}");
+    }
+    assert_eq!(
+        route(request("ValidateCert", None), &state).await.status,
+        501
+    );
+}
