@@ -1,7 +1,13 @@
 //! Test helpers shared across the workspace (`test-support` feature).
 
+use rustls_pki_types::{CertificateDer, ServerName, UnixTime, pem::PemObject};
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
+use tokio_rustls::rustls::{
+    ClientConfig, DigitallySignedStruct, Error, SignatureScheme,
+    client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+    crypto::{CryptoProvider, ring, verify_tls12_signature, verify_tls13_signature},
+};
 
 /// PEM certificate and key paths for a self-signed `localhost` certificate,
 /// generated once per test process so TLS tests need no checked-in keys.
@@ -29,4 +35,259 @@ pub fn localhost_cert() -> (&'static str, &'static str) {
         )
     });
     (cert.as_str(), key.as_str())
+}
+
+/// The certificate of [`localhost_cert`].
+pub fn localhost_cert_der() -> CertificateDer<'static> {
+    CertificateDer::from_pem_file(localhost_cert().0).expect("reading the test certificate")
+}
+
+/// A TLS client that trusts exactly [`localhost_cert`], stapled with exactly
+/// `ocsp` (empty for nothing).
+pub fn tls_client_config(ocsp: &[u8]) -> ClientConfig {
+    let provider = Arc::new(ring::default_provider());
+    ClientConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .expect("default TLS versions")
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(PinnedCertificate {
+            certificate: localhost_cert_der(),
+            ocsp: ocsp.to_vec(),
+            provider,
+        }))
+        .with_no_client_auth()
+}
+
+#[derive(Debug)]
+struct PinnedCertificate {
+    certificate: CertificateDer<'static>,
+    ocsp: Vec<u8>,
+    provider: Arc<CryptoProvider>,
+}
+
+impl ServerCertVerifier for PinnedCertificate {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, Error> {
+        if *end_entity == self.certificate && ocsp_response == self.ocsp {
+            Ok(ServerCertVerified::assertion())
+        } else {
+            Err(Error::General(
+                "unexpected certificate or OCSP staple".to_string(),
+            ))
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        let algorithms = &self.provider.signature_verification_algorithms;
+        verify_tls12_signature(message, cert, dss, algorithms)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        let algorithms = &self.provider.signature_verification_algorithms;
+        verify_tls13_signature(message, cert, dss, algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+/// A daemon run as its own process, on a mail root of its own with the
+/// mailbox alice@example.test. Stopped when dropped.
+pub struct Daemon {
+    process: std::process::Child,
+    root: tempfile::TempDir,
+}
+
+/// Ways in which a configured certificate and key cannot be used.
+pub const BROKEN_PAIRS: [&str; 6] = [
+    "another key",
+    "no key file",
+    "an empty key file",
+    "a key with a passphrase",
+    "a key that is no key",
+    "an empty certificate file",
+];
+
+impl Daemon {
+    /// Start `binary` listening on `listeners` (the settings below
+    /// `global.listeners` and an address each), with a certificate and key that
+    /// are broken in the way `broken` says (one of [`BROKEN_PAIRS`]).
+    pub fn start(binary: &str, listeners: &[(&str, &str)], broken: &str) -> Self {
+        let root = tempfile::tempdir().expect("creating a mail root");
+        let path = |name: &str| root.path().join(name).to_string_lossy().into_owned();
+        let (cert, key) = (path("cert.pem"), path("key.pem"));
+        std::fs::copy(localhost_cert().0, &cert).expect("writing the certificate");
+        let written = match broken {
+            "another key" => Some(
+                rcgen::KeyPair::generate()
+                    .expect("generating a key")
+                    .serialize_pem(),
+            ),
+            "no key file" => None,
+            "an empty key file" => Some(String::new()),
+            "a key with a passphrase" => Some(
+                "-----BEGIN ENCRYPTED PRIVATE KEY-----\nMAA=\n-----END ENCRYPTED PRIVATE KEY-----\n"
+                    .to_string(),
+            ),
+            "a key that is no key" => {
+                Some("-----BEGIN PRIVATE KEY-----\nMAA=\n-----END PRIVATE KEY-----\n".to_string())
+            }
+            "an empty certificate file" => {
+                std::fs::write(&cert, "").expect("emptying the certificate");
+                Some(std::fs::read_to_string(localhost_cert().1).expect("reading the key"))
+            }
+            other => panic!("unknown way to break a pair: {other}"),
+        };
+        if let Some(pem) = written {
+            std::fs::write(&key, pem).expect("writing the key");
+        }
+        let (config, db) = (path("config.toml"), path("rmail.db"));
+        std::fs::write(
+            &config,
+            format!(
+                "[global]\nmail_root = {:?}\ndb_path = {db:?}\n",
+                path("mail")
+            ),
+        )
+        .expect("writing the configuration");
+        crate::db::init_db(&db).expect("creating the database");
+        crate::db::add_mailbox(&db, "alice@example.test", Some("plain:secret"), None, None)
+            .expect("creating a mailbox");
+        let mut changes = std::collections::BTreeMap::from([
+            ("global.hostname".to_string(), "mail.example.test".into()),
+            ("global.tls_cert".to_string(), cert.into()),
+            ("global.tls_key".to_string(), key.into()),
+        ]);
+        changes.extend(
+            listeners
+                .iter()
+                .map(|(name, address)| (format!("global.listeners.{name}"), vec![*address].into())),
+        );
+        let mut connection = crate::settings::open(&db).expect("opening the settings");
+        crate::settings::update(&mut connection, &changes).expect("storing the settings");
+        let process = std::process::Command::new(binary)
+            .env("RMAIL_CONFIG", config)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("starting the daemon");
+        Self { process, root }
+    }
+
+    /// Put the right certificate and key in place, without telling anyone.
+    pub fn repair(&self) {
+        let (cert, key) = localhost_cert();
+        for (from, to) in [(cert, "cert.pem"), (key, "key.pem")] {
+            std::fs::copy(from, self.root.path().join(to)).expect("repairing the pair");
+        }
+    }
+
+    /// Ask for a reload, which otherwise waits for the next look at the files.
+    pub fn hang_up(&self) {
+        let pid = self.process.id().to_string();
+        let sent = std::process::Command::new("kill")
+            .args(["-HUP", &pid])
+            .status();
+        assert!(sent.is_ok_and(|status| status.success()), "kill -HUP {pid}");
+    }
+
+    pub fn is_running(&mut self) -> bool {
+        matches!(self.process.try_wait(), Ok(None))
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
+}
+
+/// A loopback address nothing listens on at the moment.
+pub fn free_address() -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("finding a free port");
+    listener.local_addr().expect("its address").to_string()
+}
+
+/// Connect to `address`, waiting for a daemon that is still starting.
+pub async fn connect(address: &str) -> tokio::net::TcpStream {
+    for _ in 0..600 {
+        if let Ok(stream) = tokio::net::TcpStream::connect(address).await {
+            return stream;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("nothing listens on {address}");
+}
+
+/// A TLS connection to `address` that shows the certificate of
+/// [`localhost_cert`], or the error.
+pub async fn connect_tls(
+    address: &str,
+) -> std::io::Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>> {
+    let name = ServerName::try_from("localhost").expect("a server name");
+    tokio_rustls::TlsConnector::from(Arc::new(tls_client_config(&[])))
+        .connect(name, connect(address).await)
+        .await
+}
+
+/// Wait until `address` shows the repaired certificate.
+pub async fn wait_for_tls(
+    daemon: &Daemon,
+    address: &str,
+) -> tokio_rustls::client::TlsStream<tokio::net::TcpStream> {
+    for _ in 0..100 {
+        // Repeated: the daemon may not have been listening for it yet.
+        daemon.hang_up();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        if let Ok(stream) = connect_tls(address).await {
+            return stream;
+        }
+    }
+    panic!("no TLS on {address} after the repair");
+}
+
+/// Start a web server with each broken pair: it must answer over HTTPS all
+/// the same, never in plaintext, and use the pair once it is repaired.
+pub async fn check_web_server_with_broken_pairs(binary: &str, listener: &str) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    for broken in BROKEN_PAIRS {
+        let address = free_address();
+        let mut daemon = Daemon::start(binary, &[(listener, &address)], broken);
+        let error = connect_tls(&address).await.err();
+        let error = error.map(|error| error.to_string()).unwrap_or_default();
+        assert!(
+            error.contains("unexpected certificate"),
+            "{broken}: a self-signed certificate is expected, not {error:?}"
+        );
+        let mut plain = connect(&address).await;
+        let request = b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+        plain.write_all(request).await.expect("sending");
+        let mut answer = Vec::new();
+        let _ = plain.read_to_end(&mut answer).await;
+        assert!(!answer.starts_with(b"HTTP/"), "{broken}: plaintext answer");
+
+        daemon.repair();
+        wait_for_tls(&daemon, &address).await;
+        assert!(daemon.is_running(), "{broken}");
+    }
 }

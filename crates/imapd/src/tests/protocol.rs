@@ -405,7 +405,6 @@ async fn post_starttls_session_continues_without_a_second_greeting() {
 async fn starttls_rejects_pipelined_plaintext_without_losing_commands() {
     let td = tempfile::tempdir().expect("tempdir");
     let server_config = tokio_rustls::rustls::ServerConfig::builder()
-        .with_safe_defaults()
         .with_no_client_auth()
         .with_cert_resolver(Arc::new(
             tokio_rustls::rustls::server::ResolvesServerCertUsingSni::new(),
@@ -448,48 +447,13 @@ async fn starttls_rejects_pipelined_plaintext_without_losing_commands() {
 }
 #[tokio::test]
 async fn starttls_completes_real_handshake_and_resumes_imap_over_tls() {
-    use std::io::Cursor;
-    use std::time::SystemTime;
     use tokio_rustls::TlsConnector;
-    use tokio_rustls::rustls::client::{ServerCertVerified, ServerCertVerifier};
-    use tokio_rustls::rustls::{
-        Certificate, ClientConfig, Error as TlsError, RootCertStore, ServerName,
-    };
-
-    struct PinnedCertificate(Vec<u8>);
-
-    impl ServerCertVerifier for PinnedCertificate {
-        fn verify_server_cert(
-            &self,
-            end_entity: &Certificate,
-            _intermediates: &[Certificate],
-            _server_name: &ServerName,
-            _scts: &mut dyn Iterator<Item = &[u8]>,
-            _ocsp_response: &[u8],
-            _now: SystemTime,
-        ) -> Result<ServerCertVerified, TlsError> {
-            if end_entity.0 == self.0 {
-                Ok(ServerCertVerified::assertion())
-            } else {
-                Err(TlsError::General(
-                    "STARTTLS test received an unexpected certificate".to_string(),
-                ))
-            }
-        }
-    }
+    use tokio_rustls::rustls::pki_types::ServerName;
 
     let td = tempfile::tempdir().expect("tempdir");
     let (cert_path, key_path) = rmail_common::test_support::localhost_cert();
     let tls_context = crate::tls::load_tls_context(cert_path, key_path).expect("TLS context");
-    let cert_pem = std::fs::read(cert_path).expect("read certificate");
-    let certificates = rustls_pemfile::certs(&mut Cursor::new(cert_pem)).expect("parse cert");
-    let mut client_config = ClientConfig::builder()
-        .with_safe_defaults()
-        .with_root_certificates(RootCertStore::empty())
-        .with_no_client_auth();
-    client_config
-        .dangerous()
-        .set_certificate_verifier(Arc::new(PinnedCertificate(certificates[0].clone())));
+    let client_config = rmail_common::test_support::tls_client_config(&[]);
 
     let (client, server) = duplex(32 * 1024);
     let server_task = tokio::spawn(process_stream(

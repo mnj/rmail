@@ -982,7 +982,7 @@ async fn run() -> Result<()> {
     }
     let _metrics_task = rmail_common::metrics::spawn_prometheus_snapshot_task(&mail_root, "web")?;
     let bind_addrs = cfg.global.admin_listeners();
-    let tls = rmail_common::tls::web_tls_channel(&cfg.global)?;
+    let tls = rmail_common::tls::web_tls_channel(&cfg.global, "web admin")?;
     let tls_active = tls.1.borrow().is_some();
 
     let mut state = api::AdminState::new(

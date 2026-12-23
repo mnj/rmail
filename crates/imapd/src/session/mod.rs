@@ -468,7 +468,23 @@ impl Session {
         } else {
             self.tls_ctx.is_some()
         };
-        response::capability_tokens_with_policy(phase, transport_feature, self.auth_policy.as_ref())
+        let tokens = response::capability_tokens_with_policy(
+            phase,
+            transport_feature,
+            self.auth_policy.as_ref(),
+        );
+        if phase != response::CapabilityPhase::NotAuthenticatedPlain || self.plaintext_sign_in() {
+            return tokens;
+        }
+        let tokens = tokens
+            .split(' ')
+            .filter(|token| !token.starts_with("AUTH="));
+        tokens.collect::<Vec<_>>().join(" ")
+    }
+
+    fn plaintext_sign_in(&self) -> bool {
+        self.auth_policy
+            .plaintext_sign_in(self.tls_ctx.is_some(), self.peer)
     }
 
     /// Whether this session advertises SCRAM-SHA-256-PLUS; a plain

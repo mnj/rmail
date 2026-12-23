@@ -14,8 +14,7 @@ rand = "0.8"
 bytes = "1"
 
 # TLS dependencies (implicit SMTPS and future STARTTLS)
-tokio-rustls = { version = "0.23", features = ["dangerous_configuration"] }
-rustls-pemfile = "1.0"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 sha2 = "0.10"
 

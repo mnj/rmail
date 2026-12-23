@@ -72,7 +72,10 @@ impl Session {
             write(reader, reply.as_bytes()).await?;
             return Ok(Flow::Continue);
         }
-        if !self.encrypted && metadata.security != sasl::SaslSecurity::ChallengeResponse {
+        if !self.encrypted
+            && (metadata.security != sasl::SaslSecurity::ChallengeResponse
+                || !self.plaintext_sign_in())
+        {
             write(
                 reader,
                 format!("{tag} NO [PRIVACYREQUIRED] Encryption required for authentication\r\n")

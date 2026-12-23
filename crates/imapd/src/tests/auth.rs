@@ -593,7 +593,6 @@ async fn authenticate_scram_sha256_plus_verifies_tls_server_endpoint_binding() {
 
     let server_end_point = vec![0x5a; 32];
     let server_config = tokio_rustls::rustls::ServerConfig::builder()
-        .with_safe_defaults()
         .with_no_client_auth()
         .with_cert_resolver(Arc::new(
             tokio_rustls::rustls::server::ResolvesServerCertUsingSni::new(),
@@ -676,4 +675,48 @@ async fn authenticate_scram_sha256_plus_verifies_tls_server_endpoint_binding() {
     assert!(auth.contains("AUTHENTICATE completed"));
     let _logout = read_until_contains(&mut reader, "A002 OK").await;
     server_task.await.expect("join").expect("server");
+}
+
+#[tokio::test]
+async fn a_configured_but_unusable_certificate_does_not_open_plaintext_sign_in() {
+    let td = tempfile::tempdir().expect("tempdir");
+    let mail_root = td.path().join("mail");
+    let db_path = td.path().join("config.db");
+    rmail_common::db::init_db(&db_path).expect("init db");
+    let sign_in = |tls_configured: bool, peer: &str| {
+        let (mail_root, db_path) = (mail_root.clone(), db_path.clone());
+        let peer = Some(peer.parse().unwrap());
+        async move {
+            let policy = crate::auth::AuthPolicy::default().requiring_tls(tls_configured);
+            let (client, server) = duplex(16 * 1024);
+            tokio::spawn(process_stream_with_policy(
+                Box::new(server),
+                mail_root.to_string_lossy().into_owned(),
+                None,
+                Some(db_path.to_string_lossy().into_owned()),
+                peer,
+                false,
+                Arc::new(policy),
+            ));
+            let mut reader = BufReader::new(client);
+            let mut offered = String::new();
+            for _ in 0..2 {
+                reader.read_line(&mut offered).await.unwrap();
+            }
+            let command = b"A1 AUTHENTICATE SCRAM-SHA-256\r\n";
+            reader.get_mut().write_all(command).await.unwrap();
+            let mut reply = String::new();
+            reader.read_line(&mut reply).await.unwrap();
+            (offered.contains("AUTH="), reply)
+        }
+    };
+    // A client that finds no STARTTLS would settle for this.
+    let (offered, reply) = sign_in(true, "192.0.2.1:4711").await;
+    assert!(!offered);
+    assert!(reply.starts_with("A1 NO [PRIVACYREQUIRED]"), "{reply}");
+    // As before for clients on this machine, and where TLS was never set up.
+    for (tls_configured, peer) in [(true, "127.0.0.1:4711"), (false, "192.0.2.1:4711")] {
+        let (offered, reply) = sign_in(tls_configured, peer).await;
+        assert!(offered && reply.starts_with('+'), "{peer}: {reply}");
+    }
 }

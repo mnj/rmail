@@ -177,15 +177,13 @@ async fn run() -> Result<()> {
     });
 
     // TLS context (acceptor and channel-binding data), reloaded on SIGHUP.
-    let tls_context = match (&cfg.global.tls_cert, &cfg.global.tls_key) {
-        (Some(cert), Some(key)) => Some(
+    let effect = "mail still arrives on port 25, without STARTTLS; submission takes no sign-in and SMTPS no connection";
+    let tls_context =
+        rmail_common::tls::load_configured(&cfg.global, "smtpd", effect, |cert, key| {
             tls::load_tls_context_with_policy(cert, key, &cfg.global.tls)
-                .context("loading SMTP TLS certificate and policy")?,
-        ),
-        (None, None) => None,
-        _ => anyhow::bail!("global.tls_cert and global.tls_key must be configured together"),
-    };
-    let (tls_sender, tls_receiver) = tokio::sync::watch::channel(tls_context.clone());
+        });
+    let tls_configured = tls_context.is_configured();
+    let (tls_sender, tls_receiver) = tokio::sync::watch::channel(tls_context.loaded());
     #[cfg(unix)]
     let _tls_reload_task = if let (Some(cert), Some(key)) =
         (cfg.global.tls_cert.clone(), cfg.global.tls_key.clone())
@@ -243,7 +241,8 @@ async fn run() -> Result<()> {
     )?;
     // RFC 8314 implicit-TLS submission.
     let smtps = cfg.global.smtps_listeners();
-    if tls_context.is_some() {
+    // Without a usable certificate they refuse connections until it is repaired.
+    if tls_configured {
         spawn_listeners(
             &mut listeners,
             smtps,
@@ -252,7 +251,7 @@ async fn run() -> Result<()> {
             template.serving(SmtpService::Submission, true),
         )?;
     } else if !smtps.is_empty() {
-        smtp_log!("warn", "implicit_tls_listener_disabled", { "reason": "TLS certificate or key unavailable" });
+        smtp_log!("warn", "implicit_tls_listener_disabled", { "reason": "no TLS certificate is configured" });
     }
     // RFC 6409 submission: STARTTLS and authentication are required before MAIL.
     spawn_listeners(

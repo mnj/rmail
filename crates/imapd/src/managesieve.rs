@@ -1133,24 +1133,6 @@ mod tests {
         assert!(out.contains("OK \"Done\""), "{out}");
     }
 
-    #[derive(Debug)]
-    struct AcceptAnyCertificate;
-
-    impl tokio_rustls::rustls::client::ServerCertVerifier for AcceptAnyCertificate {
-        fn verify_server_cert(
-            &self,
-            _end_entity: &tokio_rustls::rustls::Certificate,
-            _intermediates: &[tokio_rustls::rustls::Certificate],
-            _server_name: &tokio_rustls::rustls::ServerName,
-            _scts: &mut dyn Iterator<Item = &[u8]>,
-            _ocsp_response: &[u8],
-            _now: std::time::SystemTime,
-        ) -> Result<tokio_rustls::rustls::client::ServerCertVerified, tokio_rustls::rustls::Error>
-        {
-            Ok(tokio_rustls::rustls::client::ServerCertVerified::assertion())
-        }
-    }
-
     async fn read_until(reader: &mut (impl AsyncBufReadExt + Unpin), marker: &str) -> String {
         let mut out = String::new();
         loop {
@@ -1198,16 +1180,10 @@ mod tests {
                 .contains("Begin TLS negotiation now")
         );
 
-        let mut config = tokio_rustls::rustls::ClientConfig::builder()
-            .with_safe_defaults()
-            .with_root_certificates(tokio_rustls::rustls::RootCertStore::empty())
-            .with_no_client_auth();
-        config
-            .dangerous()
-            .set_certificate_verifier(Arc::new(AcceptAnyCertificate));
+        let config = rmail_common::test_support::tls_client_config(&[]);
         let tls_stream = tokio_rustls::TlsConnector::from(Arc::new(config))
             .connect(
-                tokio_rustls::rustls::ServerName::try_from("localhost").unwrap(),
+                tokio_rustls::rustls::pki_types::ServerName::try_from("localhost").unwrap(),
                 plain.into_inner(),
             )
             .await

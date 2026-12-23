@@ -1151,11 +1151,14 @@ pub fn renewal_check(config: &Config, status: &AcmeStatus) -> RenewalCheck {
         Ok(names) => names,
         Err(error) => return due(format!("{error:#}")),
     };
-    let (cert_path, _, _) = certificate_paths(config);
+    let (cert_path, key_path, _) = certificate_paths(config);
     let info = match cert::inspect_file(&cert_path) {
         Ok(info) => info,
         Err(_) => return due(format!("no certificate at {}", cert_path.display())),
     };
+    if crate::tls::is_mismatched(&cert_path, &key_path) {
+        return due("the private key does not belong to the certificate".into());
+    }
     if !info.covers(&names) {
         return due("the certificate does not cover every configured name".into());
     }
@@ -1401,6 +1404,14 @@ mod tests {
         cfg.global.tls_key = Some(key_path.to_string());
         let check = renewal_check(&cfg, &status);
         assert!(check.due && check.reason.contains("cover"), "{check:?}");
+
+        let other = dir.path().join("other.key");
+        let key = rcgen::KeyPair::generate().unwrap().serialize_pem();
+        fs::write(&other, key).unwrap();
+        cfg.global.tls_key = Some(other.display().to_string());
+        let check = renewal_check(&cfg, &status);
+        assert!(check.due && check.reason.contains("belong"), "{check:?}");
+        cfg.global.tls_key = Some(key_path.to_string());
 
         cfg.acme.domains = vec!["localhost.example".into()];
         cfg.global.hostname = None;

@@ -20,5 +20,5 @@ sha2 = "0.10"
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
-rmail_common = { path = "../common", features = ["insecure-plaintext-passwords"] }
+rmail_common = { path = "../common", features = ["insecure-plaintext-passwords", "test-support"] }
 tempfile = "3.5"

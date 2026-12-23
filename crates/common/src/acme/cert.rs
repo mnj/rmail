@@ -1,9 +1,9 @@
 //! Inspection of installed certificates: names, issuer and validity.
 
-use std::io::Cursor;
 use std::path::Path;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
+use rustls_pki_types::{CertificateDer, pem::PemObject};
 use serde::Serialize;
 use x509_parser::extensions::GeneralName;
 use x509_parser::prelude::{FromDer, X509Certificate};
@@ -39,11 +39,10 @@ impl CertificateInfo {
 
 /// DER of the first certificate in a PEM bundle.
 pub fn leaf_der(pem: &[u8]) -> Result<Vec<u8>> {
-    rustls_pemfile::certs(&mut Cursor::new(pem))
-        .context("reading PEM certificates")?
-        .into_iter()
-        .next()
-        .ok_or_else(|| anyhow!("no certificate found"))
+    match CertificateDer::pem_slice_iter(pem).next() {
+        Some(der) => Ok(der.context("reading PEM certificates")?.to_vec()),
+        None => bail!("no certificate found"),
+    }
 }
 
 pub fn inspect_pem(pem: &[u8]) -> Result<CertificateInfo> {
