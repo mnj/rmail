@@ -7,18 +7,17 @@ import { ReactNode, useEffect, useMemo, useRef, useState } from 'react';
 import DOMPurify from 'dompurify';
 import { Download, Lock, ShieldAlert, ShieldCheck, ShieldQuestion, Unlock } from 'lucide-react';
 import { MessageFrame, TextMessage } from '../mail/frame';
-import { senderContact, splitSender } from '../mail/sender';
-import { blockOf } from '../types';
+import { blockOf, brief } from '../types';
 import { Banner } from '../ui';
 import { Crypto } from './hook';
 import * as keys from './keys';
 import { Shown, binaryToBytes, bytesToBinary, crlf, decodedBody, encryptedPayload, parseEntity, protectionOf, readEntity, splitSigned } from './mime';
 import * as pgp from './pgp';
+import { Verdict as Judged, judge } from './signer';
 import * as smime from './smime';
 import { UnreadLines } from './unread';
 
-type Verdict = {
-  kind: 'pgp' | 'smime'; status: 'valid' | 'invalid' | 'unknown_key'; signer: string | null; note?: string;
+type Verdict = Judged & {
   /** A sender's S/MIME certificate the user may keep for encrypting to them. */
   certificate?: { pem: string; address: string };
 };
@@ -58,10 +57,8 @@ async function fetchRaw(folder: string, uid: number): Promise<string> {
   return bytesToBinary(new Uint8Array(await res.arrayBuffer()));
 }
 
-function senderAddress(from: string): string {
-  // The one that the header shows.
-  return (senderContact(from).email || splitSender(from).address).toLowerCase();
-}
+/** A signed part without the signature. */
+const unsigned = (kind: 'pgp' | 'smime', from: string) => judge({ kind, status: 'invalid', signer: null, emails: [], note: 'The signature could not be found.' }, from);
 
 /** Open an entity: decrypt and check signatures, layer by layer. */
 async function open(entity: string, crypto: Crypto, from: string, depth = 0): Promise<Opened> {
@@ -71,41 +68,37 @@ async function open(entity: string, crypto: Crypto, from: string, depth = 0): Pr
   for (const own of state.keys.filter((k) => k.kind === 'pgp')) pgpPublic.push(await pgp.publicOf(own.data));
   if (kind === 'pgp-signed') {
     const parts = splitSigned(entity);
-    if (!parts) return { shown: await readEntity(entity), verdicts: [{ kind: 'pgp', status: 'invalid', signer: null, note: 'The signature could not be found.' }] };
+    if (!parts) return { shown: await readEntity(entity), verdicts: [unsigned('pgp', from)] };
     const verdict = await pgp.verifyDetached(parts.signed, parts.signature, pgpPublic);
     const inner = await open(parts.signed, crypto, from, depth + 1);
-    return { shown: inner.shown, verdicts: [{ kind: 'pgp', ...verdict }, ...inner.verdicts] };
+    return { shown: inner.shown, verdicts: [judge({ kind: 'pgp', ...verdict }, from), ...inner.verdicts] };
   }
   if (kind === 'smime-signed' || kind === 'smime-opaque') {
     let signatureDer: string;
     let content: string | null = null;
     if (kind === 'smime-signed') {
       const parts = splitSigned(entity);
-      if (!parts) return { shown: await readEntity(entity), verdicts: [{ kind: 'smime', status: 'invalid', signer: null, note: 'The signature could not be found.' }] };
+      if (!parts) return { shown: await readEntity(entity), verdicts: [unsigned('smime', from)] };
       signatureDer = parts.signature;
       content = parts.signed;
     } else {
       signatureDer = decodedBody(parseEntity(entity));
     }
     const result = await smime.verify(signatureDer, content);
-    const sender = senderAddress(from);
-    let note = result.reason;
-    if (result.status === 'valid') {
-      if (sender && result.emails.length && !result.emails.includes(sender)) note = `The certificate is for ${result.emails.join(', ')}, not the sender.`;
-      if (result.issuer) note = [note, `Certificate issued by ${result.issuer}; not checked against trusted authorities.`].filter(Boolean).join(' ');
-    }
+    const issued = result.status === 'valid' && result.issuer ? `The certificate says that “${brief(result.issuer, 100)}” issued it; that was not checked.` : '';
+    const verdict: Verdict = judge({ ...result, kind: 'smime', note: [result.reason && `${result.reason[0].toUpperCase()}${result.reason.slice(1)}.`, issued].filter(Boolean).join(' ') }, from);
     // Offer to keep the certificate for encrypting to the sender, only on the
     // user's word, and say so when it differs from the one they have.
-    let certificate: Verdict['certificate'];
-    if (result.status === 'valid' && result.certificate && sender && result.emails.includes(sender)) {
+    const sender = verdict.sender?.toLowerCase();
+    if (sender && result.certificate) {
       const stored = state.publicKeys.filter((k) => k.kind === 'smime' && k.address === sender);
       if (!stored.some((k) => k.data.trim() === result.certificate!.trim())) {
-        certificate = { pem: result.certificate, address: sender };
-        if (stored.length) note = [note, `This certificate differs from the one you have for ${sender}.`].filter(Boolean).join(' ');
+        verdict.certificate = { pem: result.certificate, address: sender };
+        if (stored.length) verdict.text += ` This certificate differs from the one you have for ${sender}.`;
       }
     }
     const inner = await open(result.content, crypto, from, depth + 1);
-    return { shown: inner.shown, verdicts: [{ kind: 'smime', status: result.status, signer: result.signer, note, certificate }, ...inner.verdicts] };
+    return { shown: inner.shown, verdicts: [verdict, ...inner.verdicts] };
   }
   if (kind === 'pgp-encrypted') {
     const armored = encryptedPayload(entity);
@@ -117,7 +110,7 @@ async function open(entity: string, crypto: Crypto, from: string, depth = 0): Pr
     if (!(await keys.ensureUnlocked(own, crypto.ask))) throw new Error('cancelled');
     const result = await pgp.decrypt(armored, [keys.openedPgp(own.id)!], pgpPublic);
     const inner = await open(crlf(result.data), crypto, from, depth + 1);
-    return { shown: inner.shown, verdicts: [...(result.verdict ? [{ kind: 'pgp' as const, ...result.verdict }] : []), ...inner.verdicts] };
+    return { shown: inner.shown, verdicts: [...(result.verdict ? [judge({ kind: 'pgp', ...result.verdict }, from)] : []), ...inner.verdicts] };
   }
   if (kind === 'smime-encrypted') {
     const der = encryptedPayload(entity);
@@ -132,13 +125,13 @@ async function open(entity: string, crypto: Crypto, from: string, depth = 0): Pr
 }
 
 /** An inline OpenPGP block in a plain-text body. */
-async function openInline(text: string, crypto: Crypto): Promise<Opened> {
+async function openInline(text: string, crypto: Crypto, from: string): Promise<Opened> {
   const state = crypto.state!;
   const pgpPublic = state.publicKeys.filter((k) => k.kind === 'pgp').map((k) => k.data);
   const signedBlock = blockOf(text, '-----BEGIN PGP SIGNED MESSAGE-----', '-----END PGP SIGNATURE-----');
   if (signedBlock) {
     const result = await pgp.verifyCleartext(signedBlock, pgpPublic);
-    return { shown: { text: result.text, html: null, attachments: [], unread: null }, verdicts: [{ kind: 'pgp', ...result.verdict }] };
+    return { shown: { text: result.text, html: null, attachments: [], unread: null }, verdicts: [judge({ kind: 'pgp', ...result.verdict }, from)] };
   }
   const block = blockOf(text, '-----BEGIN PGP MESSAGE-----', '-----END PGP MESSAGE-----');
   if (!block) throw new Error('The encrypted block is missing.');
@@ -149,7 +142,7 @@ async function openInline(text: string, crypto: Crypto): Promise<Opened> {
   if (!(await keys.ensureUnlocked(own, crypto.ask))) throw new Error('cancelled');
   const result = await pgp.decrypt(block, [keys.openedPgp(own.id)!], pgpPublic);
   const decoded = new TextDecoder().decode(binaryToBytes(result.data));
-  return { shown: { text: decoded, html: null, attachments: [], unread: null }, verdicts: result.verdict ? [{ kind: 'pgp', ...result.verdict }] : [] };
+  return { shown: { text: decoded, html: null, attachments: [], unread: null }, verdicts: result.verdict ? [judge({ kind: 'pgp', ...result.verdict }, from)] : [] };
 }
 
 function Badge({ verdict, crypto }: { verdict: Verdict; crypto: Crypto }) {
@@ -160,17 +153,10 @@ function Badge({ verdict, crypto }: { verdict: Verdict; crypto: Crypto }) {
     setKept(true);
     await crypto.reload();
   }
-  const tech = verdict.kind === 'pgp' ? 'OpenPGP' : 'S/MIME';
-  const Icon = verdict.status === 'valid' ? ShieldCheck : verdict.status === 'unknown_key' ? ShieldQuestion : ShieldAlert;
-  const text = verdict.status === 'valid'
-    ? `Signed by ${verdict.signer ?? 'an unknown signer'} (${tech}); the signature is valid.`
-    : verdict.status === 'unknown_key'
-      ? `Signed (${tech}) with ${verdict.signer ?? 'a key'} you do not have. Add the sender's public key to check it.`
-      : `The ${tech} signature${verdict.signer ? ` from ${verdict.signer}` : ''} is not valid: the message may have been changed.`;
-  const tone = verdict.status === 'valid' ? 'ok' : verdict.status === 'unknown_key' ? 'warn' : 'danger';
+  const Icon = { ok: ShieldCheck, warn: ShieldQuestion, danger: ShieldAlert }[verdict.tone];
   return (
-    <Banner tone={tone} role="status" icon={<Icon size={16} />} actions={verdict.certificate && !kept && <button type="button" onClick={() => keep().catch(() => undefined)}>Use to encrypt to {verdict.certificate.address}</button>}>
-      {text}{verdict.note && ` ${verdict.note}`}
+    <Banner tone={verdict.tone} role="status" icon={<Icon size={16} />} actions={verdict.certificate && !kept && <button type="button" onClick={() => keep().catch(() => undefined)}>Use to encrypt to {verdict.certificate.address}</button>}>
+      {verdict.text}
     </Banner>
   );
 }
@@ -211,7 +197,7 @@ export function ProtectedMessage({ crypto, folder, uid, protection, from, textBo
     setError('');
     try {
       const result = protection === 'pgp-inline' || protection === 'pgp-inline-signed'
-        ? await openInline(textBody, crypto)
+        ? await openInline(textBody, crypto, from)
         : await open(await fetchRaw(folder, uid), crypto, from);
       if (token === current.current) setOpened(result);
     } catch (err) {

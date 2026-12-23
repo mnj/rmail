@@ -125,8 +125,12 @@
 .avatar { display: grid; place-items: center; flex: none; width: 36px; height: 36px; border-radius: 50%; background: var(--accent-tint); color: var(--accent-ink); font-size: var(--type-label); font-weight: var(--bold); }
 .avatar.large { width: 56px; height: 56px; font-size: var(--type-title); }
 .head-text { min-width: 0; overflow-wrap: anywhere; }
-.head-text strong { font-weight: var(--bold); }
-.head-address { margin-left: 6px; color: var(--text-3); font-size: var(--type-label); }
+/* The address is never shortened, and goes to a line of its own where the name leaves no room. The name ends after two, and what it draws stays in them. */
+.head-from { display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 6px; }
+.head-name { display: -webkit-box; min-width: 0; max-width: 100%; overflow: hidden; font-weight: var(--bold); -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
+.head-address { min-width: 0; max-width: 100%; color: var(--text-3); font-size: var(--type-label); }
+.head-address:first-child { color: inherit; font-size: inherit; font-weight: var(--bold); }
+.head-address.none { color: var(--danger-ink); }
 .head-more { display: inline-flex; align-items: center; gap: 2px; max-width: 100%; padding: 0; border: 0; border-radius: var(--radius-small); background: none; color: var(--text-3); font-size: var(--type-label); text-align: left; }
 .head-more:hover { color: var(--text); }
 .head-more svg { flex: none; transition: transform var(--quick); }
@@ -134,7 +138,8 @@
 .head-details { grid-column: 2 / -1; display: grid; gap: 4px; margin-top: var(--s2); padding: 10px 12px; border-radius: var(--radius); background: var(--surface); font-size: var(--type-label); }
 .head-details > div { display: grid; grid-template-columns: 64px minmax(0, 1fr); gap: var(--s2); }
 .head-details dt { color: var(--text-3); }
-.head-details dd { overflow-wrap: anywhere; }
+/* Some letters are lines of their own that no browser breaks. */
+.head-details dd, .head-details .link { max-width: 100%; overflow: hidden; overflow-wrap: anywhere; }
 .head-details .link { justify-self: start; margin-top: 4px; }
 .text-message { margin: 0; padding: 14px var(--s4); background: var(--surface); font-family: inherit; font-size: var(--type-read); line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }
 

@@ -13,6 +13,7 @@ import { RelatedPanel } from '../related';
 import { Api, Organize, addressList, brief, can, formatFullDate, hasFlag, methodLabel } from '../types';
 import { Banner, Guard, IconButton, Menu, NotShown, useNarrower } from '../ui';
 import { MessageFrame, TextMessage } from './frame';
+import { From } from './from';
 import { useInsights } from './insights';
 import { Attachments, LabelChips, MoveItems } from './parts';
 import { namesOthers, senderContact, senderNotes, splitSender, straight } from './sender';
@@ -46,8 +47,7 @@ function Head({ message, address, onSaveContact }: { message: OpenMessage; addre
     <div className="message-head">
       <div className="avatar" aria-hidden="true">{/[\p{L}\p{N}]/u.exec(from.name)?.[0].toUpperCase() ?? '?'}</div>
       <div className="head-text">
-        {/* Each on its own: a name with marks that turn text around does not turn the address around. */}
-        <div><bdi><strong>{brief(from.name, 160) || '(unknown)'}</strong></bdi>{from.address && from.address !== from.name && <bdi className="head-address">{brief(from.address, 320)}</bdi>}</div>
+        <From from={message.from} />
         <button className="head-more" aria-expanded={more} title="Header details" onClick={() => setMore(!more)}>
           <span>To {recipients(message.to || address)}{message.cc && `, cc ${recipients(message.cc)}`}</span><ChevronDown size={14} />
         </button>

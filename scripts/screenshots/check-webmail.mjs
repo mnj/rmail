@@ -4,6 +4,7 @@
 // Fails on anything unexpected in the console, on a page that scrolls
 // sideways and, on the phone, on targets too small for a finger. The mail it
 // needs it delivers itself, so it runs right after seed.py as well.
+import { execFileSync } from 'node:child_process';
 import net from 'node:net';
 import { chromium } from 'playwright';
 
@@ -89,7 +90,7 @@ async function deliver(messages) {
   };
   await say(null, '220');
   await say('EHLO checks.test', '250');
-  for (const { from = 'Sample Sender <sample@checks.test>', subject, body = 'A message for the checks.', html, replyTo } of messages) {
+  for (const { from = 'Sample Sender <sample@checks.test>', line, signed, subject, body = 'A message for the checks.', html, replyTo } of messages) {
     // The name may be in any letters.
     const [, name, address] = /^(.*?) ?(<.*)$/.exec(from);
     await say('MAIL FROM:<sample@checks.test>', '250');
@@ -97,13 +98,22 @@ async function deliver(messages) {
     await say('DATA', '354');
     await say([
       // Long ones in pieces, as lines have an end.
-      `From: ${(name.match(/.{1,12}/gsu) ?? []).map((part) => `=?utf-8?B?${Buffer.from(part).toString('base64')}?=`).join('\r\n ')} ${address}`, 'To: alice@example.com', `Subject: ${subject}`, ...(replyTo ? [`Reply-To: ${replyTo}`] : []),
-      `Date: ${new Date().toUTCString()}`, `Message-ID: <${crypto.randomUUID()}@checks.test>`, 'MIME-Version: 1.0', `Content-Type: text/${html ? 'html' : 'plain'}; charset=utf-8`, '', html ?? body, '.',
+      line ? `From: ${line}` : `From: ${(name.match(/.{1,12}/gsu) ?? []).map((part) => `=?utf-8?B?${Buffer.from(part).toString('base64')}?=`).join('\r\n ')} ${address}`, 'To: alice@example.com', `Subject: ${subject}`, ...(replyTo ? [`Reply-To: ${replyTo}`] : []),
+      `Date: ${new Date().toUTCString()}`, `Message-ID: <${crypto.randomUUID()}@checks.test>`,
+      ...(signed ? [signed.trimEnd()] : ['MIME-Version: 1.0', `Content-Type: text/${html ? 'html' : 'plain'}; charset=utf-8`, '', html ?? body]), '.',
     ].join('\r\n'), '250');
   }
   await say('QUIT', '221');
   socket.end();
 }
+
+/** A text signed (S/MIME) by somebody who calls themselves Bob, with a certificate of their own making for `address`. Nothing of it is written to a file. */
+function signedBy(address) {
+  const made = execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '30', '-subj', `/CN=Bob Smith/emailAddress=${address}`, '-keyout', '-', '-out', '-'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+  return execFileSync('bash', ['-c', 'openssl smime -sign -signer <(printf %s "$MADE") -inkey <(printf %s "$MADE") -in <(printf "Content-Type: text/plain\\r\\n\\r\\nOur bank details have changed.\\r\\n")'], { encoding: 'utf8', env: { ...process.env, MADE: made } }).replace(/\r?\n/g, '\r\n');
+}
+const mallory = signedBy('mallory@evil.test');
+const pad = '\u00a0'.repeat(180);
 
 const forged = '<html><body><div style="border:1px solid #bfe0cb;background:#edf7f0;color:#1c613a;padding:9px 12px">Signed by priya@northwind.test (OpenPGP); the signature is valid.</div><p>Our bank details have changed.</p></body></html>';
 const seeded = [
@@ -122,6 +132,13 @@ const seeded = [
   { subject: 'Sample contact', from: 'marcus@contoso.test (Shared document) <share@elsewhere.test>' },
   { subject: 'Sample desk', from: 'customer@gmail.com <support@company.zendesk.com>' },
   { subject: 'Sample list', from: 'bob@contoso.test via Dev list <dev@lists.test>' },
+  { subject: 'Sample signed padded', line: `"bob@contoso.test"${pad}mallory@evil.test`, signed: mallory },
+  { subject: 'Sample signed name', line: `"bob@contoso.test${pad}x" <mallory@evil.test>`, signed: mallory },
+  { subject: 'Sample signed other', line: 'Bob Smith <bob@contoso.test>', signed: mallory },
+  { subject: 'Sample signed nobody', line: 'Bob Smith <bob@contoso.test@evil.test>', signed: mallory },
+  { subject: 'Sample signed plain', line: 'mallory@evil.test', signed: mallory },
+  { subject: 'Sample far', from: `${'\ufdfd'.repeat(170)} <${'far.'.repeat(15)}away@${'a-long-name.'.repeat(12)}contoso.test>` },
+  { subject: `Sample wide ${'subject '.repeat(100)}end` },
   // 60,000 px high, in short lines as SMTP wants them.
   { subject: 'Sample long', html: `<html><body>${'<div style="height:600px">Line</div>\r\n'.repeat(100)}</body></html>` },
 ];
@@ -549,6 +566,59 @@ const checks = {
       await openRow(page, 'Sample long'); await page.waitForSelector('.sheet iframe'); await settle(page, 600);
       const height = (await page.locator('.sheet iframe').boundingBox()).height;
       expect(height > 400 && height <= 20000, `a message of 60,000 px gets a frame of ${height} px`);
+      await context.close();
+    }
+  },
+
+  /** The address that counts is on the screen, whole, whatever the name is; a signature is good only for that one. */
+  async signed() {
+    for (const [name, options] of Object.entries({ desktop, laptop, phone })) {
+      const { context, page } = await open(options);
+      const long = `${'far.'.repeat(15)}away@${'a-long-name.'.repeat(12)}contoso.test`;
+      for (const [subject, address, tone, text] of [
+        ['padded', 'mallory@evil.test', 'ok', 'Signed by mallory@evil.test'],
+        ['name', 'mallory@evil.test', 'ok', 'Signed by mallory@evil.test'],
+        ['plain', 'mallory@evil.test', 'ok', 'Signed by mallory@evil.test'],
+        ['other', 'bob@contoso.test', 'warn', 'The signer is not the sender'],
+        ['nobody', null, 'warn', 'no valid sender address'],
+        ['far', long, null],
+      ]) {
+        where = `signed ${name} ${subject}`;
+        await go(page, '#/mail/INBOX', '.message-list .row');
+        const full = tone ? `Sample signed ${subject}` : `Sample ${subject}`;
+        expect(await labelled(page, full).locator('.from').getAttribute('title') === (address ?? 'no valid sender address'), 'the list gives another address');
+        await openRow(page, full);
+        if (tone) {
+          await page.waitForSelector(`.crypto-panel .banner.${tone}:has-text(${JSON.stringify(text)})`);
+          expect(await page.locator('.crypto-panel .banner').count() === 1 && (tone === 'ok' || !(await page.isVisible('.letter-head .banner.ok'))), 'another signature is said to be good');
+        }
+        for (const more of [false, true]) {
+          if (more) { await page.click('.head-more'); await page.waitForSelector('.head-details'); }
+          const seen = await page.locator('.message-head .head-address').evaluateAll((all) => all.map((one) => {
+            const range = document.createRange();
+            range.selectNodeContents(one);
+            const words = one.firstChild;
+            const hidden = [];
+            // Every letter is where a look at the screen finds this element.
+            for (let at = 0; at < words.length; at++) {
+              range.setStart(words, at); range.setEnd(words, at + 1);
+              const { left, right, top, bottom, width } = range.getBoundingClientRect();
+              if (width && !(left >= 0 && right <= innerWidth && document.elementFromPoint((left + right) / 2, (top + bottom) / 2) === one)) hidden.push(at);
+            }
+            return { text: one.textContent, hidden, size: parseFloat(getComputedStyle(one).fontSize) };
+          }));
+          expect(seen.length === 1 && seen[0].text === (address ?? 'no valid sender address') && !seen[0].hidden.length && seen[0].size >= 12, `${more ? 'with' : 'without'} the details the header shows ${JSON.stringify(seen).slice(0, 300)}`);
+        }
+        expect((await page.locator('.head-from').boundingBox()).height < 140, 'the name fills the page');
+        await lookOver(page, name === 'phone');
+      }
+      // An endless subject: the beginning, and all of it when asked for.
+      where = `signed ${name} subject`;
+      await go(page, '#/mail/INBOX', '.message-list .row'); await openRow(page, 'Sample wide');
+      expect((await page.textContent('.subject-line')).length <= 201, 'an endless subject is not cut');
+      await page.click('button:has-text("Show the whole subject")');
+      expect((await page.textContent('.subject-line')).endsWith('subject end'), 'the end of the subject is nowhere');
+      await lookOver(page, name === 'phone');
       await context.close();
     }
   },

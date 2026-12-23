@@ -63,10 +63,9 @@ test('long and hostile fields are split in proportion to their length', () => {
 
 test('reply-all leaves out yourself and the sender, whatever their names', () => {
   const message = {
-    from: '"Berg, Al" <al@x.test>', reply_to: '',
     to: '"Doe, Jo" <me@us.test>, "Holm, Bo" <bo@x.test>', cc: 'C <c@x.test>, "Berg, Al" <AL@x.test>',
   };
-  expect(otherRecipients(message, 'Me@us.test')).toEqual(['"Holm, Bo" <bo@x.test>', 'C <c@x.test>']);
+  expect(otherRecipients(message, 'Me@us.test', ['"Berg, Al" <al@x.test>'])).toEqual(['"Holm, Bo" <bo@x.test>', 'C <c@x.test>']);
 });
 
 test('text of others is cut without cutting a letter, and marks do not pile up', () => {

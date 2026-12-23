@@ -4,7 +4,7 @@
 // address of the reader's own organisation in front of one from elsewhere. An
 // address of others there is ordinary (help desks, lists, shared documents),
 // and a warning on ordinary mail teaches people not to look.
-import { Folder, Identity, MessageDetail, addressList, brief, splitAddress } from '../types';
+import { Folder, Identity, MessageDetail, addressList, brief, formatAddress, splitAddress } from '../types';
 import { mixesScripts, ownDomain, readable, related } from './domains';
 
 export type SenderNote = { text: string; suspicious: boolean };
@@ -65,17 +65,23 @@ const mailboxOf = (address: string) => {
   return `${tag < 0 ? local : local.slice(0, tag)}@${readable(domainOf(address))}`;
 };
 
-/** Whether a text is an address and nothing else. */
-export const isAddress = (text: string) => text.length <= 320 && /^(?:"[^"]*"|[^\s<>()",;:@]+)@[^\s<>()",;:@]+$/.test(text);
+/** What is said in place of an address where a line gives none. */
+export const NO_ADDRESS = 'no valid sender address';
+/** Whether a text has the form of an address, and nothing else around it. */
+const isFormed = (text: string) => text.length <= 320 && /^(?:"[^"]*"|[^\s<>()",;:@]+)@[^\s<>()",;:@]+$/.test(text);
+/** What does not show, pushes the rest away, or covers what is above it. */
+const unseen = /[\p{C}\p{Default_Ignorable_Code_Point}\u2800]|(?! )\s|\s{2}|\p{M}{5}/u;
+/** Whether a text is an address and nothing else, one that can be shown letter by letter as it is. */
+export const isAddress = (text: string) => isFormed(text) && !unseen.test(text);
 
 /**
- * The name and the address of a sender, for what is shown and for what is said
- * about it. A comment after the address (`jo@x.example (Jo Doe)`) is a name
- * like the one before it, and the last address in angle brackets is the
- * address, whatever is in front of it. Of an endless line both ends are taken:
- * the name is at one and the address at the other.
+ * The name and what stands in the place of the address. A comment after the
+ * address (`jo@x.example (Jo Doe)`) is a name like the one before it, and the
+ * last address in angle brackets is the address, whatever is in front of it.
+ * Of an endless line both ends are taken: the name is at one and the address
+ * at the other.
  */
-export function splitSender(from: string): { name: string; address: string } {
+function halves(from: string): { name: string; address: string } {
   const text = (from.length > MAX_LINE ? `${from.slice(0, MAX_SHOWN)} … ${from.slice(-MAX_SHOWN)}` : from).trim();
   const commented = text.endsWith(')') ? /^([^()]*<[^<>]*>|"[^"]*"\s*<[^<>]*>|[^\s()<>@]+@[^\s()<>]+)\s*(\(.*\))$/s.exec(text) : null;
   const line = commented ? commented[1].trim() : text;
@@ -91,13 +97,45 @@ export function splitSender(from: string): { name: string; address: string } {
   return { name: name === address ? commented[2].slice(1, -1).trim() || address : `${name} ${commented[2]}`, address };
 }
 
+/** A name that an address was taken out of, without what was only around that. */
+function rest(line: string): string {
+  const text = line.replace(/\s{2,}/g, ' ').replace(/<\s?>|\(\s?\)/g, '');
+  let [start, end] = [0, text.length];
+  while (start < end && /[\s,;:>]/.test(text[start])) start += 1;
+  while (end > start && /[\s,;:<]/.test(text[end - 1])) end -= 1;
+  return text.slice(start, end);
+}
+
+/**
+ * The name and the address of a sender. The address is the one there is: it is
+ * what the header shows, what is checked, answered, kept as a contact and
+ * compared with a signature. Whoever needs a sender's address takes it from
+ * here, so that what is shown is what counts. Null when the line gives none
+ * that is proper and can be shown whole; then nothing may be put in its place.
+ */
+export function splitSender(from: string): { name: string; address: string | null } {
+  const { name, address } = halves(from);
+  if (isAddress(address)) return { name: name.replace(/\s{2,}/g, ' '), address };
+  // Not where an address should be, but it may be elsewhere: the last one.
+  const last = from.length > MAX_LINE ? undefined : addressesIn(from).at(-1);
+  if (!last || !isAddress(last)) return { name: name.replace(/\s{2,}/g, ' '), address: null };
+  const at = from.lastIndexOf(last);
+  const left = rest(`${from.slice(0, at)} ${from.slice(at + last.length)}`);
+  const quoted = splitAddress(`${left} <${last}>`);
+  return { name: quoted.address === last ? quoted.name : left, address: last };
+}
+
 /**
  * The addresses a line gives as addresses, not in a quoted name or a comment:
  * usually one. Between two commas those in angle brackets are the addresses,
  * and other words are a name.
  */
 function addressesIn(line: string): string[] {
-  /** The line without quoted names and comments; a quoted mailbox (`"jo doe"@x.example`) is one piece. */
+  /**
+   * The line with a blank for every quoted name and comment, so that what is
+   * around one does not become an address that is not there; a quoted mailbox
+   * (`"jo doe"@x.example`) is one piece.
+   */
   const pieces: string[] = [];
   const comments: number[] = [];
   // Once a quote has no end, no later one has.
@@ -107,14 +145,14 @@ function addressesIn(line: string): string[] {
     if (char === '"' && quotes) {
       let end = at + 1;
       while (end < line.length && line[end] !== '"') end += line[end] === '\\' ? 2 : 1;
-      if (end >= line.length) { quotes = false; continue; }
-      if (line[end + 1] === '@') pieces.push(line.slice(at, end + 1));
+      if (end >= line.length) { quotes = false; pieces.push(' '); continue; }
+      pieces.push(line[end + 1] === '@' ? line.slice(at, end + 1) : ' ');
       at = end;
     } else if (char === '(') {
       comments.push(pieces.length);
       pieces.push(' ');
     } else if (char === ')' && comments.length) {
-      pieces.length = comments.pop()!;
+      pieces.length = comments.pop()! + 1;
     } else {
       pieces.push(char);
     }
@@ -124,39 +162,43 @@ function addressesIn(line: string): string[] {
   let words: string[] = [];
   let word: string[] = [];
   let inside = false;
+  /** Something else is in the brackets: what is in front of them is a name then, not the address. */
+  let broken = false;
   const endWord = () => {
-    const text = word.join('');
+    const text = word.join('').trim();
     word = [];
-    if (isAddress(text)) (inside ? angled : words).push(text);
+    if (isFormed(text)) (inside ? angled : words).push(text);
+    else if (inside && text) broken = true;
   };
   const endPart = () => {
     endWord();
-    found.push(...(angled.length ? angled : words.slice(0, 1)));
+    found.push(...(angled.length ? angled : broken ? [] : words.slice(-1)));
     angled = [];
     words = [];
+    broken = false;
   };
   for (const piece of pieces) {
     if (piece === '<') { endWord(); inside = true; }
     else if (piece === '>') { endWord(); inside = false; }
     else if (piece === ',' || piece === ';') endPart();
-    else if (!/^\s$/.test(piece)) word.push(piece);
-    else if (!inside) endWord();
+    else if (inside || !/^\s$/.test(piece)) word.push(piece);
+    else endWord();
   }
   endPart();
   return found;
 }
 
-/** The address that a line is from, if it gives a proper one: the one that is shown, or else the last. */
-function realAddress(from: string): string | undefined {
-  const { address } = splitSender(from);
-  if (isAddress(address)) return address;
-  return from.length > MAX_LINE ? undefined : addressesIn(from).at(-1);
-}
-
 /** A message's sender for an address book: the address is one, or empty. */
 export function senderContact(from: string): { name: string; email: string } {
-  const address = realAddress(from) ?? '';
-  return { name: brief(splitSender(from).name, 160), email: address.replace(invisible, '') === address ? address : '' };
+  const { name, address } = splitSender(from);
+  return { name: brief(name, 160), email: address ?? '' };
+}
+
+/** Whom an answer to a message goes to, each as `Name <address>`: where it asks for that, or else the sender. */
+export function answerTo(message: Pick<MessageDetail, 'from' | 'reply_to'>): string[] {
+  const proper = (lines: string[]) => lines.map(senderContact).filter((one) => one.email).map((one) => formatAddress(one.name === one.email ? '' : one.name, one.email));
+  const replies = proper(addressList(message.reply_to));
+  return replies.length ? replies : proper([message.from]);
 }
 
 const isBlank = (char: string | undefined) => char === ' ' || char === GAP;
@@ -193,7 +235,8 @@ function hasDomain(text: string, domains: string[]): boolean {
   const wanted = [...new Set(domains.flatMap((one) => [one, readable(one)]).flatMap((one) => [one, ownDomain(one)]).map((one) => one.normalize('NFKC').toLowerCase()))].filter(Boolean);
   for (let sign = text.indexOf('@'); sign >= 0; sign = text.indexOf('@', sign + 1)) {
     let at = sign + 1;
-    while (at < text.length && /[\s\u200b"'“”‘’«»()<>[\]{}*|`]/.test(text[at])) at += 1;
+    // Whatever is in between and no part of a domain: it is read without that.
+    for (let char = charAt(text, at); char && char !== '@' && !isLetter(char); char = charAt(text, at)) at += char.length;
     for (;;) {
       const start = at;
       if (wanted.some((domain) => standsAt(text, start, domain))) return true;
@@ -211,8 +254,14 @@ function hasDomain(text: string, domains: string[]): boolean {
 /** An address the name gives, and how to quote it: as it is there, never put together from parts of it. */
 type Claim = { address: string; written: string };
 
-/** The addresses in a name that are not the sender's. */
-function claims(name: string, address: string): Claim[] {
+/** The addresses in a sender's name that are not the sender's. */
+function claims(from: string): Claim[] {
+  const { name, address } = splitSender(from);
+  return name === address ? [] : addressesLike(name).filter((one) => !address || mailboxOf(one.address) !== mailboxOf(address));
+}
+
+/** What reads as an address in a text, however it is written. */
+function addressesLike(name: string): Claim[] {
   const line = look(name) ?? '';
   const found: Claim[] = [];
   // What does not show can be in a word, or between two.
@@ -235,14 +284,13 @@ function claims(name: string, address: string): Claim[] {
       found.push({ address: given, written: text.includes(given) ? given : `“${brief(text, 100)}”` });
     }
   }
-  return found.filter((one) => mailboxOf(one.address) !== mailboxOf(address));
+  return found;
 }
 
 /** Whether the name gives an address that only the reader's contacts can tell more about. */
 export function namesOthers(from: string): boolean {
   try {
-    const { name, address } = splitSender(from);
-    return name !== address && claims(name, address).length > 0;
+    return claims(from).length > 0;
   } catch {
     return false;
   }
@@ -258,9 +306,8 @@ function mailboxesOf(addresses: string[]): Set<string> {
 
 /** What the name says the address is, when that is not so, and what else the line is odd in. */
 function claim(from: string, known: Known): SenderNote | null {
-  const { name, address } = splitSender(from);
-  const real = realAddress(from);
-  // Only ever an address that the line gives as one: anything else there is what the sender wants to be read.
+  const { name, address: real } = splitSender(from);
+  // Only ever the address that is shown: anything else there is what the sender wants to be read.
   const but = real ? `the address is ${seen(real)}` : 'the line gives no proper address';
   if (name !== real && reversing.test(name)) return { suspicious: true, text: `The sender’s name has characters in it that turn text around, so that it can be read as something else${real ? `. The address is ${seen(real)}` : ''}.` };
   const line = look(from);
@@ -270,17 +317,17 @@ function claim(from: string, known: Known): SenderNote | null {
   const mine = known.own.map(domainOf);
   const own = (one: string) => mine.some((other) => related(one, other));
   const red = (what: string) => ({ suspicious: true, text: `The sender calls itself ${what}, but ${but}.` });
-  const said = name === address ? [] : claims(name, real ?? address);
+  const said = claims(from);
   if (!own(domain)) {
     // What else is there ("via", "on behalf of") the sender wrote as well: it explains nothing.
     if (namesDomain(line, mine)) {
-      const claimed = (said.length ? said : claims(from, real ?? '')).find((one) => own(domainOf(one.address)));
+      const claimed = (said.length ? said : addressesLike(from)).find((one) => own(domainOf(one.address)));
       return red(claimed?.written ?? `“${brief((look(name) ?? '').replaceAll(GAP, ''), 100)}”`);
     }
     // Another part of the contact's own organisation is not somebody else; another mailbox next to theirs can be.
     const contacts = mailboxesOf(known.contacts);
     const contact = (one: string) => contacts.has(mailboxOf(one));
-    const theirs = contact(real ?? address) ? undefined : said.find((one) => contact(one.address) && (domainOf(one.address) === domain || !related(domainOf(one.address), domain)));
+    const theirs = real && contact(real) ? undefined : said.find((one) => contact(one.address) && (domainOf(one.address) === domain || !related(domainOf(one.address), domain)));
     if (theirs) return red(theirs.written);
     // Made to look like a domain that it is not.
     const lookalike = said.find((one) => mixesScripts(readable(domainOf(one.address))));
@@ -292,10 +339,10 @@ function claim(from: string, known: Known): SenderNote | null {
   const other = said.find((one) => !related(domainOf(one.address), domain)) ?? said.find((one) => domainOf(one.address) === domain);
   if (other) return blue(other.written);
 
-  const [, site, last] = (name !== address && bare.exec(spelled((look(name) ?? '').replaceAll(GAP, '')))) || [];
+  const [, site, last] = (name !== real && bare.exec(spelled((look(name) ?? '').replaceAll(GAP, '')))) || [];
   if (site && !related(site.toLowerCase(), domain)) {
     if (!own(domain) && (own(site.toLowerCase()) || mixesScripts(readable(site)))) return red(brief(site, 100));
-    if (site.toLowerCase() !== address.slice(0, address.lastIndexOf('@')).toLowerCase() && (ending.test(last) || country.test(last))) return blue(brief(site, 100));
+    if (site.toLowerCase() !== real?.slice(0, real.lastIndexOf('@')).toLowerCase() && (ending.test(last) || country.test(last))) return blue(brief(site, 100));
   }
   return null;
 }
@@ -306,19 +353,23 @@ const listed = (addresses: string[]) => `${addresses.slice(0, 5).map(seen).join(
 /** A domain in other letters than a to z. Most are what they seem. */
 function international(address: string): SenderNote | null {
   const domain = domainOf(address);
-  if (address.replace(invisible, '') !== address) return { suspicious: true, text: `The address ${seen(address)} has characters in it that do not show.` };
   const shown = readable(domain);
   if (!/[^\x00-\x7f]/.test(shown)) return null;
   if (mixesScripts(shown) || look(domain) !== domain.normalize('NFC')) return { suspicious: true, text: `The address ${seen(address)} mixes letters that look alike. Check it before you trust it.` };
   return { suspicious: false, text: `The sender’s domain is ${shown}, which has other letters than a to z${shown === domain ? '' : ` (${domain})`}.` };
 }
 
+/** A line whose address is none only for what does not show in it. */
+function hidden(from: string): SenderNote | null {
+  const address = from.length > MAX_LINE ? null : splitSender(from.replace(invisible, '')).address;
+  return address === null ? null : { suspicious: true, text: `The address ${seen(address)} was sent with characters in it that do not show.` };
+}
+
 function examine(message: Pick<MessageDetail, 'from' | 'reply_to'>, known: Known): SenderNote[] {
-  const real = realAddress(message.from);
-  const notes = [claim(message.from, known), real ? international(real) : null].filter((note) => note !== null);
+  const { address } = splitSender(message.from);
+  const notes = [claim(message.from, known), address ? international(address) : hidden(message.from)].filter((note) => note !== null);
   // Also another mailbox of the same provider: that is where the answer goes.
-  const replies = addressList(message.reply_to.slice(0, MAX_LINE)).map((one) => splitSender(one).address);
-  const elsewhere = [...new Set(replies)].filter((one) => one.includes('@') && one.toLowerCase() !== (real ?? splitSender(message.from).address).toLowerCase());
+  const elsewhere = [...new Set(answerTo(message).map((one) => splitAddress(one).address))].filter((one) => one.toLowerCase() !== address?.toLowerCase());
   // Usual for newsletters and lists; with a false name it is not.
   if (elsewhere.length) notes.push({ suspicious: notes.some((note) => note.suspicious), text: `Replies go to ${listed(elsewhere)}.` });
   return notes;

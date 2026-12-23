@@ -80,22 +80,23 @@ async function publicKeys(armored: string[]) {
   return out;
 }
 
-export type Verdict = { status: 'valid' | 'invalid' | 'unknown_key'; signer: string | null };
+/** `emails` are the addresses in the signer's key. */
+export type Verdict = { status: 'valid' | 'invalid' | 'unknown_key'; signer: string | null; emails: string[] };
 
 async function verdict(signatures: { keyID: { toHex(): string }; verified: Promise<unknown> }[], keys: import('openpgp').Key[]): Promise<Verdict> {
-  if (!signatures.length) return { status: 'invalid', signer: null };
+  if (!signatures.length) return { status: 'invalid', signer: null, emails: [] };
   const signature = signatures[0];
   const signerKey = keys.find((key) => key.getKeys().some((sub) => sub.getKeyID().equals(signature.keyID as never)));
   try {
     await signature.verified;
-    const label = signerKey ? (await info(signerKey)).label : null;
-    return { status: 'valid', signer: label };
+    const { label, emails } = signerKey ? await info(signerKey) : { label: null, emails: [] };
+    return { status: 'valid', signer: label, emails };
   } catch (err) {
     const message = (err as Error).message || '';
     if (!signerKey || /could not find signing key|missing key/i.test(message)) {
-      return { status: 'unknown_key', signer: `key ${signature.keyID.toHex().toUpperCase()}` };
+      return { status: 'unknown_key', signer: `key ${signature.keyID.toHex().toUpperCase()}`, emails: [] };
     }
-    return { status: 'invalid', signer: (await info(signerKey)).label };
+    return { status: 'invalid', signer: (await info(signerKey)).label, emails: [] };
   }
 }
 

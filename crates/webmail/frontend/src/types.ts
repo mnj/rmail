@@ -179,11 +179,11 @@ export function blockOf(text: string, begin: string, end: string): string | null
   return to < 0 ? null : text.slice(from, to + end.length);
 }
 
-/** Whom reply-all adds to the one replied to: every other recipient but `self`. */
-export function otherRecipients(message: Pick<MessageDetail, 'from' | 'reply_to' | 'to' | 'cc'>, self: string): string[] {
+/** Whom reply-all adds to those it `answers`: every other recipient but `self`. */
+export function otherRecipients(message: Pick<MessageDetail, 'to' | 'cc'>, self: string, answers: string[]): string[] {
   const addressOf = (value: string) => splitAddress(value).address.toLowerCase();
-  const known = [self.toLowerCase(), addressOf(message.reply_to || message.from)];
-  return [...addressList(message.to), ...addressList(message.cc)].filter((one) => !known.includes(addressOf(one)));
+  const known = new Set([self.toLowerCase(), ...answers.map(addressOf)]);
+  return [...addressList(message.to), ...addressList(message.cc)].filter((one) => !known.has(addressOf(one)));
 }
 
 export function formatSize(bytes: number): string {

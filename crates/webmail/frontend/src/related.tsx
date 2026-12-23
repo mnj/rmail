@@ -3,7 +3,7 @@
 import { useEffect, useState } from 'react';
 import { folderPath } from './api';
 import { INBOX, formatRoute } from './routes';
-import { splitSender } from './mail/sender';
+import { NO_ADDRESS, splitSender } from './mail/sender';
 import { Api, brief, formatListDate } from './types';
 import { plainClick } from './ui';
 
@@ -27,8 +27,8 @@ export function RelatedPanel({ api, folder, uid, onOpen }: { api: Api; folder: s
         {related.map((m) => (
           <li key={`${m.folder}:${m.uid}`}>
             <a href={formatRoute({ ...INBOX, folder: m.folder, message: { uid: m.uid } })} onClick={(event) => { if (plainClick(event)) { event.preventDefault(); onOpen(m.folder, m.uid); } }}>
-              <span>{m.subject || '(no subject)'}</span>
-              <span className="muted small"><bdi>{brief(splitSender(m.from).name, 160)}</bdi>{m.folder !== folder && <> · {m.folder === 'INBOX' ? 'Inbox' : m.folder}</>} · {formatListDate(m.internal_date)}</span>
+              <span>{brief(m.subject, 200) || '(no subject)'}</span>
+              <span className="muted small"><bdi title={splitSender(m.from).address ?? NO_ADDRESS}>{brief(splitSender(m.from).name, 160)}</bdi>{m.folder !== folder && <> · {m.folder === 'INBOX' ? 'Inbox' : m.folder}</>} · {formatListDate(m.internal_date)}</span>
             </a>
           </li>
         ))}

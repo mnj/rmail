@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import { decodePunycode, mixesScripts, readable, related } from './domains';
-import { isAddress, namesOthers, ownAddresses, senderContact, senderNotes, splitSender, straight } from './sender';
+import { answerTo, isAddress, namesOthers, ownAddresses, senderContact, senderNotes, splitSender, straight } from './sender';
 
 /** Alice, who also has an address at another domain, and two contacts. */
 const known = { own: ['alice@example.com', 'alice@firm.example'], contacts: ['Sam@partner.test', 'list@lists.example'] };
@@ -103,6 +103,9 @@ const cases: Record<'none' | 'blue' | 'red', [what: string, from: string, reply_
     ['blanks in the brackets', 'CEO <ceo@example.com> < eve@evil.test >'],
     ['the domain in quotes', '"ceo@‘example.com’" <x@evil.test>'],
     ['no proper address at all', 'ceo@example.com@'],
+    ['a slash before the domain', '"ceo@/example.com" <x@evil.test>'],
+    ['other signs before it', '"ceo@.,:;/-_!?=~→…example.com" <x@evil.test>'],
+    ['a mark before it', '"ceo@\u0301example.com" <x@evil.test>'],
     ['two at signs', '"ceo@@example.com" <x@evil.test>'],
     ['a space in the domain', '"ceo@example. com" <x@evil.test>'],
     ['quotes around the mailbox', '"\'ceo\'@example.com" <x@evil.test>'],
@@ -188,6 +191,14 @@ describe('notes about the sender', () => {
     expect(senderContact(`${'J'.repeat(5000)} <jo@x.test>`)).toEqual({ name: `${'J'.repeat(160)}…`, email: 'jo@x.test' });
   });
 
+  test('an answer goes to the address that is shown', () => {
+    expect(answerTo({ from: '"Doe, Jo" <jo@x.test>', reply_to: '' })).toEqual(['"Doe, Jo" <jo@x.test>']);
+    expect(answerTo({ from: 'jo@x.test', reply_to: '"Team, A" <a@x.test>, b@x.test' })).toEqual(['"Team, A" <a@x.test>', 'b@x.test']);
+    expect(answerTo({ from: 'Bob <bob@contoso.test>, mallory@evil.test', reply_to: '' })).toEqual(['"Bob <bob@contoso.test>" <mallory@evil.test>']);
+    expect(answerTo({ from: 'Jo <jo@x.test>', reply_to: 'nobody' })).toEqual(['Jo <jo@x.test>']);
+    expect(answerTo({ from: 'Jo <jo@@x.test>', reply_to: '' })).toEqual([]);
+  });
+
   test('a check that fails says so, and only that', () => {
     const broken = { own: [null as unknown as string], contacts: [] };
     expect(senderNotes({ from: 'Jo <jo@x.test>', reply_to: '' }, broken)).toEqual([{ suspicious: false, text: 'The sender of this message could not be checked.' }]);
@@ -261,8 +272,9 @@ describe('any line at all', () => {
   test('another’s mail with an address of the reader’s domain is always red', () => {
     for (let i = 0; i < 6000; i += 1) {
       const domain = pick(domains);
+      const gap = pick(['', '', '/', '.', '-', '/ ', '…', ':/', '\u200b/', '“']);
       const shown = pick([domain, domain.toUpperCase(), [...domain].join('\u200b'), domain.replaceAll('-', '‐'), domain.replaceAll('.', '．'), domain.replaceAll('.', '\\.'), [...domain].join(' '), `help.${domain}`]);
-      const from = `${junk(12)}ceo@${shown}${pick([' ', ',', ';', '"', ')', '>', '!', '\u200b', ' via '])}${junk(12)} <eve@evil.test>`;
+      const from = `${junk(12)}ceo@${gap}${shown}${pick([' ', ',', ';', '"', ')', '>', '!', '\u200b', ' via '])}${junk(12)} <eve@evil.test>`;
       const all = sound(from, { own: [`jo@${domain}`], contacts: [] });
       if (!all.some((note) => note.suspicious)) throw new Error(`not red for ${domain}: ${JSON.stringify(from)}`);
     }

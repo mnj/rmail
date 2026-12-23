@@ -10,6 +10,7 @@ import {
   Api, Attachment, ComposePrefs, Contact, Identity, MessageDetail, SendResult, addressList, addressParts, formatAddress, formatFullDate, formatSize, otherRecipients, splitAddress, trimLines,
 } from './types';
 import { Stored, Upload, filesAfterSave } from './draftfiles';
+import { answerTo } from './mail/sender';
 import { useBack } from './ui';
 
 /** Until the server's own limit is known. */
@@ -67,12 +68,12 @@ async function sourceHtml(api: Api, folder: string, uid: number, remote: boolean
 
 /** Seed for replying to `message`; reply-all adds the other recipients, never yourself. */
 export async function replySeed(api: Api, message: MessageDetail, folder: string, self: string, all: boolean, remote = false): Promise<ComposeSeed> {
-  const sender = message.reply_to || message.from;
-  const others = all ? otherRecipients(message, self) : [];
+  const answers = answerTo(message);
+  const others = all ? otherRecipients(message, self, answers) : [];
   const intro = `On ${formatFullDate(message.internal_date)}, ${message.from} wrote:`;
   const original = message.html_body ? await sourceHtml(api, folder, message.uid, remote) : null;
   return {
-    to: sender,
+    to: answers.join(', '),
     cc: others.join(', '),
     subject: prefixed(message.subject, 'Re'),
     text: `\n\n${intro}\n${message.text_body.split('\n').map((line) => `> ${line}`).join('\n')}\n`,

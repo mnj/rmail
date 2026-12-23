@@ -1789,6 +1789,9 @@ under **Encryption** in webmail. Nothing needs enabling.
   encrypted mail cannot have Bcc recipients (whose keys would show). Decrypted HTML is shown
   under a policy that loads nothing from the network. Lines in the headers inside a signed or
   encrypted message that are no header fields are listed above the message, up to 1000 characters.
+- A signature counts as the sender's (green) only when the address in the key or the certificate is
+  the one shown above the message. A valid signature by anybody else says that the signer is not the
+  sender, and on a message without a valid sender address no signature counts.
 - Limits: S/MIME certificates are not checked against trusted certificate authorities (the reader
   names the issuer); S/MIME uses RSA keys and AES-CBC content encryption (no `authEnveloped-data`);
   encrypted mail cannot be searched on the server; keys are not looked up automatically (no WKD or

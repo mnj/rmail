@@ -6,7 +6,7 @@ import { formatRoute } from '../routes';
 import { Folder, brief, can, hasFlag, methodLabel } from '../types';
 import { Banner, Guard, IconButton, Menu, plainClick, useNarrower } from '../ui';
 import { LabelChips, MoveItems } from './parts';
-import { splitSender } from './sender';
+import { NO_ADDRESS, splitSender } from './sender';
 import { Mail, PAGE, allowed, folderLabel } from './state';
 
 /** What a row does; one object for all rows and for good, so that only rows that change are drawn again. */
@@ -42,7 +42,7 @@ const MessageRow = memo(function MessageRow({ m, query, meaning, folder, outgoin
         {unread && <span className="sr-only">Unread. </span>}
         {outgoing
           ? <span className="from" title={m.to}>To: {recipients(m.to)}</span>
-          : <span className="from" title={brief(from.address, 320)}>{brief(from.name, 160) || '(unknown)'}</span>}
+          : <span className="from" title={from.address ?? NO_ADDRESS}>{brief(from.name, 160) || '(unknown)'}</span>}
         <span className="date">{m.has_attachments && <Paperclip size={13} aria-label="Has attachments" />}{date}</span>
         <span className="subject">{brief(m.subject, 200) || '(no subject)'}</span>
         <span className="snippet">{m.snippet}</span>
