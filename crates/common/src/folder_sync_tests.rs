@@ -1418,8 +1418,7 @@ pub(crate) fn make_version_5(root: &Path) {
          ALTER TABLE folders DROP COLUMN deleted_count;
          ALTER TABLE folders DROP COLUMN deleted_size;
          ALTER TABLE folders DROP COLUMN total_size;
-         UPDATE schema_version SET version = 5;
-         PRAGMA user_version = 0;",
+         UPDATE schema_version SET version = 5;",
     )
     .unwrap();
     // Exactly the schema that version had.

@@ -50,6 +50,11 @@ impl<'a> LargeCache<'a> {
 
 impl Drop for LargeCache<'_> {
     fn drop(&mut self) {
+        // Nothing may use a database that was replaced (see `state_indexes`),
+        // and its connection is not used again.
+        if file_replaced(self.0) {
+            return;
+        }
         // SQLite's defaults. These fail only for a connection that is of no use.
         let _ = self
             .0

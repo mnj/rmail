@@ -161,10 +161,20 @@ pub(crate) fn open_account(
 ) -> Result<SqliteConnection> {
     let root = account_maildir(maildir_root, domain, localpart);
     fs::create_dir_all(&root)?;
-    let conn = crate::sqlite_pool::connection(&root.join(STATE_DB_FILENAME))?;
-    if !is_ready(&conn, &root) {
-        prepare_account(&conn, maildir_root, domain, localpart)?;
-    }
+    let conn = loop {
+        let conn = crate::sqlite_pool::connection(&root.join(STATE_DB_FILENAME))?;
+        if is_ready(&conn, &root) {
+            break conn;
+        }
+        match prepare_account(&conn, maildir_root, domain, localpart) {
+            // By a backup, for example: that one is opened next.
+            Err(error) if error.is::<state_indexes::Replaced>() => {}
+            result => {
+                result?;
+                break conn;
+            }
+        }
+    };
     if !state_indexes::complete(&conn)? {
         #[cfg(not(test))]
         state_indexes::finish_later(maildir_root, domain, localpart);
@@ -199,7 +209,7 @@ fn is_ready(conn: &Connection, root: &Path) -> bool {
 /// Create or upgrade the schema and the standard folders, in one transaction:
 /// a crash leaves the database as it was, and of several processes that get
 /// here at once, one does the work.
-fn prepare_account(
+pub(crate) fn prepare_account(
     conn: &Connection,
     maildir_root: &Path,
     domain: &str,
@@ -224,7 +234,7 @@ fn prepare_account(
         let _cache = LargeCache::new(conn, state_indexes::CACHE_KIB)?;
         for seconds in [1, 2, 4] {
             state_indexes::read_ahead(conn, "messages")?;
-            let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+            let tx = state_indexes::begin(conn)?;
             let limit = Duration::from_secs(seconds);
             if state_indexes::within(conn, limit, || prepare(&tx))?.is_some() {
                 return Ok(tx.commit()?);
@@ -233,7 +243,7 @@ fn prepare_account(
             std::thread::sleep(SLICE_GAP);
         }
     }
-    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let tx = state_indexes::begin(conn)?;
     prepare(&tx)?;
     Ok(tx.commit()?)
 }

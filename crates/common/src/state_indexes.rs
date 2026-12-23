@@ -7,7 +7,10 @@
 //! [`finish_later`] adds them while the account is in use:
 //!
 //! - **No query needs them.** They make lists faster; without one, SQLite
-//!   reads the folder as every version before did.
+//!   reads the folder or the account once, as every version before did. That is
+//!   not a matter of course: with some of the indexes, SQLite may choose one
+//!   that makes it read the folder once per email. A test measures every query
+//!   with each number of them.
 //! - **The table is read before the lock is taken**, a little at a time, so
 //!   that making the index finds it in memory and is short.
 //! - **An index that takes long after all is given up** ([`FIRST_LIMIT`]) and
@@ -19,11 +22,18 @@
 //! What cannot be cut short is the commit, which writes the new index (some 7 MB
 //! for 100,000 messages) and waits until the disk has it.
 //!
-//! The database's `user_version` tells whether all of them are there.
+//! **An account can be replaced meanwhile**, by a backup or a new account with
+//! its address. SQLite finds a journal by the path of its database, so a
+//! connection to the old one could take the new one's for its own, and damage
+//! the old one with it. `replace_dir` prevents that by keeping the old database
+//! locked for longer than any session waits. The work here takes longer, so it
+//! looks before every read and write whether its database is still the one at
+//! the path ([`check_current`]), and stops if not. One that is replaced just
+//! after that is still locked when the read or write begins.
 
 use crate::folder_sync::{SLICE_GAP, hooks};
 use crate::imap_state::state_db_path;
-use crate::sqlite_pool::LargeCache;
+use crate::sqlite_pool::{LargeCache, file_replaced};
 use anyhow::Result;
 use rusqlite::types::Value;
 use rusqlite::{Connection, ErrorCode, Transaction, TransactionBehavior, params};
@@ -33,9 +43,6 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-/// The schema version whose indexes a complete account has, in `user_version`.
-/// Raise it when an index is added to [`steps`].
-const COMPLETE: i64 = 6;
 /// How long making an index may hold the write lock at first and at most,
 /// before its commit. Other writers give up after 5 seconds.
 const FIRST_LIMIT: Duration = Duration::from_secs(1);
@@ -129,6 +136,7 @@ impl Step {
 }
 
 fn exists(conn: &Connection, name: &str) -> Result<bool> {
+    check_current(conn)?;
     Ok(conn
         .prepare_cached("SELECT 1 FROM sqlite_master WHERE name = ?1")?
         .exists([name])?)
@@ -136,14 +144,45 @@ fn exists(conn: &Connection, name: &str) -> Result<bool> {
 
 /// Whether the account has all indexes. Cheap: asked whenever it is opened.
 pub(crate) fn complete(conn: &Connection) -> Result<bool> {
-    let made: i64 = conn
-        .prepare_cached("PRAGMA user_version")?
-        .query_row([], |row| row.get(0))?;
-    Ok(made >= COMPLETE)
+    static ANY_MISSING: LazyLock<String> = LazyLock::new(|| {
+        let names = steps().map(|step| format!("('{}')", step.index)).join(", ");
+        format!(
+            "SELECT 1 FROM (VALUES {names})
+             WHERE column1 NOT IN (SELECT name FROM sqlite_master WHERE type = 'index')"
+        )
+    });
+    Ok(!conn.prepare_cached(&ANY_MISSING)?.exists([])?)
 }
 
-fn set_complete(conn: &Connection) -> Result<()> {
-    Ok(conn.execute_batch(&format!("PRAGMA user_version = {COMPLETE}"))?)
+/// The database was moved or deleted while it was being worked on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Replaced;
+
+impl std::fmt::Display for Replaced {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("the account was replaced or removed")
+    }
+}
+
+impl std::error::Error for Replaced {}
+
+/// Fails with [`Replaced`] when `conn` must not be used any more: to be called
+/// right before anything that takes a lock on the database.
+fn check_current(conn: &Connection) -> Result<()> {
+    match file_replaced(conn) {
+        true => Err(Replaced.into()),
+        false => Ok(()),
+    }
+}
+
+/// Take the write lock, unless the database was replaced.
+pub(crate) fn begin(conn: &Connection) -> Result<Transaction<'_>> {
+    check_current(conn)?;
+    // Waits for less time than a replaced database stays locked.
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    // Whoever replaces it takes this lock first: from here on nobody can.
+    check_current(conn)?;
+    Ok(tx)
 }
 
 /// All indexes for a new account, in the transaction that creates it.
@@ -151,7 +190,7 @@ pub(crate) fn make_all(tx: &Connection) -> Result<()> {
     for step in steps() {
         step.make(tx)?;
     }
-    set_complete(tx)
+    Ok(())
 }
 
 /// The indexes an upgraded account cannot wait for, in the transaction that
@@ -184,10 +223,12 @@ pub(crate) fn read_ahead(conn: &Connection, table: &str) -> Result<()> {
 /// Run a query for the keys after `?1` until there are no more, in portions
 /// that take about [`READING`].
 fn read_slowly(conn: &Connection, keys: &str, mut after: Value) -> Result<()> {
+    check_current(conn)?;
     let mut statement =
         conn.prepare(&format!("SELECT COUNT(*), MAX(key) FROM ({keys} LIMIT ?2)"))?;
     let mut portion = 500_i64;
     loop {
+        check_current(conn)?;
         let started = Instant::now();
         let (read, last): (i64, Value) = statement.query_row(params![after, portion], |row| {
             Ok((row.get(0)?, row.get(1)?))
@@ -262,7 +303,7 @@ fn finish_within(conn: &Connection, first: Duration, last: Duration) -> Result<b
                     Value::Text(String::new()),
                 )?;
             }
-            let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+            let tx = begin(conn)?;
             if within(conn, limit, || step.make(&tx))?.is_some() {
                 tx.commit()?;
                 hooks::at("schema:index");
@@ -276,7 +317,6 @@ fn finish_within(conn: &Connection, first: Duration, last: Duration) -> Result<b
             std::thread::sleep(SLICE_GAP);
         }
     }
-    set_complete(conn)?;
     Ok(true)
 }
 
@@ -334,6 +374,8 @@ fn finish_waiting() {
         let retry = match result {
             Ok(true) => None,
             Ok(false) => Some("they take too long for the moment".to_string()),
+            // What is at the path now is another account.
+            Err(error) if error.is::<Replaced>() => None,
             Err(error) => Some(format!("{error:#}")),
         };
         let mut work = work();
