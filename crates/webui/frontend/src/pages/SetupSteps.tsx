@@ -151,7 +151,7 @@ function CertificateStep({ guide, settings, busy, act, reload, go }: StepProps) 
   if (!view || !settings) return <ErrorBanner error={overview.error} />;
   const stored = valueOf(settings, 'acme.email');
   const address = email ?? (typeof stored === 'string' ? stored : '');
-  const letsEncrypt = Boolean(view.directory?.includes('letsencrypt.org'));
+  const letsEncrypt = ['letsencrypt', 'letsencrypt-staging'].includes(String(valueOf(settings, 'acme.ca')));
   const authority = letsEncrypt ? "Let's Encrypt" : view.directory ?? 'the certificate authority';
   const overHttp = view.challenge === 'http-01';
   const no80 = overHttp && !view.http_listeners.some((it) => it.endsWith(':80'));
