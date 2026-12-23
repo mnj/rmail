@@ -264,34 +264,6 @@ pub(crate) fn query(ctx: &mut Ctx, args: Map<String, Value>) -> MethodResult {
     Ok(vec![("EmailSubmission/query".to_string(), response)])
 }
 
-/// The message without its Bcc fields, which recipients must not see.
-fn without_bcc(data: &[u8]) -> Vec<u8> {
-    let (head_end, separator) = match data.windows(4).position(|w| w == b"\r\n\r\n") {
-        Some(index) => (index + 2, 2),
-        None => match data.windows(2).position(|w| w == b"\n\n") {
-            Some(index) => (index + 1, 1),
-            None => (data.len(), 0),
-        },
-    };
-    let head = &data[..head_end];
-    let mut out = Vec::with_capacity(data.len());
-    let mut skipping = false;
-    for line in head.split_inclusive(|byte| *byte == b'\n') {
-        let continuation = line
-            .first()
-            .is_some_and(|byte| *byte == b' ' || *byte == b'\t');
-        if !continuation {
-            skipping = line.len() >= 4 && line[..4].eq_ignore_ascii_case(b"bcc:");
-        }
-        if !skipping {
-            out.extend_from_slice(line);
-        }
-    }
-    let _ = separator;
-    out.extend_from_slice(&data[head_end..]);
-    out
-}
-
 fn envelope_addresses(value: &Value) -> Option<Vec<String>> {
     value.as_array().map(|items| {
         items
@@ -420,7 +392,7 @@ fn submit(ctx: &mut Ctx, account: &Account, object: &Map<String, Value>) -> Resu
         ));
     }
     let release_at = release_time(object.get("envelope"))?;
-    let message = without_bcc(&data);
+    let message = crate::outgoing::without_bcc(&data);
     let mail_root = ctx.mail_root();
     let user = ctx.user.address.clone();
     let id = new_id("S");
@@ -719,19 +691,4 @@ pub(crate) fn set(ctx: &mut Ctx, args: Map<String, Value>) -> MethodResult {
         responses.push(("Email/set".to_string(), response));
     }
     Ok(responses)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn bcc_is_removed_with_its_continuation_lines() {
-        let message =
-            b"From: a@x.test\r\nBcc: b@x.test,\r\n c@x.test\r\nTo: d@x.test\r\n\r\nBcc: body\r\n";
-        assert_eq!(
-            without_bcc(message),
-            b"From: a@x.test\r\nTo: d@x.test\r\n\r\nBcc: body\r\n"
-        );
-    }
 }

@@ -447,7 +447,7 @@ fn options() -> Response {
     headers.insert(
         header::ALLOW,
         HeaderValue::from_static(
-            "OPTIONS, GET, HEAD, POST, PUT, DELETE, PROPFIND, PROPPATCH, MKCALENDAR, MKCOL, REPORT",
+            "OPTIONS, GET, HEAD, POST, PUT, DELETE, COPY, MOVE, PROPFIND, PROPPATCH, MKCALENDAR, MKCOL, REPORT",
         ),
     );
     response
@@ -536,6 +536,8 @@ fn dispatch(
         "GET" | "HEAD" => Ok(get(target, method == Method::HEAD)),
         "PUT" => put(dav, target, headers, body),
         "DELETE" => delete(dav, target, headers),
+        "COPY" => transfer(dav, target, headers, false),
+        "MOVE" => transfer(dav, target, headers, true),
         "POST" if matches!(target, Target::Collection(_)) => sharing::post(dav, target, body),
         "POST" => schedule::post(dav, target, headers, body),
         _ => Ok(status(StatusCode::METHOD_NOT_ALLOWED)),
@@ -695,23 +697,149 @@ fn put(dav: &Dav, target: Target, headers: &HeaderMap, body: &[u8]) -> anyhow::R
                 response
             })
         }
-        Err(PutError::InvalidData(_)) => Ok(xml_response(
-            StatusCode::FORBIDDEN,
-            xml::error(&format!("<{valid}/>")),
-        )),
-        Err(PutError::UnsupportedComponent) => Ok(xml_response(
-            StatusCode::FORBIDDEN,
-            xml::error("<c:supported-calendar-component/>"),
-        )),
-        Err(PutError::PreconditionFailed) => Ok(status(StatusCode::PRECONDITION_FAILED)),
-        Err(PutError::UidConflict(other)) => Ok(xml_response(
-            StatusCode::FORBIDDEN,
-            xml::error(&format!(
-                "<{prefix}:no-uid-conflict>{}</{prefix}:no-uid-conflict>",
-                xml::href(&object_href(&dav.user, &place, &other))
-            )),
-        )),
+        Err(error) => Ok(refusal(dav, &place, error)),
     }
+}
+
+/// The answer to a write the store refused, with the precondition that
+/// failed (RFC 4791 5.3.2.1, RFC 6352 6.3.2.1).
+fn refusal(dav: &Dav, place: &Place, error: PutError) -> Response {
+    let (prefix, valid) = match place.collection.kind {
+        Kind::Calendar => ("c", "c:valid-calendar-data"),
+        Kind::AddressBook => ("card", "card:valid-address-data"),
+    };
+    let condition = match error {
+        PutError::PreconditionFailed => return status(StatusCode::PRECONDITION_FAILED),
+        PutError::InvalidData(_) => format!("<{valid}/>"),
+        PutError::UnsupportedComponent => "<c:supported-calendar-component/>".to_string(),
+        PutError::UidConflict(other) => format!(
+            "<{prefix}:no-uid-conflict>{}</{prefix}:no-uid-conflict>",
+            xml::href(&object_href(&dav.user, place, &other))
+        ),
+    };
+    xml_response(StatusCode::FORBIDDEN, xml::error(&condition))
+}
+
+/// Where a COPY or MOVE goes (RFC 4918 10.3), or the status refusing it.
+fn destination(headers: &HeaderMap) -> Result<Vec<String>, StatusCode> {
+    let text = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
+    let value = text("destination")
+        .map(str::trim)
+        .ok_or(StatusCode::BAD_REQUEST)?;
+    // An absolute URL has to be on this server. Only the host name counts: a
+    // proxy in front may use another port.
+    if let Some((_, rest)) = value.split_once("://") {
+        let authority = rest.split('/').next().unwrap_or_default();
+        let here = ["host", "x-forwarded-host"]
+            .into_iter()
+            .filter_map(text)
+            .flat_map(|hosts| hosts.split(','))
+            .any(|host| host_name(host.trim()).eq_ignore_ascii_case(host_name(authority)));
+        if !here {
+            return Err(StatusCode::BAD_GATEWAY);
+        }
+    }
+    href_segments(value).ok_or(StatusCode::BAD_REQUEST)
+}
+
+/// The host of an authority, without its port.
+fn host_name(authority: &str) -> &str {
+    match authority.rsplit_once(':') {
+        Some((host, port)) if port.bytes().all(|byte| byte.is_ascii_digit()) => host,
+        _ => authority,
+    }
+}
+
+/// COPY and MOVE (RFC 4918 9.8, 9.9) of calendar objects and vCards between
+/// the collections the user reaches, their own and shared ones.
+fn transfer(
+    dav: &Dav,
+    source: Target,
+    headers: &HeaderMap,
+    remove: bool,
+) -> anyhow::Result<Response> {
+    let (from, name) = match source {
+        Target::Object(place, Some(_), name) => (place, name),
+        Target::Object(_, None, _) | Target::NotFound | Target::NewCollection(..) => {
+            return Ok(status(StatusCode::NOT_FOUND));
+        }
+        // Whole collections are renamed with PROPPATCH.
+        _ => return Ok(status(StatusCode::FORBIDDEN)),
+    };
+    let segments = match destination(headers) {
+        Ok(segments) => segments,
+        Err(code) => return Ok(status(code)),
+    };
+    let (to, existing, to_name) = match dav.resolve(&segments)? {
+        Target::Object(place, existing, name) => (place, existing, name),
+        Target::NotFound => return Ok(status(StatusCode::CONFLICT)),
+        _ => return Ok(status(StatusCode::FORBIDDEN)),
+    };
+    // Only the server puts messages in the inbox, and they are not events
+    // to keep in a calendar (RFC 6638 2.2).
+    if from.collection.inbox || to.collection.inbox {
+        return Ok(status(StatusCode::FORBIDDEN));
+    }
+    if remove && !from.writable() {
+        return Ok(need_privilege(&collection_href(&dav.user, &from), "unbind"));
+    }
+    if !to.writable() {
+        return Ok(match existing {
+            Some(_) => need_privilege(&object_href(&dav.user, &to, &to_name), "write-content"),
+            None => need_privilege(&collection_href(&dav.user, &to), "bind"),
+        });
+    }
+    let (from_owner, to_owner) = (from.owner(dav), to.owner(dav));
+    if from_owner.address == to_owner.address
+        && from.collection.id == to.collection.id
+        && name == to_name
+    {
+        return Ok(status(StatusCode::FORBIDDEN));
+    }
+    let overwrite = headers
+        .get("overwrite")
+        .is_none_or(|value| !value.as_bytes().trim_ascii().eq_ignore_ascii_case(b"F"));
+    let done = schedule::transfer(
+        &dav.app,
+        schedule::Side {
+            owner: from_owner,
+            at: store::At {
+                conn: dav.conn_of(&from),
+                collection: &from.collection,
+                name: &name,
+            },
+        },
+        schedule::Side {
+            owner: to_owner,
+            at: store::At {
+                conn: dav.conn_of(&to),
+                collection: &to.collection,
+                name: &to_name,
+            },
+        },
+        remove,
+        // The conditional headers are about the source (RFC 6638 3.2.10).
+        &|source, replaced| {
+            !preconditions_fail(headers, Some(source)) && (overwrite || replaced.is_none())
+        },
+    )?;
+    Ok(match done {
+        Ok((object, created)) => {
+            let mut response = with_etag(
+                status(if created {
+                    StatusCode::CREATED
+                } else {
+                    StatusCode::NO_CONTENT
+                }),
+                &object.etag,
+            );
+            with_schedule_tag(&mut response, object.schedule_tag.as_deref());
+            response
+        }
+        Err(schedule::TransferError::NotFound) => status(StatusCode::NOT_FOUND),
+        Err(schedule::TransferError::LeavesItsOwner) => status(StatusCode::FORBIDDEN),
+        Err(schedule::TransferError::Refused(error)) => refusal(dav, &to, error),
+    })
 }
 
 fn delete(dav: &Dav, target: Target, headers: &HeaderMap) -> anyhow::Result<Response> {
@@ -844,8 +972,9 @@ fn make_collection(
     let collection = store::create(&dav.conn, kind, &name, None, &components)?;
     if let Some(prop) = prop {
         for element in prop.children().filter(|node| node.is_element()) {
-            if let Some(setting) = props::setting(element) {
-                let value = element.text().map(str::to_string);
+            if let Some(setting) = props::setting(element)
+                && let Some(value) = props::setting_value(element, setting)
+            {
                 store::set_property(&dav.conn, &collection, setting, value.as_deref())?;
             }
         }

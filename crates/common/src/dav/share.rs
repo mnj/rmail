@@ -192,7 +192,9 @@ pub fn set_personal(
         Setting::DisplayName => "displayname",
         Setting::Color => "color",
         Setting::SortOrder => "sort_order",
-        Setting::Description | Setting::Timezone => bail!("not a personal setting"),
+        Setting::Description | Setting::Timezone | Setting::Transparency => {
+            bail!("not a personal setting")
+        }
     };
     Ok(open(db_path)?.execute(
         &format!(

@@ -108,6 +108,14 @@ pub(crate) fn ensure_schema(conn: &Connection) -> Result<()> {
             )?;
         }
     }
+    // Databases from before calendars could be left out of free-busy lack
+    // the choice; every calendar counted then.
+    let has_transp = conn
+        .prepare("SELECT 1 FROM pragma_table_info('dav_collections') WHERE name = 'transp'")?
+        .exists([])?;
+    if !has_transp {
+        conn.execute_batch("ALTER TABLE dav_collections ADD COLUMN transp TEXT")?;
+    }
     Ok(())
 }
 
@@ -131,6 +139,9 @@ pub struct Collection {
     /// Filled by the server (a calendar subscription or the directory), so
     /// neither CalDAV/CardDAV clients nor webmail may change it.
     pub managed: bool,
+    /// The calendar's events do not make its owner busy (RFC 6638 9.1,
+    /// `schedule-calendar-transp`).
+    pub transparent: bool,
 }
 
 impl Collection {
@@ -188,6 +199,7 @@ fn row_to_collection(row: &rusqlite::Row<'_>) -> rusqlite::Result<Collection> {
         min_seq: row.get(10)?,
         inbox: kind == INBOX_KIND,
         managed: row.get::<_, i64>(11)? != 0,
+        transparent: row.get::<_, Option<String>>(12)?.as_deref() == Some(TRANSPARENT),
     })
 }
 
@@ -197,7 +209,11 @@ const INBOX_KIND: &str = "schedule-inbox";
 /// The most scheduling messages kept in the inbox; older ones go first.
 const MAX_INBOX: i64 = 500;
 
-const COLLECTION_COLUMNS: &str = "id, kind, name, displayname, description, color, sort_order, timezone, components, sync_seq, min_seq, managed";
+const COLLECTION_COLUMNS: &str = "id, kind, name, displayname, description, color, sort_order, timezone, components, sync_seq, min_seq, managed, transp";
+
+/// The value of [`Setting::Transparency`] for a calendar that is left out
+/// of free-busy; any other counts.
+pub const TRANSPARENT: &str = "transparent";
 
 /// The account's collections of `kind`, creating a default one the first
 /// time the account has none.
@@ -314,10 +330,18 @@ pub fn inbox_add(conn: &Connection, data: &str) -> Result<String> {
     Ok(name)
 }
 
-/// The calendar object with this UID in any of the account's calendars.
-pub fn find_by_uid(conn: &Connection, uid: &str) -> Result<Option<(Collection, Object)>> {
+/// The account's copies of the event with this UID, the one written last
+/// first. Clients move an event by storing it in the new calendar before
+/// deleting it from the old one, so there can be more than one for a while.
+/// A calendar the server fills from a feed holds no copy of the account's
+/// own.
+pub fn copies(conn: &Connection, uid: &str) -> Result<Vec<(Collection, Object)>> {
+    let mut found = Vec::new();
     for collection in collections(conn, Kind::Calendar)? {
-        let found = conn
+        if collection.managed {
+            continue;
+        }
+        let object = conn
             .query_row(
                 &format!(
                     "SELECT {OBJECT_COLUMNS} FROM dav_objects
@@ -327,11 +351,18 @@ pub fn find_by_uid(conn: &Connection, uid: &str) -> Result<Option<(Collection, O
                 row_to_object,
             )
             .optional()?;
-        if let Some(object) = found {
-            return Ok(Some((collection, object)));
+        if let Some(object) = object {
+            found.push((collection, object));
         }
     }
-    Ok(None)
+    found.sort_by_key(|(_, object)| std::cmp::Reverse(object.modified));
+    Ok(found)
+}
+
+/// The calendar object with this UID in any of the account's calendars; of
+/// several copies, the one written last.
+pub fn find_by_uid(conn: &Connection, uid: &str) -> Result<Option<(Collection, Object)>> {
+    Ok(copies(conn, uid)?.into_iter().next())
 }
 
 /// Where scheduling messages for the account land when it has no copy of
@@ -446,6 +477,8 @@ pub enum Setting {
     Color,
     SortOrder,
     Timezone,
+    /// Whether the calendar counts for free-busy ([`TRANSPARENT`]).
+    Transparency,
 }
 
 pub fn set_property(
@@ -460,6 +493,7 @@ pub fn set_property(
         Setting::Color => "color",
         Setting::SortOrder => "sort_order",
         Setting::Timezone => "timezone",
+        Setting::Transparency => "transp",
     };
     conn.execute(
         &format!("UPDATE dav_collections SET {column} = ?2, sync_seq = sync_seq + 1 WHERE id = ?1"),
@@ -767,12 +801,58 @@ pub fn put_with(
             .and_then(|object| object.schedule_tag.clone()),
         ScheduleTag::New => Some(format!("\"{}\"", random_token())),
     };
-    let seq = bump(&tx, collection)?;
-    let tag = etag(&prepared.data);
+    let modified = write_time(&tx, collection, &parsed.uid)?;
+    let tag = insert_object(
+        &tx,
+        collection,
+        name,
+        &prepared.data,
+        &parsed,
+        modified,
+        schedule_tag.as_deref(),
+    )?;
+    tx.commit()?;
+    Ok(Ok(Stored {
+        etag: tag,
+        schedule_tag,
+        created: current.is_none(),
+        previous: current,
+    }))
+}
+
+/// The time to record for a write now: later than every other copy of the
+/// event in the account's calendars, so [`copies`] can always tell which
+/// was written last.
+fn write_time(conn: &Connection, collection: &Collection, uid: &str) -> Result<i64> {
+    let now = chrono::Utc::now().timestamp();
+    if collection.kind != Kind::Calendar {
+        return Ok(now);
+    }
+    let latest = copies(conn, uid)?
+        .into_iter()
+        .filter(|(other, _)| other.id != collection.id)
+        .map(|(_, object)| object.modified)
+        .max();
+    Ok(latest.map_or(now, |latest| now.max(latest.saturating_add(1))))
+}
+
+/// Write an object's row, new or in place of what the name held; returns
+/// its ETag.
+fn insert_object(
+    tx: &Connection,
+    collection: &Collection,
+    name: &str,
+    data: &str,
+    parsed: &Parsed,
+    modified: i64,
+    schedule_tag: Option<&str>,
+) -> Result<String> {
+    let seq = bump(tx, collection)?;
+    let tag = etag(data);
     tx.execute(
         "INSERT INTO dav_objects(collection_id, name, uid, etag, data, component, start_at, end_at,
              modseq, modified, deleted, schedule_tag, created_seq)
-         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, strftime('%s','now'), 0, ?10, ?9)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?11, 0, ?10, ?9)
          ON CONFLICT(collection_id, name) DO UPDATE SET
              created_seq = CASE WHEN dav_objects.deleted = 1 THEN excluded.created_seq
                  ELSE dav_objects.created_seq END,
@@ -785,21 +865,16 @@ pub fn put_with(
             name,
             parsed.uid,
             tag,
-            prepared.data,
+            data,
             parsed.component,
             parsed.start,
             parsed.end,
             seq,
-            schedule_tag
+            schedule_tag,
+            modified
         ],
     )?;
-    tx.commit()?;
-    Ok(Ok(Stored {
-        etag: tag,
-        schedule_tag,
-        created: current.is_none(),
-        previous: current,
-    }))
+    Ok(tag)
 }
 
 fn bump(conn: &Connection, collection: &Collection) -> Result<i64> {
@@ -828,7 +903,14 @@ pub fn delete(
     if !precondition(Some(&current)) {
         return Ok(Deleted::PreconditionFailed);
     }
-    let seq = bump(&tx, collection)?;
+    bury(&tx, collection, name)?;
+    tx.commit()?;
+    Ok(Deleted::Deleted(Box::new(current)))
+}
+
+/// Turn an object into a tombstone, and forget the oldest ones.
+fn bury(tx: &Connection, collection: &Collection, name: &str) -> Result<()> {
+    let seq = bump(tx, collection)?;
     tx.execute(
         "UPDATE dav_objects SET deleted = 1, data = '', uid = NULL, modseq = ?3,
              modified = strftime('%s','now')
@@ -852,8 +934,126 @@ pub fn delete(
             params![collection.id, forgotten],
         )?;
     }
-    tx.commit()?;
-    Ok(Deleted::Deleted(Box::new(current)))
+    Ok(())
+}
+
+/// Where an object is: the database, the collection in it and the name.
+#[derive(Clone, Copy)]
+pub struct At<'a> {
+    pub conn: &'a Connection,
+    pub collection: &'a Collection,
+    pub name: &'a str,
+}
+
+/// What a COPY or MOVE did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Transferred {
+    /// The object as it is at the destination, and whether nothing was there
+    /// before.
+    Done {
+        object: Box<Object>,
+        created: bool,
+    },
+    NotFound,
+    Refused(PutError),
+}
+
+/// Copy an object to another name or collection, or move it there when
+/// `remove` is set. `precondition` sees the source and what the destination
+/// holds. Both changes are one transaction, and so is every check.
+///
+/// A share puts the two collections in different databases, which cannot
+/// commit as one: the destination commits first, so a crash in between
+/// leaves the object in both places and never in neither.
+pub fn transfer(
+    from: At<'_>,
+    to: At<'_>,
+    remove: bool,
+    precondition: &mut dyn FnMut(&Object, Option<&Object>) -> Result<bool>,
+) -> Result<Transferred> {
+    if !valid_name(to.name) {
+        return Ok(Transferred::Refused(PutError::InvalidData(
+            "invalid resource name".to_string(),
+        )));
+    }
+    let one_database = std::ptr::eq(from.conn, to.conn) || from.conn.path() == to.conn.path();
+    // Two moves in opposite directions take the locks in the same order.
+    let (source_tx, target_tx);
+    if one_database {
+        source_tx = write_transaction(from.conn)?;
+        target_tx = None;
+    } else if from.conn.path() < to.conn.path() {
+        source_tx = write_transaction(from.conn)?;
+        target_tx = Some(write_transaction(to.conn)?);
+    } else {
+        target_tx = Some(write_transaction(to.conn)?);
+        source_tx = write_transaction(from.conn)?;
+    }
+    let target: &Connection = target_tx.as_deref().unwrap_or(&source_tx);
+    let same_collection = one_database && from.collection.id == to.collection.id;
+
+    let Some(source) = object(&source_tx, from.collection, from.name)? else {
+        return Ok(Transferred::NotFound);
+    };
+    let replaced = object(target, to.collection, to.name)?;
+    if !precondition(&source, replaced.as_ref())? {
+        return Ok(Transferred::Refused(PutError::PreconditionFailed));
+    }
+    let parsed = match validate(to.collection, &source.data) {
+        Ok(parsed) => parsed,
+        Err(error) => return Ok(Transferred::Refused(error)),
+    };
+    // RFC 4791 5.3.2.1: neither a UID used elsewhere in the collection, nor
+    // the replacement of an object with another UID.
+    if let Some(replaced) = &replaced
+        && replaced.uid.as_deref() != Some(parsed.uid.as_str())
+    {
+        return Ok(Transferred::Refused(PutError::UidConflict(
+            to.name.to_string(),
+        )));
+    }
+    let conflict: Option<String> = target
+        .query_row(
+            "SELECT name FROM dav_objects
+             WHERE collection_id = ?1 AND uid = ?2 AND name != ?3 AND deleted = 0
+                 AND (?4 IS NULL OR name != ?4)",
+            params![
+                to.collection.id,
+                parsed.uid,
+                to.name,
+                (remove && same_collection).then_some(from.name)
+            ],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(other) = conflict {
+        return Ok(Transferred::Refused(PutError::UidConflict(other)));
+    }
+    if remove {
+        bury(&source_tx, from.collection, from.name)?;
+    }
+    // The time of the last write stays: a move is not a change of the event,
+    // and must not make an older copy pass for the newest one.
+    insert_object(
+        target,
+        to.collection,
+        to.name,
+        &source.data,
+        &parsed,
+        source.modified,
+        source.schedule_tag.as_deref(),
+    )?;
+    let Some(stored) = object(target, to.collection, to.name)? else {
+        bail!("the object is not where it was moved");
+    };
+    if let Some(tx) = target_tx {
+        tx.commit()?;
+    }
+    source_tx.commit()?;
+    Ok(Transferred::Done {
+        object: Box::new(stored),
+        created: replaced.is_none(),
+    })
 }
 
 /// A change for `sync-collection`.
@@ -1012,6 +1212,28 @@ mod tests {
     }
 
     #[test]
+    fn older_databases_count_every_calendar_as_busy() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE dav_collections(id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL,
+                 name TEXT NOT NULL, displayname TEXT, description TEXT, color TEXT,
+                 sort_order TEXT, timezone TEXT, components TEXT,
+                 sync_seq INTEGER NOT NULL DEFAULT 1, min_seq INTEGER NOT NULL DEFAULT 0,
+                 managed INTEGER NOT NULL DEFAULT 0, UNIQUE(kind, name));
+             INSERT INTO dav_collections(kind, name) VALUES('calendar', 'default');",
+        )
+        .unwrap();
+        ensure_schema(&conn).unwrap();
+        ensure_schema(&conn).unwrap();
+        let read = || collections(&conn, Kind::Calendar).unwrap().remove(0);
+        assert!(!read().transparent);
+        set_property(&conn, &read(), Setting::Transparency, Some(TRANSPARENT)).unwrap();
+        assert!(read().transparent);
+        set_property(&conn, &read(), Setting::Transparency, None).unwrap();
+        assert!(!read().transparent);
+    }
+
+    #[test]
     fn schedule_tags_and_the_inbox() {
         let (_dir, conn) = conn();
         let calendar = collections(&conn, Kind::Calendar).unwrap().remove(0);
@@ -1058,6 +1280,66 @@ mod tests {
         delete_collection(&conn, &calendar).unwrap();
         let recreated = default_calendar(&conn).unwrap();
         assert!(!recreated.inbox && recreated.id != calendar.id);
+    }
+
+    #[test]
+    fn copies_list_the_last_written_first_and_moves_keep_that_order() {
+        let (_dir, conn) = conn();
+        let first = collections(&conn, Kind::Calendar).unwrap().remove(0);
+        let second = create(&conn, Kind::Calendar, "work", None, &["VEVENT"]).unwrap();
+        let third = create(&conn, Kind::Calendar, "third", None, &["VEVENT"]).unwrap();
+        let feed = create_managed(&conn, Kind::Calendar, "feed", None, &["VEVENT"]).unwrap();
+        let tasks = create(&conn, Kind::Calendar, "tasks", None, &["VTODO"]).unwrap();
+        let write = |calendar: &Collection, summary: &str| {
+            put(&conn, calendar, "a.ics", &event("a", summary), &|_| true)
+                .unwrap()
+                .unwrap();
+        };
+        let order = || {
+            copies(&conn, "a")
+                .unwrap()
+                .into_iter()
+                .map(|(collection, _)| collection.name)
+                .collect::<Vec<_>>()
+        };
+        // All within one second.
+        write(&first, "One");
+        write(&second, "Two");
+        write(&feed, "Published");
+        assert_eq!(order(), ["work", "default"]);
+        write(&first, "Three");
+        assert_eq!(order(), ["default", "work"]);
+
+        let at = |collection, name| At {
+            conn: &conn,
+            collection,
+            name,
+        };
+        let go = |from, to| transfer(from, to, true, &mut |_, _| Ok(true)).unwrap();
+        // Moving the older copy does not make it the newest.
+        let Transferred::Done { object, created } = go(at(&second, "a.ics"), at(&third, "b.ics"))
+        else {
+            panic!("not moved");
+        };
+        assert!(created && object.name == "b.ics" && object.data.contains("SUMMARY:Two"));
+        assert_eq!(order(), ["default", "third"]);
+        assert_eq!(
+            go(at(&second, "a.ics"), at(&third, "c.ics")),
+            Transferred::NotFound
+        );
+        assert_eq!(
+            go(at(&first, "a.ics"), at(&tasks, "a.ics")),
+            Transferred::Refused(PutError::UnsupportedComponent)
+        );
+        assert_eq!(
+            go(at(&first, "a.ics"), at(&third, "a.ics")),
+            Transferred::Refused(PutError::UidConflict("b.ics".to_string()))
+        );
+        assert!(matches!(
+            go(at(&first, "a.ics"), at(&second, "a/b.ics")),
+            Transferred::Refused(PutError::InvalidData(_))
+        ));
+        assert_eq!(order(), ["default", "third"]);
     }
 
     #[test]

@@ -7,9 +7,7 @@
 //! - An item's ServerId is its resource name, or a digest of it when the
 //!   name is too long or unusual for ActiveSync's 64 characters.
 //! - Changes are found by ETag against what the device was sent.
-//! - Event times go out in UTC with a UTC time zone; recurrences that
-//!   webmail can edit (daily, weekly, monthly, yearly) both ways, others
-//!   shown as near as ActiveSync allows and kept unless changed.
+//! - What an event says is in `calendar`.
 
 use std::collections::BTreeMap;
 
@@ -19,12 +17,14 @@ use rmail_common::dav::{itip, recur, text};
 use rusqlite::Connection;
 use sha2::{Digest, Sha256};
 
+use super::calendar;
 use super::commands::Account;
 use super::state::{self, Items};
 use super::wbxml::Element;
+use super::zone;
 use crate::api::Session;
 use crate::api::contacts::{self, Entry, Fields, PostalAddress};
-use crate::api::events::{self, EventFields};
+use crate::api::events;
 use crate::api::tasks;
 
 pub(super) const CONTACTS_PREFIX: &str = "ab";
@@ -454,36 +454,8 @@ fn contact_fields(data: &Element, previous: Option<&Fields>) -> Fields {
 // ---------------------------------------------------------------------------
 // Calendar
 
-/// A TIME_ZONE_INFORMATION blob for UTC (MS-ASDTYPE 2.6.4): times are
-/// sent in UTC.
-fn utc_zone() -> String {
-    base64::engine::general_purpose::STANDARD.encode([0u8; 172])
-}
-
-/// The UTC offsets (seconds, local = UTC + offset) of a device's
-/// TIME_ZONE_INFORMATION blob: standard time, then daylight time.
-fn zone_offsets(zone: &str) -> Vec<i64> {
-    let Ok(blob) = base64::engine::general_purpose::STANDARD.decode(zone.trim()) else {
-        return Vec::new();
-    };
-    if blob.len() < 172 {
-        return Vec::new();
-    }
-    let at = |i: usize| {
-        i64::from(i32::from_le_bytes([
-            blob[i],
-            blob[i + 1],
-            blob[i + 2],
-            blob[i + 3],
-        ]))
-    };
-    // Bias, then StandardName (64), StandardDate (16), StandardBias,
-    // DaylightName (64), DaylightDate (16), DaylightBias; UTC = local + bias.
-    let bias = at(0);
-    vec![-(bias + at(84)) * 60, -(bias + at(168)) * 60]
-}
-
-fn compact(seconds: i64) -> String {
+/// A date-time as calendar items write it.
+pub(super) fn compact(seconds: i64) -> String {
     chrono::DateTime::from_timestamp(seconds, 0)
         .unwrap_or_default()
         .format("%Y%m%dT%H%M%SZ")
@@ -497,268 +469,12 @@ pub(super) fn email_time(seconds: i64) -> String {
         .to_string()
 }
 
-fn parse_time(text: &str) -> Option<i64> {
+pub(super) fn parse_time(text: &str) -> Option<i64> {
     let text = text.trim();
     chrono::NaiveDateTime::parse_from_str(text, "%Y%m%dT%H%M%SZ")
         .or_else(|_| chrono::NaiveDateTime::parse_from_str(text, "%Y-%m-%dT%H:%M:%S%.fZ"))
         .ok()
         .map(|t| t.and_utc().timestamp())
-}
-
-fn attendee_status(status: &str) -> &'static str {
-    match status {
-        "accepted" => "3",
-        "tentative" => "2",
-        "declined" => "4",
-        "needs-action" => "5",
-        _ => "0",
-    }
-}
-
-/// The ActiveSync recurrence of an event's rule, as near as it goes.
-fn recurrence(event: &text::Component, start: i64) -> Option<Element> {
-    let rule = event.property("RRULE")?;
-    let mut parts: BTreeMap<String, String> = BTreeMap::new();
-    for part in rule.value.split(';') {
-        if let Some((key, value)) = part.split_once('=') {
-            parts.insert(
-                key.trim().to_ascii_uppercase(),
-                value.trim().to_ascii_uppercase(),
-            );
-        }
-    }
-    let start = chrono::DateTime::from_timestamp(start, 0)?;
-    use chrono::Datelike;
-    let kind = match parts.get("FREQ")?.as_str() {
-        "DAILY" => "0",
-        "WEEKLY" => "1",
-        "MONTHLY" => "2",
-        "YEARLY" => "5",
-        _ => return None,
-    };
-    let mut out = Element::new("Calendar:Recurrence").with(Element::text("Calendar:Type", kind));
-    if let Some(interval) = parts.get("INTERVAL") {
-        out.push(Element::text("Calendar:Interval", interval.clone()));
-    } else {
-        out.push(Element::text("Calendar:Interval", "1"));
-    }
-    if let Some(count) = parts.get("COUNT") {
-        out.push(Element::text("Calendar:Occurrences", count.clone()));
-    } else if let Some(until) = parts.get("UNTIL") {
-        let until = if until.len() == 8 {
-            format!("{until}T000000Z")
-        } else {
-            until.clone()
-        };
-        out.push(Element::text("Calendar:Until", until));
-    }
-    let day_bit = |day: &str| match day {
-        "SU" => 1,
-        "MO" => 2,
-        "TU" => 4,
-        "WE" => 8,
-        "TH" => 16,
-        "FR" => 32,
-        "SA" => 64,
-        _ => 0,
-    };
-    match kind {
-        "1" => {
-            let mask = match parts.get("BYDAY") {
-                Some(days) => days
-                    .split(',')
-                    .map(|d| {
-                        day_bit(d.trim_start_matches(|c: char| c == '-' || c.is_ascii_digit()))
-                    })
-                    .sum(),
-                None => 1 << start.weekday().num_days_from_sunday(),
-            };
-            out.push(Element::text("Calendar:DayOfWeek", mask.to_string()));
-        }
-        "2" => out.push(Element::text(
-            "Calendar:DayOfMonth",
-            start.day().to_string(),
-        )),
-        "5" => {
-            out.push(Element::text(
-                "Calendar:DayOfMonth",
-                start.day().to_string(),
-            ));
-            out.push(Element::text(
-                "Calendar:MonthOfYear",
-                start.month().to_string(),
-            ));
-        }
-        _ => {}
-    }
-    Some(out)
-}
-
-fn event_data(tag: &str, object: &Object, me: &[String]) -> anyhow::Result<Element> {
-    let calendar = text::parse(&object.data).map_err(|e| anyhow::anyhow!("{e:?}"))?;
-    let master = events::master(&calendar).ok_or_else(|| anyhow::anyhow!("no event"))?;
-    let organizer = itip::organizer(&calendar);
-    let fields = events::fields_of(&calendar, organizer.as_deref())
-        .ok_or_else(|| anyhow::anyhow!("no event"))?;
-    let attendees = events::attendees_of(master);
-    let mine = |address: &str| me.iter().any(|m| m.eq_ignore_ascii_case(address));
-    let mut data = Element::new(tag)
-        .with(Element::text("Calendar:TimeZone", utc_zone()))
-        .with(Element::text(
-            "Calendar:AllDayEvent",
-            if fields.all_day { "1" } else { "0" },
-        ))
-        .with(Element::text("Calendar:DtStamp", compact(object.modified)))
-        .with(Element::text("Calendar:StartTime", compact(fields.start)))
-        .with(Element::text("Calendar:EndTime", compact(fields.end)))
-        .with(Element::text("Calendar:Subject", fields.summary.clone()))
-        .with(Element::text(
-            "Calendar:UID",
-            object.uid.clone().unwrap_or_default(),
-        ));
-    if !fields.location.is_empty() {
-        data.push(Element::text("Calendar:Location", fields.location.clone()));
-    }
-    if !fields.description.is_empty() {
-        data.push(
-            Element::new("AirSyncBase:Body")
-                .with(Element::text("AirSyncBase:Type", "1"))
-                .with(Element::text(
-                    "AirSyncBase:EstimatedDataSize",
-                    fields.description.len().to_string(),
-                ))
-                .with(Element::text(
-                    "AirSyncBase:Data",
-                    fields.description.replace('\n', "\r\n"),
-                )),
-        );
-    }
-    data.push(Element::text("Calendar:Sensitivity", "0"));
-    data.push(Element::text("Calendar:BusyStatus", "2"));
-    if attendees.is_empty() {
-        data.push(Element::text("Calendar:MeetingStatus", "0"));
-    } else {
-        let organizing = organizer.as_deref().is_none_or(mine);
-        data.push(Element::text(
-            "Calendar:MeetingStatus",
-            if organizing { "1" } else { "3" },
-        ));
-        if let Some(organizer) = &organizer {
-            data.push(Element::text("Calendar:OrganizerEmail", organizer.clone()));
-            data.push(Element::text("Calendar:OrganizerName", organizer.clone()));
-        }
-        let mut list = Element::new("Calendar:Attendees");
-        for attendee in &attendees {
-            let element = Element::new("Calendar:Attendee")
-                .with(Element::text("Calendar:Email", attendee.address.clone()))
-                .with(Element::text(
-                    "Calendar:Name",
-                    if attendee.name.is_empty() {
-                        attendee.address.clone()
-                    } else {
-                        attendee.name.clone()
-                    },
-                ))
-                .with(Element::text(
-                    "Calendar:AttendeeStatus",
-                    attendee_status(&attendee.status),
-                ))
-                .with(Element::text("Calendar:AttendeeType", "1"));
-            list.push(element);
-        }
-        data.push(list);
-        if !organizing && let Some(own) = attendees.iter().find(|a| mine(&a.address)) {
-            data.push(Element::text(
-                "Calendar:ResponseType",
-                attendee_status(&own.status),
-            ));
-        }
-        data.push(Element::text("Calendar:ResponseRequested", "1"));
-    }
-    if let Some(rule) = recurrence(master, fields.start) {
-        data.push(rule);
-    }
-    Ok(data)
-}
-
-/// The event fields a device's event sets.
-fn event_fields(data: &Element, previous: Option<&EventFields>) -> Option<EventFields> {
-    let start = parse_time(&data.value("Calendar:StartTime")?)?;
-    let end = data
-        .value("Calendar:EndTime")
-        .and_then(|e| parse_time(&e))
-        .unwrap_or(start + 3600);
-    let all_day = data.value("Calendar:AllDayEvent").as_deref() == Some("1");
-    let repeat = match data.child("Calendar:Recurrence") {
-        None => "none".to_string(),
-        // A rule webmail cannot write stays as it was.
-        Some(_) if previous.is_some_and(|p| p.repeat == "custom") => "custom".to_string(),
-        Some(rule) => {
-            let single_day = rule
-                .value("Calendar:DayOfWeek")
-                .and_then(|d| d.parse::<u32>().ok())
-                .is_none_or(|d| d.count_ones() <= 1);
-            let simple = rule.value("Calendar:Interval").is_none_or(|i| i == "1")
-                && rule.child("Calendar:Until").is_none()
-                && rule.child("Calendar:Occurrences").is_none()
-                && single_day;
-            match rule.value("Calendar:Type").as_deref() {
-                Some("0") if simple => "daily".to_string(),
-                Some("1") if simple => "weekly".to_string(),
-                Some("2") if simple => "monthly".to_string(),
-                Some("5") if simple => "yearly".to_string(),
-                _ => return None,
-            }
-        }
-    };
-    // Phones often leave attendees out of a change; they stay as they were.
-    let attendees = match data.child("Calendar:Attendees") {
-        Some(list) => list
-            .children_named("Calendar:Attendee")
-            .filter_map(|a| a.value("Calendar:Email"))
-            .filter(|e| e.contains('@'))
-            .collect(),
-        None => previous.map(|p| p.attendees.clone()).unwrap_or_default(),
-    };
-    // All-day times are the device's local midnights in UTC: the date is
-    // taken in its zone (standard or daylight time, whichever makes a
-    // midnight), else from the nearest UTC midnight.
-    let offsets = data
-        .value("Calendar:TimeZone")
-        .map(|zone| zone_offsets(&zone))
-        .unwrap_or_default();
-    let midnight = |t: i64| {
-        offsets
-            .iter()
-            .map(|offset| t + offset)
-            .find(|local| local.rem_euclid(86_400) == 0)
-            .unwrap_or_else(|| (t + 43_200).div_euclid(86_400) * 86_400)
-    };
-    Some(EventFields {
-        summary: data
-            .value("Calendar:Subject")
-            .unwrap_or_default()
-            .replace(['\r', '\n'], " "),
-        location: data
-            .value("Calendar:Location")
-            .unwrap_or_default()
-            .replace(['\r', '\n'], " "),
-        description: data
-            .child("AirSyncBase:Body")
-            .and_then(|b| b.value("AirSyncBase:Data"))
-            .unwrap_or_default()
-            .replace("\r\n", "\n"),
-        start: if all_day { midnight(start) } else { start },
-        end: if all_day {
-            midnight(end).max(midnight(start) + 86_400)
-        } else {
-            end
-        },
-        all_day,
-        timezone: previous.map(|p| p.timezone.clone()).unwrap_or_default(),
-        repeat,
-        attendees,
-    })
 }
 
 // ---------------------------------------------------------------------------
@@ -902,7 +618,7 @@ fn store_task(
 // ---------------------------------------------------------------------------
 // Sync
 
-fn session(account: &Account) -> Session {
+pub(super) fn session(account: &Account) -> Session {
     Session {
         address: account.user.address.clone(),
         domain: account.user.domain.clone(),
@@ -910,15 +626,17 @@ fn session(account: &Account) -> Session {
     }
 }
 
-fn item_data(class: Class, object: &Object, me: &[String]) -> anyhow::Result<Element> {
+fn item_data(class: Class, object: &Object, me: &[String], version: u8) -> anyhow::Result<Element> {
     match class {
         Class::Contacts => contact_data("AirSync:ApplicationData", object),
-        Class::Events => event_data("AirSync:ApplicationData", object, me),
+        Class::Events => calendar::event_data("AirSync:ApplicationData", object, me, version),
         Class::Tasks => task_data("AirSync:ApplicationData", object),
     }
 }
 
-/// Apply a device's Add or Change; returns the stored resource name.
+/// Apply a device's Add or Change; returns the stored resource name, and
+/// whether the device has to be sent the stored version, which is not all
+/// it asked for.
 fn store_item(
     account: &Account,
     conn: &Connection,
@@ -927,12 +645,13 @@ fn store_item(
     existing: Option<&Object>,
     new_uid: &str,
     data: &Element,
-) -> anyhow::Result<Option<String>> {
+) -> anyhow::Result<Option<(String, bool)>> {
     if collection.managed {
         return Ok(None);
     }
     if class == Class::Tasks {
-        return store_task(account, conn, collection, existing, new_uid, data);
+        let stored = store_task(account, conn, collection, existing, new_uid, data)?;
+        return Ok(stored.map(|name| (name, false)));
     }
     if class == Class::Contacts {
         let previous = existing
@@ -952,7 +671,7 @@ fn store_item(
                 let name = format!("{new_uid}.vcf");
                 // A repeated Add (a retried Sync) finds what it stored.
                 if store::object(conn, collection, &name)?.is_some() {
-                    return Ok(Some(name));
+                    return Ok(Some((name, false)));
                 }
                 (name, new_uid.to_string(), None)
             }
@@ -969,46 +688,29 @@ fn store_item(
                 _ => false,
             },
         )?;
-        return Ok(stored.ok().map(|_| name));
-    }
-    let previous = existing
-        .and_then(|o| text::parse(&o.data).ok())
-        .and_then(|c| events::fields_of(&c, Some(&account.user.address)));
-    let Some(fields) = event_fields(data, previous.as_ref()) else {
-        return Ok(None);
-    };
-    if events::check(&fields).is_err() {
-        return Ok(None);
+        // When a contact had more than the device was sent, the merged
+        // version goes back to it.
+        return Ok(stored
+            .ok()
+            .map(|_| (name, existing.is_some_and(has_unsent))));
     }
     let uid = match existing {
         Some(_) => None,
         None => {
             let uid = data
                 .value("Calendar:UID")
-                .filter(|u| !u.trim().is_empty())
+                .filter(|u| !u.trim().is_empty() && u.len() <= 300 && !u.contains(char::is_control))
                 .unwrap_or_else(|| new_uid.to_string());
             // A repeated Add (a retried Sync) finds what it stored.
             if let Some((found, object)) = store::find_by_uid(conn, &uid)?
                 && found.id == collection.id
             {
-                return Ok(Some(object.name));
+                return Ok(Some((object.name, false)));
             }
             Some(uid)
         }
     };
-    let saved = events::save(
-        &account.state,
-        &session(account),
-        &format!("own:{}", collection.name),
-        existing.map(|o| o.name.as_str()),
-        events::Change {
-            fields,
-            etag: existing.map(|o| o.etag.clone()),
-            schedule: true,
-            uid,
-        },
-    )?;
-    Ok(saved.ok())
+    calendar::store_event(account, conn, collection, existing, uid, data)
 }
 
 pub(super) fn sync_collection(
@@ -1078,9 +780,9 @@ pub(super) fn sync_collection(
                     };
                     let mut answer =
                         Element::new("AirSync:Add").with(Element::text("AirSync:ClientId", client));
-                    match stored
-                        .and_then(|name| store::object(&conn, &collection, &name).ok().flatten())
-                    {
+                    match stored.and_then(|(name, _)| {
+                        store::object(&conn, &collection, &name).ok().flatten()
+                    }) {
                         Some(object) => {
                             let item = item_id(&object.name);
                             base.insert(item.clone(), object.etag.clone());
@@ -1096,20 +798,17 @@ pub(super) fn sync_collection(
                 "Change" if key != known.0 => {}
                 "Change" => {
                     let existing = find(&conn, &collection, class, &server_id)?;
-                    // When a contact had more than the device was sent, the
-                    // merged version goes back to it.
-                    let echo =
-                        class == Class::Contacts && existing.as_ref().is_some_and(has_unsent);
                     let stored = match (&existing, command.child("AirSync:ApplicationData")) {
                         (Some(object), Some(data)) => {
                             store_item(account, &conn, &collection, class, Some(object), "", data)?
                         }
                         _ => None,
                     };
-                    match stored
-                        .and_then(|name| store::object(&conn, &collection, &name).ok().flatten())
-                    {
-                        Some(object) => {
+                    match stored.and_then(|(name, echo)| {
+                        let object = store::object(&conn, &collection, &name).ok().flatten()?;
+                        Some((object, echo))
+                    }) {
+                        Some((object, echo)) => {
                             if !echo {
                                 base.insert(server_id, object.etag.clone());
                             }
@@ -1146,7 +845,7 @@ pub(super) fn sync_collection(
                         Element::new("AirSync:Fetch")
                             .with(Element::text("AirSync:ServerId", server_id))
                             .with(status("1"))
-                            .with(item_data(class, &object, &me)?),
+                            .with(item_data(class, &object, &me, account.version)?),
                     ),
                     None => responses.push(
                         Element::new("AirSync:Fetch")
@@ -1202,7 +901,7 @@ pub(super) fn sync_collection(
                 more = true;
                 break;
             }
-            let Ok(data) = item_data(class, object, &me) else {
+            let Ok(data) = item_data(class, object, &me, account.version) else {
                 continue;
             };
             commands.push(
@@ -1286,9 +985,10 @@ pub(super) fn meeting(raw: &[u8]) -> Option<(&'static str, Option<Element>)> {
     else {
         return None;
     };
-    let (method, calendar) = rmail_common::dav::imip::scheduling_object(&data)
+    let (method, mut calendar) = rmail_common::dav::imip::scheduling_object(&data)
         .ok()?
         .ok()?;
+    zone::name_zones(&mut calendar);
     let class = match method {
         itip::Method::Request => "IPM.Schedule.Meeting.Request",
         itip::Method::Cancel => "IPM.Schedule.Meeting.Canceled",
@@ -1343,7 +1043,14 @@ pub(super) fn meeting(raw: &[u8]) -> Option<(&'static str, Option<Element>)> {
     ));
     request.push(Element::text("Email:Sensitivity", "0"));
     request.push(Element::text("Email:BusyStatus", "2"));
-    request.push(Element::text("Email:TimeZone", utc_zone()));
+    request.push(Element::text(
+        "Email:TimeZone",
+        calendar::time_zone(
+            calendar::event_zone(&calendar),
+            fields.start,
+            fields.all_day,
+        ),
+    ));
     request.push(Element::text("Email:GlobalObjId", global_object_id(&uid)));
     Some((class, Some(request)))
 }
@@ -1363,10 +1070,16 @@ pub(super) fn meeting_response(
         })
         .unwrap_or_default()
     {
-        let request_id = item.value("MeetingResponse:RequestId").unwrap_or_default();
-        let collection = item
+        let mut request_id = item.value("MeetingResponse:RequestId").unwrap_or_default();
+        let mut collection = item
             .value("MeetingResponse:CollectionId")
             .unwrap_or_default();
+        // An invitation found with Search is named by one id.
+        if let Some(long) = item.value("Search:LongId")
+            && let Some((folder, _)) = super::commands::parse_server_id(&long)
+        {
+            (request_id, collection) = (long, folder);
+        }
         let action = match item.value("MeetingResponse:UserResponse").as_deref() {
             Some("1") => "accepted",
             Some("2") => "tentative",

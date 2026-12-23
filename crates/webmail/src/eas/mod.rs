@@ -3,20 +3,26 @@
 //! Mail, Android, Outlook) can sync without IMAP, when the admin turns it
 //! on (`activesync.enabled`).
 //!
-//! - Mail only for now: folder list, mail sync with read and flag state,
-//!   deletes and moves, whole messages and attachments on request, sending
-//!   (and replies and forwards), push (Ping), estimates and settings.
+//! - Mail: folder list, sync with read and flag state, deletes and moves,
+//!   whole messages and attachments on request, sending (and replies and
+//!   forwards), push (Ping), estimates and settings.
+//! - Contacts, calendars (`calendar`), tasks and notes, both ways.
 //! - Devices sign in as for JMAP and CalDAV (an app password with 2FA).
 //! - Provisioning answers with a policy that asks for nothing, and is not
 //!   enforced: rMail does not manage devices.
 //! - What each device was sent is kept per account (`state`), so changes
 //!   since its sync key can be worked out.
 
+mod calendar;
 mod commands;
 mod notes;
+mod oof;
 mod pim;
+mod search;
+mod smart;
 mod state;
 pub(crate) mod wbxml;
+pub(crate) mod zone;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -31,6 +37,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::any;
 use base64::Engine;
 use rmail_common::http::Peer;
+use rmail_common::two_factor;
 
 use crate::api::AppState;
 use crate::jmap::{self, User};
@@ -43,7 +50,8 @@ const MAX_HEARTBEAT: u64 = 30 * 60;
 /// limited like any other message): lists of items, contacts with a picture.
 const MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
 const VERSIONS: &str = "14.0,14.1";
-const COMMANDS: &str = "Sync,SendMail,SmartForward,SmartReply,GetAttachment,GetHierarchy,CreateCollection,DeleteCollection,MoveCollection,FolderSync,FolderCreate,FolderDelete,FolderUpdate,MoveItems,GetItemEstimate,MeetingResponse,Search,Settings,Ping,ItemOperations,Provision,ResolveRecipients,ValidateCert";
+/// What `commands::run` answers; a device may use anything named here.
+const COMMANDS: &str = "Sync,SendMail,SmartForward,SmartReply,FolderSync,FolderCreate,FolderDelete,FolderUpdate,MoveItems,GetItemEstimate,MeetingResponse,Search,Settings,Ping,ItemOperations,Provision";
 
 pub(crate) fn routes(state: Arc<AppState>) -> Router {
     Router::new()
@@ -79,6 +87,8 @@ pub(crate) struct Params {
     pub command: String,
     pub device: String,
     pub device_type: String,
+    /// The protocol version, 141 for 14.1.
+    pub version: u8,
     pub extra: Vec<(String, String)>,
 }
 
@@ -116,6 +126,7 @@ fn decode_query(text: &str, plus_is_space: bool) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// The commands by their number in the base64 form, also those not served.
 const BASE64_COMMANDS: &[&str] = &[
     "Sync",
     "SendMail",
@@ -191,6 +202,7 @@ pub(crate) fn params(query: &str) -> Option<Params> {
             command: BASE64_COMMANDS.get(command as usize)?.to_string(),
             device: String::from_utf8_lossy(&device).into_owned(),
             device_type: String::from_utf8_lossy(&device_type).into_owned(),
+            version: *bytes.first()?,
             extra,
         });
     }
@@ -212,6 +224,7 @@ pub(crate) fn params(query: &str) -> Option<Params> {
         command: command?,
         device: device?,
         device_type,
+        version: 140,
         extra,
     })
 }
@@ -253,11 +266,27 @@ async fn handle(
         Ok(user) => user,
         Err(response) => return *response,
     };
-    let Some(params) = params(uri.query().unwrap_or_default()) else {
+    // Before the request is read, which can take long.
+    let (db_path, address) = (state.db_path.clone(), user.address.clone());
+    let access =
+        tokio::task::spawn_blocking(move || two_factor::access_stamp(&db_path, &address)).await;
+    let access = match access {
+        Ok(Ok(Some(access))) => access,
+        Ok(Ok(None)) => return jmap::unauthorized(),
+        Ok(Err(error)) => return jmap::internal_response(format!("{error:#}")),
+        Err(error) => return jmap::internal_response(error),
+    };
+    let Some(mut params) = params(uri.query().unwrap_or_default()) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
     if !valid_device(&params.device) {
         return StatusCode::BAD_REQUEST.into_response();
+    }
+    if headers
+        .get("ms-asprotocolversion")
+        .is_some_and(|version| version.as_bytes() == b"14.1")
+    {
+        params.version = 141;
     }
     let limit = match params.command.as_str() {
         "SendMail" | "SmartReply" | "SmartForward" => message_body::max_body_bytes(),
@@ -271,7 +300,7 @@ async fn handle(
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.to_ascii_lowercase().starts_with("message/rfc822"));
-    commands::run(state, user, params, body.bytes.clone(), raw_mime).await
+    commands::run(state, user, access, params, body.bytes.clone(), raw_mime).await
 }
 
 #[cfg(test)]

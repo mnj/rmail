@@ -14,8 +14,9 @@ use rmail_common::imap_state::{self, Folder, Message};
 use rmail_common::mime;
 use rmail_common::two_factor;
 use rusqlite::Connection;
+use sha2::{Digest, Sha256};
 
-use super::state::{self, Snapshot};
+use super::state::{self, Claim, Snapshot};
 use super::wbxml::{self, Element};
 use super::{Params, wbxml_response};
 use crate::api::AppState;
@@ -62,8 +63,25 @@ const PING_POLL: Duration = Duration::from_secs(5);
 pub(super) struct Account {
     pub(super) state: Arc<AppState>,
     pub(super) user: User,
+    /// What the sign-in depended on (`two_factor::access_stamp`).
+    pub(super) access: String,
     pub(super) device: String,
+    /// The protocol version the request is in, 141 for 14.1.
+    pub(super) version: u8,
 }
+
+/// The sign-in a request came with no longer holds: the password changed, or
+/// the account was removed, and may be someone else's by now.
+#[derive(Debug)]
+struct SignedOut;
+
+impl std::fmt::Display for SignedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the sign-in no longer holds")
+    }
+}
+
+impl std::error::Error for SignedOut {}
 
 impl Account {
     pub(super) fn dir(&self) -> PathBuf {
@@ -73,8 +91,25 @@ impl Account {
             &self.user.localpart,
         )
     }
+    /// What the device has been sent, while the sign-in holds. An account is
+    /// taken out of the accounts database before its directory moves away, so
+    /// when the sign-in still holds after opening, the file is this account's.
     pub(super) fn db(&self) -> anyhow::Result<Connection> {
-        state::open(&self.dir())
+        self.signed_in()?;
+        let dir = self.dir();
+        if !dir.is_dir() {
+            imap_state::init_account(self.root(), &self.user.domain, &self.user.localpart)?;
+        }
+        let db = state::open(&dir)?;
+        self.signed_in()?;
+        Ok(db)
+    }
+    fn signed_in(&self) -> anyhow::Result<()> {
+        let now = two_factor::access_stamp(&self.state.db_path, &self.user.address)?;
+        if now.as_ref() == Some(&self.access) {
+            return Ok(());
+        }
+        Err(SignedOut.into())
     }
     pub(super) fn root(&self) -> &std::path::Path {
         &self.state.mail_root
@@ -90,6 +125,7 @@ impl Account {
 pub(super) async fn run(
     state: Arc<AppState>,
     user: User,
+    access: String,
     params: Params,
     body: Bytes,
     raw_mime: bool,
@@ -97,12 +133,17 @@ pub(super) async fn run(
     let account = Account {
         state,
         user,
+        access,
         device: params.device.clone(),
+        version: params.version,
     };
     if let Err(error) = account
         .db()
         .and_then(|db| state::touch_device(&db, &account.device, &params.device_type))
     {
+        if error.is::<SignedOut>() {
+            return crate::jmap::unauthorized();
+        }
         return crate::jmap::internal_response(format!("{error:#}"));
     }
     if params.command == "Ping" {
@@ -128,6 +169,7 @@ pub(super) async fn run(
             "SendMail" | "SmartReply" | "SmartForward" => {
                 send(&account, &params, request.as_ref(), &body, raw_mime)?
             }
+            "Search" => wbxml_response(&super::search::search(&account, request.as_ref())?),
             "Provision" => wbxml_response(&provision(&account, request.as_ref())?),
             "Settings" => wbxml_response(&settings(&account, request.as_ref())?),
             "FolderCreate" | "FolderDelete" | "FolderUpdate" => {
@@ -139,6 +181,7 @@ pub(super) async fn run(
     .await;
     match outcome {
         Ok(Ok(response)) => response,
+        Ok(Err(error)) if error.is::<SignedOut>() => crate::jmap::unauthorized(),
         Ok(Err(error)) => {
             webmail_log!("warn", "activesync_failed", { "error": format!("{error:#}") });
             StatusCode::BAD_REQUEST.into_response()
@@ -407,12 +450,12 @@ fn date(seconds: i64) -> String {
 
 /// How the device wants bodies: (type, truncation), from its options.
 #[derive(Clone, Copy)]
-struct BodyPreference {
+pub(super) struct BodyPreference {
     kind: u8,
     truncation: Option<usize>,
 }
 
-fn body_preference(options: Option<&Element>) -> BodyPreference {
+pub(super) fn body_preference(options: Option<&Element>) -> BodyPreference {
     let preferences: Vec<BodyPreference> = options
         .map(|o| {
             o.children_named("AirSyncBase:BodyPreference")
@@ -457,7 +500,7 @@ fn truncated(text: String, limit: Option<usize>) -> (String, bool) {
 }
 
 /// The ApplicationData (or ItemOperations Properties) of a message.
-fn email_data(
+pub(super) fn email_data(
     tag: &str,
     collection: &str,
     message: &Message,
@@ -485,7 +528,7 @@ fn email_data(
         ));
     let native = if parsed.html_body.is_some() { 2 } else { 1 };
     let (kind, content) = match preference.kind {
-        4 => (4, String::from_utf8_lossy(&raw).into_owned()),
+        4 => (4, super::smart::as_text(&raw)),
         2 if parsed.html_body.is_some() => (2, parsed.html_body.clone().unwrap_or_default()),
         _ => (1, parsed.text_body.replace('\n', "\r\n")),
     };
@@ -603,11 +646,11 @@ fn apply_change(
     Ok(flags)
 }
 
-fn server_id(collection: &str, uid: u64) -> String {
+pub(super) fn server_id(collection: &str, uid: u64) -> String {
     format!("{collection}:{uid}")
 }
 
-fn parse_server_id(id: &str) -> Option<(String, u64)> {
+pub(super) fn parse_server_id(id: &str) -> Option<(String, u64)> {
     let (collection, uid) = id.split_once(':')?;
     Some((collection.to_string(), uid.parse().ok()?))
 }
@@ -685,6 +728,24 @@ fn sync(account: &Account, request: Option<Element>, body: &[u8]) -> anyhow::Res
     Ok(wbxml_response(
         &Element::new("AirSync:Sync").with(collections),
     ))
+}
+
+/// Whether a deletion went through; a mailbox on legal hold refuses it,
+/// which concerns that item and not the rest of the request.
+pub(super) fn allowed<T>(deleted: anyhow::Result<T>) -> anyhow::Result<bool> {
+    match deleted {
+        Ok(_) => Ok(true),
+        Err(error) if error.is::<imap_state::LegalHold>() => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// The answer to a refused deletion. Of the statuses for one item, 6 is the
+/// one that tells the device not to try again (MS-ASCMD 2.2.3.177.17).
+pub(super) fn not_deleted(id: String) -> Element {
+    Element::new("AirSync:Delete")
+        .with(Element::text("AirSync:ServerId", id))
+        .with(Element::text("AirSync:Status", "6"))
 }
 
 fn sync_collection(
@@ -780,14 +841,14 @@ fn sync_collection(
                             &account.user.domain,
                             &account.user.localpart,
                         );
-                        if deletes_as_moves {
+                        let deleted = if deletes_as_moves {
                             imap_state::delete_or_trash_message_by_uid(
                                 root,
                                 domain,
                                 local,
                                 &folder,
                                 message.uid,
-                            )?;
+                            )
                         } else {
                             imap_state::delete_message_by_uid(
                                 root,
@@ -795,8 +856,13 @@ fn sync_collection(
                                 local,
                                 &folder,
                                 message.uid,
-                            )?;
+                            )
+                        };
+                        if !allowed(deleted)? {
+                            responses.push(not_deleted(id));
                         }
+                        // One that stays is new to the device again, which
+                        // has removed it.
                         base.remove(&message.uid);
                         touched = true;
                     }
@@ -1080,7 +1146,9 @@ async fn ping(account: Account, body: Bytes) -> Response {
         let account = Account {
             state: account.state.clone(),
             user: account.user.clone(),
+            access: account.access.clone(),
             device: account.device.clone(),
+            version: account.version,
         };
         tokio::task::spawn_blocking(
             move || -> anyhow::Result<Result<(Vec<String>, u64), &'static str>> {
@@ -1142,12 +1210,11 @@ async fn ping(account: Account, body: Bytes) -> Response {
         .ok()
         .flatten()
     };
-    let signed_in = access(account.clone()).await;
     loop {
         // A changed password or a removed app password ends the wait; the
         // device then has to sign in again.
         if let Some(now) = access(account.clone()).await
-            && Some(now) != signed_in
+            && now.as_ref() != Some(&account.access)
         {
             return crate::jmap::unauthorized();
         }
@@ -1223,14 +1290,18 @@ fn item_operations(account: &Account, request: Option<&Element>) -> anyhow::Resu
                     Some(folder) => {
                         let (_, messages) = account.messages(&folder)?;
                         let uids: Vec<u64> = messages.iter().map(|m| m.uid).collect();
-                        imap_state::delete_messages_by_uid(
+                        let deleted = allowed(imap_state::delete_messages_by_uid(
                             account.root(),
                             &account.user.domain,
                             &account.user.localpart,
                             &folder,
                             &uids,
-                        )?;
-                        result.push(Element::text("ItemOperations:Status", "1"));
+                        ))?;
+                        // 16: access denied.
+                        result.push(Element::text(
+                            "ItemOperations:Status",
+                            if deleted { "1" } else { "16" },
+                        ));
                     }
                     None => result.push(Element::text("ItemOperations:Status", "6")),
                 }
@@ -1289,8 +1360,15 @@ fn fetch(account: &Account, db: &Connection, operation: &Element) -> anyhow::Res
         }
         return Ok(out);
     }
-    let collection = operation.value("AirSync:CollectionId").unwrap_or_default();
-    let id = operation.value("AirSync:ServerId").unwrap_or_default();
+    // By its folder and id, or by the one id a search result had.
+    let long = operation.value("Search:LongId");
+    let (collection, id) = match long.as_deref().and_then(parse_server_id) {
+        Some((collection, _)) => (collection, long.clone().unwrap_or_default()),
+        None => (
+            operation.value("AirSync:CollectionId").unwrap_or_default(),
+            operation.value("AirSync:ServerId").unwrap_or_default(),
+        ),
+    };
     let preference = body_preference(operation.child("ItemOperations:Options"));
     let message = match (state::folder_name(db, &collection)?, parse_server_id(&id)) {
         (Some(folder), Some((_, uid))) => account
@@ -1304,8 +1382,13 @@ fn fetch(account: &Account, db: &Connection, operation: &Element) -> anyhow::Res
         "ItemOperations:Status",
         if message.is_some() { "1" } else { "6" },
     ));
-    out.push(Element::text("AirSync:CollectionId", collection.clone()));
-    out.push(Element::text("AirSync:ServerId", id));
+    match long {
+        Some(long) => out.push(Element::text("Search:LongId", long)),
+        None => {
+            out.push(Element::text("AirSync:CollectionId", collection.clone()));
+            out.push(Element::text("AirSync:ServerId", id));
+        }
+    }
     out.push(Element::text("AirSync:Class", "Email"));
     if let Some(message) = message {
         out.push(email_data(
@@ -1378,70 +1461,37 @@ fn recipients(raw: &[u8]) -> Vec<String> {
     out
 }
 
-/// The message without its Bcc header (and with CRLF line ends).
-fn without_bcc(raw: &[u8]) -> Vec<u8> {
-    let text = String::from_utf8_lossy(raw).replace("\r\n", "\n");
-    let (head, body) = text.split_once("\n\n").unwrap_or((&text, ""));
-    let mut kept = Vec::new();
-    let mut skipping = false;
-    for line in head.split('\n') {
-        if line.starts_with([' ', '\t']) {
-            if !skipping {
-                kept.push(line);
-            }
-            continue;
-        }
-        skipping = line.to_ascii_lowercase().starts_with("bcc:");
-        if !skipping {
-            kept.push(line);
-        }
-    }
-    format!("{}\n\n{}", kept.join("\n"), body)
-        .replace('\n', "\r\n")
-        .into_bytes()
+/// The message a reply or forward is about, as its folder's id and its own:
+/// named by both, or by the id a search result had.
+fn source(
+    collection: Option<String>,
+    item: Option<String>,
+    long: Option<String>,
+) -> Option<(String, String)> {
+    let named = |text: &Option<String>| text.clone().filter(|text| !text.is_empty());
+    named(&collection).zip(named(&item)).or_else(|| {
+        let long = named(&long)?;
+        let (collection, _) = parse_server_id(&long)?;
+        Some((collection, long))
+    })
 }
 
-/// A forward: the device's message with the original attached.
-fn with_original(message: &[u8], original: &[u8]) -> Vec<u8> {
-    let text = String::from_utf8_lossy(message).replace("\r\n", "\n");
-    let (head, body) = text.split_once("\n\n").unwrap_or((&text, ""));
-    let mut top = Vec::new();
-    let mut entity = Vec::new();
-    let mut current = &mut top;
-    for line in head.split('\n') {
-        if !line.starts_with([' ', '\t']) {
-            let name = line
-                .split(':')
-                .next()
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            current = if name.starts_with("content-") || name == "mime-version" {
-                &mut entity
-            } else {
-                &mut top
-            };
-        }
-        current.push(line);
-    }
-    entity.retain(|line| !line.to_ascii_lowercase().starts_with("mime-version"));
-    if !entity
-        .iter()
-        .any(|line| line.to_ascii_lowercase().starts_with("content-type"))
-    {
-        entity.push("Content-Type: text/plain; charset=utf-8");
-    }
-    let boundary = format!("=_rmail_eas_{:016x}", rand::random::<u64>());
-    let original = String::from_utf8_lossy(original).replace("\r\n", "\n");
-    format!(
-        "{}\nMIME-Version: 1.0\nContent-Type: multipart/mixed; boundary=\"{boundary}\"\n\n--{boundary}\n{}\n\n{}\n--{boundary}\nContent-Type: message/rfc822\nContent-Disposition: attachment; filename=\"forwarded.eml\"\n\n{}\n--{boundary}--\n",
-        top.join("\n"),
-        entity.join("\n"),
-        body.trim_end_matches('\n'),
-        original.trim_end_matches('\n')
-    )
-    .replace('\n', "\r\n")
-    .into_bytes()
+/// Tells what a device asks to be sent from another message under the same
+/// ClientId.
+fn message_digest(
+    command: &str,
+    source: &Option<(String, String)>,
+    replace: bool,
+    mime: &[u8],
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(format!("{command} {source:?} {replace}\n"));
+    hasher.update(mime);
+    hasher.finalize().into()
 }
+
+/// The longest ClientId taken; the protocol allows 40 characters.
+const MAX_CLIENT_ID: usize = 200;
 
 fn send(
     account: &Account,
@@ -1457,10 +1507,11 @@ fn send(
     };
     // 14.x sends WBXML; 12.x the message itself with query parameters.
     let (mime_bytes, save, source, replace) = if raw_mime {
-        let source = match (params.get("CollectionId"), params.get("ItemId")) {
-            (Some(collection), Some(item)) => Some((collection.to_string(), item.to_string())),
-            _ => None,
-        };
+        let source = source(
+            params.get("CollectionId").map(str::to_string),
+            params.get("ItemId").map(str::to_string),
+            params.get("LongId").map(str::to_string),
+        );
         (
             body.to_vec(),
             params
@@ -1481,10 +1532,11 @@ fn send(
             .clone()
             .unwrap_or_else(|| mime_part.text.clone().unwrap_or_default().into_bytes());
         let source = request.child("ComposeMail:Source").and_then(|s| {
-            Some((
-                s.value("ComposeMail:FolderId")?,
-                s.value("ComposeMail:ItemId")?,
-            ))
+            source(
+                s.value("ComposeMail:FolderId"),
+                s.value("ComposeMail:ItemId"),
+                s.value("ComposeMail:LongId"),
+            )
         });
         (
             data,
@@ -1495,6 +1547,29 @@ fn send(
     };
     let Some(address) = account.state.submission else {
         return Ok(failure("110"));
+    };
+    // A device that got no answer sends the same message again, under the
+    // same ClientId (MS-ASCMD 2.2.3.28). 12.x has none.
+    let client_id = request
+        .and_then(|request| request.value("ComposeMail:ClientId"))
+        .filter(|id| !id.trim().is_empty());
+    let sending = match client_id {
+        None => None,
+        Some(id) if id.len() > MAX_CLIENT_ID => return Ok(failure("103")),
+        Some(id) => {
+            match state::claim_message(
+                account.db()?,
+                &params.device,
+                id.trim(),
+                message_digest(command, &source, replace, &mime_bytes),
+                chrono::Utc::now().timestamp(),
+            )? {
+                Claim::Send(sending) => Some(sending),
+                // It may yet fail, so the device has to ask again.
+                Claim::Underway => return Ok(failure("111")),
+                Claim::Sent => return Ok(failure("118")),
+            }
+        }
     };
     let db = account.db()?;
     let original = match &source {
@@ -1514,18 +1589,29 @@ fn send(
         },
         None => None,
     };
-    let message = match (&original, command) {
-        (Some((_, original)), "SmartForward") if !replace => with_original(
-            &mime_bytes,
-            &rmail_common::maildir::read_message_file(&original.path)?,
-        ),
-        _ => mime_bytes.clone(),
-    };
-    let recipients = recipients(&message);
+    // Who it goes to is what the device wrote, before anything is added.
+    let recipients = recipients(&mime_bytes);
     if recipients.is_empty() {
         return Ok(failure("103"));
     }
-    let wire = without_bcc(&message);
+    // The device leaves the original to the server unless it says that it
+    // put it in itself. Without one the user would send less than they saw.
+    let message = if command == "SendMail" || replace {
+        mime_bytes
+    } else {
+        let Some(original) = original.as_ref().and_then(|(_, original)| {
+            rmail_common::maildir::read_message_file(&original.path).ok()
+        }) else {
+            return Ok(failure("150"));
+        };
+        if command == "SmartForward" {
+            super::smart::forward(&mime_bytes, &original)
+        } else {
+            super::smart::reply(&mime_bytes, &original)
+        }
+    };
+    let message = crate::outgoing::with_crlf(&message);
+    let wire = crate::outgoing::without_bcc(&message);
     let user = account.user.address.clone();
     let mail_root = account.state.mail_root.clone();
     let sent = tokio::runtime::Handle::current().block_on(rmail_common::local_submit::submit_as(
@@ -1540,60 +1626,42 @@ fn send(
         webmail_log!("warn", "activesync_send_failed", { "address": user, "error": format!("{error:#}") });
         return Ok(failure("120"));
     }
+    if let Some(sending) = sending
+        && let Err(error) = sending.sent(chrono::Utc::now().timestamp())
+    {
+        webmail_log!("warn", "sent_message_not_recorded", { "address": user, "error": format!("{error:#}") });
+    }
+    // The copy and the marks belong to the account that sent the message, not
+    // to one made at its address since. (A restored backup replaces the file,
+    // too, but the account stays.)
+    if rmail_common::sqlite_pool::file_replaced(&db) {
+        account.signed_in()?;
+    }
     let (root, domain, local) = (
         account.root(),
         &account.user.domain,
         &account.user.localpart,
     );
-    if save {
-        let sent_folder = account
-            .folders()?
-            .into_iter()
-            .find(|f| f.special_use.as_deref() == Some("\\Sent"))
-            .map(|f| f.name)
-            .unwrap_or_else(|| "Sent".to_string());
-        if !imap_state::folder_exists(root, domain, local, &sent_folder).unwrap_or(false) {
-            let _ = imap_state::create_folder_with_special_use(
-                root,
-                domain,
-                local,
-                &sent_folder,
-                Some("\\Sent"),
-            );
-        }
-        imap_state::append_message(
+    // The message is out: whatever fails from here on, the device must not
+    // send it again.
+    if save && let Err(error) = crate::outgoing::keep_copy(root, domain, local, &message) {
+        webmail_log!("warn", "sent_copy_failed", { "address": user, "error": format!("{error:#}") });
+    }
+    if let Some((folder, original)) = original
+        && command != "SendMail"
+        && let Err(error) = crate::outgoing::mark_source(
             root,
             domain,
             local,
-            &sent_folder,
-            &message.replace_crlf(),
-            vec!["\\Seen".to_string()],
-        )?;
-    }
-    if let Some((folder, original)) = original {
-        let mut flags = original.flags.clone();
-        flags.push(if command == "SmartForward" {
-            "$Forwarded".to_string()
-        } else {
-            "\\Answered".to_string()
-        });
-        let _ = imap_state::set_uid_flags(root, domain, local, &folder, original.uid, flags);
+            &folder,
+            original.uid,
+            command == "SmartForward",
+        )
+    {
+        webmail_log!("warn", "source_flag_failed", { "address": user, "error": format!("{error:#}") });
     }
     // Success is an empty response (MS-ASCMD 2.2.1.17).
     Ok(StatusCode::OK.into_response())
-}
-
-trait CrLf {
-    fn replace_crlf(&self) -> Vec<u8>;
-}
-impl CrLf for Vec<u8> {
-    /// The message with CRLF line ends, as Maildir copies elsewhere have.
-    fn replace_crlf(&self) -> Vec<u8> {
-        String::from_utf8_lossy(self)
-            .replace("\r\n", "\n")
-            .replace('\n', "\r\n")
-            .into_bytes()
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1677,9 +1745,8 @@ fn settings(account: &Account, request: Option<&Element>) -> anyhow::Result<Elem
                 ),
         );
     }
-    if request.child("Settings:Oof").is_some() {
-        // Out of office is set in webmail.
-        response.push(Element::new("Settings:Oof").with(Element::text("Settings:Status", "1")));
+    if let Some(oof) = request.child("Settings:Oof") {
+        response.push(super::oof::oof(account, oof)?);
     }
     Ok(response)
 }

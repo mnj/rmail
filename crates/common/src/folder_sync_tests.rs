@@ -1339,6 +1339,25 @@ fn an_account_from_schema_version_3_is_upgraded() {
     assert_consistent(td.path());
 }
 
+/// Version 4 could not leave a calendar out of free-busy.
+#[test]
+fn processes_that_open_an_account_from_schema_version_4_upgrade_it_once() {
+    let td = seeded();
+    db(td.path())
+        .execute_batch(
+            "ALTER TABLE dav_collections DROP COLUMN transp;
+             UPDATE schema_version SET version = 4;",
+        )
+        .unwrap();
+    let children = (0..6)
+        .map(|_| spawn("crash", td.path(), "open/never/0"))
+        .collect::<Vec<_>>();
+    children.into_iter().for_each(assert_finished);
+    assert_eq!(schema(td.path()), schema(account().path()));
+    assert_eq!(bodies(td.path(), "INBOX").len(), 3);
+    assert_consistent(td.path());
+}
+
 #[test]
 fn an_upgrade_that_crashes_starts_over() {
     let td = old_account();
@@ -1396,7 +1415,7 @@ fn a_schema_change_needs_a_new_version() {
         .unwrap();
     assert_eq!(
         (version, fingerprint),
-        (4, 11_213_007_913_746_051_901),
+        (5, 13_382_849_443_677_565_102),
         "the account schema changed: raise STATE_SCHEMA_VERSION in imap_state.rs, make sure the \
          migration handles accounts from the previous version, and update this fingerprint"
     );

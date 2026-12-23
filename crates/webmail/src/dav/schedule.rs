@@ -22,6 +22,12 @@
 //!   invite and answer in the owner's name for that calendar's events, as
 //!   a delegate. Recipients still apply a message only when it comes from
 //!   their copy's organizer.
+//! - Clients move an event by storing it in the new calendar and then
+//!   deleting the old copy, so an account can hold the same event twice.
+//!   The people involved know the copy written last ([`standing`]): a change
+//!   sends what differs between that copy before and after it, so a move
+//!   says nothing and deleting the last copy cancels as ever. MOVE and COPY
+//!   themselves never schedule (RFC 6638 3.2.3.3, 3.2.3.4).
 //! - An account is also the calendar user of its aliases that deliver only
 //!   to it (`db::calendar_addresses`): an event naming the alias is
 //!   scheduled under the alias, and email for it is sent from the alias.
@@ -218,47 +224,142 @@ fn plan(
         .collect()
 }
 
+/// An event's copy that the people it involves know of.
+struct Standing {
+    /// Where it is, to tell whether a change touches it.
+    collection: i64,
+    name: String,
+    calendar: text::Component,
+}
+
+/// The copy last written of those in which the event is a scheduling object
+/// of the calendar user at `own`; `copies` has the newest first.
+fn standing(
+    own: &[String],
+    copies: &[(Collection, Object)],
+    except: Option<(i64, &str)>,
+) -> Option<Standing> {
+    copies
+        .iter()
+        .filter(|(collection, object)| except != Some((collection.id, object.name.as_str())))
+        .find_map(|(collection, object)| {
+            let calendar = text::parse(&object.data).ok()?;
+            involves(&calendar, own).then(|| Standing {
+                collection: collection.id,
+                name: object.name.clone(),
+                calendar,
+            })
+        })
+}
+
+/// Whether the event is a scheduling object of the calendar user at `own`.
+fn involves(calendar: &text::Component, own: &[String]) -> bool {
+    own.iter()
+        .any(|address| itip::role(calendar, address) != Role::None)
+}
+
+/// The messages a change from one version of an event to another sends, the
+/// address they are from, and the property that takes their statuses.
+fn messages_between<'a>(
+    own: &'a [String],
+    before: Option<&text::Component>,
+    after: Option<&text::Component>,
+) -> (Vec<Message>, &'a str, &'static str) {
+    let Some(present) = after.or(before) else {
+        return (Vec::new(), "", "ATTENDEE");
+    };
+    let user = acting_address(own, present, before);
+    let organizes = |calendar: Option<&text::Component>| {
+        calendar.is_some_and(|calendar| itip::role(calendar, user) == Role::Organizer)
+    };
+    if organizes(before) || organizes(after) {
+        (
+            itip::organizer_messages(before, after, user),
+            user,
+            "ATTENDEE",
+        )
+    } else {
+        (
+            itip::attendee_reply(before, after, user)
+                .into_iter()
+                .collect(),
+            user,
+            "ORGANIZER",
+        )
+    }
+}
+
 /// What a PUT of calendar data stores and which messages it sends as
 /// `owner`, the calendar's owner, given the version it replaces (inside
 /// the write transaction).
 fn prepare_put(
     app: &App,
     owner: &User,
+    conn: &Connection,
+    place: (i64, &str),
     current: Option<&Object>,
     data: &str,
-) -> (Prepared, Vec<Outgoing>) {
+) -> anyhow::Result<(Prepared, Vec<Outgoing>)> {
     let unchanged = |schedule_tag| Prepared {
         data: data.to_string(),
         schedule_tag,
     };
     // Invalid data is refused by the store.
     let Ok(mut calendar) = text::parse(data) else {
-        return (unchanged(ScheduleTag::None), Vec::new());
+        return Ok((unchanged(ScheduleTag::None), Vec::new()));
     };
-    let previous = current.and_then(|object| text::parse(&object.data).ok());
     let own = addresses(app, owner);
-    let user = acting_address(&own, &calendar, previous.as_ref());
-    let role_now = itip::role(&calendar, user);
-    let role_before = previous
-        .as_ref()
-        .map_or(Role::None, |previous| itip::role(previous, user));
-    if role_now == Role::None && role_before == Role::None {
-        return (unchanged(ScheduleTag::None), Vec::new());
-    }
-    let mut changed = itip::strip_force_send(&mut calendar);
-    let (messages, property) = if role_now == Role::Organizer || role_before == Role::Organizer {
-        (
-            itip::organizer_messages(previous.as_ref(), Some(&calendar), user),
-            "ATTENDEE",
-        )
+    let uid = uid_of(&calendar);
+    let replaces_another = current.is_some_and(|object| object.uid != uid);
+    let (mut before, other) = if replaces_another {
+        let before = current
+            .and_then(|object| text::parse(&object.data).ok())
+            .filter(|calendar| involves(calendar, &own));
+        (before, None)
     } else {
+        let copies = match &uid {
+            Some(uid) => store::copies(conn, uid)?,
+            None => Vec::new(),
+        };
         (
-            itip::attendee_reply(previous.as_ref(), Some(&calendar), user)
-                .into_iter()
-                .collect(),
-            "ORGANIZER",
+            standing(&own, &copies, None).map(|copy| copy.calendar),
+            standing(&own, &copies, Some(place)).map(|copy| copy.calendar),
         )
     };
+    let involved = involves(&calendar, &own);
+    if !involved && before.is_none() {
+        let prepared = if itip::strip_force_send(&mut calendar) {
+            Prepared {
+                data: calendar.to_text(),
+                schedule_tag: ScheduleTag::None,
+            }
+        } else {
+            unchanged(ScheduleTag::None)
+        };
+        return Ok((prepared, Vec::new()));
+    }
+    // Another name for the same time zone is no change to tell anyone of.
+    if let Some(before) = &mut before {
+        crate::eas::zone::follow_names(before, &calendar);
+    }
+    let mut changed = false;
+    // Clients raise SEQUENCE when only a reminder changed, too.
+    if let Some(before) = &before
+        && own
+            .iter()
+            .any(|address| itip::role(&calendar, address) == Role::Organizer)
+    {
+        changed = itip::keep_sequence(before, &mut calendar);
+    }
+    // A copy stored without the guests takes nothing from one that still has
+    // them.
+    let after = match &other {
+        Some(other) if !involved => other,
+        _ => &calendar,
+    };
+    let (messages, user, property) = messages_between(&own, before.as_ref(), Some(after));
+    // Only now: it decides who gets a message.
+    changed |= itip::strip_force_send(&mut calendar);
     let outgoing = plan(app, owner, user, &own, messages);
     let statuses = outgoing
         .iter()
@@ -269,10 +370,10 @@ fn prepare_put(
         itip::set_statuses(&mut calendar, property, &statuses);
         changed = true;
     }
-    let tag = if role_now == Role::None {
-        ScheduleTag::None
-    } else {
+    let tag = if involved {
         ScheduleTag::New
+    } else {
+        ScheduleTag::None
     };
     let prepared = if changed {
         Prepared {
@@ -282,24 +383,32 @@ fn prepare_put(
     } else {
         unchanged(tag)
     };
-    (prepared, outgoing)
+    Ok((prepared, outgoing))
 }
 
-/// The messages deleting an event sends: cancellations from the organizer,
-/// a decline from an attendee; `owner` is the calendar's owner.
-fn prepare_delete(app: &App, owner: &User, previous: &Object) -> Vec<Outgoing> {
-    let Ok(previous) = text::parse(&previous.data) else {
+/// The messages deleting one of an event's `copies` sends: cancellations
+/// from the organizer, a decline from an attendee. When another copy is
+/// left, only what the people involved lose or see change by that; `owner`
+/// is the calendar's owner.
+fn prepare_delete(
+    app: &App,
+    owner: &User,
+    copies: &[(Collection, Object)],
+    place: (i64, &str),
+) -> Vec<Outgoing> {
+    let own = addresses(app, owner);
+    let Some(before) = standing(&own, copies, None) else {
         return Vec::new();
     };
-    let own = addresses(app, owner);
-    let user = acting_address(&own, &previous, None);
-    let messages = match itip::role(&previous, user) {
-        Role::Organizer => itip::organizer_messages(Some(&previous), None, user),
-        Role::Attendee => itip::attendee_reply(Some(&previous), None, user)
-            .into_iter()
-            .collect(),
-        Role::None => Vec::new(),
-    };
+    if (before.collection, before.name.as_str()) != place {
+        return Vec::new();
+    }
+    let after = standing(&own, copies, Some(place));
+    let (messages, user, _) = messages_between(
+        &own,
+        Some(&before.calendar),
+        after.as_ref().map(|copy| &copy.calendar),
+    );
     plan(app, owner, user, &own, messages)
 }
 
@@ -379,6 +488,7 @@ pub(crate) fn write(
 ) -> anyhow::Result<Result<Written, PutError>> {
     let mut outgoing = Vec::new();
     let mut as_given = true;
+    let mut failed = None;
     let stored = store::put_with(conn, collection, name, &mut |current| {
         let data = step(current)?;
         if !schedules(collection) {
@@ -393,11 +503,21 @@ pub(crate) fn write(
                 schedule_tag: ScheduleTag::Keep,
             });
         }
-        let (prepared, messages) = prepare_put(app, owner, current, &data);
+        let (prepared, messages) =
+            match prepare_put(app, owner, conn, (collection.id, name), current, &data) {
+                Ok(planned) => planned,
+                Err(error) => {
+                    failed = Some(error);
+                    return Err(PutError::PreconditionFailed);
+                }
+            };
         as_given = prepared.data == data;
         outgoing = messages;
         Ok(prepared)
     })?;
+    if let Some(error) = failed {
+        return Err(error);
+    }
     Ok(stored.map(|stored| {
         deliver(app, outgoing);
         Written { stored, as_given }
@@ -406,7 +526,8 @@ pub(crate) fn write(
 
 /// Delete an object and send what that implies as `owner`: cancellations
 /// from the organizer, a decline from an attendee. Nothing goes out
-/// unless the object was deleted.
+/// unless the object was deleted, nor while a newer copy of the event is in
+/// another of the owner's calendars.
 pub(crate) fn delete(
     app: &App,
     owner: &User,
@@ -416,14 +537,113 @@ pub(crate) fn delete(
     notify: Notify,
     precondition: Precondition<'_>,
 ) -> anyhow::Result<Deleted> {
-    let deleted = store::delete(conn, collection, name, precondition)?;
-    if let Deleted::Deleted(previous) = &deleted
-        && notify == Notify::Send
-        && schedules(collection)
-    {
-        deliver(app, prepare_delete(app, owner, previous));
+    // Looked up inside the write transaction, where the precondition runs:
+    // of two deletions at once, one sees that it takes the last copy.
+    let copies = std::cell::RefCell::new(Ok(Vec::new()));
+    let deleted = store::delete(conn, collection, name, &|current| {
+        if !precondition(current) {
+            return false;
+        }
+        if let Some(uid) = current.and_then(|object| object.uid.as_deref()) {
+            *copies.borrow_mut() = store::copies(conn, uid);
+        }
+        copies.borrow().is_ok()
+    })?;
+    let copies = copies.into_inner()?;
+    if matches!(deleted, Deleted::Deleted(_)) && notify == Notify::Send && schedules(collection) {
+        deliver(
+            app,
+            prepare_delete(app, owner, &copies, (collection.id, name)),
+        );
     }
     Ok(deleted)
+}
+
+/// Why [`transfer`] did not copy or move an object.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TransferError {
+    NotFound,
+    /// The meeting would leave the calendars of the account it is scheduled
+    /// for, whose guests could then never hear of a change.
+    LeavesItsOwner,
+    Refused(PutError),
+}
+
+/// One side of a [`transfer`]: a calendar or address book, whose it is, and
+/// the object's name in it.
+#[derive(Clone, Copy)]
+pub(crate) struct Side<'a> {
+    pub owner: &'a User,
+    pub at: store::At<'a>,
+}
+
+/// Copy an object, or move it when `remove` is set; returns it as stored and
+/// whether the destination was new. The people a meeting involves hear
+/// nothing (RFC 6638 3.2.3.3, 3.2.3.4), unless it replaces a newer copy that
+/// told them something else.
+pub(crate) fn transfer(
+    app: &App,
+    from: Side<'_>,
+    to: Side<'_>,
+    remove: bool,
+    precondition: &dyn Fn(&Object, Option<&Object>) -> bool,
+) -> anyhow::Result<Result<(Object, bool), TransferError>> {
+    let mut outgoing = Vec::new();
+    let mut leaves = false;
+    let same_owner = from.owner.address == to.owner.address;
+    let done = store::transfer(from.at, to.at, remove, &mut |source, replaced| {
+        if !precondition(source, replaced) {
+            return Ok(false);
+        }
+        let Some(uid) = source
+            .uid
+            .as_deref()
+            .filter(|_| schedules(to.at.collection))
+        else {
+            return Ok(true);
+        };
+        let place = (from.at.collection.id, from.at.name);
+        if remove && !same_owner {
+            let own = addresses(app, from.owner);
+            let copies = store::copies(from.at.conn, uid)?;
+            leaves = standing(&own, &copies, None).is_some()
+                && standing(&own, &copies, Some(place)).is_none();
+            if leaves {
+                return Ok(false);
+            }
+        }
+        if replaced.is_some() {
+            let own = addresses(app, to.owner);
+            let mut copies = store::copies(to.at.conn, uid)?;
+            let before = standing(&own, &copies, None);
+            let target = (to.at.collection.id, to.at.name);
+            copies.retain(|(collection, object)| {
+                let here = (collection.id, object.name.as_str());
+                here != target && !(remove && same_owner && here == place)
+            });
+            copies.push((to.at.collection.clone(), source.clone()));
+            copies.sort_by_key(|(_, object)| std::cmp::Reverse(object.modified));
+            let after = standing(&own, &copies, None);
+            if let Some(before) = before {
+                let (messages, user, _) = messages_between(
+                    &own,
+                    Some(&before.calendar),
+                    after.as_ref().map(|copy| &copy.calendar),
+                );
+                outgoing = plan(app, to.owner, user, &own, messages);
+            }
+        }
+        Ok(true)
+    })?;
+    Ok(match done {
+        store::Transferred::Done { object, created } => {
+            deliver(app, outgoing);
+            Ok((*object, created))
+        }
+        store::Transferred::NotFound => Err(TransferError::NotFound),
+        store::Transferred::Refused(_) if leaves => Err(TransferError::LeavesItsOwner),
+        store::Transferred::Refused(error) => Err(TransferError::Refused(error)),
+    })
 }
 
 fn uid_of(calendar: &text::Component) -> Option<String> {
@@ -571,12 +791,12 @@ fn clashes(
     let now = chrono::Utc::now().timestamp();
     let (from, until) = (now - 86_400, now + RESOURCE_HORIZON);
     let wanted = recur::occurrences(calendar, from, until);
-    let taken = busy_except(
+    let taken = busy(
         resource_dav,
         resource,
         from,
         until,
-        uid_of(calendar).as_deref(),
+        Counted::BesidesBooking(uid_of(calendar).as_deref()),
     )?;
     Ok(wanted.iter().any(|occurrence| {
         taken
@@ -1019,19 +1239,26 @@ pub(crate) fn post(
     ))
 }
 
-/// Busy periods of `account` between `start` and `end`: opaque, not
-/// cancelled, not declined events; tentative ones apart.
-fn busy(dav: &Dav, account: &User, start: i64, end: i64) -> anyhow::Result<Vec<(i64, i64, bool)>> {
-    busy_except(dav, account, start, end, None)
+/// Which of an account's events make it busy.
+#[derive(Clone, Copy)]
+enum Counted<'a> {
+    /// What others are told: not the calendars the account left out of its
+    /// free-busy times (RFC 6638 9.1).
+    Shown,
+    /// A room's other bookings, in any of its calendars: leaving a calendar
+    /// out must not let two bookings share the room. The one with this UID
+    /// is the one being answered.
+    BesidesBooking(Option<&'a str>),
 }
 
-/// [`busy`], leaving out the event with UID `skip` (the one being answered).
-fn busy_except(
+/// Busy periods of `account` between `start` and `end`: opaque, not
+/// cancelled, not declined events; tentative ones apart.
+fn busy(
     dav: &Dav,
     account: &User,
     start: i64,
     end: i64,
-    skip: Option<&str>,
+    counted: Counted<'_>,
 ) -> anyhow::Result<Vec<(i64, i64, bool)>> {
     let app = &dav.app;
     let conn = if account.address == dav.user.address {
@@ -1046,7 +1273,14 @@ fn busy_except(
     let conn = conn.as_deref().unwrap_or(&dav.conn);
     let own = addresses(app, account);
     let mut periods = Vec::new();
+    let skip = match counted {
+        Counted::Shown => None,
+        Counted::BesidesBooking(uid) => uid,
+    };
     for collection in store::collections(conn, store::Kind::Calendar)? {
+        if collection.transparent && matches!(counted, Counted::Shown) {
+            continue;
+        }
         for object in store::objects(conn, &collection)? {
             if object.component.as_deref() != Some("VEVENT")
                 || object.start.is_some_and(|begin| begin >= end)
@@ -1142,7 +1376,7 @@ fn freebusy_reply(
         reply.properties.push(organizer.clone());
     }
     reply.properties.push(attendee.clone());
-    for (begin, finish, tentative) in busy(dav, account, start, end)? {
+    for (begin, finish, tentative) in busy(dav, account, start, end, Counted::Shown)? {
         let mut line = text::Property::new(
             "FREEBUSY",
             &format!("{}/{}", recur::utc_text(begin), recur::utc_text(finish)),
@@ -1372,5 +1606,44 @@ mod tests {
         ));
         assert!(!cancelled(&app));
         assert_eq!(heard(&app).1, 1);
+    }
+
+    #[test]
+    fn a_client_that_raises_the_sequence_for_an_alarm_tells_nobody() {
+        let td = tempfile::tempdir().unwrap();
+        let app = state(&td);
+        let conn = open(&app, USER);
+        let calendar = store::default_calendar(&conn).unwrap();
+        let put = |summary: &str, extra: &str| {
+            let data = meeting(&[(GUEST, "NEEDS-ACTION")], summary, extra);
+            write(
+                &app,
+                &account(USER),
+                &conn,
+                &calendar,
+                "meet.ics",
+                Notify::Send,
+                &mut |_| Ok(data.clone()),
+            )
+            .unwrap()
+            .unwrap();
+            store::object(&conn, &calendar, "meet.ics")
+                .unwrap()
+                .unwrap()
+                .data
+        };
+        put("Review", "SEQUENCE:1\r\n");
+        assert_eq!(heard(&app).1, 1);
+        let alarm =
+            "SEQUENCE:2\r\nBEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT10M\r\nEND:VALARM\r\n";
+        let stored = put("Review", alarm);
+        assert!(
+            stored.contains("VALARM") && stored.contains("SEQUENCE:1"),
+            "an answer to the first version still counts: {stored}"
+        );
+        assert_eq!(heard(&app).1, 1);
+        let stored = put("Review again", "SEQUENCE:2\r\n");
+        assert!(stored.contains("SEQUENCE:2"));
+        assert_eq!(heard(&app).1, 2);
     }
 }

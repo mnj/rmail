@@ -1526,3 +1526,607 @@ async fn multiget_answers_each_object_once_and_not_without_end() {
     assert_eq!(refused.status, 403);
     assert!(refused.body.contains("number-of-matches-within-limits"));
 }
+
+const WORK: &str = "/dav/calendars/user@example.test/work/";
+const OTHER_CALENDAR: &str = "/dav/calendars/other@example.test/default/";
+const OTHER_INBOX: &str = "/dav/calendars/other@example.test/inbox/";
+
+/// The calendar's sync token.
+async fn sync_token(state: &Arc<AppState>, calendar: &str) -> String {
+    let props = r#"<d:propfind xmlns:d="DAV:"><d:prop><d:sync-token/></d:prop></d:propfind>"#;
+    let found = dav(state, "PROPFIND", calendar, &[("depth", "0")], props).await;
+    text_of(&found.body, "sync-token")
+}
+
+/// What a client that last saw `token` hears of a calendar's changes.
+async fn changes_in(state: &Arc<AppState>, calendar: &str, token: &str) -> String {
+    let body = format!(
+        r#"<d:sync-collection xmlns:d="DAV:"><d:sync-token>{token}</d:sync-token>
+           <d:prop><d:getetag/></d:prop></d:sync-collection>"#
+    );
+    let changes = dav(state, "REPORT", calendar, &[], &body).await;
+    assert_eq!(changes.status, 207, "{}", changes.body);
+    changes.body
+}
+
+/// How many scheduling messages the guest has had, and whether their copy of
+/// the meeting is cancelled.
+async fn guest_heard(state: &Arc<AppState>) -> (usize, bool) {
+    let copies = objects_in(state, OTHER, OTHER_CALENDAR).await;
+    let cancelled = copies
+        .iter()
+        .any(|(_, data)| data.contains("STATUS:CANCELLED"));
+    (objects_in(state, OTHER, OTHER_INBOX).await.len(), cancelled)
+}
+
+#[tokio::test]
+async fn moving_a_meeting_tells_nobody_and_syncs_on_both_sides() {
+    let td = tempfile::tempdir().unwrap();
+    let state = state(&td);
+    let options = dav(&state, "OPTIONS", CALENDAR, &[], "").await;
+    assert!(options.header("allow").contains("COPY, MOVE"));
+    assert_eq!(dav(&state, "MKCALENDAR", WORK, &[], "").await.status, 201);
+    let invite = meeting(&[(OTHER, "NEEDS-ACTION")], "Planning", "");
+    let (old, new) = (format!("{CALENDAR}meet.ics"), format!("{WORK}moved.ics"));
+    let created = dav(&state, "PUT", &old, &[], &invite).await;
+    assert_eq!(created.status, 201);
+    let tag = created.header("schedule-tag").to_string();
+    let before = dav(&state, "GET", &old, &[], "").await;
+    let tokens = (
+        sync_token(&state, CALENDAR).await,
+        sync_token(&state, WORK).await,
+    );
+
+    // Refused moves leave everything where it is.
+    let host = "https://mail.example.test";
+    let refused = async |to: &str, extra: (&str, &str)| {
+        dav(&state, "MOVE", &old, &[("destination", to), extra], "").await
+    };
+    let none = ("depth", "0");
+    assert_eq!(dav(&state, "MOVE", &old, &[], "").await.status, 400);
+    assert_eq!(
+        refused("https://elsewhere.test/dav/x", none).await.status,
+        502
+    );
+    assert_eq!(refused(&old, none).await.status, 403);
+    let nowhere = "/dav/calendars/user@example.test/nowhere/a.ics";
+    assert_eq!(refused(nowhere, none).await.status, 409);
+    let inbox = "/dav/calendars/user@example.test/inbox/a.ics";
+    assert_eq!(refused(inbox, none).await.status, 403);
+    let book = "/dav/addressbooks/user@example.test/default/a.vcf";
+    let wrong = refused(book, none).await;
+    assert!(
+        wrong.status == 403 && wrong.body.contains("valid-address-data"),
+        "{}",
+        wrong.body
+    );
+    for stale in [
+        ("if-match", "\"stale\""),
+        ("if-schedule-tag-match", "\"stale\""),
+    ] {
+        assert_eq!(refused(&new, stale).await.status, 412);
+    }
+    assert_eq!(guest_heard(&state).await, (1, false));
+
+    let moved = dav(
+        &state,
+        "MOVE",
+        &old,
+        &[
+            ("destination", &format!("{host}{new}")),
+            ("overwrite", "F"),
+            ("if-match", before.header("etag")),
+            ("if-schedule-tag-match", &tag),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(moved.status, 201, "{}", moved.body);
+    assert_eq!(moved.header("etag"), before.header("etag"));
+    assert_eq!(moved.header("schedule-tag"), tag);
+    assert_eq!(dav(&state, "GET", &old, &[], "").await.status, 404);
+    assert_eq!(dav(&state, "GET", &new, &[], "").await.body, before.body);
+    let left = changes_in(&state, CALENDAR, &tokens.0).await;
+    assert!(left.contains(&old) && left.contains("404"), "{left}");
+    let arrived = changes_in(&state, WORK, &tokens.1).await;
+    assert!(arrived.contains(&new) && !arrived.contains("404"));
+    assert_eq!(guest_heard(&state).await, (1, false));
+
+    // It is still the organizer's meeting: deleting it cancels.
+    assert_eq!(dav(&state, "DELETE", &new, &[], "").await.status, 204);
+    assert_eq!(guest_heard(&state).await, (2, true));
+}
+
+#[tokio::test]
+async fn copies_and_moves_keep_uids_unique_and_honour_overwrite() {
+    let td = tempfile::tempdir().unwrap();
+    let state = state(&td);
+    assert_eq!(dav(&state, "MKCALENDAR", WORK, &[], "").await.status, 201);
+    let put = async |path: String, data: String| {
+        let reply = dav(&state, "PUT", &path, &[], &data).await;
+        assert!(reply.status < 300, "{path}: {}", reply.body);
+    };
+    let day = "20261012T090000Z";
+    put(format!("{CALENDAR}a.ics"), event("a", "Mine", day)).await;
+    put(format!("{WORK}taken.ics"), event("b", "Theirs", day)).await;
+    let transfer = async |method: &str, from: &str, to: &str, overwrite: &str| {
+        let headers = [("destination", to), ("overwrite", overwrite)];
+        dav(&state, method, from, &headers, "").await
+    };
+    let (a, taken) = (format!("{CALENDAR}a.ics"), format!("{WORK}taken.ics"));
+    let copy = format!("{WORK}a.ics");
+    // Another event is there: kept with Overwrite F, and never replaced by
+    // one with another UID.
+    assert_eq!(transfer("MOVE", &a, &taken, "F").await.status, 412);
+    let conflict = transfer("MOVE", &a, &taken, "T").await;
+    assert_eq!(conflict.status, 403);
+    assert!(
+        conflict.body.contains("no-uid-conflict") && conflict.body.contains(&taken),
+        "{}",
+        conflict.body
+    );
+    // A copy in the same calendar would use the UID twice; a rename not.
+    let twice = transfer("COPY", &a, &format!("{CALENDAR}b.ics"), "T").await;
+    assert!(twice.status == 403 && twice.body.contains("no-uid-conflict"));
+    let renamed = format!("{CALENDAR}renamed.ics");
+    assert_eq!(transfer("MOVE", &a, &renamed, "T").await.status, 201);
+    assert_eq!(dav(&state, "GET", &a, &[], "").await.status, 404);
+
+    assert_eq!(transfer("COPY", &renamed, &copy, "F").await.status, 201);
+    assert_eq!(dav(&state, "GET", &renamed, &[], "").await.status, 200);
+    put(renamed.clone(), event("a", "Changed", day)).await;
+    // The same event may be replaced, under another name it may not.
+    let second = transfer("MOVE", &renamed, &format!("{WORK}c.ics"), "T").await;
+    assert!(second.body.contains("no-uid-conflict") && second.body.contains(&copy));
+    assert_eq!(transfer("MOVE", &renamed, &copy, "T").await.status, 204);
+    let stored = dav(&state, "GET", &copy, &[], "").await;
+    assert!(stored.body.contains("SUMMARY:Changed"));
+    assert_eq!(dav(&state, "GET", &renamed, &[], "").await.status, 404);
+    assert_eq!(transfer("MOVE", &renamed, &copy, "T").await.status, 404);
+
+    // Address book objects move too, but not into a calendar that takes
+    // other components only.
+    let books = "/dav/addressbooks/user@example.test/";
+    let friends = format!("{books}friends/");
+    assert_eq!(dav(&state, "MKCOL", &friends, &[], "").await.status, 201);
+    let card = "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:c1\r\nFN:Ada\r\nEND:VCARD\r\n";
+    let (from, to) = (format!("{books}default/c1.vcf"), format!("{friends}c1.vcf"));
+    put(from.clone(), card.to_string()).await;
+    assert_eq!(transfer("COPY", &from, &to, "F").await.status, 201);
+    assert_eq!(transfer("MOVE", &from, &to, "T").await.status, 204);
+    assert_eq!(dav(&state, "GET", &from, &[], "").await.status, 404);
+    assert!(dav(&state, "GET", &to, &[], "").await.body.contains("Ada"));
+}
+
+/// Clients without MOVE store the event in the new calendar and then delete
+/// it from the old one.
+#[tokio::test]
+async fn storing_a_meeting_elsewhere_and_deleting_the_old_copy_cancels_nothing() {
+    let td = tempfile::tempdir().unwrap();
+    let state = state(&td);
+    assert_eq!(dav(&state, "MKCALENDAR", WORK, &[], "").await.status, 201);
+    let (old, new) = (format!("{CALENDAR}meet.ics"), format!("{WORK}meet.ics"));
+    let invite = meeting(&[(OTHER, "NEEDS-ACTION")], "Planning", "");
+    assert_eq!(dav(&state, "PUT", &old, &[], &invite).await.status, 201);
+    let stored = dav(&state, "GET", &old, &[], "").await.body;
+    assert_eq!(dav(&state, "PUT", &new, &[], &stored).await.status, 201);
+    assert_eq!(guest_heard(&state).await, (1, false), "invited twice");
+    assert_eq!(dav(&state, "DELETE", &old, &[], "").await.status, 204);
+    assert_eq!(guest_heard(&state).await, (1, false), "cancelled");
+
+    // Moved back with a change: the guest hears of that once.
+    let later = stored.replace("T090000Z", "T130000Z");
+    assert_eq!(dav(&state, "PUT", &old, &[], &later).await.status, 201);
+    assert_eq!(guest_heard(&state).await, (2, false));
+    assert_eq!(dav(&state, "DELETE", &new, &[], "").await.status, 204);
+    assert_eq!(guest_heard(&state).await, (2, false));
+    // The guest's answer reaches the copy that is left.
+    let (href, copy) = objects_in(&state, OTHER, OTHER_CALENDAR).await.remove(0);
+    assert!(copy.contains("DTSTART:20261012T130000Z"));
+    let accepted = unfolded(&copy).replace(
+        "PARTSTAT=NEEDS-ACTION:mailto:other@example.test",
+        "PARTSTAT=ACCEPTED:mailto:other@example.test",
+    );
+    let answered = dav_as(&state, OTHER, "PUT", &href, &[], &accepted).await;
+    assert_eq!(answered.status, 204);
+
+    // The guest moves their copy the same way: no decline.
+    let private = "/dav/calendars/other@example.test/private/";
+    let made = dav_as(&state, OTHER, "MKCALENDAR", private, &[], "").await;
+    assert_eq!(made.status, 201);
+    let kept = format!("{private}meet.ics");
+    let put = dav_as(&state, OTHER, "PUT", &kept, &[], &accepted).await;
+    assert_eq!(put.status, 201);
+    let deleted = dav_as(&state, OTHER, "DELETE", &href, &[], "").await;
+    assert_eq!(deleted.status, 204);
+    let organizer = unfolded(&dav(&state, "GET", &old, &[], "").await.body);
+    assert!(
+        organizer.contains("PARTSTAT=ACCEPTED") && !organizer.contains("DECLINED"),
+        "{organizer}"
+    );
+    // Deleting the last copies still declines and cancels.
+    let deleted = dav_as(&state, OTHER, "DELETE", &kept, &[], "").await;
+    assert_eq!(deleted.status, 204);
+    let organizer = unfolded(&dav(&state, "GET", &old, &[], "").await.body);
+    assert!(organizer.contains("PARTSTAT=DECLINED"), "{organizer}");
+    let messages = objects_in(&state, OTHER, OTHER_INBOX).await.len();
+    assert_eq!(dav(&state, "DELETE", &old, &[], "").await.status, 204);
+    let inbox = objects_in(&state, OTHER, OTHER_INBOX).await;
+    assert_eq!(inbox.len(), messages + 1);
+    assert!(inbox.iter().any(|(_, data)| data.contains("METHOD:CANCEL")));
+}
+
+/// Two copies that say different things: whoever is only in the one deleted
+/// is told, so nobody keeps a meeting that is gone.
+#[tokio::test]
+async fn deleting_a_copy_cancels_for_guests_only_that_copy_has() {
+    let td = tempfile::tempdir().unwrap();
+    let state = state(&td);
+    assert_eq!(dav(&state, "MKCALENDAR", WORK, &[], "").await.status, 201);
+    let third = "third@example.test";
+    let (first, second) = (format!("{CALENDAR}meet.ics"), format!("{WORK}meet.ics"));
+    let one = meeting(&[(OTHER, "NEEDS-ACTION")], "Planning", "");
+    let both = meeting(
+        &[(OTHER, "NEEDS-ACTION"), (third, "NEEDS-ACTION")],
+        "Planning",
+        "",
+    );
+    let third_copy = async || {
+        objects_in(&state, third, "/dav/calendars/third@example.test/default/")
+            .await
+            .remove(0)
+            .1
+    };
+    assert_eq!(dav(&state, "PUT", &first, &[], &one).await.status, 201);
+    assert_eq!(dav(&state, "PUT", &second, &[], &both).await.status, 201);
+    assert!(!third_copy().await.contains("CANCELLED"));
+    assert_eq!(dav(&state, "DELETE", &second, &[], "").await.status, 204);
+    assert!(third_copy().await.contains("STATUS:CANCELLED"));
+    assert_eq!(guest_heard(&state).await, (1, false));
+
+    // A copy without guests does not stand in for the meeting.
+    let alone = event("meet-1", "Planning", "20261012T090000Z");
+    assert_eq!(dav(&state, "PUT", &second, &[], &alone).await.status, 201);
+    assert_eq!(guest_heard(&state).await, (1, false));
+    assert_eq!(dav(&state, "DELETE", &first, &[], "").await.status, 204);
+    assert_eq!(guest_heard(&state).await, (2, true));
+}
+
+#[tokio::test]
+async fn moves_across_a_share_need_rights_on_both_sides() {
+    let td = tempfile::tempdir().unwrap();
+    let state = state(&td);
+    let day = "20261012T090000Z";
+    let owners = format!("{CALENDAR}a.ics");
+    let put = dav(&state, "PUT", &owners, &[], &event("a", "Owner's", day)).await;
+    assert_eq!(put.status, 201);
+    let own = format!("{OTHER_CALENDAR}b.ics");
+    let put = dav_as(
+        &state,
+        OTHER,
+        "PUT",
+        &own,
+        &[],
+        &event("b", "Sharee's", day),
+    )
+    .await;
+    assert_eq!(put.status, 201);
+    let transfer = async |method: &str, from: &str, to: &str| {
+        dav_as(&state, OTHER, method, from, &[("destination", to)], "").await
+    };
+    let shared_a = format!("{SHARED}a.ics");
+    let shared_b = format!("{SHARED}b.ics");
+    let own_a = format!("{OTHER_CALENDAR}a.ics");
+
+    // Without the share the owner's calendar is not there.
+    assert_eq!(transfer("MOVE", &own, &shared_b).await.status, 409);
+    // Read access copies out, and moves nothing out or in.
+    let grant = share_request(OTHER, "read");
+    assert_eq!(dav(&state, "POST", CALENDAR, &[], &grant).await.status, 200);
+    let refused = transfer("MOVE", &shared_a, &own_a).await;
+    assert!(refused.status == 403 && refused.body.contains("<d:unbind/>"));
+    let refused = transfer("MOVE", &own, &shared_b).await;
+    assert!(refused.status == 403 && refused.body.contains("<d:bind/>"));
+    let refused = transfer("COPY", &own, &shared_a).await;
+    assert!(refused.status == 403 && refused.body.contains("<d:write-content/>"));
+    assert_eq!(transfer("COPY", &shared_a, &own_a).await.status, 201);
+    let copied = dav_as(&state, OTHER, "GET", &own_a, &[], "").await;
+    assert!(copied.body.contains("SUMMARY:Owner's"));
+
+    // Write access moves both ways, between the two accounts' databases.
+    let grant = share_request(OTHER, "read-write");
+    assert_eq!(dav(&state, "POST", CALENDAR, &[], &grant).await.status, 200);
+    let token = sync_token(&state, CALENDAR).await;
+    assert_eq!(transfer("MOVE", &own, &shared_b).await.status, 201);
+    assert_eq!(
+        dav_as(&state, OTHER, "GET", &own, &[], "").await.status,
+        404
+    );
+    let owners_b = format!("{CALENDAR}b.ics");
+    assert!(
+        changes_in(&state, CALENDAR, &token)
+            .await
+            .contains(&owners_b)
+    );
+    assert_eq!(transfer("MOVE", &shared_a, &own_a).await.status, 204);
+    assert_eq!(dav(&state, "GET", &owners, &[], "").await.status, 404);
+
+    // A meeting stays with the account it is scheduled for: from another
+    // account's calendar its guests could never be told of a change.
+    let third = "third@example.test";
+    let invite = meeting(&[(third, "NEEDS-ACTION")], "Review", "");
+    let organized = format!("{CALENDAR}meet.ics");
+    assert_eq!(
+        dav(&state, "PUT", &organized, &[], &invite).await.status,
+        201
+    );
+    let refused = transfer(
+        "MOVE",
+        &format!("{SHARED}meet.ics"),
+        &format!("{OTHER_CALENDAR}meet.ics"),
+    )
+    .await;
+    assert_eq!(refused.status, 403);
+    assert_eq!(dav(&state, "GET", &organized, &[], "").await.status, 200);
+    let copies = objects_in(&state, third, "/dav/calendars/third@example.test/default/").await;
+    assert!(!copies[0].1.contains("CANCELLED"));
+}
+
+fn free_busy_query(who: &str) -> String {
+    format!(
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:REQUEST\r\nBEGIN:VFREEBUSY\r\nUID:fb\r\n\
+         DTSTAMP:20261001T000000Z\r\nDTSTART:20261012T000000Z\r\nDTEND:20261013T000000Z\r\n\
+         ORGANIZER:mailto:{USER}\r\nATTENDEE:mailto:{who}\r\nEND:VFREEBUSY\r\nEND:VCALENDAR\r\n"
+    )
+}
+
+#[tokio::test]
+async fn a_transparent_calendar_does_not_make_its_owner_busy() {
+    let td = tempfile::tempdir().unwrap();
+    let state = state(&td);
+    let day = event("a", "Birthdays", "20261012T090000Z");
+    let put = dav(&state, "PUT", &format!("{CALENDAR}a.ics"), &[], &day).await;
+    assert_eq!(put.status, 201);
+    let patch = |inner: &str| {
+        format!(
+            r#"<d:propertyupdate xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:set><d:prop>
+               <c:schedule-calendar-transp>{inner}</c:schedule-calendar-transp></d:prop></d:set>
+               </d:propertyupdate>"#
+        )
+    };
+    let shown = async |user: &str, calendar: &str| {
+        let props = r#"<d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:prop>
+                       <c:schedule-calendar-transp/></d:prop></d:propfind>"#;
+        let depth = [("depth", "0")];
+        dav_as(&state, user, "PROPFIND", calendar, &depth, props)
+            .await
+            .body
+    };
+    let busy = async || {
+        let outbox = "/dav/calendars/user@example.test/outbox/";
+        let kind = [("content-type", "text/calendar; charset=utf-8")];
+        let reply = dav(&state, "POST", outbox, &kind, &free_busy_query(USER)).await;
+        assert_eq!(reply.status, 200, "{}", reply.body);
+        reply.body.contains("FBTYPE=BUSY")
+    };
+    assert!(shown(USER, CALENDAR).await.contains("<c:opaque/>"));
+    assert!(busy().await);
+
+    let set = dav(
+        &state,
+        "PROPPATCH",
+        CALENDAR,
+        &[],
+        &patch("<c:transparent/>"),
+    )
+    .await;
+    assert!(set.body.contains("200 OK"), "{}", set.body);
+    assert!(shown(USER, CALENDAR).await.contains("<c:transparent/>"));
+    assert!(!busy().await);
+    // Not a value the property has: refused, and nothing changes.
+    let odd = dav(&state, "PROPPATCH", CALENDAR, &[], &patch("maybe")).await;
+    assert!(odd.body.contains("403"), "{}", odd.body);
+    assert!(!busy().await);
+    let set = dav(&state, "PROPPATCH", CALENDAR, &[], &patch("<c:opaque/>")).await;
+    assert!(set.body.contains("200 OK"), "{}", set.body);
+    assert!(busy().await);
+
+    // Someone the calendar is shared with does not decide when its owner is
+    // free, and it does not make them busy.
+    let grant = share_request(OTHER, "read-write");
+    assert_eq!(dav(&state, "POST", CALENDAR, &[], &grant).await.status, 200);
+    let refused = dav_as(
+        &state,
+        OTHER,
+        "PROPPATCH",
+        SHARED,
+        &[],
+        &patch("<c:transparent/>"),
+    )
+    .await;
+    assert!(refused.body.contains("403"), "{}", refused.body);
+    assert!(busy().await);
+    assert!(shown(OTHER, SHARED).await.contains("<c:transparent/>"));
+
+    // A new calendar can start out transparent.
+    let make = r#"<c:mkcalendar xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:set><d:prop>
+                  <c:schedule-calendar-transp><c:transparent/></c:schedule-calendar-transp>
+                  </d:prop></d:set></c:mkcalendar>"#;
+    assert_eq!(dav(&state, "MKCALENDAR", WORK, &[], make).await.status, 201);
+    assert!(shown(USER, WORK).await.contains("<c:transparent/>"));
+}
+
+#[tokio::test]
+async fn expand_property_answers_what_apple_calendar_asks() {
+    let td = tempfile::tempdir().unwrap();
+    let state = state(&td);
+    let principal = "/dav/principals/user@example.test/";
+    let report = async |target: &str, properties: &str| {
+        let body = format!(r#"<A:expand-property xmlns:A="DAV:">{properties}</A:expand-property>"#);
+        dav(&state, "REPORT", target, &[("depth", "0")], &body).await
+    };
+    let delegates = report(
+        principal,
+        r#"<A:property name="calendar-proxy-read-for" namespace="http://calendarserver.org/ns/">
+             <A:property name="email-address-set" namespace="http://calendarserver.org/ns/"/>
+             <A:property name="displayname"/></A:property>
+           <A:property name="calendar-proxy-write-for" namespace="http://calendarserver.org/ns/">
+             <A:property name="displayname" namespace="DAV:"/></A:property>
+           <A:property name="nonsense" namespace="urn:x"/>"#,
+    )
+    .await;
+    assert_eq!(delegates.status, 207, "{}", delegates.body);
+    let found = |local: &str| prop_of(&delegates.body, principal, local);
+    assert_eq!(found("calendar-proxy-read-for"), "");
+    assert!(delegates.body.contains("<cs:calendar-proxy-read-for/>"));
+    assert!(delegates.body.contains("<cs:calendar-proxy-write-for/>"));
+    assert!(delegates.body.contains("404"));
+
+    // Links are followed, and a link that leads to no resource stays one.
+    let linked = report(
+        CALENDAR,
+        r#"<A:property name="owner"><A:property name="displayname"/>
+             <A:property name="calendar-user-address-set" namespace="urn:ietf:params:xml:ns:caldav">
+               <A:property name="displayname"/></A:property></A:property>
+           <A:property name="displayname"/>"#,
+    )
+    .await;
+    let owner = prop_of(&linked.body, CALENDAR, "owner");
+    assert!(
+        owner.contains(principal) && owner.contains(USER),
+        "{}",
+        linked.body
+    );
+    assert!(owner.contains("mailto:user@example.test"), "{owner}");
+    let supported = dav(
+        &state,
+        "PROPFIND",
+        principal,
+        &[("depth", "0")],
+        r#"<d:propfind xmlns:d="DAV:"><d:prop><d:supported-report-set/></d:prop></d:propfind>"#,
+    )
+    .await;
+    assert!(supported.body.contains("<d:expand-property/>"));
+
+    // Another account's principal is not reachable this way, nor can a
+    // request make the server follow links without end.
+    let hidden = report("/dav/principals/other@example.test/", "").await;
+    assert_eq!(hidden.status, 404);
+    let around = r#"<A:property name="current-user-principal">"#;
+    let looped = report(
+        principal,
+        &format!("{}{}", around.repeat(40), "</A:property>".repeat(40)),
+    )
+    .await;
+    assert_eq!(looped.status, 207);
+    assert!(looped.body.len() < 5_000, "{}", looped.body.len());
+    let wide = report(
+        principal,
+        &r#"<A:property name="displayname"/>"#.repeat(2_000),
+    )
+    .await;
+    assert_eq!(wide.status, 403);
+    let hostile = report(principal, r#"<A:property name="a/&gt;&lt;b"/>"#).await;
+    assert!(!hostile.body.contains("<b"), "{}", hostile.body);
+}
+
+/// The bodies of the scheduling messages in the guest's inbox.
+async fn guest_mail(state: &Arc<AppState>) -> Vec<String> {
+    objects_in(state, OTHER, OTHER_INBOX)
+        .await
+        .into_iter()
+        .map(|(_, data)| data)
+        .collect()
+}
+
+#[tokio::test]
+async fn a_message_is_sent_again_to_those_the_client_names() {
+    const THIRD: &str = "third@example.test";
+    const THIRD_INBOX: &str = "/dav/calendars/third@example.test/inbox/";
+    let td = tempfile::tempdir().unwrap();
+    let state = state(&td);
+    let meet = format!("{CALENDAR}meet.ics");
+    let guests = [(OTHER, "NEEDS-ACTION"), (THIRD, "NEEDS-ACTION")];
+    let invite = meeting(&guests, "Planning", "");
+    let force = |data: &str, line: &str, with: &str| {
+        let forced = data.replacen(line, &format!("{line};{with}"), 1);
+        assert_ne!(forced, data);
+        forced
+    };
+    assert_eq!(dav(&state, "PUT", &meet, &[], &invite).await.status, 201);
+    let heard = async || {
+        (
+            guest_mail(&state).await.len(),
+            objects_in(&state, THIRD, THIRD_INBOX).await.len(),
+        )
+    };
+    assert_eq!(heard().await, (1, 1));
+    assert_eq!(dav(&state, "PUT", &meet, &[], &invite).await.status, 204);
+    assert_eq!(heard().await, (1, 1));
+
+    // The first attendee line after the organizer's own is OTHER's.
+    let again = force(&invite, "ATTENDEE;CN=Guest", "SCHEDULE-FORCE-SEND=REQUEST");
+    assert_eq!(dav(&state, "PUT", &meet, &[], &again).await.status, 204);
+    assert_eq!(heard().await, (2, 1));
+    let kept = dav(&state, "GET", &meet, &[], "").await.body;
+    assert!(!kept.contains("FORCE-SEND"), "{kept}");
+    assert!(
+        guest_mail(&state)
+            .await
+            .iter()
+            .all(|message| !message.contains("FORCE-SEND"))
+    );
+    // Not for a guest the client itself sends to, nor as another message.
+    for (agent, method) in [("CLIENT", "REQUEST"), ("SERVER", "REPLY")] {
+        let other = format!("{CALENDAR}{agent}.ics");
+        let given = force(
+            &meeting(&guests, "Planning", "").replace("meet-1", agent),
+            "ATTENDEE;CN=Guest",
+            &format!("SCHEDULE-AGENT={agent}"),
+        );
+        assert_eq!(dav(&state, "PUT", &other, &[], &given).await.status, 201);
+        let before = heard().await;
+        let given = force(
+            &given,
+            "ATTENDEE;CN=Guest",
+            &format!("SCHEDULE-FORCE-SEND={method}"),
+        );
+        assert_eq!(dav(&state, "PUT", &other, &[], &given).await.status, 204);
+        assert_eq!(heard().await, before, "{agent}");
+        let kept = dav(&state, "GET", &other, &[], "").await.body;
+        assert!(!kept.contains("FORCE-SEND"), "{kept}");
+        dav(&state, "DELETE", &other, &[], "").await;
+    }
+
+    // The guest's answer, once more.
+    let (href, copy) = objects_in(&state, OTHER, OTHER_CALENDAR)
+        .await
+        .into_iter()
+        .find(|(_, data)| data.contains("UID:meet-1"))
+        .unwrap();
+    let answers = async || {
+        let inbox = "/dav/calendars/user@example.test/inbox/";
+        objects_in(&state, USER, inbox).await.len()
+    };
+    let reply = force(&copy, "ORGANIZER", "SCHEDULE-FORCE-SEND=REPLY");
+    for (data, sent) in [(&copy, 0), (&reply, 1), (&copy, 1)] {
+        let put = dav_as(&state, OTHER, "PUT", &href, &[], data).await;
+        assert_eq!(put.status, 204, "{}", put.body);
+        assert_eq!(answers().await, sent);
+    }
+    let kept = dav_as(&state, OTHER, "GET", &href, &[], "").await.body;
+    assert!(!kept.contains("FORCE-SEND"), "{kept}");
+
+    // Nor is it kept in an event that is none of the user's meetings.
+    let private = force(
+        &invite
+            .replace("meet-1", "alien")
+            .replace(USER, "x@remote.test"),
+        "ORGANIZER",
+        "SCHEDULE-FORCE-SEND=REPLY",
+    );
+    let alien = format!("{CALENDAR}alien.ics");
+    assert_eq!(dav(&state, "PUT", &alien, &[], &private).await.status, 201);
+    let kept = dav(&state, "GET", &alien, &[], "").await.body;
+    assert!(!kept.contains("FORCE-SEND"), "{kept}");
+}

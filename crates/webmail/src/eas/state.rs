@@ -43,10 +43,30 @@ const SCHEMA: &str = "
         filter INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (device_id, collection)
     );
+    CREATE TABLE IF NOT EXISTS sent_messages (
+        device_id TEXT NOT NULL,
+        client_id TEXT NOT NULL,
+        digest BLOB NOT NULL,
+        claim INTEGER NOT NULL,
+        sent INTEGER NOT NULL DEFAULT 0,
+        at INTEGER NOT NULL,
+        PRIMARY KEY (device_id, client_id, digest)
+    );
 ";
 
+/// How many sent messages are remembered per device, and for how long
+/// (seconds): a device that got no answer sends its message again, maybe
+/// only once it is back in reach.
+const MAX_SENT: i64 = 100;
+const SENT_LIFETIME: i64 = 7 * 86_400;
+
+/// When a message still being sent counts as given up (the server stopped
+/// in the middle); a submission times out well before.
+const SENDING_LIFETIME: i64 = 5 * 60;
+
+/// The directory has to be there: made here, it would stand in the place of
+/// a removed account's.
 pub fn open(account_dir: &Path) -> Result<Connection> {
-    std::fs::create_dir_all(account_dir)?;
     let conn = Connection::open(account_dir.join("rmail-eas.sqlite"))?;
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
     conn.execute_batch(SCHEMA)?;
@@ -219,6 +239,118 @@ pub fn save_sync(
     Ok(())
 }
 
+/// What became of the message a device calls by a ClientId.
+pub enum Claim {
+    /// It is the caller's to send.
+    Send(Sending),
+    /// Another request is sending it right now.
+    Underway,
+    Sent,
+}
+
+/// A message being sent. Unless it is reported as sent, the device may send
+/// it again.
+pub struct Sending {
+    conn: Connection,
+    device: String,
+    client_id: String,
+    digest: [u8; 32],
+    /// Tells this claim from a later one on the same message.
+    claim: i64,
+    sent: bool,
+}
+
+/// Take the message `client_id` of a device to send it. Of requests that
+/// come at once, one gets it. Another message, by its `digest`, is one of its
+/// own: a device that uses an id twice would otherwise lose the second.
+pub fn claim_message(
+    conn: Connection,
+    device: &str,
+    client_id: &str,
+    digest: [u8; 32],
+    now: i64,
+) -> Result<Claim> {
+    let transaction =
+        rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)?;
+    transaction.execute(
+        "DELETE FROM sent_messages WHERE at <= CASE sent WHEN 0 THEN ?1 ELSE ?2 END",
+        params![now - SENDING_LIFETIME, now - SENT_LIFETIME],
+    )?;
+    let known: Option<bool> = transaction
+        .query_row(
+            "SELECT sent FROM sent_messages
+             WHERE device_id = ?1 AND client_id = ?2 AND digest = ?3",
+            params![device, client_id, digest],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let claim = rand::random::<i64>();
+    if known.is_none() {
+        transaction.execute(
+            "DELETE FROM sent_messages WHERE sent = 1 AND device_id = ?1 AND rowid NOT IN (
+                 SELECT rowid FROM sent_messages WHERE sent = 1 AND device_id = ?1
+                 ORDER BY at DESC, rowid DESC LIMIT ?2)",
+            params![device, MAX_SENT - 1],
+        )?;
+        transaction.execute(
+            "INSERT INTO sent_messages (device_id, client_id, digest, claim, at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![device, client_id, digest, claim, now],
+        )?;
+    }
+    transaction.commit()?;
+    Ok(match known {
+        Some(true) => Claim::Sent,
+        Some(false) => Claim::Underway,
+        None => Claim::Send(Sending {
+            conn,
+            device: device.to_string(),
+            client_id: client_id.to_string(),
+            digest,
+            claim,
+            sent: false,
+        }),
+    })
+}
+
+impl Sending {
+    /// Whether the account was removed while the message was on its way,
+    /// which can take minutes. Its records went with it, and are not written
+    /// to any more: another account may have its own at that path.
+    fn account_removed(&self) -> bool {
+        rmail_common::sqlite_pool::file_replaced(&self.conn)
+    }
+
+    /// The message is out, whether or not that can be written down.
+    pub fn sent(mut self, now: i64) -> Result<()> {
+        self.sent = true;
+        if self.account_removed() {
+            return Ok(());
+        }
+        self.conn.execute(
+            "INSERT INTO sent_messages (device_id, client_id, digest, claim, sent, at)
+             VALUES (?1, ?2, ?3, ?4, 1, ?5)
+             ON CONFLICT(device_id, client_id, digest) DO UPDATE SET sent = 1, at = excluded.at",
+            params![self.device, self.client_id, self.digest, self.claim, now],
+        )?;
+        Ok(())
+    }
+}
+
+impl Drop for Sending {
+    fn drop(&mut self) {
+        if self.sent || self.account_removed() {
+            return;
+        }
+        // Left behind, it would run out by itself.
+        let _ = self.conn.execute(
+            "DELETE FROM sent_messages
+             WHERE device_id = ?1 AND client_id = ?2 AND digest = ?3 AND claim = ?4 AND sent = 0",
+            params![self.device, self.client_id, self.digest, self.claim],
+        );
+    }
+}
+
 /// Forget a device's state for collections it no longer has.
 pub fn forget_collection(conn: &Connection, device: &str, collection: &str) -> Result<()> {
     conn.execute(
@@ -274,4 +406,63 @@ pub fn save_items(
         params![device, collection, key, serde_json::to_string(items)?, prev_key, prev_items],
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_message_is_sent_once_and_remembered_for_a_while() {
+        let td = tempfile::tempdir().unwrap();
+        let claim = |device: &str, id: &str, now: i64| {
+            claim_message(open(td.path()).unwrap(), device, id, [1; 32], now).unwrap()
+        };
+        let Claim::Send(sending) = claim("phone", "1", 0) else {
+            panic!("new");
+        };
+        assert!(matches!(claim("phone", "1", 1), Claim::Underway));
+        assert!(matches!(claim("tablet", "1", 1), Claim::Send(_)));
+        // One that failed may be sent again.
+        drop(sending);
+        let Claim::Send(sending) = claim("phone", "1", 2) else {
+            panic!("free again");
+        };
+        // The server stopped in the middle; the late one does not take the
+        // claim of the one that came after.
+        let Claim::Send(second) = claim("phone", "1", 2 + SENDING_LIFETIME) else {
+            panic!("given up");
+        };
+        drop(sending);
+        let now = 3 + SENDING_LIFETIME;
+        assert!(matches!(claim("phone", "1", now), Claim::Underway));
+        second.sent(now).unwrap();
+        assert!(matches!(claim("phone", "1", now), Claim::Sent));
+        assert!(matches!(
+            claim("phone", "1", now + SENT_LIFETIME - 1),
+            Claim::Sent
+        ));
+
+        // The newest are kept.
+        for id in 2..=MAX_SENT + 20 {
+            let Claim::Send(sending) = claim("phone", &id.to_string(), now) else {
+                panic!("{id} is new");
+            };
+            sending.sent(now + id).unwrap();
+        }
+        let count: i64 = open(td.path())
+            .unwrap()
+            .query_row("SELECT count(*) FROM sent_messages", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, MAX_SENT);
+        assert!(matches!(claim("phone", "1", now), Claim::Send(_)));
+        assert!(matches!(
+            claim("phone", &(MAX_SENT + 20).to_string(), now),
+            Claim::Sent
+        ));
+        assert!(matches!(
+            claim("phone", "50", now + 50 + SENT_LIFETIME),
+            Claim::Send(_)
+        ));
+    }
 }

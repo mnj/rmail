@@ -381,14 +381,21 @@ pub fn time_bounds(calendar: &Component) -> (Option<i64>, Option<i64>) {
         let mut finish = finish.max(begin) + slack;
         if component.property("RRULE").is_some() || component.property("RDATE").is_some() {
             match component.property("RRULE").and_then(|rule| {
-                rule.value
+                let until = rule
+                    .value
                     .split(';')
-                    .find_map(|part| part.strip_prefix("UNTIL="))
-                    .and_then(parse_date_time)
+                    .find_map(|part| part.strip_prefix("UNTIL="))?;
+                let (at, _) = parse_date_time(until)?;
+                // A date takes in the whole day.
+                Some(if until.trim().len() == 8 {
+                    at + 86_400
+                } else {
+                    at
+                })
             }) {
                 // UNTIL bounds the last start; the last occurrence ends
                 // at most one occurrence length after it.
-                Some((until, _)) if component.property("RDATE").is_none() => {
+                Some(until) if component.property("RDATE").is_none() => {
                     finish = finish.max(until + (finish - begin) + ZONE_SLACK);
                 }
                 _ => open_end = true,
@@ -478,6 +485,18 @@ SUMMARY:Stand\r\n up\r\nDESCRIPTION;LANGUAGE=en:Room \"A\": first floor\r\nEND:V
         )
         .unwrap();
         assert_eq!(time_bounds(&weekly), (Some(1_791_795_600), None));
+        // The last one, on the date in UNTIL, is at 07:30 UTC the day after.
+        let late = parse(
+            "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:x\nDTSTART;TZID=America/Los_Angeles:20260112T233000\nDURATION:PT1H\nRRULE:FREQ=WEEKLY;UNTIL=20260126\nEND:VEVENT\nEND:VCALENDAR\n",
+        )
+        .unwrap();
+        let ends = crate::dav::recur::occurrences(&late, 0, 1_800_000_000)
+            .iter()
+            .map(|found| found.end)
+            .max()
+            .unwrap();
+        assert_eq!(ends, 1_769_502_600);
+        assert!(time_bounds(&late).1.unwrap() >= ends);
         let todo =
             parse("BEGIN:VCALENDAR\nBEGIN:VTODO\nUID:t\nEND:VTODO\nEND:VCALENDAR\n").unwrap();
         assert_eq!(time_bounds(&todo), (None, None));
