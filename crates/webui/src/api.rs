@@ -15,8 +15,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use rmail_common::http::Peer;
-use rmail_common::throttle::AuthThrottle;
-use rmail_common::websession;
+use rmail_common::throttle::{Attempt, AuthThrottle};
+use rmail_common::{two_factor, websession};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -32,6 +32,7 @@ pub(crate) mod dnscheck;
 mod feedback;
 mod organization;
 mod queue;
+mod security;
 pub(crate) mod services;
 
 pub(crate) const SESSION_COOKIE: &str = "rmail_admin";
@@ -50,6 +51,9 @@ pub(crate) struct AdminState {
     /// Credentials loaded at startup; the settings database is checked first
     /// on every login, so later changes take effect without a restart.
     pub file_admin: Option<(String, String)>,
+    /// Names the console may be opened under for the first-run setup, besides
+    /// localhost and plain addresses (see `setup_host_allowed`).
+    pub setup_hosts: Vec<String>,
     /// Where the plain-HTTP listener redirects to; `None` keeps the host.
     pub http_redirect_url: Option<String>,
     pub readiness: ReadinessConfig,
@@ -77,6 +81,7 @@ impl AdminState {
             mail_root,
             db_path,
             file_admin,
+            setup_hosts: Vec::new(),
             http_redirect_url: None,
             readiness,
             config_path: None,
@@ -143,6 +148,7 @@ pub(crate) fn router(state: Shared) -> Router {
         .route("/api/services", get(services::services))
         .route("/api/services/restart", post(restart_services))
         .route("/api/admin/credentials", post(change_credentials))
+        .merge(security::routes())
         .merge(organization::routes())
         .merge(feedback::routes())
         .merge(discovery::protected_routes())
@@ -159,6 +165,7 @@ pub(crate) fn router(state: Shared) -> Router {
         .route("/ready", get(ready))
         .route("/readyz", get(ready))
         .route("/api/session", get(session_info))
+        .route("/api/setup", post(setup))
         .route("/api/login", post(login))
         .route("/api/logout", post(logout))
         .merge(protected)
@@ -251,11 +258,7 @@ async fn log_request(request: Request, next: Next) -> Response {
     let request_id = rmail_common::tracking::new_tracking_id("admin-http");
     let method = request.method().clone();
     let path = request.uri().path().to_string();
-    let peer = request
-        .extensions()
-        .get::<Peer>()
-        .and_then(|peer| peer.0)
-        .map(|address| address.to_string());
+    let peer = request.extensions().get::<Peer>().and_then(Peer::label);
     let response = next.run(request).await;
     web_log!("info", "request_completed", { "request_id": request_id, "peer": peer, "method": method.as_str(), "path": path, "status": response.status().as_u16() });
     response
@@ -306,7 +309,7 @@ async fn reject_cross_site(request: Request, next: Next) -> Response {
     next.run(request).await
 }
 
-/// Authenticate the request and attach the [`Principal`].
+/// Let only the administrator through.
 async fn require_admin(State(state): State<Shared>, mut request: Request, next: Next) -> Response {
     let peer = request
         .extensions()
@@ -314,8 +317,8 @@ async fn require_admin(State(state): State<Shared>, mut request: Request, next: 
         .copied()
         .unwrap_or(Peer(None));
     match authenticate(request.headers(), peer, &state).await {
-        Ok(principal) => {
-            request.extensions_mut().insert(principal);
+        Ok(sign_in) => {
+            request.extensions_mut().insert(sign_in);
             next.run(request).await
         }
         Err(response) => *response,
@@ -324,13 +327,6 @@ async fn require_admin(State(state): State<Shared>, mut request: Request, next: 
 
 // ---------------------------------------------------------------------------
 // Authentication
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Principal {
-    /// No admin credentials exist yet. Only possible on loopback listeners.
-    Setup,
-    Admin(String),
-}
 
 /// 401 response. API clients (curl, Prometheus) get a Basic challenge; the
 /// console's own requests do not, so browsers never show their native dialog.
@@ -346,34 +342,73 @@ fn unauthorized(headers: &HeaderMap) -> Response {
 }
 
 fn too_many_attempts(remaining: Duration) -> Response {
+    let seconds = remaining.as_secs().max(1);
+    let wait = if seconds < 60 {
+        format!("{seconds} seconds")
+    } else {
+        format!("{} minutes", seconds.div_ceil(60))
+    };
     let mut response = error(
         StatusCode::TOO_MANY_REQUESTS,
-        format!(
-            "too many failed sign-in attempts; try again in {} minutes",
-            remaining.as_secs().div_ceil(60)
-        ),
+        format!("too many failed sign-in attempts; try again in {wait}"),
     );
-    if let Ok(value) = HeaderValue::from_str(&remaining.as_secs().to_string()) {
-        response.headers_mut().insert(header::RETRY_AFTER, value);
-    }
+    response
+        .headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from(seconds));
     response
 }
 
-/// Current admin credentials: the settings database wins over the file.
-async fn admin_credentials(state: &AdminState) -> Result<Option<(String, String)>> {
-    if let Some(db_path) = state.db_path.clone() {
-        let stored = blocking(move || {
-            let conn = rmail_common::settings::open(&db_path)?;
-            let user = rmail_common::settings::get_string(&conn, "global.web_admin_user")?;
-            let hash = rmail_common::settings::get_string(&conn, "global.web_admin_password_hash")?;
-            Ok(user.zip(hash))
-        })
-        .await?;
-        if stored.is_some() {
-            return Ok(stored);
+/// The admin account.
+#[derive(Debug, Clone)]
+struct Admin {
+    user: String,
+    hash: String,
+    /// The TOTP secret, with two-factor sign-in on.
+    two_factor: Option<String>,
+}
+
+impl Admin {
+    /// What sessions are bound to: they end when any of it changes.
+    fn credential(&self) -> String {
+        match &self.two_factor {
+            Some(secret) => format!("{}|{secret}", self.hash),
+            None => self.hash.clone(),
         }
     }
-    Ok(state.file_admin.clone())
+}
+
+/// The current admin account: the settings database wins over the file.
+async fn admin_account(state: &AdminState) -> Result<Option<Admin>> {
+    let admin = |(user, hash), two_factor| Admin {
+        user,
+        hash,
+        two_factor,
+    };
+    let Some(db_path) = state.db_path.clone() else {
+        return Ok(state.file_admin.clone().map(|account| admin(account, None)));
+    };
+    let (stored, secret) = blocking(move || {
+        let conn = rmail_common::settings::open(&db_path)?;
+        let user = rmail_common::settings::get_string(&conn, "global.web_admin_user")?;
+        let hash = rmail_common::settings::get_string(&conn, "global.web_admin_password_hash")?;
+        let secret = two_factor::secret_of(Path::new(&db_path), &two_factor::Admin)?;
+        Ok((user.zip(hash), secret))
+    })
+    .await?;
+    Ok(stored
+        .or_else(|| state.file_admin.clone())
+        .map(|account| admin(account, secret)))
+}
+
+/// How a request signed in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SignIn {
+    /// The console's cookie, given out after the password and, with
+    /// two-factor sign-in on, a code.
+    Session,
+    /// HTTP Basic: an app password or, without two-factor sign-in, the
+    /// password.
+    Basic,
 }
 
 fn session_token(headers: &HeaderMap) -> Option<&str> {
@@ -383,13 +418,14 @@ fn session_token(headers: &HeaderMap) -> Option<&str> {
         .and_then(|cookie| websession::cookie_value(cookie, SESSION_COOKIE))
 }
 
-/// The admin named by a valid session cookie, if any.
-fn cookie_user(headers: &HeaderMap, state: &AdminState, user: &str, hash: &str) -> bool {
+/// Whether the request has a valid session cookie of `admin`.
+fn has_session(headers: &HeaderMap, state: &AdminState, admin: &Admin) -> bool {
     session_token(headers).is_some_and(|token| {
         !state.revoked.is_revoked(token)
             && websession::verify(&state.session_key, token).is_some_and(|session| {
-                session.subject == user
-                    && session.binding == websession::credential_binding(&state.session_key, hash)
+                session.subject == admin.user
+                    && session.binding
+                        == websession::credential_binding(&state.session_key, &admin.credential())
             })
     })
 }
@@ -400,15 +436,19 @@ async fn authenticate(
     headers: &HeaderMap,
     peer: Peer,
     state: &AdminState,
-) -> std::result::Result<Principal, Box<Response>> {
-    let credentials = admin_credentials(state)
+) -> std::result::Result<SignIn, Box<Response>> {
+    let admin = admin_account(state)
         .await
         .map_err(|err| error(StatusCode::SERVICE_UNAVAILABLE, err.to_string()))?;
-    let Some((user, hash)) = credentials else {
-        return Ok(Principal::Setup);
+    // Until there is an admin account, creating it (`setup`) is all there is.
+    let Some(admin) = admin else {
+        return Err(Box::new(error(
+            StatusCode::UNAUTHORIZED,
+            "no admin account exists yet; finish the setup first",
+        )));
     };
-    if cookie_user(headers, state, &user, &hash) {
-        return Ok(Principal::Admin(user));
+    if has_session(headers, state, &admin) {
+        return Ok(SignIn::Session);
     }
     let Some((basic_user, basic_password)) = headers
         .get(header::AUTHORIZATION)
@@ -417,17 +457,70 @@ async fn authenticate(
     else {
         return Err(Box::new(unauthorized(headers)));
     };
-    if let Some(remaining) = peer.ip().and_then(|ip| state.throttle.blocked_for(ip)) {
-        return Err(Box::new(too_many_attempts(remaining)));
-    }
-    if check_password(state, &user, &hash, &basic_user, &basic_password).await {
-        Ok(Principal::Admin(user))
-    } else {
-        if let Some(ip) = peer.ip() {
-            state.throttle.record_failure(ip);
+    // Something made at random cannot be guessed, so it is checked before
+    // the limits on guessing apply. It is the only thing Basic takes with
+    // two-factor sign-in on: a password alone must not get around the code.
+    if rmail_common::http::constant_time_eq(admin.user.as_bytes(), basic_user.as_bytes())
+        && let Some(db) = state.db_path.clone()
+    {
+        let password = basic_password.clone();
+        let passed = blocking(move || {
+            two_factor::check_app_password(Path::new(&db), &two_factor::Admin, &password)
+        })
+        .await
+        .unwrap_or(false);
+        if passed {
+            return Ok(SignIn::Basic);
         }
+    }
+    let attempt = begin_attempt(state, peer, headers)
+        .await
+        .map_err(too_many_attempts)?;
+    if admin.two_factor.is_none()
+        && check_password(state, &admin, &basic_user, &basic_password).await
+    {
+        attempt.succeed();
+        Ok(SignIn::Basic)
+    } else {
+        attempt.fail();
         Err(Box::new(unauthorized(headers)))
     }
+}
+
+/// Marks a browser the administrator signed in from, so that guesses made
+/// elsewhere cannot keep them out (see `rmail_common::throttle`). It signs
+/// nothing in by itself: the binding is never a session's.
+const DEVICE_COOKIE: &str = "rmail_admin_device";
+const DEVICE_BINDING: &str = "known-device";
+const DEVICE_TTL_SECS: u64 = 365 * 24 * 60 * 60;
+
+/// Reserve a try at the admin password, or how long to wait. There is one
+/// admin account, so every try counts for it whatever name was typed.
+async fn begin_attempt<'a>(
+    state: &'a AdminState,
+    peer: Peer,
+    headers: &HeaderMap,
+) -> std::result::Result<Attempt<'a>, Duration> {
+    let known_device = headers
+        .get(header::COOKIE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|cookies| websession::cookie_value(cookies, DEVICE_COOKIE))
+        .and_then(|token| websession::verify(&state.session_key, token))
+        .is_some_and(|device| device.binding == DEVICE_BINDING);
+    let mut attempt = state.throttle.begin(peer.ip(), "").await?;
+    attempt.admit_to_account(known_device)?;
+    Ok(attempt)
+}
+
+fn device_cookie(state: &AdminState, user: &str) -> String {
+    let token = websession::sign(&state.session_key, user, DEVICE_BINDING, DEVICE_TTL_SECS);
+    websession::set_cookie(
+        DEVICE_COOKIE,
+        &token,
+        DEVICE_TTL_SECS,
+        state.secure_cookies,
+        "Strict",
+    )
 }
 
 fn parse_basic(header: &str) -> Option<(String, String)> {
@@ -446,8 +539,7 @@ fn parse_basic(header: &str) -> Option<(String, String)> {
 /// API clients do not pay for Argon2 on every request.
 async fn check_password(
     state: &AdminState,
-    user: &str,
-    hash: &str,
+    admin: &Admin,
     given_user: &str,
     given_password: &str,
 ) -> bool {
@@ -456,7 +548,7 @@ async fn check_password(
         .chain_update([0])
         .chain_update(given_password.as_bytes())
         .chain_update([0])
-        .chain_update(hash.as_bytes())
+        .chain_update(admin.hash.as_bytes())
         .finalize()
         .into();
     {
@@ -470,9 +562,10 @@ async fn check_password(
             return true;
         }
     }
-    let user_matches = rmail_common::http::constant_time_eq(user.as_bytes(), given_user.as_bytes());
+    let user_matches =
+        rmail_common::http::constant_time_eq(admin.user.as_bytes(), given_user.as_bytes());
     let valid =
-        rmail_common::auth::verify_password_async(given_password.to_string(), hash.to_string())
+        rmail_common::auth::verify_password_async(given_password.to_string(), admin.hash.clone())
             .await
             .unwrap_or(false)
             && user_matches;
@@ -486,9 +579,9 @@ async fn check_password(
     valid
 }
 
-fn session_cookie(state: &AdminState, user: &str, hash: &str) -> String {
-    let binding = websession::credential_binding(&state.session_key, hash);
-    let token = websession::sign(&state.session_key, user, &binding, SESSION_TTL_SECS);
+fn session_cookie(state: &AdminState, admin: &Admin) -> String {
+    let binding = websession::credential_binding(&state.session_key, &admin.credential());
+    let token = websession::sign(&state.session_key, &admin.user, &binding, SESSION_TTL_SECS);
     websession::set_cookie(
         SESSION_COOKIE,
         &token,
@@ -552,15 +645,15 @@ async fn fallback(method: Method, uri: axum::http::Uri, headers: HeaderMap) -> R
 }
 
 async fn session_info(State(state): State<Shared>, headers: HeaderMap) -> Response {
-    let credentials = match admin_credentials(&state).await {
-        Ok(credentials) => credentials,
+    let admin = match admin_account(&state).await {
+        Ok(admin) => admin,
         Err(err) => return error(StatusCode::SERVICE_UNAVAILABLE, err.to_string()),
     };
-    let setup_required = credentials.is_none();
+    let setup_required = admin.is_none();
     // Only the cookie counts here; Basic credentials are checked on use.
-    let user = credentials
-        .filter(|(user, hash)| cookie_user(&headers, &state, user, hash))
-        .map(|(user, _)| user);
+    let user = admin
+        .filter(|admin| has_session(&headers, &state, admin))
+        .map(|admin| admin.user);
     // The policy is public so the setup screen can check a password before
     // submitting it; it describes rules, not credentials.
     let policy = match password_policy(&state).await {
@@ -568,7 +661,7 @@ async fn session_info(State(state): State<Shared>, headers: HeaderMap) -> Respon
         Err(err) => return error(StatusCode::SERVICE_UNAVAILABLE, err.to_string()),
     };
     Json(json!({
-        "authenticated": setup_required || user.is_some(),
+        "authenticated": user.is_some(),
         "user": user,
         "setup_required": setup_required,
         "password_policy": policy,
@@ -592,46 +685,68 @@ async fn password_policy(state: &AdminState) -> Result<rmail_common::config::Adm
 struct LoginRequest {
     username: String,
     password: String,
+    /// A two-factor or recovery code, once the console asked for it.
+    #[serde(default)]
+    code: Option<String>,
 }
 
 async fn login(
     State(state): State<Shared>,
     Extension(peer): Extension<Peer>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Response {
     let input: LoginRequest = match parse(&body) {
         Ok(input) => input,
         Err(err) => return err.into_response(),
     };
-    if let Some(remaining) = peer.ip().and_then(|ip| state.throttle.blocked_for(ip)) {
-        return too_many_attempts(remaining);
-    }
-    let credentials = match admin_credentials(&state).await {
-        Ok(credentials) => credentials,
+    let attempt = match begin_attempt(&state, peer, &headers).await {
+        Ok(attempt) => attempt,
+        Err(remaining) => return too_many_attempts(remaining),
+    };
+    let admin = match admin_account(&state).await {
+        Ok(admin) => admin,
         Err(err) => return error(StatusCode::SERVICE_UNAVAILABLE, err.to_string()),
     };
-    let Some((user, hash)) = credentials else {
+    let Some(admin) = admin else {
         return error(
             StatusCode::CONFLICT,
             "no admin account exists yet; set a password first",
         );
     };
-    if check_password(&state, &user, &hash, input.username.trim(), &input.password).await {
-        if let Some(ip) = peer.ip() {
-            state.throttle.reset(ip);
-        }
-        web_log!("info", "admin_login", { "peer": peer.0.map(|a| a.to_string()), "user": user });
-        with_cookie(
-            Json(json!({"user": user})),
-            session_cookie(&state, &user, &hash),
-        )
-    } else {
-        if let Some(ip) = peer.ip() {
-            state.throttle.record_failure(ip);
-        }
-        web_log!("warn", "admin_login_failed", { "peer": peer.0.map(|a| a.to_string()) });
+    let reject = |attempt: Attempt<'_>| {
+        attempt.fail();
+        web_log!("warn", "admin_login_failed", { "peer": peer.label() });
         error(StatusCode::UNAUTHORIZED, "invalid username or password")
+    };
+    if !check_password(&state, &admin, input.username.trim(), &input.password).await {
+        return reject(attempt);
     }
+    if admin.two_factor.is_some() {
+        let Some(code) = input.code.filter(|code| !code.trim().is_empty()) else {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({"error": "enter the code from your authenticator app", "two_factor": true})),
+            )
+                .into_response();
+        };
+        if !security::code_passes(&state, code).await {
+            attempt.fail();
+            web_log!("warn", "admin_login_failed", { "peer": peer.label(), "reason": "code" });
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({"error": "that code is not right", "two_factor": true})),
+            )
+                .into_response();
+        }
+    }
+    attempt.succeed();
+    web_log!("info", "admin_login", { "peer": peer.label(), "user": admin.user });
+    let response = with_cookie(
+        Json(json!({"user": admin.user})),
+        session_cookie(&state, &admin),
+    );
+    with_cookie(response, device_cookie(&state, &admin.user))
 }
 
 async fn logout(State(state): State<Shared>, headers: HeaderMap) -> Response {
@@ -761,8 +876,13 @@ async fn delete_account(State(state): State<Shared>, body: Bytes) -> Response {
         Ok(input) => input,
         Err(err) => return err.into_response(),
     };
+    let root = state.mail_root.clone();
     outcome(
-        blocking(move || delete_account_sync(&db, input).map(|_| json!({"result": "ok"}))).await,
+        blocking(move || {
+            delete_account_sync(&root, &db, input)
+                .map(|removed| json!({"result": "ok", "kept_at": removed.kept_at}))
+        })
+        .await,
         StatusCode::BAD_REQUEST,
     )
 }
@@ -785,6 +905,9 @@ async fn reset_two_factor(State(state): State<Shared>, body: Bytes) -> Response 
     };
     outcome(
         blocking(move || {
+            if !rmail_common::db::mailbox_exists(Path::new(&db), &input.address)? {
+                anyhow::bail!("no mailbox {}", input.address);
+            }
             let removed = rmail_common::two_factor::disable(Path::new(&db), &input.address)?;
             Ok(json!({ "result": if removed { "reset" } else { "not_enabled" } }))
         })
@@ -1423,7 +1546,7 @@ async fn update_settings(
     })
     .await;
     if let Ok(view) = &result {
-        web_log!("info", "settings_updated", { "peer": peer.0.map(|a| a.to_string()), "revision": view["revision"] });
+        web_log!("info", "settings_updated", { "peer": peer.label(), "revision": view["revision"] });
     }
     outcome(result, StatusCode::UNPROCESSABLE_ENTITY)
 }
@@ -1451,7 +1574,7 @@ async fn restart_services(
     })
     .await;
     if let Ok(body) = &result {
-        web_log!("info", "services_restart_requested", { "peer": peer.0.map(|a| a.to_string()), "services": body["restarting"] });
+        web_log!("info", "services_restart_requested", { "peer": peer.label(), "services": body["restarting"] });
     }
     outcome(result, StatusCode::BAD_REQUEST)
 }
@@ -1460,13 +1583,152 @@ async fn restart_services(
 struct CredentialsRequest {
     username: String,
     #[serde(default)]
-    current_password: Option<String>,
+    current_password: String,
     new_password: String,
+    /// Leave the app passwords for scripts working.
+    #[serde(default)]
+    keep_app_passwords: bool,
+}
+
+/// The username as stored, if it and the password are acceptable.
+async fn check_new_credentials(
+    state: &AdminState,
+    username: &str,
+    password: &str,
+) -> std::result::Result<String, Box<Response>> {
+    let username = username.trim().to_string();
+    if username.is_empty() || username.contains(':') {
+        return Err(Box::new(error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "username must be non-empty and must not contain ':'",
+        )));
+    }
+    let policy = password_policy(state)
+        .await
+        .map_err(|err| error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
+    policy
+        .check(&username, password)
+        .map_err(|message| error(StatusCode::UNPROCESSABLE_ENTITY, message))?;
+    Ok(username)
+}
+
+async fn hash_password(password: String) -> Result<String> {
+    blocking(move || {
+        use argon2::password_hash::{PasswordHasher, SaltString};
+        let salt = SaltString::generate(&mut rand::rngs::OsRng);
+        argon2::Argon2::default()
+            .hash_password(password.as_bytes(), &salt)
+            .map(|hash| hash.to_string())
+            .map_err(|err| anyhow!(err.to_string()))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct SetupRequest {
+    code: String,
+    username: String,
+    password: String,
+}
+
+/// Whether the first-run setup may be used under this `Host`: this machine,
+/// a plain address, or a name the server is configured with. Any other name
+/// was pointed here by someone else, as in DNS rebinding.
+fn setup_host_allowed(state: &AdminState, headers: &HeaderMap) -> bool {
+    let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let name = match host.strip_prefix('[') {
+        Some(rest) => rest.split_once(']').map_or(rest, |(ip, _)| ip),
+        None => host.rsplit_once(':').map_or(host, |(name, _)| name),
+    };
+    let name = name.trim_end_matches('.');
+    name.eq_ignore_ascii_case("localhost")
+        || name.parse::<std::net::IpAddr>().is_ok()
+        || state
+            .setup_hosts
+            .iter()
+            .any(|known| known.eq_ignore_ascii_case(name))
+}
+
+/// Create the first admin account with the setup code from the log (see
+/// `rmail_common::admin_setup`).
+async fn setup(
+    State(state): State<Shared>,
+    Extension(peer): Extension<Peer>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let db = match require_db(&state) {
+        Ok(db) => db,
+        Err(err) => return err.into_response(),
+    };
+    if !setup_host_allowed(&state, &headers) {
+        return error(
+            StatusCode::FORBIDDEN,
+            "open the console as localhost, by address, or under the server's own name to set it up",
+        );
+    }
+    let input: SetupRequest = match parse(&body) {
+        Ok(input) => input,
+        Err(err) => return err.into_response(),
+    };
+    match admin_account(&state).await {
+        Ok(None) => {}
+        Ok(Some(_)) => return error(StatusCode::CONFLICT, "an admin account exists already"),
+        Err(err) => return error(StatusCode::SERVICE_UNAVAILABLE, err.to_string()),
+    }
+    let username = match check_new_credentials(&state, &input.username, &input.password).await {
+        Ok(username) => username,
+        Err(response) => return *response,
+    };
+    let attempt = match state.throttle.begin(peer.ip(), "setup").await {
+        Ok(attempt) => attempt,
+        Err(remaining) => return too_many_attempts(remaining),
+    };
+    let hash = match hash_password(input.password).await {
+        Ok(hash) => hash,
+        Err(err) => return error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    };
+    let (code, stored_user, stored_hash) = (input.code, username.clone(), hash.clone());
+    let created = blocking(move || {
+        let mut conn = rmail_common::settings::open(&db)?;
+        rmail_common::admin_setup::create(&mut conn, &code, &stored_user, &stored_hash)
+    })
+    .await;
+    match created {
+        Ok(rmail_common::admin_setup::Outcome::Created) => {
+            attempt.succeed();
+            web_log!("info", "admin_account_created", { "peer": peer.label(), "user": username });
+            let admin = Admin {
+                user: username.clone(),
+                hash,
+                two_factor: None,
+            };
+            let response = with_cookie(
+                Json(json!({"user": username})),
+                session_cookie(&state, &admin),
+            );
+            with_cookie(response, device_cookie(&state, &username))
+        }
+        Ok(rmail_common::admin_setup::Outcome::WrongCode) => {
+            attempt.fail();
+            web_log!("warn", "admin_setup_refused", { "peer": peer.label() });
+            error(
+                StatusCode::FORBIDDEN,
+                "that is not the current setup code; a new one is made each time the console starts",
+            )
+        }
+        Ok(rmail_common::admin_setup::Outcome::Done) => {
+            error(StatusCode::CONFLICT, "an admin account exists already")
+        }
+        Err(err) => error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    }
 }
 
 async fn change_credentials(
     State(state): State<Shared>,
-    Extension(principal): Extension<Principal>,
+    Extension(sign_in): Extension<SignIn>,
     body: Bytes,
 ) -> Response {
     let Some(db) = state.db_path.clone() else {
@@ -1479,71 +1741,32 @@ async fn change_credentials(
         Ok(input) => input,
         Err(err) => return err.into_response(),
     };
-    let username = input.username.trim().to_string();
-    if username.is_empty() || username.contains(':') {
-        return error(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "username must be non-empty and must not contain ':'",
-        );
-    }
-    let policy = match password_policy(&state).await {
-        Ok(policy) => policy,
-        Err(err) => return error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    let username = match check_new_credentials(&state, &input.username, &input.new_password).await {
+        Ok(username) => username,
+        Err(response) => return *response,
     };
-    if let Err(message) = policy.check(&username, &input.new_password) {
-        return error(StatusCode::UNPROCESSABLE_ENTITY, message);
-    }
-    // Setup mode (no credentials yet) needs no current password.
-    if let Principal::Admin(_) = principal {
-        let (user, hash) = match admin_credentials(&state).await {
-            Ok(Some(credentials)) => credentials,
-            Ok(None) => return error(StatusCode::CONFLICT, "admin credentials disappeared"),
-            Err(err) => return error(StatusCode::SERVICE_UNAVAILABLE, err.to_string()),
-        };
-        let current = input.current_password.unwrap_or_default();
-        if !check_password(&state, &user, &hash, &user, &current).await {
-            return error(StatusCode::FORBIDDEN, "current password is incorrect");
-        }
-    }
-    let new_password = input.new_password;
-    let hash = match blocking(move || {
-        use argon2::password_hash::{PasswordHasher, SaltString};
-        let salt = SaltString::generate(&mut rand::rngs::OsRng);
-        argon2::Argon2::default()
-            .hash_password(new_password.as_bytes(), &salt)
-            .map(|hash| hash.to_string())
-            .map_err(|err| anyhow!(err.to_string()))
-    })
-    .await
-    {
+    let mut admin = match security::confirmed(&state, sign_in, &input.current_password).await {
+        Ok(admin) => admin,
+        Err(response) => return *response,
+    };
+    let hash = match hash_password(input.new_password).await {
         Ok(hash) => hash,
         Err(err) => return error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
     };
     let (stored_user, stored_hash) = (username.clone(), hash.clone());
+    let keep = input.keep_app_passwords;
     let result = blocking(move || {
-        let mut conn = rmail_common::settings::open(&db)?;
-        rmail_common::settings::write_raw(
-            &mut conn,
-            &BTreeMap::from([
-                (
-                    "global.web_admin_user".to_string(),
-                    Some(Value::from(stored_user)),
-                ),
-                (
-                    "global.web_admin_password_hash".to_string(),
-                    Some(Value::from(stored_hash)),
-                ),
-            ]),
-        )
+        rmail_common::admin_setup::change(Path::new(&db), &stored_user, &stored_hash, keep)
     })
     .await;
     match result {
-        Ok(_) => {
-            web_log!("info", "admin_credentials_changed", { "user": username });
+        Ok(revoked) => {
+            web_log!("info", "admin_credentials_changed", { "user": username, "app_passwords_removed": revoked });
             // The new hash invalidates every other session; keep this one.
+            (admin.user, admin.hash) = (username.clone(), hash);
             with_cookie(
                 Json(json!({"user": username})),
-                session_cookie(&state, &username, &hash),
+                session_cookie(&state, &admin),
             )
         }
         Err(err) => error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),

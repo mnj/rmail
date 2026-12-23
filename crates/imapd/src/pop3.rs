@@ -14,6 +14,7 @@ use anyhow::{Context, Result};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use once_cell::sync::Lazy;
+use rmail_common::access::Access;
 use rmail_common::auth::{PasswordAuthResult, authenticate_password};
 use rmail_common::imap_state::{self, Message};
 use rmail_common::runtime::GracefulShutdown;
@@ -150,6 +151,8 @@ struct Session {
     db_path: String,
     pending_user: Option<String>,
     mailbox: Option<Transaction>,
+    /// What the user signed in with; the session ends with it.
+    access: Option<Access>,
 }
 
 struct Transaction {
@@ -199,6 +202,7 @@ pub(crate) async fn serve(
         db_path,
         pending_user: None,
         mailbox: None,
+        access: None,
     };
     session.send(b"+OK rMail POP3 ready\r\n").await?;
     loop {
@@ -231,6 +235,14 @@ pub(crate) async fn serve(
             .split_once(' ')
             .map(|(_, rest)| rest)
             .filter(|rest| !rest.is_empty());
+        if let Some(access) = &mut session.access
+            && access.ended(std::path::Path::new(&session.db_path)).await
+        {
+            session
+                .send(b"-ERR [AUTH] Signed out: the account or its password has changed\r\n")
+                .await?;
+            return Ok(());
+        }
         // A malformed line must never reveal a password in the log.
         match session.dispatch(&command, &args, rest).await? {
             Flow::Continue => {}
@@ -566,6 +578,7 @@ impl Session {
             messages,
             deleted: HashSet::new(),
         });
+        self.access = Some(Access::to(&mailbox));
         self.ok(&format!("Logged in, {count} messages")).await
     }
 
@@ -1000,6 +1013,53 @@ mod tests {
             .expect("reply in time")
             .unwrap();
         line
+    }
+
+    #[tokio::test]
+    async fn a_session_ends_with_its_account() {
+        let env = two();
+        let who = format!("{}@example.test", env.local);
+        let (client, server) = duplex(1 << 20);
+        let task = tokio::spawn(serve(
+            Box::new(server),
+            Some(LOOPBACK.parse().unwrap()),
+            None,
+            false,
+            env.root.clone(),
+            env.db.clone(),
+        ));
+        let mut client = BufReader::new(client);
+        client
+            .get_mut()
+            .write_all(format!("{}DELE 1\r\n", env.login()).as_bytes())
+            .await
+            .unwrap();
+        for _ in 0..3 {
+            read_reply(&mut client).await;
+        }
+        assert!(read_reply(&mut client).await.starts_with("+OK"));
+        let (root, db) = (
+            std::path::Path::new(&env.root),
+            std::path::Path::new(&env.db),
+        );
+        rmail_common::accounts::remove(db, root, &who).unwrap();
+        rmail_common::db::add_mailbox(db, &who, Some("plain:other"), None, None).unwrap();
+        imap_state::deliver_message(root, "example.test", &env.local, M1).unwrap();
+        // Neither read from the new account nor deletions carried out there.
+        client
+            .get_mut()
+            .write_all(b"RETR 1\r\nQUIT\r\n")
+            .await
+            .unwrap();
+        let mut rest = String::new();
+        timeout(Duration::from_secs(10), client.read_to_string(&mut rest))
+            .await
+            .expect("closed in time")
+            .unwrap();
+        assert!(rest.starts_with("-ERR [AUTH]"), "{rest}");
+        assert_eq!(rest.lines().count(), 1, "{rest}");
+        task.await.unwrap().unwrap();
+        assert_eq!(inbox_count(&env), 1);
     }
 
     #[tokio::test]

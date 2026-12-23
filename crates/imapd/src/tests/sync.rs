@@ -134,6 +134,14 @@ impl Fixture {
         read_until_contains_bounded(&mut self.reader, needle).await
     }
 
+    /// Whether the server closes the connection without saying more.
+    pub(super) async fn closed(&mut self) -> bool {
+        let mut rest = Vec::new();
+        let read = self.reader.read_to_end(&mut rest);
+        let read = tokio::time::timeout(std::time::Duration::from_secs(5), read).await;
+        matches!(read, Ok(Ok(0)))
+    }
+
     /// Deliver a message as the MTA does, so it is \Recent.
     pub(super) fn deliver_recent(&mut self) {
         let (_, uid) = rmail_common::imap_state::deliver_message(

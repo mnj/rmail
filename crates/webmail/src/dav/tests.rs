@@ -1496,3 +1496,33 @@ async fn attendees_invited_at_an_alias_answer_as_it() {
         "the reply under the alias reached the organizer: {organizer}"
     );
 }
+
+#[tokio::test]
+async fn multiget_answers_each_object_once_and_not_without_end() {
+    let td = tempfile::tempdir().unwrap();
+    let state = state(&td);
+    let put = dav(
+        &state,
+        "PUT",
+        &format!("{CALENDAR}one.ics"),
+        &[("content-type", "text/calendar")],
+        &event("one", "One", "20261013T090000Z"),
+    )
+    .await;
+    assert_eq!(put.status, 201, "{}", put.body);
+    let report = |hrefs: String| {
+        format!(
+            r#"<c:calendar-multiget xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:prop><c:calendar-data/></d:prop>{hrefs}</c:calendar-multiget>"#
+        )
+    };
+    let same = format!("<d:href>{CALENDAR}one.ics</d:href><d:href>{CALENDAR}%6Fne.ics</d:href>");
+    let answer = dav(&state, "REPORT", CALENDAR, &[], &report(same.repeat(500))).await;
+    assert_eq!(answer.status, 207);
+    assert_eq!(answer.body.matches("SUMMARY:One").count(), 1);
+    let many: String = (0..=10_000)
+        .map(|n| format!("<d:href>{CALENDAR}{n}.ics</d:href>"))
+        .collect();
+    let refused = dav(&state, "REPORT", CALENDAR, &[], &report(many)).await;
+    assert_eq!(refused.status, 403);
+    assert!(refused.body.contains("number-of-matches-within-limits"));
+}

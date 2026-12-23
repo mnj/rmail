@@ -51,6 +51,7 @@ const TRACKING: &[&str] = &["smtpd", "outbound"];
 const SMTP_IDENTITY: &[&str] = &["smtpd", "outbound"];
 const WEB: &[&str] = &["web"];
 const WEBMAIL: &[&str] = &["webmail"];
+const HTTP: &[&str] = &["web", "webmail"];
 const CLASSIFIER: &[&str] = &["classifier"];
 const OUTBOUND: &[&str] = &["outbound"];
 const ALL: &[&str] = &["smtpd", "imapd", "outbound", "web", "webmail", "classifier"];
@@ -128,7 +129,7 @@ pub const GROUPS: &[SettingGroup] = &[
     SettingGroup {
         id: "limits",
         label: "Limits",
-        description: "The largest message, and resource-exhaustion controls for IMAP and SMTP listeners.",
+        description: "The largest message, and resource-exhaustion controls for the IMAP, SMTP and web listeners.",
     },
     SettingGroup {
         id: "filtering",
@@ -963,6 +964,30 @@ pub const SETTINGS: &[SettingSpec] = &[
         "Load balancer addresses or networks (e.g. 10.0.0.0/8), one per line. Their SMTP, IMAP, POP3 and ManageSieve connections must start with a HAProxy PROXY header (v1 or v2) carrying the client address. Empty disables it.",
         SettingKind::List,
         MAIL,
+    ),
+    spec(
+        "security.http_max_connections",
+        "limits",
+        "Web connections",
+        "Open connections the admin console and webmail each accept, phones waiting for new mail included.",
+        int(16, 1_000_000),
+        HTTP,
+    ),
+    spec(
+        "security.http_max_connections_per_client",
+        "limits",
+        "Web connections / client address",
+        "Everyone behind one NAT shares an address (IPv6: a /64), and every phone and mail app may hold a connection open, so leave room for a whole office. For clients of a trusted proxy this limits requests in progress.",
+        int(8, 1_000_000),
+        HTTP,
+    ),
+    spec(
+        "security.http_trusted_proxies",
+        "limits",
+        "Trusted web proxies",
+        "Reverse proxies in front of the admin console and webmail (addresses or networks such as 10.0.0.0/8, one per line). For their connections the client's address is taken from X-Forwarded-For or Forwarded, for sign-in limits, connection limits and logs. Without this everyone behind a proxy shares its address. List only proxies you run: they can claim any address.",
+        SettingKind::List,
+        HTTP,
     ),
     spec(
         "security.dnsbl_zones",
@@ -2127,6 +2152,8 @@ pub fn validate_semantics(config: &Config) -> Result<()> {
         crate::proxy::Network::parse(network)
             .map_err(|error| anyhow!("security.proxy_protocol_trusted_networks: {error:#}"))?;
     }
+    crate::http::TrustedProxies::parse(&config.security.http_trusted_proxies)
+        .map_err(|error| anyhow!("security.http_trusted_proxies: {error:#}"))?;
     let policy = &config.security.admin_password_policy;
     if policy.min_length > policy.max_length {
         bail!(

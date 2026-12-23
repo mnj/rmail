@@ -1,5 +1,7 @@
 use std::net::SocketAddr;
 
+use rmail_common::access::Access;
+
 use crate::{
     auth::{self, PasswordAuthResult},
     parser,
@@ -8,7 +10,7 @@ use crate::{
 
 pub(crate) struct Outcome {
     pub(crate) response: Response,
-    pub(crate) authenticated_mailbox: Option<String>,
+    pub(crate) access: Option<Access>,
 }
 
 pub(crate) async fn handle(
@@ -43,7 +45,7 @@ pub(crate) async fn handle(
 
     rmail_common::structured_log!(
         "info", "imapd", "login_attempted",
-        { "peer": peer.map(|address| address.to_string()), "user": user, "credential_bytes": password.len() }
+        { "peer": peer.map(|address| address.to_string()), "user": user }
     );
     match auth::verify_password(db_path, &user, &password).await {
         PasswordAuthResult::Success(mailbox) => {
@@ -57,7 +59,7 @@ pub(crate) async fn handle(
                     StatusLine::tagged(tag, Status::Ok, "LOGIN completed")
                         .with_code(format!("CAPABILITY {authenticated_capabilities}")),
                 ),
-                authenticated_mailbox: Some(address),
+                access: Some(Access::to(&mailbox)),
             }
         }
         PasswordAuthResult::Rejected => {
@@ -97,6 +99,6 @@ fn failure(tag: &str, status: Status, text: impl Into<String>, code: Option<&str
     }
     Outcome {
         response: Response::new().status(line),
-        authenticated_mailbox: None,
+        access: None,
     }
 }

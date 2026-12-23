@@ -12,6 +12,7 @@ anyhow = "1.0"
 rmail_common = { path = "../common" }
 rmail_queue_manager = { path = "../queue-manager" }
 base64 = "0.21"
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 argon2 = "0.5"
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }

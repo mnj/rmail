@@ -9,7 +9,6 @@ use argon2::{
 };
 use rand::rngs::OsRng;
 use rmail_common::config::Config;
-use rmail_common::http::serve_connection;
 use rmail_common::net::bind_tcp_listener_with_config;
 use rmail_common::runtime::GracefulShutdown;
 use rmail_queue_manager::spool::Spool;
@@ -351,6 +350,10 @@ struct AccountRequest {
     password_hash: Option<String>,
     /// Storage quota in MiB. Zero removes the limit; absent keeps it.
     quota_mib: Option<u64>,
+    /// With a new password: leave the mailbox's app passwords working. By
+    /// default they stop, as whoever knew the old password may have made some.
+    #[serde(default)]
+    keep_app_passwords: bool,
 }
 
 /// Whether a request creates a mailbox or changes one. Each refuses the
@@ -476,6 +479,30 @@ fn scan_maildirs_sync(mail_root: &std::path::Path) -> Result<Stats> {
         delivered_count: 0,
         outbound_pending: count_queue_entries_sync(mail_root)?,
     })
+}
+
+/// Removals that were cut off, by a crash or a full disk. This can wait for an
+/// account that is in use.
+fn finish_removals(db: &Path, mail_root: &Path) {
+    match rmail_common::accounts::finish_removals(db, mail_root) {
+        Ok(removals) => {
+            for (address, removal) in removals {
+                match removal {
+                    Ok(removed) => web_log!("info", "account_removal_finished", {
+                        "address": address,
+                        "kept_at": removed.kept_at.map(|path| path.display().to_string()),
+                    }),
+                    Err(error) => web_log!("error", "account_removal_unfinished", {
+                        "address": address,
+                        "error": format!("{error:#}"),
+                    }),
+                }
+            }
+        }
+        Err(error) => {
+            web_log!("error", "account_removals_unread", { "error": format!("{error:#}") })
+        }
+    }
 }
 
 fn split_address(address: &str) -> Option<(&str, &str)> {
@@ -642,6 +669,7 @@ fn write_account_sync(
         password_hash,
         scram,
     };
+    let new_password = password.password_hash.is_some();
     let maildir_path = mail_root.join(domain).join(local).join("Maildir");
     match write {
         AccountWrite::Create => {
@@ -666,15 +694,23 @@ fn write_account_sync(
         }
     }
     rmail_common::maildir::ensure_maildir(&maildir_path)?;
+    if write == AccountWrite::Update && new_password && !req.keep_app_passwords {
+        // After the change, so that the old password cannot make another.
+        rmail_common::accounts::revoke_access(Path::new(db_path), mail_root, &address)?;
+    }
     if let Some(quota_bytes) = quota_bytes {
         rmail_common::imap_state::set_storage_quota(mail_root, domain, local, quota_bytes)?;
     }
     Ok(())
 }
 
-fn delete_account_sync(db_path: &str, req: AccountDeleteRequest) -> Result<()> {
+fn delete_account_sync(
+    mail_root: &Path,
+    db_path: &str,
+    req: AccountDeleteRequest,
+) -> Result<rmail_common::accounts::Removed> {
     let address = normalize_address(&req.address)?;
-    rmail_common::db::remove_mailbox(db_path, &address)
+    rmail_common::accounts::remove(Path::new(db_path), mail_root, &address)
 }
 
 fn upsert_alias_sync(db_path: &str, req: AliasRequest) -> Result<()> {
@@ -847,14 +883,13 @@ async fn handle_connection<S>(
     stream: S,
     peer: String,
     mail_root: PathBuf,
-    admin_user: Option<String>,
-    admin_hash: Option<String>,
+    admin: Option<(String, String)>,
     db_path: Option<String>,
     readiness: ReadinessConfig,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let state = api::AdminState::new(mail_root, db_path, admin_user.zip(admin_hash), readiness);
+    let state = api::AdminState::new(mail_root, db_path, admin, readiness);
     api::serve(stream, peer, Arc::new(state)).await;
 }
 
@@ -930,62 +965,6 @@ fn settings_view_sync(db_path: &str) -> Result<serde_json::Value> {
     Ok(view)
 }
 
-/// Accept connections on `listener` until shutdown, terminating TLS when a
-/// context is available.
-fn spawn_listener(
-    listeners: &mut JoinSet<()>,
-    addr: String,
-    listener: tokio::net::TcpListener,
-    app: axum::Router,
-    tls: rmail_common::tls::ServerTlsReceiver,
-    listener_shutdown: GracefulShutdown,
-) {
-    listeners.spawn(async move {
-        let mut shutdown_signal = listener_shutdown.subscribe();
-        loop {
-            if *shutdown_signal.borrow() {
-                break;
-            }
-            let (stream, peer) = tokio::select! {
-                _ = shutdown_signal.changed() => break,
-                accepted = listener.accept() => match accepted {
-                    Ok(value) => value,
-                    Err(e) => {
-                        web_log!("error", "listener_accept_failed", { "address": addr, "error": e.to_string() });
-                        break;
-                    }
-                },
-            };
-            let session = listener_shutdown.start_session();
-            let tls_context = tls.borrow().clone();
-            let app = app.clone();
-            let stop = listener_shutdown.subscribe();
-            tokio::spawn(async move {
-                let _session = session;
-                let served = match tls_context {
-                    Some(context) => {
-                        match timeout(Duration::from_secs(15), context.acceptor.accept(stream)).await {
-                            Ok(Ok(stream)) => serve_connection(stream, Some(peer), app, Some(stop)).await,
-                            Ok(Err(error)) => {
-                                web_log!("error", "tls_handshake_failed", { "peer": peer.to_string(), "error": error.to_string() });
-                                return;
-                            }
-                            Err(_) => {
-                                web_log!("warn", "tls_handshake_timeout", { "peer": peer.to_string() });
-                                return;
-                            }
-                        }
-                    }
-                    None => serve_connection(stream, Some(peer), app, Some(stop)).await,
-                };
-                if let Err(error) = served {
-                    web_log!("debug", "connection_error", { "peer": peer.to_string(), "error": error.to_string() });
-                }
-            });
-        }
-    });
-}
-
 #[tokio::main]
 async fn main() -> Result<()> {
     rmail_common::logfile::record_exit(run().await)
@@ -1026,8 +1005,16 @@ async fn run() -> Result<()> {
     let mut conn = rmail_common::settings::open(&cfg.global.db_path)?;
     state.session_key =
         rmail_common::settings::internal_secret(&mut conn, "admin_session_key")?.into_bytes();
-    // Without credentials the console runs in first-run setup mode, where the
-    // first visitor chooses the admin password. Never allow that remotely.
+    state.setup_hosts = cfg
+        .global
+        .hostname
+        .iter()
+        .chain(&cfg.acme.domains)
+        .cloned()
+        .collect();
+    // Without credentials the console only offers to create them, with the
+    // code logged here. Never allow that remotely, where it would travel
+    // over a connection nobody has vouched for yet.
     let has_credentials =
         cfg.global.web_admin_user.is_some() && cfg.global.web_admin_password_hash.is_some();
     if !has_credentials {
@@ -1043,7 +1030,13 @@ async fn run() -> Result<()> {
                 exposed.join(", ")
             );
         }
-        web_log!("warn", "admin_setup_mode", { "reason": "no admin credentials configured; the first visitor on a loopback listener sets them" });
+    }
+    if let Some(code) = rmail_common::admin_setup::start(&mut conn)? {
+        web_log!("warn", "admin_setup_mode", { "setup_code": code, "reason": "no admin account exists; open the console on this machine and enter the setup code (also shown by `rmail_ctl setup-code`)" });
+    }
+    if let Some(db) = &state.db_path {
+        let (db, mail_root) = (PathBuf::from(db), state.mail_root.clone());
+        std::thread::spawn(move || finish_removals(&db, &mail_root));
     }
     let state = Arc::new(state);
     let app = api::router(state.clone());
@@ -1060,17 +1053,15 @@ async fn run() -> Result<()> {
     );
     let listener_config = cfg.global.tcp_listener.clone();
     let shutdown = GracefulShutdown::new();
+    let server = rmail_common::http::HttpServer::new("web", &cfg.security, shutdown.clone())?;
     let mut listeners = JoinSet::new();
     for addr in bind_addrs {
         let listener = bind_tcp_listener_with_config(&addr, &listener_config)?;
         web_log!("info", "listener_started", { "address": addr, "tls_configured": tls_active });
-        spawn_listener(
-            &mut listeners,
-            addr,
-            listener,
-            app.clone(),
-            tls.1.clone(),
-            shutdown.clone(),
+        listeners.spawn(
+            server
+                .clone()
+                .listen(addr, listener, app.clone(), tls.1.clone()),
         );
     }
     // Plain HTTP (port 80): ACME challenges and a redirect to HTTPS.
@@ -1079,13 +1070,10 @@ async fn run() -> Result<()> {
         let listener = bind_tcp_listener_with_config(&addr, &listener_config)
             .with_context(|| format!("binding the plain HTTP listener {addr}"))?;
         web_log!("info", "http_listener_started", { "address": addr });
-        spawn_listener(
-            &mut listeners,
-            addr,
-            listener,
-            http_app.clone(),
-            no_tls.clone(),
-            shutdown.clone(),
+        listeners.spawn(
+            server
+                .clone()
+                .listen(addr, listener, http_app.clone(), no_tls.clone()),
         );
     }
     rmail_common::heartbeat::spawn(&mail_root, "web");
@@ -1111,6 +1099,20 @@ mod tests {
     use tempfile::tempdir;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
+
+    /// The admin account of tests that are not about signing in; their
+    /// requests are sent as this admin.
+    fn test_admin() -> Option<(String, String)> {
+        Some(("admin".into(), "plain:test".into()))
+    }
+
+    fn as_test_admin(request: String) -> String {
+        if request.contains("\r\nAuthorization:") || request.contains("\r\nCookie:") {
+            return request;
+        }
+        let basic = base64::Engine::encode(&base64::prelude::BASE64_STANDARD, "admin:test");
+        request.replacen("\r\n", &format!("\r\nAuthorization: Basic {basic}\r\n"), 1)
+    }
 
     async fn send_request(mail_root: PathBuf, request: String) -> String {
         send_request_with_db(mail_root, request, None).await
@@ -1138,14 +1140,14 @@ mod tests {
                 stream,
                 "test-client".to_string(),
                 mail_root,
-                None,
-                None,
+                test_admin(),
                 db_path,
                 readiness,
             )
             .await;
         });
 
+        let request = as_test_admin(request);
         let mut client = TcpStream::connect(addr).await.expect("connect");
         client
             .write_all(request.as_bytes())
@@ -1821,6 +1823,11 @@ mod tests {
     }
 
     async fn send_to_state(state: Arc<api::AdminState>, peer: &str, request: String) -> String {
+        let request = if state.file_admin == test_admin() {
+            as_test_admin(request)
+        } else {
+            request
+        };
         let (mut client, server) = tokio::io::duplex(1 << 20);
         let peer = peer.to_string();
         let task = tokio::spawn(async move { api::serve(server, peer, state).await });
@@ -1923,7 +1930,7 @@ mod tests {
             let mut state = api::AdminState::new(
                 td.path().to_path_buf(),
                 Some(db.clone()),
-                None,
+                test_admin(),
                 ReadinessConfig::default(),
             );
             state.http_redirect_url = redirect.map(str::to_string);
@@ -1991,7 +1998,7 @@ mod tests {
         let mut state = api::AdminState::new(
             td.path().to_path_buf(),
             Some(db.display().to_string()),
-            None,
+            test_admin(),
             ReadinessConfig::default(),
         );
         state.config_path = Some(config_path.display().to_string());
@@ -2048,7 +2055,7 @@ mod tests {
         let no_db = Arc::new(api::AdminState::new(
             td.path().to_path_buf(),
             None,
-            None,
+            test_admin(),
             ReadinessConfig::default(),
         ));
         let response = send_to_state(no_db, "t", post("/api/services/restart", "", "")).await;
@@ -2059,7 +2066,7 @@ mod tests {
         let state = Arc::new(api::AdminState::new(
             td.path().to_path_buf(),
             Some(db.display().to_string()),
-            None,
+            test_admin(),
             ReadinessConfig::default(),
         ));
         let response = send_to_state(state, "t", post("/api/services/restart", "", "")).await;
@@ -2078,7 +2085,7 @@ mod tests {
         let state = Arc::new(api::AdminState::new(
             td.path().to_path_buf(),
             None,
-            None,
+            test_admin(),
             ReadinessConfig::default(),
         ));
         let response = send_to_state(
@@ -2294,27 +2301,49 @@ mod tests {
             "{session}"
         );
 
-        let short = send_to_state(
-            state.clone(),
-            "t",
-            post(
-                "/api/admin/credentials",
-                r#"{"username":"root","new_password":"short"}"#,
-                "",
-            ),
-        )
-        .await;
+        assert!(session.contains("\"authenticated\":false"), "{session}");
+
+        // Creating the account is all there is, whoever asks.
+        for (method, path) in [
+            ("GET", "/api/settings"),
+            ("GET", "/api/accounts"),
+            ("POST", "/api/accounts"),
+            ("POST", "/api/admin/credentials"),
+            ("GET", "/logs"),
+        ] {
+            let refused = send_to_state(
+                state.clone(),
+                "127.0.0.1:9",
+                format!(
+                    "{method} {path} HTTP/1.1\r\nHost: localhost\r\nX-Rmail-Admin: 1\r\nContent-Length: 2\r\n\r\n{{}}"
+                ),
+            )
+            .await;
+            assert!(refused.starts_with("HTTP/1.1 401"), "{path}: {refused}");
+        }
+
+        let mut conn = rmail_common::settings::open(&db).unwrap();
+        let code = rmail_common::admin_setup::start(&mut conn)
+            .unwrap()
+            .unwrap();
+        let setup = |code: &str, password: &str| {
+            let body = json!({"code": code, "username": "root", "password": password});
+            post("/api/setup", &body.to_string(), "")
+        };
+        let short = send_to_state(state.clone(), "t", setup(&code, "short")).await;
         assert!(short.starts_with("HTTP/1.1 422"), "{short}");
-        let created = send_to_state(
-            state.clone(),
-            "t",
-            post(
-                "/api/admin/credentials",
-                r#"{"username":"root","new_password":"a much longer password"}"#,
-                "",
-            ),
-        )
-        .await;
+        let guess = setup("aaaa-aaaa-aaaa-aaaa", "a much longer password");
+        let guessed = send_to_state(state.clone(), "t", guess).await;
+        assert!(guessed.starts_with("HTTP/1.1 403"), "{guessed}");
+        let good = setup(&code, "a much longer password");
+        // A name someone else pointed at this machine.
+        let rebound = good.replace("Host: localhost", "Host: evil.example:18080");
+        let rebound = send_to_state(state.clone(), "t", rebound).await;
+        assert!(rebound.starts_with("HTTP/1.1 403"), "{rebound}");
+        let good = good.replace("Host: localhost", "Host: [::1]:18080");
+        let created = send_to_state(state.clone(), "t", good.clone()).await;
+        let again = send_to_state(state.clone(), "t", good).await;
+        assert!(again.starts_with("HTTP/1.1 409"), "{again}");
         assert!(created.starts_with("HTTP/1.1 200"), "{created}");
         let cookie = cookie_from(&created);
 
@@ -2369,6 +2398,166 @@ mod tests {
         assert_eq!(
             rmail_common::settings::get(&conn, "security.smtp_max_recipients").unwrap(),
             Some(json!(42))
+        );
+    }
+
+    #[tokio::test]
+    async fn admin_two_factor_holds_for_every_way_in() {
+        use rmail_common::two_factor;
+        let td = tempdir().unwrap();
+        let db_path = td.path().join("rmail.db");
+        rmail_common::db::init_db(&db_path).unwrap();
+        // Not test_admin(), whose requests get credentials added.
+        let state = Arc::new(api::AdminState::new(
+            td.path().to_path_buf(),
+            Some(db_path.to_string_lossy().into_owned()),
+            Some(("root".into(), "plain:secret".into())),
+            ReadinessConfig::default(),
+        ));
+        let send = |request: String| send_to_state(state.clone(), "t", request);
+        let basic = |password: &str| {
+            let pair = base64::Engine::encode(
+                &base64::prelude::BASE64_STANDARD,
+                format!("root:{password}"),
+            );
+            format!("Authorization: Basic {pair}\r\n")
+        };
+        let get = |auth: &str| {
+            format!("GET /api/admin/two-factor HTTP/1.1\r\nHost: localhost\r\n{auth}\r\n")
+        };
+        let field = |response: &str, name: &str| -> String {
+            let body: serde_json::Value =
+                serde_json::from_str(response.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+            body[name].as_str().unwrap().to_string()
+        };
+        let login = r#"{"username":"root","password":"secret"}"#;
+        let before = cookie_from(&send(post("/api/login", login, "")).await);
+        let cookie = format!("Cookie: {before}\r\n");
+        // Without it, Basic takes the password (and keeps it in its cache).
+        assert!(
+            send(get(&basic("secret")))
+                .await
+                .starts_with("HTTP/1.1 200")
+        );
+
+        // Only a console session, with the password, starts it.
+        let start = |body: &str, auth: &str| post("/api/admin/two-factor/start", body, auth);
+        let password = r#"{"password":"secret"}"#;
+        let refused = send(start(password, &basic("secret"))).await;
+        assert!(refused.starts_with("HTTP/1.1 403"), "{refused}");
+        let wrong = send(start(r#"{"password":"guess"}"#, &cookie)).await;
+        assert!(wrong.starts_with("HTTP/1.1 403"), "{wrong}");
+        let started = send(start(password, &cookie)).await;
+        assert!(started.contains("<svg"), "{started}");
+        let key = two_factor::base32_decode(&field(&started, "secret")).unwrap();
+        // Each code passes once, so later ones come from the next step.
+        let code = |ahead: i64| {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs() as i64;
+            format!("{:06}", two_factor::code_at(&key, now / 30 + ahead))
+        };
+        let body = json!({ "code": code(0) }).to_string();
+        let on = send(post("/api/admin/two-factor/confirm", &body, &cookie)).await;
+        assert!(on.contains("recovery_codes"), "{on}");
+        let recovery: serde_json::Value =
+            serde_json::from_str(on.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let recovery = recovery["recovery_codes"][0].as_str().unwrap().to_string();
+
+        // Earlier sessions ended, this one goes on with its new cookie.
+        assert!(send(get(&cookie)).await.starts_with("HTTP/1.1 401"));
+        let cookie = format!("Cookie: {}\r\n", cookie_from(&on));
+        assert!(send(get(&cookie)).await.starts_with("HTTP/1.1 200"));
+        // The password alone is not enough anywhere.
+        assert!(
+            send(get(&basic("secret")))
+                .await
+                .starts_with("HTTP/1.1 401")
+        );
+        let asked = send(post("/api/login", login, "")).await;
+        assert!(asked.starts_with("HTTP/1.1 401"), "{asked}");
+        assert!(asked.contains("\"two_factor\":true"), "{asked}");
+        assert!(!asked.contains("Set-Cookie: rmail_admin="), "{asked}");
+        let with_code = |code: &str| {
+            let body = json!({"username": "root", "password": "secret", "code": code});
+            post("/api/login", &body.to_string(), "")
+        };
+        let wrong = send(with_code("not-a-code")).await;
+        assert!(wrong.starts_with("HTTP/1.1 401"), "{wrong}");
+        assert!(send(with_code(&code(1))).await.starts_with("HTTP/1.1 200"));
+        assert!(send(with_code(&code(1))).await.starts_with("HTTP/1.1 401"));
+        assert!(send(with_code(&recovery)).await.starts_with("HTTP/1.1 200"));
+
+        // An app password works for scripts, not for changing the sign-in.
+        let body = r#"{"name":"Prometheus","password":"secret"}"#;
+        let made = send(post("/api/admin/app-passwords", body, &cookie)).await;
+        assert!(made.starts_with("HTTP/1.1 200"), "{made}");
+        let app = basic(&field(&made, "password"));
+        let listed = send(get(&app)).await;
+        assert!(listed.contains("Prometheus"), "{listed}");
+        for (path, body) in [
+            ("/api/admin/app-passwords", body.to_string()),
+            ("/api/admin/two-factor/disable", password.to_string()),
+            ("/api/admin/two-factor/recovery-codes", password.to_string()),
+            (
+                "/api/admin/credentials",
+                json!({"username": "root", "current_password": "secret", "new_password": "a much longer password"}).to_string(),
+            ),
+        ] {
+            let refused = send(post(path, &body, &app)).await;
+            assert!(refused.starts_with("HTTP/1.1 403"), "{path}: {refused}");
+        }
+
+        // Resetting users' does not reach the administrator's.
+        for name in [
+            "admin console",
+            "Admin Console ",
+            "root",
+            "nobody@example.test",
+        ] {
+            let body = json!({ "address": name }).to_string();
+            for auth in [&app, &cookie] {
+                let refused = send(post("/api/accounts/two-factor-reset", &body, auth)).await;
+                assert!(refused.starts_with("HTTP/1.1 400"), "{name}: {refused}");
+            }
+        }
+        assert!(
+            two_factor::status(&db_path, &two_factor::Admin)
+                .unwrap()
+                .enabled
+        );
+
+        // A new password ends app passwords too, unless told not to.
+        let change = |keep: bool| {
+            let body = json!({
+                "username": "root",
+                "current_password": "secret",
+                "new_password": "secret-but-longer-1",
+                "keep_app_passwords": keep,
+            });
+            post("/api/admin/credentials", &body.to_string(), &cookie)
+        };
+        let kept = send(change(true)).await;
+        assert!(kept.starts_with("HTTP/1.1 200"), "{kept}");
+        assert!(send(get(&app)).await.starts_with("HTTP/1.1 200"));
+        let cookie = format!("Cookie: {}\r\n", cookie_from(&kept));
+        let body = json!({
+            "username": "root",
+            "current_password": "secret-but-longer-1",
+            "new_password": "secret-but-longer-2",
+        });
+        let changed = send(post("/api/admin/credentials", &body.to_string(), &cookie)).await;
+        assert!(changed.starts_with("HTTP/1.1 200"), "{changed}");
+        assert!(send(get(&app)).await.starts_with("HTTP/1.1 401"));
+        let login = r#"{"username":"root","password":"secret-but-longer-2"}"#;
+
+        // The way back in without phone or codes: rmail_ctl.
+        assert!(two_factor::disable(&db_path, &two_factor::Admin).unwrap());
+        assert!(
+            send(post("/api/login", login, ""))
+                .await
+                .starts_with("HTTP/1.1 200")
         );
     }
 
@@ -2438,6 +2627,44 @@ mod tests {
             .unwrap();
         assert_eq!(after.password_hash, before.password_hash);
         assert_eq!(after.scram, before.scram);
+    }
+
+    #[tokio::test]
+    async fn a_new_password_revokes_app_passwords_unless_asked_not_to() {
+        use rmail_common::two_factor;
+        const WHO: &str = "ann@example.test";
+        let td = tempdir().unwrap();
+        let mail_root = td.path().join("mail");
+        let db_path = td.path().join("config.db");
+        rmail_common::db::init_db(&db_path).unwrap();
+        let save = async |method: &str, body: serde_json::Value| {
+            let request = post("/api/accounts", &body.to_string(), "").replacen("POST", method, 1);
+            let db = Some(db_path.to_string_lossy().into_owned());
+            let response = send_request_with_db(mail_root.clone(), request, db).await;
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        };
+        save(
+            "POST",
+            json!({"address": WHO, "password": "first-password"}),
+        )
+        .await;
+        let (_, phone) = two_factor::create_app_password(&db_path, WHO, "Phone").unwrap();
+        let works = || two_factor::check_app_password(&db_path, WHO, &phone).unwrap();
+        // Other changes, and a new password that should not, leave it.
+        save("PATCH", json!({"address": WHO, "quota_mib": 5})).await;
+        assert!(works());
+        save(
+            "PATCH",
+            json!({"address": WHO, "password": "second-password", "keep_app_passwords": true}),
+        )
+        .await;
+        assert!(works());
+        save(
+            "PATCH",
+            json!({"address": WHO, "password": "third-password"}),
+        )
+        .await;
+        assert!(!works());
     }
 
     #[tokio::test]
@@ -2738,7 +2965,7 @@ mod tests {
         let mut state = api::AdminState::new(
             td.path().to_path_buf(),
             Some(db.display().to_string()),
-            None,
+            test_admin(),
             ReadinessConfig::default(),
         );
         state.config_path = Some(config.display().to_string());

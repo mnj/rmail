@@ -5,12 +5,14 @@
 //! Authentication is SASL PLAIN, offered only over TLS (or from loopback).
 
 use std::net::{IpAddr, SocketAddr};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use rmail_common::access::Access;
 use rmail_common::auth::{PasswordAuthResult, authenticate_password};
 use rmail_common::runtime::GracefulShutdown;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -259,6 +261,8 @@ struct Session {
     encrypted: bool,
     db_path: String,
     user: Option<String>,
+    /// What the user signed in with; the session ends with it.
+    access: Option<Access>,
 }
 
 enum Flow {
@@ -279,6 +283,7 @@ pub(crate) async fn serve(
         encrypted: false,
         db_path,
         user: None,
+        access: None,
     };
     session.send_capabilities("rMail ManageSieve ready").await?;
     loop {
@@ -310,6 +315,14 @@ pub(crate) async fn serve(
             session.send("NO \"Empty command\"\r\n").await?;
             continue;
         };
+        if let Some(access) = &mut session.access
+            && access.ended(Path::new(&session.db_path)).await
+        {
+            session
+                .send("BYE \"Signed out: the account or its password has changed\"\r\n")
+                .await?;
+            return Ok(());
+        }
         let name = first.text().unwrap_or_default().to_ascii_uppercase();
         let args = &tokens[1..];
         match session.dispatch(&name, args).await? {
@@ -380,6 +393,7 @@ impl Session {
             "STARTTLS" => self.starttls().await?,
             "AUTHENTICATE" => return self.authenticate(args).await,
             "UNAUTHENTICATE" => {
+                self.access = None;
                 if self.user.take().is_some() {
                     self.send("OK \"Unauthenticated\"\r\n").await?;
                 } else {
@@ -524,6 +538,7 @@ impl Session {
                     crate::auth::reset_auth_failures(ip);
                 }
                 self.user = Some(address);
+                self.access = Some(Access::to(&mailbox));
                 self.reply("OK \"Authentication successful\"\r\n").await
             }
             PasswordAuthResult::Rejected => {
@@ -1027,6 +1042,48 @@ mod tests {
             out.contains("OK \"Listscripts completed\"\r\nOK \"Logout"),
             "{out}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_session_ends_with_its_account() {
+        let (td, db) = setup();
+        let path = td.path().join("rmail.db");
+        let (client, server) = duplex(1 << 16);
+        let task = tokio::spawn(serve(
+            Box::new(server),
+            Some(LOOPBACK.parse().unwrap()),
+            None,
+            db,
+        ));
+        let mut client = tokio::io::BufReader::new(client);
+        let script = "PUTSCRIPT \"fwd\" {33+}\r\nredirect \"elsewhere@other.test\";\n";
+        client
+            .get_mut()
+            .write_all(format!("{}{script}\r\nNOOP \"stored\"\r\n", login()).as_bytes())
+            .await
+            .unwrap();
+        read_until(&mut client, "OK (TAG").await;
+        rmail_common::accounts::remove(&path, &td.path().join("mail"), "user@example.test")
+            .unwrap();
+        let add = |password| {
+            rmail_common::db::add_mailbox(&path, "user@example.test", Some(password), None, None)
+        };
+        add("plain:other").unwrap();
+        client
+            .get_mut()
+            .write_all(format!("{script}\r\nSETACTIVE \"fwd\"\r\n").as_bytes())
+            .await
+            .unwrap();
+        let mut rest = String::new();
+        timeout(Duration::from_secs(10), client.read_to_string(&mut rest))
+            .await
+            .expect("closed in time")
+            .unwrap();
+        assert!(rest.contains("BYE"), "{rest}");
+        assert!(!rest.contains("OK \""), "{rest}");
+        task.await.unwrap().unwrap();
+        let scripts = rmail_common::db::list_sieve_scripts(&path, "user@example.test").unwrap();
+        assert!(scripts.is_empty(), "{scripts:?}");
     }
 
     #[tokio::test]

@@ -947,21 +947,22 @@ async fn compose_source(
             .into_iter()
             .find(|message| message.uid == uid)
             .ok_or_else(|| anyhow::anyhow!("no such message"))?;
-        let parsed = rmail_common::mime::parse_message(&rmail_common::maildir::read_message_file(
-            &message.path,
-        )?);
-        Ok(parsed.html_body.map(|html| {
-            compose_html::clean(
-                &html,
-                compose_html::Options {
-                    remote_images,
-                    data_images: DataImages::Keep,
-                },
-            )
-            .html
-            .trim()
-            .to_string()
-        }))
+        let bytes = rmail_common::maildir::read_message_file(&message.path)?;
+        let parsed = rmail_common::mime::parse_message(&bytes);
+        Ok(
+            rmail_common::mime::display_html(&bytes, &parsed).map(|html| {
+                compose_html::clean(
+                    &html,
+                    compose_html::Options {
+                        remote_images,
+                        data_images: DataImages::Keep,
+                    },
+                )
+                .html
+                .trim()
+                .to_string()
+            }),
+        )
     })
     .await;
     match result {

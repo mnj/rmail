@@ -18,6 +18,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
+use rmail_common::access::Access;
 use rmail_common::auth::ChannelBindings;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -36,6 +37,10 @@ pub(crate) type ImapReader = BufReader<Box<dyn AsyncStream + Send + 'static>>;
 
 /// Sent before closing an inactive session (RFC 3501 §5.4).
 pub(crate) const AUTOLOGOUT_BYE: &[u8] = b"* BYE Autologout; idle for too long\r\n";
+
+/// Sent before closing a session whose sign-in no longer holds.
+pub(crate) const SIGNED_OUT_BYE: &[u8] =
+    b"* BYE Signed out: the account or its password has changed\r\n";
 
 /// Result of reading one command line.
 enum Line {
@@ -61,6 +66,31 @@ struct Invocation<'a> {
     command: &'a parser::Command,
 }
 
+/// What a session may go on using: the user's account, and the account whose
+/// shared mailbox is selected.
+#[derive(Default)]
+pub(crate) struct SignIns {
+    user: Option<Access>,
+    owner: Option<Access>,
+}
+
+impl SignIns {
+    /// Whether either is no longer what it was: its password changed, an app
+    /// password was removed, or the account was (see [`Access`]). Cheap
+    /// enough to ask before every command.
+    pub(crate) async fn ended(&mut self, db_path: Option<&str>) -> bool {
+        let Some(db) = db_path.map(Path::new) else {
+            return false;
+        };
+        for access in [&mut self.user, &mut self.owner].into_iter().flatten() {
+            if access.ended(db).await {
+                return true;
+            }
+        }
+        false
+    }
+}
+
 struct Session {
     mail_root: String,
     tls_ctx: Option<Arc<tls::TlsContext>>,
@@ -72,6 +102,8 @@ struct Session {
     channel_bindings: ChannelBindings,
     auth_policy: Arc<sasl::AuthPolicy>,
     state: state::SessionState,
+    /// What the user signed in with; the session ends with it.
+    access: SignIns,
     selected: Option<SelectedMailbox>,
     /// The active `NOTIFY SET`, if any (RFC 5465).
     notify: Option<commands::notify::Notifier>,
@@ -210,6 +242,7 @@ async fn run_session(
         channel_bindings,
         auth_policy,
         state: state::SessionState::default(),
+        access: SignIns::default(),
         selected: None,
         notify: None,
         contexts: Default::default(),
@@ -261,6 +294,9 @@ async fn run_session(
         if input.is_empty() {
             continue;
         }
+        if session.signed_out(&mut reader).await? {
+            break;
+        }
         if !session.within_command_rate() {
             write(&mut reader, b"* BYE Command rate limit exceeded\r\n").await?;
             break;
@@ -288,7 +324,8 @@ async fn run_session(
             args: request.raw_args(),
             command: &request.command,
         };
-        imap_log!("info", "command_received", { "peer": session.peer_label(), "encrypted": session.encrypted, "tag": call.tag, "command": call.name, "args": logged_command_args(&call.name, call.args), "authenticated": session.state.authenticated_mailbox.is_some(), "selected": session.state.selected_mailbox.is_some() });
+        let logged = logged_command(&request, session.state.authenticated_mailbox.is_some());
+        imap_log!("info", "command_received", { "peer": session.peer_label(), "encrypted": session.encrypted, "tag": logged.tag, "command": logged.name, "args": logged.args, "authenticated": session.state.authenticated_mailbox.is_some(), "selected": session.state.selected_mailbox.is_some() });
         let spec = commands::command_spec(call.command);
         if let Some(reason) = commands::preflight(
             spec,
@@ -460,14 +497,43 @@ impl Session {
             .expect("preflight requires selected mailbox")
     }
 
-    fn set_authenticated(&mut self, mailbox: Option<String>) {
-        if let Some(mailbox) = mailbox {
-            self.state.authenticated_mailbox = Some(mailbox);
+    fn set_authenticated(&mut self, access: Option<Access>) {
+        if let Some(access) = access {
+            self.state.authenticated_mailbox = Some(access.address());
+            self.access.user = Some(access);
         }
+    }
+
+    /// Watch the account that owns the selected mailbox, when it is shared.
+    async fn watch_owner(&mut self) {
+        let owner = self
+            .selected
+            .as_ref()
+            .map(|selected| format!("{}@{}", selected.local, selected.domain))
+            .filter(|owner| !owner.eq_ignore_ascii_case(self.address()));
+        self.access.owner = match owner {
+            Some(owner) => sasl::lookup_mailbox(self.db_path.as_ref(), &owner)
+                .await
+                .ok()
+                .flatten()
+                .map(|mailbox| Access::to(&mailbox)),
+            None => None,
+        };
+    }
+
+    /// End the session when the sign-in no longer holds.
+    async fn signed_out(&mut self, reader: &mut ImapReader) -> Result<bool> {
+        if !self.access.ended(self.db_path.as_deref()).await {
+            return Ok(false);
+        }
+        imap_log!("info", "session_closed", { "peer": self.peer_label(), "encrypted": self.encrypted, "reason": "access_ended" });
+        let _ = write(reader, SIGNED_OUT_BYE).await;
+        Ok(true)
     }
 
     fn clear_selection(&mut self) {
         self.selected = None;
+        self.access.owner = None;
         self.state.selected_mailbox = None;
         self.contexts.clear();
     }
@@ -493,11 +559,15 @@ impl Session {
     /// while the client is quiet.
     async fn next_command(&mut self, reader: &mut ImapReader, line_limit: usize) -> Result<Line> {
         while self.notify.is_some() {
-            match tokio::time::timeout(commands::notify::POLL_INTERVAL, reader.fill_buf()).await {
+            let input = tokio::time::timeout(commands::notify::POLL_INTERVAL, reader.fill_buf());
+            if input.await.is_ok() {
                 // Input, end of stream or an error: read_command handles it.
-                Ok(_) => break,
-                Err(_) => self.poll_notifications(reader).await?,
+                break;
             }
+            if self.signed_out(reader).await? {
+                return Ok(Line::End);
+            }
+            self.poll_notifications(reader).await?;
         }
         self.read_command(reader, line_limit).await
     }
@@ -660,7 +730,8 @@ impl Session {
             Command::Idle => self.idle(reader, call).await,
             Command::StartTls => unreachable!("STARTTLS is handled by the read loop"),
             Command::Unknown { .. } => {
-                log_unsupported_imap(self.peer, &self.selected, call.tag, &call.name, call.args);
+                // What it was is in `command_received`, as far as it may be logged.
+                imap_log!("warn", "unsupported_command", { "peer": self.peer_label(), "selected_mailbox": mailbox::selected_mailbox_for_log(&self.selected) });
                 self.send(reader, commands::basic::unknown(call.tag).encode())
                     .await
             }
@@ -720,25 +791,70 @@ fn streams_own_literals(line: &[u8]) -> bool {
     }
 }
 
-pub(crate) fn logged_command_args<'a>(command: &str, args: &'a str) -> &'a str {
-    if matches!(
-        command.to_ascii_uppercase().as_str(),
-        "AUTHENTICATE" | "LOGIN" | "URLFETCH"
-    ) {
-        "[REDACTED]"
-    } else {
-        args
+const NOT_LOGGED: &str = "[not logged]";
+
+/// What the log says about a command line.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct LoggedCommand {
+    pub(crate) tag: String,
+    pub(crate) name: String,
+    pub(crate) args: String,
+}
+
+/// Leave out of the log whatever could be a password. That is not only what
+/// follows LOGIN: a client may misspell the command, forget the tag, or go on
+/// with the next line after a refused literal, and then any word of the line
+/// can be one.
+pub(crate) fn logged_command(
+    request: &parser::RequestLine<'_>,
+    authenticated: bool,
+) -> LoggedCommand {
+    use parser::Command;
+    let name = request.command_name();
+    let args = request.raw_args();
+    let known = !matches!(request.command, Command::Unknown { .. });
+    let args_known = !matches!(
+        request.command,
+        Command::Unknown { .. }
+            | Command::Uid {
+                command: parser::UidCommand::Unknown(_)
+            }
+    ) && !request.command.requires_empty_arguments();
+    let secret = matches!(
+        request.command,
+        Command::Login | Command::Authenticate | Command::UrlFetch
+    );
+    LoggedCommand {
+        // The words of an unknown command may be anything, and before the
+        // client has signed in a password is likely.
+        tag: if known {
+            response::logged_tag(request.tag).to_string()
+        } else {
+            NOT_LOGGED.to_string()
+        },
+        name: if known || (authenticated && is_plain_word(name)) {
+            name.to_string()
+        } else {
+            NOT_LOGGED.to_string()
+        },
+        args: if args.is_empty() {
+            String::new()
+        } else if !args_known {
+            format!("[{} bytes]", args.len())
+        } else if secret || !authenticated {
+            NOT_LOGGED.to_string()
+        } else {
+            args.to_string()
+        },
     }
 }
 
-fn log_unsupported_imap(
-    peer: Option<SocketAddr>,
-    selected: &Option<SelectedMailbox>,
-    tag: &str,
-    command: &str,
-    raw_args: &str,
-) {
-    imap_log!("warn", "unsupported_command", { "peer": peer.map(|address| address.to_string()), "selected_mailbox": mailbox::selected_mailbox_for_log(selected), "tag": tag, "command": command, "raw_args": raw_args });
+/// Like the name of a command: a short word of letters and hyphens.
+fn is_plain_word(word: &str) -> bool {
+    (1..=20).contains(&word.len())
+        && word
+            .bytes()
+            .all(|byte| byte.is_ascii_alphabetic() || byte == b'-')
 }
 
 /// Send untagged updates (EXISTS, EXPUNGE, FETCH FLAGS) for changes made by

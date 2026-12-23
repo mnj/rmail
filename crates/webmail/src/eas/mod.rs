@@ -39,6 +39,9 @@ pub(crate) const PATH: &str = "/Microsoft-Server-ActiveSync";
 /// The longest a Ping may wait (MS-ASCMD allows up to 59 minutes; phones
 /// ask for 8 to 30).
 const MAX_HEARTBEAT: u64 = 30 * 60;
+/// The largest request that does not carry a message to send (those are
+/// limited like any other message): lists of items, contacts with a picture.
+const MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
 const VERSIONS: &str = "14.0,14.1";
 const COMMANDS: &str = "Sync,SendMail,SmartForward,SmartReply,GetAttachment,GetHierarchy,CreateCollection,DeleteCollection,MoveCollection,FolderSync,FolderCreate,FolderDelete,FolderUpdate,MoveItems,GetItemEstimate,MeetingResponse,Search,Settings,Ping,ItemOperations,Provision,ResolveRecipients,ValidateCert";
 
@@ -256,7 +259,11 @@ async fn handle(
     if !valid_device(&params.device) {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    let body = match message_body::read(body, message_body::max_body_bytes()).await {
+    let limit = match params.command.as_str() {
+        "SendMail" | "SmartReply" | "SmartForward" => message_body::max_body_bytes(),
+        _ => MAX_REQUEST_BYTES,
+    };
+    let body = match message_body::read(body, limit).await {
         Ok(body) => body,
         Err(response) => return *response,
     };

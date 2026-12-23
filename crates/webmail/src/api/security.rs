@@ -68,7 +68,7 @@ async fn overview(app: State<Shared>, headers: HeaderMap) -> Response {
 async fn password_ok(state: &Shared, address: &str, password: &str) -> Result<(), Box<Response>> {
     let (db_path, lookup) = (state.db_path.clone(), address.to_string());
     let locked =
-        blocking(move || two_factor::locked_for(&db_path, &lookup, two_factor::Check::Password))
+        blocking(move || two_factor::reserve(&db_path, &lookup, two_factor::Check::Password))
             .await
             .unwrap_or(Some(two_factor::LOCKOUT_SECONDS));
     if let Some(seconds) = locked {
@@ -93,16 +93,12 @@ async fn password_ok(state: &Shared, address: &str, password: &str) -> Result<()
         ),
         None => false,
     };
-    let (db_path, account) = (state.db_path.clone(), address.to_string());
-    let _ = blocking(move || {
-        if ok {
-            two_factor::record_success(&db_path, &account, two_factor::Check::Password)
-        } else {
-            two_factor::record_failure(&db_path, &account, two_factor::Check::Password)
-        }
-    })
-    .await;
     if ok {
+        let (db_path, account) = (state.db_path.clone(), address.to_string());
+        let _ = blocking(move || {
+            two_factor::record_success(&db_path, &account, two_factor::Check::Password)
+        })
+        .await;
         Ok(())
     } else {
         Err(Box::new(refused(

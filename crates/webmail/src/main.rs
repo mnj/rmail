@@ -7,7 +7,7 @@ use std::{env, path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
 use rmail_common::{
-    config::Config, http::serve_connection, net::bind_tcp_listener_with_config,
+    config::Config, http::HttpServer, net::bind_tcp_listener_with_config,
     runtime::GracefulShutdown, throttle::AuthThrottle, websession,
 };
 use tokio::task::JoinSet;
@@ -90,57 +90,16 @@ async fn run() -> Result<()> {
     api::spawn_background(state.clone());
     let app = api::router(state);
     let listener_config = cfg.global.tcp_listener.clone();
+    let server = HttpServer::new("webmail", &cfg.security, shutdown.clone())?;
     let mut listeners = JoinSet::new();
     for addr in bind_addrs {
         let listener = bind_tcp_listener_with_config(&addr, &listener_config)?;
         webmail_log!("info", "listener_started", { "address": addr, "tls_configured": tls.1.borrow().is_some() });
-        let app = app.clone();
-        let listener_shutdown = shutdown.clone();
-        let tls = tls.1.clone();
-        listeners.spawn(async move {
-            let mut shutdown_signal = listener_shutdown.subscribe();
-            loop {
-                if *shutdown_signal.borrow() {
-                    break;
-                }
-                let (stream, peer) = tokio::select! {
-                    _ = shutdown_signal.changed() => break,
-                    accepted = listener.accept() => match accepted {
-                        Ok(accepted) => accepted,
-                        Err(err) => {
-                            webmail_log!("error", "listener_accept_failed", { "address": addr, "error": err.to_string() });
-                            break;
-                        }
-                    },
-                };
-                let app = app.clone();
-                let tls_context = tls.borrow().clone();
-                let session = listener_shutdown.start_session();
-                let stop = listener_shutdown.subscribe();
-                tokio::spawn(async move {
-                    let _session = session;
-                    let served = match tls_context {
-                        Some(context) => {
-                            match tokio::time::timeout(Duration::from_secs(15), context.acceptor.accept(stream)).await {
-                                Ok(Ok(stream)) => serve_connection(stream, Some(peer), app, Some(stop)).await,
-                                Ok(Err(error)) => {
-                                    webmail_log!("error", "tls_handshake_failed", { "peer": peer.to_string(), "error": error.to_string() });
-                                    return;
-                                }
-                                Err(_) => {
-                                    webmail_log!("warn", "tls_handshake_timeout", { "peer": peer.to_string() });
-                                    return;
-                                }
-                            }
-                        }
-                        None => serve_connection(stream, Some(peer), app, Some(stop)).await,
-                    };
-                    if let Err(error) = served {
-                        webmail_log!("debug", "connection_error", { "peer": peer.to_string(), "error": error.to_string() });
-                    }
-                });
-            }
-        });
+        listeners.spawn(
+            server
+                .clone()
+                .listen(addr, listener, app.clone(), tls.1.clone()),
+        );
     }
     rmail_common::heartbeat::spawn(std::path::Path::new(&cfg.global.mail_root), "webmail");
     rmail_common::runtime::wait_for_shutdown_signal().await?;

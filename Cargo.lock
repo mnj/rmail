@@ -3533,6 +3533,7 @@ dependencies = [
  "axum",
  "base64 0.21.7",
  "futures-util",
+ "qrcode",
  "rand 0.8.8",
  "reqwest",
  "rmail_common",

@@ -3,6 +3,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::message_body;
 use anyhow::Result;
@@ -15,7 +16,7 @@ use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use rmail_common::acl::{self, Rights};
 use rmail_common::http::Peer;
-use rmail_common::throttle::AuthThrottle;
+use rmail_common::throttle::{Attempt, AuthThrottle};
 use rmail_common::{
     auth, db,
     imap_state::{self, Listed},
@@ -24,7 +25,8 @@ use rmail_common::{
 use serde::{Deserialize, Serialize};
 
 use rmail_common::mime::{
-    Attachment, attachment_data, has_remote_content, parse_message, sanitize_email_html, snippet,
+    Attachment, attachment_data, display_html, has_remote_content, parse_message,
+    sanitize_email_html, snippet,
 };
 
 pub(crate) mod assist;
@@ -44,7 +46,7 @@ mod security;
 mod subscriptions;
 pub(crate) mod tasks;
 
-const SESSION_COOKIE: &str = "rmail_webmail";
+pub(crate) const SESSION_COOKIE: &str = "rmail_webmail";
 pub(crate) const SESSION_TTL_SECS: u64 = 12 * 60 * 60;
 /// For everything but whole messages, which `message_body` reads.
 pub(crate) const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
@@ -239,11 +241,7 @@ async fn log_request(request: Request, next: Next) -> Response {
     let request_id = rmail_common::tracking::new_tracking_id("webmail-http");
     let method = request.method().clone();
     let path = logged_path(request.uri().path());
-    let peer = request
-        .extensions()
-        .get::<Peer>()
-        .and_then(|peer| peer.0)
-        .map(|address| address.to_string());
+    let peer = request.extensions().get::<Peer>().and_then(Peer::label);
     let response = next.run(request).await;
     webmail_log!("info", "request_completed", { "request_id": request_id, "peer": peer, "method": method.as_str(), "path": path, "status": response.status().as_u16() });
     response
@@ -269,6 +267,9 @@ async fn security_headers(request: Request, next: Next) -> Response {
 /// In a domain that requires two-factor sign-in, a user without it may only
 /// set it up (and sign out) until they do; webmail shows the setup instead
 /// of the mailbox. Mail apps are not affected (JMAP and DAV are not `/api/`).
+///
+/// This covers `/api/`; WebDAV, the other place that takes the session
+/// cookie, asks [`needs_two_factor_setup`] itself.
 async fn require_two_factor_setup(
     State(state): State<Shared>,
     request: Request,
@@ -278,24 +279,32 @@ async fn require_two_factor_setup(
     let exempt = !path.starts_with("/api/")
         || matches!(path, "/api/login" | "/api/logout" | "/api/session")
         || path.starts_with("/api/security");
-    if !exempt && let Ok(session) = Session::signed_in(&state, request.headers()).await {
-        let (db_path, address) = (state.db_path.clone(), session.address);
-        let required =
-            blocking(move || rmail_common::two_factor::setup_required(&db_path, &address))
-                .await
-                .unwrap_or(false);
-        if required {
-            return (
-                StatusCode::FORBIDDEN,
-                Json(serde_json::json!({
-                    "error": "Set up two-factor sign-in to continue.",
-                    "two_factor_setup": true,
-                })),
-            )
-                .into_response();
-        }
+    if !exempt
+        && let Ok(session) = Session::signed_in(&state, request.headers()).await
+        && let Some(refusal) = needs_two_factor_setup(&state, &session.address).await
+    {
+        return refusal;
     }
     next.run(request).await
+}
+
+/// The refusal for a session whose user must set up two-factor sign-in
+/// first. If that cannot be told, the answer is no.
+pub(crate) async fn needs_two_factor_setup(state: &AppState, address: &str) -> Option<Response> {
+    let (db_path, address) = (state.db_path.clone(), address.to_string());
+    let required = blocking(move || rmail_common::two_factor::setup_required(&db_path, &address))
+        .await
+        .unwrap_or(true);
+    required.then(|| {
+        (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": "Set up two-factor sign-in to continue.",
+                "two_factor_setup": true,
+            })),
+        )
+            .into_response()
+    })
 }
 
 async fn reject_cross_site(request: Request, next: Next) -> Response {
@@ -478,37 +487,68 @@ fn files_enabled(state: &AppState) -> bool {
         .is_some_and(|files| files.enabled)
 }
 
-async fn login(app: State<Shared>, Extension(peer): Extension<Peer>, body: Bytes) -> Response {
+/// Marks a browser as one the account signed in from, so that guesses made
+/// elsewhere cannot keep its owner out (see `rmail_common::throttle`). It
+/// signs nothing in by itself: the binding is never a session's.
+const DEVICE_COOKIE: &str = "rmail_device";
+const DEVICE_BINDING: &str = "known-device";
+const DEVICE_TTL_SECS: u64 = 365 * 24 * 60 * 60;
+
+fn device_token(headers: &HeaderMap) -> Option<&str> {
+    websession::cookie_value(headers.get(header::COOKIE)?.to_str().ok()?, DEVICE_COOKIE)
+}
+
+pub(crate) fn too_many_attempts(remaining: Duration) -> Response {
+    let seconds = remaining.as_secs().max(1);
+    let wait = if seconds < 60 {
+        format!("{seconds} seconds")
+    } else {
+        format!("{} minutes", seconds.div_ceil(60))
+    };
+    let mut response = (
+        StatusCode::TOO_MANY_REQUESTS,
+        format!("too many failed sign-in attempts; try again in {wait}"),
+    )
+        .into_response();
+    response
+        .headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from(seconds));
+    response
+}
+
+async fn login(
+    app: State<Shared>,
+    Extension(peer): Extension<Peer>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
     let state = app.0;
     let Ok(input) = serde_json::from_slice::<LoginRequest>(&body) else {
         return (StatusCode::BAD_REQUEST, "invalid json").into_response();
     };
-    if let Some(remaining) = peer.ip().and_then(|ip| state.throttle.blocked_for(ip)) {
-        let mut response = (
-            StatusCode::TOO_MANY_REQUESTS,
-            format!(
-                "too many failed sign-in attempts; try again in {} minutes",
-                remaining.as_secs().div_ceil(60)
-            ),
-        )
-            .into_response();
-        if let Ok(value) = HeaderValue::from_str(&remaining.as_secs().to_string()) {
-            response.headers_mut().insert(header::RETRY_AFTER, value);
-        }
-        return response;
-    }
     // A name SASLprep rejects is empty here and fails the split below.
     let address = auth::normalize_login_name(input.address.trim()).unwrap_or_default();
-    let reject = || {
-        if let Some(ip) = peer.ip() {
-            state.throttle.record_failure(ip);
-        }
+    let known_device = device_token(&headers).is_some_and(|token| {
+        websession::verify(&state.session_secret, token).is_some_and(|device| {
+            device.binding == DEVICE_BINDING && device.subject.eq_ignore_ascii_case(&address)
+        })
+    });
+    let attempt = match state.throttle.begin(peer.ip(), &address).await {
+        Ok(mut attempt) => attempt.admit_to_account(known_device).map(|()| attempt),
+        Err(remaining) => Err(remaining),
+    };
+    let attempt = match attempt {
+        Ok(attempt) => attempt,
+        Err(remaining) => return too_many_attempts(remaining),
+    };
+    let reject = |attempt: Attempt<'_>| {
+        attempt.fail();
         rmail_common::metrics::inc_auth_failures();
         (StatusCode::UNAUTHORIZED, "invalid login").into_response()
     };
     let Some((localpart, domain)) = split_address(&address) else {
         auth::burn_password_verification(input.password).await;
-        return reject();
+        return reject(attempt);
     };
     let db_path = state.db_path.clone();
     let lookup = address.clone();
@@ -519,13 +559,13 @@ async fn login(app: State<Shared>, Extension(peer): Extension<Peer>, body: Bytes
     let Some((hash, mailbox)) = mailbox.and_then(|m| Some((m.password_hash.clone()?, m))) else {
         // Same cost as a real check so unknown accounts are not revealed.
         auth::burn_password_verification(input.password).await;
-        return reject();
+        return reject(attempt);
     };
     if !matches!(
         auth::verify_password_async(input.password, hash.clone()).await,
         Ok(true)
     ) {
-        return reject();
+        return reject(attempt);
     }
     // With two-factor sign-in on, the password alone is not enough.
     if mailbox.two_factor.is_some() {
@@ -541,12 +581,10 @@ async fn login(app: State<Shared>, Extension(peer): Extension<Peer>, body: Bytes
             .await
             .unwrap_or(false);
         if !passed {
-            return reject();
+            return reject(attempt);
         }
     }
-    if let Some(ip) = peer.ip() {
-        state.throttle.reset(ip);
-    }
+    attempt.succeed();
     let mail_root = state.mail_root.clone();
     let _ = blocking(move || imap_state::init_account(&mail_root, &domain, &localpart)).await;
     let (db_path, account) = (state.db_path.clone(), address.clone());
@@ -557,7 +595,20 @@ async fn login(app: State<Shared>, Extension(peer): Extension<Peer>, body: Bytes
     let credential = mailbox.session_credential().unwrap_or(hash);
     let binding = websession::credential_binding(&state.session_secret, &credential);
     let token = websession::sign(&state.session_secret, &address, &binding, SESSION_TTL_SECS);
-    with_cookie(
+    let device = websession::sign(
+        &state.session_secret,
+        &address,
+        DEVICE_BINDING,
+        DEVICE_TTL_SECS,
+    );
+    let device = websession::set_cookie(
+        DEVICE_COOKIE,
+        &device,
+        DEVICE_TTL_SECS,
+        state.secure_cookies,
+        "Strict",
+    );
+    let response = with_cookie(
         Json(SessionResponse {
             two_factor_setup,
             address,
@@ -571,7 +622,8 @@ async fn login(app: State<Shared>, Extension(peer): Extension<Peer>, body: Bytes
             state.secure_cookies,
             "Strict",
         ),
-    )
+    );
+    with_cookie(response, device)
 }
 
 async fn logout(app: State<Shared>, headers: HeaderMap) -> Response {
@@ -1606,6 +1658,7 @@ async fn message_detail(
         };
         let protection = rmail_common::mime::protection(&bytes);
         let parsed = parse_message(&bytes);
+        let html = display_html(&bytes, &parsed);
         let labels = labels_for(
             &organize::labels(&state.mail_root, &session.domain, &session.localpart),
             &message.flags,
@@ -1633,9 +1686,7 @@ async fn message_detail(
             booking,
             protection,
             has_remote_content: parsed.html_body.as_deref().is_some_and(has_remote_content),
-            html_body: parsed
-                .html_body
-                .map(|html| sanitize_email_html(&html, allow_remote)),
+            html_body: html.map(|html| sanitize_email_html(&html, allow_remote)),
         })
     })
     .await;
@@ -2225,6 +2276,53 @@ pub(crate) mod tests {
     }
 
     /// Run a request through the real router.
+    /// The answer to a request that waits for as long as the user's sign-in
+    /// stays as it is, which here it does not.
+    pub(crate) async fn while_sign_in_changes(
+        state: &Arc<AppState>,
+        waiting: impl Future<Output = TestResponse>,
+    ) -> TestResponse {
+        let changing = std::sync::atomic::AtomicBool::new(false);
+        let change = async {
+            let phone = |n| {
+                rmail_common::two_factor::create_app_password(
+                    &state.db_path,
+                    "user@example.test",
+                    &format!("Device {n}"),
+                )
+                .unwrap()
+            };
+            // One more way in takes nothing from the others.
+            for n in 0..8 {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                phone(n);
+            }
+            changing.store(true, std::sync::atomic::Ordering::SeqCst);
+            // More than once, as the first may come before the request got to
+            // wait.
+            for n in 8..40 {
+                let (made, _) = phone(n);
+                rmail_common::two_factor::revoke_app_password(
+                    &state.db_path,
+                    "user@example.test",
+                    made.id,
+                )
+                .unwrap();
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+        };
+        tokio::select! {
+            answer = waiting => {
+                assert!(
+                    changing.load(std::sync::atomic::Ordering::SeqCst),
+                    "ended by a new app password"
+                );
+                answer
+            }
+            () = change => panic!("still waiting"),
+        }
+    }
+
     pub(crate) async fn route(
         request: axum::http::Request<Body>,
         state: &Arc<AppState>,
@@ -2933,6 +3031,51 @@ pub(crate) mod tests {
         )
         .await;
         assert_eq!(locked.status, 429);
+    }
+
+    #[tokio::test]
+    async fn guesses_from_everywhere_do_not_lock_the_owner_out() {
+        let td = tempfile::tempdir().unwrap();
+        let state = state(&td);
+        let login = |host: u8, password: &str, cookie: Option<String>| {
+            let body = format!(r#"{{"address":"user@example.test","password":"{password}"}}"#);
+            let mut request = req("POST", "/api/login", body.as_bytes(), cookie);
+            request
+                .extensions_mut()
+                .insert(Peer(Some(std::net::SocketAddr::from((
+                    [203, 0, 113, host],
+                    9,
+                )))));
+            request
+        };
+        let first = route(login(200, "secret", None), &state).await;
+        assert_eq!(first.status, 200);
+        let device = first
+            .headers
+            .iter()
+            .find(|(_, value)| value.starts_with(DEVICE_COOKIE))
+            .map(|(_, value)| value.split(';').next().unwrap().to_string())
+            .unwrap();
+        // The cookie is no session.
+        let as_session = device.replace(DEVICE_COOKIE, SESSION_COOKIE);
+        let refused = route(req("GET", "/api/session", b"", Some(as_session)), &state).await;
+        assert_eq!(refused.status, 401);
+
+        let mut refused = 0;
+        for host in 1..=40 {
+            let status = route(login(host, "bad", None), &state).await.status;
+            refused += usize::from(status == 429);
+        }
+        assert!(refused >= 15, "{refused} guesses refused");
+        // The owner signs in from an address used before, and on a browser
+        // used before wherever it is.
+        assert_eq!(route(login(200, "secret", None), &state).await.status, 200);
+        assert_eq!(
+            route(login(201, "secret", Some(device)), &state)
+                .await
+                .status,
+            200
+        );
     }
 
     /// A submission service stand-in: checks webmail's credential against

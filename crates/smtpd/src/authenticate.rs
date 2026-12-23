@@ -2,6 +2,7 @@ use std::net::SocketAddr;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_ENGINE;
+use rmail_common::access::Access;
 use rmail_common::auth::{
     ChannelBindings, LoginExchange, PasswordAuthResult, PasswordSaslExchange, PasswordSaslProgress,
     PlainExchange, ScramChannelBindingPolicy, ScramClientFirstError,
@@ -16,7 +17,7 @@ use crate::{AUTH_CONTINUATION_TIMEOUT, protocol};
 pub(crate) const WEBMAIL_MECHANISM: &str = "X-RMAIL-WEBMAIL";
 
 pub(crate) struct Outcome {
-    pub(crate) authenticated_user: Option<String>,
+    pub(crate) authenticated_user: Option<Access>,
     pub(crate) disconnected: bool,
 }
 
@@ -95,7 +96,7 @@ pub(crate) async fn handle_password<S: AsyncRead + AsyncWrite + Unpin>(
                 };
             }
             Outcome {
-                authenticated_user: Some(mailbox.address.to_ascii_lowercase()),
+                authenticated_user: Some(Access::to(&mailbox)),
                 disconnected: false,
             }
         }
@@ -161,7 +162,7 @@ pub(crate) async fn handle_webmail<S: AsyncRead + AsyncWrite + Unpin>(
         return disconnected();
     }
     Outcome {
-        authenticated_user: Some(mailbox.address.to_ascii_lowercase()),
+        authenticated_user: Some(Access::to(&mailbox)),
         disconnected: false,
     }
 }
@@ -245,7 +246,7 @@ pub(crate) async fn handle_oauth<S: AsyncRead + AsyncWrite + Unpin>(
         return disconnected();
     }
     Outcome {
-        authenticated_user: Some(mailbox.address.to_ascii_lowercase()),
+        authenticated_user: Some(Access::to(&mailbox)),
         disconnected: false,
     }
 }
@@ -418,7 +419,7 @@ pub(crate) async fn handle_scram<S: AsyncRead + AsyncWrite + Unpin>(
         crate::reset_auth_failures(peer.ip());
     }
     Outcome {
-        authenticated_user: Some(mailbox.address.to_ascii_lowercase()),
+        authenticated_user: Some(Access::to(&mailbox)),
         disconnected: false,
     }
 }

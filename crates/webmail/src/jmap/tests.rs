@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 
 use super::account_id;
+use crate::api::tests::route;
 use crate::api::{AppState, router};
 
 const USER: &str = "user@example.test";
@@ -1370,4 +1371,93 @@ async fn calendars_are_jscalendar_events_over_the_caldav_store() {
         identities["list"][0]["calendarAddress"],
         format!("mailto:{USER}")
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_open_event_stream_ends_when_the_sign_in_changes() {
+    let td = tempfile::tempdir().unwrap();
+    let state = state(&td, None);
+    let mut request = Request::builder()
+        .uri("/jmap/eventsource/?types=*&closeafter=no&ping=0")
+        .header("authorization", basic(USER, "secret"))
+        .body(Body::empty())
+        .unwrap();
+    request
+        .extensions_mut()
+        .insert(Peer(Some("192.0.2.1:40000".parse().unwrap())));
+    let ended = crate::api::tests::while_sign_in_changes(&state, route(request, &state)).await;
+    assert_eq!(ended.status, 200);
+}
+
+async fn sign_in(state: &Arc<AppState>, address: &str, password: &str) -> u16 {
+    let auth = basic(address, password);
+    let (status, _, _) = send(state, "GET", "/jmap/session", Some(&auth), Vec::new()).await;
+    status
+}
+
+#[tokio::test]
+async fn a_device_with_an_old_password_locks_out_nobody_else() {
+    let td = tempfile::tempdir().unwrap();
+    let state = state(&td, None);
+    // It goes on by itself, with the same password each time.
+    for _ in 0..20 {
+        assert_eq!(sign_in(&state, USER, "old password").await, 401);
+        assert_eq!(sign_in(&state, "nobody@example.test", "old").await, 401);
+    }
+    assert_eq!(sign_in(&state, FRIEND, "secret").await, 200);
+    assert_eq!(sign_in(&state, USER, "secret").await, 200);
+    // Refused by memory only while it is wrong.
+    db::add_mailbox(&state.db_path, USER, Some("plain:old password"), None, None).unwrap();
+    assert_eq!(sign_in(&state, USER, "old password").await, 200);
+    assert_eq!(sign_in(&state, USER, "secret").await, 401);
+}
+
+#[tokio::test]
+async fn guesses_at_one_account_leave_those_signed_in_there_alone() {
+    let td = tempfile::tempdir().unwrap();
+    let state = state(&td, None);
+    let (_, phone) =
+        rmail_common::two_factor::create_app_password(&state.db_path, USER, "Phone").unwrap();
+    assert_eq!(sign_in(&state, FRIEND, "secret").await, 200);
+    for n in 0..5 {
+        assert_eq!(sign_in(&state, USER, &format!("guess {n}")).await, 401);
+    }
+    // No more guesses from there, not even right ones...
+    assert_eq!(sign_in(&state, USER, "secret").await, 429);
+    assert_eq!(sign_in(&state, "third@example.test", "guess").await, 429);
+    // ...but an app password is none, and the friend is known there.
+    assert_eq!(sign_in(&state, USER, &phone).await, 200);
+    assert_eq!(sign_in(&state, FRIEND, "secret").await, 200);
+    // Which gives no more guesses at the friend's account than any other.
+    for n in 0..5 {
+        assert_eq!(sign_in(&state, FRIEND, &format!("guess {n}")).await, 401);
+    }
+    assert_eq!(sign_in(&state, FRIEND, "secret").await, 429);
+}
+
+/// A client that has gone away is noticed also when it asked for no pings,
+/// so that it does not go on holding its connection.
+#[tokio::test(start_paused = true)]
+async fn an_event_stream_nobody_reads_ends() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let td = tempfile::tempdir().unwrap();
+    let state = state(&td, None);
+    let (mut client, server) = tokio::io::duplex(64 * 1024);
+    let served = tokio::spawn(rmail_common::http::serve_connection(
+        server,
+        None,
+        router(state.clone()),
+        None,
+    ));
+    let request = format!(
+        "GET /jmap/eventsource/?types=*&closeafter=no&ping=0 HTTP/1.1\r\nHost: h\r\nAuthorization: {}\r\n\r\n",
+        basic(USER, "secret")
+    );
+    client.write_all(request.as_bytes()).await.unwrap();
+    let mut start = [0u8; 15];
+    client.read_exact(&mut start).await.unwrap();
+    assert_eq!(&start, b"HTTP/1.1 200 OK");
+    drop(client);
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(120), served).await;
+    let _ = ended.expect("noticed").unwrap();
 }

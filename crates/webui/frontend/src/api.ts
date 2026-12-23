@@ -5,7 +5,7 @@
 // for requests that have it, so the browser never shows its native dialog.
 
 export class ApiError extends Error {
-  constructor(message: string, public status: number) {
+  constructor(message: string, public status: number, public twoFactor = false) {
     super(message);
   }
 }
@@ -30,14 +30,16 @@ async function send(url: string, method: Method, body?: unknown): Promise<Respon
   if (!res.ok) {
     const text = await res.text();
     let message = text || `${res.status} ${res.statusText}`;
+    let twoFactor = false;
     try {
       const parsed = JSON.parse(text);
       if (parsed && typeof parsed.error === 'string') message = parsed.error;
+      twoFactor = parsed?.two_factor === true;
     } catch {
       // plain-text error body
     }
     if (res.status === 401 && !url.startsWith('/api/login') && !url.startsWith('/api/session')) unauthorizedHandler();
-    throw new ApiError(message, res.status);
+    throw new ApiError(message, res.status, twoFactor);
   }
   return res;
 }
@@ -69,6 +71,8 @@ export type PasswordPolicy = {
   forbid_username: boolean;
 };
 export type Session = { authenticated: boolean; user: string | null; setup_required: boolean; password_policy?: PasswordPolicy };
+export type AppPassword = { id: number; name: string; created_at: number; last_used_at: number | null };
+export type AdminTwoFactor = { enabled: boolean; since: number | null; recovery_left: number; app_passwords: AppPassword[] };
 export type Stats = { mailboxes: number; total_messages: number; delivered_count: number; outbound_pending: number };
 export type Account = { address: string; auth: string; folders: number; messages: number; unseen: number; used_bytes: number; quota_bytes: number | null; two_factor: boolean; app_passwords: number; resource: 'room' | 'equipment' | null; approver: string | null; legal_hold: boolean };
 export type RetentionPolicy = { domains: { domain: string; trash_days: number | null; junk_days: number | null; max_age_days: number | null }[] };

@@ -358,6 +358,12 @@ td.wrap { white-space: normal; overflow-wrap: anywhere; max-width: 420px; }
 .facts div { display: grid; grid-template-columns: 130px minmax(0, 1fr); gap: 12px; }
 .facts dt { color: var(--muted); }
 .facts dd { margin: 0; overflow-wrap: anywhere; }
+.totpScan { display: flex; gap: 16px; align-items: flex-start; flex-wrap: wrap; }
+.totpQr { width: 200px; height: 200px; flex: none; background: #fff; border-radius: 8px; padding: 4px; }
+.totpQr svg { width: 100%; height: 100%; display: block; }
+.shownOnce { margin: 0; padding: 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-2); user-select: all; overflow-wrap: anywhere; white-space: pre-wrap; columns: 2; }
+.shownOnce.single { columns: 1; }
+.buttonRow { display: flex; gap: 10px; flex-wrap: wrap; }
 .confirmBody { color: var(--text-3); line-height: 1.5; }
 
 /* ---- Auth screens ---------------------------------------------------------- */

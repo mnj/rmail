@@ -14,7 +14,7 @@
 //!   one object per UID; unchanged events keep their ETags, so clients only
 //!   fetch what changed.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
@@ -28,6 +28,11 @@ use super::text::{self, Component};
 pub const MAX_FEED_BYTES: usize = 5 * 1024 * 1024;
 /// Events kept from one feed.
 pub const MAX_EVENTS: usize = 5_000;
+/// The largest calendar object made from a feed; larger ones are left out.
+pub const MAX_OBJECT_BYTES: usize = 1024 * 1024;
+/// The most all objects of a feed may take together. Each carries its own
+/// copy of the time zones it uses, so they can outgrow the feed.
+pub const MAX_OBJECTS_BYTES: usize = 4 * MAX_FEED_BYTES;
 /// How often a subscription is fetched again.
 pub const REFRESH_SECONDS: i64 = 6 * 3600;
 /// Subscriptions per account.
@@ -216,11 +221,15 @@ pub fn objects_of(feed: &str) -> Result<BTreeMap<String, String>> {
     if calendar.name != "VCALENDAR" {
         bail!("not an iCalendar file");
     }
-    let zones: Vec<&Component> = calendar
-        .components
-        .iter()
-        .filter(|c| c.name == "VTIMEZONE")
-        .collect();
+    // By name (the first definition counts), with the size each takes.
+    let mut zones: BTreeMap<&str, (&Component, usize)> = BTreeMap::new();
+    for zone in calendar.components.iter().filter(|c| c.name == "VTIMEZONE") {
+        if let Some(tzid) = zone.property("TZID") {
+            zones
+                .entry(tzid.value.trim())
+                .or_insert_with(|| (zone, zone.to_text().len()));
+        }
+    }
     let mut by_uid: BTreeMap<String, Vec<&Component>> = BTreeMap::new();
     for component in calendar.components.iter().filter(|c| c.name == "VEVENT") {
         let Some(uid) = component
@@ -238,23 +247,38 @@ pub fn objects_of(feed: &str) -> Result<BTreeMap<String, String>> {
         by_uid.entry(uid).or_default().push(component);
     }
     let mut objects = BTreeMap::new();
+    let mut total = 0;
     for (uid, events) in by_uid {
-        let mut object = Component::new("VCALENDAR");
-        object.set_property("VERSION", "2.0");
-        object.set_property("PRODID", "-//rMail//subscription//EN");
-        let used: Vec<&str> = events
+        let used: BTreeSet<&str> = events
             .iter()
             .flat_map(|event| event.properties.iter())
             .filter_map(|property| property.param("TZID"))
+            .map(str::trim)
             .collect();
-        for zone in &zones {
-            if zone
-                .property("TZID")
-                .is_some_and(|tzid| used.contains(&tzid.value.trim()))
-            {
-                object.components.push((*zone).clone());
-            }
+        let used: Vec<&(&Component, usize)> =
+            used.iter().filter_map(|tzid| zones.get(tzid)).collect();
+        // Sized up before anything is copied.
+        let size = used.iter().map(|(_, size)| size).sum::<usize>()
+            + events
+                .iter()
+                .map(|event| event.to_text().len())
+                .sum::<usize>();
+        if size > MAX_OBJECT_BYTES {
+            continue;
         }
+        total += size;
+        if total > MAX_OBJECTS_BYTES {
+            bail!(
+                "the calendar's events are larger than {} MB together",
+                MAX_OBJECTS_BYTES / (1024 * 1024)
+            );
+        }
+        let mut object = Component::new("VCALENDAR");
+        object.set_property("VERSION", "2.0");
+        object.set_property("PRODID", "-//rMail//subscription//EN");
+        object
+            .components
+            .extend(used.into_iter().map(|(zone, _)| (*zone).clone()));
         object.components.extend(events.into_iter().cloned());
         objects.insert(resource_name(&uid), object.to_text());
     }
@@ -555,5 +579,33 @@ mod tests {
         assert!(due(&conn).unwrap().is_empty());
         unsubscribe(&conn, &collection).unwrap();
         assert!(subscriptions(&conn).unwrap().is_empty());
+    }
+
+    #[test]
+    fn time_zones_do_not_multiply_a_feed() {
+        let feed = |zone_bytes: usize, events: usize| {
+            let zone = format!(
+                "BEGIN:VTIMEZONE\r\nTZID:Z\r\nCOMMENT:{}\r\nEND:VTIMEZONE\r\n",
+                "x".repeat(zone_bytes)
+            );
+            let events: String = (0..events)
+                .map(|n| {
+                    format!(
+                        "BEGIN:VEVENT\r\nUID:{n}\r\nDTSTART;TZID=Z:20261013T090000\r\nDTEND;TZID=Z:20261013T100000\r\nEND:VEVENT\r\n"
+                    )
+                })
+                .collect();
+            format!("BEGIN:VCALENDAR\r\n{zone}{zone}{events}END:VCALENDAR\r\n")
+        };
+        // Referenced twice and defined twice, but copied once.
+        let objects = objects_of(&feed(1_000, 1)).unwrap();
+        let object = objects.values().next().unwrap();
+        assert_eq!(object.matches("BEGIN:VTIMEZONE").count(), 1);
+        // One event with a zone larger than an object may be.
+        assert!(objects_of(&feed(MAX_OBJECT_BYTES, 1)).unwrap().is_empty());
+        // Within the limit each, but not together.
+        let events = 2 * MAX_OBJECTS_BYTES / 200_000;
+        let error = objects_of(&feed(200_000, events)).unwrap_err().to_string();
+        assert!(error.contains("larger than"), "{error}");
     }
 }

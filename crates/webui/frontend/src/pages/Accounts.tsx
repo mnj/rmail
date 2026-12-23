@@ -77,6 +77,7 @@ function AccountModal({ editing, onClose, onSaved, onEditExisting }: { editing: 
   const [address, setAddress] = useState(existing?.address || '');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
+  const [revoke, setRevoke] = useState(true);
   const [quota, setQuota] = useState(existing?.quota_bytes ? String(Math.round(existing.quota_bytes / 1024 / 1024)) : '');
   const [kind, setKind] = useState<string>(existing?.resource || 'person');
   const [approver, setApprover] = useState(existing?.approver || '');
@@ -89,6 +90,7 @@ function AccountModal({ editing, onClose, onSaved, onEditExisting }: { editing: 
     let saved = false;
     const body: Record<string, unknown> = { address: address.trim() };
     if (password) body.password = password;
+    if (password && existing) body.keep_app_passwords = !revoke;
     // Zero removes the quota; an untouched empty field on edit keeps it.
     if (quota !== '') body.quota_mib = Number(quota);
     else if (existing?.quota_bytes) body.quota_mib = 0;
@@ -155,6 +157,11 @@ function AccountModal({ editing, onClose, onSaved, onEditExisting }: { editing: 
             <CopyButton value={password} label="Copy the password" />
           </div>
         </Field>
+        {existing && password && (
+          <Field label="App passwords" hint={revoke ? 'Phones and mail apps set up with an app password must be set up again. Keep this on if someone else may have got in.' : 'Phones and mail apps with an app password stay signed in, including any that someone else may have added.'}>
+            <label className="checkLabel"><input type="checkbox" checked={revoke} onChange={(event) => setRevoke(event.target.checked)} /> Remove app passwords</label>
+          </Field>
+        )}
         <Field label="Storage quota (MiB)" hint="Empty or 0 means unlimited.">
           <input type="number" min={0} value={quota} onChange={(event) => setQuota(event.target.value)} placeholder="Unlimited" />
         </Field>
@@ -455,7 +462,7 @@ export function AccountsPage() {
   async function remove(account: Account) {
     const ok = await confirm({
       title: `Delete ${account.address}?`,
-      message: <>The mailbox can no longer sign in or receive mail. Stored messages ({account.messages}) stay on disk under the mail root until you remove them.</>,
+      message: <>The mailbox can no longer sign in or receive mail. Its sharing, file links and scheduled messages end now. Stored data ({account.messages} messages) moves to <code>removed-accounts</code> under the mail root until you delete it there; a new mailbox with this address starts empty.</>,
       confirmLabel: 'Delete mailbox',
       danger: true,
     });

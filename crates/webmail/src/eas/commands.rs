@@ -12,6 +12,7 @@ use base64::Engine;
 use rmail_common::folder_sync::FolderToken;
 use rmail_common::imap_state::{self, Folder, Message};
 use rmail_common::mime;
+use rmail_common::two_factor;
 use rusqlite::Connection;
 
 use super::state::{self, Snapshot};
@@ -23,6 +24,38 @@ use crate::jmap::User;
 /// Changes sent per collection per Sync when the device asks for none.
 const DEFAULT_WINDOW: usize = 100;
 const MAX_WINDOW: usize = 512;
+/// Messages and attachments one request may ask for by name...
+const MAX_FETCHES: usize = 512;
+/// ...and about how much of them one answer carries. What is left is synced
+/// next time, or reported as a passing failure for the device to retry.
+const MAX_RESPONSE_BYTES: usize = 48 * 1024 * 1024;
+
+/// What one request may still fetch.
+struct Budget {
+    fetches: usize,
+    bytes: usize,
+}
+
+impl Budget {
+    fn new() -> Self {
+        Self {
+            fetches: MAX_FETCHES,
+            bytes: MAX_RESPONSE_BYTES,
+        }
+    }
+
+    /// Whether another item may be read.
+    fn take(&mut self) -> bool {
+        let left = self.fetches > 0 && self.bytes > 0;
+        self.fetches = self.fetches.saturating_sub(1);
+        left
+    }
+
+    fn spend(&mut self, element: Element) -> Element {
+        self.bytes = self.bytes.saturating_sub(element.size());
+        element
+    }
+}
 /// How often a waiting Ping looks for new mail.
 const PING_POLL: Duration = Duration::from_secs(5);
 
@@ -496,30 +529,39 @@ fn email_data(
         "AirSyncBase:NativeBodyType",
         native.to_string(),
     ));
-    let attachments: Vec<&mime::Attachment> = parsed.attachments.iter().collect();
+    // Pictures in the HTML are listed with their Content-ID, and the device
+    // fetches the ones it shows (MS-ASAIRS 2.2.2.14).
+    let files = parsed.attachments.iter().map(|file| (file, None));
+    let images = parsed
+        .inline_images
+        .iter()
+        .map(|image| (&image.part, Some(image.cid.as_str())));
+    let attachments: Vec<(&mime::Attachment, Option<&str>)> = files.chain(images).collect();
     if !attachments.is_empty() {
         let mut list = Element::new("AirSyncBase:Attachments");
-        for attachment in attachments {
-            list.push(
-                Element::new("AirSyncBase:Attachment")
-                    .with(Element::text(
-                        "AirSyncBase:DisplayName",
-                        attachment.filename.clone(),
-                    ))
-                    .with(Element::text(
-                        "AirSyncBase:FileReference",
-                        format!("{collection}:{}:{}", message.uid, attachment.index),
-                    ))
-                    .with(Element::text("AirSyncBase:Method", "1"))
-                    .with(Element::text(
-                        "AirSyncBase:EstimatedDataSize",
-                        attachment.size.to_string(),
-                    ))
-                    .with(Element::text(
-                        "AirSyncBase:IsInline",
-                        if attachment.inline { "1" } else { "0" },
-                    )),
-            );
+        for (attachment, cid) in attachments {
+            let mut item = Element::new("AirSyncBase:Attachment")
+                .with(Element::text(
+                    "AirSyncBase:DisplayName",
+                    attachment.filename.clone(),
+                ))
+                .with(Element::text(
+                    "AirSyncBase:FileReference",
+                    format!("{collection}:{}:{}", message.uid, attachment.index),
+                ))
+                .with(Element::text("AirSyncBase:Method", "1"))
+                .with(Element::text(
+                    "AirSyncBase:EstimatedDataSize",
+                    attachment.size.to_string(),
+                ));
+            if let Some(cid) = cid {
+                item.push(Element::text("AirSyncBase:ContentId", cid));
+            }
+            item.push(Element::text(
+                "AirSyncBase:IsInline",
+                if attachment.inline { "1" } else { "0" },
+            ));
+            list.push(item);
         }
         data.push(list);
     }
@@ -619,6 +661,7 @@ fn sync(account: &Account, request: Option<Element>, body: &[u8]) -> anyhow::Res
         .and_then(|w| w.parse::<usize>().ok());
     let mut collections = Element::new("AirSync:Collections");
     let mut any = false;
+    let mut budget = Budget::new();
     for collection in request
         .child("AirSync:Collections")
         .map(|c| c.children_named("AirSync:Collection").collect::<Vec<_>>())
@@ -631,7 +674,7 @@ fn sync(account: &Account, request: Option<Element>, body: &[u8]) -> anyhow::Res
         } else if super::pim::is_pim(&id) {
             super::pim::sync_collection(account, &db, collection, window)?
         } else {
-            sync_collection(account, &db, collection, window)?
+            sync_collection(account, &db, collection, window, &mut budget)?
         });
     }
     if !any {
@@ -649,6 +692,7 @@ fn sync_collection(
     db: &Connection,
     request: &Element,
     window: Option<usize>,
+    budget: &mut Budget,
 ) -> anyhow::Result<Element> {
     let collection = request.value("AirSync:CollectionId").unwrap_or_default();
     let key: i64 = request
@@ -758,16 +802,21 @@ fn sync_collection(
                     }
                 }
                 "Fetch" => match target {
+                    Some(_) if !budget.take() => responses.push(
+                        Element::new("AirSync:Fetch")
+                            .with(Element::text("AirSync:ServerId", id))
+                            .with(status("5")),
+                    ),
                     Some(message) => responses.push(
                         Element::new("AirSync:Fetch")
                             .with(Element::text("AirSync:ServerId", id))
                             .with(status("1"))
-                            .with(email_data(
+                            .with(budget.spend(email_data(
                                 "AirSync:ApplicationData",
                                 &collection,
                                 message,
                                 preference,
-                            )?),
+                            )?)),
                     ),
                     None => responses.push(
                         Element::new("AirSync:Fetch")
@@ -858,7 +907,7 @@ fn sync_collection(
             sent += 1;
         }
         for (uid, flags) in now.iter().rev().filter(|(uid, _)| !base.contains_key(uid)) {
-            if sent >= limit {
+            if sent >= limit || budget.bytes == 0 {
                 more = true;
                 break;
             }
@@ -871,12 +920,12 @@ fn sync_collection(
                         "AirSync:ServerId",
                         server_id(&collection, *uid),
                     ))
-                    .with(email_data(
+                    .with(budget.spend(email_data(
                         "AirSync:ApplicationData",
                         &collection,
                         message,
                         preference,
-                    )?),
+                    )?)),
             );
             next.insert(*uid, flags.clone());
             sent += 1;
@@ -1085,7 +1134,23 @@ async fn ping(account: Account, body: Bytes) -> Response {
     let deadline = Instant::now() + Duration::from_secs(interval);
     let account = Arc::new(account);
     let unchanged = Arc::new(Mutex::new(UnchangedFolders::default()));
+    let access = |account: Arc<Account>| async move {
+        tokio::task::spawn_blocking(move || {
+            two_factor::access_stamp(&account.state.db_path, &account.user.address).ok()
+        })
+        .await
+        .ok()
+        .flatten()
+    };
+    let signed_in = access(account.clone()).await;
     loop {
+        // A changed password or a removed app password ends the wait; the
+        // device then has to sign in again.
+        if let Some(now) = access(account.clone()).await
+            && Some(now) != signed_in
+        {
+            return crate::jmap::unauthorized();
+        }
         let changed = {
             let (account, folders) = (account.clone(), folders.clone());
             let unchanged = unchanged.clone();
@@ -1143,9 +1208,14 @@ fn item_operations(account: &Account, request: Option<&Element>) -> anyhow::Resu
     let db = account.db()?;
     let mut responses = Element::new("ItemOperations:Response");
     let request = request.ok_or_else(|| anyhow::anyhow!("no request"))?;
+    let mut budget = Budget::new();
     for operation in &request.children {
         match operation.name {
-            "Fetch" => responses.push(fetch(account, &db, operation)?),
+            "Fetch" if !budget.take() => responses.push(
+                Element::new("ItemOperations:Fetch")
+                    .with(Element::text("ItemOperations:Status", "3")),
+            ),
+            "Fetch" => responses.push(budget.spend(fetch(account, &db, operation)?)),
             "EmptyFolderContents" => {
                 let id = operation.value("AirSync:CollectionId").unwrap_or_default();
                 let mut result = Element::new("ItemOperations:EmptyFolderContents");

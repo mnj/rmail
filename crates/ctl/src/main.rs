@@ -83,6 +83,11 @@ enum Commands {
         /// as one line from standard input
         #[arg(long)]
         password: Option<String>,
+        /// Leave the mailbox's app passwords and signed IMAP URLs working; by
+        /// default they stop, as whoever knew the old password may have made
+        /// some
+        #[arg(long)]
+        keep_app_passwords: bool,
         /// optional config path (defaults to RMAIL_CONFIG or /etc/rmail/config.toml)
         #[arg(long)]
         config: Option<String>,
@@ -97,11 +102,22 @@ enum Commands {
         #[arg(long)]
         config: Option<String>,
     },
-    /// Delete a mailbox: it can no longer sign in or receive mail. Its
-    /// messages stay on disk under the mail root
+    /// Delete a mailbox: it can no longer sign in or receive mail. Its data
+    /// moves to removed-accounts under the mail root; nothing stored is deleted
     DeleteMailbox {
         /// mailbox address, e.g., user@example.com
         address: String,
+        /// Do not ask for confirmation
+        #[arg(short = 'y', long)]
+        yes: bool,
+        /// optional config path (defaults to RMAIL_CONFIG or /etc/rmail/config.toml)
+        #[arg(long)]
+        config: Option<String>,
+    },
+    /// Delete a domain: its mailboxes (as delete-mailbox does), aliases,
+    /// catchall and policies. DKIM keys and routes stay
+    DeleteDomain {
+        domain: String,
         /// Do not ask for confirmation
         #[arg(short = 'y', long)]
         yes: bool,
@@ -239,6 +255,12 @@ enum Commands {
         #[arg(long)]
         config: Option<String>,
     },
+    /// Show the code that creates the first admin account in the console
+    SetupCode {
+        /// optional config path (defaults to RMAIL_CONFIG or /etc/rmail/config.toml)
+        #[arg(long)]
+        config: Option<String>,
+    },
     /// Set the admin console username and password
     AdminPassword {
         /// Admin username
@@ -247,6 +269,10 @@ enum Commands {
         /// Password; read from standard input when omitted
         #[arg(long)]
         password: Option<String>,
+        /// Leave the console's app passwords working; by default they stop,
+        /// as whoever knew the old password may have made some
+        #[arg(long)]
+        keep_app_passwords: bool,
         /// optional config path (defaults to RMAIL_CONFIG or /etc/rmail/config.toml)
         #[arg(long)]
         config: Option<String>,
@@ -277,6 +303,35 @@ enum Commands {
         #[arg(long, default_value_t = 500)]
         limit: usize,
     },
+}
+
+/// An account that was removed is out of use, but programs that had it open
+/// may not know yet. The locks that keep them from its files end with this
+/// process.
+fn settle_removals() {
+    rmail_common::accounts::settle(|| {
+        println!(
+            "Waiting a few seconds for running services to let go of the old data; \
+             please do not interrupt this"
+        );
+    });
+}
+
+fn print_removed(removed: &rmail_common::accounts::Removed) {
+    match &removed.kept_at {
+        Some(path) => println!(
+            "Removed {}; its data is in {}",
+            removed.address,
+            path.display()
+        ),
+        None => println!("Removed {}", removed.address),
+    }
+    if removed.unscheduled > 0 {
+        println!(
+            "{} scheduled messages will not be sent",
+            removed.unscheduled
+        );
+    }
 }
 
 #[derive(Subcommand)]
@@ -324,6 +379,9 @@ enum TwoFactorAction {
     /// Turn off ADDRESS's two-factor sign-in (a lost phone and no recovery
     /// codes); app passwords stay
     Reset { address: String },
+    /// Turn off the admin console's two-factor sign-in (a lost phone and no
+    /// recovery codes); its app passwords stay
+    ResetAdmin,
     /// Require two-factor sign-in for every account in DOMAIN
     Require { domain: String },
     /// Stop requiring it for DOMAIN
@@ -745,6 +803,7 @@ impl Commands {
             | Commands::SetPassword { config, .. }
             | Commands::SetQuota { config, .. }
             | Commands::DeleteMailbox { config, .. }
+            | Commands::DeleteDomain { config, .. }
             | Commands::List { config }
             | Commands::Acme { config, .. }
             | Commands::Transport { config, .. }
@@ -761,7 +820,8 @@ impl Commands {
             | Commands::SendDmarcReports { config }
             | Commands::Settings { config, .. }
             | Commands::SearchReindex { config, .. }
-            | Commands::AdminPassword { config, .. } => config,
+            | Commands::AdminPassword { config, .. }
+            | Commands::SetupCode { config } => config,
         };
         let paths = StoragePaths::read(&config.clone().unwrap_or_else(default_config_path))?;
         Ok(Some(Data {
@@ -793,9 +853,24 @@ async fn run(command: Commands, import: Option<String>) -> Result<()> {
             let mut conn = rmail_common::settings::open(&cfg.global.db_path)?;
             run_settings(&mut conn, action)?;
         }
+        Commands::SetupCode { config } => {
+            let cfg_path = config.unwrap_or_else(default_config_path);
+            let cfg = Config::load(&cfg_path)?;
+            let conn = rmail_common::settings::open(&cfg.global.db_path)?;
+            match rmail_common::admin_setup::code(&conn)? {
+                Some(code) => println!("{code}"),
+                None if cfg.global.web_admin_password_hash.is_some() => {
+                    anyhow::bail!("an admin account exists already; see `rmail_ctl admin-password`")
+                }
+                None => {
+                    anyhow::bail!("start the admin console (rmail-web) first; it makes the code")
+                }
+            }
+        }
         Commands::AdminPassword {
             user,
             password,
+            keep_app_passwords,
             config,
         } => {
             let cfg_path = config.unwrap_or_else(default_config_path);
@@ -816,21 +891,16 @@ async fn run(command: Commands, import: Option<String>) -> Result<()> {
                 .hash_password(password.as_bytes(), &salt)
                 .map_err(|e| anyhow::anyhow!(e.to_string()))?
                 .to_string();
-            let mut conn = rmail_common::settings::open(&db_path)?;
-            rmail_common::settings::write_raw(
-                &mut conn,
-                &std::collections::BTreeMap::from([
-                    (
-                        "global.web_admin_user".to_string(),
-                        Some(serde_json::Value::from(user.trim())),
-                    ),
-                    (
-                        "global.web_admin_password_hash".to_string(),
-                        Some(serde_json::Value::from(hash)),
-                    ),
-                ]),
+            let revoked = rmail_common::admin_setup::change(
+                Path::new(&db_path),
+                user.trim(),
+                &hash,
+                keep_app_passwords,
             )?;
             println!("Admin credentials updated for {}", user.trim());
+            if revoked > 0 {
+                println!("Removed {revoked} app passwords");
+            }
         }
         Commands::InitDb { db_path, config } => {
             let dbp = if let Some(p) = db_path {
@@ -880,6 +950,7 @@ async fn run(command: Commands, import: Option<String>) -> Result<()> {
         Commands::SetPassword {
             address,
             password,
+            keep_app_passwords,
             config,
         } => {
             let cfg = Config::load(config.unwrap_or_else(default_config_path))?;
@@ -890,8 +961,11 @@ async fn run(command: Commands, import: Option<String>) -> Result<()> {
                 Some(password) => password,
                 None => terminal::read_new_password(&format!("New password for {address}"))?,
             };
-            set_mailbox_password(&cfg, &address, &password)?;
+            let revoked = set_mailbox_password(&cfg, &address, &password, keep_app_passwords)?;
             println!("Password changed for {address}");
+            if revoked > 0 {
+                println!("Removed {revoked} app passwords");
+            }
         }
         Commands::SetQuota {
             address,
@@ -912,18 +986,64 @@ async fn run(command: Commands, import: Option<String>) -> Result<()> {
         } => {
             let cfg = Config::load(config.unwrap_or_else(default_config_path))?;
             let address = mailbox_address(&address)?;
-            if !rmail_common::db::mailbox_exists(&cfg.global.db_path, &address)? {
+            let db = Path::new(&cfg.global.db_path);
+            // One that was interrupted can be finished.
+            if !rmail_common::db::mailbox_exists(db, &address)?
+                && !rmail_common::accounts::removal_unfinished(db, &address)?
+            {
                 anyhow::bail!("{address} has no mailbox");
             }
-            if !yes && !confirm_deletion(&address)? {
+            if !yes
+                && !confirm_deletion(
+                    &address,
+                    &format!(
+                        "Delete the mailbox {address}? It can no longer sign in or receive mail; \
+                     its data is set aside, not destroyed."
+                    ),
+                )?
+            {
                 println!("Nothing was deleted");
                 return Ok(());
             }
-            rmail_common::db::remove_mailbox(&cfg.global.db_path, &address)?;
-            println!(
-                "Deleted mailbox {address}; its messages are still under {}",
-                cfg.global.mail_root
+            let removed = rmail_common::accounts::remove(
+                Path::new(&cfg.global.db_path),
+                Path::new(&cfg.global.mail_root),
+                &address,
+            )?;
+            print_removed(&removed);
+            settle_removals();
+        }
+        Commands::DeleteDomain {
+            domain,
+            yes,
+            config,
+        } => {
+            let cfg = Config::load(config.unwrap_or_else(default_config_path))?;
+            let domain = rmail_common::domain::canonicalize_domain(domain.trim())?;
+            if !yes
+                && !confirm_deletion(
+                    &domain,
+                    &format!(
+                        "Delete {domain} with all its mailboxes and aliases? The mailboxes' \
+                         data is set aside, not destroyed."
+                    ),
+                )?
+            {
+                println!("Nothing was deleted");
+                return Ok(());
+            }
+            let removed = rmail_common::accounts::remove_domain(
+                Path::new(&cfg.global.db_path),
+                Path::new(&cfg.global.mail_root),
+                &domain,
             );
+            if let Ok(removed) = &removed {
+                removed.iter().for_each(print_removed);
+                println!("Deleted {domain} with {} mailboxes", removed.len());
+            }
+            // Some may be gone when another could not be removed.
+            settle_removals();
+            removed?;
         }
         Commands::List { config } => {
             let cfg_path = config.unwrap_or_else(default_config_path);
@@ -2088,7 +2208,13 @@ fn existing_mailbox(cfg: &Config, address: &str) -> Result<String> {
     Ok(address)
 }
 
-fn set_mailbox_password(cfg: &Config, address: &str, password: &str) -> Result<()> {
+/// Returns how many app passwords stopped working.
+fn set_mailbox_password(
+    cfg: &Config,
+    address: &str,
+    password: &str,
+    keep_app_passwords: bool,
+) -> Result<usize> {
     let address = mailbox_address(address)?;
     let change = rmail_common::db::MailboxChange {
         password: Some(store_password(password)?),
@@ -2097,7 +2223,15 @@ fn set_mailbox_password(cfg: &Config, address: &str, password: &str) -> Result<(
     if !rmail_common::db::update_mailbox(&cfg.global.db_path, &address, &change)? {
         anyhow::bail!("{address} has no mailbox; create it with `rmail_ctl add-mailbox`");
     }
-    Ok(())
+    if keep_app_passwords {
+        return Ok(0);
+    }
+    // After the change, so that the old password cannot make another.
+    rmail_common::accounts::revoke_access(
+        Path::new(&cfg.global.db_path),
+        Path::new(&cfg.global.mail_root),
+        &address,
+    )
 }
 
 fn set_mailbox_quota(cfg: &Config, address: &str, quota_mib: u64) -> Result<()> {
@@ -2119,17 +2253,14 @@ fn set_mailbox_quota(cfg: &Config, address: &str, quota_mib: u64) -> Result<()> 
     )
 }
 
-/// Ask before a mailbox is deleted. Without a terminal there is nobody to
+/// Ask before `name` is deleted. Without a terminal there is nobody to
 /// ask, so scripts have to say `--yes`.
-fn confirm_deletion(address: &str) -> Result<bool> {
+fn confirm_deletion(name: &str, question: &str) -> Result<bool> {
     use std::io::{IsTerminal, Write};
     if !std::io::stdin().is_terminal() {
-        anyhow::bail!("not deleting {address} without confirmation; pass --yes");
+        anyhow::bail!("not deleting {name} without confirmation; pass --yes");
     }
-    print!(
-        "Delete the mailbox {address}? It can no longer sign in or receive mail; \
-         its messages stay on disk. [y/N] "
-    );
+    print!("{question} [y/N] ");
     std::io::stdout().flush()?;
     let mut answer = String::new();
     std::io::stdin().read_line(&mut answer)?;
@@ -2517,7 +2648,21 @@ mod tests {
         assert_eq!(stored().scram, first.scram);
         assert_eq!(stored().quota_bytes, Some(3 * 1024 * 1024));
 
-        set_mailbox_password(&cfg, "ANN@example.test", "third").unwrap();
+        let app_password = || {
+            rmail_common::two_factor::create_app_password(&db, "ann@example.test", "Phone")
+                .unwrap()
+                .1
+        };
+        let works = |password: &str| {
+            rmail_common::two_factor::check_app_password(&db, "ann@example.test", password).unwrap()
+        };
+        let phone = app_password();
+        let change =
+            |password, keep| set_mailbox_password(&cfg, "ANN@example.test", password, keep);
+        assert_eq!(change("second", true).unwrap(), 0);
+        assert!(works(&phone));
+        assert_eq!(change("third", false).unwrap(), 1);
+        assert!(!works(&phone));
         let hash = stored().password_hash.unwrap();
         assert!(rmail_common::auth::verify_password("third", &hash).unwrap());
         assert_ne!(stored().scram, first.scram);
@@ -2530,8 +2675,8 @@ mod tests {
         assert!(set_mailbox_quota(&cfg, "ann@example.test", u64::MAX).is_err());
         assert!(set_mailbox_quota(&cfg, "bob@example.test", 1).is_err());
 
-        assert!(set_mailbox_password(&cfg, "ann@example.test", "").is_err());
-        assert!(set_mailbox_password(&cfg, "bob@example.test", "x").is_err());
+        assert!(set_mailbox_password(&cfg, "ann@example.test", "", false).is_err());
+        assert!(set_mailbox_password(&cfg, "bob@example.test", "x", false).is_err());
         assert!(add_mailbox(&cfg, "no-domain", &first, None, None).is_err());
     }
 
@@ -2652,10 +2797,20 @@ fn run_two_factor(
             }
         }
         TwoFactorAction::Reset { address } => {
+            if !rmail_common::db::mailbox_exists(db, &address)? {
+                anyhow::bail!("{address} has no mailbox");
+            }
             if two_factor::disable(db, &address)? {
                 writeln!(out, "two-factor sign-in turned off for {address}")?;
             } else {
                 writeln!(out, "{address} did not have two-factor sign-in")?;
+            }
+        }
+        TwoFactorAction::ResetAdmin => {
+            if two_factor::disable(db, &two_factor::Admin)? {
+                writeln!(out, "two-factor sign-in turned off for the admin console")?;
+            } else {
+                writeln!(out, "the admin console did not have two-factor sign-in")?;
             }
         }
         TwoFactorAction::Require { domain } => {
@@ -2684,6 +2839,7 @@ mod two_factor_tests {
         let td = tempfile::tempdir().unwrap();
         let db = td.path().join("accounts.sqlite");
         rmail_common::db::init_db(&db).unwrap();
+        rmail_common::db::add_mailbox(&db, "ann@example.test", None, None, None).unwrap();
         let run = |action| {
             let mut out = Vec::new();
             run_two_factor(action, &db, &mut out).unwrap();
@@ -2702,16 +2858,32 @@ mod two_factor_tests {
             })
             .contains("required by its domain")
         );
-        let secret = rmail_common::two_factor::begin(&db, "ann@example.test").unwrap();
-        let key = rmail_common::two_factor::base32_decode(&secret).unwrap();
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs() as i64;
-        let code = format!("{:06}", rmail_common::two_factor::code_at(&key, now / 30));
-        rmail_common::two_factor::confirm(&db, "ann@example.test", &code)
-            .unwrap()
-            .unwrap();
+        fn turn_on(db: &Path, holder: &(impl rmail_common::two_factor::Holder + ?Sized)) {
+            let secret = rmail_common::two_factor::begin(db, holder).unwrap();
+            let key = rmail_common::two_factor::base32_decode(&secret).unwrap();
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs() as i64;
+            let code = format!("{:06}", rmail_common::two_factor::code_at(&key, now / 30));
+            rmail_common::two_factor::confirm(db, holder, &code)
+                .unwrap()
+                .unwrap();
+        }
+        turn_on(&db, "ann@example.test");
+        turn_on(&db, &rmail_common::two_factor::Admin);
+        // The administrator is not reached by name.
+        for name in ["admin console", "admin", "nobody@example.test"] {
+            let reset = TwoFactorAction::Reset {
+                address: name.into(),
+            };
+            assert!(
+                run_two_factor(reset, &db, &mut Vec::new()).is_err(),
+                "{name}"
+            );
+        }
+        assert!(run(TwoFactorAction::ResetAdmin).contains("turned off"));
+        assert!(run(TwoFactorAction::ResetAdmin).contains("did not have"));
         assert!(
             run(TwoFactorAction::Status {
                 address: "ann@example.test".into()

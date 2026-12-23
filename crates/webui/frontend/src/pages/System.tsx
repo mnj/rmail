@@ -1,16 +1,19 @@
 import React, { useState } from 'react';
 import { KeyRound, RefreshCw } from 'lucide-react';
 import { api, readiness, ReadinessCheck, Service, serviceLabels, Session, SettingsView } from '../api';
-import { defaultPasswordPolicy, Empty, ErrorBanner, Field, formatDate, formatRelative, Panel, PasswordRules, passwordRules, SkeletonRows, useFeedback, useResource } from '../ui';
+import { AdminTwoFactorPanel } from './AdminTwoFactor';
+import { defaultPasswordPolicy, Empty, ErrorBanner, Field, formatDate, formatRelative, invalidate, Panel, PasswordRules, passwordRules, SkeletonRows, useFeedback, useResource } from '../ui';
 
 const checkOrder: Record<ReadinessCheck['status'], number> = { error: 0, ok: 1, skipped: 2 };
 
 export function AdminCredentialsForm({ session, onChanged, setup }: { session: Session; onChanged: (user: string) => void; setup?: boolean }) {
   const { run } = useFeedback();
   const [username, setUsername] = useState(session.user || 'admin');
+  const [code, setCode] = useState('');
   const [current, setCurrent] = useState('');
   const [next, setNext] = useState('');
   const [confirmNext, setConfirmNext] = useState('');
+  const [revoke, setRevoke] = useState(true);
   const mismatch = confirmNext !== '' && next !== confirmNext;
   const rules = passwordRules(session.password_policy ?? defaultPasswordPolicy, username, next);
   const valid = rules.every((rule) => rule.met) && next === confirmNext && username.trim() !== '';
@@ -19,8 +22,12 @@ export function AdminCredentialsForm({ session, onChanged, setup }: { session: S
     event.preventDefault();
     if (!valid) return;
     const ok = await run(async () => {
-      const result = await api<{ user: string }>('/api/admin/credentials', 'POST', { username, current_password: setup ? undefined : current, new_password: next });
+      const result = setup
+        ? await api<{ user: string }>('/api/setup', 'POST', { code, username, password: next })
+        : await api<{ user: string }>('/api/admin/credentials', 'POST', { username, current_password: current, new_password: next, keep_app_passwords: !revoke });
       onChanged(result.user);
+      // Its list of app passwords.
+      invalidate('admin-two-factor');
     }, setup ? 'Admin account created' : 'Admin credentials updated');
     if (ok) {
       setCurrent('');
@@ -31,13 +38,23 @@ export function AdminCredentialsForm({ session, onChanged, setup }: { session: S
 
   return (
     <form className="formStack padded" onSubmit={submit}>
+      {setup && (
+        <Field label="Setup code" hint={<>Run <code>rmail_ctl setup-code</code> on the server, or look for <code>setup_code</code> in the <code>rmail_web</code> log.</>}>
+          <input value={code} onChange={(event) => setCode(event.target.value)} autoComplete="off" autoCapitalize="none" spellCheck={false} placeholder="xxxx-xxxx-xxxx-xxxx" autoFocus required />
+        </Field>
+      )}
       <Field label="Username"><input value={username} onChange={(event) => setUsername(event.target.value)} autoComplete="username" required /></Field>
       {!setup && <Field label="Current password"><input type="password" value={current} onChange={(event) => setCurrent(event.target.value)} autoComplete="current-password" required /></Field>}
-      <Field label="New password" hint={<>{!setup && 'Changing it signs out other admin sessions. '}The policy is set under Settings → Authentication.</>}>
+      <Field label="New password" hint={setup ? undefined : 'Changing it signs out other admin sessions. The policy is set under Settings → Authentication.'}>
         <input type="password" value={next} onChange={(event) => setNext(event.target.value)} autoComplete="new-password" required />
       </Field>
       {next !== '' && <PasswordRules rules={rules} />}
       <Field label="Repeat new password" hint={mismatch ? <span className="errorText">Passwords do not match</span> : undefined}><input type="password" value={confirmNext} onChange={(event) => setConfirmNext(event.target.value)} autoComplete="new-password" required /></Field>
+      {!setup && next !== '' && (
+        <Field label="App passwords" hint={revoke ? 'Scripts and Prometheus that sign in with an app password need a new one. Keep this on if someone else may have got in.' : 'App passwords for scripts and Prometheus go on working, including any that someone else made.'}>
+          <label className="checkLabel"><input type="checkbox" checked={revoke} onChange={(event) => setRevoke(event.target.checked)} /> Remove app passwords</label>
+        </Field>
+      )}
       <button className="button primary" disabled={!valid}><KeyRound size={16} />{setup ? 'Create admin account' : 'Update credentials'}</button>
     </form>
   );
@@ -93,6 +110,7 @@ export function SystemPage({ session, onSessionChange }: { session: Session; onS
         <Panel title="Admin account" subtitle={session.user ? `Signed in as ${session.user}` : undefined}>
           <AdminCredentialsForm session={session} onChanged={(user) => onSessionChange({ ...session, user, authenticated: true, setup_required: false })} />
         </Panel>
+        <AdminTwoFactorPanel />
       </section>
 
       <Panel title="Services" subtitle="Each service reports three times a minute; one that stops reporting shows as stopped after a minute and a half">
@@ -125,7 +143,7 @@ export function SystemPage({ session, onSessionChange }: { session: Session; onS
         <div className="endpointList">
           <div><code>/healthz</code><span>Process liveness (no authentication)</span></div>
           <div><code>/readyz</code><span>Dependency readiness (no authentication)</span></div>
-          <div><code>/metrics</code><span>Prometheus telemetry (Basic authentication)</span></div>
+          <div><code>/metrics</code><span>Prometheus telemetry (Basic authentication; an app password with two-factor sign-in on)</span></div>
           <div><code>/api/*</code><span>JSON API; state changes need the <code>X-Rmail-Admin: 1</code> header</span></div>
         </div>
       </Panel>

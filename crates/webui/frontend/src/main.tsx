@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Activity, FolderTree, Gauge, Globe, LockKeyhole, LogOut, Menu, Monitor, Moon, Network, Send, Server, SlidersHorizontal, Sun, Users, X } from 'lucide-react';
-import { api, DnsChecks, errorMessage, failingRequired, onUnauthorized, QueueSummary, Service, Session, SettingsView, stoppedServices } from './api';
+import { api, ApiError, DnsChecks, errorMessage, failingRequired, onUnauthorized, QueueSummary, Service, Session, SettingsView, stoppedServices } from './api';
 import { confirmLeave, FeedbackProvider, Field, ignoreHeldEnter, useResource } from './ui';
 import { OverviewPage } from './pages/Overview';
 import { AccountsPage } from './pages/Accounts';
@@ -122,6 +122,8 @@ function AuthScreen({ children, title, subtitle }: { children: React.ReactNode; 
 function LoginScreen({ onLogin }: { onLogin: (session: Session) => void }) {
   const [username, setUsername] = useState('admin');
   const [password, setPassword] = useState('');
+  // Null until the server asks for a two-factor code.
+  const [code, setCode] = useState<string | null>(null);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
 
@@ -130,11 +132,18 @@ function LoginScreen({ onLogin }: { onLogin: (session: Session) => void }) {
     setBusy(true);
     setError('');
     try {
-      await api('/api/login', 'POST', { username, password });
+      await api('/api/login', 'POST', { username, password, code: code ?? undefined });
       onLogin(await api<Session>('/api/session'));
     } catch (err) {
-      setError(errorMessage(err));
-      setPassword('');
+      if (err instanceof ApiError && err.twoFactor) {
+        // The password was right; the first time round this is no error.
+        if (code !== null) setError(errorMessage(err));
+        setCode('');
+      } else {
+        setError(errorMessage(err));
+        setPassword('');
+        setCode(null);
+      }
     } finally {
       setBusy(false);
     }
@@ -145,6 +154,11 @@ function LoginScreen({ onLogin }: { onLogin: (session: Session) => void }) {
       <form className="formStack" onSubmit={submit}>
         <Field label="Username"><input value={username} onChange={(event) => setUsername(event.target.value)} autoComplete="username" required /></Field>
         <Field label="Password"><input type="password" value={password} onChange={(event) => setPassword(event.target.value)} autoComplete="current-password" autoFocus required /></Field>
+        {code !== null && (
+          <Field label="Code" hint="From your authenticator app, or a recovery code.">
+            <input value={code} onChange={(event) => setCode(event.target.value)} autoComplete="one-time-code" autoCapitalize="none" spellCheck={false} autoFocus required />
+          </Field>
+        )}
         {error && <div className="banner">{error}</div>}
         <button className="button primary" disabled={busy}>{busy ? 'Signing in…' : 'Sign in'}</button>
       </form>
@@ -154,7 +168,7 @@ function LoginScreen({ onLogin }: { onLogin: (session: Session) => void }) {
 
 function SetupScreen({ session, onDone }: { session: Session; onDone: (session: Session) => void }) {
   return (
-    <AuthScreen title="Create the admin account" subtitle="No admin account exists yet. Choose the credentials you will use to sign in.">
+    <AuthScreen title="Create the admin account" subtitle="No admin account exists yet. The setup code shows that you run this server.">
       <AdminCredentialsForm setup session={session} onChanged={(user) => onDone({ ...session, user, authenticated: true, setup_required: false })} />
     </AuthScreen>
   );
@@ -231,7 +245,7 @@ function Console({ session, setSession }: { session: Session; setSession: (sessi
         <div className="sidebarFoot">
           <ThemeSwitch />
           <div className="account">
-            <div><strong>{session.user || 'Local access'}</strong><span>{session.user ? 'Administrator' : 'No admin password set'}</span></div>
+            <div><strong>{session.user}</strong><span>Administrator</span></div>
             {session.user && <button className="iconButton ghost" aria-label="Sign out" title="Sign out" onClick={logout}><LogOut size={16} /></button>}
           </div>
         </div>

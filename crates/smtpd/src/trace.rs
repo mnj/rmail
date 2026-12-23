@@ -129,8 +129,8 @@ impl ReplyTrackingStream {
                         .and_then(|value| value.clone());
                     event.peer_addr = self.peer.map(|address| address.to_string());
                     event.local_addr = self.trace.local_addr.map(|address| address.to_string());
-                    event.detail =
-                        Some(String::from_utf8_lossy(&self.reply_line).trim().to_string());
+                    let line = String::from_utf8_lossy(&self.reply_line);
+                    event.detail = Some(crate::protocol::logged_reply(line.trim()).to_string());
                     event.smtp_code = code;
                     if let Some(code) = code {
                         metrics::inc_smtp_response(metrics::SmtpDirection::Inbound, code);

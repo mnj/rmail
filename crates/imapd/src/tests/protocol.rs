@@ -160,16 +160,89 @@ fn connection_rate_limit_is_source_keyed() {
     assert!(crate::accept_connection_from(second, 2));
 }
 #[test]
-fn authentication_command_arguments_are_never_logged() {
+fn passwords_are_never_logged() {
+    let logged = |line: &str, authenticated: bool| {
+        let request = crate::parser::parse_request_line(line).unwrap();
+        let logged = crate::logged_command(&request, authenticated);
+        (logged.tag, logged.name, logged.args)
+    };
+    for line in [
+        "A1 LOGIN user@example.test hunter",
+        "A1 LOGIN \"user\" \"hunter\"",
+        "A1 authenticate PLAIN hunter",
+        // Misspelled, without a tag, and lines of their own.
+        "A1 LOGNI user hunter",
+        "LOGIN user hunter",
+        "LOGIN hunter",
+        "user hunter",
+        "hunter user",
+        "hunter NOPE now",
+        "A1 NOOP hunter",
+        "A1 LOGOUT hunter",
+        "A1 UID hunter 1",
+        "A1 SELECT hunter",
+        "A1 ID (\"name\" \"hunter\")",
+    ] {
+        let line = &line.replace("hunter", "Hunter-Two");
+        let logged = format!("{:?}", logged(line, false));
+        assert!(
+            !logged.to_lowercase().contains("hunter"),
+            "{line}: {logged}"
+        );
+        assert!(!logged.contains("user"), "{line}: {logged}");
+    }
+    for line in [
+        "A1 LOGIN user hunter2",
+        "A1 LOGNI user hunter2",
+        "LOGIN user hunter2",
+        "LOGIN hunter2",
+        "hunter2 user",
+        "A1 URLFETCH hunter2",
+        "A1 UID hunter2 1",
+        "A1 CHECK hunter2",
+    ] {
+        let logged = format!("{:?}", logged(line, true));
+        assert!(
+            !logged.to_lowercase().contains("hunter"),
+            "{line}: {logged}"
+        );
+    }
+    // What is left says what the client tried.
+    let expect = |tag: &str, name: &str, args: &str| (tag.into(), name.into(), args.into());
     assert_eq!(
-        crate::logged_command_args("LOGIN", "\"user\" \"secret\""),
-        "[REDACTED]"
+        logged("A1 SELECT INBOX", true),
+        expect("A1", "SELECT", "INBOX")
     );
     assert_eq!(
-        crate::logged_command_args("authenticate", "PLAIN payload"),
-        "[REDACTED]"
+        logged("A1 login user hunter2", false),
+        expect("A1", "LOGIN", "[not logged]")
     );
-    assert_eq!(crate::logged_command_args("NOOP", "trailing"), "trailing");
+    assert_eq!(
+        logged("A1 X-SPECIAL one two", true),
+        expect("[not logged]", "X-SPECIAL", "[7 bytes]")
+    );
+    assert_eq!(
+        logged("user@example.test CAPABILITY", false),
+        expect("[not logged]", "CAPABILITY", "")
+    );
+}
+#[test]
+fn responses_are_logged_without_their_contents() {
+    use crate::response::logged_outcome;
+    assert_eq!(
+        logged_outcome("* LIST () \"/\" private\r\nA1 OK LIST completed\r\n"),
+        (Some("OK"), None)
+    );
+    assert_eq!(
+        logged_outcome("A1 NO [AUTHENTICATIONFAILED] Authentication failed\r\n"),
+        (Some("NO"), Some("AUTHENTICATIONFAILED"))
+    );
+    assert_eq!(
+        logged_outcome("A1 BAD [BADCHARSET (secret)] x\r\n"),
+        (Some("BAD"), Some("BADCHARSET"))
+    );
+    assert_eq!(logged_outcome("+ secret\r\n"), (None, None));
+    assert_eq!(logged_outcome(""), (None, None));
 }
 #[tokio::test]
 async fn compress_deflate_round_trip_and_rejects_duplicate_activation() {

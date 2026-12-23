@@ -367,6 +367,25 @@ async fn submission_requires_tls_authentication_and_sender_ownership() {
 /// Mail for anywhere but a local mailbox, alias or catchall is refused unless
 /// the client authenticated. Source routes and the percent hack name no other
 /// destination, and TLS alone grants nothing.
+/// A client that goes on after AUTH was refused sends the user name and the
+/// password as commands.
+#[tokio::test]
+async fn credentials_sent_as_commands_are_not_recorded() {
+    let lines = "EHLO c\r\nAUTH LOGIN\r\nTm90UmVjb3JkZWRVc2Vy\r\nTm90UmVjb3JkZWRQYXNz\r\n\
+                 AUTH Tm90UmVjb3JkZWRQYXNz\r\nTm90UmVjb3JkZWRQYXNz now\r\nQUIT\r\n";
+    let (responses, _td) = run_session(lines.as_bytes().to_vec(), 8192).await;
+    assert!(responses.iter().any(|line| line.starts_with("538")));
+    let events = TRACKING_TEST_EVENTS.lock().unwrap();
+    let recorded = |text: &str| {
+        let text = text.to_ascii_lowercase();
+        events
+            .iter()
+            .any(|event| format!("{event:?}").to_ascii_lowercase().contains(&text))
+    };
+    assert!(recorded("unknown [20 bytes]"));
+    assert!(!recorded("Tm90UmVjb3JkZWR"));
+}
+
 #[tokio::test]
 async fn unauthenticated_clients_cannot_relay() {
     let input = b"EHLO localhost\r\nMAIL FROM:<sender@remote.test>\r\nRCPT TO:<victim@elsewhere.test>\r\nRCPT TO:<@example.test:victim@elsewhere.test>\r\nRCPT TO:<victim%elsewhere.test@example.test>\r\nDATA\r\nQUIT\r\n";
@@ -409,6 +428,90 @@ async fn unauthenticated_clients_cannot_relay() {
         "{lmtp:?}"
     );
     assert!(!td.path().join("mail/outbound").exists());
+}
+
+/// A session ends with the sign-in it was started with, also when only the
+/// message was still to come.
+#[tokio::test]
+async fn a_signed_in_session_ends_when_the_password_changes() {
+    async fn say(client: &mut BufReader<tokio::io::DuplexStream>, line: &str) -> String {
+        client.get_mut().write_all(line.as_bytes()).await.unwrap();
+        let mut reply = String::new();
+        client.read_line(&mut reply).await.unwrap();
+        reply
+    }
+    let (_td, mail_root, db_path) = setup_mailbox();
+    // One that changes before a command, one before the end of the message.
+    for during_data in [false, true] {
+        let (client, server) = duplex(64 * 1024);
+        let (root, db) = (
+            mail_root.to_string_lossy().to_string(),
+            db_path.to_string_lossy().to_string(),
+        );
+        let task = tokio::spawn(process_stream(
+            Box::new(server),
+            root,
+            None,
+            Some(db),
+            None,
+            true,
+            false,
+            true,
+            Arc::new(SecurityConfig::default()),
+            SmtpService::Submission,
+            None,
+        ));
+        let mut client = BufReader::new(client);
+        say(&mut client, "").await;
+        client
+            .get_mut()
+            .write_all(b"EHLO localhost\r\n")
+            .await
+            .unwrap();
+        loop {
+            let mut line = String::new();
+            client.read_line(&mut line).await.unwrap();
+            if line.starts_with("250 ") {
+                break;
+            }
+        }
+        let signed_in = say(
+            &mut client,
+            "AUTH PLAIN AHVzZXJAZXhhbXBsZS50ZXN0AHBhc3N3b3Jk\r\n",
+        );
+        assert!(signed_in.await.starts_with("235"));
+        // Nothing about this account.
+        rmail_common::two_factor::create_app_password(&db_path, "user@example.test", "Phone")
+            .unwrap();
+        for command in [
+            "MAIL FROM:<user@example.test>\r\n",
+            "RCPT TO:<postmaster@example.test>\r\n",
+        ] {
+            assert!(say(&mut client, command).await.starts_with("250"));
+        }
+        if during_data {
+            assert!(say(&mut client, "DATA\r\n").await.starts_with("354"));
+        }
+        assert_eq!(
+            rmail_common::two_factor::revoke_app_passwords(&db_path, "user@example.test").unwrap(),
+            1
+        );
+        let rest = match during_data {
+            true => "From: user@example.test\r\nSubject: late\r\n\r\nbody\r\n.\r\n",
+            false => "DATA\r\n",
+        };
+        let reply = say(&mut client, rest).await;
+        assert!(reply.starts_with("421 4.7.0"), "{reply}");
+        assert_eq!(say(&mut client, "").await, "", "closed");
+        task.await.unwrap().unwrap();
+        let delivered = rmail_common::imap_state::load_folder(
+            &mail_root,
+            "example.test",
+            "postmaster",
+            "INBOX",
+        );
+        assert!(delivered.map_or(true, |(_, messages)| messages.is_empty()));
+    }
 }
 
 /// AUTH is offered on port 25 after STARTTLS. Signing in there allows relaying

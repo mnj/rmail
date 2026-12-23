@@ -4,9 +4,12 @@
 // Grouping them solely to satisfy lint thresholds would obscure their call sites.
 #![allow(clippy::too_many_arguments, clippy::type_complexity)]
 
+pub mod access;
+pub mod accounts;
 pub mod acl;
 pub mod acme;
 pub mod address_list;
+pub mod admin_setup;
 pub mod auth;
 pub mod backup;
 pub mod classifier_control;

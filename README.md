@@ -44,6 +44,12 @@ screenshots of every page, and a quick start.
 - **Admin console** for mailboxes, quotas, aliases, catchalls, the outbound queue, database-stored
   settings, logs, Prometheus metrics and readiness checks. The queue shows sender, recipient, subject
   and a plain-language reason for each stuck message, and the console says which services are running.
+  Removing a mailbox or a domain ends its access, sharing and links and sets its data aside instead
+  of destroying it. Two-factor sign-in with recovery codes, and app passwords for scripts and
+  Prometheus.
+- **Sign-in protection** for the console, webmail and mail apps: limits per address and per account
+  that do not lock the account's owner out, connection limits, and client addresses from trusted
+  reverse proxies.
 - **Webmail** with folders, search, sandboxed HTML rendering, blocked remote images and a mobile
   layout. Calendar invitations show as a card with Accept, Maybe and Decline, which stores the event
   and sends the reply as a calendar app would, or **Propose a new time** (iTIP `COUNTER`); the
@@ -126,7 +132,7 @@ one. `scripts/dev-settings.sh` stores the settings of the local test instance (`
 
 Set the admin console password with `rmail_ctl admin-password`, or open the console on its loopback
 address (`https://localhost:8080`, with a self-signed certificate at first) and create the admin
-account in the browser.
+account in the browser with the code `rmail_ctl setup-code` prints.
 
 `rmail_ctl` and `rmail_queuectl` use `/etc/rmail/config.toml` when it exists, otherwise
 `config/example.toml` in the source tree; `RMAIL_CONFIG` or `--config` names another file. Run with

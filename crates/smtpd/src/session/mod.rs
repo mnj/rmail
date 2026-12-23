@@ -19,6 +19,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use rmail_common::access::Access;
 use rmail_common::auth::{ChannelBindings, ScramChannelBindingPolicy};
 use rmail_common::config::SecurityConfig;
 use rmail_common::metrics;
@@ -158,6 +159,8 @@ pub(super) struct Session {
     helo_name: Option<String>,
     extended_smtp: bool,
     authenticated_user: Option<String>,
+    /// What the user signed in with; the session ends with it.
+    access: Option<Access>,
     /// The addresses the authenticated user may send as: their own and the
     /// aliases that deliver to them (`db::sender_addresses`).
     sender_addresses: Vec<String>,
@@ -270,6 +273,7 @@ pub(crate) async fn process_stream_with_bindings(
         helo_name: None,
         extended_smtp: false,
         authenticated_user: None,
+        access: None,
         sender_addresses: Vec::new(),
         local_trusted: false,
         message_id: None,
@@ -315,6 +319,9 @@ pub(crate) async fn process_stream_with_bindings(
             }
             Ok(Ok(protocol::BoundedLine::Line(line))) => line,
         };
+        if session.signed_out(&mut reader).await? {
+            break;
+        }
         match session.handle_command(&mut reader, &line).await? {
             Flow::Continue => {}
             Flow::Close => break,
@@ -486,20 +493,9 @@ impl Session {
         true
     }
 
-    /// Emit tracking and log events for a command. AUTH arguments and BURL
-    /// URLs carry credentials, so only the mechanism or `LAST` is recorded.
+    /// Emit tracking and log events for a command.
     fn record_command(&mut self, command: &SmtpCommand<'_>, raw: &str) {
-        let logged = match command {
-            SmtpCommand::Auth(args) => {
-                format!("AUTH {}", args.split_whitespace().next().unwrap_or(""))
-            }
-            // A URLAUTH URL is a bearer credential for the message.
-            SmtpCommand::Burl(args) => match protocol::parse_burl_args(args) {
-                Some(burl) if burl.last => "BURL [REDACTED] LAST".to_string(),
-                _ => "BURL [REDACTED]".to_string(),
-            },
-            _ => raw.to_string(),
-        };
+        let logged = protocol::logged_command(command, raw);
         if matches!(command, SmtpCommand::Mail(_)) {
             self.message_id = Some(new_tracking_id("message"));
             self.trace.set_message_id(self.message_id.clone());
@@ -758,7 +754,7 @@ impl Session {
         };
         let mechanism = parsed.mechanism.to_ascii_uppercase();
         let initial = parsed.initial_response;
-        session_log!(self, "info", "authentication_attempted", { "encrypted": self.encrypted, "mechanism": mechanism });
+        session_log!(self, "info", "authentication_attempted", { "encrypted": self.encrypted, "mechanism": protocol::logged_mechanism(&mechanism) });
         // Webmail on this host: not advertised, loopback submission only.
         if mechanism == authenticate::WEBMAIL_MECHANISM {
             let loopback = self.peer.is_some_and(|peer| peer.ip().is_loopback());
@@ -788,7 +784,7 @@ impl Session {
                 return Ok(Flow::Close);
             }
             if let Some(user) = outcome.authenticated_user {
-                session_log!(self, "info", "authentication_succeeded", { "user": user, "mechanism": authenticate::WEBMAIL_MECHANISM });
+                session_log!(self, "info", "authentication_succeeded", { "user": user.address(), "mechanism": authenticate::WEBMAIL_MECHANISM });
                 self.signed_in(user).await;
                 self.local_trusted = true;
             }
@@ -877,7 +873,7 @@ impl Session {
             return Ok(Flow::Close);
         }
         if let Some(user) = outcome.authenticated_user {
-            session_log!(self, "info", "authentication_succeeded", { "user": user });
+            session_log!(self, "info", "authentication_succeeded", { "user": user.address() });
             self.signed_in(user).await;
         }
         Ok(Flow::Continue)
@@ -885,7 +881,9 @@ impl Session {
 
     /// Record a successful authentication and the addresses `user` may send
     /// as. Without the database (or if it fails) only their own address.
-    async fn signed_in(&mut self, user: String) {
+    async fn signed_in(&mut self, access: Access) {
+        let user = access.address();
+        self.access = Some(access);
         let db_path = self.db_path.clone();
         let lookup = user.clone();
         let addresses = tokio::task::spawn_blocking(move || {
@@ -897,6 +895,24 @@ impl Session {
         .unwrap_or_else(|| vec![user.clone()]);
         self.sender_addresses = addresses;
         self.authenticated_user = Some(user);
+    }
+
+    /// End the session (with 421) when the account it signed in to, or the
+    /// password it used, is no longer what it was.
+    pub(super) async fn signed_out(&mut self, reader: &mut SmtpReader) -> Result<bool> {
+        let (Some(access), Some(db_path)) = (&mut self.access, &self.db_path) else {
+            return Ok(false);
+        };
+        if !access.ended(std::path::Path::new(db_path)).await {
+            return Ok(false);
+        }
+        session_log!(self, "info", "access_ended", {});
+        send(
+            reader,
+            b"421 4.7.0 Signed out: the account or its password has changed\r\n",
+        )
+        .await?;
+        Ok(true)
     }
 
     /// Blocklist check for unauthenticated inbound (port 25) clients only.

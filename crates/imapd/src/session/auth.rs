@@ -34,7 +34,7 @@ impl Session {
         let outcome =
             commands::login::handle(call.tag, call.args, self.db_path.as_ref(), self.peer, &caps)
                 .await;
-        self.set_authenticated(outcome.authenticated_mailbox);
+        self.set_authenticated(outcome.access);
         self.respond(reader, call.tag, &call.name, outcome.response.encode())
             .await
     }
@@ -141,7 +141,7 @@ impl Session {
         if outcome.disconnected {
             return Ok(Flow::Close);
         }
-        self.set_authenticated(outcome.authenticated_mailbox);
+        self.set_authenticated(outcome.access);
         match outcome.response {
             Some(response) => {
                 self.respond(reader, tag, &call.name, response.encode())
