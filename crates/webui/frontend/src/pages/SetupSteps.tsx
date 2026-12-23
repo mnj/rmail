@@ -1,8 +1,8 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { AlertTriangle, CheckCircle2, CircleDashed, Dices, Download, FlaskConical, HelpCircle, LockKeyhole, Mail, RefreshCw, Save, Search, Send, XCircle } from 'lucide-react';
 import { api, ApiError, Certificates, DnsCheck, errorMessage, GuideDomain, SettingsView } from '../api';
 import { messageHistory, Recipient } from '../api/messages';
-import { AppLink, CopyButton, Empty, ErrorBanner, Field, formatRelative, generatePassword, IconButton, invalidate, plural, useFeedback, useResource } from '../ui';
+import { Action, AppLink, CopyButton, Empty, ErrorBanner, Field, formatRelative, generatePassword, IconButton, invalidate, plural, useFeedback, useResource } from '../ui';
 import { AdminTwoFactorPanel } from './AdminTwoFactor';
 import { RunLog } from './Certificates';
 import { messagePath } from './Messages';
@@ -32,11 +32,17 @@ export function StepBody(props: StepProps) {
   }
 }
 
+/** What is said after asking again, which the server does only when the last answer is not from just now. */
+function asked(done: string, before: number | null, after: number | null): string {
+  const recent = after !== null && after === before && Date.now() / 1000 - after < 20;
+  return recent ? `That was done ${formatRelative(after)}, and the answer is the one from then. You can ask again after 15 seconds.` : done;
+}
+
 function LookUp({ act, busy, guide, what }: Pick<StepProps, 'act' | 'busy' | 'guide'> & { what: string }) {
   return (
     <div className="setupAsk">
-      <button type="button" className="button" disabled={busy} onClick={() => act('check', { ask: 'dns' }, 'Looked up')}><RefreshCw size={16} className={busy ? 'spin' : ''} />Look it up now</button>
-      <small>{what} {guide.looked_up_at ? `Last asked ${formatRelative(guide.looked_up_at)}.` : 'Not asked since the console started.'}</small>
+      <Action className="button" off={busy} onClick={() => act('check', { ask: 'dns' }, (after) => asked('Looked up', guide.looked_up_at, after.looked_up_at))}><RefreshCw size={16} className={busy ? 'spin' : ''} />Look it up now</Action>
+      <small>{what} {guide.looked_up_at ? `Last asked ${formatRelative(guide.looked_up_at)}.` : 'Not asked yet.'}</small>
     </div>
   );
 }
@@ -45,22 +51,30 @@ function NameStep({ guide, settings, busy, act }: StepProps) {
   const set = valueOf(settings, 'global.hostname');
   const [draft, setDraft] = useState<string | null>(null);
   const name = draft ?? (typeof set === 'string' ? set : guide.hostname.includes('.') ? guide.hostname : '');
-  const trimmed = name.trim().toLowerCase();
-  const full = /^[^\s.]+(\.[^\s.]+)+$/.test(trimmed);
+  // As the server takes it; what else is wrong with it, it says itself.
+  const trimmed = name.trim().toLowerCase().replace(/\.$/, '');
+  const full = /^[^\s.:/@]+(\.[^\s.:/@]+)+$/.test(trimmed) && !/^[\d.]+$/.test(trimmed);
+  const [trouble, setTrouble] = useState('');
+  const input = useRef<HTMLInputElement>(null);
 
   async function save(event: React.FormEvent) {
     event.preventDefault();
-    if (await act('settings', { step: 'name', revision: settings!.revision, changes: { 'global.hostname': trimmed } }, 'Name saved')) setDraft(null);
+    setTrouble('');
+    const refused = (why: string) => {
+      setTrouble(why);
+      input.current?.focus();
+    };
+    if (await act('settings', { step: 'name', revision: settings!.revision, changes: { 'global.hostname': name } }, 'Name saved', refused)) setDraft(null);
   }
 
   return (
     <div className="setupBody">
       <form className="formStack" onSubmit={save}>
-        <Field label="The server's full name" hint="A name under a domain of yours that only this server has, usually mail.your-domain. It does not change how you open this console.">
-          <input value={name} onChange={(event) => setDraft(event.target.value)} placeholder="mail.example.com" autoCapitalize="none" autoComplete="off" spellCheck={false} maxLength={253} required />
+        <Field label="The server's full name" hint="A name under a domain of yours that only this server has, usually mail.your-domain. It does not change how you open this console." error={trouble}>
+          <input ref={input} value={name} onChange={(event) => { setDraft(event.target.value); setTrouble(''); }} placeholder="mail.example.com" autoCapitalize="none" autoComplete="off" spellCheck={false} maxLength={300} />
         </Field>
         {guide.domains.length > 0 && trimmed !== guide.hostname && <p className="setupNote">The MX and other records of your domains lead to {guide.hostname}. They have to be changed to the new name too, and the certificate has to be requested again.</p>}
-        <button className="button primary" disabled={busy || !settings || !full || trimmed === set}><Save size={16} />Save the name</button>
+        <Action type="submit" className="button primary" off={busy || !settings || !trimmed || trimmed === set}><Save size={16} />Save the name</Action>
       </form>
       <h3>In DNS</h3>
       <ol className="setupList">
@@ -71,8 +85,8 @@ function NameStep({ guide, settings, busy, act }: StepProps) {
       <h3>Sending mail out</h3>
       <p>Many providers block outgoing port 25 until you ask them to open it. Without it nothing can be delivered to others.</p>
       <div className="setupAsk">
-        <button type="button" className="button" disabled={busy} onClick={() => act('check', { ask: 'others' }, 'Tested')}><Search size={16} />Test port 25 and blocklists</button>
-        <small>Connects to the mail servers of gmail.com and outlook.com on port 25 and hangs up without sending anything, and asks Spamhaus, SpamCop, Barracuda and PSBL over DNS whether they list this server's address. Once there is a domain, the console repeats this every half hour.</small>
+        <Action className="button" off={busy} onClick={() => act('check', { ask: 'others' }, (after) => asked('Tested', guide.tested_at, after.tested_at))}><Search size={16} />Test port 25 and blocklists</Action>
+        <small>Connects to the mail servers of gmail.com and outlook.com on port 25 and hangs up without sending anything, and asks Spamhaus, SpamCop, Barracuda and PSBL over DNS whether they list this server's address. Once there is a domain, the console repeats this every half hour. {guide.tested_at ? `Last tested ${formatRelative(guide.tested_at)}.` : 'Not tested yet.'}</small>
       </div>
     </div>
   );
@@ -115,7 +129,7 @@ function ServicesStep({ guide, busy, act }: StepProps) {
         {preset.left_out.map((why) => <div className="notice warn" key={why}><AlertTriangle size={18} /><p>{why}</p></div>)}
         {!same && preset.dismisses.length > 0 && <p className="setupNote">The advice to open ports for mail apps is set aside with it.</p>}
       </div>
-      <button type="button" className="button primary" disabled={busy || same} onClick={apply}>{same ? 'The server is set this way' : 'Set it this way'}</button>
+      <Action className="button primary" off={busy || same} onClick={apply}>{same ? 'The server is set this way' : 'Set it this way'}</Action>
       <p className="setupNote">The console stays where it is: no choice here changes its address. Nothing opens or closes until the services are restarted.</p>
       {preset.ports.length > 0 && (
         <>
@@ -128,7 +142,7 @@ function ServicesStep({ guide, busy, act }: StepProps) {
   );
 }
 
-function CertificateStep({ guide, settings, busy, act, reload, go }: StepProps) {
+function CertificateStep({ guide, settings, busy, act, reload, go, navigate }: StepProps) {
   const { run } = useFeedback();
   const overview = useResource(() => api<Certificates>('/api/certificates'), [], 10000);
   const [email, setEmail] = useState<string | null>(null);
@@ -151,8 +165,10 @@ function CertificateStep({ guide, settings, busy, act, reload, go }: StepProps) 
   if (!view || !settings) return <ErrorBanner error={overview.error} />;
   const stored = valueOf(settings, 'acme.email');
   const address = email ?? (typeof stored === 'string' ? stored : '');
-  const letsEncrypt = ['letsencrypt', 'letsencrypt-staging'].includes(String(valueOf(settings, 'acme.ca')));
-  const authority = letsEncrypt ? "Let's Encrypt" : view.directory ?? 'the certificate authority';
+  const ca = valueOf(settings, 'acme.ca');
+  const staging = ca === 'letsencrypt-staging';
+  const letsEncrypt = ca === 'letsencrypt' || staging;
+  const authority = staging ? "Let's Encrypt's test system" : letsEncrypt ? "Let's Encrypt" : view.directory ?? 'the certificate authority';
   const overHttp = view.challenge === 'http-01';
   const no80 = overHttp && !view.http_listeners.some((it) => it.endsWith(':80'));
 
@@ -168,6 +184,7 @@ function CertificateStep({ guide, settings, busy, act, reload, go }: StepProps) 
   return (
     <div className="setupBody">
       <p>rMail gets a certificate for <b>{view.names.join(', ') || guide.hostname}</b> free of charge from {letsEncrypt ? authority : <code>{authority}</code>} and renews it by itself. If another program looks after your certificates, enter its files under Settings instead.</p>
+      {staging && <div className="notice warn"><AlertTriangle size={18} /><div><p>The test system of Let's Encrypt (staging) is chosen as the authority. Its certificates are for trying out only: browsers and mail apps do not accept them.</p><button type="button" className="button" onClick={() => navigate('certificates')}>Choose another authority</button></div></div>}
       {view.names_error && <ErrorBanner error={view.names_error} />}
       {no80 && <div className="notice warn"><AlertTriangle size={18} /><div><p>To see that the name is yours, {authority} connects to port 80 of this server, and nothing is set to answer there yet.</p><button type="button" className="button" onClick={() => go('services')}>Choose the services first</button></div></div>}
       <div className="formStack">
@@ -176,11 +193,11 @@ function CertificateStep({ guide, settings, busy, act, reload, go }: StepProps) 
         </Field>
         <label className="checkLabel"><input type="checkbox" checked={agreed} onChange={(event) => setAgreed(event.target.checked)} /> I accept the terms of {letsEncrypt ? <a href="https://letsencrypt.org/repository/" target="_blank" rel="noreferrer">Let's Encrypt</a> : 'the authority'}</label>
         <div className="buttonRow">
-          <button type="button" className="button" disabled={busy || running || !agreed} onClick={() => request(true)}><FlaskConical size={16} />Try it first</button>
-          <button type="button" className="button primary" disabled={busy || running || !agreed} onClick={() => request(false)}><LockKeyhole size={16} />{running ? 'Asking…' : 'Get the certificate'}</button>
+          <Action className="button" off={busy || running || !agreed} onClick={() => request(true)}><FlaskConical size={16} />Try it first</Action>
+          <Action className="button primary" off={busy || running || !agreed} onClick={() => request(false)}><LockKeyhole size={16} />{running ? 'Asking…' : 'Get the certificate'}</Action>
         </div>
       </div>
-      <p className="setupNote">Both contact {authority}{letsEncrypt && ' (the trial its test system)'}{overHttp ? ', which then connects to port 80 here' : ', and your DNS provider for the proof that the name is yours'}. The trial installs nothing. “Get the certificate” also turns on renewal, which asks again by itself when the certificate runs out; you can turn that off on the Certificates page. After the first certificate the services need one restart.</p>
+      <p className="setupNote">Both contact {authority}{letsEncrypt && !staging && ' (the trial its test system)'}{overHttp ? ', which then connects to port 80 here' : ', and your DNS provider for the proof that the name is yours'}. The trial installs nothing. “Get the certificate” also turns on renewal, which asks again by itself when the certificate runs out; you can turn that off on the Certificates page. After the first certificate the services need one restart.</p>
       {view.status.last_run && <div className="setupLog" aria-live="polite"><RunLog view={view} /></div>}
     </div>
   );
@@ -238,7 +255,7 @@ function DomainStep({ guide, busy, act, reload, navigate }: StepProps) {
             </div>
           </Field>
           <label className="checkLabel"><input type="checkbox" checked={roles} onChange={(event) => setRoles(event.target.checked)} /> Have postmaster@ and abuse@ delivered there too, as every domain needs them</label>
-          <button className="button primary" disabled={busy || saving || !wellFormed(address) || password.length < 8}><Mail size={16} />{first ? 'Add the domain and mailbox' : 'Add another mailbox'}</button>
+          <Action type="submit" className="button primary" off={busy || saving || !wellFormed(address) || password.length < 8}><Mail size={16} />{first ? 'Add the domain and mailbox' : 'Add another mailbox'}</Action>
         </form>
       ) : (
         <div className="buttonRow">
@@ -262,7 +279,7 @@ function Roles({ domain, busy, act }: { domain: GuideDomain; busy: boolean; act:
           <Field label={`Deliver ${domain.missing_roles.join(' and ')} to`}>
             <select value={to} onChange={(event) => setMailbox(event.target.value)}>{domain.mailboxes.map((it) => <option key={it}>{it}</option>)}</select>
           </Field>
-          <button type="button" className="button primary" disabled={busy} onClick={() => act('role-addresses', { domain: domain.name, mailbox: to }, 'Added')}>Add {domain.missing_roles.length === 1 ? 'the alias' : 'both aliases'}</button>
+          <Action className="button primary" off={busy} onClick={() => act('role-addresses', { domain: domain.name, mailbox: to }, 'Added')}>Add {domain.missing_roles.length === 1 ? 'the alias' : 'both aliases'}</Action>
         </div>
       )}
     </div>
@@ -295,7 +312,7 @@ function DkimStep({ guide, busy, reload, navigate }: StepProps) {
           <span><b>{domain.name}</b> <span className="muted">{domain.has_key ? 'is signed' : 'is not signed'}</span></span>
           {domain.has_key
             ? <CheckCircle2 size={18} className="ok" aria-hidden="true" />
-            : <button type="button" className="button primary" disabled={busy || making !== '' || !/^[a-z0-9][a-z0-9.-]*$/i.test(name.trim())} onClick={() => make(domain.name)}>{making === domain.name ? 'Creating…' : 'Create the key'}<span className="visuallyHidden"> for {domain.name}</span></button>}
+            : <Action className="button primary" off={busy || making !== '' || !/^[a-z0-9][a-z0-9.-]*$/i.test(name.trim())} onClick={() => make(domain.name)}>{making === domain.name ? 'Creating…' : 'Create the key'}<span className="visuallyHidden"> for {domain.name}</span></Action>}
         </div>
       ))}
       <p className="setupNote">Keys can be deleted or replaced under <button type="button" className="linkButton" onClick={() => navigate('domains')}>Domains &amp; DNS</button>.</p>
@@ -414,7 +431,7 @@ function FilterStep({ settings, busy, act }: StepProps) {
   return (
     <div className="setupBody">
       <div className="setupAsk">
-        <button type="button" className="button" disabled={looking} onClick={look}><Search size={16} />{looking ? 'Looking…' : 'Look for rspamd and ClamAV'}</button>
+        <Action className="button" off={looking} onClick={look}><Search size={16} />{looking ? 'Looking…' : 'Look for rspamd and ClamAV'}</Action>
         <small>Connects to the addresses they are set to, normally on this server. To install rspamd: <code>sudo apt install rspamd redis-server</code></small>
       </div>
       <fieldset className="setupChoices">
@@ -441,7 +458,7 @@ function FilterStep({ settings, busy, act }: StepProps) {
           <ul className="setupList">{changed.map((key) => <li key={key}>{choices.find((it) => it.key === key)!.label}: {shown(changes[key] ?? false)}</li>)}</ul>
         </div>
       )}
-      <button type="button" className="button primary" disabled={busy || !changed.length} onClick={save}><Save size={16} />{changed.length ? `Save ${plural(changed.length, 'change')}` : 'Nothing to change'}</button>
+      <Action className="button primary" off={busy || !changed.length} onClick={save}><Save size={16} />{changed.length ? `Save ${plural(changed.length, 'change')}` : 'Nothing to change'}</Action>
     </div>
   );
 }
@@ -455,22 +472,24 @@ function BackupStep({ step, busy, act, navigate }: StepProps) {
       <Command value="sudo systemctl enable --now rmail_backup.timer" />
       <Command value="sudo systemctl start rmail_backup.service" />
       <p className="setupNote">They are kept in <code>/var/backups/rmail</code>, on the same machine as the mail. To send a copy elsewhere as well, set up <button type="button" className="linkButton" onClick={() => navigate('settings', { find: 'backup_upload' })}>Backup upload</button>. To turn it off again: <code>sudo systemctl disable --now rmail_backup.timer</code></p>
-      {elsewhere && <p><button type="button" className="button" disabled={busy} onClick={() => act('dismiss', { id: 'backup', dismissed: true }, 'Noted')}>I back up this server in another way</button></p>}
+      {elsewhere && <p><Action className="button" off={busy} onClick={() => act('dismiss', { id: 'backup', dismissed: true }, 'Noted')}>I back up this server in another way</Action></p>}
     </div>
   );
 }
 
-function TestStep({ step, guide, settings, reload }: StepProps) {
+function TestStep({ step, guide, settings, reload, go }: StepProps) {
   const { run } = useFeedback();
   const mailboxes = guide.domains.flatMap((domain) => domain.mailboxes);
   const [from, setFrom] = useState('');
   const [to, setTo] = useState('');
-  const [sent, setSent] = useState<{ id: string; to: string } | null>(null);
+  const [sent, setSent] = useState<{ id: string; to: string; signed: boolean } | null>(null);
+  const [refused, setRefused] = useState('');
   const [state, setState] = useState<Recipient | null>(null);
   const [trouble, setTrouble] = useState('');
   const [sending, setSending] = useState(false);
   const sender = from || mailboxes[0] || '';
-  const inbound = step.checks.find((check) => check.id === 'inbound_reachable');
+  const received = step.checks.find((check) => check.id === 'inbound_received');
+  const reached = step.better.find((check) => check.id === 'inbound_reachable');
   const over = state !== null && state.outcome !== 'waiting';
   const taken = state?.outcome === 'delivered';
 
@@ -493,11 +512,17 @@ function TestStep({ step, guide, settings, reload }: StepProps) {
     event.preventDefault();
     const recipient = to.trim();
     setSending(true);
+    setRefused('');
     await run(async () => {
-      const made = await api<{ id: string }>('/api/setup-guide/test-message', 'POST', { from: sender, to: recipient });
-      setState(null);
-      setTrouble('');
-      setSent({ id: made.id, to: recipient });
+      try {
+        const made = await api<{ id: string; signed: boolean }>('/api/setup-guide/test-message', 'POST', { from: sender, to: recipient });
+        setState(null);
+        setTrouble('');
+        setSent({ ...made, to: recipient });
+      } catch (error) {
+        if (!(error instanceof ApiError) || error.status >= 500) throw error;
+        setRefused(error.message);
+      }
     });
     setSending(false);
   }
@@ -506,12 +531,12 @@ function TestStep({ step, guide, settings, reload }: StepProps) {
   return (
     <div className="setupBody">
       <h3>1. Out</h3>
-      <form className="formStack" onSubmit={send}>
+      <form className="formStack" onSubmit={send} noValidate>
         <Field label="From"><select value={sender} onChange={(event) => setFrom(event.target.value)}>{mailboxes.map((it) => <option key={it}>{it}</option>)}</select></Field>
-        <Field label="To" hint="An address of yours at another provider. One short message goes there, from this server to theirs.">
-          <input type="email" value={to} onChange={(event) => setTo(event.target.value)} placeholder="you@another-provider.example" autoCapitalize="none" maxLength={254} required />
+        <Field label="To" hint="An address of yours at another provider. One short message goes there, from this server to theirs." error={refused}>
+          <input type="email" value={to} onChange={(event) => { setTo(event.target.value); setRefused(''); }} placeholder="you@another-provider.example" autoCapitalize="none" maxLength={254} required />
         </Field>
-        <button className="button primary" disabled={!wellFormed(to) || sending}><Send size={16} />Send a test message</button>
+        <Action type="submit" className="button primary" off={!wellFormed(to) || sending}><Send size={16} />Send a test message</Action>
       </form>
       {sent && (
         <div role="status" className={`setupDelivery ${taken ? 'ok' : over || state?.reason ? 'error' : ''}`}>
@@ -521,15 +546,18 @@ function TestStep({ step, guide, settings, reload }: StepProps) {
                 : state?.reason ? <p><b>Not delivered yet.</b> {state.due_at ? `It is tried again ${formatRelative(state.due_at)}.` : 'It is tried again.'}</p>
                   : <p>On its way to {sent.to}…</p>}
           {!taken && state?.reason && <p>{state.reason}</p>}
+          {!sent.signed && <p>It has no signature, as the domain has no key yet. <button type="button" className="linkButton" onClick={() => go('dkim')}>Create one</button></p>}
           {state && <p><AppLink href={messagePath(sent.id)}>Everything that happened to it</AppLink></p>}
         </div>
       )}
       <h3>2. In</h3>
       <p>Now answer that message, or write to this address from the other provider:</p>
       <div className="findingCommand"><code>{sender}</code><CopyButton value={sender} label="Copy the address" /></div>
-      <p role="status">{inbound?.result === 'ok' ? <><CheckCircle2 size={16} className="ok" aria-hidden="true" /> {inbound.detail}</> : 'Waiting for a server on the internet to connect. This page looks every few seconds.'}</p>
+      <p role="status">{received?.result === 'ok' ? <><CheckCircle2 size={16} className="ok" aria-hidden="true" /> {received.detail}</>
+        : reached?.result === 'ok' ? <>{reached.detail} No message has arrived yet; this page looks every few seconds.</>
+          : 'Waiting for a message from another server. This page looks every few seconds.'}</p>
       <p><AppLink href={`/messages?${new URLSearchParams({ q: sender, role: 'recipient' })}`}>What arrived for {sender}, or was turned away</AppLink></p>
-      {inbound?.result !== 'ok' && valueOf(settings, 'security.greylist_enabled') === true && <p className="setupNote">Unknown senders have to try twice, as you chose, so the message itself takes some minutes to arrive.</p>}
+      {received?.result !== 'ok' && valueOf(settings, 'security.greylist_enabled') === true && <p className="setupNote">Unknown senders have to try twice, as you chose, so the message itself takes some minutes to arrive.</p>}
     </div>
   );
 }

@@ -1,7 +1,7 @@
 import { useMemo, useState } from 'react';
 import { RefreshCw, RotateCcw, Save, Search } from 'lucide-react';
 import { api, Setting, SettingsView } from '../api';
-import { Empty, ErrorBanner, invalidate, Toggle, useFeedback, useResource, useUnsavedChanges } from '../ui';
+import { Action, Empty, ErrorBanner, invalidate, Toggle, useFeedback, useResource, useUnsavedChanges } from '../ui';
 
 /** Draft edits keyed by setting key. `null` means "reset to default". */
 type Drafts = Record<string, unknown>;
@@ -161,7 +161,7 @@ export function RestartNotice({ view, onRestarted }: { view: SettingsView; onRes
           <p key={service.service}><code>{service.service}</code> — {service.pending_changes.join(', ')}</p>
         ))}
         {view.restart_available
-          ? <button className="button primary" onClick={restart} disabled={restarting}><RefreshCw size={16} />{restarting ? 'Restarting…' : `Restart ${names.join(', ')}`}</button>
+          ? <Action className="button primary" onClick={restart} off={restarting}><RefreshCw size={16} />{restarting ? 'Restarting…' : `Restart ${names.join(', ')}`}</Action>
           : <p>Run <code>rmail_ctl service restart {names.map((name) => `--unit ${name}`).join(' ')}</code> or restart the systemd units.</p>}
       </div>
     </div>

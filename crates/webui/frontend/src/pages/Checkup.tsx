@@ -1,7 +1,7 @@
 import { useRef, useState } from 'react';
 import { AlertTriangle, CheckCircle2, HelpCircle, Lightbulb, OctagonAlert, RefreshCw } from 'lucide-react';
 import { api, Check, CheckResult, Checkup } from '../api';
-import { CopyButton, Empty, ErrorBanner, formatDate, formatRelative, invalidate, Panel, plural, useFeedback, useResource } from '../ui';
+import { Action, CopyButton, Empty, ErrorBanner, formatDate, formatRelative, invalidate, Panel, plural, useFeedback, useResource } from '../ui';
 import type { Page } from '../main';
 
 type Navigate = (page: Page, query?: Record<string, string>) => void;
@@ -37,9 +37,9 @@ export function Row({ check, busy, navigate, onChange }: { check: Check; busy: b
     </button>
   );
   const choice = check.dismissed
-    ? <button type="button" className="linkButton" disabled={busy} onClick={() => onChange('restore', check)}>Show again<span className="visuallyHidden">: {check.title}</span></button>
+    ? <Action className="linkButton" off={busy} onClick={() => onChange('restore', check)}>Show again<span className="visuallyHidden">: {check.title}</span></Action>
     : check.result === 'advice'
-      ? <button type="button" className="linkButton" disabled={busy} onClick={() => onChange('dismiss', check)}>Dismiss<span className="visuallyHidden">: {check.title}</span></button>
+      ? <Action className="linkButton" off={busy} onClick={() => onChange('dismiss', check)}>Dismiss<span className="visuallyHidden">: {check.title}</span></Action>
       : null;
   return (
     <li className={tone}>

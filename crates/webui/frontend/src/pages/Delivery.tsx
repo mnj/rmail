@@ -34,7 +34,7 @@ function DeliverabilityPanel() {
 
   async function recheck() {
     setRechecking(true);
-    await run(async () => dns.setData(await api<DnsChecks>('/api/dns-checks', 'POST')), 'Checked again');
+    await run(async () => dns.setData(await api<DnsChecks>('/api/dns-checks?others=true', 'POST')), 'Checked again');
     setRechecking(false);
   }
 
@@ -45,6 +45,7 @@ function DeliverabilityPanel() {
       actions={<button className="button" onClick={recheck} disabled={checking}><RefreshCw size={16} className={checking ? 'spin' : undefined} />Check again</button>}
     >
       {!dns.data ? <Empty>{dns.error ? `Could not be checked: ${dns.error}` : 'Checking…'}</Empty>
+        : dns.data.outbound_not_asked ? <Empty>Not tested yet. “Check again” connects to the mail servers of gmail.com and outlook.com on port 25, without sending anything, and asks blocklists about this server's address. The console repeats this every half hour once there is a domain.</Empty>
         : !outbound ? <Empty>Outgoing mail leaves through the smarthost, so receivers see its address rather than this server's. There is nothing to check here.</Empty>
         : (
           <>

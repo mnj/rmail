@@ -214,9 +214,9 @@ nav a.active { background: var(--sidebar-active); color: #fff; box-shadow: inset
 /* ---- Buttons & controls ---------------------------------------------------- */
 .button { border: 1px solid var(--border-strong); background: var(--surface); color: var(--text-2); border-radius: 8px; padding: 9px 13px; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; gap: 7px; box-shadow: 0 1px 2px rgba(16,24,40,.04); font-weight: 600; white-space: nowrap; }
 .button:hover { background: var(--surface-2); }
-.button:disabled { opacity: .55; cursor: not-allowed; }
+.button:disabled, .button[aria-disabled="true"], .linkButton[aria-disabled="true"] { opacity: .55; cursor: not-allowed; }
 .button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
-.button.primary:hover:not(:disabled) { background: var(--accent-hover); border-color: var(--accent-hover); }
+.button.primary:hover:not(:disabled, [aria-disabled="true"]) { background: var(--accent-hover); border-color: var(--accent-hover); }
 .button.danger { color: var(--danger-text); }
 .button.dangerSolid { background: var(--danger); border-color: var(--danger); color: #fff; }
 .button.dangerSolid:hover { background: var(--danger-hover); }
@@ -327,6 +327,8 @@ td.wrap { white-space: normal; overflow-wrap: anywhere; max-width: 420px; }
 .field { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; }
 .fieldLabel { font-size: 13px; font-weight: 650; color: var(--text-2); }
 .fieldHint { color: var(--muted); font-size: 12px; }
+.fieldError { color: var(--danger-text); font-size: 13px; }
+[aria-invalid="true"] { border-color: var(--danger); }
 .inputRow { display: flex; gap: 8px; align-items: center; }
 .inputRow input { flex: 1; }
 .policyList { list-style: none; margin: 0; padding: 0; display: grid; gap: 3px; font-size: 12px; color: var(--muted); }
@@ -401,7 +403,7 @@ button.kpi:hover { border-color: var(--focus); box-shadow: var(--shadow-sm), 0 0
 .findingText p { margin: 4px 0 0; font-size: 13px; line-height: 1.5; color: var(--text-3); }
 .findingFix b { color: var(--text-2); font-weight: 600; }
 .findingCommand { display: flex; align-items: center; gap: 8px; margin-top: 8px; }
-.findingCommand code { padding: 6px 9px; overflow-x: auto; white-space: pre; overflow-wrap: normal; }
+.findingCommand code { min-width: 0; padding: 6px 9px; overflow-x: auto; white-space: pre; overflow-wrap: normal; }
 .findingActions { display: flex; flex-wrap: wrap; align-items: center; gap: 14px; margin-top: 10px; }
 .button.small { padding: 5px 10px; font-size: 12px; }
 .findingsMore { margin: 0 18px 14px 48px; }
@@ -641,6 +643,9 @@ div.logView pre { margin: 0; padding: 6px 14px; white-space: pre-wrap; word-brea
 .setupBody > .button { justify-self: start; }
 .setupBody p { margin: 0; }
 .setupBody h3 { margin: 6px 0 0; font-size: 15px; }
+/* A domain name may be 253 characters without a place to break. */
+.setupBody h3, .setupBody p, .setupBody summary, .setupItem span, .setupBody .fieldLabel, .setupList li { overflow-wrap: anywhere; min-width: 0; }
+.setupBody select { width: 100%; }
 .setupBody .formStack { max-width: 560px; }
 .setupBody .linkButton { font-size: inherit; }
 .setupBody p.setupNote { color: var(--muted); font-size: 13px; }
@@ -661,19 +666,19 @@ div.logView pre { margin: 0; padding: 6px 14px; white-space: pre-wrap; word-brea
 .setupPorts { list-style: none; margin: 8px 0; padding: 0; display: grid; gap: 6px; font-size: 14px; color: var(--text-3); }
 .setupPorts code { display: inline-block; min-width: 46px; text-align: center; }
 .setupPorts .badge { margin-left: 6px; }
-.setupItem { display: grid; gap: 10px; justify-items: start; }
+.setupItem { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; justify-items: start; }
 .setupItem > .formStack { width: 100%; }
 .setupItem.row { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
-.setupRecords { list-style: none; margin: 10px 0 0; padding: 0; display: grid; gap: 10px; }
-.setupRecords li { border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; display: grid; gap: 8px; }
+.setupRecords { list-style: none; margin: 10px 0 0; padding: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
+.setupRecords li { border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
 .setupRecordHead { display: flex; align-items: center; gap: 8px; font-size: 14px; }
-.setupRecords dl { margin: 0; display: grid; gap: 6px; }
+.setupRecords dl { margin: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; }
 .setupRecords dl div { display: grid; grid-template-columns: 52px minmax(0, 1fr); gap: 8px; align-items: center; }
 .setupRecords dt { color: var(--muted); font-size: 13px; }
 .setupRecords dd { margin: 0; display: flex; align-items: center; gap: 8px; min-width: 0; }
-.setupRecords dd code { overflow-wrap: anywhere; font-size: 13px; padding: 5px 8px; }
+.setupRecords dd code { min-width: 0; overflow-wrap: anywhere; font-size: 13px; padding: 5px 8px; }
 .setupRecords li p { font-size: 13px; overflow-wrap: anywhere; }
-.setupDomain { display: grid; gap: 8px; }
+.setupDomain { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
 .setupDomain summary { cursor: pointer; color: var(--text-2); font-size: 14px; padding: 6px 0; }
 .setupLog { border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
 .setupLog .banner { overflow-wrap: anywhere; }

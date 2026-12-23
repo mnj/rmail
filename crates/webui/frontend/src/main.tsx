@@ -97,8 +97,8 @@ function useNavBadges(guide: Resource<SetupGuide>): Partial<Record<Page, { count
   const queue = useResource(() => api<QueueSummary>('/api/queue/summary'), [], 60000, 'queue');
   const settings = useResource(() => api<SettingsView>('/api/settings'), [], 60000, 'settings');
   // This asks other servers. A server that is still being set up only does so
-  // when the guide is told to.
-  const mayAsk = Boolean(guide.error || (guide.data && !guide.data.offered));
+  // when the guide is told to, and not knowing is no reason to.
+  const mayAsk = !guide.error && guide.data?.offered === false;
   const dns = useResource(() => (mayAsk ? api<DnsChecks>('/api/dns-checks') : Promise.resolve(null)), [mayAsk], 300000, 'dns-checks');
   const services = useResource(() => api<Service[]>('/api/services'), [], 60000, 'services');
   const badges: ReturnType<typeof useNavBadges> = {};

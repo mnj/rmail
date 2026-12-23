@@ -1,15 +1,18 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ArrowLeft, ArrowRight, CheckCircle2, CircleDashed, HelpCircle, Hourglass, SkipForward, Undo2, WifiOff } from 'lucide-react';
-import { api, Check, GuideStep, GuideStepId, GuideStepState, SettingsView, SetupGuide } from '../api';
-import { CopyButton, Empty, ErrorBanner, formatRelative, invalidate, Resource, useFeedback, useResource } from '../ui';
+import { api, ApiError, Check, GuideStep, GuideStepId, GuideStepState, SettingsView, SetupGuide } from '../api';
+import { Action, CopyButton, Empty, ErrorBanner, formatRelative, invalidate, Resource, useFeedback, useResource } from '../ui';
 import { Row } from './Checkup';
 import { RestartNotice } from './Settings';
 import { StepBody } from './SetupSteps';
 import type { Page } from '../main';
 
 export type Navigate = (page: Page, query?: Record<string, string>) => void;
-/** Posts to the guide, shows its answer, and says how it went. */
-export type Act = (path: string, body: unknown, success?: string) => Promise<boolean>;
+/**
+ * Posts to the guide, shows its answer, and says how it went. `refused` gets
+ * what is wrong with the values themselves, to show it beside them.
+ */
+export type Act = (path: string, body: unknown, success?: string | ((after: SetupGuide) => string), refused?: (why: string) => void) => Promise<boolean>;
 export type StepProps = { step: GuideStep; guide: SetupGuide; settings: SettingsView | null; busy: boolean; act: Act; reload: () => void; navigate: Navigate; go: (step: GuideStepId) => void };
 
 const looks: Record<GuideStepState, { icon: React.ElementType; label: string; tone: string }> = {
@@ -56,7 +59,7 @@ function UndoNote({ step, settings, busy, act }: { step: GuideStep; settings: Se
   return (
     <p className="setupUndo">
       Changed here {formatRelative(undo.at)}: {changed.map(label).join(', ')}.{' '}
-      <button type="button" className="linkButton" disabled={busy} onClick={back}><Undo2 size={13} />Undo</button>
+      <Action className="linkButton" off={busy} onClick={back}><Undo2 size={13} />Undo</Action>
     </p>
   );
 }
@@ -73,7 +76,7 @@ function Findings({ title, checks, open, ...rest }: { title: string; checks: Che
 
 export function SetupGuidePage({ guide: resource, navigate }: { guide: Resource<SetupGuide>; navigate: Navigate }) {
   const guide = resource.data;
-  const { run } = useFeedback();
+  const { run, notify } = useFeedback();
   const settings = useResource(() => api<SettingsView>('/api/settings'), [], undefined, 'settings');
   const [busy, setBusy] = useState(false);
   const [chosen, setChosen] = useState<GuideStepId | null>(null);
@@ -101,6 +104,24 @@ export function SetupGuidePage({ guide: resource, navigate }: { guide: Resource<
     window.scrollTo({ top: 0 });
   }, [chosen]);
 
+  // A button that is gone once its work is done takes the focus with it, to
+  // the top of the page. It goes to the step instead.
+  useEffect(() => {
+    let last: Element | null = null;
+    const note = (event: FocusEvent) => { last = event.target as Element; };
+    const watch = new MutationObserver(() => {
+      if (document.activeElement !== document.body || !last || (last.isConnected && !last.matches(':disabled'))) return;
+      last = null;
+      heading.current?.focus({ preventScroll: true });
+    });
+    document.addEventListener('focusin', note);
+    watch.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['disabled'] });
+    return () => {
+      document.removeEventListener('focusin', note);
+      watch.disconnect();
+    };
+  }, []);
+
   // In a narrow window the steps are a strip that has to be scrolled.
   useEffect(() => {
     const follow = () => {
@@ -120,17 +141,26 @@ export function SetupGuidePage({ guide: resource, navigate }: { guide: Resource<
   }, []);
 
   const { setData, reload } = resource;
-  const act: Act = useCallback(async (path, body, success) => {
+  const act: Act = useCallback(async (path, body, success, refused) => {
     setBusy(true);
+    let done = false;
     const ok = await run(async () => {
-      setData(await api<SetupGuide>(`/api/setup-guide/${path}`, 'POST', body));
-    }, success);
+      try {
+        const after = await api<SetupGuide>(`/api/setup-guide/${path}`, 'POST', body);
+        setData(after);
+        done = true;
+        if (success) notify('success', typeof success === 'string' ? success : success(after));
+      } catch (error) {
+        if (!refused || !(error instanceof ApiError) || error.status !== 422) throw error;
+        refused(error.message);
+      }
+    }) && done;
     // Also after a refusal: it may be because somebody else was faster.
     if (!ok) await reload();
     setBusy(false);
     invalidate('settings');
     return ok;
-  }, [run, setData, reload]);
+  }, [run, notify, setData, reload]);
 
   if (!guide) return resource.error ? <ErrorBanner error={resource.error} /> : <Empty>Looking at the server…</Empty>;
   const at = Math.max(0, guide.steps.findIndex((step) => step.step === chosen));
@@ -164,8 +194,8 @@ export function SetupGuidePage({ guide: resource, navigate }: { guide: Resource<
           <small>What is done comes from the server itself, so you can stop at any time and go on later, here or on the other pages.</small>
         </div>
         {guide.put_away
-          ? <span className="muted">Not shown on the overview. <button type="button" className="linkButton" disabled={busy} onClick={() => act('put-away', { away: false })}>Show it there</button></span>
-          : <button type="button" className={`button ${guide.finished ? 'primary' : ''}`} disabled={busy} onClick={close}>{guide.finished ? 'Finish' : 'Put away'}</button>}
+          ? <span className="muted">Not shown on the overview. <Action className="linkButton" off={busy} onClick={() => act('put-away', { away: false })}>Show it there</Action></span>
+          : <Action className={`button ${guide.finished ? 'primary' : ''}`} off={busy} onClick={close}>{guide.finished ? 'Finish' : 'Put away'}</Action>}
       </div>
 
       {resource.error && (
@@ -217,8 +247,8 @@ export function SetupGuidePage({ guide: resource, navigate }: { guide: Resource<
           <footer>
             <button type="button" className="button" disabled={at === 0} onClick={() => go(guide.steps[at - 1].step)}><ArrowLeft size={16} />Back</button>
             {step.state === 'skipped'
-              ? <button type="button" className="button" disabled={busy} onClick={() => act('skip', { step: step.step, skipped: false })}>Take it up again</button>
-              : step.state !== 'done' && <button type="button" className="button" disabled={busy} onClick={async () => { if (await act('skip', { step: step.step, skipped: true }) && at + 1 < guide.steps.length) go(guide.steps[at + 1].step); }}>Skip for now</button>}
+              ? <Action className="button" off={busy} onClick={() => act('skip', { step: step.step, skipped: false })}>Take it up again</Action>
+              : step.state !== 'done' && <Action className="button" off={busy} onClick={async () => { if (await act('skip', { step: step.step, skipped: true }) && at + 1 < guide.steps.length) go(guide.steps[at + 1].step); }}>Skip for now</Action>}
             {at + 1 < guide.steps.length && <button type="button" className={`button ${step.state === 'done' ? 'primary' : ''}`} onClick={() => go(guide.steps[at + 1].step)}>Next<ArrowRight size={16} /></button>}
           </footer>
         </article>

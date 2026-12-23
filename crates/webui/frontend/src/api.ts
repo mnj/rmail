@@ -224,7 +224,10 @@ export type SetupGuide = {
   revision: number;
   steps: GuideStep[];
   hostname: string;
+  /** When DNS was last asked, be it before a restart of the console. */
   looked_up_at: number | null;
+  /** When others were last asked about port 25 and blocklists. */
+  tested_at: number | null;
   domains: GuideDomain[];
   presets: GuidePreset[];
 };
@@ -235,6 +238,8 @@ export type DnsChecks = {
   domains: { domain: string; records: DnsCheck[]; dmarc_reports: DmarcReportSummary | null; provider: DnsProvider | null }[];
   /** Null when a smarthost sends the mail, so the server's own address does not matter. */
   outbound: Deliverability | null;
+  /** That it is null because nobody was asked: there is no domain yet. */
+  outbound_not_asked: boolean;
 };
 /** Required records that are published wrongly or not at all. */
 export function failingRequired(records: DnsCheck[]): DnsCheck[] {
