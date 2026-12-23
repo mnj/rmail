@@ -25,7 +25,7 @@ const MessageRow = memo(function MessageRow({ m, query, meaning, folder, outgoin
       // Shift chooses a range here, not text.
       onMouseDown={(event) => { if (event.shiftKey) event.preventDefault(); }}>
       <label className="tick">
-        <input type="checkbox" aria-label={`Select ${m.subject || 'message'}`} checked={ticked}
+        <input type="checkbox" aria-label={`Select ${brief(m.subject, 200) || 'message'}`} checked={ticked}
           onChange={(event) => actions.current.tick(m, event.target.checked, (event.nativeEvent as MouseEvent).shiftKey)} />
       </label>
       <a className="row-main" href={formatRoute({ view: 'mail', folder: m.folder, query, meaning, message: { uid: m.uid, uidvalidity: m.uidvalidity } })} aria-current={open ? 'true' : undefined}
@@ -44,7 +44,7 @@ const MessageRow = memo(function MessageRow({ m, query, meaning, folder, outgoin
           ? <span className="from" title={m.to}>To: {recipients(m.to)}</span>
           : <span className="from" title={brief(from.address, 320)}>{brief(from.name, 160) || '(unknown)'}</span>}
         <span className="date">{m.has_attachments && <Paperclip size={13} aria-label="Has attachments" />}{date}</span>
-        <span className="subject">{m.subject || '(no subject)'}</span>
+        <span className="subject">{brief(m.subject, 200) || '(no subject)'}</span>
         <span className="snippet">{m.snippet}</span>
       </a>
       <button className={`icon star ${starred ? 'starred' : ''}`} aria-label={starred ? 'Unstar' : 'Star'} title={starred ? 'Unstar' : 'Star'} aria-pressed={starred} disabled={!allowed(folder, 'flag')}

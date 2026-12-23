@@ -633,6 +633,13 @@ export function useMail({ api, offline, notices: { flash, fail, dismiss } }: { a
       openRow(row, true);
       return;
     }
+    // Another one is being read: the keys are for that one, so the focus is there as well.
+    if (row && openNow.current) {
+      await new Promise(requestAnimationFrame);
+      const active = document.activeElement;
+      if (!overlayOpen() && (!active || active === document.body || active === place)) takeFocus();
+      return;
+    }
     // It is drawn a moment after it is known, on a busy machine a longer one.
     for (let frame = 0; row && frame < 60; frame += 1) {
       await new Promise(requestAnimationFrame);

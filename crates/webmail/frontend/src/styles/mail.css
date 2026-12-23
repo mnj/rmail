@@ -117,8 +117,9 @@
 .letter-head, .letter-body { display: flex; flex-direction: column; gap: var(--s4); }
 .letter-head { gap: var(--s3); padding: 20px var(--side) var(--s4); border-bottom: 1px solid var(--line-edge); background: var(--sunken); }
 .letter-body { flex: 1 0 auto; padding: var(--s4) var(--side) var(--s6); }
-.subject-line { font-size: var(--type-title); letter-spacing: -.01em; overflow-wrap: anywhere; }
+.subject-line { overflow: clip; overflow-clip-margin: 4px; font-size: var(--type-title); letter-spacing: -.01em; overflow-wrap: anywhere; }
 .subject-line:focus-visible { outline: none; }
+.subject-more { justify-self: start; align-self: flex-start; }
 .reader-error { display: grid; justify-items: start; gap: var(--s3); }
 .message-head { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; column-gap: var(--s3); align-items: start; }
 .avatar { display: grid; place-items: center; flex: none; width: 36px; height: 36px; border-radius: 50%; background: var(--accent-tint); color: var(--accent-ink); font-size: var(--type-label); font-weight: var(--bold); }

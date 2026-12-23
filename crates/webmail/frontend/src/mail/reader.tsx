@@ -20,6 +20,16 @@ import { Mail, allowed } from './state';
 
 export type Answer = 'reply' | 'all' | 'forward';
 
+/** The subject: of an endless one the beginning, and the rest on request. */
+function Subject({ text, headingRef }: { text: string; headingRef: Mail['headingRef'] }) {
+  const [whole, setWhole] = useState(false);
+  const start = brief(text, 200);
+  return <>
+    <h1 className="subject-line" tabIndex={-1} ref={headingRef}>{(whole ? text : start) || '(no subject)'}</h1>
+    {start !== text && <button className="link subject-more" aria-expanded={whole} onClick={() => setWhole(!whole)}>{whole ? 'Show less of the subject' : 'Show the whole subject'}</button>}
+  </>;
+}
+
 /** Who, to whom and when; the rest of the header on request. */
 function Head({ message, address, onSaveContact }: { message: OpenMessage; address: string; onSaveContact: (seed: ContactSeed) => void }) {
   const [more, setMore] = useState(false);
@@ -97,7 +107,7 @@ export function Reader({ api, mail, address, own: addresses, canSend, crypto, or
    */
   const letter = (message: OpenMessage, protection: ReactNode, decrypted: ReactNode) => <>
     <header className="letter-head">
-      <h1 className="subject-line" tabIndex={-1} ref={mail.headingRef}>{message.subject || '(no subject)'}</h1>
+      <Subject text={message.subject} headingRef={mail.headingRef} />
       <LabelChips labels={message.labels} onRemove={can(openFolder, 'w') ? (one) => mail.removeLabel(message, one) : undefined} />
       <Head message={message} address={address} onSaveContact={onSaveContact} />
       {notes.length > 0 && (
@@ -182,7 +192,7 @@ export function Reader({ api, mail, address, own: addresses, canSend, crypto, or
           <article className="letter">
             {!selected ? (
               <header className="letter-head">
-                {open.subject && <h1 className="subject-line">{open.subject}</h1>}
+                {open.subject && <h1 className="subject-line">{brief(open.subject, 200)}</h1>}
                 {open.error
                   ? <div className="reader-error" role="alert"><p>{open.error}</p><button className="secondary" onClick={mail.retryOpen}>Try again</button></div>
                   : <p className="muted part-loading" role="status">Loading…</p>}
@@ -190,7 +200,7 @@ export function Reader({ api, mail, address, own: addresses, canSend, crypto, or
             ) : <Guard fallback={(again) => (
               // The bar above still works: archive it, go on to the next, look at the source.
               <header className="letter-head">
-                <h1 className="subject-line" tabIndex={-1} ref={mail.headingRef}>{selected.subject || '(no subject)'}</h1>
+                <h1 className="subject-line" tabIndex={-1} ref={mail.headingRef}>{brief(selected.subject, 200) || '(no subject)'}</h1>
                 <NotShown what="This message">
                   <button className="secondary" onClick={again}>Try again</button>
                   {openRef && <button className="secondary" onClick={() => onSource(openRef)}>View source</button>}

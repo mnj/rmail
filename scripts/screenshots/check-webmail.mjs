@@ -445,6 +445,15 @@ const checks = {
       expect(await page.textContent('.letter-head h1') === 'Sample 07', `${key} closes the open message`);
       await undo();
     }
+    // Undo by keyboard: the focus is with the message that the next key is for.
+    await tick();
+    await page.keyboard.press('e'); await page.waitForSelector('.toast >> text=Archived: 3 messages');
+    await page.focus('.toast-action'); await page.keyboard.press('Enter'); await page.waitForSelector('.toast >> text=Moved back: 3 messages'); await labelled(page, 'Sample 05').waitFor();
+    await until(page, () => document.activeElement.matches('.subject-line') && document.activeElement.textContent === 'Sample 07');
+    await page.keyboard.press('e'); await page.waitForSelector('.toast >> text=Archived: 1 message');
+    await labelled(page, 'Sample 07').waitFor({ state: 'detached' });
+    expect(await present('Sample 04') === 1, 'the key after Undo is for a message without the focus');
+    await page.focus('.toast-action'); await page.keyboard.press('Enter'); await page.waitForSelector('.letter-head h1:has-text("Sample 07")'); await labelled(page, 'Sample 07').waitFor();
     await tick();
     await page.keyboard.press('s');
     await until(page, () => document.querySelectorAll('.row.checked .star.starred').length === 3);
