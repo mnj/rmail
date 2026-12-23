@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { AlertTriangle, CheckCircle2, CircleDashed, Dices, Download, FlaskConical, HelpCircle, LockKeyhole, Mail, RefreshCw, Save, Search, Send, XCircle } from 'lucide-react';
-import { api, ApiError, Certificates, DnsCheck, errorMessage, GuideDomain, SettingsView } from '../api';
+import { api, ApiError, Certificates, Check, DnsCheck, errorMessage, GuideDomain, SettingsView } from '../api';
 import { messageHistory, Recipient } from '../api/messages';
 import { Action, AppLink, CopyButton, Empty, ErrorBanner, Field, formatRelative, generatePassword, IconButton, invalidate, plural, useFeedback, useResource } from '../ui';
 import { AdminTwoFactorPanel } from './AdminTwoFactor';
@@ -489,8 +489,9 @@ function TestStep({ step, guide, settings, reload, go }: StepProps) {
   const [sending, setSending] = useState(false);
   const sender = from || mailboxes[0] || '';
   const received = step.checks.find((check) => check.id === 'inbound_received');
+  const delivered = step.checks.find((check) => check.id === 'outbound_delivered');
   // Done, but by a message from longer ago than the check looks back.
-  const before = step.state === 'done' && received?.result === 'not_checked';
+  const before = (check?: Check) => step.state === 'done' && check?.result === 'not_checked';
   const reached = step.better.find((check) => check.id === 'inbound_reachable');
   const over = state !== null && state.outcome !== 'waiting';
   const taken = state?.outcome === 'delivered';
@@ -533,6 +534,8 @@ function TestStep({ step, guide, settings, reload, go }: StepProps) {
   return (
     <div className="setupBody">
       <h3>1. Out</h3>
+      {!sent && delivered?.result === 'ok' && <p><CheckCircle2 size={16} className="ok" aria-hidden="true" /> {delivered.detail}</p>}
+      {!sent && before(delivered) && <p>{delivered?.detail} To see that it still works, send another one.</p>}
       <form className="formStack" onSubmit={send} noValidate>
         <Field label="From"><select value={sender} onChange={(event) => setFrom(event.target.value)}>{mailboxes.map((it) => <option key={it}>{it}</option>)}</select></Field>
         <Field label="To" hint="An address of yours at another provider. One short message goes there, from this server to theirs." error={refused}>
@@ -556,11 +559,11 @@ function TestStep({ step, guide, settings, reload, go }: StepProps) {
       <p>Now answer that message, or write to this address from the other provider:</p>
       <div className="findingCommand"><code>{sender}</code><CopyButton value={sender} label="Copy the address" /></div>
       <p role="status">{received?.result === 'ok' ? <><CheckCircle2 size={16} className="ok" aria-hidden="true" /> {received.detail}</>
-        : before ? <>{received.detail} To see that it still works, send another one.</>
+        : before(received) ? <>{received?.detail} To see that it still works, send another one.</>
         : reached?.result === 'ok' ? <>{reached.detail} No message has arrived yet; this page looks every few seconds.</>
           : 'Waiting for a message from another server. This page looks every few seconds.'}</p>
       <p><AppLink href={`/messages?${new URLSearchParams({ q: sender, role: 'recipient' })}`}>What arrived for {sender}, or was turned away</AppLink></p>
-      {received?.result !== 'ok' && !before && valueOf(settings, 'security.greylist_enabled') === true && <p className="setupNote">Unknown senders have to try twice, as you chose, so the message itself takes some minutes to arrive.</p>}
+      {received?.result !== 'ok' && !before(received) && valueOf(settings, 'security.greylist_enabled') === true && <p className="setupNote">Unknown senders have to try twice, as you chose, so the message itself takes some minutes to arrive.</p>}
     </div>
   );
 }

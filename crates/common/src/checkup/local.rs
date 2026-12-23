@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::acme::cert::CertificateInfo;
 use crate::backup_state;
-use crate::config::{Config, StoragePaths};
+use crate::config::{Config, Global, StoragePaths};
 use crate::discovery::DnsRecord;
 use crate::dmarc_reports::DomainSummary;
 use crate::feedback::Unrecorded;
@@ -307,9 +307,11 @@ pub struct Last {
 
 /// When mail is known to have passed. A busy server may push that so far back
 /// in the record that there is no time to get there, and what is old is removed
-/// from it. That it did happen stays true.
+/// from it. That it did happen stays true, for as long as the server has the
+/// same name: with another, others may well turn its mail away.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Passed {
+    host: String,
     received: Option<i64>,
     delivered: Option<i64>,
 }
@@ -321,10 +323,14 @@ impl Passed {
     const NAME: &str = "mail";
 
     /// Without what a clock that was wrong made of it.
-    pub(super) fn load(mail_root: &Path, now: i64) -> Self {
-        let kept: Self = super::kept::load(mail_root, Self::NAME).unwrap_or_default();
-        let past = |at: Option<i64>| at.filter(|at| *at <= now);
+    pub(super) fn load(mail_root: &Path, global: &Global, now: i64) -> Self {
+        let host = super::probe::server_name(global);
+        let kept = super::kept::load(mail_root, Self::NAME)
+            .filter(|kept: &Self| kept.host == host)
+            .unwrap_or_default();
+        let past = |at: Option<i64>| at.filter(|at| (1..=now).contains(at));
         Self {
+            host,
             received: past(kept.received),
             delivered: past(kept.delivered),
         }
@@ -527,7 +533,7 @@ impl Local {
             services(&starts, &config, &written, now)
         });
         let queue = queue(mail_root, now, &deadline.part(QUEUE_TIME));
-        let passed = Passed::load(mail_root, now);
+        let passed = Passed::load(mail_root, &config.global, now);
         let deadline_of_history = deadline.part(HISTORY_TIME);
         let history = history(mail_root, &config, now, &passed, &deadline_of_history);
         let accounts = accounts.map(|mut accounts| {
@@ -583,14 +589,15 @@ impl Local {
     /// the console, which runs as the user this belongs to.
     pub fn keep(&self) -> Result<()> {
         let mail_root = Path::new(&self.config.global.mail_root);
-        let kept = Passed::load(mail_root, self.now);
+        let kept = Passed::load(mail_root, &self.config.global, self.now);
         let at = |last: &Fact<Last>| last.as_ref().ok().and_then(|last| last.at);
         let found = Passed {
+            host: kept.host.clone(),
             received: at(&self.received).max(kept.received),
             delivered: at(&self.delivered).max(kept.delivered),
         };
         let news = |new: Option<i64>, old: Option<i64>| {
-            new.is_some_and(|new| old.is_none_or(|old| new - old >= PASSED_AGAIN))
+            new.is_some_and(|new| old.is_none_or(|old| new.saturating_sub(old) >= PASSED_AGAIN))
         };
         if news(found.received, kept.received) || news(found.delivered, kept.delivered) {
             super::kept::save(mail_root, Passed::NAME, &found)?;
@@ -1451,7 +1458,7 @@ pub(super) fn history(
     let first = (now - INBOUND_DAYS * DAY) * 1000;
     let earliest = (now - DELIVERED_DAYS * DAY) * 1000;
     // Before what is known already there is nothing to look for.
-    let after = |start: i64, known: Option<i64>| start.max(known.unwrap_or(0) * 1000);
+    let after = |start: i64, known: Option<i64>| start.max(known.unwrap_or(0).saturating_mul(1000));
     let received_after = after(first, passed.received);
     let delivered_after = after(earliest, passed.delivered);
     // What is dated later is from when the clock was wrong, and tells nothing

@@ -404,8 +404,9 @@ their age, until it asks again.
    nightly timer is on and a backup has worked, or you say that you back up the server in another way.
 10. **A test message** out, and one back in, with links to what the Messages page knows of them. It is
     signed as all mail is. A server that only connects to port 25 shows that the port is open; the step
-    is done when a message has come in. The console remembers when mail last came in and went out (`run/mail.json`
-    in the mail root), so the step stays done on a server too busy to read its record back that far, and on a quiet one.
+    is done when a message has come in. The console remembers when mail last came in
+    and went out (`run/mail.json` in the mail root), so the step stays done on a server too busy to read
+    its record back that far, and on a quiet one. Under a new host name it starts over.
 
 A step is done when the [setup check](#security-and-setup-check) has nothing against it, whether it was
 done in the guide, on another page or with `rmail_ctl`. So it can be left at any time, and two

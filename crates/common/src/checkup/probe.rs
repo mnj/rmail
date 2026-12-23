@@ -322,9 +322,12 @@ impl Ports {
 }
 
 fn host_name(local: &Local) -> String {
-    local
-        .config
-        .global
+    server_name(&local.config.global)
+}
+
+/// The name of this server, as names are compared.
+pub(super) fn server_name(global: &Global) -> String {
+    global
         .server_hostname()
         .trim_end_matches('.')
         .to_ascii_lowercase()

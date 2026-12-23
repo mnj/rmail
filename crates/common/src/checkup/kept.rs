@@ -2,6 +2,8 @@
 //! restart, like a heartbeat: files that say how things were, and that
 //! nothing depends on.
 
+use std::io::{Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -20,19 +22,27 @@ pub(super) fn save(mail_root: &Path, name: &str, value: &impl Serialize) -> Resu
     std::fs::create_dir_all(path.parent().expect("it is in a directory"))?;
     // Written aside and renamed, so a reader never finds half of it.
     let temporary = path.with_extension("tmp");
-    std::fs::write(&temporary, serde_json::to_vec(value)?)
+    let text = serde_json::to_vec(value)?;
+    // Whatever was left there, which may not be a file.
+    let _ = std::fs::remove_file(&temporary);
+    std::fs::File::create_new(&temporary)
+        .and_then(|mut file| file.write_all(&text))
         .and_then(|()| std::fs::rename(&temporary, &path))
         .with_context(|| format!("writing {}", path.display()))
 }
 
-/// The last one, unless there is none that can be read.
+/// The last one, unless there is none that can be read. Opening something
+/// else than a file could take for ever, as a named pipe does.
 pub(super) fn load<T: DeserializeOwned>(mail_root: &Path, name: &str) -> Option<T> {
-    use std::io::Read;
-    let mut text = Vec::new();
-    std::fs::File::open(path(mail_root, name))
-        .ok()?
-        .take(MAX_BYTES)
-        .read_to_end(&mut text)
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path(mail_root, name))
         .ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut text = Vec::new();
+    file.take(MAX_BYTES).read_to_end(&mut text).ok()?;
     serde_json::from_slice(&text).ok()
 }

@@ -2983,7 +2983,9 @@ fn mail_that_passed_is_remembered() {
     assert_eq!(look().unwrap().at, Some(now - 2 * DAY));
     assert_eq!(server.gather().delivered.unwrap().at, None);
     // No less so when there is no time at all to read it.
-    let passed = Passed::load(&server.mail_root(), now);
+    let global = server.gather().config.global;
+    let load = |now: i64| Passed::load(&server.mail_root(), &global, now);
+    let passed = load(now);
     let none = Err(super::deadline::TOO_LONG.to_string());
     let late = local::or_earlier(none.clone(), Some(now - 2 * DAY));
     assert_eq!(late, Ok(seen(now - 2 * DAY)));
@@ -2995,20 +2997,83 @@ fn mail_that_passed_is_remembered() {
     // It is not written for each message, and what is newer is believed.
     came(now - 2 * DAY + 60);
     server.gather().keep().unwrap();
-    assert_eq!(Passed::load(&server.mail_root(), now), passed);
+    assert_eq!(load(now), passed);
     assert_eq!(look().unwrap().at, Some(now - 2 * DAY + 60));
     came(now - DAY);
     server.gather().keep().unwrap();
-    assert_ne!(Passed::load(&server.mail_root(), now), passed);
+    assert_ne!(load(now), passed);
     // Nor is a clock that was wrong.
     assert_eq!(
-        Passed::load(&server.mail_root(), now - 3 * DAY),
-        Passed::default()
+        serde_json::to_value(load(now - 3 * DAY)).unwrap(),
+        serde_json::json!({ "host": "mail.example.com", "received": null, "delivered": null })
     );
     // Damage is told of, whatever is known.
     drop(conn);
     std::fs::write(&path, "x".repeat(5000)).unwrap();
     assert!(look().is_err());
+}
+
+/// What is in the file is not believed when it cannot be, and whether mail
+/// passes has to be seen again under a new name.
+#[test]
+fn only_what_can_be_true_is_remembered() {
+    let server = Server::set_up();
+    let file = server.mail_root().join("run/mail.json");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let now = local::unix_now();
+    let look = |host: &str, at: i64| {
+        let kept = serde_json::json!({ "host": host, "received": at, "delivered": at });
+        std::fs::write(&file, kept.to_string()).unwrap();
+        let local = server.gather();
+        local.keep().unwrap();
+        // Nor does anything overflow on the way to the console.
+        evaluate(&local, None);
+        assert_eq!(
+            local.received.unwrap().at,
+            local.delivered.as_ref().unwrap().at
+        );
+        local.delivered.unwrap().at
+    };
+    let host = "mail.example.com";
+    for at in [i64::MIN, i64::MIN / 1000, -1, 0, now + DAY, i64::MAX] {
+        assert_eq!(look(host, at), None, "{at}");
+    }
+    for at in [1, now - DAY] {
+        assert_eq!(look(host, at), Some(at));
+    }
+    assert_eq!(look("mx.example.com", now - DAY), None);
+    server.set(&[("global.hostname", serde_json::json!("mx.example.com"))]);
+    assert_eq!(look(host, now - DAY), None);
+    assert_eq!(look("mx.example.com", now - DAY), Some(now - DAY));
+}
+
+/// A named pipe has nobody at its other end, who would be waited for.
+#[test]
+fn only_files_are_read_and_written_in_run() {
+    let server = Server::set_up();
+    let run = server.mail_root().join("run");
+    std::fs::create_dir_all(&run).unwrap();
+    let pipe = |name: &str| {
+        let path = run.join(name);
+        let _ = std::fs::remove_file(&path);
+        let text = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        // SAFETY: the path is a string that ends with a zero byte.
+        assert_eq!(unsafe { libc::mkfifo(text.as_ptr(), 0o600) }, 0);
+    };
+    for name in ["mail", "names", "deliverability"] {
+        pipe(&format!("{name}.json"));
+        pipe(&format!("{name}.tmp"));
+    }
+    let local = server.gather();
+    assert_eq!(local.outbound, None);
+    assert_eq!(local.received.unwrap().at, None);
+    assert!(super::Probes::load_names(&server.gather()).is_none());
+    let seen = healthy().outbound.unwrap();
+    seen.save(&server.mail_root()).unwrap();
+    assert_eq!(Observed::load(&server.mail_root()), Some(seen));
+    std::fs::remove_file(run.join("names.json")).unwrap();
+    std::fs::create_dir(run.join("names.json")).unwrap();
+    assert!(super::Probes::load_names(&server.gather()).is_none());
 }
 
 /// SQLite keeps what it is given, and that is no damage.

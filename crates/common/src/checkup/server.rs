@@ -91,7 +91,7 @@ pub(super) fn checks(local: &Local, probes: Option<&Probes>) -> Vec<Check> {
 
 /// Whether something noted at `then` still says how things are.
 pub(super) fn is_recent(now: i64, then: i64) -> bool {
-    now - then < DAY
+    now.saturating_sub(then) < DAY
 }
 
 pub(super) fn restart(services: &[&str]) -> String {
@@ -880,7 +880,7 @@ impl Past<'_> {
         };
         if let Some(at) = last.at {
             let ago = ago(local.now, at);
-            return if local.now - at <= self.days * DAY {
+            return if local.now.saturating_sub(at) <= self.days * DAY {
                 Check::new(
                     id,
                     title,
