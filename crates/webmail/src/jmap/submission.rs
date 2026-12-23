@@ -608,8 +608,8 @@ pub(crate) fn set(ctx: &mut Ctx, args: Map<String, Value>) -> MethodResult {
             "UPDATE jmap_submissions SET undo_status = 'canceled' WHERE id = ?1",
             params![id],
         )?;
-        if !rmail_common::hold::cancel(&ctx.app.mail_root, hold_id).unwrap_or(false) {
-            // Released meanwhile: it was sent after all.
+        if !rmail_common::hold::take_back(&ctx.app.mail_root, hold_id).unwrap_or(false) {
+            // Released meanwhile, to some at least: it was sent after all.
             conn.execute(
                 "UPDATE jmap_submissions SET undo_status = 'final' WHERE id = ?1",
                 params![id],

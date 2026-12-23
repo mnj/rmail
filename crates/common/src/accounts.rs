@@ -603,11 +603,7 @@ mod tests {
             mail_from: user.into(),
             recipients: vec!["x@elsewhere.test".into()],
             release_at: 4_000_000_000,
-            submission_id: None,
-            last_error: None,
-            scheduled_for: None,
-            refused_since: None,
-            partly_sent: false,
+            ..Default::default()
         };
         hold::hold(root, held, b"Subject: later\r\n\r\nhi").unwrap()
     }

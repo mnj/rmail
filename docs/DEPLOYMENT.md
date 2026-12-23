@@ -598,7 +598,9 @@ Mail-protocol resource limits are the `security.*` settings:
   whichever is more. When it is used up, further large messages get `452 4.3.1` and the sender
   tries again later, while small ones still come in. One client (an account, or an IP address or
   IPv6 /64 that did not sign in) gets a quarter of the budget at most, and the last quarter is kept
-  for signed-in users. Processing a complete message takes a few times its size for a moment
+  for signed-in users. LMTP has a second budget of the same size to itself, without a limit per
+  client, so allow for both where a relay delivers over LMTP. Processing a complete message takes a
+  few times its size for a moment
 
   A client may pause for five minutes in all while it sends a message, and earns that time back at
   2 KiB per second; one that stays slower is disconnected with `421 4.4.2`
@@ -730,7 +732,8 @@ addresses they wrote to. When an alias reached some of its members, the report s
 who they are or what went wrong. Who gets a report follows the rules for outbound mail:
 
 - a sender who signed in gets the message back, or only its headers with `RET=HDRS`;
-- any other sender gets the headers only (32 KiB at most), and no report of a mail loop;
+- any other sender gets the headers only (32 KiB at most), and no report when a mail loop is all
+  that went wrong;
 - a null sender, and one whose domain disowns the message (SPF `fail`, or a failed DMARC policy of
   quarantine or reject), gets no report, since it would go to a bystander. SPF `fail` does not count
   when the message passes DMARC and the envelope sender is in the `From` domain. For these senders,
@@ -1649,8 +1652,12 @@ then submits each one to the submission service as its sender, the same way webm
 needs the same loopback submission listener; without one, neither form of scheduling is offered. A
 recipient refused at release (an address that no longer exists, say) does not keep the message from
 the others: the sender gets a notice in their inbox with the message attached. Temporary refusals,
-such as a full mailbox, are tried again for two days first. The message is deleted only when
-everyone has it or the sender got it back.
+such as a full mailbox, and an unreachable submission service are tried again for two days first.
+When the service got a message but its answer was lost, the message may have been sent, so it is
+sent again only twice, one and six hours later, before the sender is told. The message is deleted
+only when everyone has it or the sender got it back. If the notice cannot be stored, because the
+sender's own mailbox is full, say, webmail lists the message with the reason under Compose
+settings, Scheduled messages, and the notice is tried again every hour.
 
 A copy of each sent message (including Bcc) is saved to Sent; replies mark the original
 `\Answered` and forwards `$Forwarded`. Drafts are saved to Drafts and can be reopened and sent.

@@ -3731,7 +3731,38 @@ pub(crate) mod tests {
         assert_eq!(list.as_array().unwrap().len(), 0);
         let late = call("POST", format!("/api/scheduled/{held_id}/cancel"), vec![]).await;
         assert_eq!(late.status, 409);
-        std::fs::write(&entry, waiting).unwrap();
+        // A notice that cannot be stored shows here instead.
+        let failed = r#""unreported":[{"address":"ann@b.test","reason":"550 gone"}]"#;
+        let unreported = waiting.replace("\"unreported\":[]", failed);
+        assert_ne!(unreported, waiting);
+        for (partly_sent, cancellable) in [("true", false), ("false", true)] {
+            let text = unreported.replace(
+                "\"partly_sent\":false",
+                &format!("\"partly_sent\":{partly_sent}"),
+            );
+            std::fs::write(&entry, text).unwrap();
+            let list = json(&call("GET", "/api/scheduled".into(), vec![]).await.body);
+            let problem = list[0]["problem"].as_str().unwrap();
+            assert!(
+                problem.starts_with("Not sent to ann@b.test: 550 gone. "),
+                "{problem}"
+            );
+            assert_eq!(list[0]["cancellable"], cancellable);
+        }
+        // A message there is no room to give back stays where it is.
+        imap_state::set_storage_quota(&root, d, l, Some(10)).unwrap();
+        let no_room = call("POST", format!("/api/scheduled/{held_id}/cancel"), vec![]).await;
+        assert_eq!(no_room.status, 500);
+        assert!(entry.exists());
+        imap_state::set_storage_quota(&root, d, l, None).unwrap();
+        std::fs::write(&entry, &waiting).unwrap();
+        // While the worker is at it, it cannot be taken back either.
+        let claim = rmail_common::hold::Claim::take(&root, &held_id)
+            .unwrap()
+            .unwrap();
+        let busy = call("POST", format!("/api/scheduled/{held_id}/cancel"), vec![]).await;
+        assert_ne!(busy.status, 200);
+        claim.give_back().unwrap();
         let draft = json(
             &call("POST", format!("/api/scheduled/{held_id}/cancel"), vec![])
                 .await

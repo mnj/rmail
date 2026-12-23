@@ -136,8 +136,8 @@ export function ComposeSettingsDialog({ api, prefs, identities, onClose, onSaved
         <ul className="scheduled-list">
           {scheduled.map((item) => (
             <li key={item.id}>
-              <span><strong>{item.subject || '(no subject)'}</strong><small>{formatFullDate(item.send_at)} · to {item.recipients.join(', ')}</small></span>
-              <button type="button" className="secondary small-button" onClick={() => cancel(item)} title="Stop sending and open it as a draft">Edit</button>
+              <span><strong>{item.subject || '(no subject)'}</strong><small>{formatFullDate(item.send_at)} · to {item.recipients.join(', ')}</small>{item.problem && <small className="scheduled-problem">{item.problem}</small>}</span>
+              {item.cancellable && <button type="button" className="secondary small-button" onClick={() => cancel(item)} title="Stop sending and open it as a draft">Edit</button>}
             </li>
           ))}
         </ul>
