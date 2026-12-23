@@ -178,3 +178,57 @@ export function recipients(to: string): string {
   const shown = people.slice(0, 3).join(', ');
   return people.length > 3 ? `${shown} +${people.length - 3}` : shown;
 }
+
+/**
+ * The ticked rows after a click on the tick of `key`. With Shift (`from` is
+ * the row clicked before) every row in between goes the way of this one; a
+ * `from` that is no longer listed counts for nothing.
+ */
+export function tickRows(rows: Row[], checked: string[], key: string, on: boolean, from: string | null = null): string[] {
+  const keys = rows.map(refKey);
+  const to = keys.indexOf(key);
+  if (to < 0) return checked;
+  const start = from === null || !keys.includes(from) ? to : keys.indexOf(from);
+  const range = keys.slice(Math.min(start, to), Math.max(start, to) + 1);
+  const others = checked.filter((one) => !range.includes(one));
+  return on ? [...others, ...range] : others;
+}
+
+export type Group = { label: string; rows: Row[] };
+
+const startOfDay = (date: Date, days = 0) => new Date(date.getFullYear(), date.getMonth(), date.getDate() - days).getTime();
+
+/** What a message is listed under: its day for the last week, then its month. */
+function groupLabel(seconds: number, now: Date): string {
+  const time = seconds * 1000;
+  const date = new Date(time);
+  // A clock that is ahead somewhere: the date says it best.
+  if (time >= startOfDay(now, -1)) return date.toLocaleDateString(undefined, { day: 'numeric', month: 'long', year: 'numeric' });
+  if (time >= startOfDay(now)) return 'Today';
+  if (time >= startOfDay(now, 1)) return 'Yesterday';
+  if (time >= startOfDay(now, 6)) return date.toLocaleDateString(undefined, { weekday: 'long' });
+  if (date.getFullYear() === now.getFullYear()) {
+    return date.getMonth() === now.getMonth() ? 'Earlier this month' : date.toLocaleDateString(undefined, { month: 'long' });
+  }
+  return date.toLocaleDateString(undefined, { month: 'long', year: 'numeric' });
+}
+
+/** The rows under the headings of the list, in the order they come. */
+export function groupRows(rows: Row[], now = new Date()): Group[] {
+  const groups: Group[] = [];
+  for (const row of rows) {
+    const label = groupLabel(row.internal_date, now);
+    const last = groups[groups.length - 1];
+    if (last?.label === label) last.rows.push(row);
+    else groups.push({ label, rows: [row] });
+  }
+  return groups;
+}
+
+/** The date in a row under such a heading: the time while the heading says the day, then the day. */
+export function rowDate(seconds: number, now = new Date()): string {
+  const date = new Date(seconds * 1000);
+  return seconds * 1000 >= startOfDay(now, 6)
+    ? date.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })
+    : date.toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
+}
