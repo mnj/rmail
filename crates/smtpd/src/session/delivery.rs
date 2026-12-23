@@ -1026,14 +1026,11 @@ impl Session {
         if let Some((reason, extended)) = refusal {
             session_log!(self, "info", "sieve_rejected", { "message_id": self.message_id, "rcpt": rcpt });
             report.failed(rcpt, REFUSED);
-            // One report for an account the client named twice.
-            if !report.refusals.iter().any(|refusal| refusal.rcpt == rcpt) {
-                report.refusals.push(Refusal {
-                    rcpt: rcpt.to_string(),
-                    reason,
-                    extended,
-                });
-            }
+            report.refusals.push(Refusal {
+                rcpt: rcpt.to_string(),
+                reason,
+                extended,
+            });
         }
         if let Some(vacation) = reply {
             self.sieve_vacation(mail_root, rcpt, vacation, filed, auth)
@@ -1306,14 +1303,19 @@ impl Session {
         }
     }
 
-    /// DSN SUCCESS notification when the sender requested one.
+    /// DSN SUCCESS notification for each address that asked for one and led
+    /// to this account.
     fn notify_success(&self, mail_root: &Path, rcpt: &str) {
-        if let Some(sender) = self.tx.mail_from.as_deref()
-            && let Some((generation, dsn)) = self.recipient_dsn.get(rcpt)
-            && *generation == self.generation
-            && let Err(error) = queue_local_success_notification(mail_root, sender, rcpt, dsn)
-        {
-            session_log!(self, "error", "dsn_queue_failed", { "message_id": self.message_id, "rcpt": rcpt, "error": error.to_string() });
+        let Some(sender) = self.tx.mail_from.as_deref() else {
+            return;
+        };
+        for group in &self.tx.groups {
+            if group.targets.iter().any(|target| target == rcpt)
+                && let Err(error) =
+                    queue_local_success_notification(mail_root, sender, rcpt, &group.dsn)
+            {
+                session_log!(self, "error", "dsn_queue_failed", { "message_id": self.message_id, "rcpt": rcpt, "error": error.to_string() });
+            }
         }
     }
 

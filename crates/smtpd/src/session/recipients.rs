@@ -24,6 +24,29 @@ fn unverified_notify(mut notify: DsnNotify) -> DsnNotify {
     notify
 }
 
+/// NOTIFY for the one copy that several addresses lead to: every report one
+/// of them asked for. Without NOTIFY those are failures and delays.
+fn combined_notify(one: Option<DsnNotify>, other: Option<DsnNotify>) -> Option<DsnNotify> {
+    let (one, other) = match (one, other) {
+        (Some(one), Some(other)) => (one, other),
+        (Some(asked), None) | (None, Some(asked)) if asked.success => {
+            let usual = DsnNotify {
+                failure: true,
+                delay: true,
+                ..Default::default()
+            };
+            (asked, usual)
+        }
+        _ => return None,
+    };
+    Some(DsnNotify {
+        success: one.success || other.success,
+        failure: one.failure || other.failure,
+        delay: one.delay || other.delay,
+        never: one.never && other.never,
+    })
+}
+
 /// Every address of `domain` lives on this server. A domain with its own
 /// transport route is split: the server the route names has the rest.
 fn hosted_here(db_path: &str, domain: &str) -> Result<bool> {
@@ -99,9 +122,15 @@ impl Session {
                 self.forwarded_recipient
                     .insert(target.clone(), self.generation);
             }
-            self.recipient_dsn
-                .insert(target.clone(), (self.generation, dsn.clone()));
-            self.tx.rcpts.push(target);
+            // An account named twice, also through aliases, gets one copy.
+            // The groups have the reply and the reports for each address.
+            if !self.tx.rcpts.contains(&target) {
+                self.recipient_dsn
+                    .insert(target.clone(), (self.generation, dsn.clone()));
+                self.tx.rcpts.push(target);
+            } else if let Some((_, options)) = self.recipient_dsn.get_mut(&target) {
+                options.notify = combined_notify(options.notify.take(), dsn.notify.clone());
+            }
         }
         session_log!(self, "info", "rcpt_accepted", { "rcpt": address, "recipient_count": self.tx.rcpts.len() });
         reply(reader, b"250 2.1.5 Recipient OK\r\n").await
@@ -137,7 +166,9 @@ impl Session {
         let Some(db_path) = self.db_path.clone() else {
             return Decision::Reject(b"451 4.3.0 Recipient database unavailable\r\n");
         };
-        let room = self.max_recipients.saturating_sub(self.tx.rcpts.len());
+        // Addresses count as well: many may lead to the same account.
+        let taken = self.tx.rcpts.len().max(self.tx.groups.len());
+        let room = self.max_recipients.saturating_sub(taken);
 
         let mailbox = self
             .lookup(address, "mailbox", {
@@ -300,5 +331,43 @@ impl Session {
         })
         .await
         .unwrap_or(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_copy_has_the_reports_every_address_asked_for() {
+        let notify = |success, failure, delay| {
+            Some(DsnNotify {
+                success,
+                failure,
+                delay,
+                never: !(success || failure || delay),
+            })
+        };
+        let never = notify(false, false, false);
+        for (one, other, both) in [
+            (None, None, None),
+            (None, never.clone(), None),
+            (None, notify(false, true, false), None),
+            (None, notify(true, false, false), notify(true, true, true)),
+            (never.clone(), never.clone(), never.clone()),
+            (
+                never,
+                notify(false, true, false),
+                notify(false, true, false),
+            ),
+            (
+                notify(true, false, false),
+                notify(false, false, true),
+                notify(true, false, true),
+            ),
+        ] {
+            assert_eq!(combined_notify(one.clone(), other.clone()), both);
+            assert_eq!(combined_notify(other, one), both);
+        }
     }
 }

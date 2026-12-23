@@ -1244,3 +1244,100 @@ async fn a_malformed_line_does_not_stop_a_signed_in_user() {
     );
     assert_eq!(fixture.inbox().len(), 1);
 }
+
+/// However many addresses lead to an account, it gets one copy.
+#[tokio::test]
+async fn an_account_named_twice_gets_one_copy() {
+    let user = "user@example.test";
+    for service in [SmtpService::Mta, SmtpService::Lmtp] {
+        for pair in [
+            [user, "desk@example.test"],
+            ["desk@example.test", "shop@example.test"],
+            [user, user],
+        ] {
+            let mut fixture = Fixture::new()
+                .alias("desk@example.test", &[user])
+                .alias("shop@example.test", &[user]);
+            fixture.service = service;
+            let replies = fixture.run(mail("a@sender.test", &pair, MESSAGE)).await;
+            assert_eq!(fixture.inbox().len(), 1, "{pair:?}");
+            // LMTP answers for each address given.
+            let delivered = |to: &str| format!("250 2.1.5 Delivered <{to}>\r\n");
+            let expected = match service {
+                SmtpService::Lmtp => pair.map(delivered).to_vec(),
+                _ => vec![format!("{ACCEPTED}\r\n")],
+            };
+            let after = replies.iter().position(|r| r.starts_with("354")).unwrap() + 1;
+            assert_eq!(replies[after..replies.len() - 1], expected, "{pair:?}");
+        }
+    }
+}
+
+/// The one copy has the reports every address asked for.
+#[tokio::test]
+async fn addresses_of_one_account_keep_their_reports() {
+    let sender = REPORTS;
+    let send = async |to: [&str; 2]| {
+        let fixture =
+            Fixture::reports_user().alias("desk@example.test", &["postmaster@example.test"]);
+        let commands = format!(
+            "{AUTH_REPORTS}MAIL FROM:<{sender}>\r\nRCPT TO:{}\r\nRCPT TO:{}\r\nDATA\r\nFrom: {sender}\r\n\r\nb\r\n.\r\n",
+            to[0], to[1]
+        );
+        let replies = fixture.run(commands).await;
+        assert!(
+            replies.iter().any(|r| r.starts_with(ACCEPTED)),
+            "{replies:?}"
+        );
+        fixture
+    };
+    let direct = "<postmaster@example.test>";
+    for (first, second, reports) in [
+        ("NOTIFY=SUCCESS ORCPT=rfc822;one@x.test", "NOTIFY=NEVER", 1),
+        ("NOTIFY=NEVER", "NOTIFY=SUCCESS ORCPT=rfc822;one@x.test", 1),
+        (
+            "NOTIFY=SUCCESS ORCPT=rfc822;one@x.test",
+            "NOTIFY=SUCCESS ORCPT=rfc822;two@x.test",
+            2,
+        ),
+    ] {
+        let to = [
+            format!("{direct} {first}"),
+            format!("<desk@example.test> {second}"),
+        ];
+        let fixture = send([&to[0], &to[1]]).await;
+        let queued = fixture.queued_for(sender);
+        assert_eq!(queued.len(), reports, "{first} {second}");
+        for original in ["one@x.test", "two@x.test"].iter().take(reports) {
+            let field = format!("Original-Recipient: rfc822; {original}\r\n");
+            let found = queued.iter().filter(|report| report.contains(&field));
+            assert_eq!(found.count(), 1, "{original}");
+        }
+    }
+
+    // Sent on, one copy asks for all of them.
+    let far = "<friend@example.net>";
+    let fixture = send([
+        &format!("{far} NOTIFY=FAILURE"),
+        &format!("{far} NOTIFY=SUCCESS"),
+    ])
+    .await;
+    let queued = fixture.queued_for("friend@example.net");
+    assert_eq!(queued.len(), 1);
+    assert!(queued[0].contains("SUCCESS,FAILURE\r\n"), "{}", queued[0]);
+}
+
+/// Repeating an address does not get around the limit on recipients.
+#[tokio::test]
+async fn repeated_addresses_count_as_recipients() {
+    let mut fixture = Fixture::new();
+    fixture.security.smtp_max_recipients = 2;
+    let to = ["user@example.test"; 3];
+    let replies = fixture.run(mail("a@sender.test", &to, MESSAGE)).await;
+    let refused = replies
+        .iter()
+        .filter(|r| r.starts_with("452 4.5.3"))
+        .count();
+    assert_eq!(refused, 1, "{replies:?}");
+    assert_eq!(fixture.inbox().len(), 1);
+}
