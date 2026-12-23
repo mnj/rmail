@@ -31,7 +31,8 @@ const INDEX_BATCH: usize = 100;
 /// What the stored text means. Raise it when [`extract`] changes: an index
 /// written by another version is emptied and fills again as it is used.
 /// Version 1 added decoded headers and split off the body like FETCH does.
-const INDEX_VERSION: i64 = 1;
+/// Version 2 has the names of decoded addresses quoted where they need it.
+const INDEX_VERSION: i64 = 2;
 
 const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS docs(

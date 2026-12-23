@@ -189,14 +189,20 @@ pub async fn lookup_ip_addrs(name: &str) -> Result<Vec<IpAddr>> {
 pub fn submission_from_matches(data: &[u8], allowed: &[String]) -> bool {
     let allowed: HashSet<String> = allowed
         .iter()
-        .filter_map(|address| crate::domain::canonicalize_mailbox_address(address).ok())
-        .map(|address| address.to_ascii_lowercase())
+        .filter_map(|address| canonical(address))
         .collect();
-    let authors = Authors::of(AuthenticatedMessage::parse(data).as_ref(), data);
-    !authors.all.is_empty()
-        && authors.all.iter().all(|author| {
-            crate::domain::canonicalize_mailbox_address(author)
-                .is_ok_and(|author| allowed.contains(&author.to_ascii_lowercase()))
+    let Authors { all, .. } = Authors::of(AuthenticatedMessage::parse(data).as_ref(), data);
+    // A parser that cannot read the local part gives the domain alone. That
+    // is nobody else if another one read all of the address.
+    let nobody_else = |author: &str| {
+        author.starts_with('@')
+            && all
+                .iter()
+                .any(|other| !other.starts_with('@') && other.ends_with(author))
+    };
+    !all.is_empty()
+        && all.iter().all(|author| {
+            canonical(author).is_some_and(|author| allowed.contains(&author)) || nobody_else(author)
         })
 }
 
@@ -212,23 +218,29 @@ struct Authors {
     /// Everyone found by any parser, `shown` first. The same address can be
     /// there more than once.
     all: Vec<String>,
+    /// There is a `From` with an `@` in it, which readers show as it is.
+    at_sign: bool,
 }
 
 impl Authors {
     fn of(message: Option<&AuthenticatedMessage<'_>>, data: &[u8]) -> Self {
         let mut all = Vec::new();
+        let mut at_sign = false;
         for value in crate::trace_headers::from_values(data) {
             let text = crate::mime::unfolded(&String::from_utf8_lossy(value));
             all.extend(listed(&crate::mime_section::unfold(value)));
-            all.extend(listed(crate::mime::decode_addresses(&text).as_bytes()));
+            let decoded = crate::mime::decode_addresses(&text);
+            at_sign |= text.contains('@') || decoded.contains('@');
+            all.extend(listed(decoded.as_bytes()));
             all.extend(
                 crate::jmap::address::parse(&text)
                     .into_iter()
                     .map(|address| address.email)
                     .filter(|email| email.contains('@')),
             );
-            // Webmail takes what is in brackets at the end, quoted or not.
+            // Some readers take what is in brackets at the end, quoted or not.
             all.extend(bracketed(&text).and_then(plain_address));
+            all.extend(bracketed(&decoded).and_then(plain_address));
             let field = [b"From:", value, b"\r\n\r\n"].concat();
             all.extend(AuthenticatedMessage::parse(&field).map_or_else(Vec::new, |m| m.from));
         }
@@ -250,7 +262,11 @@ impl Authors {
         if let Some(shown) = &shown {
             all.insert(0, shown.clone());
         }
-        Self { shown, all }
+        Self {
+            shown,
+            all,
+            at_sign,
+        }
     }
 
     /// Their domains, each once, as DNS has them; no more than `max`.
@@ -267,7 +283,7 @@ impl Authors {
                 continue;
             };
             let domain = domain.replace(|c: char| c.is_control() || "<>\"".contains(c), "");
-            let domain = domain.trim_end_matches('.');
+            let domain = domain.trim_matches(|c: char| ".,:;()\\".contains(c));
             let domain = crate::domain::canonicalize_domain(domain)
                 .unwrap_or_else(|_| domain.to_lowercase());
             if !domain.is_empty() && !domains.contains(&domain) {
@@ -307,6 +323,11 @@ fn plain_address(address: &str) -> Option<String> {
         .and_then(|local| local.strip_suffix('"'))
         .unwrap_or(local);
     Some(format!("{local}@{domain}").to_lowercase())
+}
+
+/// The one form of an address, to compare it with another.
+fn canonical(address: &str) -> Option<String> {
+    crate::domain::canonicalize_mailbox_address(&plain_address(address)?).ok()
 }
 
 /// Verify DKIM, ARC, SPF and DMARC using the system's asynchronous DNS resolver.
@@ -424,8 +445,12 @@ async fn analyze_with(
     }
     let (mut result, dmarc_output) = strictest.unwrap_or_default();
     crate::metrics::observe_dns_duration(started.elapsed());
-    // Domains left out might have failed.
-    if domains.len() > evaluated && strictness(result) < strictness(("quarantine", false)) {
+    // Domains left out might have failed, and so might the one of an address
+    // that people can read and no parser can.
+    let unread = domains.is_empty() && authors.at_sign;
+    if (unread || domains.len() > evaluated)
+        && strictness(result) < strictness(("quarantine", false))
+    {
         result = ("quarantine", false);
     }
     let (disposition, dmarc_undecided) = result;
@@ -1598,6 +1623,19 @@ mod result_tests {
                 assert_eq!(results.header_from.as_deref(), Some(second));
             }
         }
+        // An address that people can read and no parser can.
+        for (from, dmarc) in [
+            ("(a@sender.test", "quarantine"),
+            ("=?utf-8?q?=28a=40sender.test?=", "quarantine"),
+            ("=?utf-8?q?=22CEO_<a=40sender.test>?=", "reject"),
+            ("(=?utf-8?q?CEO_<a=40sender.test>?=", "reject"),
+            ("Someone", "none"),
+            ("", "none"),
+        ] {
+            let message = format!("{received}From: {from}\r\n\r\nbody\r\n");
+            let results = analyze(&resolver, message.as_bytes(), "x@forger.example").await;
+            assert_eq!(results.dmarc.as_deref(), Some(dmarc), "{from:?}");
+        }
         // Text without a header, where nobody is named.
         for text in [
             "Hello,\r\nFrom: the team\r\n",
@@ -1742,29 +1780,23 @@ mod author_tests {
 
     fn domains(addresses: impl IntoIterator<Item = String>) -> Vec<String> {
         Authors {
-            shown: None,
             all: addresses.into_iter().collect(),
+            ..Authors::default()
         }
         .domains(usize::MAX)
     }
 
     /// The address webmail takes from the text (`splitAddress` in types.ts).
-    fn split_address(text: &str) -> String {
-        let bracketed = || {
-            let (name, address) = text.trim().strip_suffix('>')?.split_once('<')?;
-            let name = name.trim();
-            let name = name.strip_prefix('"').unwrap_or(name);
-            let name = name.strip_suffix('"').unwrap_or(name);
-            (!name.contains('"') && !address.contains('>')).then(|| address.to_string())
+    /// Without one it shows the text as it is.
+    fn split_address(text: &str) -> Option<String> {
+        let text = text.trim();
+        let (name, address) = text.strip_suffix('>')?.rsplit_once('<')?;
+        let name = name.trim();
+        let quoted = || {
+            let (_, end) = crate::mime_section::quoted_string(name.as_bytes(), 0);
+            name.len() > 1 && name.starts_with('"') && name.ends_with('"') && end == name.len()
         };
-        // Anything else is shown as it is, and is an address if it looks so.
-        bracketed()
-            .or_else(|| {
-                Some(text.trim())
-                    .filter(|text| !text.contains([' ', '(', '<']))
-                    .map(str::to_string)
-            })
-            .unwrap_or_default()
+        (!name.contains(['"', '<']) || quoted()).then(|| address.to_string())
     }
 
     /// The authors each of this server's readers shows.
@@ -1779,7 +1811,14 @@ mod author_tests {
             .collect();
         let imap = header_bytes(data, "From").unwrap_or_default();
         vec![
-            ("webmail", vec![split_address(&webmail)]),
+            ("webmail", split_address(&webmail).into_iter().collect()),
+            (
+                "brackets",
+                bracketed(&webmail)
+                    .map(str::to_string)
+                    .into_iter()
+                    .collect(),
+            ),
             ("mail app", listed(webmail.as_bytes()).collect()),
             ("jmap", jmap),
             ("imap", listed(&imap).collect()),
@@ -1861,6 +1900,17 @@ mod author_tests {
         "\"A <a@bank.test>",
         "(A <a@bank.test>",
         "A (B <a@bank.test>",
+        "=?utf-8?q?=22CEO_<ceo=40bank.test>?=",
+        "=?utf-8?q?=22CEO_=3Cceo=40bank.test=3E?=",
+        "(=?utf-8?q?CEO_<ceo=40bank.test>?=",
+        "=?utf-8?q?=28CEO_=3Cceo=40bank.test=3E?=",
+        "ceo@bank.test:",
+        "ceo@bank.test<",
+        "(ceo@bank.test",
+        "(ceo@bank.test)",
+        "\"ceo@bank.test",
+        "=?utf-8?q?ceo=40bank.test=3A?=",
+        "=?utf-8?q?=28ceo=40bank.test?=",
         "\"a b\"@bank.test",
         "\"a@x.test\"@bank.test",
         "\"a\\\"@x.test>\"@bank.test",
@@ -1911,6 +1961,37 @@ mod author_tests {
     ];
 
     /// Whatever the readers make of a header, whom they show was looked at.
+    /// Returns how many they show.
+    fn check(data: &[u8]) -> usize {
+        let text = String::from_utf8_lossy(data);
+        let authors = authors(data);
+        let checked = authors.domains(usize::MAX);
+        let readers = readers(data);
+        let mut shown = 0;
+        for (reader, found) in &readers {
+            for domain in domains(found.iter().cloned()) {
+                shown += 1;
+                assert!(
+                    checked.contains(&domain),
+                    "{reader} shows {domain}, checked {checked:?}: {text:?}"
+                );
+            }
+        }
+        let seen = AuthenticatedMessage::parse(data).unwrap().from;
+        for domain in domains(seen) {
+            assert!(checked.contains(&domain), "{domain}: {text:?}");
+        }
+        // What webmail shows as it is has an author, or is known to have none.
+        if crate::mime::parse_message(data).from.contains('@') {
+            assert!(authors.at_sign, "{text:?}");
+        }
+        // The one that is reported and trusted is the one shown.
+        if let Some(first) = readers[4].1.first() {
+            assert_eq!(authors.shown.as_ref(), Some(first), "{text:?}");
+        }
+        shown
+    }
+
     #[test]
     fn every_author_a_reader_shows_is_checked() {
         let mut shown = 0;
@@ -1920,28 +2001,77 @@ mod author_tests {
                     let text = format!(
                         "Received: by us.test\r\n{before}{name}: {value}\r\nSubject: hi\r\n\r\nbody\r\n"
                     );
-                    let data = text.as_bytes();
-                    let authors = authors(data);
-                    let checked = authors.domains(usize::MAX);
-                    for (reader, found) in readers(data) {
-                        for domain in domains(found) {
-                            shown += 1;
-                            assert!(
-                                checked.contains(&domain),
-                                "{reader} shows {domain}, checked {checked:?}: {text:?}"
-                            );
-                        }
-                    }
-                    let seen = AuthenticatedMessage::parse(data).unwrap().from;
-                    for domain in domains(seen) {
-                        assert!(checked.contains(&domain), "{domain}: {text:?}");
-                    }
-                    // The one that is reported and trusted is the one shown.
-                    if let Some(first) = readers(data)[3].1.first() {
-                        assert_eq!(authors.shown.as_ref(), Some(first), "{text:?}");
-                    }
+                    shown += check(text.as_bytes());
                 }
             }
+        }
+        assert!(shown > 10_000, "{shown}");
+    }
+
+    /// The same for addresses put together from pieces, each as it is or in
+    /// an encoded word, alone or with its neighbours.
+    #[test]
+    fn every_author_made_of_pieces_is_checked() {
+        const PIECES: &[&str] = &[
+            "\"",
+            "\"",
+            "(",
+            ")",
+            "<",
+            ">",
+            "<ceo@bank.test>",
+            "ceo@bank.test",
+            "x@other.test",
+            "ceo",
+            "@",
+            "bank.test",
+            "A",
+            " ",
+            " ",
+            ",",
+            ":",
+            ";",
+            "\\",
+            "\r\n ",
+        ];
+        // Fixed, so that a failure comes back.
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut below = |limit: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 33) as usize % limit
+        };
+        let mut shown = 0;
+        for _ in 0..20_000 {
+            let mut value = String::new();
+            for _ in 0..1 + below(4) {
+                let run: String = (0..1 + below(4))
+                    .map(|_| PIECES[below(PIECES.len())])
+                    .collect();
+                match below(4) {
+                    0 | 1 => value.push_str(&run),
+                    // Encoded all through, or only as far as it has to be.
+                    way => {
+                        value.push_str("=?utf-8?q?");
+                        for byte in run.replace("\r\n ", "_").bytes() {
+                            match byte {
+                                b' ' => value.push('_'),
+                                b'a'..=b'z' | b'A' | b'.' | b'_' => value.push(byte.into()),
+                                b'<' | b'>' | b'(' | b')' | b'"' if way == 2 => {
+                                    value.push(byte.into());
+                                }
+                                _ => value.push_str(&format!("={byte:02X}")),
+                            }
+                        }
+                        value.push_str("?=");
+                    }
+                }
+                if below(2) == 0 {
+                    value.push(' ');
+                }
+            }
+            shown += check(format!("From: {value}\r\nSubject: hi\r\n\r\nbody\r\n").as_bytes());
         }
         assert!(shown > 10_000, "{shown}");
     }
@@ -1964,11 +2094,17 @@ mod author_tests {
 
     #[test]
     fn a_user_may_only_send_as_themselves_whichever_parser_looks() {
-        let allowed = ["me@us.test".to_string()];
+        let allowed = ["me@us.test", "\"odd local\"@us.test"].map(str::to_string);
         for (header, allows) in [
             ("From: Me <me@us.test>", true),
             ("From: ME@US.test", true),
             ("Subject: a\r\nb\r\nFrom: me@us.test", true),
+            ("From: \"me\"@us.test", true),
+            ("From: me(a comment)@us.test", true),
+            ("From: \"odd local\"@us.test", true),
+            ("From: Me <\"odd local\"@us.test>", true),
+            ("From: \"other local\"@us.test", false),
+            ("From: \"x\"@other.test", false),
             ("From: =?utf-8?q?x=40other.test=2C?= <me@us.test>", true),
             (
                 "Fr om: me@us.test\r\nnot a field\r\nFrom: x@other.test",

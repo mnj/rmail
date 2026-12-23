@@ -778,7 +778,7 @@ policy applies to mail from other servers on port 25, not to signed-in users or 
 - a message has one `From` header; more are refused with `554 5.6.0` (also from signed-in clients;
   over LMTP the message goes to Junk). Every author that a mail app may show is checked, also when
   the header is malformed. If they are in several domains, each domain is evaluated and the
-  strictest result counts.
+  strictest result counts. A `From` with an address that cannot be read goes to Junk.
 
 A header of more than 500 KiB or 5,000 fields is refused with `552 5.3.4`, as Gmail does: filters
 could not read it in full. Over LMTP such a message goes to Junk.
