@@ -16,7 +16,7 @@ use std::rc::Rc;
 const D: &str = "example.test";
 const L: &str = "user";
 
-fn account() -> tempfile::TempDir {
+pub(crate) fn account() -> tempfile::TempDir {
     let td = tempfile::tempdir().unwrap();
     init_account(td.path(), D, L).unwrap();
     td
@@ -26,7 +26,7 @@ fn dir(root: &Path, folder: &str) -> PathBuf {
     mailbox_dir(root, D, L, folder).unwrap()
 }
 
-fn db(root: &Path) -> Connection {
+pub(crate) fn db(root: &Path) -> Connection {
     let conn = Connection::open(state_db_path(root, D, L)).unwrap();
     conn.busy_timeout(Duration::from_secs(20)).unwrap();
     conn
@@ -175,7 +175,7 @@ const OPERATIONS: &[Operation] = &[
     }),
 ];
 
-fn seeded() -> tempfile::TempDir {
+pub(crate) fn seeded() -> tempfile::TempDir {
     let td = account();
     for index in 1..=3 {
         append_message(
@@ -1274,7 +1274,7 @@ fn old_account() -> tempfile::TempDir {
 
 /// Tables, columns, indexes and triggers, however they came about and however
 /// their SQL is indented.
-fn schema(root: &Path) -> BTreeSet<String> {
+pub(crate) fn schema(root: &Path) -> BTreeSet<String> {
     db(root)
         .prepare(
             "SELECT m.type || ' ' || m.name || ' ' ||
@@ -1401,7 +1401,7 @@ fn an_account_upgraded_by_a_newer_version_is_left_alone() {
     assert!(!kept);
 }
 
-fn make_version_5(root: &Path) {
+pub(crate) fn make_version_5(root: &Path) {
     let conn = db(root);
     conn.execute_batch(
         "DROP TRIGGER totals_message_inserted;
@@ -1418,7 +1418,8 @@ fn make_version_5(root: &Path) {
          ALTER TABLE folders DROP COLUMN deleted_count;
          ALTER TABLE folders DROP COLUMN deleted_size;
          ALTER TABLE folders DROP COLUMN total_size;
-         UPDATE schema_version SET version = 5;",
+         UPDATE schema_version SET version = 5;
+         PRAGMA user_version = 0;",
     )
     .unwrap();
     // Exactly the schema that version had.
@@ -1450,15 +1451,15 @@ fn an_account_from_schema_version_5_is_upgraded() {
     crate::folder_view::tests::assert_totals(&conn);
 }
 
-/// The indexes are made one by one before the rest of that upgrade.
+/// The indexes are made one by one after the rest of that upgrade.
 #[test]
 fn an_upgrade_that_crashes_between_indexes_is_finished() {
     let td = seeded();
     make_version_5(td.path());
-    let before = schema(td.path());
     assert_killed(spawn("crash", td.path(), "open/schema:index/1"), "");
-    let between = schema(td.path());
-    assert!(before.is_subset(&between) && between.len() == before.len() + 2);
+    let missing = &schema(account().path()) - &schema(td.path());
+    assert_eq!(missing.len(), 3, "{missing:?}");
+    assert!(missing.iter().all(|line| line.starts_with("index ")));
     let children = (0..6)
         .map(|_| spawn("crash", td.path(), "open/never/0"))
         .collect::<Vec<_>>();

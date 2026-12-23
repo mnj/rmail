@@ -72,6 +72,7 @@ pub mod shell;
 pub mod sieve_duplicates;
 pub mod sqlite_pool;
 pub mod srs;
+mod state_indexes;
 pub mod static_files;
 pub mod terminal;
 #[cfg(any(test, feature = "test-support"))]

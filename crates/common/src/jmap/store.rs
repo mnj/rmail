@@ -22,6 +22,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 use crate::imap_state;
 use crate::jmap::{address, mime};
 use crate::maildir::{mailbox_dir, message_path};
+use crate::sqlite_pool::LargeCache;
 
 /// Destroyed objects are remembered this long; older states cannot be
 /// brought up to date and the client resynchronizes.
@@ -958,12 +959,11 @@ pub struct Scan<'a> {
 /// skipping those in other folders, which can stop early.
 const SMALL_FOLDER: i64 = 20;
 
-/// The page cache during a [`scan`], in KiB. It goes through the emails by date
-/// and looks each up in the index of messages, which has them in random order:
-/// with less cache than that index needs, nearly every lookup reads a page.
+/// The page cache during a [`scan`], in KiB. A scan goes through the emails by
+/// date and looks each up in the index of messages, which has them in random
+/// order: with less cache than that index needs, nearly every lookup reads a
+/// page.
 const SCAN_CACHE_KIB: i64 = 16_000;
-/// The page cache at any other time: SQLite's default.
-const CACHE_KIB: i64 = 2_000;
 
 /// Show `visit` the emails of a scan until it returns `false`, ordered by the
 /// time received and then by ascending id. Everything it is shown is from one
@@ -971,20 +971,9 @@ const CACHE_KIB: i64 = 2_000;
 pub fn scan(
     conn: &Connection,
     scan: &Scan<'_>,
-    visit: impl FnMut(Candidate) -> Result<bool>,
-) -> Result<()> {
-    // Pages are cached only as they are read, so a short scan pays nothing.
-    conn.pragma_update(None, "cache_size", -SCAN_CACHE_KIB)?;
-    let shown = scan_rows(conn, scan, visit);
-    conn.pragma_update(None, "cache_size", -CACHE_KIB)?;
-    shown
-}
-
-fn scan_rows(
-    conn: &Connection,
-    scan: &Scan<'_>,
     mut visit: impl FnMut(Candidate) -> Result<bool>,
 ) -> Result<()> {
+    let _cache = LargeCache::new(conn, SCAN_CACHE_KIB)?;
     let _snapshot = snapshot(conn)?;
     let folders = conn
         .prepare_cached("SELECT id, mailbox_id, message_count, unseen_count FROM folders")?

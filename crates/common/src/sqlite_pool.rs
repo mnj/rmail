@@ -33,6 +33,30 @@ static POOLS: Lazy<Cache<PathBuf, SqlitePool>> = Lazy::new(|| {
         .build()
 });
 
+/// A larger page cache for a connection while it goes through much of the
+/// database, and memory instead of files for what is sorted meanwhile.
+pub(crate) struct LargeCache<'a>(&'a rusqlite::Connection);
+
+impl<'a> LargeCache<'a> {
+    pub(crate) fn new(connection: &'a rusqlite::Connection, kib: i64) -> Result<Self> {
+        let cache = Self(connection);
+        // Pages are cached only as they are read: this alone costs nothing.
+        connection.execute_batch(&format!(
+            "PRAGMA cache_size = -{kib}; PRAGMA temp_store = MEMORY;"
+        ))?;
+        Ok(cache)
+    }
+}
+
+impl Drop for LargeCache<'_> {
+    fn drop(&mut self) {
+        // SQLite's defaults. These fail only for a connection that is of no use.
+        let _ = self
+            .0
+            .execute_batch("PRAGMA cache_size = -2000; PRAGMA temp_store = DEFAULT;");
+    }
+}
+
 /// Borrow a SQLite connection from the bounded pool associated with `path`.
 ///
 /// Pools are evicted after inactivity and every connection gets consistent

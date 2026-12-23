@@ -4,14 +4,15 @@ use crate::maildir::{
     STANDARD_FOLDERS, ensure_maildir, mailbox_dir, message_path, normalize_mailbox_name,
     with_message_file,
 };
-use crate::sqlite_pool::SqliteConnection;
+use crate::sqlite_pool::{LargeCache, SqliteConnection};
+use crate::state_indexes;
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const STATE_DB_FILENAME: &str = ".rmail-state.sqlite";
 
@@ -164,6 +165,12 @@ pub(crate) fn open_account(
     if !is_ready(&conn, &root) {
         prepare_account(&conn, maildir_root, domain, localpart)?;
     }
+    if !state_indexes::complete(&conn)? {
+        #[cfg(not(test))]
+        state_indexes::finish_later(maildir_root, domain, localpart);
+        #[cfg(test)]
+        state_indexes::tests::after_upgrade(&conn, maildir_root, domain, localpart)?;
+    }
     Ok(conn)
 }
 
@@ -198,36 +205,43 @@ fn prepare_account(
     domain: &str,
     localpart: &str,
 ) -> Result<()> {
-    build_indexes(conn)?;
-    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-    if schema_version(&tx)? < STATE_SCHEMA_VERSION {
-        ensure_schema(&tx)?;
-        hooks::at("schema:changed");
-        tx.execute(
-            "UPDATE schema_version SET version = ?1",
-            params![STATE_SCHEMA_VERSION],
-        )?;
+    let prepare = |tx: &Transaction<'_>| -> Result<()> {
+        if schema_version(tx)? < STATE_SCHEMA_VERSION {
+            ensure_schema(tx)?;
+            hooks::at("schema:changed");
+            tx.execute(
+                "UPDATE schema_version SET version = ?1",
+                params![STATE_SCHEMA_VERSION],
+            )?;
+        }
+        ensure_standard_folders(tx, maildir_root, domain, localpart)
+    };
+    if has_messages_table(conn)? && schema_version(conn)? < STATE_SCHEMA_VERSION {
+        // An upgrade goes through all messages. On a slow disk they are read
+        // before the lock is taken, and when it takes long all the same, it
+        // starts over instead of keeping deliveries waiting. In the end it has
+        // to be done: nothing works without it.
+        let _cache = LargeCache::new(conn, state_indexes::CACHE_KIB)?;
+        for seconds in [1, 2, 4] {
+            state_indexes::read_ahead(conn, "messages")?;
+            let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+            let limit = Duration::from_secs(seconds);
+            if state_indexes::within(conn, limit, || prepare(&tx))?.is_some() {
+                return Ok(tx.commit()?);
+            }
+            drop(tx);
+            std::thread::sleep(SLICE_GAP);
+        }
     }
-    ensure_standard_folders(&tx, maildir_root, domain, localpart)?;
-    tx.commit()?;
-    Ok(())
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    prepare(&tx)?;
+    Ok(tx.commit()?)
 }
 
-/// Make the indexes that version 6 added one by one, before the upgrade from
-/// version 5: they are most of its work, and on a slow disk a delivery would
-/// not wait for all of them. One left behind by a crash does no harm.
-fn build_indexes(conn: &Connection) -> Result<()> {
-    for index in crate::folder_view::indexes() {
-        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-        if schema_version(&tx)? != 5 {
-            return Ok(());
-        }
-        tx.execute(&index, [])?;
-        tx.commit()?;
-        hooks::at("schema:index");
-        std::thread::sleep(SLICE_GAP);
-    }
-    Ok(())
+fn has_messages_table(conn: &Connection) -> Result<bool> {
+    Ok(conn
+        .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'messages'")?
+        .exists([])?)
 }
 
 /// The recorded schema version; 0 for a new database.
@@ -246,6 +260,7 @@ fn schema_version(conn: &Connection) -> Result<i64> {
 }
 
 fn ensure_schema(conn: &Connection) -> Result<()> {
+    let is_new = !has_messages_table(conn)?;
     conn.execute_batch(
         "
         CREATE TABLE IF NOT EXISTS schema_version(version INTEGER NOT NULL);
@@ -372,18 +387,10 @@ fn ensure_schema(conn: &Connection) -> Result<()> {
     ensure_object_ids(conn)?;
     crate::folder_view::ensure_schema(conn)?;
     crate::jmap::store::ensure_schema(conn)?;
-    for index in crate::folder_view::indexes() {
-        conn.execute_batch(&index)?;
+    match is_new {
+        true => state_indexes::make_all(conn)?,
+        false => state_indexes::make_needed(conn)?,
     }
-    // One on both columns took the place of the first. The second is made after
-    // every other index on the folder: SQLite takes the newest of those it
-    // thinks equally good, and only this one answers "are there any recent
-    // messages" without reading the whole folder.
-    conn.execute_batch(
-        "DROP INDEX IF EXISTS idx_messages_email_id;
-         DROP INDEX IF EXISTS idx_messages_recent;
-         CREATE INDEX idx_messages_recent ON messages(folder_id, uid) WHERE recent != 0;",
-    )?;
     crate::urlauth::ensure_schema(conn)?;
     crate::dav::store::ensure_schema(conn)?;
     crate::compose_store::ensure_schema(conn)?;

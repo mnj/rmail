@@ -86,29 +86,6 @@ pub(crate) fn ensure_schema(conn: &Connection) -> Result<()> {
     repair_totals(conn, None)
 }
 
-/// The indexes lists are read from. They hold every column that decides about
-/// an order or a count, so that only the rows of the answer are looked up.
-pub(crate) fn indexes() -> [String; 5] {
-    [
-        // The pages of a folder.
-        "idx_messages_folder_date ON messages(folder_id, internaldate, uid)".to_string(),
-        // The mailboxes of an email.
-        "idx_messages_email ON messages(email_id, folder_id)".to_string(),
-        // The unread emails of a mailbox.
-        format!(
-            "idx_messages_unseen ON messages(folder_id, email_id) WHERE {}",
-            unseen("")
-        ),
-        // The emails of the account, and their threads, in JMAP's order.
-        "idx_jmap_emails_received ON jmap_emails(received_at DESC, email_id, thread_id)"
-            .to_string(),
-        // What JMAP may forget, which is looked for after every change.
-        "idx_jmap_changes_destroyed ON jmap_changes(changed_at, seq) WHERE destroyed = 1"
-            .to_string(),
-    ]
-    .map(|index| format!("CREATE INDEX IF NOT EXISTS {index}"))
-}
-
 /// Add up the totals of one folder, or of all, and correct those that differ.
 /// The caller holds a transaction, as for `imap_state::repair_usage`.
 pub(crate) fn repair_totals(conn: &Connection, folder: Option<i64>) -> Result<()> {

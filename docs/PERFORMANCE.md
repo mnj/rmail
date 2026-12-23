@@ -126,11 +126,23 @@ the end of the JMAP requests. Email/changes with nothing new (3.5 ms, most of it
 password), ActiveSync Sync and IMAP SELECT (0.12 s each) did not change: the last two still read
 the folder.
 
-The upgrade to this schema (version 6) runs when an account is first opened. For this mailbox it
-took 0.9 to 2 s in memory, and 3 to 25 s on a hard disk that others kept busy. Each index is made
-in its own transaction, so that others can write in between. They waited at most 0.33 s in memory
-and usually 1 to 6 s on that disk, once 14 s. A writer gives up after 5 s: a delivery is then
-refused for now, and the sending server tries again.
+The upgrade to this schema (version 6) starts when an account is first opened. The account can be used
+as soon as it has its totals. The indexes are made after that in the background, one at a time; until
+one is there, the lists it is for are read as slowly as before. The tables are read in small steps
+before each write lock is taken, and an index that would hold the lock for too long is given up and
+tried again later. For this mailbox, while another program wrote and read all the time:
+
+| | Usable after | All indexes after | Longest wait of the other |
+|---|---|---|---|
+| In memory | 0.2 to 0.3 s | 1.7 to 1.8 s | 0.13 s |
+| Hard disk, file not in memory | 1.1 to 1.7 s | 4.9 to 5.4 s | 0.5 to 1.1 s |
+| The same disk, overloaded by others | 4 to 35 s | 19 to 140 s | 7 to 74 s |
+
+On the overloaded disk every program waited. A second database next to this one, which nothing else
+used, was written to at the same time: in the three runs with it, its longest writes took 9, 37 and
+76 s, against waits of 8, 35 and 74 s here. The upgrade cannot do better than that, because a commit
+ends only when the disk has written it. A writer gives up after 5 s; a delivery is then refused for
+now, and the sending server tries again.
 
 ## Atomic queue publication
 
