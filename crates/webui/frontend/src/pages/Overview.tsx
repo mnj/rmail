@@ -3,6 +3,7 @@ import { HardDrive, ListChecks, LockKeyhole, Send, Users } from 'lucide-react';
 import { api, Certificates, Overview, SetupGuide, Stats } from '../api';
 import { Empty, ErrorBanner, formatBytes, invalidate, numberFmt, Panel, plural, useFeedback, useResource } from '../ui';
 import { CheckupPanel } from './Checkup';
+import { progress } from './SetupGuide';
 import type { Page } from '../main';
 
 type Tone = 'ok' | 'warn' | 'error';
@@ -29,16 +30,16 @@ function daysLeft(epochSeconds: number): number {
 /** The way into the setup guide while it is not finished or put away. */
 function SetupCard({ guide, navigate }: { guide: SetupGuide; navigate: (page: Page) => void }) {
   const { run } = useFeedback();
-  const done = guide.steps.filter((step) => step.state === 'done' || step.state === 'skipped').length;
+  const begun = guide.steps.some((step) => step.state === 'done' || step.state === 'skipped');
   const next = guide.steps.find((step) => step.step === guide.next);
   return (
     <article className="panel callout">
       <ListChecks size={24} aria-hidden="true" />
       <div>
         <h2>Set up your server</h2>
-        <p>{done} of {guide.steps.length} steps done.{next && <> Next: {next.title}.</>}</p>
+        <p>{progress(guide.steps)}.{next && <> Next: {next.title}.</>}</p>
         <div className="buttonRow setupCardActions">
-          <button className="button primary" onClick={() => navigate('setup')}>{done ? 'Go on' : 'Begin'}</button>
+          <button className="button primary" onClick={() => navigate('setup')}>{begun ? 'Go on' : 'Begin'}</button>
           <button className="button" onClick={() => run(async () => { await api('/api/setup-guide/put-away', 'POST', { away: true }); invalidate('setup-guide'); }, 'Put away. You find it under Set up.')}>Put away</button>
         </div>
       </div>

@@ -20,7 +20,11 @@ const looks: Record<GuideStepState, { icon: React.ElementType; label: string; to
   skipped: { icon: SkipForward, label: 'Skipped', tone: '' },
 };
 
-const settled = (step: GuideStep) => step.state === 'done' || step.state === 'skipped';
+/** Skipped steps are not passed off as done. */
+export function progress(steps: GuideStep[]): string {
+  const count = (state: GuideStepState) => steps.filter((step) => step.state === state).length;
+  return `${count('done')} of ${steps.length} steps done${count('skipped') ? `, ${count('skipped')} skipped` : ''}`;
+}
 
 function stepFromUrl(guide: SetupGuide): GuideStepId | null {
   const wanted = new URLSearchParams(window.location.search).get('step');
@@ -131,7 +135,7 @@ export function SetupGuidePage({ guide: resource, navigate }: { guide: Resource<
   if (!guide) return resource.error ? <ErrorBanner error={resource.error} /> : <Empty>Looking at the server…</Empty>;
   const at = Math.max(0, guide.steps.findIndex((step) => step.step === chosen));
   const step = guide.steps[at];
-  const done = guide.steps.filter(settled).length;
+  const done = guide.steps.filter((it) => it.state === 'done').length;
   const look = looks[step.state];
   const Icon = look.icon;
   const change = (action: 'dismiss' | 'restore', check: Check) => act('dismiss', { id: check.id, dismissed: action === 'dismiss' });
@@ -155,7 +159,7 @@ export function SetupGuidePage({ guide: resource, navigate }: { guide: Resource<
     <div className="setupPage">
       <div className="setupHead">
         <div>
-          <strong>{guide.finished ? (guide.besides.length ? 'All steps are done, but something else needs attention.' : 'Everything is set up.') : `${done} of ${guide.steps.length} steps done`}</strong>
+          <strong>{guide.finished ? (guide.besides.length ? `${progress(guide.steps)}, but something else needs attention.` : done === guide.steps.length ? 'Everything is set up.' : `Nothing is left to do: ${progress(guide.steps)}.`) : progress(guide.steps)}</strong>
           <div className="usageBar" role="progressbar" aria-label="Steps done" aria-valuemin={0} aria-valuemax={guide.steps.length} aria-valuenow={done}><i style={{ width: `${(done / guide.steps.length) * 100}%` }} /></div>
           <small>What is done comes from the server itself, so you can stop at any time and go on later, here or on the other pages.</small>
         </div>
