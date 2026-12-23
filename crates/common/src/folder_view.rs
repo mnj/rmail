@@ -10,6 +10,9 @@
 //! they change in the same transaction as the rows they count, whichever code
 //! (or older rMail version) changes those, exactly like the account's storage
 //! use (see `imap_state::ensure_usage_total`).
+//!
+//! Nothing here makes a folder. One that does not exist, perhaps because it was
+//! deleted or renamed a moment ago, is the error [`imap_state::FolderMissing`].
 
 use crate::imap_state::{
     FOLDER_COLUMNS, FOLDER_ORDER, Folder, FolderSummary, Message, add_column_if_missing,

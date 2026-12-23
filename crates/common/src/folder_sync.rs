@@ -47,7 +47,7 @@
 //! next look. A crash before the commit does the same: the file is on disk,
 //! the old generation is in the database.
 
-use crate::imap_state::{allocatable_uid, record_expunge, repair_usage};
+use crate::imap_state::{FolderMissing, allocatable_uid, record_expunge, repair_usage};
 use crate::maildir::{ensure_maildir, mailbox_dir};
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
@@ -220,7 +220,7 @@ pub(crate) fn reconcile_folder(
 }
 
 fn reconcile_in_slices(conn: &Connection, dir: &Path, name: &str, slice: Duration) -> Result<()> {
-    let row = folder_row(conn, name)?.context("missing folder")?;
+    let row = folder_row(conn, name)?.ok_or(FolderMissing)?;
     if need(&row, generations(dir)?, now_ms()) == Need::Nothing {
         return Ok(());
     }
@@ -250,7 +250,7 @@ fn reconcile_in_slices(conn: &Connection, dir: &Path, name: &str, slice: Duratio
 /// It reads every file's metadata as well, so that reading it again under the
 /// lock, to compare the sizes, does not wait for a slow disk.
 fn import_new_files(conn: &Connection, dir: &Path, name: &str, slice: Duration) -> Result<()> {
-    let row = folder_row(conn, name)?.context("missing folder")?;
+    let row = folder_row(conn, name)?.ok_or(FolderMissing)?;
     let known = conn
         .prepare("SELECT filename FROM messages WHERE folder_id = ?1")?
         .query_map(params![row.id], |row| row.get::<_, String>(0))?
@@ -381,7 +381,7 @@ impl Progress {
 /// about `slice`. Returns whether the index is complete; when it is, the
 /// directories' generation from before the listing is stored with it.
 fn scan_slice(tx: &Transaction<'_>, dir: &Path, name: &str, slice: Duration) -> Result<bool> {
-    let row = folder_row(tx, name)?.context("missing folder")?;
+    let row = folder_row(tx, name)?.ok_or(FolderMissing)?;
     ensure_maildir(dir)?;
     // The clock and the generation are read before the listing: see the
     // module documentation.
@@ -671,4 +671,4 @@ pub(crate) mod hooks {
 
 #[cfg(test)]
 #[path = "folder_sync_tests.rs"]
-mod tests;
+pub(crate) mod tests;

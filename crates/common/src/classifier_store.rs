@@ -1228,9 +1228,11 @@ pub fn set_keyword(
     keyword: &str,
     present: bool,
 ) -> Result<()> {
-    let (_, message) = folder_view::message_by_uid(mail_root, domain, localpart, mailbox, uid)?;
-    let Some(message) = message else {
-        return Ok(());
+    let message = match folder_view::message_by_uid(mail_root, domain, localpart, mailbox, uid) {
+        Ok((_, Some(message))) => message,
+        Ok((_, None)) => return Ok(()),
+        Err(error) if error.is::<imap_state::FolderMissing>() => return Ok(()),
+        Err(error) => return Err(error),
     };
     let has = message
         .flags

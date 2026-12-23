@@ -441,7 +441,11 @@ pub fn sync_account(maildir_root: &Path, domain: &str, localpart: &str) -> Resul
             .collect::<rusqlite::Result<Vec<_>>>()?
     };
     for name in names {
-        crate::folder_sync::reconcile_folder(&conn, maildir_root, domain, localpart, &name)?;
+        match crate::folder_sync::reconcile_folder(&conn, maildir_root, domain, localpart, &name) {
+            // Another session deleted or renamed it meanwhile.
+            Err(error) if error.is::<imap_state::FolderMissing>() => {}
+            result => result?,
+        }
     }
     index_new_emails(&conn, maildir_root, domain, localpart)?;
     Ok(())

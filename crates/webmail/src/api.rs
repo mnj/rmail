@@ -1239,8 +1239,9 @@ pub(crate) fn searchable(parsed: &rmail_common::mime::ParsedMessage, needle: &st
 /// Messages indexed per search before the rest are scanned.
 const INDEX_BUDGET: usize = 1000;
 
-/// The messages among `uids` that are still in the folder, which has not been
-/// replaced by another of its name since `info` was read.
+/// The messages among `uids` that are still in the folder: none when it was
+/// deleted or renamed since `info` was read, even if there is another of its
+/// name now.
 fn still_there(
     mail_root: &std::path::Path,
     domain: &str,
@@ -1248,12 +1249,12 @@ fn still_there(
     info: &imap_state::Folder,
     uids: &[u64],
 ) -> Result<Vec<imap_state::Message>> {
-    let (now, found) =
-        folder_view::messages_by_uid(mail_root, domain, localpart, &info.name, uids)?;
-    Ok(match now.uidvalidity == info.uidvalidity {
-        true => found,
-        false => Vec::new(),
-    })
+    match folder_view::messages_by_uid(mail_root, domain, localpart, &info.name, uids) {
+        Ok((now, found)) if now.uidvalidity == info.uidvalidity => Ok(found),
+        Ok(_) => Ok(Vec::new()),
+        Err(error) if error.is::<imap_state::FolderMissing>() => Ok(Vec::new()),
+        Err(error) => Err(error),
+    }
 }
 
 /// Full-text index answers for `needle` in this folder, or `None` to scan (the
@@ -2477,6 +2478,71 @@ pub(crate) mod tests {
         let received = call("GET", "/api/calendars", "", &friend).await;
         let received: serde_json::Value = serde_json::from_slice(&received.body).unwrap();
         assert_eq!(received["shared"], serde_json::json!([]));
+    }
+
+    /// A search goes back to its folder many times. One that is renamed or
+    /// deleted meanwhile is not made again, in nobody's account.
+    #[tokio::test]
+    async fn a_search_does_not_bring_back_a_folder_that_went_meanwhile() {
+        let td = tempfile::tempdir().unwrap();
+        let state = state(&td);
+        let friend = "friend@example.test";
+        db::add_mailbox(&state.db_path, friend, Some("plain:secret"), None, None).unwrap();
+        let root = &state.mail_root;
+        for (reader, folder) in [
+            ("user@example.test", "Work"),
+            (friend, "Other Users/user@example.test/Work"),
+        ] {
+            let cookie = format!("{SESSION_COOKIE}={}", sign_session(&state, reader));
+            let headers = HeaderMap::from_iter([(header::COOKIE, cookie.parse().unwrap())]);
+            let session = Session::signed_in(&state, &headers).await.unwrap();
+            for (rename, indexed) in [(true, true), (false, true), (true, false), (false, false)] {
+                imap_state::create_folder(root, "example.test", "user", "Work").unwrap();
+                for n in 0..3 {
+                    let raw = format!("Subject: report {n}\r\n\r\nthe report");
+                    let raw = raw.as_bytes();
+                    imap_state::append_message(root, "example.test", "user", "Work", raw, vec![])
+                        .unwrap();
+                }
+                let work = folder_view::folder(root, "example.test", "user", "Work").unwrap();
+                acl::set_rights(
+                    &state.db_path,
+                    "user@example.test",
+                    &work.mailbox_id,
+                    friend,
+                    Rights::READ,
+                )
+                .unwrap();
+                let location = locate(&state, &session, folder).unwrap();
+                let (domain, local) = (&location.domain, &location.localpart);
+                let (info, uids) =
+                    folder_view::newest_uids(root, domain, local, &location.folder).unwrap();
+                assert_eq!(uids.len(), 3);
+                // Too short for the index, a needle is looked for in the files.
+                let needle = if indexed { "report" } else { "re" };
+                let search = |uids| search_words(root, domain, local, &info, uids, needle).unwrap();
+                match rename {
+                    true => imap_state::rename_folder(root, "example.test", "user", "Work", "Old"),
+                    false => imap_state::delete_folder(root, "example.test", "user", "Work"),
+                }
+                .unwrap();
+                assert!(search(uids.clone()).is_empty());
+                assert!(
+                    still_there(root, domain, local, &info, &uids)
+                        .unwrap()
+                        .is_empty()
+                );
+                let folders = imap_state::list_folders(root, "example.test", "user").unwrap();
+                assert!(folders.iter().all(|folder| folder.name != "Work"));
+                let dir = maildir::mailbox_dir(root, "example.test", "user", "Work").unwrap();
+                assert!(!dir.exists());
+                if rename {
+                    let old = folder_view::newest_uids(root, "example.test", "user", "Old");
+                    assert_eq!(old.unwrap().1.len(), 3);
+                    imap_state::delete_folder(root, "example.test", "user", "Old").unwrap();
+                }
+            }
+        }
     }
 
     #[tokio::test]

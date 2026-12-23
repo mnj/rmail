@@ -621,3 +621,41 @@ fn the_work_does_not_grow_with_the_folder() {
         assert!(large <= small + 20, "{name}: {small} steps, then {large}");
     }
 }
+
+/// Only opening a folder in an IMAP session makes it.
+#[test]
+fn a_view_of_a_folder_that_is_gone_does_not_make_it() {
+    let td = tempfile::tempdir().unwrap();
+    imap_state::init_account(td.path(), D, L).unwrap();
+    let missing =
+        |error: anyhow::Error| assert!(error.is::<imap_state::FolderMissing>(), "{error:#}");
+    let gone = |name: &str| {
+        let folders = imap_state::list_folders(td.path(), D, L).unwrap();
+        assert!(folders.iter().all(|folder| folder.name != name));
+        let dir = crate::maildir::mailbox_dir(td.path(), D, L, name).unwrap();
+        assert!(!dir.exists());
+    };
+    missing(folder(td.path(), D, L, "Work").unwrap_err());
+    missing(newest_uids(td.path(), D, L, "Work").unwrap_err());
+    missing(newest_messages(td.path(), D, L, "Work", 0, 9).unwrap_err());
+    missing(message_by_uid(td.path(), D, L, "Work", 1).unwrap_err());
+    gone("Work");
+
+    // Also when it goes while it is being read.
+    for rename in [true, false] {
+        imap_state::create_folder(td.path(), D, L, "Work").unwrap();
+        let root = td.path().to_path_buf();
+        crate::folder_sync::hooks::set(move |at| {
+            if at == "folder:reconciled" {
+                match rename {
+                    true => imap_state::rename_folder(&root, D, L, "Work", "Renamed").unwrap(),
+                    false => imap_state::delete_folder(&root, D, L, "Work").unwrap(),
+                }
+            }
+        });
+        let result = messages_by_uid(td.path(), D, L, "Work", &[1]);
+        crate::folder_sync::hooks::clear();
+        missing(result.unwrap_err());
+        gone("Work");
+    }
+}

@@ -100,6 +100,18 @@ impl std::fmt::Display for FolderReplaced {
 
 impl std::error::Error for FolderReplaced {}
 
+/// The account has no folder of that name (any more).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FolderMissing;
+
+impl std::fmt::Display for FolderMissing {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("missing folder")
+    }
+}
+
+impl std::error::Error for FolderMissing {}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StorageQuotaExceeded {
     pub used: u64,
@@ -1147,6 +1159,10 @@ pub fn recent_count(
 /// Bring a folder up to date and read from it in one snapshot: a delivery
 /// between two reads would give a UIDNEXT or HIGHESTMODSEQ that does not cover
 /// the messages returned with it.
+///
+/// Fails with [`FolderMissing`] when there is no such folder. It is not made:
+/// a request that reads one several times would bring it back after another
+/// session renamed or deleted it.
 pub(crate) fn with_folder<T>(
     maildir_root: &Path,
     domain: &str,
@@ -1156,24 +1172,44 @@ pub(crate) fn with_folder<T>(
 ) -> Result<(Folder, T)> {
     let name = normalize_mailbox_name(mailbox)?;
     let conn = open_account(maildir_root, domain, localpart)?;
-    ensure_folder(&conn, maildir_root, domain, localpart, &name)?;
-    reconcile_folder(&conn, maildir_root, domain, localpart, &name)?;
+    read_folder(&conn, maildir_root, domain, localpart, &name, read)
+}
+
+fn read_folder<T>(
+    conn: &Connection,
+    maildir_root: &Path,
+    domain: &str,
+    localpart: &str,
+    name: &str,
+    read: impl FnOnce(&Connection, &Folder) -> Result<T>,
+) -> Result<(Folder, T)> {
+    reconcile_folder(conn, maildir_root, domain, localpart, name)?;
+    hooks::at("folder:reconciled");
     let tx = conn.unchecked_transaction()?;
-    let folder = get_folder(&tx, &name)?.context("missing folder after reconcile")?;
+    let folder = get_folder(&tx, name)?.ok_or(FolderMissing)?;
     let found = read(&tx, &folder)?;
     Ok((folder, found))
 }
 
-/// A folder and its messages, by ascending UID.
+/// A folder and its messages, by ascending UID. A folder that does not exist
+/// is made.
 pub fn load_folder(
     maildir_root: &Path,
     domain: &str,
     localpart: &str,
     mailbox: &str,
 ) -> Result<(Folder, Vec<Message>)> {
-    with_folder(maildir_root, domain, localpart, mailbox, |tx, folder| {
-        list_messages_for_folder(tx, maildir_root, domain, localpart, folder)
-    })
+    let name = normalize_mailbox_name(mailbox)?;
+    let conn = open_account(maildir_root, domain, localpart)?;
+    ensure_folder(&conn, maildir_root, domain, localpart, &name)?;
+    read_folder(
+        &conn,
+        maildir_root,
+        domain,
+        localpart,
+        &name,
+        |tx, folder| list_messages_for_folder(tx, maildir_root, domain, localpart, folder),
+    )
 }
 
 pub fn set_uid_flags(
