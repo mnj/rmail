@@ -2,7 +2,7 @@
 // the same ones Apple Reminders, Thunderbird and phones show.
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Flag, Plus, Repeat, Trash2 } from 'lucide-react';
-import { confirmed } from './ask';
+import { confirmed, useAskToClose } from './ask';
 import { Api } from './types';
 import { useOffline } from './connection';
 import { Modal } from './ui';
@@ -188,6 +188,9 @@ function TaskEditor({ task, list, onClose, onSave, onDelete }: { task: Task; lis
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const readOnly = !task.editable;
+  const typed = JSON.stringify([summary, notes, date, time, priority, completed]);
+  const [untouched] = useState(typed);
+  const close = useAskToClose(typed !== untouched, 'this task', onClose);
 
   async function submit(event: React.FormEvent) {
     event.preventDefault();
@@ -212,10 +215,10 @@ function TaskEditor({ task, list, onClose, onSave, onDelete }: { task: Task; lis
   }
 
   return (
-    <Modal title="Task" small onClose={onClose} onSubmit={submit} footer={<>
+    <Modal title="Task" small onClose={close} onSubmit={submit} footer={<>
       {!readOnly && <button type="button" className="secondary danger-quiet" onClick={onDelete}><Trash2 size={14} />Delete</button>}
       <span className="spacer" />
-      <button type="button" className="secondary" onClick={onClose}>Cancel</button>
+      <button type="button" className="secondary" onClick={close}>Cancel</button>
       {!readOnly && <button className="primary" disabled={busy || !summary.trim()}>{busy ? 'Saving…' : 'Save'}</button>}
     </>}>
       <fieldset className="rules" disabled={readOnly}>

@@ -4,7 +4,7 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, CalendarDays, ChevronLeft, ChevronRight, Clock, MapPin, Plus, RefreshCw, Repeat, Rss, Trash2, Users, X } from 'lucide-react';
-import { confirmed } from './ask';
+import { confirmed, useAskToClose } from './ask';
 import { useOffline } from './connection';
 import { nav } from './navigation';
 import { narrowScreen, useMedia } from './prefs';
@@ -130,6 +130,9 @@ function EventEditor({ api, draft, calendars, onClose, onSaved }: { api: Api; dr
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const writable = calendars.filter((c) => c.writable);
+  const typed = JSON.stringify([summary, allDay, startDate, startTime, endDate, endTime, repeat, location, guests, description, calendar]);
+  const [untouched] = useState(typed);
+  const close = useAskToClose(typed !== untouched, 'this event', onClose);
 
   async function save(event: React.FormEvent) {
     event.preventDefault();
@@ -154,7 +157,7 @@ function EventEditor({ api, draft, calendars, onClose, onSaved }: { api: Api; dr
   }
 
   return (
-    <Modal title={draft.name ? 'Edit event' : 'New event'} onClose={onClose} onSubmit={save} footer={<><button type="button" className="secondary" onClick={onClose}>Cancel</button><button className="primary" disabled={busy}>{busy ? 'Saving…' : 'Save'}</button></>}>
+    <Modal title={draft.name ? 'Edit event' : 'New event'} onClose={close} onSubmit={save} footer={<><button type="button" className="secondary" onClick={close}>Cancel</button><button className="primary" disabled={busy}>{busy ? 'Saving…' : 'Save'}</button></>}>
       <label className="field"><span>Title</span><input autoFocus value={summary} maxLength={500} placeholder="Meeting" onChange={(e) => setSummary(e.target.value)} /></label>
       <label className="check-row"><input type="checkbox" checked={allDay} onChange={(e) => setAllDay(e.target.checked)} /><span>All day</span></label>
       <div className="event-times">

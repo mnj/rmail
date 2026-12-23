@@ -11,6 +11,8 @@
   .icon.tiny { width: 44px; height: 44px; }
   .list-head { height: 48px; padding-left: 0; }
   .list-count { padding-right: 4px; }
+  /* Six buttons and a number: the word is for who hears it. */
+  @container (max-width: 430px) { .bulk .word { position: absolute; clip-path: inset(50%); } }
   .search-field { padding-right: 0; }
   .meaning, .search-field .icon { min-width: 44px; min-height: 44px; }
   .choice { padding: 0; }
@@ -23,7 +25,7 @@
   .row .tick, [data-density="compact"] .row .tick { height: 44px; }
   .row .tick input { opacity: 1; }
   /* The dot goes in front of the name: its place is taken. */
-  .row.unread::before, .row.unread:hover::before, .ticking .row.unread::before { left: 3px; top: 19px; width: 6px; height: 6px; opacity: 1 !important; }
+  .row.unread::before, [data-density] .row.unread::before, .row.unread:hover::before, .ticking .row.unread::before { left: 3px; top: 19px; width: 6px; height: 6px; opacity: 1 !important; }
   .row-main { padding-right: 0; }
   .row .star, [data-density="compact"] .row .star { grid-column: 3; place-self: start; width: 44px; height: 44px; margin: 0; opacity: 1; }
   .row .star:not(.starred) { color: var(--line-strong); }
@@ -46,7 +48,7 @@
   .check-row, .inline-check { min-height: 44px; }
 }
 @media (pointer: coarse) and (max-width: 480px) {
-  .compose > footer { gap: 0; }
+  .compose > footer { column-gap: 0; }
   /* Closing saves a draft too, and its place is needed. */
   .compose > footer > .secondary { display: none; }
 }

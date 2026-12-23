@@ -82,3 +82,16 @@ export function useUnsaved(dirty: boolean, what: string) {
     };
   }, [dirty, what]);
 }
+
+/**
+ * For a dialog with something to type in: `onClose` for its Close button,
+ * Escape, Back and a click outside, which while `dirty` asks first.
+ */
+export function useAskToClose(dirty: boolean, what: string, onClose: () => void): () => Promise<boolean> {
+  useUnsaved(dirty, what);
+  return async () => {
+    if (dirty && !(await confirmed({ title: 'Discard your changes?', note: `What you typed for ${what} is not saved.`, confirm: 'Discard', danger: true }))) return false;
+    onClose();
+    return true;
+  };
+}
