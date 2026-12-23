@@ -15,7 +15,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, NaiveTime, TimeZone};
+use chrono::{DateTime, Datelike, NaiveDate, NaiveTime};
 use chrono_tz::Tz;
 use rmail_common::dav::store::{Collection, Object, PutError};
 use rmail_common::dav::text::{self, Component, Property};
@@ -28,6 +28,10 @@ use super::wbxml::Element;
 use super::zone::{self, Rules};
 use crate::api::events::{self, EventFields};
 use crate::dav::schedule::{self, Notify};
+use crate::series::{
+    Real, Start, date_property, dates, end_series, follow_series, move_until, set_times, span,
+    start_of, starts_of, zone_of,
+};
 
 /// The most exceptions of one series, sent or taken (MS-ASCAL 2.2.2.21).
 const MAX_EXCEPTIONS: usize = 256;
@@ -70,72 +74,6 @@ enum End {
     Count(u32),
     /// The last day an occurrence may start on, in the event's zone.
     Until(NaiveDate),
-}
-
-/// When an event starts, on the clock of its zone.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Start {
-    at: i64,
-    local: NaiveDateTime,
-    tz: Tz,
-    all_day: bool,
-}
-
-impl Start {
-    fn new(at: i64, tz: Tz, all_day: bool) -> Option<Start> {
-        let tz = if all_day { Tz::UTC } else { tz };
-        let local = DateTime::from_timestamp(at, 0)?
-            .with_timezone(&tz)
-            .naive_local();
-        Some(Start {
-            at,
-            local,
-            tz,
-            all_day,
-        })
-    }
-
-    /// The event's start time on another day.
-    fn on(&self, date: NaiveDate) -> i64 {
-        instant(self.tz, date.and_time(self.local.time()))
-    }
-
-    /// The last day a series ending at `until` may start an occurrence on.
-    fn last_day(&self, until: i64) -> Option<NaiveDate> {
-        let local = DateTime::from_timestamp(until, 0)?
-            .with_timezone(&self.tz)
-            .naive_local();
-        if local.time() >= self.local.time() {
-            Some(local.date())
-        } else {
-            local.date().pred_opt()
-        }
-    }
-
-    /// The UNTIL of a series that ends on `date`, in the form of its start.
-    fn until(&self, date: NaiveDate) -> String {
-        if self.all_day {
-            date.format("%Y%m%d").to_string()
-        } else {
-            compact(self.on(date))
-        }
-    }
-
-    fn weekday(&self) -> u32 {
-        self.local.weekday().num_days_from_sunday()
-    }
-}
-
-/// Local time as an instant; one that the clocks skip counts from an hour
-/// on, as in `recur`.
-fn instant(tz: Tz, local: NaiveDateTime) -> i64 {
-    tz.from_local_datetime(&local)
-        .earliest()
-        .or_else(|| {
-            tz.from_local_datetime(&(local + chrono::Duration::hours(1)))
-                .earliest()
-        })
-        .map_or_else(|| local.and_utc().timestamp(), |time| time.timestamp())
 }
 
 const ALL_DAYS: u32 = 127;
@@ -583,62 +521,8 @@ fn last_occurrence(event: &Component, start: i64, count: u32) -> Option<i64> {
         .flatten()
 }
 
-/// The occurrences the series has by its rule and extra dates, deleted
-/// ones included.
-fn starts_of(master: &Component, from: i64, until: i64) -> Vec<i64> {
-    let mut series = master.clone();
-    series
-        .properties
-        .retain(|p| !matches!(p.name.as_str(), "EXDATE" | "RECURRENCE-ID"));
-    let mut alone = Component::new("VCALENDAR");
-    alone.components.push(series);
-    recur::occurrences(&alone, from, until)
-        .into_iter()
-        .map(|occurrence| occurrence.start)
-        .collect()
-}
-
 // ---------------------------------------------------------------------------
 // What else an event says
-
-/// Every date in a property that may list several (EXDATE).
-fn dates(property: &Property) -> Vec<(String, i64)> {
-    property
-        .value
-        .split(',')
-        .filter_map(|value| {
-            let one = Property {
-                value: value.trim().to_string(),
-                ..property.clone()
-            };
-            Some((one.value.clone(), recur::instant(&one)?))
-        })
-        .collect()
-}
-
-fn zone_of(event: &Component) -> Tz {
-    event
-        .property("DTSTART")
-        .and_then(|start| start.param("TZID"))
-        .and_then(|tzid| tzid.trim().trim_start_matches('/').parse().ok())
-        .unwrap_or(Tz::UTC)
-}
-
-fn start_of(event: &Component) -> Option<Start> {
-    let property = event.property("DTSTART")?;
-    Start::new(
-        recur::instant(property)?,
-        zone_of(event),
-        events::is_date(property),
-    )
-}
-
-fn span(event: &Component) -> Option<(i64, i64, bool)> {
-    let mut alone = Component::new("VCALENDAR");
-    alone.components.push(event.clone());
-    let fields = events::fields_of(&alone, None)?;
-    Some((fields.start, fields.end, fields.all_day))
-}
 
 /// The alarm a device is sent: which of the event's alarms, and how many
 /// minutes before the start it rings. ActiveSync has one, before the start;
@@ -1265,17 +1149,11 @@ fn edit(incoming: &Incoming, old: Option<&Component>, calendar: &mut Component) 
             }
         }
         Some(Some(repeat)) => master.set_property("RRULE", &repeat.rule(&start)),
-        Some(None) => {
-            master
-                .properties
-                .retain(|p| !matches!(p.name.as_str(), "RRULE" | "RDATE" | "EXDATE" | "EXRULE"));
-        }
+        Some(None) => {}
     }
     edit_own(incoming, master);
     if incoming.repeat == Some(None) {
-        calendar
-            .components
-            .retain(|c| c.property("RECURRENCE-ID").is_none());
+        end_series(calendar);
         return;
     }
     let master = master.clone();
@@ -1291,7 +1169,10 @@ fn edit(incoming: &Incoming, old: Option<&Component>, calendar: &mut Component) 
         ),
         None => BTreeMap::new(),
     };
-    let real = Real::new(&master, incoming.occurrences.iter().map(|one| one.at));
+    let real = Real::new(
+        events::master(calendar).unwrap_or(&master),
+        incoming.occurrences.iter().map(|one| one.at),
+    );
     let organizer = master
         .property("ORGANIZER")
         .and_then(|organizer| itip::address(&organizer.value))
@@ -1314,169 +1195,6 @@ fn edit(incoming: &Incoming, old: Option<&Component>, calendar: &mut Component) 
             });
         edit_occurrence(calendar, one, &start, &real, same_guests);
     }
-}
-
-/// Keep a repeat ending on the same day when the event moves: UNTIL is a
-/// time, before which a later start would lose the last occurrence.
-fn move_until(master: &mut Component, was: &Start, start: &Start) {
-    let Some(rule) = master.property("RRULE").map(|rule| rule.value.clone()) else {
-        return;
-    };
-    let moved = rule
-        .split(';')
-        .map(|part| {
-            let until = part
-                .split_once('=')
-                .filter(|(key, _)| key.trim().eq_ignore_ascii_case("UNTIL"))
-                .map(|(_, value)| value.trim());
-            let last = until.and_then(|until| {
-                if until.len() == 8 {
-                    return NaiveDate::parse_from_str(until, "%Y%m%d").ok();
-                }
-                let mut property = Property::new("UNTIL", until);
-                property.set_param("TZID", Some(was.tz.name()));
-                was.last_day(recur::instant(&property)?)
-            });
-            match last {
-                Some(last) => format!("UNTIL={}", start.until(last)),
-                None => part.to_string(),
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(";");
-    master.set_property("RRULE", &moved);
-}
-
-/// Bring the exceptions of a series along with a change to the series:
-/// they move when only its time of day changed, those of occurrences it no
-/// longer has go, and texts and times they shared with the series follow
-/// it. Returns where each changed occurrence was, by where it is now.
-fn follow_series(
-    calendar: &mut Component,
-    (old, was): (&Component, &Start),
-    (new, start): (&Component, &Start),
-    new_rule: bool,
-) -> BTreeMap<i64, i64> {
-    let length = |series: &Component| span(series).map_or(0, |(from, to, _)| to - from);
-    let (old_length, new_length) = (length(old), length(new));
-    let mut placed = BTreeMap::new();
-    let texts: Vec<(&str, String, Option<Property>)> = ["SUMMARY", "LOCATION", "DESCRIPTION"]
-        .into_iter()
-        .map(|name| {
-            (
-                name,
-                events::text_of(old, name),
-                new.property(name).cloned(),
-            )
-        })
-        .filter(|(name, before, _)| *before != events::text_of(new, name))
-        .collect();
-    let moved = was != start || old_length != new_length;
-    let same_day = was.local.date() == start.local.date() && !was.all_day && !start.all_day;
-    // An occurrence's day is kept, and its time follows the series.
-    let place = |at: i64| -> i64 {
-        if !same_day {
-            return at;
-        }
-        DateTime::from_timestamp(at, 0)
-            .map(|time| time.with_timezone(&was.tz).naive_local())
-            .filter(|local| local.time() == was.local.time())
-            .map_or(at, |local| start.on(local.date()))
-    };
-    let gone: BTreeSet<i64> = new
-        .properties_named("EXDATE")
-        .flat_map(dates)
-        .map(|(_, at)| place(at))
-        .collect();
-    let changed: Vec<i64> = calendar
-        .components
-        .iter()
-        .filter_map(|c| c.property("RECURRENCE-ID").and_then(recur::instant))
-        .map(place)
-        .collect();
-    if moved || new_rule {
-        let real = Real::new(new, gone.iter().chain(&changed).copied());
-        if let Some(master) = events::master_mut(calendar) {
-            master.properties.retain(|p| p.name != "EXDATE");
-            for at in gone.iter().filter(|at| real.has(**at)) {
-                master.properties.push(date_property("EXDATE", *at, start));
-            }
-        }
-        calendar.components.retain_mut(|component| {
-            let Some(before) = component.property("RECURRENCE-ID").and_then(recur::instant) else {
-                return true;
-            };
-            let at = place(before);
-            if !real.has(at) {
-                return false;
-            }
-            let kept = component.clone();
-            placed.insert(at, before);
-            // One that was only renamed, say, is still when the series is.
-            if span(component) == Some((before, before + old_length, was.all_day)) {
-                set_times(component, at, at + new_length, start.all_day, start.tz);
-            }
-            component.properties.retain(|p| p.name != "RECURRENCE-ID");
-            component
-                .properties
-                .push(date_property("RECURRENCE-ID", at, start));
-            if *component != kept {
-                events::stamp(component, new);
-            }
-            true
-        });
-    }
-    for component in &mut calendar.components {
-        if component.property("RECURRENCE-ID").is_none() {
-            continue;
-        }
-        let kept = component.clone();
-        for (name, before, now) in &texts {
-            if events::text_of(component, name) == *before {
-                component.properties.retain(|p| p.name != *name);
-                component.properties.extend(now.clone());
-            }
-        }
-        if *component != kept {
-            events::stamp(component, new);
-        }
-    }
-    placed
-}
-
-/// Which starts are occurrences of a series.
-struct Real {
-    starts: BTreeSet<i64>,
-    /// Past this one they were not all worked out.
-    known_until: Option<i64>,
-}
-
-impl Real {
-    fn new(master: &Component, wanted: impl Iterator<Item = i64> + Clone) -> Real {
-        let (Some(first), Some(last)) = (wanted.clone().min(), wanted.max()) else {
-            return Real {
-                starts: BTreeSet::new(),
-                known_until: None,
-            };
-        };
-        let starts: BTreeSet<i64> = starts_of(master, first, last.saturating_add(1))
-            .into_iter()
-            .collect();
-        Real {
-            known_until: (starts.len() >= recur::MAX_OCCURRENCES as usize)
-                .then(|| starts.last().copied())
-                .flatten(),
-            starts,
-        }
-    }
-
-    fn has(&self, at: i64) -> bool {
-        self.starts.contains(&at) || self.known_until.is_some_and(|known| at > known)
-    }
-}
-
-fn date_property(name: &str, at: i64, start: &Start) -> Property {
-    events::time_property(name, at, start.all_day, start.tz.name())
 }
 
 fn occurrence_at(calendar: &Component, at: i64) -> Option<&Component> {
@@ -1556,7 +1274,9 @@ fn edit_occurrence(
         ("DESCRIPTION", &one.description),
     ] {
         if let Some(value) = value
-            && value.trim() != events::text_of(&event, name)
+            && !(value.trim() == events::text_of(&event, name)
+                || name != "DESCRIPTION"
+                    && events::same_line(value, &events::text_of(&event, name)))
         {
             events::set_text(&mut event, name, value);
         }
@@ -1588,17 +1308,6 @@ fn edit_occurrence(
     }
 }
 
-fn set_times(event: &mut Component, start: i64, end: i64, all_day: bool, tz: Tz) {
-    event
-        .properties
-        .retain(|p| !matches!(p.name.as_str(), "DTSTART" | "DTEND" | "DURATION"));
-    for (name, at) in [("DTSTART", start), ("DTEND", end)] {
-        event
-            .properties
-            .push(events::time_property(name, at, all_day, tz.name()));
-    }
-}
-
 /// Take one date out of the deleted ones.
 fn bring_back(master: &mut Component, at: i64) {
     for property in &mut master.properties {
@@ -1625,8 +1334,9 @@ fn differs(data: &Element, stored: &Element) -> bool {
     let all_day = text(stored, "Calendar:AllDayEvent");
     let time = |from: &Element, tag: &str| from.value(tag).and_then(|at| parse_time(&at));
     let same_time = |tag: &str| data.child(tag).is_none() || time(data, tag) == time(stored, tag);
-    if !same("Calendar:Subject")
-        || !same("Calendar:Location")
+    let same_line = |tag: &str| events::same_line(&text(data, tag), &text(stored, tag));
+    if !same_line("Calendar:Subject")
+        || !same_line("Calendar:Location")
         || !same("Calendar:Reminder")
         || (data.child("Calendar:AllDayEvent").is_some() && !same("Calendar:AllDayEvent"))
         || ["Calendar:Sensitivity", "Calendar:BusyStatus"]
@@ -1767,6 +1477,7 @@ pub(super) fn store_event(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::series::instant;
 
     const ME: &str = "user@example.test";
 
@@ -2203,6 +1914,17 @@ mod tests {
         // Sending the result back changes nothing.
         let again = stored(Some(&written), &sent(&written)).unwrap();
         assert_eq!(content(&again), content(&now));
+    }
+
+    #[test]
+    fn an_exception_far_off_is_passed_over() {
+        let text = event(&[TUESDAY, TUESDAY_END, "SUMMARY:Stand-up", "RRULE:FREQ=DAILY"]);
+        let ghost = exception(
+            "99990105T080000Z",
+            &[Element::text("Calendar:Subject", "Ghost")],
+        );
+        let now = stored(Some(&text), &with_exceptions(&sent(&text), vec![ghost])).unwrap();
+        assert_eq!(content(&now), content(&text::parse(&text).unwrap()));
     }
 
     #[test]

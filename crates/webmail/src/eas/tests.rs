@@ -2187,6 +2187,16 @@ async fn a_removed_accounts_devices_go_with_it() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn another_name_for_the_zone_is_no_news_to_guests() {
+    for name in [
+        "Romance Standard Time",
+        "/freeassociation.sourceforge.net/Europe/Paris",
+    ] {
+        name_the_zone(name).await;
+    }
+}
+
+/// A phone sets a reminder for a meeting whose zone is called `name`.
+async fn name_the_zone(name: &str) {
     use rmail_common::dav::store;
     let td = tempfile::tempdir().unwrap();
     let (state, mut received) = sending_phone(&td, |_| ()).await;
@@ -2196,14 +2206,15 @@ async fn another_name_for_the_zone_is_no_news_to_guests() {
         &conn,
         &default,
         "team.ics",
-        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VTIMEZONE\r\nTZID:Romance Standard Time\r\n\
+        &"BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VTIMEZONE\r\nTZID:Romance Standard Time\r\n\
          BEGIN:STANDARD\r\nDTSTART:16010101T030000\r\nTZOFFSETFROM:+0200\r\nTZOFFSETTO:+0100\r\nRRULE:FREQ=YEARLY;BYDAY=-1SU;BYMONTH=10\r\nEND:STANDARD\r\n\
          BEGIN:DAYLIGHT\r\nDTSTART:16010101T020000\r\nTZOFFSETFROM:+0100\r\nTZOFFSETTO:+0200\r\nRRULE:FREQ=YEARLY;BYDAY=-1SU;BYMONTH=3\r\nEND:DAYLIGHT\r\n\
          END:VTIMEZONE\r\nBEGIN:VEVENT\r\nUID:team\r\nSEQUENCE:4\r\n\
          DTSTART;TZID=Romance Standard Time:20260113T090000\r\nDTEND;TZID=Romance Standard Time:20260113T100000\r\n\
          RRULE:FREQ=WEEKLY\r\nEXDATE;TZID=Romance Standard Time:20260120T090000\r\nSUMMARY:Team\r\n\
          ORGANIZER:mailto:user@example.test\r\nATTENDEE;PARTSTAT=ACCEPTED:mailto:user@example.test\r\n\
-         ATTENDEE;PARTSTAT=ACCEPTED:mailto:bob@remote.test\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+         ATTENDEE;PARTSTAT=ACCEPTED:mailto:bob@remote.test\r\nLOCATION:Rue 1\\nParis\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+            .replace("Romance Standard Time", name),
         &|_| true,
     )
     .unwrap()
@@ -2230,11 +2241,32 @@ async fn another_name_for_the_zone_is_no_news_to_guests() {
             .unwrap()
             .data
     };
-    data.push(Element::text("Calendar:Reminder", "30"));
+    // A phone's reminder, busy state and privacy, with the place on the one
+    // line that phones have.
+    data.children.retain(|c| {
+        ![
+            "Calendar:Location",
+            "Calendar:BusyStatus",
+            "Calendar:Sensitivity",
+        ]
+        .iter()
+        .any(|tag| c.is(tag))
+    });
+    for (tag, value) in [
+        ("Calendar:Location", "Rue 1 Paris"),
+        ("Calendar:Reminder", "30"),
+        ("Calendar:BusyStatus", "0"),
+        ("Calendar:Sensitivity", "2"),
+    ] {
+        data.push(Element::text(tag, value));
+    }
     let (_, key) = exchange(&state, &calendar, &key, change(&data)).await;
     let now = get();
     assert!(
         now.contains("TRIGGER:-PT30M")
+            && now.contains("LOCATION:Rue 1\\nParis\r\n")
+            && now.contains("TRANSP:TRANSPARENT\r\nX-MICROSOFT-CDO-BUSYSTATUS:FREE\r\n")
+            && now.contains("CLASS:PRIVATE\r\n")
             && now.contains("DTSTART;TZID=Europe/")
             && now.contains("SEQUENCE:4\r\n"),
         "{now}"

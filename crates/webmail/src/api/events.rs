@@ -140,6 +140,17 @@ pub(crate) fn text_of(component: &Component, name: &str) -> String {
         .unwrap_or_default()
 }
 
+/// Whether `value` is what an editor makes of the title or place `text`. Some
+/// clients write several lines there, such as an address; editors of one
+/// line join them, with a space or with nothing.
+pub(crate) fn same_line(value: &str, text: &str) -> bool {
+    let words = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    value.trim() == text.trim()
+        || text.contains(['\r', '\n'])
+            && (words(value) == words(text)
+                || words(value) == words(&text.replace(['\r', '\n'], "")))
+}
+
 pub(crate) fn is_date(property: &Property) -> bool {
     property
         .param("VALUE")
@@ -455,7 +466,12 @@ pub(crate) fn calendar_with(
     ] {
         // One that stays keeps its line (and language), or it would look
         // like a change to the guests.
-        if value.trim() != text_of(event, name).trim() {
+        let known = text_of(event, name);
+        let same = match name {
+            "DESCRIPTION" => value.trim() == known,
+            _ => same_line(value, &known),
+        };
+        if !same {
             set_text(event, name, value);
         }
     }
@@ -512,9 +528,6 @@ pub(crate) fn check(fields: &EventFields) -> Result<(), &'static str> {
         || fields.timezone.len() > 64
     {
         return Err("A field is too long.");
-    }
-    if fields.summary.contains(['\r', '\n']) || fields.location.contains(['\r', '\n']) {
-        return Err("The title and place are one line each.");
     }
     if fields.end < fields.start
         || fields
@@ -833,7 +846,11 @@ pub(crate) fn save(
     name: Option<&str>,
     change: Change,
 ) -> anyhow::Result<Saved> {
-    save_with(state, session, calendar, name, change, &|_, _| {})
+    save_with(state, session, calendar, name, change, &|old, calendar| {
+        if let Some(old) = old {
+            crate::series::follow(old, calendar);
+        }
+    })
 }
 
 /// `save`, and `edit` what the fields do not cover in the same write: it
@@ -907,6 +924,16 @@ pub(crate) fn save_with(
         }) {
             return Err(PutError::InvalidData("attendee".into()));
         }
+        // Several lines stay where another client wrote them.
+        let known = |name| {
+            let event = existing.as_ref().and_then(master);
+            event.map_or_else(String::new, |event| text_of(event, name))
+        };
+        for (name, value) in [("SUMMARY", &fields.summary), ("LOCATION", &fields.location)] {
+            if value.trim().contains(['\r', '\n']) && !same_line(value, &known(name)) {
+                return Err(PutError::InvalidData("lines".into()));
+            }
+        }
         let mut calendar = calendar_with(
             existing.as_ref(),
             &fields,
@@ -938,6 +965,10 @@ pub(crate) fn save_with(
         Err(PutError::InvalidData(reason)) if reason == "attendee" => Err((
             StatusCode::FORBIDDEN,
             "You are invited to this event; answer it instead of editing it.",
+        )),
+        Err(PutError::InvalidData(reason)) if reason == "lines" => Err((
+            StatusCode::BAD_REQUEST,
+            "The title and place are one line each.",
         )),
         // A UID in use elsewhere in the calendar, or not an event it takes.
         Err(
@@ -1381,6 +1412,92 @@ mod tests {
         assert_eq!(status, 400, "range too long");
         let (status, _) = call(ME, "GET", range(i64::MIN, i64::MAX), Value::Null).await;
         assert_eq!(status, 400, "no overflow");
+    }
+
+    #[tokio::test]
+    async fn a_series_another_client_wrote_is_edited_whole() {
+        const OTHER: &str = "other@example.test";
+        let td = tempfile::tempdir().unwrap();
+        let state = state(&td);
+        db::add_mailbox(&state.db_path, OTHER, Some("plain:x"), None, None).unwrap();
+        let conn =
+            rmail_common::jmap::store::open(&state.mail_root, "example.test", "user").unwrap();
+        let calendar = store::default_calendar(&conn).unwrap();
+        // Four Tuesdays: one deleted, one the guest declined.
+        let people = |answer: &str| {
+            format!(
+                "ORGANIZER:mailto:{ME}\r\nATTENDEE;PARTSTAT=ACCEPTED:mailto:{ME}\r\n\
+                 ATTENDEE;PARTSTAT={answer}:mailto:{OTHER}\r\nLOCATION:Main Street 1\\nCopenhagen\r\n"
+            )
+        };
+        let data = format!(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:e\r\nDTSTART;Z:20261020T090000\r\n\
+             DTEND;Z:20261020T100000\r\nRRULE:FREQ=WEEKLY;COUNT=4\r\nEXDATE;Z:20261027T090000\r\nSUMMARY:Plan\r\n{}END:VEVENT\r\n\
+             BEGIN:VEVENT\r\nUID:e\r\nRECURRENCE-ID;Z:20261103T090000\r\nDTSTART;Z:20261103T090000\r\n\
+             DTEND;Z:20261103T100000\r\nSUMMARY:Plan\r\n{}END:VEVENT\r\nEND:VCALENDAR\r\n",
+            people("ACCEPTED"),
+            people("DECLINED"),
+        )
+        .replace(";Z:", ";TZID=Europe/Copenhagen:");
+        store::put(&conn, &calendar, "e.ics", &data, &|_| true)
+            .unwrap()
+            .unwrap();
+        let get = || store::object(&conn, &calendar, "e.ics").unwrap().unwrap();
+        let save = async |change: &dyn Fn(&mut EventFields)| {
+            let object = get();
+            let mut fields = fields_of(&text::parse(&object.data).unwrap(), Some(ME)).unwrap();
+            // What an input field of one line makes of the address.
+            fields.location = "Main Street 1Copenhagen".into();
+            change(&mut fields);
+            let mut body = serde_json::to_value(fields).unwrap();
+            body["etag"] = json!(object.etag);
+            let cookie = Some(format!("{SESSION_COOKIE}={}", sign_session(&state, ME)));
+            let path = "/api/events/own:default/e.ics";
+            route(
+                req("PUT", path, body.to_string().as_bytes(), cookie),
+                &state,
+            )
+            .await
+            .status
+        };
+        let theirs = || {
+            let conn =
+                rmail_common::jmap::store::open(&state.mail_root, "example.test", "other").unwrap();
+            let calendar = store::default_calendar(&conn).unwrap();
+            store::objects(&conn, &calendar).unwrap()
+        };
+        let times = |data: &str| {
+            recur::occurrences(
+                &text::parse(data).unwrap(),
+                NINE - 86_400,
+                NINE + 60 * 86_400,
+            )
+            .into_iter()
+            .map(|occurrence| occurrence.start)
+            .collect::<Vec<_>>()
+        };
+        // Nothing changed, so nothing is said.
+        assert_eq!(save(&|_| ()).await, 204);
+        assert!(theirs().is_empty());
+        assert!(get().data.contains("LOCATION:Main Street 1\\nCopenhagen"));
+        // An hour later. Winter time begins after the first.
+        let week = 7 * 86_400;
+        let later = NINE + 3_600;
+        let expected = [later, later + 2 * week + 3_600, later + 3 * week + 3_600];
+        let move_it = |fields: &mut EventFields| {
+            fields.start += 3_600;
+            fields.end += 3_600;
+        };
+        assert_eq!(save(&move_it).await, 204);
+        let mine = get().data;
+        assert_eq!(times(&mine), expected, "{mine}");
+        assert!(mine.contains("PARTSTAT=DECLINED") && mine.contains("Main Street 1\\nCopenhagen"));
+        let sent = theirs();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(times(&sent[0].data), expected, "{}", sent[0].data);
+        // New text is one line.
+        let lines = |fields: &mut EventFields| fields.location = "Elsewhere\nOdense".into();
+        assert_eq!(save(&lines).await, 400);
     }
 
     #[tokio::test]

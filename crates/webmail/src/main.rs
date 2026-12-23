@@ -26,6 +26,7 @@ mod jmap;
 mod message_body;
 mod notes;
 mod outgoing;
+mod series;
 mod webdav;
 use rmail_common::local_submit as submit;
 
