@@ -374,7 +374,7 @@ const folder = (page, name) => page.click(`.folders a:has-text("${name}")`);
   const page = await ctx.newPage();
   await signIn(page);
   await newMessage(page);
-  await page.fill('.compose input[aria-label=To]', 'alice@example.com');
+  await page.fill('.compose [aria-label=To]', 'alice@example.com');
   await page.fill('.compose label:has-text("Subject") input', 'Site photos');
   await page.click('.compose .editor-root');
   await page.keyboard.type('Here are the photos from the data-centre visit.');
@@ -442,7 +442,7 @@ const folder = (page, name) => page.click(`.folders a:has-text("${name}")`);
 // messages are left for crypto_check.py to check with GnuPG and OpenSSL.
 async function sendProtected(page, to, subject, text, security, technology, passphrase) {
   await newMessage(page);
-  await page.fill('.compose input[aria-label=To]', to);
+  await page.fill('.compose [aria-label=To]', to);
   await page.fill('.compose label:has-text("Subject") input', subject);
   await page.click('.compose .editor-root');
   await page.keyboard.type(text);
@@ -574,7 +574,7 @@ async function compose(page, name) {
   await page.keyboard.type('Migration is on track for the cut-over weekend');
   await page.keyboard.press('Enter');
   await page.keyboard.type('ACME renewals now run automatically');
-  await page.click('.compose input[aria-label=To]');
+  await page.click('.compose [aria-label=To]');
   await page.keyboard.type('pri');
   await page.waitForSelector('.suggestions li');
   await page.waitForTimeout(300);
@@ -585,7 +585,7 @@ async function compose(page, name) {
 // then a rewrite of the selection.
 async function ghostText(page, name) {
   await newMessage(page);
-  await page.fill('.compose input[aria-label=To]', 'Priya Raman <priya@northwind.test>');
+  await page.fill('.compose [aria-label=To]', 'Priya Raman <priya@northwind.test>');
   await page.fill('.compose label:has-text("Subject") input', 'Re: Q4 infrastructure review — agenda');
   await page.click('.compose .editor-root');
   await page.keyboard.type('Hi Priya,');

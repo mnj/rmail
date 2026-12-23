@@ -1830,9 +1830,12 @@ under **Encryption** in webmail. Nothing needs enabling.
   cannot be recovered.
 - OpenPGP keys are made in webmail (Curve25519) or imported; S/MIME certificates are imported as
   `.p12`/`.pfx` (RSA). Other people's public keys and certificates are kept on the server for every
-  device; a certificate from S/MIME-signed mail can be kept for encrypting to its sender with one
-  click on the message (never on its own, and a certificate that differs from the stored one is
-  pointed out). Signing with S/MIME uses the certificate for the From address.
+  device; a certificate from S/MIME-signed mail can be kept for its sender from the message, never on
+  its own. When another key or certificate is kept for that address already, or an updated key now
+  gives another address, webmail asks first and shows the addresses, the issuer, the dates and the
+  fingerprints of both: compare them with the owner in another way than by mail. Mail is encrypted
+  with the newest key of a recipient that is valid and can encrypt; where there is none, the message
+  says whose. Signing with S/MIME uses the certificate for the From address.
 - Signatures are checked when a signed message is opened; encrypted mail is decrypted on request,
   after the passphrase (keys stay unlocked until the tab is closed). Mail encrypted to someone is
   also encrypted to the sender, so the Sent copy can be read. Drafts are saved unencrypted, and
@@ -1845,8 +1848,11 @@ under **Encryption** in webmail. Nothing needs enabling.
   not the one the key is kept for, the note names the owner of the key, and it is a warning when
   another key is kept for that address. All addresses of a key are listed when it is added and in
   the settings; user IDs that the key has revoked are ignored.
+- S/MIME signatures are read beside the message (`multipart/signed`) and around it
+  (`application/pkcs7-mime` with signed-data, as Outlook can send), made with RSA (PKCS #1 v1.5) or
+  ECDSA (P-256, P-384, P-521). One made in another way, such as RSA-PSS, is said not to be checkable.
 - Limits: S/MIME certificates are not checked against trusted certificate authorities (the reader
-  names the issuer); S/MIME uses RSA keys and AES-CBC content encryption (no `authEnveloped-data`);
+  names the issuer); S/MIME signs and encrypts with RSA keys and AES-CBC content encryption (no `authEnveloped-data`);
   encrypted mail cannot be searched on the server; keys are not looked up automatically (no WKD or
   Autocrypt yet).
 
