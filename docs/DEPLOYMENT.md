@@ -377,10 +377,12 @@ What the check cannot do from inside the server:
   `nc -vz mail.example.com 25`, or send yourself a message from another provider.
 - **Whether port 25 works outwards, and blocklists.** Only others can tell. `rmail_ctl doctor` does
   not ask them; it uses the result of the [deliverability checks](#deliverability-checks) that the
-  console makes every half hour, if that is less than a day old.
+  console makes every half hour once there is a domain. A result older than a day no longer counts
+  as checked, but is shown with its age.
 
 The console remembers DNS answers for half an hour and shows when it looked. **Check again** looks
-everything up anew, at most every 15 seconds.
+everything up anew, at most every 15 seconds. After a restart it still shows the last answers, with
+their age, until it asks again.
 
 ## The setup guide
 
@@ -398,25 +400,30 @@ everything up anew, at most every 15 seconds.
 7. **The DNS records**, each to copy or all as a zone file, and whether each can be seen yet.
 8. **Spam and abuse**: rspamd, ClamAV, a blocklist or greylisting, acting on DMARC, and limits for
    what an account sends.
-9. **Backups**, for which it shows the commands, as only root may turn on the timer.
-10. **A test message** out, and one back in, with links to what the Messages page knows of them.
+9. **Backups**, for which it shows the commands, as only root may turn on the timer. Done once the
+   nightly timer is on and a backup has worked, or you say that you back up the server in another way.
+10. **A test message** out, and one back in, with links to what the Messages page knows of them. It is
+    signed as all mail is. A server that only connects to port 25 shows that the port is open; the step
+    is done when a message has come in.
 
 A step is done when the [setup check](#security-and-setup-check) has nothing against it, whether it was
 done in the guide, on another page or with `rmail_ctl`. So it can be left at any time, and two
 administrators can work on it at once: a change based on settings that somebody else has changed since is
 refused, and the step shown as it is now. Any step can be skipped; it stays marked as skipped and
 can be taken up again. The last change of settings in a step can be undone for as long as nobody has
-changed the same settings again. The database keeps only what cannot be seen from the server: which steps were
+changed the same settings again, and only if what they need is still there: a scanner that answers, and
+addresses that nothing else uses now. The database keeps only what cannot be seen from the server: which steps were
 skipped, that the guide was put away, and what the settings were before a change (table `setup_guide`).
 
 The guide is offered on the overview until it is finished or put away, and stays under **Set up**. A
-server that already had mailboxes, aliases or DKIM keys when it was updated does not have it on the
-overview.
+server that already had mailboxes, aliases, DKIM keys or relay routes when it was updated does not
+have it on the overview.
 
 Opening the guide contacts nobody. Its buttons do, and say whom: the DNS server of the machine, the mail
 servers of gmail.com and outlook.com on port 25 and the blocklists (as in [Deliverability
 checks](#deliverability-checks)), the certificate authority, or the mail server the test message goes
 to. The console itself makes the deliverability checks every half hour once the server has a domain.
+Until then it asks no other servers unless a button that says so is pressed.
 
 ## Logs
 
