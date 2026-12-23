@@ -16,6 +16,8 @@ struct Server {
     mail_root: std::path::PathBuf,
     db: std::path::PathBuf,
     sessions: usize,
+    /// Header fields of the messages `converse` sends.
+    fields: &'static str,
     /// Set to stop the server.
     shutdown: tokio::sync::watch::Sender<bool>,
 }
@@ -33,6 +35,7 @@ impl Server {
             mail_root,
             db,
             sessions: 1000,
+            fields: "Message-ID: <1@remote.test>\r\nDate: Mon, 1 Jun 2026 10:00:00 +0000\r\n",
             shutdown: tokio::sync::watch::channel(false).0,
         }
     }
@@ -58,7 +61,8 @@ impl Server {
         };
         let rcpts: String = to.iter().map(|to| format!("RCPT TO:<{to}>\r\n")).collect();
         let input = format!(
-            "{hello} localhost\r\nMAIL FROM:<{from}>\r\n{rcpts}DATA\r\nMessage-ID: <1@remote.test>\r\nSubject: x\r\n\r\nb\r\n.\r\n"
+            "{hello} localhost\r\nMAIL FROM:<{from}>\r\n{rcpts}DATA\r\n{}Subject: x\r\n\r\nb\r\n.\r\n",
+            self.fields
         );
         let security = SecurityConfig {
             smtp_max_concurrent_sessions: self.sessions,
@@ -272,6 +276,52 @@ async fn mail_without_a_sender_is_not_lost_for_some() {
     drop(finished(waiting).await);
     let replies = finished(send("")).await;
     assert!(replies[0].starts_with("250 "), "{replies:?}");
+    assert_eq!((server.stored(first), server.stored(second)), (2, 1));
+    // Accepted for both: if it comes once more, it was sent once more.
+    let replies = finished(send("")).await;
+    assert!(replies[0].starts_with("250 "), "{replies:?}");
+    assert_eq!((server.stored(first), server.stored(second)), (3, 2));
+}
+
+/// A notice without a Message-ID or a date may be the same every time. When
+/// it cannot be told from a new one, everyone gets it.
+#[tokio::test]
+async fn mail_that_may_be_new_goes_to_everyone() {
+    let (first, second) = ("new-one@example.test", "new-two@example.test");
+    let mut server = Server::new(&[first, second]);
+    server.sessions = 4;
+    server.fields = "Message-ID: <1@remote.test>\r\n";
+    let turn = ACCOUNT_STORES.take(second, PATIENCE, 0).await.unwrap();
+    let waiting = tokio::spawn(ACCOUNT_STORES.take(second, PATIENCE, 1));
+    queued(second, 2).await;
+    let send = || server.converse(SmtpService::Mta, "", &[first, second], 1);
+    assert!(finished(send()).await[0].starts_with("451 4.3.0"));
+    assert_eq!((server.stored(first), server.stored(second)), (1, 0));
+    drop(turn);
+    drop(finished(waiting).await);
+    assert!(finished(send()).await[0].starts_with("250 "));
+    assert_eq!((server.stored(first), server.stored(second)), (2, 1));
+}
+
+/// Who has the message cannot be looked up. Nobody gets it then, so that the
+/// client can send it again.
+#[tokio::test]
+async fn mail_without_a_sender_waits_for_the_database() {
+    let (first, second) = ("look-one@example.test", "look-two@example.test");
+    let server = Server::new(&[first, second]);
+    let conn = rmail_common::sqlite_pool::connection(&server.db).unwrap();
+    let rename = |from: &str, to: &str| {
+        conn.execute_batch(&format!("ALTER TABLE {from} RENAME TO {to}"))
+            .unwrap()
+    };
+    rename("part_delivered", "elsewhere");
+    let send = |to: &[&str]| server.converse(SmtpService::Mta, "", to, 1);
+    assert!(finished(send(&[first, second])).await[0].starts_with("451 4.3.0"));
+    assert_eq!((server.stored(first), server.stored(second)), (0, 0));
+    // The reply for one recipient says it all.
+    assert!(finished(send(&[first])).await[0].starts_with("250 "));
+    rename("elsewhere", "part_delivered");
+    assert!(finished(send(&[first, second])).await[0].starts_with("250 "));
     assert_eq!((server.stored(first), server.stored(second)), (2, 1));
 }
 

@@ -776,8 +776,8 @@ policy applies to mail from other servers on port 25, not to signed-in users or 
   deferred with `451 4.7.1` (or filed in Junk when not enforcing). If the policy itself cannot be
   looked up, the message is delivered;
 - a message has one `From` header; more are refused with `554 5.6.0` (also from signed-in clients;
-  over LMTP the message goes to Junk). So is one that comes after a line that is no header field,
-  where the check cannot see it but mail apps show it. If that header names authors in several domains, each
+  over LMTP the message goes to Junk). A line in the header that is no field is passed over, as mail
+  apps do, so the author after it is the one evaluated. If that header names authors in several domains, each
   domain is evaluated and the strictest result counts.
 
 A header of more than 500 KiB or 5,000 fields is refused with `552 5.3.4`, as Gmail does: filters
@@ -928,8 +928,10 @@ once. IMAP `APPEND` takes turns in the same way, for a minute.
 When a message reaches some of its recipients and not others, its sender gets a report about the
 rest. A bounce, or mail whose sender domain disowns it, has nobody to tell: if the failure may
 pass, the client gets `451` (or `452` for a full mailbox) and keeps the message
-(`message_wanted_again` in the log). Those that have it already do not get it again when it comes
-back within five days (`delivered_earlier`).
+(`message_wanted_again` in the log). Those that have it already do not get it again when the client
+comes back within a day of its last try (`delivered_earlier`). This needs a `Message-ID` and a
+`Date`, which nearly all mail has: without them the same message cannot be told from a new one, and
+goes to everyone again until it was accepted.
 Never copy a database over one that is in use: use `rmail_ctl backup restore`, which swaps it.
 
 Other programs may deliver into an account's Maildir (`tmp/`, then a rename into `new/`), move

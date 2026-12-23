@@ -180,9 +180,7 @@ impl Session {
         // Over LMTP this site's relay took the message already, and refusing
         // it would only make the relay send a bounce.
         let mut quarantine = self.service == SmtpService::Lmtp
-            && (large_header
-                || trace_headers::count(&data, "From") > 1
-                || trace_headers::from_is_hidden(&data));
+            && (large_header || trace_headers::count(&data, "From") > 1);
         if self.security.scanners_enabled() {
             match self.scan(data.clone()).await {
                 Scan::Deliver(scanned) => data = scanned,
@@ -451,9 +449,6 @@ impl Session {
         // as the author need not be what was checked.
         if self.service != SmtpService::Lmtp && trace_headers::count(&data, "From") > 1 {
             return Err("554 5.6.0 Message has more than one From header field");
-        }
-        if self.service != SmtpService::Lmtp && trace_headers::from_is_hidden(&data) {
-            return Err("554 5.6.0 Message has a malformed line before its From header field");
         }
         data = trace_headers::strip_forged(data, crate::server_hostname());
         // RFC 6409 section 8. The message is signed when it is queued, so

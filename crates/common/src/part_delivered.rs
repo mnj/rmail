@@ -3,7 +3,12 @@
 //!
 //! SMTP has one reply for all recipients. When one of them could not be
 //! reached and the sender cannot be told, the client is asked to keep the
-//! message; those it did reach must not get it a second time.
+//! message; those it did reach should not get it a second time.
+//!
+//! Mail that is lost is worse than mail that comes twice. So this is only for
+//! messages that are the same beyond doubt, it is forgotten once the message
+//! was accepted for all, and it does not last much longer than a client
+//! waits between two tries.
 
 use std::path::Path;
 
@@ -13,8 +18,8 @@ use sha2::{Digest, Sha256};
 
 use crate::trace_headers;
 
-/// Clients give up after four or five days (RFC 5321 section 4.5.4.1).
-const KEPT_SECS: i64 = 5 * 24 * 3600;
+/// From the last try. Clients try again within hours, even after days.
+const KEPT_SECS: i64 = 24 * 3600;
 
 /// Rows in all; the oldest make room. Strangers decide how many there are.
 const MAX_ROWS: i64 = 100_000;
@@ -34,23 +39,41 @@ pub(crate) fn ensure_schema(conn: &Connection) -> rusqlite::Result<()> {
     )
 }
 
+/// `None` for a message without a Message-ID or a date: a notice that is sent
+/// every day may well have the same text each time.
+///
 /// The Message-ID alone would let a stranger who knows one keep the genuine
-/// message out, so the author, the date and the body count as well. The rest
-/// of the header does not: trace and scanner fields differ each time.
-pub fn fingerprint(mail_from: &str, data: &[u8]) -> Fingerprint {
+/// message out, so what a reader sees counts as well. The rest of the header
+/// does not: trace and scanner fields differ each time.
+pub fn fingerprint(mail_from: &str, data: &[u8]) -> Option<Fingerprint> {
+    let has = |name| trace_headers::values(data, name).any(|value| !value.trim_ascii().is_empty());
+    if !has("Message-ID") || !has("Date") {
+        return None;
+    }
     let mut hash = Sha256::new();
     let mut add = |part: &[u8]| {
         hash.update((part.len() as u64).to_le_bytes());
         hash.update(part);
     };
     add(mail_from.as_bytes());
-    for name in ["Message-ID", "Date", "From", "Subject"] {
+    for name in [
+        "Message-ID",
+        "Date",
+        "From",
+        "Sender",
+        "Reply-To",
+        "To",
+        "Cc",
+        "Subject",
+        "Content-Type",
+        "Content-Transfer-Encoding",
+    ] {
         add(name.as_bytes());
         trace_headers::values(data, name).for_each(&mut add);
     }
     add(b"body");
     add(&data[trace_headers::header_len(data)..]);
-    hash.finalize().into()
+    Some(hash.finalize().into())
 }
 
 /// Those of `accounts` that have the message.
@@ -119,25 +142,58 @@ fn remember_at(
     Ok(())
 }
 
+/// The message was accepted, so its client will not send it again.
+pub fn forget(path: &Path, message: &Fingerprint, accounts: &[String]) -> Result<()> {
+    let mut conn = crate::sqlite_pool::connection(path)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    for account in accounts {
+        tx.execute(
+            "DELETE FROM part_delivered WHERE account = ?1 AND message = ?2",
+            params![account.to_ascii_lowercase(), message],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn a_message_is_known_by_what_does_not_change_on_the_way() {
-        let first = b"Received: x\r\nMessage-ID: <1@a>\r\nSubject: s\r\n\r\nbody";
-        let again = b"X-Spam: no\r\nReceived: y\r\nMessage-ID: <1@a>\r\nSubject: s\r\n\r\nbody";
-        assert_eq!(fingerprint("", first), fingerprint("", again));
-        for other in [
-            &b"Message-ID: <2@a>\r\nSubject: s\r\n\r\nbody"[..],
-            b"Message-ID: <1@a>\r\nSubject: t\r\n\r\nbody",
-            b"Message-ID: <1@a>\r\nSubject: s\r\n\r\nother",
-            b"Message-ID: <1@a>\r\nSubject: s\r\nFrom: b@c\r\n\r\nbody",
-            b"Message-ID: <1@a>",
+        let message = |fields: &str, body: &str| {
+            let known = "Message-ID: <1@a>\r\nDate: Mon, 1 Jun 2026 10:00:00 +0000\r\n";
+            format!("{fields}{known}Subject: s\r\n\r\n{body}").into_bytes()
+        };
+        let first = message("Received: x\r\n", "body");
+        let known = fingerprint("", &first);
+        assert!(known.is_some());
+        let again = message("X-Spam: no\r\nReceived: y\r\n", "body");
+        assert_eq!(fingerprint("", &again), known);
+        assert_ne!(fingerprint("a@b", &first), known);
+        assert_ne!(fingerprint("", &message("", "other")), known);
+        for field in [
+            "Message-ID: <2@a>",
+            "From: b@c",
+            "Reply-To: b@c",
+            "Content-Type: text/html",
         ] {
-            assert_ne!(fingerprint("", first), fingerprint("", other));
+            let other = message(&format!("{field}\r\n"), "body");
+            assert_ne!(fingerprint("", &other), known, "{field}");
         }
-        assert_ne!(fingerprint("", first), fingerprint("a@b", first));
+    }
+
+    #[test]
+    fn what_may_be_a_new_message_is_not_known() {
+        for data in [
+            "Subject: s\r\n\r\nbody",
+            "Message-ID: <1@a>\r\n\r\nbody",
+            "Date: Mon, 1 Jun 2026 10:00:00 +0000\r\n\r\nbody",
+            "Message-ID: <1@a>\r\nDate: \r\n\r\nbody",
+        ] {
+            assert_eq!(fingerprint("", data.as_bytes()), None, "{data:?}");
+        }
     }
 
     #[test]
@@ -161,6 +217,11 @@ mod tests {
         remember_at(&path, &[2; 32], &both, 1002, 2).unwrap();
         assert!(have_at(&path, &[1; 32], &a, 1003).unwrap().is_empty());
         assert_eq!(have_at(&path, &[2; 32], &both, 1003).unwrap(), both);
+        forget(&path, &[2; 32], &a).unwrap();
+        assert_eq!(
+            have_at(&path, &[2; 32], &both, 1003).unwrap(),
+            accounts(&["b@x"])
+        );
     }
 
     #[test]

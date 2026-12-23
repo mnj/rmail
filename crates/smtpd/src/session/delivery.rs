@@ -42,8 +42,11 @@ pub(super) struct DeliveryReport {
     filtering: Duration,
     /// Time spent waiting to write to mailboxes.
     waiting: Duration,
-    /// Set when the sender cannot be told about a failure: recipients that
-    /// have the message then go by this when the client sends it again.
+    /// The sender cannot be told about a failure, and the client gets one
+    /// reply for all recipients.
+    untold: bool,
+    /// How recipients that have the message are found when the client sends
+    /// it again; `None` when it could be mistaken for another.
     fingerprint: Option<Fingerprint>,
     /// Those that have it from an earlier time.
     earlier: Vec<String>,
@@ -62,6 +65,7 @@ impl DeliveryReport {
             postponed: Vec::new(),
             filtering: Duration::ZERO,
             waiting: Duration::ZERO,
+            untold: false,
             fingerprint: None,
             earlier: Vec::new(),
             again: None,
@@ -104,7 +108,7 @@ impl DeliveryReport {
     /// told. A full mailbox behind an alias that reached someone is no
     /// reason: that can last.
     fn try_again(&self, groups: &[RecipientGroup]) -> Option<&'static str> {
-        if self.fingerprint.is_none() || !self.any_accepted() {
+        if !self.untold || !self.any_accepted() {
             return None;
         }
         let full = |group: &RecipientGroup| {
@@ -196,7 +200,12 @@ impl Session {
         // Forwarded copies share one ARC-sealed rendition of the message.
         let mut arc_sealed: Option<Vec<u8>> = None;
         let mail_root = PathBuf::from(&self.mail_root);
-        self.find_earlier(data, auth, &mut report).await;
+        // LMTP has a reply for each recipient.
+        report.untold = self.service != SmtpService::Lmtp && !self.sender_can_be_told(auth);
+        // Nobody has it yet, so that the client can be told to come back.
+        if report.untold && !self.find_earlier(data, &mut report).await {
+            return report;
+        }
         for rcpt in &self.tx.rcpts {
             if report.earlier.contains(rcpt) {
                 continue;
@@ -289,31 +298,28 @@ impl Session {
         report.again = report.try_again(&self.tx.groups);
         if report.again.is_some() {
             self.remember_reached(&report).await;
+        } else if !report.earlier.is_empty() {
+            self.forget_earlier(&report).await;
         }
         report
     }
 
     /// Recipients that have the message already, from when its client was
-    /// asked to send it again.
-    async fn find_earlier(
-        &self,
-        data: &Bytes,
-        auth: &AuthenticationResults,
-        report: &mut DeliveryReport,
-    ) {
-        // LMTP has a reply for each recipient.
-        if self.service == SmtpService::Lmtp || self.sender_can_be_told(auth) {
-            return;
-        }
+    /// asked to send it again. False when that cannot be found out and it
+    /// matters: a failure for one of several would be lost, or repeat the
+    /// message for the others.
+    async fn find_earlier(&self, data: &Bytes, report: &mut DeliveryReport) -> bool {
         let Some(db_path) = self.db_path.clone() else {
-            return;
+            return true;
         };
         let (data, rcpts) = (data.clone(), self.tx.rcpts.clone());
         let mail_from = self.tx.mail_from.clone().unwrap_or_default();
         let found = tokio::task::spawn_blocking(move || {
-            let message = part_delivered::fingerprint(&mail_from, &data);
+            let Some(message) = part_delivered::fingerprint(&mail_from, &data) else {
+                return Ok((None, Vec::new()));
+            };
             let have = part_delivered::have(Path::new(&db_path), &message, &rcpts)?;
-            anyhow::Ok((message, have))
+            anyhow::Ok((Some(message), have))
         })
         .await
         .unwrap_or_else(|error| Err(error.into()));
@@ -323,24 +329,43 @@ impl Session {
                     session_log!(self, "info", "delivered_earlier", { "message_id": self.message_id, "rcpt": rcpt });
                     report.delivered(rcpt);
                 }
-                report.fingerprint = Some(message);
+                report.fingerprint = message;
                 report.earlier = have;
+                true
             }
             Err(error) => {
                 session_log!(self, "error", "part_delivered_failed", { "message_id": self.message_id, "error": format!("{error:#}") });
+                self.tx.rcpts.len() == 1
             }
+        }
+    }
+
+    /// The message was accepted for everyone. One that is the same later on
+    /// was sent anew, or the client did not hear of it: it goes to all.
+    async fn forget_earlier(&self, report: &DeliveryReport) {
+        let (Some(db_path), Some(message)) = (self.db_path.clone(), report.fingerprint) else {
+            return;
+        };
+        let earlier = report.earlier.clone();
+        let forgotten = tokio::task::spawn_blocking(move || {
+            part_delivered::forget(Path::new(&db_path), &message, &earlier)
+        })
+        .await
+        .unwrap_or_else(|error| Err(error.into()));
+        if let Err(error) = forgotten {
+            session_log!(self, "error", "part_delivered_failed", { "message_id": self.message_id, "error": format!("{error:#}") });
         }
     }
 
     /// The client will send the message again: note who has it. Should that
     /// fail, they get it twice, which is better than someone not at all.
     async fn remember_reached(&self, report: &DeliveryReport) {
-        let (Some(db_path), Some(message)) = (self.db_path.clone(), report.fingerprint) else {
-            return;
-        };
         let mut reached = self.tx.rcpts.clone();
         reached.retain(|rcpt| report.reached(rcpt));
         session_log!(self, "warn", "message_wanted_again", { "message_id": self.message_id, "delivered": reached, "status": report.again });
+        let (Some(db_path), Some(message)) = (self.db_path.clone(), report.fingerprint) else {
+            return;
+        };
         let stored = tokio::task::spawn_blocking(move || {
             part_delivered::remember(Path::new(&db_path), &message, &reached)
         })
@@ -1210,9 +1235,7 @@ impl Session {
     async fn shut_down(&self, report: &DeliveryReport) {
         let mut shutdown = match &self.shutdown {
             Some(shutdown)
-                if self.service == SmtpService::Lmtp
-                    || report.fingerprint.is_some()
-                    || !report.any_accepted() =>
+                if self.service == SmtpService::Lmtp || report.untold || !report.any_accepted() =>
             {
                 shutdown.clone()
             }

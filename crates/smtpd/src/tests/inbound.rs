@@ -20,6 +20,11 @@ struct Fixture {
 
 const AUTH_USER: &str = "AUTH PLAIN AHVzZXJAZXhhbXBsZS50ZXN0AHBhc3N3b3Jk\r\n";
 
+/// An account for tests that send more than one message: the limits on
+/// submission are the process's.
+const REPORTS: &str = "reports@example.test";
+const AUTH_REPORTS: &str = "AUTH PLAIN AHJlcG9ydHNAZXhhbXBsZS50ZXN0AHBhc3N3b3Jk\r\n";
+
 impl Fixture {
     fn new() -> Self {
         let (td, mail_root, db_path) = setup_mailbox();
@@ -45,6 +50,19 @@ impl Fixture {
     /// How mail from `from` authenticates.
     fn results(&self, from: &str, results: AuthenticationResults) {
         test_results::set(&self.mail_root, from, results);
+    }
+
+    fn reports_user() -> Self {
+        let fixture = Self::submission();
+        rmail_common::db::add_mailbox(
+            &fixture.db_path,
+            REPORTS,
+            Some("plain:password"),
+            None,
+            None,
+        )
+        .unwrap();
+        fixture
     }
 
     fn alias(self, address: &str, targets: &[&str]) -> Self {
@@ -1208,4 +1226,21 @@ async fn submission_checks_every_author() {
         .send("user@example.test", &["user@example.test"], message)
         .await;
     assert!(reply.starts_with("553 5.7.1 "), "{reply}");
+}
+
+/// Nor may a signed-in user's message be refused for a malformed line, which
+/// their mail program made.
+#[tokio::test]
+async fn a_malformed_line_does_not_stop_a_signed_in_user() {
+    let fixture = Fixture::reports_user();
+    let user = "user@example.test";
+    let from = REPORTS;
+    let message = format!("Subject: a long\r\nsubject\r\nFrom: {from}\r\n\r\nb\r\n");
+    let commands = [AUTH_REPORTS.as_bytes(), &mail(from, &[user], message)].concat();
+    let replies = fixture.run(commands).await;
+    assert!(
+        replies.iter().any(|r| r.starts_with(ACCEPTED)),
+        "{replies:?}"
+    );
+    assert_eq!(fixture.inbox().len(), 1);
 }

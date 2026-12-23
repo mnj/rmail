@@ -200,6 +200,23 @@ pub fn submission_from_matches(data: &[u8], allowed: &[String]) -> bool {
         })
 }
 
+/// The addresses in the message's `From` header. `mail_auth` ends the header
+/// at a line that is no field, such as a continuation that lost its space;
+/// mail programs skip that line and show the author after it, so that is who
+/// DMARC is about. No address at all is the same as no header.
+fn authors(message: &AuthenticatedMessage<'_>, data: &[u8]) -> Vec<String> {
+    if !message.from.is_empty() {
+        return message.from.clone();
+    }
+    let mut fields = crate::trace_headers::values(data, "From");
+    let (Some(value), None) = (fields.next(), fields.next()) else {
+        return Vec::new();
+    };
+    AuthenticatedMessage::parse(&[b"From:", value, b"\r\n\r\n"].concat())
+        .map(|message| message.from)
+        .unwrap_or_default()
+}
+
 /// Verify DKIM, ARC, SPF and DMARC using the system's asynchronous DNS resolver.
 ///
 /// The message is borrowed throughout verification; callers do not need to clone
@@ -275,8 +292,9 @@ async fn analyze_with(
     // DMARC is about one author domain. A From field may name several, and
     // the reader sees all of them as the author, so each one is evaluated
     // and the message gets the strictest result (RFC 9989 section 11.5).
+    let authors = authors(&message, data);
     let mut domains: Vec<&str> = Vec::new();
-    for address in &message.from {
+    for address in &authors {
         if let Some((_, domain)) = address.rsplit_once('@')
             && !domains.contains(&domain)
         {
@@ -287,7 +305,7 @@ async fn analyze_with(
     // One domain (or none) is what the message itself is evaluated for.
     let evaluated = domains.len().clamp(1, MAX_AUTHOR_DOMAINS);
     for index in 0..evaluated {
-        let author = (domains.len() > 1)
+        let author = (domains.len() > 1 || (message.from.is_empty() && !domains.is_empty()))
             .then(|| format!("From: <author@{}>\r\n\r\n", domains[index]).into_bytes());
         let author = author
             .as_deref()
@@ -375,7 +393,7 @@ async fn analyze_with(
         spf,
         dmarc,
         arc,
-        header_from: message.from.first().cloned(),
+        header_from: authors.first().cloned(),
         dkim_signatures,
         dmarc_policy,
         dmarc_undecided,
@@ -1456,6 +1474,45 @@ mod result_tests {
         assert_eq!(results.spf.as_deref(), Some("temperror"), "{results:?}");
         assert_eq!(results.dmarc.as_deref(), Some("reject"));
         assert!(!results.dmarc_undecided);
+    }
+
+    /// The author a mail program shows is the one that is checked, wherever
+    /// the header has a line that is no field.
+    #[tokio::test]
+    async fn an_author_after_a_malformed_line_is_checked() {
+        let resolver = dns(|name| match name {
+            "sender.test" => (NOERROR, "v=spf1 ip4:192.0.2.1 -all"),
+            name => rejects(name),
+        })
+        .await;
+        let received = "Received: from a by b; Mon, 1 Jun 2026 10:00:00 +0000\r\n";
+        for before in [
+            "not a field\r\n",
+            "From a@sender.test\r\n",
+            ">From a@sender.test\r\n",
+            "Subject: a long\r\nsubject\r\n",
+            "To: b@us.test,\r\nc@us.test\r\n",
+            "DKIM-Signature: v=1; d=sender.test;\r\nb=Zm9v\r\n",
+            "   \r\n",
+        ] {
+            let message = format!("{received}{before}From: A <a@sender.test>\r\n\r\nbody\r\n");
+            for (mail_from, dmarc) in [("a@sender.test", "pass"), ("x@forger.example", "reject")] {
+                let results = analyze(&resolver, message.as_bytes(), mail_from).await;
+                assert_eq!(results.dmarc.as_deref(), Some(dmarc), "{before:?}");
+                assert_eq!(results.dmarc_from.as_deref(), Some("sender.test"));
+                assert_eq!(results.header_from.as_deref(), Some("a@sender.test"));
+            }
+        }
+        // Text without a header, where nobody is named.
+        for text in [
+            "Hello,\r\nFrom: the team\r\n",
+            "Hello,\r\n\r\nFrom: a@sender.test\r\n",
+        ] {
+            let message = format!("{received}{text}");
+            let results = analyze(&resolver, message.as_bytes(), "x@forger.example").await;
+            assert_eq!(results.dmarc.as_deref(), Some("none"), "{text:?}");
+            assert_eq!(results.header_from, None);
+        }
     }
 
     #[test]

@@ -604,28 +604,29 @@ async fn sieve_reads_the_header_the_limits_were_checked_on() {
     }
 }
 
-/// The DMARC check ends the header at a line that is no field, while readers
-/// skip the line and show the author after it.
+/// A line that is no header field is common enough, and no reason to refuse a
+/// message or to file it in Junk; the DMARC check copes with it.
 #[tokio::test]
-async fn an_author_the_dmarc_check_cannot_see_is_refused() {
-    let deliver = async |service, text: &str| {
-        let mut server = Server::new();
-        server.service = service;
-        let mail = message("a@remote.test", &[ACCOUNT], text);
-        let (responses, server) = server.session(&mail).await;
-        let refused = responses.iter().any(|reply| reply.starts_with("554 5.6.0"));
-        (
-            refused,
-            server.stored(ACCOUNT, "INBOX"),
-            server.stored(ACCOUNT, "Junk"),
-        )
-    };
-    let hidden = "Subject: x\r\nnot a field\r\nFrom: ceo@bank.test\r\n\r\nb";
-    assert_eq!(deliver(SmtpService::Mta, hidden).await, (true, 0, 0));
-    // The relay has accepted it already, and would send a bounce.
-    assert_eq!(deliver(SmtpService::Lmtp, hidden).await, (false, 0, 1));
-    let seen = "From: a@remote.test\r\nnot a field\r\nSubject: x\r\n\r\nb";
-    assert_eq!(deliver(SmtpService::Mta, seen).await, (false, 1, 0));
+async fn a_malformed_line_before_the_author_is_no_reason_to_refuse() {
+    let from = "From: A <a@remote.test>\r\n";
+    for text in [
+        format!("From a@remote.test\r\n{from}\r\nb"),
+        format!(">From a@remote.test\r\n{from}\r\nb"),
+        format!("Subject: a long\r\nsubject\r\n{from}\r\nb"),
+        format!("To: a@example.test,\r\nb@example.test\r\n{from}\r\nb"),
+        format!("Received: from a by b;\r\nMon, 1 Jun 2026 at ten\r\n{from}\r\nb"),
+        format!("DKIM-Signature: v=1;\r\nb=Zm9v\r\n{from}\r\nb"),
+        format!("   \r\n{from}\r\nb"),
+        "Hello,\r\nFrom: the team\r\nwith regards".to_string(),
+    ] {
+        for service in [SmtpService::Mta, SmtpService::Lmtp] {
+            let mut server = Server::new();
+            server.service = service;
+            let mail = message("a@remote.test", &[ACCOUNT], &text);
+            let (responses, server) = server.session(&mail).await;
+            assert_eq!(server.stored(ACCOUNT, "INBOX"), 1, "{text:?} {responses:?}");
+        }
+    }
 }
 
 /// All the copies or one in the inbox: a client that is told of a failure

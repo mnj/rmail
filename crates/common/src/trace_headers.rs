@@ -72,17 +72,6 @@ pub(crate) fn values<'a>(data: &'a [u8], name: &'a str) -> impl Iterator<Item = 
     fields(data).filter_map(move |field| value_of(field, name))
 }
 
-/// Whether a `From` header comes after a line that is no header field.
-/// Mail programs skip such a line, and `mail_auth` ends the header there: it
-/// would find no author, and no DMARC policy to apply.
-pub fn from_is_hidden(data: &[u8]) -> bool {
-    let mut ended = false;
-    fields(data).any(|field| {
-        ended |= !line_at(field, 0).contains(&b':');
-        ended && value_of(field, "From").is_some()
-    })
-}
-
 /// How many servers say they relayed the message.
 pub fn received_hops(data: &[u8]) -> usize {
     count(data, "Received")
@@ -392,24 +381,5 @@ mod tests {
             return_path(Some("a@b.test\r\nX: y")),
             "Return-Path: <a@b.testX: y>\r\n"
         );
-    }
-
-    #[test]
-    fn a_from_header_after_another_line_is_hidden() {
-        for (hidden, data) in [
-            (
-                false,
-                "From: a@b\r\nnot a field\r\nTo: c@d\r\n\r\nFrom: e@f\r\n",
-            ),
-            (
-                false,
-                "Subject: x\r\n folded, no colon\r\nFrom: a@b\r\n\r\n",
-            ),
-            (true, "not a field\r\nFrom: a@b\r\n\r\n"),
-            (true, "not a field\r\n: folded\r\nfrom : a@b\r\n\r\n"),
-            (true, "From\r\n : a@b\r\n\r\n"),
-        ] {
-            assert_eq!(from_is_hidden(data.as_bytes()), hidden, "{data:?}");
-        }
     }
 }
