@@ -2035,6 +2035,60 @@ fn a_mailbox_whose_database_is_damaged_is_named() {
     assert!(detail(&report, "data_readable").contains("alice@example.com"));
 }
 
+/// After an update, the services bring each account up to date and add its
+/// indexes while it is in use.
+#[test]
+fn an_account_that_is_being_updated_is_not_damaged() {
+    let dir = tempfile::tempdir().unwrap();
+    let mail = dir.path();
+    crate::maildir::deliver(mail, DOMAIN, "alice", b"Subject: hi\r\n\r\n").unwrap();
+    crate::imap_state::list_folder_summaries(mail, DOMAIN, "alice").unwrap();
+    let open = |account: &str| {
+        let path = crate::imap_state::state_db_path(mail, DOMAIN, account);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        Connection::open(path).unwrap()
+    };
+    let indexes = open("alice");
+    indexes
+        .execute_batch(
+            "UPDATE account_settings SET used_bytes = 95;
+             UPDATE schema_version SET version = 5;
+             BEGIN IMMEDIATE;
+             CREATE INDEX another ON messages(size);",
+        )
+        .unwrap();
+    // One that nobody can read for the moment, and one from long ago.
+    let locked = open("bob");
+    locked
+        .execute_batch(
+            "CREATE TABLE account_settings (singleton INTEGER, used_bytes INTEGER);
+             INSERT INTO account_settings VALUES (1, 95);
+             BEGIN EXCLUSIVE;",
+        )
+        .unwrap();
+    open("carol")
+        .execute_batch("CREATE TABLE account_settings (singleton INTEGER, quota_bytes INTEGER)")
+        .unwrap();
+    let quota = |account: &str| (format!("{account}@{DOMAIN}"), 100);
+    let mut accounts = Accounts {
+        quotas: ["bob", "carol", "alice"].map(quota).into(),
+        ..Accounts::default()
+    };
+    accounts.measure(mail, &Deadline::far());
+    assert_eq!(accounts.unreadable, []);
+    assert_eq!(accounts.near_quota, [("alice@example.com".to_string(), 95)]);
+    assert_eq!(accounts.not_measured, 1);
+
+    // Those there was no time for are counted with it.
+    let mut again = Accounts {
+        quotas: accounts.quotas,
+        not_measured: 1,
+        ..Accounts::default()
+    };
+    again.measure(mail, &Deadline::of(std::time::Duration::ZERO));
+    assert_eq!(again.not_measured, 4);
+}
+
 #[tokio::test]
 async fn one_domain_alone() {
     let local = healthy();

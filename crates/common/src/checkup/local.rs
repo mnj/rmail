@@ -60,6 +60,8 @@ const LINKS_TIME: Duration = Duration::from_millis(500);
 const QUEUE_TIME: Duration = Duration::from_secs(1);
 const HISTORY_TIME: Duration = Duration::from_millis(1500);
 const QUOTAS_TIME: Duration = Duration::from_millis(1500);
+/// One account may be locked, as while a backup of it is put in its place.
+const ACCOUNT_TIME: Duration = Duration::from_millis(250);
 /// Bounds on what is looked at, so a check stays quick on a large server.
 const MAX_QUEUE_FILES: usize = 20_000;
 const MAX_CONTROL_BYTES: u64 = 256 * 1024;
@@ -996,10 +998,10 @@ impl Accounts {
     pub(super) fn measure(&mut self, mail_root: &Path, deadline: &Deadline) {
         for (number, (address, quota)) in self.quotas.iter().enumerate() {
             if deadline.is_over() {
-                self.not_measured = self.quotas.len() - number;
+                self.not_measured += self.quotas.len() - number;
                 break;
             }
-            match used_percent(mail_root, address, *quota, deadline) {
+            match used_percent(mail_root, address, *quota, &deadline.part(ACCOUNT_TIME)) {
                 Ok(Some(percent)) if percent >= QUOTA_WARNING_PERCENT => {
                     self.near_quota.push((address.clone(), percent));
                 }
@@ -1050,7 +1052,15 @@ fn used_percent(
         )
         .optional();
     let used = match used {
-        Err(error) if error.to_string().contains("no such table") => None,
+        // One from an earlier version, which is brought up to date when the
+        // account is next used.
+        Err(error)
+            if ["no such table", "no such column"]
+                .iter()
+                .any(|missing| error.to_string().contains(missing)) =>
+        {
+            None
+        }
         used => used?,
     };
     Ok(used
