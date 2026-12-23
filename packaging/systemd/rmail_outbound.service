@@ -1,6 +1,8 @@
 [Unit]
 Description=rMail outbound delivery worker
-After=network-online.target
+# Scheduled mail goes through rmail_smtpd; queued mail does without, so this
+# only orders the two.
+After=network-online.target rmail_smtpd.service
 Wants=network-online.target
 
 [Service]
@@ -46,6 +48,8 @@ ReadWritePaths=/opt/rmail
 # Each session holds a socket plus Maildir, index and TLS files; systemd's
 # default soft limit of 1024 is below the default session caps.
 LimitNOFILE=65536
+# On a stop, messages being handed to rmail_smtpd get 80 seconds to finish.
+TimeoutStopSec=90s
 Restart=on-failure
 RestartSec=5s
 

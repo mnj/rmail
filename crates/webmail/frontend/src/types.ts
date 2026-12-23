@@ -74,7 +74,7 @@ export type ComposePrefs = {
   max_attachment_bytes?: number;
 };
 export type Contact = { name: string; email: string; source: 'contacts' | 'recent' };
-export type Scheduled = { id: string; send_at: number; recipients: string[]; subject: string; problem: string | null; cancellable: boolean };
+export type Scheduled = { id: string; send_at: number; recipients: string[]; subject: string; problem: string | null; cancellable: boolean; stoppable: boolean };
 export type SendResult = { message_id: string; saved_copy: boolean; scheduled: Scheduled | null };
 
 /** `Name <address>`, or the address alone. */

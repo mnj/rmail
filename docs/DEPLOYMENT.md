@@ -1652,12 +1652,19 @@ then submits each one to the submission service as its sender, the same way webm
 needs the same loopback submission listener; without one, neither form of scheduling is offered. A
 recipient refused at release (an address that no longer exists, say) does not keep the message from
 the others: the sender gets a notice in their inbox with the message attached. Temporary refusals,
-such as a full mailbox, and an unreachable submission service are tried again for two days first.
-When the service got a message but its answer was lost, the message may have been sent, so it is
-sent again only twice, one and six hours later, before the sender is told. The message is deleted
-only when everyone has it or the sender got it back. If the notice cannot be stored, because the
-sender's own mailbox is full, say, webmail lists the message with the reason under Compose
-settings, Scheduled messages, and the notice is tried again every hour.
+such as a full mailbox, and an unreachable submission service are tried again for two days first,
+not counting time the worker was not running. When the service got a message but its answer was
+lost, or the worker was killed before it heard, the message may have been sent, so it is sent again
+only twice, one and six hours later, before the sender is told. The message is deleted only when
+everyone has it or the sender got it back. If the notice cannot be stored, because the sender's own
+mailbox is full, say, it is tried again every hour.
+
+Webmail lists all of these under Compose settings, Scheduled messages, with the reason for a delay.
+A message can be taken back as a draft until it is handed over; one that may have been sent can
+only be stopped from being sent again. The worker hands over four messages at a time, one of each
+user, so a user with many due messages does not hold up the others. When it is stopped it finishes
+those first, for up to 80 seconds; `TimeoutStopSec=90s` in its unit allows for that. An entry that
+cannot be read is logged as `held_entry_damaged` and left in place.
 
 A copy of each sent message (including Bcc) is saved to Sent; replies mark the original
 `\Answered` and forwards `$Forwarded`. Drafts are saved to Drafts and can be reopened and sent.

@@ -20,9 +20,12 @@ const CONTENT_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 /// scans and delivers before it answers; giving up on it early means sending
 /// again what it may well have delivered.
 const ACCEPT_TIMEOUT: Duration = Duration::from_secs(10 * 60);
-/// The reply to bad credentials. The secret is the service's own, so it is
-/// the account that does not exist.
-const UNKNOWN_ACCOUNT: u16 = 535;
+/// The reply to `AUTH X-RMAIL-WEBMAIL` when the secret is right and the user
+/// has no account. A wrong secret is a problem of this server, not of the
+/// account, and answered as temporary.
+pub const UNKNOWN_ACCOUNT: &str = "550 5.1.1 No such account";
+/// Shutting down, or too many connections for now.
+const BUSY: u16 = 421;
 const QUIT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The loopback address to reach a submission listener: wildcard listeners
@@ -48,6 +51,7 @@ pub struct Refused {
     reason: String,
     /// The reply code, when the message as a whole was refused.
     code: Option<u16>,
+    unknown_account: bool,
     /// The recipients refused, when it was for them: all of them, or with
     /// [`submit_as`] at least one.
     pub recipients: Vec<RefusedRecipient>,
@@ -58,13 +62,19 @@ impl Refused {
         Self {
             reason: format!("{what}: {code} {text}"),
             code: Some(code),
+            unknown_account: false,
             recipients: Vec::new(),
         }
     }
 
     /// The user has no account here any more.
     pub fn is_unknown_account(&self) -> bool {
-        self.code == Some(UNKNOWN_ACCOUNT)
+        self.unknown_account
+    }
+
+    /// The service has no room for the connection; it may in a moment.
+    pub fn is_busy(&self) -> bool {
+        self.code == Some(BUSY)
     }
 
     /// The message was refused as a whole, but might be taken later.
@@ -86,8 +96,6 @@ impl std::error::Error for Refused {}
 #[derive(Debug)]
 pub struct Unconfirmed {
     reason: String,
-    /// The recipients refused before, which it was not sent to.
-    pub refused: Vec<RefusedRecipient>,
 }
 
 impl std::fmt::Display for Unconfirmed {
@@ -150,9 +158,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
         }
     }
 
-    /// The reply to a complete message.
+    /// End the message and wait for the reply to it.
     async fn verdict(&mut self) -> anyhow::Result<(u16, String)> {
-        within(ACCEPT_TIMEOUT, self.reply()).await
+        within(ACCEPT_TIMEOUT, async {
+            self.stream.get_mut().write_all(b".\r\n").await?;
+            self.reply().await
+        })
+        .await
     }
 
     async fn command(&mut self, line: &str) -> anyhow::Result<(u16, String)> {
@@ -192,26 +204,56 @@ pub async fn submit_as(
     recipients: &[String],
     data: &[u8],
 ) -> anyhow::Result<()> {
-    exchange(address, mail_root, user, mail_from, recipients, data, false)
+    prepare(address, mail_root, user, mail_from, recipients, data, false)
+        .await?
+        .hand_over()
         .await
-        .map(|_| ())
 }
 
-/// [`submit_as`] for messages nobody is waiting to correct: recipients the
-/// service refuses are left out, and returned with its replies. Fails when
-/// it refuses all of them.
-pub async fn submit_to_accepted(
+/// A message the submission service has all of but the final dot. Until
+/// [`Offer::hand_over`] it cannot be sent, so what must be known should the
+/// answer never come can be recorded first. Dropped, it is not sent.
+pub struct Offer {
+    client: Client,
+    /// Recipients the service refused; the message is for the others.
+    pub refused: Vec<RefusedRecipient>,
+}
+
+impl Offer {
+    /// Let the service have the message. It fails with [`Refused`] when it is
+    /// not sent, and [`Unconfirmed`] when nobody can say.
+    pub async fn hand_over(mut self) -> anyhow::Result<()> {
+        match self.client.verdict().await {
+            Ok((250, _)) => {}
+            Ok((code, text)) => return Err(Refused::message("message refused", code, &text).into()),
+            Err(error) => {
+                return Err(Unconfirmed {
+                    reason: format!("{error:#}"),
+                }
+                .into());
+            }
+        }
+        // It is sent, whatever becomes of the connection.
+        let _ = tokio::time::timeout(QUIT_TIMEOUT, self.client.command("QUIT")).await;
+        Ok(())
+    }
+}
+
+/// [`submit_as`] in two steps, for messages nobody is waiting to correct:
+/// recipients the service refuses are left out. Fails when it refuses all of
+/// them.
+pub async fn offer(
     address: SocketAddr,
     mail_root: &Path,
     user: &str,
     mail_from: &str,
     recipients: &[String],
     data: &[u8],
-) -> anyhow::Result<Vec<RefusedRecipient>> {
-    exchange(address, mail_root, user, mail_from, recipients, data, true).await
+) -> anyhow::Result<Offer> {
+    prepare(address, mail_root, user, mail_from, recipients, data, true).await
 }
 
-async fn exchange(
+async fn prepare(
     address: SocketAddr,
     mail_root: &Path,
     user: &str,
@@ -219,7 +261,7 @@ async fn exchange(
     recipients: &[String],
     data: &[u8],
     leave_out_refused: bool,
-) -> anyhow::Result<Vec<RefusedRecipient>> {
+) -> anyhow::Result<Offer> {
     // Addresses go into SMTP commands; a line break would start another.
     // Bad recipients are refused one by one below.
     if !envelope_address(mail_from) {
@@ -243,6 +285,9 @@ async fn exchange(
             stream: BufReader::new(stream),
         };
         let (code, text) = client.reply().await?;
+        if code == BUSY {
+            return Err(Refused::message("the server is busy", code, &text).into());
+        }
         if code != 220 {
             anyhow::bail!("submission service greeting: {code} {text}");
         }
@@ -253,8 +298,15 @@ async fn exchange(
         let (code, text) = client
             .command(&format!("AUTH X-RMAIL-WEBMAIL {token}"))
             .await?;
-        if code == UNKNOWN_ACCOUNT {
-            return Err(Refused::message("the account cannot send mail", code, &text).into());
+        if UNKNOWN_ACCOUNT == format!("{code} {text}") {
+            return Err(Refused {
+                unknown_account: true,
+                ..Refused::message("the account cannot send mail", code, &text)
+            }
+            .into());
+        }
+        if code == BUSY {
+            return Err(Refused::message("the server is busy", code, &text).into());
         }
         if code != 235 {
             anyhow::bail!("submission service refused webmail's credential: {code} {text}");
@@ -277,6 +329,9 @@ async fn exchange(
             } else {
                 (553, "5.1.3 invalid address".to_string())
             };
+            if code == BUSY {
+                return Err(Refused::message("the server is busy", code, &text).into());
+            }
             if code != 250 && code != 251 {
                 refused.push(RefusedRecipient {
                     address: recipient.clone(),
@@ -291,6 +346,7 @@ async fn exchange(
             return Err(Refused {
                 reason: format!("recipients refused: {}", list.join(", ")),
                 code: None,
+                unknown_account: false,
                 recipients: refused,
             }
             .into());
@@ -313,27 +369,11 @@ async fn exchange(
         if !body.ends_with(b"\r\n") {
             body.extend_from_slice(b"\r\n");
         }
-        body.extend_from_slice(b".\r\n");
-        // The final dot goes last: until all of this is written, the message
-        // is not complete and cannot have been accepted.
         client.stream.get_mut().write_all(&body).await?;
         Ok(())
     };
     within(CONTENT_TIMEOUT, content).await?;
-    match client.verdict().await {
-        Ok((250, _)) => {}
-        Ok((code, text)) => return Err(Refused::message("message refused", code, &text).into()),
-        Err(error) => {
-            return Err(Unconfirmed {
-                reason: format!("{error:#}"),
-                refused,
-            }
-            .into());
-        }
-    }
-    // It is sent, whatever becomes of the connection.
-    let _ = tokio::time::timeout(QUIT_TIMEOUT, client.command("QUIT")).await;
-    Ok(refused)
+    Ok(Offer { client, refused })
 }
 
 async fn within<T>(
@@ -427,9 +467,9 @@ mod tests {
         assert!(!commands.await.unwrap().contains(&"DATA".to_string()));
 
         let (address, commands) = service().await;
-        let refused = submit_to_accepted(address, td.path(), me, me, &to, data)
-            .await
-            .unwrap();
+        let offer = offer(address, td.path(), me, me, &to, data).await.unwrap();
+        let refused = offer.refused.clone();
+        offer.hand_over().await.unwrap();
         assert_eq!(refused.len(), 1);
         assert_eq!(
             refused[0].to_string(),
@@ -439,8 +479,8 @@ mod tests {
         assert!(commands.await.unwrap().contains(&"DATA".to_string()));
 
         let (address, commands) = service().await;
-        let refused = submit_to_accepted(address, td.path(), me, me, &to[1..], data).await;
-        assert!(refused.unwrap_err().downcast_ref::<Refused>().is_some());
+        let refused = super::offer(address, td.path(), me, me, &to[1..], data).await;
+        assert!(refused.err().unwrap().is::<Refused>());
         assert!(!commands.await.unwrap().contains(&"DATA".to_string()));
     }
 
@@ -477,15 +517,17 @@ mod tests {
         let td = tempfile::tempdir().unwrap();
         let to = ["a@example.test", "nobody@example.test"].map(String::from);
         let me = "me@example.test";
-        submit_to_accepted(address, td.path(), me, me, &to, b"Subject: x\r\n\r\nx\r\n").await
+        let offer = offer(address, td.path(), me, me, &to, b"Subject: x\r\n\r\nx\r\n").await?;
+        let refused = offer.refused.clone();
+        offer.hand_over().await?;
+        Ok(refused)
     }
 
     #[tokio::test]
     async fn a_lost_reply_is_not_taken_for_a_refusal() {
         let address = session("235 ok\r\n", |stream| async move { drop(stream) }).await;
         let error = submit_to(address).await.unwrap_err();
-        let unconfirmed = error.downcast_ref::<Unconfirmed>().expect("unconfirmed");
-        assert_eq!(unconfirmed.refused[0].address, "nobody@example.test");
+        assert!(error.is::<Unconfirmed>(), "{error}");
 
         // Once accepted, a connection that hangs or breaks changes nothing.
         let address = session("235 ok\r\n", |mut stream| async move {
@@ -514,14 +556,18 @@ mod tests {
 
     #[tokio::test]
     async fn an_unknown_account_is_refused_for_good() {
-        let refused = |auth| async move {
+        let gone = |auth| async move {
             let address = session(auth, |_| async {}).await;
             let error = submit_to(address).await.unwrap_err();
-            error.downcast::<Refused>().map(|r| r.is_temporary()).ok()
+            error
+                .downcast_ref::<Refused>()
+                .is_some_and(|refused| refused.is_unknown_account() && !refused.is_temporary())
         };
-        assert_eq!(refused("535 5.7.8 no\r\n").await, Some(false));
-        // The service has a problem, not the account.
-        assert_eq!(refused("454 4.7.0 later\r\n").await, None);
+        assert!(gone("550 5.1.1 No such account\r\n").await);
+        // The service has a problem, not the account; the last is what
+        // earlier versions said to both.
+        assert!(!gone("454 4.7.0 Temporary authentication failure\r\n").await);
+        assert!(!gone("535 5.7.8 Authentication credentials invalid\r\n").await);
     }
 
     #[test]

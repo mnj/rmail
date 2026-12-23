@@ -90,15 +90,15 @@ fn records(ctx: &Ctx, account: &Account) -> Result<Vec<Record>, MethodError> {
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    // A held message the outbound worker released is no longer pending,
-    // even if it could not update the record.
+    // A held message the outbound worker released, or may have, is no
+    // longer pending, even if it could not update the record.
     let mut rows = rows;
     for record in &mut rows {
         if record.undo_status == "pending"
             && let Some(hold_id) = &record.hold_id
             && matches!(
                 rmail_common::hold::get(&ctx.app.mail_root, hold_id),
-                Ok(None)
+                Ok(held) if held.as_ref().is_none_or(|held| held.may_be_sent())
             )
         {
             record.undo_status = "final".to_string();

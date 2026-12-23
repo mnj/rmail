@@ -2815,7 +2815,7 @@ async fn webmail_is_not_held_to_the_login_throttle() {
     };
     for _ in 0..12 {
         let (gone, _) = auth("gone@example.test", false).await;
-        assert!(gone.iter().any(|l| l.starts_with("535 5.7.8")), "{gone:?}");
+        assert!(gone.iter().any(|l| l.starts_with("550 5.1.1")), "{gone:?}");
     }
     assert!(crate::limits::auth_block_remaining(ip).is_none());
 
@@ -2882,7 +2882,8 @@ async fn local_webmail_submits_as_its_user_over_loopback_only() {
     )
     .await;
     assert!(
-        wrong.iter().any(|l| l.starts_with("535 5.7.8")),
+        // Temporary: it says nothing about the account.
+        wrong.iter().any(|l| l.starts_with("454 4.7.0")),
         "{wrong:?}"
     );
 

@@ -3008,6 +3008,23 @@ mod packaging_tests {
     }
 
     #[test]
+    fn scheduled_mail_has_smtpd_before_it_and_time_to_finish() {
+        let text = unit("rmail_outbound.service");
+        let value = |name: &str| {
+            text.lines()
+                .find_map(|line| line.strip_prefix(name))
+                .unwrap()
+        };
+        assert!(value("After=").contains("rmail_smtpd.service"));
+        assert!(!text.contains("Requires="));
+        let limit: u64 = value("TimeoutStopSec=")
+            .trim_end_matches('s')
+            .parse()
+            .unwrap();
+        assert!(rmail_common::hold::STOP_GRACE.as_secs() + 5 <= limit);
+    }
+
+    #[test]
     fn the_units_can_write_where_the_configuration_puts_the_data() {
         let paths = rmail_common::config::StoragePaths::read(
             root().join("config/example.toml").to_str().unwrap(),

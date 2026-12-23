@@ -154,14 +154,18 @@ pub(crate) async fn handle_webmail<S: AsyncRead + AsyncWrite + Unpin>(
             return failure(reader, message.as_bytes()).await;
         }
         record_failure(peer);
-        return failure(reader, b"535 5.7.8 Authentication credentials invalid\r\n").await;
+        // Not 535: the account is not to blame, and its scheduled mail has
+        // to wait until the services agree on the secret again.
+        rmail_common::structured_log!("error", "smtpd", "webmail_secret_wrong", { "peer": peer.map(|peer| peer.to_string()) });
+        return failure(reader, b"454 4.7.0 Temporary authentication failure\r\n").await;
     }
     let user = String::from_utf8_lossy(user);
     let normalized = rmail_common::auth::normalize_login_name(&user).unwrap_or_default();
     let mailbox = match rmail_common::auth::lookup_mailbox(db_path, &normalized).await {
         Ok(Some(mailbox)) => mailbox,
         Ok(None) => {
-            return failure(reader, b"535 5.7.8 Authentication credentials invalid\r\n").await;
+            let reply = format!("{}\r\n", rmail_common::local_submit::UNKNOWN_ACCOUNT);
+            return failure(reader, reply.as_bytes()).await;
         }
         Err(error) => {
             rmail_common::structured_log!("error", "smtpd", "webmail_mailbox_lookup_failed", { "error": error.to_string() });

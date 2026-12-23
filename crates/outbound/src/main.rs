@@ -428,8 +428,12 @@ async fn run() -> anyhow::Result<()> {
         }
     );
 
-    let release_handle =
-        submission_address.map(|address| tokio::spawn(release_held_task(base.clone(), address)));
+    let (stop_releasing, release_stopped) = tokio::sync::oneshot::channel::<()>();
+    let release_handle = submission_address.map(|address| {
+        tokio::spawn(release_held_task(base.clone(), address, async {
+            let _ = release_stopped.await;
+        }))
+    });
     let tls_report_db = tls_report_setup.as_ref().map(|(path, _)| path.clone());
     let tls_report_handle = tls_report_setup
         .map(|(db_path, hostname)| tokio::spawn(tls_report_task(base.clone(), db_path, hostname)));
@@ -545,6 +549,8 @@ async fn run() -> anyhow::Result<()> {
         "info", "outbound", "shutdown_requested",
         { "active_deliveries": deliveries.len() }
     );
+    // Started first: it has until systemd loses patience, counted from now.
+    drop(stop_releasing);
     let drained = tokio::time::timeout(Duration::from_secs(30), async {
         while let Some(completed) = deliveries.join_next().await {
             if let Err(error) = completed {
@@ -569,7 +575,7 @@ async fn run() -> anyhow::Result<()> {
         handle.abort();
     }
     if let Some(handle) = release_handle {
-        handle.abort();
+        let _ = handle.await;
     }
     if let Some(db_path) = tls_report_db
         && let Err(error) = rmail_common::tlsrpt::flush(&db_path)
@@ -612,7 +618,11 @@ async fn start_etrn_queue_runs(base: &Path, maildrop_dir: &Path) {
 
 /// Release scheduled messages (RFC 4865 FUTURERELEASE, JMAP delayed send)
 /// when their time comes; see `rmail_common::hold`.
-async fn release_held_task(base: PathBuf, submission: std::net::SocketAddr) {
+async fn release_held_task(
+    base: PathBuf,
+    submission: std::net::SocketAddr,
+    stop: impl Future<Output = ()>,
+) {
     let root = base.clone();
     match tokio::task::spawn_blocking(move || rmail_common::hold::recover(&root)).await {
         Ok(Ok(0)) => {}
@@ -626,15 +636,9 @@ async fn release_held_task(base: PathBuf, submission: std::net::SocketAddr) {
             "error", "outbound", "held_recovery_failed", { "error": error.to_string() }
         ),
     }
-    let mut interval = tokio::time::interval(Duration::from_secs(15));
-    loop {
-        interval.tick().await;
-        if let Err(error) = rmail_common::hold::release_due(&base, submission).await {
-            rmail_common::structured_log!(
-                "error", "outbound", "held_release_failed", { "error": format!("{error:#}") }
-            );
-        }
-    }
+    rmail_common::hold::Releaser::new(&base, submission)
+        .run(stop, rmail_common::hold::STOP_GRACE)
+        .await;
 }
 
 fn positive_env(name: &str, default: usize) -> usize {

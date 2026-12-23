@@ -38,6 +38,7 @@ pub(crate) fn routes() -> Router<Shared> {
     Router::new()
         .route("/api/scheduled", get(scheduled))
         .route("/api/scheduled/{id}/cancel", post(cancel_scheduled))
+        .route("/api/scheduled/{id}/stop", post(stop_scheduled))
         .route("/api/identities", get(identities))
         .route("/api/identities/{id}", put(update_identity))
         .route(
@@ -309,6 +310,8 @@ struct Scheduled {
     problem: Option<String>,
     /// It can still be taken back.
     cancellable: bool,
+    /// It is sent, or may be, and would be sent again.
+    stoppable: bool,
 }
 
 async fn send(app: State<Shared>, headers: HeaderMap, body: Body) -> Response {
@@ -412,6 +415,7 @@ async fn send(app: State<Shared>, headers: HeaderMap, body: Body) -> Response {
                     subject,
                     problem: None,
                     cancellable: true,
+                    stoppable: false,
                 })
             }
             Err(error) => {
@@ -562,8 +566,8 @@ async fn save_draft(app: State<Shared>, headers: HeaderMap, body: Body) -> Respo
 // ---------------------------------------------------------------------------
 // Scheduled messages
 
-/// The signed-in user's waiting messages, soonest first. One that went to
-/// some of its recipients counts as sent.
+/// The signed-in user's waiting messages, soonest first, with those that
+/// are only sent again or that they could not be told about.
 async fn scheduled(app: State<Shared>, headers: HeaderMap) -> Response {
     let state = app.0;
     let session = match Session::signed_in(&state, &headers).await {
@@ -573,17 +577,13 @@ async fn scheduled(app: State<Shared>, headers: HeaderMap) -> Response {
     let result = blocking(move || {
         let mut out = Vec::new();
         for held in hold::waiting_for(&state.mail_root, &session.address)? {
-            // Sent, but for some who may still get it: those the sender
-            // hears about by mail, unless that notice cannot be delivered.
-            if held.partly_sent && held.unreported.is_empty() {
-                continue;
-            }
             let subject = hold::message(&state.mail_root, &held.id)?
                 .map(|data| rmail_common::mime::parse_message(&data).subject)
                 .unwrap_or_default();
             out.push(Scheduled {
                 problem: problem(&held),
                 cancellable: !held.may_be_sent(),
+                stoppable: held.may_be_sent() && !held.recipients.is_empty(),
                 id: held.id,
                 send_at: held.scheduled_for.unwrap_or(held.release_at),
                 recipients: held
@@ -622,8 +622,19 @@ fn problem(held: &hold::Held) -> Option<String> {
             failed.join("; ")
         ));
     }
+    if held.unconfirmed > 0 && !held.recipients.is_empty() {
+        return Some(
+            "May have been sent: there is no confirmation yet. Without one it is sent again \
+             later, unless you stop it."
+                .to_string(),
+        );
+    }
     let error = held.last_error.as_ref()?;
-    Some(format!("Not sent yet; it will be tried again: {error}"))
+    Some(if held.partly_sent {
+        format!("Sent to the others. For these it will be tried again: {error}")
+    } else {
+        format!("Not sent yet; it will be tried again: {error}")
+    })
 }
 
 /// The Message-ID header of a message, if any.
@@ -648,29 +659,26 @@ async fn cancel_scheduled(
     };
     let result = blocking(move || {
         let root = &state.mail_root;
-        let Ok(Some(held)) = hold::get(root, &id) else {
-            return Ok(Err(StatusCode::NOT_FOUND));
-        };
-        if !held.user.eq_ignore_ascii_case(&session.address) {
-            return Ok(Err(StatusCode::NOT_FOUND));
+        if !is_theirs(root, &id, &session) {
+            return Ok(Err(StatusCode::NOT_FOUND.into_response()));
         }
-        // From here on the worker cannot send it, nor has it done so since.
-        let Some(claim) = hold::Claim::take(root, &id)? else {
-            return Ok(Err(StatusCode::CONFLICT));
-        };
-        if claim.held.may_be_sent() {
-            // Too late for some: it is only tried again for the others.
-            claim.give_back()?;
-            return Ok(Err(StatusCode::CONFLICT));
-        }
-        // Without room for the draft it stays scheduled.
-        let draft = match back_to_drafts(root, &session, &claim.data) {
-            Ok(draft) => draft,
-            Err(error) => {
-                claim.give_back()?;
-                return Err(error);
+        // While it is claimed the worker cannot send it. Before that it may
+        // have, which the claimed entry says.
+        let claim = match hold::Claim::take(root, &id)? {
+            hold::Taken::Claimed(claim) if claim.held.may_be_sent() => {
+                return Ok(Err(conflict(ALREADY_SENT)));
+            }
+            hold::Taken::Claimed(claim) => claim,
+            hold::Taken::Busy => return Ok(Err(conflict(BEING_SENT))),
+            hold::Taken::Gone => {
+                return Ok(Err(conflict("the message is not scheduled any more")));
             }
         };
+        if claim.data.is_empty() {
+            anyhow::bail!("the message is missing on the server");
+        }
+        // Without room for the draft it stays scheduled.
+        let draft = back_to_drafts(root, &session, &claim.data)?;
         claim.remove()?;
         Ok(Ok(draft))
     })
@@ -679,12 +687,48 @@ async fn cancel_scheduled(
         Ok(Ok((folder, uid))) => {
             Json(serde_json::json!({ "folder": folder, "uid": uid })).into_response()
         }
-        Ok(Err(StatusCode::CONFLICT)) => {
-            rejected(StatusCode::CONFLICT, "the message has already been sent")
-        }
-        Ok(Err(status)) => status.into_response(),
+        Ok(Err(refusal)) => refusal,
         Err(error) => internal_error(error),
     }
+}
+
+const ALREADY_SENT: &str = "the message has already been sent";
+const BEING_SENT: &str = "the message is being sent right now";
+
+fn conflict(reason: &str) -> Response {
+    rejected(StatusCode::CONFLICT, reason)
+}
+
+fn is_theirs(root: &std::path::Path, id: &str, session: &Session) -> bool {
+    hold::get(root, id)
+        .ok()
+        .flatten()
+        .is_some_and(|held| held.user.eq_ignore_ascii_case(&session.address))
+}
+
+/// Do not send a message again that may have been sent.
+async fn stop_scheduled(
+    app: State<Shared>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let state = app.0;
+    let session = match Session::signed_in(&state, &headers).await {
+        Ok(session) => session,
+        Err(status) => return status.into_response(),
+    };
+    let result = blocking(move || {
+        if !is_theirs(&state.mail_root, &id, &session) {
+            return Ok(StatusCode::NOT_FOUND.into_response());
+        }
+        Ok(match hold::stop_sending(&state.mail_root, &id)? {
+            Some(true) => StatusCode::NO_CONTENT.into_response(),
+            Some(false) => conflict("the message has not been sent yet"),
+            None => conflict(BEING_SENT),
+        })
+    })
+    .await;
+    result.unwrap_or_else(internal_error)
 }
 
 /// Make a draft of a message taken back, from its Sent copy if there is one.
