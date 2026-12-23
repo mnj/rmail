@@ -10,12 +10,12 @@ import { ENCRYPTED, ProtectedMessage } from '../crypto/reader';
 import { BookingCard, InvitationCard } from '../invitation';
 import { MessageRef, OpenMessage, recipients } from '../maillist';
 import { RelatedPanel } from '../related';
-import { Api, Organize, addressList, can, formatFullDate, hasFlag, methodLabel } from '../types';
+import { Api, Organize, addressList, brief, can, formatFullDate, hasFlag, methodLabel } from '../types';
 import { Banner, IconButton, Menu, useNarrower } from '../ui';
 import { MessageFrame, TextMessage } from './frame';
 import { useInsights } from './insights';
 import { Attachments, LabelChips, MoveItems } from './parts';
-import { namesOthers, senderNotes, splitSender, straight } from './sender';
+import { namesOthers, senderContact, senderNotes, splitSender, straight } from './sender';
 import { Mail, allowed } from './state';
 
 export type Answer = 'reply' | 'all' | 'forward';
@@ -37,7 +37,7 @@ function Head({ message, address, onSaveContact }: { message: OpenMessage; addre
       <div className="avatar" aria-hidden="true">{/[\p{L}\p{N}]/u.exec(from.name)?.[0].toUpperCase() ?? '?'}</div>
       <div className="head-text">
         {/* Each on its own: a name with marks that turn text around does not turn the address around. */}
-        <div><bdi><strong>{from.name || '(unknown)'}</strong></bdi>{from.address && from.address !== from.name && <bdi className="head-address">{from.address}</bdi>}</div>
+        <div><bdi><strong>{brief(from.name, 160) || '(unknown)'}</strong></bdi>{from.address && from.address !== from.name && <bdi className="head-address">{brief(from.address, 320)}</bdi>}</div>
         <button className="head-more" aria-expanded={more} title="Header details" onClick={() => setMore(!more)}>
           <span>To {recipients(message.to || address)}{message.cc && `, cc ${recipients(message.cc)}`}</span><ChevronDown size={14} />
         </button>
@@ -45,8 +45,8 @@ function Head({ message, address, onSaveContact }: { message: OpenMessage; addre
       <time className="muted small" title={message.date}>{formatFullDate(message.internal_date)}</time>
       {more && (
         <dl className="head-details">
-          {lines.filter(([, values]) => values.length).map(([label, values]) => <div key={label}><dt>{label}</dt><dd>{values.map((value, i) => <div key={i}>{straight(value)}</div>)}</dd></div>)}
-          <button className="link" onClick={() => onSaveContact({ name: from.name, email: from.address })}>Add {straight(from.name || from.address)} to contacts</button>
+          {lines.filter(([, values]) => values.length).map(([label, values]) => <div key={label}><dt>{label}</dt><dd>{values.map((value, i) => <div key={i}>{straight(brief(value, 1000))}</div>)}</dd></div>)}
+          <button className="link" onClick={() => onSaveContact(senderContact(message.from))}>Add {straight(brief(from.name, 160) || 'the sender')} to contacts</button>
         </dl>
       )}
     </div>
@@ -169,7 +169,7 @@ export function Reader({ api, mail, address, own: addresses, canSend, crypto, or
                   {allowed(openFolder, 'mark_unread') && <button role="menuitem" onClick={() => { close(); mail.markUnread(openRef); }}><MailIcon size={16} />Mark unread</button>}
                   <div role="separator" />
                 </>}
-                {selected && <button role="menuitem" onClick={() => { close(); onSaveContact({ name: splitSender(selected.from).name, email: splitSender(selected.from).address }); }}><BookUser size={16} />Add sender to contacts</button>}
+                {selected && <button role="menuitem" onClick={() => { close(); onSaveContact(senderContact(selected.from)); }}><BookUser size={16} />Add sender to contacts</button>}
                 <button role="menuitem" onClick={() => { close(); onSource(openRef); }}><Code2 size={16} />View source</button>
                 <a role="menuitem" href={`${folderPath(openRef.folder)}/messages/${openRef.uid}/raw?download=1`} download onClick={close}><Download size={16} />Download .eml</a>
               </>)}

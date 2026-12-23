@@ -5,7 +5,8 @@ import { useEffect, useRef, useState } from 'react';
 import { BookUser, CalendarDays, FileText, Search, Sparkles, Tag, X } from 'lucide-react';
 import { folderPath } from '../api';
 import { ContactSeed } from '../contacts';
-import { Api, ApiError, Label, LabelPreview, MessageDetail, Organize, providerName, splitAddress } from '../types';
+import { Api, ApiError, Label, LabelPreview, MessageDetail, Organize, providerName } from '../types';
+import { isAddress, senderContact } from './sender';
 import { IconButton, Menu } from '../ui';
 
 type FoundEvent = { title: string; date: string; start: string | null; end: string | null; location: string | null };
@@ -169,7 +170,7 @@ export function useInsights({ api, folder, message, organize, onLabelsChanged, o
               <span><strong>{found.contact.name || found.contact.email || found.contact.phone}</strong>
                 <small className="muted">{[found.contact.title, found.contact.organization, found.contact.email, found.contact.phone].filter(Boolean).join(' · ')}</small></span>
               <button className="secondary small-button" onClick={() => onSaveContact({
-                name: found.contact!.name ?? undefined, email: found.contact!.email ?? (splitAddress(message.from).address || undefined),
+                name: found.contact!.name ?? undefined, email: isAddress(found.contact!.email ?? '') ? found.contact!.email! : senderContact(message.from).email || undefined,
                 phone: found.contact!.phone ?? undefined, org: found.contact!.organization ?? undefined, title: found.contact!.title ?? undefined,
               })}>Save contact</button>
             </li>

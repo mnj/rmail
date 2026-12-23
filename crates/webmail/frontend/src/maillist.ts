@@ -1,7 +1,7 @@
 // The message list as data: which folder and search it shows, its rows, and
 // how pages, refreshes and the user's own changes are applied to it. Kept out
 // of the component so the rules (and the races they guard against) are tested.
-import type { Message, MessageDetail, MessagePage } from './types';
+import { Message, MessageDetail, MessagePage, addressList, brief, splitAddress } from './types';
 
 /**
  * Which message is meant. A UID says nothing without its folder, or once that
@@ -179,13 +179,9 @@ export type Ticket = {
 
 /** Who a message went to, for the rows of Sent and Drafts: names, and how many more. */
 export function recipients(to: string): string {
-  // Commas inside a quoted name do not separate addresses.
-  const people = (to.match(/(?:"(?:\\.|[^"\\])*"|[^,"])+/g) ?? []).map((part) => part.trim()).filter(Boolean).map((part) => {
-    const match = /^(.*?)\s*<([^>]*)>$/.exec(part);
-    return (match?.[1].replace(/^"(.*)"$/, '$1').replace(/\\(.)/g, '$1').trim() || match?.[2] || part);
-  });
+  const people = addressList(to);
   if (!people.length) return '(no recipient)';
-  const shown = people.slice(0, 3).join(', ');
+  const shown = people.slice(0, 3).map((one) => brief(splitAddress(one).name, 160)).join(', ');
   return people.length > 3 ? `${shown} +${people.length - 3}` : shown;
 }
 

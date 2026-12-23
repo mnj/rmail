@@ -191,6 +191,10 @@ test('recipients', () => {
   expect(recipients('A <a@x>, B <b@x>, C <c@x>, D <d@x>, E <e@x>')).toBe('A, B, C +2');
   expect(recipients('"A \\"Al\\" B" <a@x>')).toBe('A "Al" B');
   expect(recipients(' ')).toBe('(no recipient)');
+  // Whatever is in the header, the page does not wait for it.
+  const started = performance.now();
+  for (const piece of ['\\"', '"', '",', ' ', '<', ' <a@b>', ',']) recipients(`"${piece.repeat(200000)}`);
+  expect(performance.now() - started).toBeLessThan(4000);
 });
 
 describe('ticking', () => {

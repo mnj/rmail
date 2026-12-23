@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import { decodePunycode, mixesScripts, readable, related } from './domains';
-import { namesOthers, ownAddresses, senderNotes, splitSender, straight } from './sender';
+import { isAddress, namesOthers, ownAddresses, senderContact, senderNotes, splitSender, straight } from './sender';
 
 /** Alice, who also has an address at another domain, and two contacts. */
 const known = { own: ['alice@example.com', 'alice@firm.example'], contacts: ['Sam@partner.test', 'list@lists.example'] };
@@ -34,6 +34,11 @@ const cases: Record<'none' | 'blue' | 'red', [what: string, from: string, reply_
     ['an own address with a comment', 'jo@example.com (Smith, Jo)'],
     ['an own address that names itself twice', '"jo@example.com" <jo@example.com> (jo@example.com)'],
     ['an own address in capitals', '<JO@EXAMPLE.COM>'],
+    ['a domain that begins like the reader’s, writing from it', 'it@example.com-ltd.test'],
+    ['the same with a name', '"it@example.com-ltd.test" <it@example.com-ltd.test>'],
+    ['an own address with blanks in the brackets', 'Jo < jo@example.com >'],
+    ['an own address and a quoted mailbox', '"jo doe"@example.com'],
+    ['an own address without its brackets', 'Jo Doe jo@example.com'],
     ['a time and a place', '"Lunch @ 12.30" <jo@x.test>'],
   ],
   blue: [
@@ -65,6 +70,9 @@ const cases: Record<'none' | 'blue' | 'red', [what: string, from: string, reply_
     ['a name at a company', '"Sarah @ Monday.com" <sarah@mondaymail.test>'],
     ['a longer domain that starts like the reader’s', '"bob@example.community" <x@other.test>'],
     ['one that goes on after it', '"bob@example.com.other.test" <x@evil.test>'],
+    ['one that goes on with a hyphen', '"bob@example.com-ltd.test" <x@evil.test>'],
+    ['two addresses, and the last is the reader’s', 'CEO <eve@evil.test> <ceo@example.com>'],
+    ['the same with names', 'Eve <eve@evil.test>, CEO <ceo@example.com>'],
     ['one that ends like it', '"bob@notexample.com" <x@evil.test>'],
     ['a misspelled one', '"ceo@examp1e.com" <x@evil.test>'],
     ['others in the name of an own address', '"bob@contoso.com" <crm@example.com>'],
@@ -88,6 +96,13 @@ const cases: Record<'none' | 'blue' | 'red', [what: string, from: string, reply_
     ['the reader’s domain as the name', 'Firm.example <x@evil.test>'],
     ['the same as the sender’s mailbox', 'example.com <example.com@evil.test>'],
     ['the reader’s domain with a Cyrillic letter', '"ceo@exаmple.com" <x@evil.test>'],
+    ['a middle dot', '"ceo@example·com" <x@evil.test>'],
+    ['another hyphen in a line', '"ceo@example.com‐PayPal" <x@evil.test>'],
+    ['quoted pairs', '"ceo\\@example\\.com" <x@evil.test>'],
+    ['quoted pairs without the quotes', 'ceo\\@exam\\ple.com <x@evil.test>'],
+    ['blanks in the brackets', 'CEO <ceo@example.com> < eve@evil.test >'],
+    ['the domain in quotes', '"ceo@‘example.com’" <x@evil.test>'],
+    ['no proper address at all', 'ceo@example.com@'],
     ['two at signs', '"ceo@@example.com" <x@evil.test>'],
     ['a space in the domain', '"ceo@example. com" <x@evil.test>'],
     ['quotes around the mailbox', '"\'ceo\'@example.com" <x@evil.test>'],
@@ -97,9 +112,7 @@ const cases: Record<'none' | 'blue' | 'red', [what: string, from: string, reply_
     ['a space between all letters', '"c e o @ e x a m p l e . c o m" <x@evil.test>'],
     ['a dash after it', '"ceo@example.com-PayPal" <x@evil.test>'],
     ['two addresses in brackets', 'CEO <ceo@example.com> <eve@evil.test>'],
-    ['the same the other way round', 'CEO <eve@evil.test> <ceo@example.com>'],
     ['two addresses without', 'ceo@example.com, eve@evil.test'],
-    ['the same with names, the other way round', 'Eve <eve@evil.test>, CEO <ceo@example.com>'],
     ['the domain alone in a comment', '"ceo" <eve@evil.test> (@example.com)'],
     ['an address in the mailbox', '"ceo@example.com"@evil.test'],
     ['the same without quotes', 'ceo@example.com@evil.test'],
@@ -158,6 +171,30 @@ describe('notes about the sender', () => {
     expect(notes('"ceo@example. com" <eve@evil.test>')[0].text).toBe('The sender calls itself “ceo@example. com”, but the address is eve@evil.test.');
   });
 
+  test('a warning gives an address only when the line does', () => {
+    expect(notes('ceo@@example.com')[0].text).toBe('The sender calls itself “ceo@@example.com”, but the line gives no proper address.');
+    expect(notes('"ceo@example.com" <no address, trust me>')[0].text).toBe('The sender calls itself ceo@example.com, but the line gives no proper address.');
+    expect(notes('CEO <ceo@example.com> < eve@evil.test >')[0].text).toBe('The sender calls itself ceo@example.com, but the address is eve@evil.test.');
+    expect(notes('Eve <eve@evil.test>, CEO <ceo@example.com>')).toEqual([{ suspicious: false, text: 'The sender line gives several addresses: eve@evil.test, ceo@example.com.' }]);
+    expect(notes(Array.from({ length: 8 }, (_, i) => `u${i}@a.test`).join(', '))[0].text).toBe('The sender line gives several addresses: u0@a.test, u1@a.test, u2@a.test, u3@a.test, u4@a.test and 3 more.');
+  });
+
+  test('only an address goes into the address book', () => {
+    expect(['a@b.test', '"jo doe"@b.test', 'jo@müller.de', 'jo+x@b'].map(isAddress)).toEqual([true, true, true, true]);
+    expect(['', 'jo', '@b.test', 'jo@', 'a@b@c', 'a b@c.test', '<a@b.test>', 'a@b.test,', `${'a'.repeat(400)}@b.test`].map(isAddress)).toEqual(Array(9).fill(false));
+    expect(senderContact('Jo < jo@x.test >')).toEqual({ name: 'Jo', email: 'jo@x.test' });
+    expect(senderContact('Jo <call me>').email).toBe('');
+    expect(senderContact('Jo <j\u200bo@x.test>').email).toBe('');
+    expect(senderContact(`${'J'.repeat(5000)} <jo@x.test>`)).toEqual({ name: `${'J'.repeat(160)}…`, email: 'jo@x.test' });
+  });
+
+  test('a check that fails says so, and only that', () => {
+    const broken = { own: [null as unknown as string], contacts: [] };
+    expect(senderNotes({ from: 'Jo <jo@x.test>', reply_to: '' }, broken)).toEqual([{ suspicious: false, text: 'The sender of this message could not be checked.' }]);
+    expect(senderNotes({ from: null as unknown as string, reply_to: '' }, known)).toHaveLength(1);
+    expect(namesOthers(null as unknown as string)).toBe(false);
+  });
+
   test('the people of a mailbox shared with the reader are the reader’s own', () => {
     const folder = { name: 'x', special_use: null, messages: 0, unread: 0 };
     const own = ownAddresses('alice@example.com', [{ id: '1', name: '', email: 'alice@firm.example', text_signature: '', html_signature: '' }], [folder, { ...folder, owner: 'team@partner.test' }, { ...folder, owner: 'team@partner.test' }]);
@@ -179,12 +216,79 @@ describe('notes about the sender', () => {
     expect(notes('"bob@contoso.com via Dev" <dev@lists.test>', 'bob@contoso.com').map((note) => note.suspicious)).toEqual([false, false]);
   });
 
-  test('a header nobody can read does not break it, and a long one does not hold it up', () => {
-    for (const from of ['', '<>', '@', 'a@b@c <d', '"x', '()', ')', '\ud800@x.y']) expect(() => notes(from, '<<>>,;,')).not.toThrow();
-    const started = performance.now();
-    for (const piece of ['a', '@', '<', '<@', '"\\', 'a@ example.', '@e x', 'a@', 'a.', '(', '<', ' ', '"', '[at]', '()', 'a@b.']) notes(`${piece.repeat(50000)} <x@y.test> (${piece.repeat(50000)})`);
-    expect(performance.now() - started).toBeLessThan(5000);
+  test('a header nobody can read does not break it', () => {
+    for (const from of ['', '<>', '< >', '@', 'a@b@c <d', '"x', '()', ')', '\\', '"\\', '\ud800@x.y', 'x@\udc00.y']) for (const reply_to of ['', '<<>>,;,', from]) sound(from, known, reply_to);
   });
+});
+
+/** The notes, made without a failure and in a time that nobody notices, also on a machine with ten times as much to do. */
+function sound(from: string, whom = known, reply_to = '') {
+  const started = performance.now();
+  const all = senderNotes({ from, reply_to }, whom);
+  namesOthers(from);
+  senderContact(from);
+  const took = performance.now() - started;
+  const what = `${JSON.stringify(from.slice(0, 300))} for ${whom.own.join()}`;
+  if (took > 400) throw new Error(`${Math.round(took)} ms: ${what}`);
+  if (all.some((note) => note.text.includes('could not be checked'))) throw new Error(`failed: ${what}`);
+  return all;
+}
+
+describe('any line at all', () => {
+  /** The same numbers in every run: a line that fails does so again. */
+  let state = 0;
+  const random = (below: number) => {
+    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+    return Math.floor((state / 2 ** 32) * below);
+  };
+  const pick = <T>(list: readonly T[]) => list[random(list.length)];
+  const pieces = [
+    ...'abzABZ019 .,;:-_+*?^$|/\\()[]{}<>"\'`~!#%&=@\t\n', '@@', ' @ ', '[at]', '(dot)', ' via ', 'com', '.com', 'xn--', '...', '--',
+    'é', 'e\u0301', '\u0301', '\u0323\u0301\u0316', '\u05b0', '\u0344', '\u034f', 'ｶﾞ', 'ﾟ', 'ﷺ', '①', 'ß', 'İ', 'ŀ', 'ﬁ', '・', '·', '‐', '−', '\u00ad', '\u200b', '\u200d', '\u2060', '\u2800', '\u3164', '\u00a0', '\u3000', '\u0000', '\u007f',
+    '\u200f', '\u202c', '\u2066', 'שלום', 'عرب', 'ру', 'ελ', '日本', '한', 'ไทย', '👩‍💻', '𝒜', '\u{e0041}', '\ud800', '\udc00', '＠', '．', '。', '﹫',
+  ];
+  const junk = (most: number, from: readonly string[] = pieces) => Array.from({ length: random(most) }, () => pick(from)).join('');
+  const long = 'l'.repeat(63);
+  const domains = [
+    'north-wind.example', 'a-b-c.co.uk', 'x--y.test', 'xn--mller-kva.example', 'müller.example', 'bücher-café.example', 'xn--80ak6aa92e.test', '1und1.example', '123.test', '4-2.example', 'intranet', 'my-host', 'shop.co.uk',
+    `${long}.example`, `${long}.${long}.example`, `${'a-'.repeat(31)}a.example`, 'EXAMPLE.Org', 'mail.corp.example', 'почта.example', '例え.example',
+  ];
+
+  test('random lines', () => {
+    for (let i = 0; i < 6000; i += 1) sound(junk(40), { own: [`jo@${pick(domains)}`, `jo@${pick(domains)}`], contacts: [`x@${pick(domains)}`, junk(6)] }, junk(20));
+  });
+
+  test('another’s mail with an address of the reader’s domain is always red', () => {
+    for (let i = 0; i < 6000; i += 1) {
+      const domain = pick(domains);
+      const shown = pick([domain, domain.toUpperCase(), [...domain].join('\u200b'), domain.replaceAll('-', '‐'), domain.replaceAll('.', '．'), domain.replaceAll('.', '\\.'), [...domain].join(' '), `help.${domain}`]);
+      const from = `${junk(12)}ceo@${shown}${pick([' ', ',', ';', '"', ')', '>', '!', '\u200b', ' via '])}${junk(12)} <eve@evil.test>`;
+      const all = sound(from, { own: [`jo@${domain}`], contacts: [] });
+      if (!all.some((note) => note.suspicious)) throw new Error(`not red for ${domain}: ${JSON.stringify(from)}`);
+    }
+  });
+
+  test('plain mail from the reader’s domain is never red', () => {
+    const calm = pieces.filter((piece) => !/["\\]/.test(piece));
+    for (let i = 0; i < 6000; i += 1) {
+      const domain = pick(domains);
+      const from = pick([`Jo Doe <jo@${domain}>`, `jo@${domain}`, `"Doe, Jo" <jo@${domain}>`, `jo@${domain} (Jo Doe)`, `"${junk(12, calm)}" <jo@${domain}>`, `"jo@${domain}" <al@${domain}>`]);
+      const all = sound(from, { own: [`alice@${domain}`], contacts: ['bob@contoso.test'] });
+      if (all.some((note) => note.suspicious)) throw new Error(`red for ${domain}: ${JSON.stringify(from)}: ${all[0].text}`);
+    }
+  });
+
+  test('endless ones are not looked at for long, and never passed over', () => {
+    const repeated = [...pieces, '<@', '"\\', '\\"', ',"', 'a@ example.', '@e x', 'a@', 'a.', 'a@b.', 'a@b.c,', '<a@b.c>', '\u0301\u0323', 'ﾞ\u0301', '\u0301\u200b', '@north-', 'north-wind.'];
+    const whom = { own: domains.map((domain) => `jo@${domain}`), contacts: Array.from({ length: 5000 }, (_, i) => `u${i}@contacts${i % 50}.test`) };
+    for (const piece of repeated) for (const length of [1900, 19000, 430000]) {
+      const run = piece.repeat(Math.ceil(length / piece.length));
+      for (const from of [`${run} <x@y.test> (${run})`, `ceo@north-wind.example${run} <x@evil.test>`, `"${run}ceo@north-wind.example" <x@evil.test>`]) {
+        const all = sound(from, whom, `${run} <x@y.test>`);
+        if (length > 400000 && !all.some((note) => note.suspicious)) throw new Error(`passed over: ${JSON.stringify(piece)}`);
+      }
+    }
+  }, 60000);
 });
 
 test('punycode, as in RFC 3492 and in use', () => {

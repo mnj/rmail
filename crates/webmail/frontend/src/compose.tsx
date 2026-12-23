@@ -7,7 +7,7 @@ import { Security, Technology, protect, technologies } from './crypto/compose';
 import { REWRITE_STYLES, RewriteStyle, assist, attachTextareaGhost, ghostTextPlugin, insertIntoTextarea } from './assist';
 import { EditorHandle, EditorPlugin, RichEditor, escapeHtml, textToHtml } from './editor';
 import {
-  Api, Attachment, ComposePrefs, Contact, Identity, MessageDetail, SendResult, addressList, addressParts, formatAddress, formatFullDate, formatSize, otherRecipients, splitAddress,
+  Api, Attachment, ComposePrefs, Contact, Identity, MessageDetail, SendResult, addressList, addressParts, formatAddress, formatFullDate, formatSize, otherRecipients, splitAddress, trimLines,
 } from './types';
 import { Stored, Upload, filesAfterSave } from './draftfiles';
 import { useBack } from './ui';
@@ -116,7 +116,7 @@ function htmlToTextWithLinks(html: string): string {
     if (block.tagName === 'LI') block.prepend(doc.createTextNode('- '));
     block.append(doc.createTextNode('\n'));
   }
-  return (doc.body.textContent || '').replace(/\u00a0/g, ' ').replace(/[ \t]+\n/g, '\n').trim();
+  return trimLines((doc.body.textContent || '').replace(/\u00a0/g, ' ')).trim();
 }
 
 function readFile(file: File): Promise<Upload> {

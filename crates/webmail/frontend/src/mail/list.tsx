@@ -3,7 +3,7 @@ import React, { memo, useMemo, useRef } from 'react';
 import { AlertOctagon, AlertTriangle, Archive, FolderInput, Mail as MailIcon, MailOpen, Menu as MenuIcon, MoreHorizontal, Paperclip, PenSquare, Plane, RefreshCw, Search, Sparkles, Star, Trash2, X } from 'lucide-react';
 import { Group, Row, groupRows, recipients, refKey, rowDate } from '../maillist';
 import { formatRoute } from '../routes';
-import { Folder, can, hasFlag, methodLabel } from '../types';
+import { Folder, brief, can, hasFlag, methodLabel } from '../types';
 import { Banner, IconButton, Menu, plainClick, useNarrower } from '../ui';
 import { LabelChips, MoveItems } from './parts';
 import { splitSender } from './sender';
@@ -42,7 +42,7 @@ const MessageRow = memo(function MessageRow({ m, query, meaning, folder, outgoin
         {unread && <span className="sr-only">Unread. </span>}
         {outgoing
           ? <span className="from" title={m.to}>To: {recipients(m.to)}</span>
-          : <span className="from" title={from.address}>{from.name || '(unknown)'}</span>}
+          : <span className="from" title={brief(from.address, 320)}>{brief(from.name, 160) || '(unknown)'}</span>}
         <span className="date">{m.has_attachments && <Paperclip size={13} aria-label="Has attachments" />}{date}</span>
         <span className="subject">{m.subject || '(no subject)'}</span>
         <span className="snippet">{m.snippet}</span>

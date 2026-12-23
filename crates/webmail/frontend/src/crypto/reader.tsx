@@ -7,6 +7,8 @@ import { ReactNode, useEffect, useMemo, useRef, useState } from 'react';
 import DOMPurify from 'dompurify';
 import { Download, Lock, ShieldAlert, ShieldCheck, ShieldQuestion, Unlock } from 'lucide-react';
 import { MessageFrame, TextMessage } from '../mail/frame';
+import { senderContact, splitSender } from '../mail/sender';
+import { blockOf } from '../types';
 import { Banner } from '../ui';
 import { Crypto } from './hook';
 import * as keys from './keys';
@@ -57,7 +59,8 @@ async function fetchRaw(folder: string, uid: number): Promise<string> {
 }
 
 function senderAddress(from: string): string {
-  return (/<([^>]+)>/.exec(from)?.[1] ?? from).trim().toLowerCase();
+  // The one that the header shows.
+  return (senderContact(from).email || splitSender(from).address).toLowerCase();
 }
 
 /** Open an entity: decrypt and check signatures, layer by layer. */
@@ -132,19 +135,19 @@ async function open(entity: string, crypto: Crypto, from: string, depth = 0): Pr
 async function openInline(text: string, crypto: Crypto): Promise<Opened> {
   const state = crypto.state!;
   const pgpPublic = state.publicKeys.filter((k) => k.kind === 'pgp').map((k) => k.data);
-  const signedBlock = /-----BEGIN PGP SIGNED MESSAGE-----[\s\S]*?-----END PGP SIGNATURE-----/.exec(text);
+  const signedBlock = blockOf(text, '-----BEGIN PGP SIGNED MESSAGE-----', '-----END PGP SIGNATURE-----');
   if (signedBlock) {
-    const result = await pgp.verifyCleartext(signedBlock[0], pgpPublic);
+    const result = await pgp.verifyCleartext(signedBlock, pgpPublic);
     return { shown: { text: result.text, html: null, attachments: [], unread: null }, verdicts: [{ kind: 'pgp', ...result.verdict }] };
   }
-  const block = /-----BEGIN PGP MESSAGE-----[\s\S]*?-----END PGP MESSAGE-----/.exec(text);
+  const block = blockOf(text, '-----BEGIN PGP MESSAGE-----', '-----END PGP MESSAGE-----');
   if (!block) throw new Error('The encrypted block is missing.');
-  const ids = await pgp.recipientsOf(block[0]);
+  const ids = await pgp.recipientsOf(block);
   const candidates = await pgp.matchingKeys(state.keys.filter((k) => k.kind === 'pgp'), ids);
   const own = state.keys.find((k) => candidates.includes(k.id));
   if (!own) throw new Error('This message was not encrypted to any of your OpenPGP keys.');
   if (!(await keys.ensureUnlocked(own, crypto.ask))) throw new Error('cancelled');
-  const result = await pgp.decrypt(block[0], [keys.openedPgp(own.id)!], pgpPublic);
+  const result = await pgp.decrypt(block, [keys.openedPgp(own.id)!], pgpPublic);
   const decoded = new TextDecoder().decode(binaryToBytes(result.data));
   return { shown: { text: decoded, html: null, attachments: [], unread: null }, verdicts: result.verdict ? [{ kind: 'pgp', ...result.verdict }] : [] };
 }

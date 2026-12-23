@@ -114,6 +114,11 @@ const seeded = [
   { subject: 'Sample via', from: 'ceo@example.com via PayPal <eve@evil.test>' },
   { subject: 'Sample pushed', from: `ceo@example.com${' '.repeat(2400)} <eve@evil.test>` },
   { subject: 'Sample twice', from: 'CEO <ceo@example.com> <eve@evil.test>' },
+  { subject: 'Sample hyphen', from: 'ceo@north-wind.example via PayPal <eve@evil.test>' },
+  { subject: 'Sample umlaut', from: 'ceo@müller.example <eve@evil.test>' },
+  { subject: 'Sample colleague', from: 'Jo Doe <jo@north-wind.example>' },
+  { subject: 'Sample several', from: 'Eve <eve@evil.test> <jo@north-wind.example>' },
+  { subject: 'Sample endless', from: `${'\u0301\u0323'.repeat(50000)} <eve@evil.test>` },
   { subject: 'Sample contact', from: 'marcus@contoso.test (Shared document) <share@elsewhere.test>' },
   { subject: 'Sample desk', from: 'customer@gmail.com <support@company.zendesk.com>' },
   { subject: 'Sample list', from: 'bob@contoso.test via Dev list <dev@lists.test>' },
@@ -514,6 +519,16 @@ const checks = {
         await openRow(page, subject);
         expect(await page.isVisible('.letter-head .banner.danger:has-text("ceo@example.com"):has-text("eve@evil.test")') && await page.textContent('.head-address') === 'eve@evil.test', `${subject}: no warning, or another address`);
       }
+      expect((await ask(page, 'GET', '/api/identities')).filter((one) => /^alice@(?:north-wind|xn--mller-kva)\.example$/.test(one.email)).length === 2, 'the demo has no domains with a hyphen');
+      for (const [subject, tone, text] of [['hyphen', 'danger', 'ceo@north-wind.example'], ['umlaut', 'danger', 'ceo@müller.example'], ['several', 'info', 'several addresses: eve@evil.test, jo@north-wind.example'], ['endless', 'danger', 'unusually long']]) {
+        const asked = Date.now();
+        await openRow(page, `Sample ${subject}`);
+        expect(Date.now() - asked < 8000, `Sample ${subject} takes ${Date.now() - asked} ms`);
+        expect(await page.isVisible(`.letter-head .banner.${tone}:has-text(${JSON.stringify(text)})`), `Sample ${subject}: not noted`);
+      }
+      expect((await page.locator('.message-head').boundingBox()).height < 200, 'an endless name fills the page');
+      await openRow(page, 'Sample colleague');
+      expect((await page.locator('.letter-head .banner').count()) === 0, 'a note about a colleague');
       await openRow(page, 'Sample contact');
       await page.waitForSelector('.letter-head .banner.danger:has-text("marcus@contoso.test")');
       await openRow(page, 'Sample desk');

@@ -159,6 +159,26 @@ export function splitAddress(value: string): { name: string; address: string } {
   return { name: text, address: text };
 }
 
+/** The beginning of a text that somebody else wrote, for a place that has room for a line. Marks on marks would cover what is above. */
+export function brief(text: string, length: number): string {
+  const start = text.length > length ? `${text.slice(0, length).replace(/[\ud800-\udbff]$/, '')}…` : text;
+  return start.replace(/(\p{M}{4})\p{M}+/gu, '$1');
+}
+
+/** Without the blanks at the ends of lines, in one pass: a pattern for them starts over at every blank. */
+export const trimLines = (text: string) => text.split('\n').map((line) => {
+  let end = line.length;
+  while (end > 0 && (line[end - 1] === ' ' || line[end - 1] === '\t')) end -= 1;
+  return line.slice(0, end);
+}).join('\n');
+
+/** The first block from `begin` to `end` in a text. */
+export function blockOf(text: string, begin: string, end: string): string | null {
+  const from = text.indexOf(begin);
+  const to = from < 0 ? -1 : text.indexOf(end, from + begin.length);
+  return to < 0 ? null : text.slice(from, to + end.length);
+}
+
 /** Whom reply-all adds to the one replied to: every other recipient but `self`. */
 export function otherRecipients(message: Pick<MessageDetail, 'from' | 'reply_to' | 'to' | 'cc'>, self: string): string[] {
   const addressOf = (value: string) => splitAddress(value).address.toLowerCase();

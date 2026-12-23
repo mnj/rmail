@@ -140,6 +140,10 @@ admin("/api/login", "POST", {"username": "admin", "password": PASSWORD})
 admin("/api/routing/alias", "POST", {"address": "hello@example.com", "targets": ["alice@example.com", "bob@example.com"]})
 admin("/api/routing/alias", "POST", {"address": "postmaster@example.com", "targets": ["ops@example.org"]})
 admin("/api/routing/alias", "POST", {"address": "billing@example.com", "targets": ["support@example.com"]})
+# Alice's other addresses, in domains with a hyphen and with letters outside ASCII.
+OTHERS = ["alice@north-wind.example", "alice@xn--mller-kva.example"]
+for address in OTHERS:
+    admin("/api/routing/alias", "POST", {"address": address, "targets": ["alice@example.com"]})
 admin("/api/routing/catchall", "POST", {"domain": "example.org", "target": "ops@example.org"})
 
 # Authenticated submission to .test domains: they never resolve, so the messages stay queued.
@@ -190,6 +194,15 @@ for uid, name, email in [
         headers={"Authorization": auth, "Content-Type": "text/vcard; charset=utf-8"},
     )
     urllib.request.urlopen(request, context=TLS).read()
+
+# She writes as her other addresses too.
+request = {"using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:submission"], "methodCalls": [
+    ["Identity/set", {"create": {f"new{n}": {"name": "Alice Chen", "email": address} for n, address in enumerate(OTHERS)}}, "0"]]}
+answer = json.load(urllib.request.urlopen(urllib.request.Request(
+    "https://127.0.0.1:18081/jmap/api", method="POST", data=json.dumps(request).encode(),
+    headers={"Authorization": auth, "Content-Type": "application/json"},
+), context=TLS))
+assert len(answer["methodResponses"][0][1].get("created") or {}) == len(OTHERS), answer
 
 # A meeting Alice organizes, and Sofia proposing another time for it.
 def counter_day(days, hour):
