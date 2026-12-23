@@ -11,6 +11,7 @@ use std::process::Command;
 
 use super::access::{Found, ServiceUser};
 use super::chain::Chain;
+use super::deadline::Deadline;
 use super::local::{CertificateFile, Local};
 use super::probe::{Answer, Probes};
 use super::tests::*;
@@ -766,7 +767,7 @@ async fn a_folder_that_is_swapped_after_the_check_leads_nowhere() {
         // one that a test may give files to.
         let mut user = me();
         (user.uid, user.groups) = (user.uid + 1, Vec::new());
-        let mut files = super::local::files(&mail, &db, Some(&user)).unwrap();
+        let mut files = super::local::files(&mail, &db, Some(&user), &Deadline::far()).unwrap();
         files.found.open_above(&top);
         machine.local.user = Ok(user);
         machine.local.config.global.mail_root = mail.display().to_string();
@@ -823,7 +824,8 @@ async fn a_copy_that_lost_its_owners_can_be_given_as_a_whole() {
     }
     let mut user = me();
     (user.uid, user.groups) = (user.uid + 1, Vec::new());
-    let mut files = super::local::files(&mail, &machine.server.db(), Some(&user)).unwrap();
+    let mut files =
+        super::local::files(&mail, &machine.server.db(), Some(&user), &Deadline::far()).unwrap();
     files.found.open_above(&mail);
     files.found.all_roots(&mail);
     machine.local.user = Ok(user);

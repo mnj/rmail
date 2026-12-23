@@ -3,12 +3,13 @@
 //! Everything is read as it is. A part that cannot be read keeps the
 //! reason ([`Fact`]), so its check can say so and the others still work.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -23,8 +24,10 @@ use crate::feedback::Unrecorded;
 use crate::heartbeat;
 use crate::transport::RouteAction;
 
+use super::SHOWN;
 use super::access::{Entry, Found, MAX_HANDED_OVER, Patience, ServiceUser};
 use super::chain::Chain;
+use super::deadline::{Deadline, TOO_LONG, is_too_long, reason};
 use super::dismissed::Extent;
 use super::outbound::Observed;
 
@@ -44,10 +47,30 @@ pub(super) const FAILED_DAYS: i64 = 7;
 pub const QUOTA_WARNING_PERCENT: u64 = 90;
 const DAY: i64 = 86_400;
 
+/// How long all of it may take: whoever asked is waiting, and so is everybody
+/// who asks the console meanwhile. What follows are the shares of the parts
+/// that grow with the server, in the order they are looked at. The first is
+/// for all of the main database, and the settings may take longer: without
+/// them nothing can be checked.
+const ALL_TIME: Duration = Duration::from_secs(9);
+const DATABASE_TIME: Duration = Duration::from_secs(2);
+const FILES_TIME: Duration = Duration::from_secs(3);
+const COMMANDS_TIME: Duration = Duration::from_secs(1);
+const LINKS_TIME: Duration = Duration::from_millis(500);
+const QUEUE_TIME: Duration = Duration::from_secs(1);
+const HISTORY_TIME: Duration = Duration::from_millis(1500);
+const QUOTAS_TIME: Duration = Duration::from_millis(1500);
+/// One account may be locked, as while a backup of it is put in its place.
+const ACCOUNT_TIME: Duration = Duration::from_millis(250);
+/// How long to look again at accounts something was wrong with, and at how
+/// many. The others are to have their turn as well.
+const AGAIN_TIME: Duration = Duration::from_millis(500);
+pub(super) const MAX_AGAIN: usize = 100;
 /// Bounds on what is looked at, so a check stays quick on a large server.
 const MAX_QUEUE_FILES: usize = 20_000;
 const MAX_CONTROL_BYTES: u64 = 256 * 1024;
-const MAX_ENTRIES: usize = 20_000;
+/// This one is for the memory it takes; the time is limited as well.
+const MAX_ENTRIES: usize = 100_000;
 /// Where the packaged backup timer puts its archives.
 const PACKAGED_BACKUPS: &str = "/var/backups/rmail";
 /// Where systemd notes that the timer is enabled.
@@ -129,10 +152,36 @@ pub struct Accounts {
     pub unusable: Vec<String>,
     /// `(account, name)` of app passwords that are not used.
     pub unused_app_passwords: Vec<(String, String)>,
+    pub quotas: Vec<Quota>,
     /// `(account, percent)` of those nearly out of space.
     pub near_quota: Vec<(String, u64)>,
     /// Accounts whose own database cannot be read, and why.
     pub unreadable: Vec<(String, String)>,
+    /// How many with a quota there was no time for, now or before.
+    pub not_measured: usize,
+    /// When those of `near_quota` and `unreadable` were looked at that there
+    /// was no time for now.
+    pub earlier: BTreeMap<String, i64>,
+}
+
+/// An account that may only hold so much.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Quota {
+    pub address: String,
+    pub bytes: i64,
+    /// When the account was made: its address may be somebody else's by now.
+    pub created: Option<i64>,
+}
+
+/// Why not all of something was looked at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cut {
+    /// Time was up.
+    Time,
+    /// There is more than this many, and the check never looks at more.
+    Many(usize),
+    /// This many were found that are not as they should be.
+    Enough(usize),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -173,6 +222,8 @@ pub struct Queue {
     pub last_error: Option<String>,
     /// Given up on in the last [`FAILED_DAYS`] days.
     pub failed: usize,
+    /// Why there may be more, or each was not looked at.
+    pub partly: Option<Cut>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -186,13 +237,58 @@ pub struct Files {
     /// make files in it.
     pub closed: Vec<PathBuf>,
     /// For those of `exposed` and `foreign` that are reached through a link in
-    /// the mail folder: that link, and where it leads.
-    pub links: BTreeMap<PathBuf, (PathBuf, PathBuf)>,
+    /// the mail folder: that link, and where it leads. Following one can take
+    /// long, so that is only known of the first few, which are named.
+    pub links: BTreeMap<PathBuf, (PathBuf, Option<PathBuf>)>,
     /// The owners and permissions of all of them, and of the way to them.
     pub found: Found,
-    /// Some of the mailboxes were not looked into, as that took too long or
-    /// more than enough was found.
-    pub partly: bool,
+    /// Why some of the folders were not looked into.
+    pub partly: Option<Cut>,
+}
+
+/// How far the tables of the database were looked through.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Looked {
+    /// How many to their end.
+    pub through: usize,
+    /// Large ones, of which only the beginning was.
+    pub begun: Vec<String>,
+    /// Those whose turn never came.
+    pub left: usize,
+}
+
+/// What a program that looks again and again keeps in between.
+#[derive(Default)]
+pub struct Memory {
+    sizes: Mutex<Sizes>,
+}
+
+/// How much is in the mailboxes that have a quota. There may be too many to
+/// open the databases of all at once.
+#[derive(Default)]
+pub(super) struct Sizes {
+    /// The account to go on with. Without one it is any, so that it is not
+    /// always the same ones that there is no time for.
+    pub(super) next: Option<String>,
+    /// What was found when each was last opened.
+    known: BTreeMap<String, Size>,
+}
+
+/// What was found of one account, and when.
+struct Size {
+    /// See [`Quota::created`].
+    created: Option<i64>,
+    at: i64,
+    used: Fact<Option<i64>>,
+}
+
+impl Size {
+    /// How much of `quota` that is.
+    fn percent(&self, quota: i64) -> Result<u64, &String> {
+        let used = self.used.as_ref()?.unwrap_or(0).max(0);
+        let percent = i128::from(used) * 100 / i128::from(quota.max(1));
+        Ok(u64::try_from(percent).unwrap_or(u64::MAX))
+    }
 }
 
 /// Everything the rules need that is not asked over the network.
@@ -206,9 +302,8 @@ pub struct Local {
     pub settings: Fact<()>,
     /// What each dismissed advice was about when it was dismissed.
     pub dismissed: Fact<BTreeMap<String, Extent>>,
-    /// The tables of the database that were only looked at in part, or what
-    /// is damaged.
-    pub database: Fact<Vec<String>>,
+    /// How far the database was looked through, or what is damaged.
+    pub database: Fact<Looked>,
     /// Who the services run as, or why that is not certain.
     pub user: Fact<ServiceUser>,
     /// The machine speaks IPv6.
@@ -219,6 +314,11 @@ pub struct Local {
     pub still_listening: Vec<SocketAddr>,
     /// The most messages that mail apps handed in on one of the last days.
     pub busiest_day: u64,
+    /// Since when that and `inbound` are known, where the last week was too
+    /// much to look through.
+    pub history_from: Option<i64>,
+    /// When the record of that begins, where it does not go back a week.
+    pub history_begins: Option<i64>,
     pub domains: Fact<Vec<Domain>>,
     pub services: Fact<Vec<Service>>,
     pub certificate: Certificate,
@@ -242,13 +342,13 @@ pub struct Local {
 /// Open a database that exists, so that nothing can be written through it.
 /// Not read-only, which could not look past the log of a service that was
 /// killed.
-fn open_existing(path: &Path) -> Result<Connection> {
-    let conn = Connection::open_with_flags(
+fn open_existing(path: &Path, deadline: &Deadline) -> Result<Connection> {
+    let mut conn = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .with_context(|| format!("opening {}", path.display()))?;
-    conn.busy_timeout(Duration::from_secs(5))?;
+    deadline.watch(&mut conn)?;
     conn.pragma_update(None, "query_only", true)?;
     Ok(conn)
 }
@@ -259,14 +359,14 @@ fn known<T: Default>(result: Result<T>) -> Fact<T> {
     match result {
         Ok(value) => Ok(value),
         Err(error) if format!("{error:#}").contains("no such table") => Ok(T::default()),
-        Err(error) => Err(format!("{error:#}")),
+        Err(error) => Err(reason(&error)),
     }
 }
 
 /// A table that every service makes sure of when it starts. Without it the
 /// database is damaged, or no service of this version has started yet.
 fn required<T>(result: Result<T>) -> Fact<T> {
-    result.map_err(|error| format!("{error:#}"))
+    result.map_err(|error| reason(&error))
 }
 
 impl Local {
@@ -274,11 +374,44 @@ impl Local {
     /// it has no database or its settings do not make sense; then no service
     /// runs either.
     pub fn gather(config_path: &str) -> Result<Self> {
+        Self::gather_until(config_path, &Arc::default(), &Memory::default())
+    }
+
+    /// The same, for a program that may have to end before this is done: as
+    /// soon as `stopped` is set, no more is read and this fails. Where there
+    /// was no time to look, it goes by what `memory` has from before.
+    pub fn gather_until(
+        config_path: &str,
+        stopped: &Arc<AtomicBool>,
+        memory: &Memory,
+    ) -> Result<Self> {
+        let deadline = Deadline::after(ALL_TIME, stopped.clone());
+        let found = Self::gather_by(config_path, &deadline, memory);
+        // Whatever is missing now is not the server's fault.
+        anyhow::ensure!(!deadline.is_stopped(), "the check was stopped");
+        found
+    }
+
+    pub(super) fn gather_by(
+        config_path: &str,
+        deadline: &Deadline,
+        memory: &Memory,
+    ) -> Result<Self> {
         let paths = StoragePaths::read(config_path)?;
         let db = Path::new(&paths.db_path);
         let mail_root = Path::new(&paths.mail_root);
-        let mut conn = open_existing(db)?;
-        let settings = known(crate::settings::load_all(&conn)).map_err(anyhow::Error::msg)?;
+        let mut conn = open_existing(db, deadline).map_err(|error| {
+            if is_too_long(&error) {
+                anyhow::Error::msg(reason(&error)).context("opening the database")
+            } else {
+                error
+            }
+        })?;
+        let settings = known(crate::settings::load_all(&conn))
+            .map_err(anyhow::Error::msg)
+            .context("reading the settings")?;
+        let of_database = deadline.part(DATABASE_TIME);
+        of_database.watch(&mut conn)?;
         let config = config_from(&paths, &settings)?;
         let now = unix_now();
 
@@ -291,39 +424,77 @@ impl Local {
         let user = super::access::service_user(&running, mail_root, db);
         let (still_listening, others_listening) =
             not_configured(&config, &running, user.as_ref().ok());
+        // Waiting for somebody who has it locked counts as well, each time.
+        macro_rules! ask {
+            ($read:expr) => {{
+                of_database.watch(&mut conn)?;
+                $read
+            }};
+        }
+        let settings = ask!(required(settings_are_there(&conn)));
+        let dismissed = ask!(known(super::dismissed::list(&conn)));
+        let domains = ask!(required(domains(&conn, &config)));
+        let starts = ask!(known(crate::settings::service_states(&conn)));
+        let renewal = ask!(known(renewal(&conn)));
+        let accounts = ask!(required(accounts(&conn, now)));
+        let admin_two_factor = ask!(known(
+            crate::two_factor::enabled_secret(&conn, crate::two_factor::ADMIN_KEY)
+                .map(|secret| secret.is_some()),
+        ));
+        let smarthost = ask!(required(smarthost(&conn)));
+        // Made when a relay first refuses.
+        let refusals = ask!(known(refusals(&conn)));
+        let backups = ask!(backups(&conn, &of_database));
+        let unrecorded_feedback = ask!(required(crate::feedback::unrecorded_in(
+            &conn,
+            now - FEEDBACK_DAYS * DAY,
+        )));
+        let dmarc_reports = ask!(required(crate::dmarc_reports::summary_in(
+            &conn,
+            now - DMARC_DAYS * DAY,
+        )));
+        let database = ask!(database(db, &mut conn, &of_database));
+        drop(conn);
+
+        let files = files(mail_root, db, user.as_ref().ok(), deadline);
+        let files = files.map_err(|error| format!("{error:#}"));
+        let services = starts.map(|starts| {
+            let written = written_directories(mail_root, db, &deadline.part(LINKS_TIME));
+            services(&starts, &config, &written, now)
+        });
+        let queue = queue(mail_root, now, &deadline.part(QUEUE_TIME));
+        let history = history(mail_root, &config, now, &deadline.part(HISTORY_TIME));
+        let accounts = accounts.map(|mut accounts| {
+            let mut sizes = memory.sizes.lock().unwrap_or_else(PoisonError::into_inner);
+            accounts.measure(mail_root, &mut sizes, now, &deadline.part(QUOTAS_TIME));
+            accounts
+        });
+        let read = history.as_ref().ok();
         Ok(Self {
             now,
-            settings: required(settings_are_there(&conn)),
-            database: database(db, &mut conn),
-            dismissed: known(super::dismissed::list(&conn)),
+            settings,
+            database,
+            dismissed,
             ipv6: speaks_ipv6(),
             others_listening,
             still_listening,
-            busiest_day: busiest_day(mail_root, &config, now),
-            domains: required(domains(&conn, &config)),
-            services: known(services(&conn, &config, now)),
-            renewal: known(renewal(&conn)),
-            accounts: required(accounts(&conn, mail_root, now)),
-            admin_two_factor: known(
-                crate::two_factor::enabled_secret(&conn, crate::two_factor::ADMIN_KEY)
-                    .map(|secret| secret.is_some()),
-            ),
-            smarthost: required(smarthost(&conn)),
-            // Made when a relay first refuses.
-            refusals: known(refusals(&conn)),
-            dmarc_reports: required(crate::dmarc_reports::summary_in(
-                &conn,
-                now - DMARC_DAYS * DAY,
-            )),
-            unrecorded_feedback: required(crate::feedback::unrecorded_in(
-                &conn,
-                now - FEEDBACK_DAYS * DAY,
-            )),
-            backups: backups(&conn),
+            busiest_day: read.map_or(0, |history| history.busiest_day),
+            history_from: read.and_then(|history| history.from),
+            history_begins: read.and_then(|history| history.begins),
+            domains,
+            services,
+            renewal,
+            accounts,
+            admin_two_factor,
+            smarthost,
+            refusals,
+            dmarc_reports,
+            unrecorded_feedback,
+            backups,
             disks: disks(mail_root, db),
-            files: files(mail_root, db, user.as_ref().ok()).map_err(|e| format!("{e:#}")),
-            queue: queue(mail_root, now).map_err(|error| format!("{error:#}")),
-            inbound: inbound(mail_root, &config, now),
+            files,
+            queue: queue.map_err(|error| format!("{error:#}")),
+            inbound: history.map(|history| history.inbound),
             outbound: Observed::load(mail_root),
             certificate: certificate(&config, now),
             user,
@@ -351,28 +522,40 @@ const DATABASE_FRESH: Duration = Duration::from_secs(600);
 /// large server, and the console asks often, so that has a time limit and is
 /// not repeated for a while. Writers are not kept waiting: nothing is locked
 /// for longer than one table takes, and then only against being cleaned up.
-fn database(path: &Path, conn: &mut Connection) -> Fact<Vec<String>> {
-    type Seen = (PathBuf, u64, u64, Instant, Vec<String>);
+fn database(path: &Path, conn: &mut Connection, deadline: &Deadline) -> Fact<Looked> {
+    type Seen = (PathBuf, u64, u64, Instant, Looked);
     static LAST: Mutex<Option<Seen>> = Mutex::new(None);
-    let tables = tables(conn).map_err(|error| format!("{error:#}"))?;
+    let tables = tables(conn).map_err(|error| reason(&error))?;
     let (device, inode) = std::fs::metadata(path).map_or((0, 0), |meta| (meta.dev(), meta.ino()));
     let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some((of, on, number, at, partly)) = &*last
+    if let Some((of, on, number, at, looked)) = &*last
         && (of.as_path(), *on, *number) == (path, device, inode)
         && at.elapsed() < DATABASE_FRESH
     {
-        return Ok(partly.clone());
+        return Ok(looked.clone());
     }
-    let partly = look_through(conn, &tables, TABLE_TIME, TABLES_TIME)
-        .map_err(|error| format!("{error:#}"))?;
-    *last = Some((
-        path.to_path_buf(),
-        device,
-        inode,
-        Instant::now(),
-        partly.clone(),
-    ));
-    Ok(partly)
+    let looked = look_through(conn, &tables, TABLE_TIME, &deadline.part(TABLES_TIME))
+        .map_err(|error| reason(&error))?;
+    // What had to be left out is worth another try: by then it may be in
+    // memory.
+    if looked.is_enough() {
+        *last = Some((
+            path.to_path_buf(),
+            device,
+            inode,
+            Instant::now(),
+            looked.clone(),
+        ));
+    }
+    Ok(looked)
+}
+
+impl Looked {
+    /// Whether it says anything about damage: every table had its turn, and
+    /// not all of them were too large.
+    pub(super) fn is_enough(&self) -> bool {
+        self.left == 0 && (self.through > 0 || self.begun.is_empty())
+    }
 }
 
 fn quoted_name(table: &str) -> String {
@@ -397,24 +580,21 @@ pub(super) fn tables(conn: &Connection) -> Result<Vec<String>> {
     Ok(tables)
 }
 
-/// Have SQLite check each of `tables`, and give those that took longer than
-/// `each`, or that were not begun when `all` was over.
+/// Have SQLite check each of `tables`, for no longer than `each`, until `all`
+/// is over. That is what `conn` is held to afterwards.
 pub(super) fn look_through(
     conn: &mut Connection,
     tables: &[String],
     each: Duration,
-    all: Duration,
-) -> Result<Vec<String>> {
-    let begun = Instant::now();
-    let mut partly = Vec::new();
+    all: &Deadline,
+) -> Result<Looked> {
+    let mut looked = Looked::default();
     for table in tables {
-        let left = all.saturating_sub(begun.elapsed()).min(each);
-        if left.is_zero() {
-            partly.push(table.clone());
+        if all.is_over() {
+            looked.left += 1;
             continue;
         }
-        let from = Instant::now();
-        conn.progress_handler(1000, Some(move || from.elapsed() > left))?;
+        all.part(each).watch(conn)?;
         let found = conn
             .prepare(&format!("PRAGMA quick_check({})", quoted_name(table)))
             .and_then(|mut check| {
@@ -422,7 +602,7 @@ pub(super) fn look_through(
                     .query_map([], |row| row.get::<_, String>(0))?
                     .collect::<rusqlite::Result<Vec<_>>>()
             });
-        conn.progress_handler(0, None::<fn() -> bool>)?;
+        all.watch(conn)?;
         match found {
             Ok(lines) => {
                 // A value that a rule of the table does not allow is not
@@ -433,16 +613,21 @@ pub(super) fn look_through(
                 if let Some(line) = damage {
                     anyhow::bail!("the table {table}: {line}");
                 }
+                looked.through += 1;
             }
             Err(error)
                 if error.sqlite_error_code() == Some(rusqlite::ErrorCode::OperationInterrupted) =>
             {
-                partly.push(table.clone());
+                if all.is_over() {
+                    looked.left += 1;
+                } else {
+                    looked.begun.push(table.clone());
+                }
             }
             Err(error) => return Err(error).with_context(|| format!("the table {table}")),
         }
     }
-    Ok(partly)
+    Ok(looked)
 }
 
 fn config_from(
@@ -476,14 +661,17 @@ fn domains(conn: &Connection, config: &Config) -> Result<Vec<Domain>> {
 // ---------------------------------------------------------------------------
 // Services
 
-fn services(conn: &Connection, config: &Config, now: i64) -> Result<Vec<Service>> {
-    let starts = crate::settings::service_states(conn)?;
+fn services(
+    starts: &[crate::settings::ServiceState],
+    config: &Config,
+    written: &Written,
+    now: i64,
+) -> Vec<Service> {
     let mail_root = Path::new(&config.global.mail_root);
-    let written = written_directories(mail_root, Path::new(&config.global.db_path));
     let programs = std::env::current_exe()
         .ok()
         .and_then(|program| program.parent().map(Path::to_path_buf));
-    Ok(crate::settings::SERVICES
+    crate::settings::SERVICES
         .iter()
         .copied()
         .map(|name| {
@@ -515,10 +703,12 @@ fn services(conn: &Connection, config: &Config, now: i64) -> Result<Vec<Service>
                 read_only: status
                     .pid
                     .filter(|_| running)
-                    .and_then(|pid| read_only(pid, &written)),
+                    .and_then(|pid| read_only(pid, &written.directories))
+                    // One that was not looked at may be such a one.
+                    .filter(|found| written.all || !found.is_empty()),
             }
         })
-        .collect())
+        .collect()
 }
 
 /// Whether `program` was put there after `started`. The change time is that
@@ -527,28 +717,37 @@ fn replaced_since(program: &Path, started: i64, now: i64) -> bool {
     std::fs::metadata(program).is_ok_and(|meta| meta.ctime() > started && meta.ctime() <= now)
 }
 
-/// Where the services write: the mail root, the database's directory (SQLite
-/// makes files beside it) and domains moved elsewhere and linked to.
-fn written_directories(mail_root: &Path, db: &Path) -> Vec<PathBuf> {
-    let mut directories = vec![mail_root.to_path_buf()];
-    directories.extend(db.parent().map(Path::to_path_buf));
-    for entry in std::fs::read_dir(mail_root)
+/// Where the services write.
+pub(super) struct Written {
+    pub(super) directories: Vec<PathBuf>,
+    /// There was time to look for all of them.
+    pub(super) all: bool,
+}
+
+/// The mail root, the database's directory (SQLite makes files beside it) and
+/// domains moved elsewhere and linked to.
+pub(super) fn written_directories(mail_root: &Path, db: &Path, deadline: &Deadline) -> Written {
+    let mut directories = [Some(mail_root), db.parent()]
         .into_iter()
         .flatten()
-        .flatten()
-        .take(MAX_ENTRIES)
-    {
-        if entry.file_type().is_ok_and(|kind| kind.is_symlink()) && entry.path().is_dir() {
-            directories.push(entry.path());
-        }
-    }
-    let mut directories = directories
-        .iter()
         .filter_map(|directory| directory.canonicalize().ok())
         .collect::<Vec<_>>();
+    let mut all = true;
+    for entry in std::fs::read_dir(mail_root).into_iter().flatten().flatten() {
+        if deadline.is_over() {
+            all = false;
+            break;
+        }
+        if entry.file_type().is_ok_and(|kind| kind.is_symlink())
+            && let Ok(directory) = entry.path().canonicalize()
+            && directory.is_dir()
+        {
+            directories.push(directory);
+        }
+    }
     directories.sort();
     directories.dedup();
-    directories
+    Written { directories, all }
 }
 
 /// Those of `directories` that are read-only for the process `pid`. systemd
@@ -869,10 +1068,11 @@ pub(super) fn judge_hash(hash: &str) -> Hash {
     }
 }
 
-fn accounts(conn: &Connection, mail_root: &Path, now: i64) -> Result<Accounts> {
+fn accounts(conn: &Connection, now: i64) -> Result<Accounts> {
     let mut found = Accounts::default();
-    let mut statement =
-        conn.prepare("SELECT address, password_hash, quota_bytes FROM mailboxes ORDER BY address")?;
+    let mut statement = conn.prepare(
+        "SELECT address, password_hash, quota_bytes, created_at FROM mailboxes ORDER BY address",
+    )?;
     let mut rows = statement.query([])?;
     while let Some(row) = rows.next()? {
         let address: String = row.get(0)?;
@@ -884,22 +1084,15 @@ fn accounts(conn: &Connection, mail_root: &Path, now: i64) -> Result<Accounts> {
             }
         }
         let quota = row.get::<_, Option<i64>>(2)?.filter(|quota| *quota > 0);
-        if let Some(quota) = quota {
-            match used_percent(mail_root, &address, quota) {
-                Ok(Some(percent)) if percent >= QUOTA_WARNING_PERCENT => {
-                    found.near_quota.push((address.clone(), percent));
-                }
-                Ok(_) => {}
-                Err(error) => found
-                    .unreadable
-                    .push((address.clone(), format!("{error:#}"))),
-            }
-        }
         found.addresses.insert(address.to_lowercase());
+        if let Some(bytes) = quota {
+            found.quotas.push(Quota {
+                address,
+                bytes,
+                created: row.get(3)?,
+            });
+        }
     }
-    found
-        .near_quota
-        .sort_by_key(|(_, percent)| std::cmp::Reverse(*percent));
     let mut statement = conn.prepare("SELECT address FROM aliases")?;
     for address in statement.query_map([], |row| row.get::<_, String>(0))? {
         found.addresses.insert(address?.to_lowercase());
@@ -915,6 +1108,95 @@ fn accounts(conn: &Connection, mail_root: &Path, now: i64) -> Result<Accounts> {
     Ok(found)
 }
 
+impl Accounts {
+    /// Find out how full those with a quota are. Each has a database of its
+    /// own, so the main one is not kept open for this. Where there is no time
+    /// for one, what `sizes` has of it still counts.
+    pub(super) fn measure(
+        &mut self,
+        mail_root: &Path,
+        sizes: &mut Sizes,
+        now: i64,
+        deadline: &Deadline,
+    ) {
+        self.quotas.sort();
+        let quotas = &self.quotas;
+        let place = |address: &String| quotas.binary_search_by_key(&address, |it| &it.address);
+        let known = &mut sizes.known;
+        known.retain(|address, size| {
+            place(address).is_ok_and(|place| quotas[place].created == size.created)
+        });
+        // What is shown as wrong may have been put right. There may be too
+        // many of those as well, so the one that waits longest comes first.
+        let mut wrong = quotas
+            .iter()
+            .filter_map(|quota| Some((known.get(&quota.address)?, quota)))
+            .filter(|(size, quota)| {
+                size.percent(quota.bytes)
+                    .map_or(true, |percent| percent >= QUOTA_WARNING_PERCENT)
+            })
+            .map(|(size, quota)| (size.at, quota))
+            .collect::<Vec<_>>();
+        wrong.sort_by_key(|(at, _)| *at);
+        let mut tried = BTreeSet::new();
+        let mut look = |quota: &Quota| {
+            if !tried.insert(quota.address.clone()) {
+                return;
+            }
+            let deadline = deadline.part(ACCOUNT_TIME);
+            let used = match used_bytes(mail_root, &quota.address, &deadline) {
+                Err(error) if is_too_long(&error) => return,
+                used => used.map_err(|error| format!("{error:#}")),
+            };
+            let size = Size {
+                created: quota.created,
+                at: now,
+                used,
+            };
+            known.insert(quota.address.clone(), size);
+        };
+        let again = deadline.part(AGAIN_TIME);
+        for (_, quota) in wrong.into_iter().take(MAX_AGAIN) {
+            if again.is_over() {
+                break;
+            }
+            look(quota);
+        }
+        let first = match &sizes.next {
+            Some(next) => place(next).unwrap_or_else(|after| after),
+            None => std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.subsec_micros() as usize),
+        };
+        let first = first % quotas.len().max(1);
+        for quota in quotas[first..].iter().chain(&quotas[..first]) {
+            sizes.next = Some(quota.address.clone());
+            if deadline.is_over() {
+                break;
+            }
+            look(quota);
+        }
+        for Quota { address, bytes, .. } in quotas {
+            let Some(size) = sizes.known.get(address) else {
+                self.not_measured += 1;
+                continue;
+            };
+            match size.percent(*bytes) {
+                Err(error) => self.unreadable.push((address.clone(), error.clone())),
+                Ok(percent) if percent >= QUOTA_WARNING_PERCENT => {
+                    self.near_quota.push((address.clone(), percent));
+                }
+                Ok(_) => continue,
+            }
+            if size.at < now {
+                self.earlier.insert(address.clone(), size.at);
+            }
+        }
+        self.near_quota
+            .sort_by_key(|(_, percent)| std::cmp::Reverse(*percent));
+    }
+}
+
 fn unused_app_passwords(conn: &Connection, now: i64) -> Result<Vec<(String, String)>> {
     let mut statement = conn.prepare(
         "SELECT account, name FROM app_passwords
@@ -926,9 +1208,9 @@ fn unused_app_passwords(conn: &Connection, now: i64) -> Result<Vec<(String, Stri
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-/// How full an account is, from the count its own database keeps. `None` for
+/// How much is in an account, by the count its own database keeps. `None` for
 /// one that has none yet.
-fn used_percent(mail_root: &Path, address: &str, quota: i64) -> Result<Option<u64>> {
+fn used_bytes(mail_root: &Path, address: &str, deadline: &Deadline) -> Result<Option<i64>> {
     use rusqlite::OptionalExtension;
     let Some((local, domain)) = address.rsplit_once('@') else {
         return Ok(None);
@@ -937,17 +1219,26 @@ fn used_percent(mail_root: &Path, address: &str, quota: i64) -> Result<Option<u6
     if !path.exists() {
         return Ok(None);
     }
-    let used = open_existing(&path)?
+    let used = open_existing(&path, deadline)?
         .query_row(
             "SELECT used_bytes FROM account_settings WHERE singleton = 1",
             [],
             |row| row.get::<_, Option<i64>>(0),
         )
         .optional();
-    let used = known(used.map_err(Into::into)).map_err(anyhow::Error::msg)?;
-    Ok(used
-        .flatten()
-        .and_then(|used| u64::try_from(i128::from(used.max(0)) * 100 / i128::from(quota)).ok()))
+    let used = match used {
+        // One from an earlier version, which is brought up to date when the
+        // account is next used.
+        Err(error)
+            if ["no such table", "no such column"]
+                .iter()
+                .any(|missing| error.to_string().contains(missing)) =>
+        {
+            None
+        }
+        used => used?,
+    };
+    Ok(used.flatten())
 }
 
 // ---------------------------------------------------------------------------
@@ -985,13 +1276,50 @@ fn ports(listeners: &[String]) -> Vec<u16> {
         .collect()
 }
 
-/// When a public address last connected to the SMTP service. Mail that comes
-/// in is the only proof this server has that it can.
-fn inbound(mail_root: &Path, config: &Config, now: i64) -> Fact<Option<i64>> {
-    let ports = ports(&config.global.smtp_listeners());
+/// What the record of connections tells of the last [`INBOUND_DAYS`] days.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct History {
+    /// When a public address last connected to the SMTP service. Mail that
+    /// comes in is the only proof this server has that it can.
+    pub(super) inbound: Option<i64>,
+    /// The most messages that mail apps handed in within a day, so that a
+    /// limit can be suggested that nobody runs into. 0 when it is not known,
+    /// or there is a limit.
+    pub(super) busiest_day: u64,
+    /// Where time was up before all of it was read: what came before this was
+    /// not.
+    pub(super) from: Option<i64>,
+    /// When the record itself begins, if it does not go back that far: it may
+    /// be new, or only so many entries are kept.
+    pub(super) begins: Option<i64>,
+}
+
+/// How much of the record is read at once. In between, the database can be
+/// cleaned up: it cannot go on without that, and its log would grow. Every few
+/// of them are a wait for the disk.
+const PIECE: i64 = 100;
+
+/// Read the record from its end, as far as `deadline` allows. It can have
+/// millions of entries, and there is an index only for when they were made.
+pub(super) fn history(
+    mail_root: &Path,
+    config: &Config,
+    now: i64,
+    deadline: &Deadline,
+) -> Fact<History> {
+    let global = &config.global;
+    let incoming = ports(&global.smtp_listeners());
+    let mut submission = ports(&global.submission_listeners());
+    submission.extend(ports(&global.smtps_listeners()));
+    let limits = &config.security;
+    let counting = !submission.is_empty()
+        && limits.submission_max_messages_per_user_per_day == 0
+        && limits.submission_max_messages_per_domain_per_hour == 0;
     let path = crate::tracking::tracking_db_path(mail_root);
+    let mut found = History::default();
     if !path.exists() {
-        return Ok(None);
+        found.begins = Some(now);
+        return Ok(found);
     }
     // A server that connects to its own public address, as this check does,
     // has not been on the internet to get there.
@@ -1001,87 +1329,92 @@ fn inbound(mail_root: &Path, config: &Config, now: i64) -> Fact<Option<i64>> {
             .into_iter()
             .flat_map(|seen| seen.addresses),
     );
-    let find = || -> Result<Option<i64>> {
-        let conn = open_existing(&path)?;
-        // Newest first, and not without end: a server nobody outside reaches
-        // may have a long list of local connections.
+    let first = (now - INBOUND_DAYS * DAY) * 1000;
+    // What is dated later is from when the clock was wrong, and tells nothing
+    // of when it was. There may be many of those.
+    let end = (now + 1) * 1000;
+    // The limit counts any 24 hours, so two halves of neighbouring days may
+    // fall into one: days are taken together in pairs.
+    let mut days = [0_u64; INBOUND_DAYS as usize + 2];
+    let mut last = (end, i64::MIN);
+    // Whether that was all that is wanted.
+    let mut read = || -> Result<bool> {
+        let conn = open_existing(&path, deadline)?;
+        let oldest = conn.query_row("SELECT MIN(timestamp_ms) FROM events", [], |row| {
+            row.get::<_, Option<i64>>(0)
+        })?;
+        found.begins = match oldest {
+            Some(at) => (at > first).then_some((at / 1000).min(now)),
+            None => Some(now),
+        };
         let mut statement = conn.prepare(
-            "SELECT timestamp_ms, peer_addr, local_addr FROM events
-             WHERE timestamp_ms >= ?1 AND service = 'smtpd' AND direction = 'inbound'
-             ORDER BY timestamp_ms DESC LIMIT 200000",
+            "SELECT timestamp_ms, id, service IS 'smtpd' AND direction IS 'inbound',
+                    service IS 'smtpd' AND kind IS 'message' AND phase IS 'accepted',
+                    peer_addr, local_addr
+             FROM events WHERE timestamp_ms >= ?1 AND (timestamp_ms, id) < (?2, ?3)
+             ORDER BY timestamp_ms DESC, id DESC LIMIT ?4",
         )?;
-        let mut rows = statement.query([(now - INBOUND_DAYS * DAY) * 1000])?;
-        while let Some(row) = rows.next()? {
-            let (Some(peer), Some(local)) = (
-                row.get::<_, Option<String>>(1)?,
-                row.get::<_, Option<String>>(2)?,
-            ) else {
-                continue;
-            };
-            let parse = |text: &str| text.parse::<SocketAddr>().ok();
-            let (Some(peer), Some(local)) = (parse(&peer), parse(&local)) else {
-                continue;
-            };
-            let ip = peer.ip().to_canonical();
-            if ports.contains(&local.port())
-                && crate::deliverability::is_public(ip)
-                && ip != local.ip().to_canonical()
-                && !own.contains(&ip)
-            {
-                return Ok(Some(row.get::<_, i64>(0)? / 1000));
+        while found.inbound.is_none() || counting {
+            if deadline.is_over() {
+                return Ok(false);
+            }
+            let mut rows = statement.query(rusqlite::params![first, last.0, last.1, PIECE])?;
+            let mut count = 0;
+            while let Some(row) = rows.next()? {
+                count += 1;
+                last = (row.get(0)?, row.get(1)?);
+                let at = last.0 / 1000;
+                let address = |column| -> rusqlite::Result<Option<SocketAddr>> {
+                    let text = row.get::<_, Option<String>>(column)?;
+                    Ok(text.and_then(|text| text.parse().ok()))
+                };
+                let (inbound, accepted) = (row.get::<_, bool>(2)?, row.get::<_, bool>(3)?);
+                if inbound
+                    && found.inbound.is_none()
+                    && let (Some(peer), Some(local)) = (address(4)?, address(5)?)
+                    && let ip = peer.ip().to_canonical()
+                    && incoming.contains(&local.port())
+                    && crate::deliverability::is_public(ip)
+                    && ip != local.ip().to_canonical()
+                    && !own.contains(&ip)
+                {
+                    found.inbound = Some(at);
+                }
+                if accepted
+                    && counting
+                    && let Some(local) = address(5)?
+                    && submission.contains(&local.port())
+                    && let Ok(day) = usize::try_from((now - at).max(0) / DAY)
+                    && let Some(count) = days.get_mut(day)
+                {
+                    *count += 1;
+                }
+            }
+            if count < PIECE {
+                break;
             }
         }
-        Ok(None)
+        Ok(true)
     };
-    known(find())
-}
-
-/// The most messages that mail apps handed in within a day of the last week,
-/// so that a limit can be suggested that nobody runs into. 0 when it is not
-/// known.
-fn busiest_day(mail_root: &Path, config: &Config, now: i64) -> u64 {
-    let global = &config.global;
-    let mut ports = ports(&global.submission_listeners());
-    ports.extend(self::ports(&global.smtps_listeners()));
-    let path = crate::tracking::tracking_db_path(mail_root);
-    if ports.is_empty() || !path.exists() {
-        return 0;
+    let all = read();
+    let begun = last.0 != end;
+    match all {
+        Ok(true) => {}
+        // Of what was read, it is true.
+        Ok(false) if begun => found.from = Some(last.0 / 1000),
+        Err(error) if begun && is_too_long(&error) => found.from = Some(last.0 / 1000),
+        Ok(false) => return Err(TOO_LONG.to_string()),
+        Err(error) => return known(Err(error)),
     }
-    let count = || -> Result<u64> {
-        let conn = open_existing(&path)?;
-        let mut statement = conn.prepare(
-            "SELECT timestamp_ms / 1000, local_addr FROM events
-             WHERE timestamp_ms >= ?1 AND service = 'smtpd'
-               AND kind = 'message' AND phase = 'accepted'
-             ORDER BY timestamp_ms DESC LIMIT 200000",
-        )?;
-        let mut rows = statement.query([(now - INBOUND_DAYS * DAY) * 1000])?;
-        // The limit counts any 24 hours, so two halves of neighbouring days
-        // may fall into one: days are taken together in pairs.
-        let mut days = [0_u64; INBOUND_DAYS as usize + 2];
-        while let Some(row) = rows.next()? {
-            let local = row.get::<_, Option<String>>(1)?.unwrap_or_default();
-            let day = (now - row.get::<_, i64>(0)?).max(0) / DAY;
-            if let Ok(local) = local.parse::<SocketAddr>()
-                && ports.contains(&local.port())
-                && let Some(count) = usize::try_from(day).ok().and_then(|day| days.get_mut(day))
-            {
-                *count += 1;
-            }
-        }
-        Ok(days
-            .windows(2)
-            .map(|pair| pair[0] + pair[1])
-            .max()
-            .unwrap_or(0))
-    };
-    count().unwrap_or(0)
+    let pairs = days.windows(2).map(|pair| pair[0] + pair[1]);
+    found.busiest_day = pairs.max().unwrap_or(0);
+    Ok(found)
 }
 
 // ---------------------------------------------------------------------------
 // Data
 
-fn backups(conn: &Connection) -> Fact<Backups> {
+fn backups(conn: &Connection, deadline: &Deadline) -> Fact<Backups> {
     let load = |kind| known(backup_state::load(conn, kind));
     let mut found = Backups {
         local: load(backup_state::Kind::Local)?,
@@ -1090,27 +1423,31 @@ fn backups(conn: &Connection) -> Fact<Backups> {
     };
     // Backups from before outcomes were noted.
     if found.local.is_none() {
-        found.local = newest_backup(Path::new(PACKAGED_BACKUPS)).map(|at| backup_state::Outcome {
-            place: PACKAGED_BACKUPS.to_string(),
-            last_success: Some(at),
-            last_failure: None,
-        });
+        found.local =
+            newest_backup(Path::new(PACKAGED_BACKUPS), deadline)?.map(|at| backup_state::Outcome {
+                place: PACKAGED_BACKUPS.to_string(),
+                last_success: Some(at),
+                last_failure: None,
+            });
     }
     Ok(found)
 }
 
-pub(super) fn newest_backup(dir: &Path) -> Option<i64> {
-    std::fs::read_dir(dir)
-        .ok()?
-        .flatten()
-        .filter(|entry| {
-            entry
-                .file_name()
-                .to_str()
-                .is_some_and(crate::offsite::is_backup_name)
-        })
-        .filter_map(|entry| Some(entry.metadata().ok()?.mtime()))
-        .max()
+pub(super) fn newest_backup(dir: &Path, deadline: &Deadline) -> Fact<Option<i64>> {
+    let mut newest = None;
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        // The newest may be among those not seen yet.
+        if deadline.is_over() {
+            return Err(TOO_LONG.to_string());
+        }
+        let name = entry.file_name();
+        if name.to_str().is_some_and(crate::offsite::is_backup_name)
+            && let Ok(meta) = entry.metadata()
+        {
+            newest = newest.max(Some(meta.mtime()));
+        }
+    }
+    Ok(newest)
 }
 
 pub(super) fn disks(mail_root: &Path, db: &Path) -> Vec<Fact<Disk>> {
@@ -1182,8 +1519,6 @@ fn is_domain_directory(name: &str) -> bool {
     name.contains('.') && !name.starts_with('.') && !name.starts_with('_')
 }
 
-/// How long to look into the mailboxes.
-const MAILBOXES_TIME: Duration = Duration::from_secs(2);
 /// When this many paths are somebody else's, no more are looked for in the
 /// mailboxes. Far fewer are too many for a command.
 const MAX_FOREIGN: usize = 2_000;
@@ -1192,17 +1527,17 @@ const FEW_MESSAGES: usize = 3;
 /// What every folder of a mailbox has.
 const PARTS: [&str; 3] = ["new", "cur", "tmp"];
 
-/// The link in the mail folder that something is reached through, and where
-/// that leads.
-type Through = Option<(PathBuf, PathBuf)>;
+/// The link in the mail folder that something is reached through.
+type Through = Option<PathBuf>;
 
 /// Look with `visit` at what is in each of `mailboxes`, which may be somebody
 /// else's when the folder itself is the services', as after giving them only
 /// that. It takes what a path was reached through, and says so for what is in
-/// there, or `None` if that is not to be looked at. Whether `until` was enough.
+/// there, or `None` if that is not to be looked at. Whether there was time for
+/// all.
 pub(super) fn look_into(
     mailboxes: Vec<(PathBuf, Through)>,
-    until: Instant,
+    deadline: &Deadline,
     mut visit: impl FnMut(&Path, &Through) -> Option<Through>,
 ) -> bool {
     let state =
@@ -1211,7 +1546,7 @@ pub(super) fn look_into(
     // What no mail can be delivered or read without comes first, for all.
     let mut inboxes = Vec::new();
     for (mailbox, through) in &mailboxes {
-        if Instant::now() >= until {
+        if deadline.is_over() {
             return false;
         }
         let maildir = mailbox.join("Maildir");
@@ -1237,7 +1572,7 @@ pub(super) fn look_into(
             }
         }
         for entry in entries(&maildir) {
-            if Instant::now() >= until {
+            if deadline.is_over() {
                 return false;
             }
             let (name, path) = (entry.file_name(), entry.path());
@@ -1265,7 +1600,7 @@ pub(super) fn look_into(
     }
     for (mailbox, through) in &mailboxes {
         for entry in entries(mailbox) {
-            if Instant::now() >= until {
+            if deadline.is_over() {
                 return false;
             }
             let name = entry.file_name();
@@ -1277,7 +1612,64 @@ pub(super) fn look_into(
     true
 }
 
-pub(super) fn files(mail_root: &Path, db: &Path, user: Option<&ServiceUser>) -> Result<Files> {
+/// Something in the mail folder to look at.
+struct Place {
+    path: PathBuf,
+    through: Through,
+    /// 1 for what is in the mail folder itself, 2 for what is in there.
+    depth: u8,
+    of_domain: bool,
+}
+
+/// Put `entry` of `above` with the `places` to look at, or with those to look
+/// at in the end if it is a link.
+fn take_in(
+    entry: std::fs::DirEntry,
+    above: &Place,
+    places: &mut VecDeque<Place>,
+    linked: &mut VecDeque<Place>,
+) {
+    if is_foreign_by_nature(&entry.file_name()) {
+        return;
+    }
+    let path = entry.path();
+    let is_link = entry.file_type().is_ok_and(|kind| kind.is_symlink());
+    let list = if is_link && above.through.is_none() {
+        linked
+    } else {
+        places
+    };
+    list.push_back(Place {
+        through: is_link
+            .then(|| path.clone())
+            .or_else(|| above.through.clone()),
+        path,
+        depth: above.depth + 1,
+        of_domain: above.of_domain,
+    });
+}
+
+/// Why there is an end to it when either `most` were looked at or time is up.
+pub(super) fn cut(time: &Deadline, most: usize) -> Cut {
+    if time.is_over() {
+        Cut::Time
+    } else {
+        Cut::Many(most)
+    }
+}
+
+fn mailbox_of(mail_root: &Path, path: &Path) -> Option<PathBuf> {
+    let mut parts = path.strip_prefix(mail_root).ok()?.components();
+    Some(mail_root.join(parts.next()?).join(parts.next()?))
+}
+
+pub(super) fn files(
+    mail_root: &Path,
+    db: &Path,
+    user: Option<&ServiceUser>,
+    deadline: &Deadline,
+) -> Result<Files> {
+    let time = deadline.part(FILES_TIME);
     let read = |path: &Path| {
         std::fs::read_dir(path).with_context(|| format!("reading {}", path.display()))
     };
@@ -1295,7 +1687,7 @@ pub(super) fn files(mail_root: &Path, db: &Path, user: Option<&ServiceUser>) -> 
     let strangers = std::cell::Cell::new(0);
     // Whether it can be gone into: what is behind a link to something that is
     // not the services' is not rMail's.
-    let mut look = |path: &Path, private: bool, link: Option<&(PathBuf, PathBuf)>| {
+    let mut look = |path: &Path, private: bool, link: Option<&PathBuf>| {
         // The services go by what a link leads to, whoever made it.
         let Ok(meta) = std::fs::metadata(path) else {
             return false;
@@ -1304,7 +1696,8 @@ pub(super) fn files(mail_root: &Path, db: &Path, user: Option<&ServiceUser>) -> 
         let elsewhere = foreign && link.is_some();
         let exposed = private && !elsewhere && others_can_read(path);
         if let Some(link) = link.filter(|_| exposed || foreign) {
-            found.links.insert(path.to_path_buf(), link.clone());
+            let link = (link.clone(), None);
+            found.links.insert(path.to_path_buf(), link);
         }
         if exposed {
             found.exposed.push(path.to_path_buf());
@@ -1318,10 +1711,7 @@ pub(super) fn files(mail_root: &Path, db: &Path, user: Option<&ServiceUser>) -> 
     let link = |path: &Path| {
         std::fs::symlink_metadata(path)
             .is_ok_and(|meta| meta.is_symlink())
-            .then(|| {
-                let target = path.canonicalize().unwrap_or_default();
-                (path.to_path_buf(), target)
-            })
+            .then(|| path.to_path_buf())
     };
     for suffix in ["", "-wal", "-shm"] {
         let mut name = db.as_os_str().to_owned();
@@ -1329,59 +1719,100 @@ pub(super) fn files(mail_root: &Path, db: &Path, user: Option<&ServiceUser>) -> 
         let path = PathBuf::from(name);
         look(&path, true, link(&path).as_ref());
     }
-    let mut seen = 0;
-    let mut partly = false;
-    let mut mailboxes = Vec::new();
-    'domains: for (number, entry) in read(mail_root)?.flatten().enumerate() {
-        if number >= MAX_ENTRIES {
-            partly = true;
+    let mut partly = None;
+    // What is reached through a link comes last: anybody who can write in the
+    // mail folder can make thousands, each of which takes long to follow.
+    let mut places = VecDeque::new();
+    let mut linked = VecDeque::new();
+    let top = Place {
+        path: mail_root.to_path_buf(),
+        through: None,
+        depth: 0,
+        of_domain: false,
+    };
+    for (number, entry) in read(mail_root)?.flatten().enumerate() {
+        if number >= MAX_ENTRIES || time.is_over() {
+            partly = Some(cut(&time, MAX_ENTRIES));
             break;
         }
-        let path = entry.path();
-        let name = entry.file_name();
-        if is_foreign_by_nature(&name) {
-            continue;
-        }
-        let through = link(&path);
-        let go_in = look(&path, false, through.as_ref());
-        let domain = name.to_str().is_some_and(is_domain_directory);
-        let inside = domain || matches!(name.to_str(), Some("run" | "outbound" | "_tracking"));
-        if !inside || !go_in {
-            continue;
-        }
-        for entry in std::fs::read_dir(&path).into_iter().flatten().flatten() {
-            seen += 1;
-            if seen > MAX_ENTRIES {
-                partly = true;
-                break 'domains;
-            }
-            if !is_foreign_by_nature(&entry.file_name()) {
-                let path = entry.path();
-                let through = link(&path).or_else(|| through.clone());
-                let go_in = look(&path, domain && path.is_dir(), through.as_ref());
-                if domain && go_in {
-                    mailboxes.push((path, through));
-                }
-            }
-        }
+        take_in(entry, &top, &mut places, &mut linked);
     }
-    // Root's services can use all of it.
-    if owner.is_some() {
-        let until = Instant::now() + MAILBOXES_TIME;
-        partly |= !look_into(mailboxes, until, |path, through| {
+    let mut seen = 0;
+    // Mailboxes in which there is a link.
+    let mut again = BTreeSet::new();
+    for links in [false, true] {
+        let mut mailboxes = Vec::new();
+        if links {
+            places = std::mem::take(&mut linked);
+            mailboxes.extend(again.iter().map(|path: &PathBuf| (path.clone(), None)));
+        }
+        while let Some(mut place) = places.pop_front() {
+            if time.is_over() {
+                partly.get_or_insert(Cut::Time);
+                break;
+            }
+            if place.depth > 1 {
+                let private = place.of_domain && place.path.is_dir();
+                if look(&place.path, private, place.through.as_ref()) && place.of_domain {
+                    mailboxes.push((place.path, place.through));
+                }
+                continue;
+            }
+            let go_in = look(&place.path, false, place.through.as_ref());
+            let name = place.path.file_name().and_then(|name| name.to_str());
+            place.of_domain = name.is_some_and(is_domain_directory);
+            let ours = matches!(name, Some("run" | "outbound" | "_tracking"));
+            if !go_in || !(place.of_domain || ours) {
+                continue;
+            }
+            for entry in std::fs::read_dir(&place.path)
+                .into_iter()
+                .flatten()
+                .flatten()
+            {
+                seen += 1;
+                if seen > MAX_ENTRIES || time.is_over() {
+                    partly.get_or_insert(cut(&time, MAX_ENTRIES));
+                    break;
+                }
+                take_in(entry, &place, &mut places, &mut linked);
+            }
+        }
+        // Root's services can use all of it.
+        if owner.is_none() {
+            continue;
+        }
+        let all = look_into(mailboxes, &time, |path, through| {
             // Nearly all are as they should be, and there are many.
             let meta = std::fs::symlink_metadata(path).ok()?;
-            if owner == Some(meta.uid()) && !meta.is_symlink() && through.is_none() {
-                return meta.is_dir().then_some(None);
+            let is_link = meta.is_symlink();
+            if !is_link && through.is_none() {
+                let mailbox = mailbox_of(mail_root, path);
+                let known = links && mailbox.is_some_and(|mailbox| again.contains(&mailbox));
+                if known || owner == Some(meta.uid()) {
+                    return meta.is_dir().then_some(None);
+                }
             }
             if strangers.get() >= MAX_FOREIGN {
                 return None;
             }
-            let through = link(path).or_else(|| through.clone());
+            if is_link && !links {
+                again.extend(mailbox_of(mail_root, path));
+                return None;
+            }
+            let through = is_link
+                .then(|| path.to_path_buf())
+                .or_else(|| through.clone());
             look(path, false, through.as_ref()).then_some(through)
         });
+        if !all {
+            partly.get_or_insert(Cut::Time);
+        }
     }
-    found.partly = partly || strangers.get() >= MAX_FOREIGN;
+    if strangers.get() >= MAX_FOREIGN {
+        partly = Some(Cut::Enough(MAX_FOREIGN));
+    }
+    found.partly = partly;
     // New domains are made in the one, and SQLite makes files beside the
     // database. The folders may be root's and open to a group.
     for folder in folders {
@@ -1412,7 +1843,9 @@ pub(super) fn files(mail_root: &Path, db: &Path, user: Option<&ServiceUser>) -> 
     // thousands. A folder can be given with all that is in it when all of that
     // is root's. The mail folder may hold more than that, and what is in it is
     // then looked at one by one.
-    let mut patience = Patience::default();
+    let time = deadline.part(COMMANDS_TIME);
+    follow_first(&mut found.links, &time);
+    let mut patience = Patience::until(time);
     let mut whole = BTreeSet::new();
     if found.closed.iter().any(|path| path == mail_root) && found.found.settled(mail_root).is_ok() {
         if found.found.look_through(mail_root, &mut patience) {
@@ -1437,20 +1870,45 @@ pub(super) fn files(mail_root: &Path, db: &Path, user: Option<&ServiceUser>) -> 
             whole.insert(path.clone());
         }
     }
+    found.found.look_at_mounts_again();
     Ok(found)
 }
 
-fn queue(mail_root: &Path, now: i64) -> Result<Queue> {
+/// Find out where the links lead that are going to be named. Each may lead
+/// through others, and those through long ways of their own.
+fn follow_first(links: &mut BTreeMap<PathBuf, (PathBuf, Option<PathBuf>)>, deadline: &Deadline) {
+    let first = links.values().map(|(link, _)| link.clone());
+    let first = first.collect::<BTreeSet<_>>().into_iter().take(SHOWN);
+    let targets = first
+        .take_while(|_| !deadline.is_over())
+        .filter_map(|link| link.canonicalize().ok().map(|target| (link, target)))
+        .collect::<BTreeMap<_, _>>();
+    for (link, target) in links.values_mut() {
+        *target = targets.get(link).cloned();
+    }
+}
+
+pub(super) fn queue(mail_root: &Path, now: i64, deadline: &Deadline) -> Result<Queue> {
     let mut found = Queue::default();
     let outbound = mail_root.join("outbound");
+    let partly = std::cell::Cell::new(None);
+    let cut_short = |why| partly.set(partly.get().or(Some(why)));
     let messages = |directory: PathBuf| -> Result<Vec<PathBuf>> {
         match std::fs::read_dir(&directory) {
-            Ok(entries) => Ok(entries
-                .flatten()
-                .map(|entry| entry.path())
-                .filter(|path| path.extension().is_some_and(|ext| ext == "eml"))
-                .take(MAX_QUEUE_FILES)
-                .collect()),
+            Ok(entries) => {
+                let mut messages = Vec::new();
+                for entry in entries.flatten() {
+                    if messages.len() == MAX_QUEUE_FILES || deadline.is_over() {
+                        cut_short(cut(deadline, MAX_QUEUE_FILES));
+                        break;
+                    }
+                    let path = entry.path();
+                    if path.extension().is_some_and(|ext| ext == "eml") {
+                        messages.push(path);
+                    }
+                }
+                Ok(messages)
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
             Err(error) => Err(error).with_context(|| format!("reading {}", directory.display())),
         }
@@ -1459,6 +1917,11 @@ fn queue(mail_root: &Path, now: i64) -> Result<Queue> {
     for directory in ["maildrop/queue", "maildrop/inflight"] {
         for message in messages(outbound.join(directory))? {
             found.waiting += 1;
+            // They are counted all the same.
+            if deadline.is_over() {
+                cut_short(Cut::Time);
+                continue;
+            }
             let control = read_control(&message);
             let since = control
                 .as_ref()
@@ -1474,10 +1937,18 @@ fn queue(mail_root: &Path, now: i64) -> Result<Queue> {
     }
     found.failed = messages(outbound.join("failed"))?
         .iter()
+        .take_while(|_| {
+            let over = deadline.is_over();
+            if over {
+                cut_short(Cut::Time);
+            }
+            !over
+        })
         .filter_map(|path| std::fs::metadata(path).ok())
         // The change time is when it was moved there.
         .filter(|meta| meta.ctime() >= now - FAILED_DAYS * DAY)
         .count();
+    found.partly = partly.get();
     Ok(found)
 }
 

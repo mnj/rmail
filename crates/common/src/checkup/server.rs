@@ -3,6 +3,8 @@
 use std::collections::BTreeSet;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
 
 use crate::backup_state;
 use crate::config::{AcmeChallenge, ScannerFailureAction};
@@ -14,14 +16,15 @@ use crate::terminal::printable;
 
 use super::access::{self, Need, Reach, ServiceUser, Step};
 use super::chain::Chain;
+use super::deadline::{Deadline, LOCKED, TOO_LONG, is_only_time};
 use super::domains::{covers, or_unread};
 use super::local::{
-    CertificateFile, Disk, FAILED_DAYS, FEEDBACK_DAYS, Fact, Files, INBOUND_DAYS, Local,
+    CertificateFile, Cut, Disk, FAILED_DAYS, FEEDBACK_DAYS, Fact, Files, INBOUND_DAYS, Local,
     UNUSED_DAYS,
 };
 use super::outbound::Finding;
 use super::probe::{Answer, Listener, Probes, Speaks, listeners};
-use super::{Check, Fix, Outcome, SKIPPED, ago, days, listed, plural};
+use super::{Check, Fix, Outcome, SKIPPED, ago, between, days, listed, plural};
 
 const DAY: i64 = 86_400;
 const MIB: u64 = 1024 * 1024;
@@ -37,6 +40,7 @@ const WITH_TLS: &[&str] = &["smtpd", "imapd", "web", "webmail"];
 /// The check that says when the server's own data could not be read, which
 /// the checks that need it only mention.
 pub(super) const DATA_READABLE: &str = "data_readable";
+const HISTORY: &str = "the record of connections";
 
 pub(super) fn checks(local: &Local, probes: Option<&Probes>) -> Vec<Check> {
     let mut checks = vec![
@@ -119,7 +123,7 @@ fn data_readable(local: &Local) -> Check {
         ("the DMARC reports", local.dmarc_reports.as_ref().err()),
         ("the complaints", local.unrecorded_feedback.as_ref().err()),
         ("the dismissed advice", local.dismissed.as_ref().err()),
-        ("the record of connections", local.inbound.as_ref().err()),
+        (HISTORY, local.inbound.as_ref().err()),
         ("the queue", local.queue.as_ref().err()),
         ("the mail folders", local.files.as_ref().err()),
     ];
@@ -127,27 +131,87 @@ fn data_readable(local: &Local) -> Check {
         .disks
         .iter()
         .map(|disk| ("the free space", disk.as_ref().err()));
+    let (cut_short, whole): (Vec<_>, Vec<_>) = whole
+        .into_iter()
+        .chain(disks)
+        .filter_map(|(what, error)| Some((what.to_string(), error?)))
+        .partition(|(_, error)| is_only_time(error));
     let mailboxes = local
         .accounts
         .iter()
         .flat_map(|accounts| &accounts.unreadable)
-        .map(|(account, error)| (format!("the mailbox of {account}"), error));
-    let failed = whole
+        .map(|(account, error)| {
+            let seen = seen_earlier(local, account).map(|ago| format!(", as seen {ago}"));
+            let seen = seen.unwrap_or_default();
+            (format!("the mailbox of {account}{seen}"), error)
+        });
+    let failed = whole.into_iter().chain(mailboxes).collect::<Vec<_>>();
+    let only_history = matches!(&*failed, [(what, _)] if what == HISTORY);
+    let (locked, slow): (Vec<_>, Vec<_>) = cut_short
         .into_iter()
-        .chain(disks)
-        .filter_map(|(what, error)| Some((what.to_string(), error?)))
-        .chain(mailboxes)
-        .collect::<Vec<_>>();
+        .partition(|(_, error)| error.as_str() == LOCKED);
+    let names = |parts: Vec<(String, &String)>| -> Vec<String> {
+        parts.into_iter().map(|(what, _)| what).collect()
+    };
+    let locked = names(locked);
+    let mut slow = names(slow);
+    slow.extend(looked_at_in_part(local));
+    let mut left = Vec::new();
+    if !slow.is_empty() {
+        left.push(format!(
+            "There was not enough time to look at {}, so any damage there was not found. The disk is slow or busy, or there is a lot of it.",
+            listed(&slow)
+        ));
+    }
+    if !locked.is_empty() {
+        left.push(format!(
+            "Another program kept the database locked, so this could not be read: {}. Check again later.",
+            listed(&locked)
+        ));
+    }
+    let left = (!left.is_empty()).then(|| left.join(" "));
     if failed.is_empty() {
-        let partly = local.database.as_ref().ok().filter(|it| !it.is_empty());
+        if let Some(left) = left {
+            return Check::new(
+                DATA_READABLE,
+                title,
+                Outcome::NotChecked,
+                format!("{left} In what was looked at, no damage was found."),
+            );
+        }
+        let begun = local.database.as_ref().ok().map(|looked| &looked.begun);
+        // Those say themselves how far they got.
+        let files = local.files.as_ref().ok().and_then(|files| files.partly);
+        let queue = local.queue.as_ref().ok().and_then(|queue| queue.partly);
+        let partly = [
+            files.map(|_| "the mail folders"),
+            queue.map(|_| "the queue"),
+        ];
+        let partly = partly.into_iter().flatten().collect::<Vec<_>>();
         return Check::new(
             DATA_READABLE,
             title,
             Outcome::Ok,
             format!(
-                "What this check needs from the mail folders and the queue can be read, and a quick look through the main database found no damage{}. The messages, and the database that each mailbox has of its own, are not looked through.",
-                partly
-                    .map(|partly| format!("; large tables were only begun ({})", listed(partly)))
+                "A quick look through the main database found no damage{}. The mail folders and the queue can be read.{}{} The messages, and the database that each mailbox has of its own, are not looked through.",
+                begun
+                    .filter(|begun| !begun.is_empty())
+                    .map(|begun| format!("; large tables were only begun ({})", listed(begun)))
+                    .unwrap_or_default(),
+                if partly.is_empty() {
+                    String::new()
+                } else {
+                    format!(" Only part of {} was looked at.", listed(&partly))
+                },
+                local
+                    .history_from
+                    .map(|from| match local.now - from {
+                        ..60 => format!(" Of {HISTORY}, only the end was read."),
+                        _ => format!(
+                            " Of {HISTORY}, only the last {} could be read in time.",
+                            between(from, local.now)
+                        ),
+                    })
                     .unwrap_or_default()
             ),
         );
@@ -168,14 +232,54 @@ fn data_readable(local: &Local) -> Check {
         title,
         Outcome::Problem,
         format!(
-            "Could not be read: {} ({}). The services need it as well, and what depends on it was not checked.",
+            "Could not be read: {} ({}). {}, and what depends on it was not checked.{}",
             listed(&what),
-            listed(&reasons)
+            listed(&reasons),
+            if only_history {
+                "Mail does not wait for it, but what happens to messages may not be recorded"
+            } else {
+                "The services need it as well"
+            },
+            left.map(|left| format!(" {left}")).unwrap_or_default()
         ),
     )
-    .fix(Fix::new(
-        "If rMail was updated just now, start its services and check again: they add what a new version needs. If not, the database or the disk is damaged. Copy the database and the mail folders somewhere safe before trying anything, then restore the newest backup; the deployment guide says how.",
-    ))
+    .fix(Fix::new(if only_history {
+        "A damaged history is not repaired. To start a new one, stop the services (sudo rmail_ctl service stop), move the folder _tracking in the mail folder somewhere else, and start them again (sudo rmail_ctl service start). What happened to earlier messages can then no longer be looked up in the console; the mail itself is not touched. You can keep the folder you moved. If other files on that disk cannot be read either, the disk is failing: copy everything somewhere safe first."
+    } else {
+        "If rMail was updated just now, start its services and check again: they add what a new version needs. If not, the database or the disk is damaged. Copy the database and the mail folders somewhere safe before trying anything, then restore the newest backup; the deployment guide says how."
+    }))
+}
+
+/// When something was found of `account`, if there was no time to see whether
+/// it is still so.
+fn seen_earlier(local: &Local, account: &str) -> Option<String> {
+    let accounts = local.accounts.as_ref().ok()?;
+    let at = accounts.earlier.get(account)?;
+    Some(ago(local.now, *at))
+}
+
+/// What may be damaged without another check saying that not all of it was
+/// looked at.
+fn looked_at_in_part(local: &Local) -> Vec<String> {
+    let mut left = Vec::new();
+    let database = local.database.as_ref().ok();
+    if let Some(looked) = database.filter(|looked| !looked.is_enough()) {
+        left.push(match looked.through {
+            0 => "the tables of the main database".to_string(),
+            _ => plural(looked.left as u64, "table") + " of the main database",
+        });
+    }
+    let mailboxes = local.accounts.as_ref().map_or(0, |it| it.not_measured);
+    if mailboxes > 0 {
+        let databases = if mailboxes == 1 {
+            "database"
+        } else {
+            "databases"
+        };
+        let mailboxes = plural(mailboxes as u64, "mailbox");
+        left.push(format!("the {databases} of {mailboxes}"));
+    }
+    left
 }
 
 // ---------------------------------------------------------------------------
@@ -651,8 +755,31 @@ fn inbound(local: &Local) -> Check {
         ),
         other => {
             let host = local.config.global.server_hostname();
-            let why = match other {
-                Err(error) => format!("The record of connections could not be read ({error}), and"),
+            let why = match (other, local.history_from.or(local.history_begins)) {
+                (Err(error), _) if error == TOO_LONG => {
+                    "There was not enough time to read the record of connections, and".to_string()
+                }
+                (Err(error), _) => {
+                    format!("The record of connections could not be read ({error}), and")
+                }
+                (_, Some(from)) if local.history_from.is_none() => {
+                    let length = match local.now - from {
+                        ..60 => "The record of connections has only just begun".to_string(),
+                        _ => format!(
+                            "No server on the internet has connected in the last {}, and the record of connections does not go back further",
+                            between(from, local.now)
+                        ),
+                    };
+                    format!("{length}. That is normal for a new server, but")
+                }
+                (_, Some(from)) if local.now - from < 60 => {
+                    "There was only enough time to read the end of the record of connections, and"
+                        .to_string()
+                }
+                (_, Some(from)) => format!(
+                    "No server on the internet has connected in the last {}. There was not enough time to look further back, and",
+                    between(from, local.now)
+                ),
                 _ => format!(
                     "No server on the internet has connected in the last {INBOUND_DAYS} days. That is normal for a new server, but"
                 ),
@@ -793,7 +920,7 @@ fn service_write_access(local: &Local) -> Check {
             id,
             title,
             Outcome::NotChecked,
-            "No service is running on this machine whose view of the folders could be looked at.",
+            "No service is running on this machine whose view of the folders could be looked at, or there was not enough time to follow every link in the mail folder.",
         );
     }
     let blocked = known
@@ -1890,22 +2017,40 @@ fn catchalls(local: &Local) -> Check {
 }
 
 fn quotas(local: &Local) -> Option<Check> {
-    let full = &local.accounts.as_ref().ok()?.near_quota;
+    let (id, title) = ("mailbox_quota", "Full mailboxes");
+    let accounts = local.accounts.as_ref().ok()?;
+    let full = &accounts.near_quota;
+    let left = (accounts.not_measured > 0).then(|| {
+        format!(
+            "There was not enough time to find out how full {} of {} with a quota {}. Each check begins with other ones.",
+            accounts.not_measured,
+            plural(accounts.quotas.len() as u64, "mailbox"),
+            if accounts.not_measured == 1 {
+                "is"
+            } else {
+                "are"
+            }
+        )
+    });
     if full.is_empty() {
-        return None;
+        return left.map(|left| Check::new(id, title, Outcome::NotChecked, left));
     }
     let names = full
         .iter()
-        .map(|(account, percent)| format!("{account} ({percent}%)"))
+        .map(|(account, percent)| match seen_earlier(local, account) {
+            None => format!("{account} ({percent}%)"),
+            Some(ago) => format!("{account} ({percent}% {ago})"),
+        })
         .collect::<Vec<_>>();
     Some(
         Check::new(
-            "mailbox_quota",
-            "Full mailboxes",
+            id,
+            title,
             Outcome::Warning,
             format!(
-                "Nearly full: {}. Mail to a full mailbox is refused.",
-                listed(&names)
+                "Nearly full: {}. Mail to a full mailbox is refused.{}",
+                listed(&names),
+                left.map(|left| format!(" {left}")).unwrap_or_default()
             ),
         )
         .fix(Fix::new("Raise the quota, or have their owners delete mail.").page("accounts")),
@@ -2207,9 +2352,21 @@ pub(super) fn files(local: &Local) -> Check {
             if one { "it" } else { "them" },
         ));
     }
-    if files.partly {
+    if let Some(cut) = files.partly {
         result = result.min(Outcome::NotChecked);
-        detail.push("There is too much in the mail folder to look at all of it, so some of it may belong to another user than the services run as, or be open to others, without being named here.".to_string());
+        let why = match cut {
+            Cut::Time => {
+                "There is too much in the mail folder to look at all of it in the time there is"
+                    .to_string()
+            }
+            Cut::Many(most) => format!(
+                "There is too much in the mail folder: this check looks at no more than {most} files and folders"
+            ),
+            Cut::Enough(most) => format!(
+                "After the first {most} that belong to another user, this check looked for no more"
+            ),
+        };
+        detail.push(format!("{why}, so some of it may belong to another user than the services run as, or be open to others, without being named here."));
     }
     if result == Outcome::NotChecked {
         detail.push("What was looked at is as it should be.".to_string());
@@ -2413,11 +2570,15 @@ fn hand_over(mail_root: &Path, db: &Path, user: &Fact<ServiceUser>, files: &File
     fix
 }
 
+/// How long to look at the files for that.
+const ADVICE_TIME: Duration = Duration::from_secs(5);
+
 /// How to give the data to user `uid`, for a tool that will not touch it as it
 /// is. The commands are lines of their own, and nothing else can make one.
 pub(crate) fn advise_owner(mail_root: &Path, db: &Path, uid: u32) -> String {
     let user = ServiceUser::of(uid);
-    match super::local::files(mail_root, db, user.as_ref().ok()) {
+    let deadline = Deadline::after(ADVICE_TIME, Arc::default());
+    match super::local::files(mail_root, db, user.as_ref().ok(), &deadline) {
         Ok(mut files) => {
             files.exposed.clear();
             let fix = hand_over(mail_root, db, &user, &files);
@@ -2433,7 +2594,10 @@ fn about_links(files: &Files) -> Option<String> {
     let links = files.links.values().collect::<BTreeSet<_>>();
     let links = links
         .iter()
-        .map(|(link, target)| format!("{} leads to {}", link.display(), target.display()))
+        .map(|(link, target)| match target {
+            Some(target) => format!("{} leads to {}", link.display(), target.display()),
+            None => format!("{} (it was not followed to its end)", link.display()),
+        })
         .collect::<Vec<_>>();
     (!links.is_empty()).then(|| format!(
         "There are links in the mail folder: {}. Find out who made them. If it was not an administrator, somebody may be trying to get at files that are not theirs: remove the link, and change nothing where it leads. For links no command is given.",
@@ -2492,7 +2656,7 @@ fn by_hand(
     // from another place on the same disk.
     let unmount = match &mounted {
         _ if left.is_empty() => None,
-        None => Some("look for what is mounted in there (findmnt), and unmount all of it (sudo umount and the place)".to_string()),
+        None => Some("look for what is mounted in there (findmnt), and unmount all of it (sudo umount and the place) until findmnt shows nothing there any more".to_string()),
         Some(mounted) if mounted.is_empty() => None,
         Some(mounted) => {
             // What is mounted in another one of them has to go first.
@@ -2512,6 +2676,13 @@ fn by_hand(
     };
     let unmounted = unmount.is_some();
     steps.extend(unmount);
+    if mounted.is_some() && unmounted {
+        // One place can be mounted several times, and shows only the last.
+        steps.push(
+            "check with findmnt that nothing is left in there, and unmount again what is"
+                .to_string(),
+        );
+    }
     steps.push(
         "look there for links and for files that do not belong there, and find out who made them"
             .to_string(),
@@ -2552,16 +2723,16 @@ fn queue(local: &Local) -> Check {
             .page("delivery")
             .command("sudo rmail_queuectl list")
     };
-    let waiting = if queue.waiting == 1 {
-        "1 message is".to_string()
-    } else {
-        format!("{} messages are", queue.waiting)
+    let waiting = match queue.waiting {
+        1 if queue.partly.is_none() => "1 message is".to_string(),
+        waiting if queue.partly.is_some() => format!("At least {waiting} messages are"),
+        waiting => format!("{waiting} messages are"),
     };
     let late = queue
         .oldest
         .filter(|at| local.now - at > QUEUE_HOURS * 3600);
     if let Some(at) = late {
-        if queue.retrying == 0 {
+        if queue.retrying == 0 && queue.partly.is_none() {
             return Check::new(
                 id,
                 title,
@@ -2611,7 +2782,12 @@ fn queue(local: &Local) -> Check {
             title,
             Outcome::Advice,
             format!(
-                "{} could not be delivered in the last {FAILED_DAYS} days. The senders have been told. A few are normal, usually because of mistyped addresses.",
+                "{}{} could not be delivered in the last {FAILED_DAYS} days. The senders have been told. A few are normal, usually because of mistyped addresses.",
+                if queue.partly.is_some() {
+                    "At least "
+                } else {
+                    ""
+                },
                 plural(queue.failed as u64, "message")
             ),
         )
@@ -2621,6 +2797,23 @@ fn queue(local: &Local) -> Check {
                 .page("delivery")
                 .command("sudo rmail_queuectl list --spool failed"),
         );
+    }
+    if let Some(cut) = queue.partly {
+        let why = match cut {
+            Cut::Time => "There was not enough time to look at each".to_string(),
+            Cut::Many(most) | Cut::Enough(most) => format!(
+                "One of the folders of the queue holds more than {most} files, and this check looks at no more than that"
+            ),
+        };
+        return Check::new(
+            id,
+            title,
+            Outcome::NotChecked,
+            format!(
+                "{waiting} waiting to be sent. {why}, so some may have been waiting for long, or could not be delivered."
+            ),
+        )
+        .fix(fix());
     }
     Check::new(
         id,
@@ -2814,9 +3007,7 @@ fn sending_limits(local: &Local) -> Check {
             },
         );
     }
-    // All accounts together as one, twice: nobody who sends today runs into it.
-    let limit = local.busiest_day.saturating_mul(2).div_ceil(500).max(1) * 500;
-    Check::new(
+    let advice = Check::new(
         id,
         title,
         Outcome::Advice,
@@ -2825,19 +3016,54 @@ fn sending_limits(local: &Local) -> Check {
             plural(security.submission_max_messages_per_minute as u64, "message")
         ),
     )
-    .amount(security.submission_max_messages_per_minute as u64)
-    .fix(
+    .amount(security.submission_max_messages_per_minute as u64);
+    let set_one = |how: String| {
         Fix::new(format!(
-            "Set a daily limit well above what anyone needs, then restart smtpd. {}",
-            if local.busiest_day > 0 {
-                format!("{limit} is at least twice what all accounts together sent on the busiest day of the last week; choose more if somebody now and then writes to many people.")
-            } else {
-                format!("{limit} is plenty for people; choose more for an account that sends a newsletter or the messages of a program.")
-            }
+            "Set a daily limit well above what anyone needs, then restart smtpd. {how}"
         ))
-            .setting("security.submission_max_messages_per_user_per_day")
-            .command_if(set("security.submission_max_messages_per_user_per_day", &limit.to_string()))
-            .command(restart(&["smtpd"])),
+        .setting("security.submission_max_messages_per_user_per_day")
+    };
+    // Mail is sent at some hours and not at others, so less than a day says
+    // nothing about one, and too low a limit stops mail.
+    let since = local.history_from.or(local.history_begins);
+    let counted = match (&local.inbound, since) {
+        (Err(_), _) => Err("the record of what was sent could not be read".to_string()),
+        (_, Some(from)) if local.now - from < DAY => {
+            let length = match local.now - from {
+                ..60 => "less than a minute".to_string(),
+                _ => format!("the last {}", between(from, local.now)),
+            };
+            Err(if local.history_from.is_some() {
+                format!("there was only enough time to look at {length} of what was sent")
+            } else {
+                format!("the record of what was sent covers {length}")
+            })
+        }
+        (_, Some(from)) => Ok(format!("the last {}", between(from, local.now))),
+        (_, None) => Ok("the last week".to_string()),
+    };
+    let stretch = match counted {
+        Ok(stretch) => stretch,
+        Err(why) => {
+            return advice.fix(set_one(format!(
+                "No number is suggested here, because {why}, and one that is too low stops mail that people send. Think of the busiest day, and of newsletters."
+            )));
+        }
+    };
+    // All accounts together as one, twice: nobody who sends today runs into it.
+    let limit = local.busiest_day.saturating_mul(2).div_ceil(500).max(1) * 500;
+    let set = set(
+        "security.submission_max_messages_per_user_per_day",
+        &limit.to_string(),
+    );
+    advice.fix(
+        set_one(if local.busiest_day > 0 {
+            format!("{limit} is at least twice what all accounts together sent on the busiest day of {stretch}; choose more if somebody now and then writes to many people.")
+        } else {
+            format!("{limit} is plenty for people; choose more for an account that sends a newsletter or the messages of a program.")
+        })
+        .command_if(set)
+        .command(restart(&["smtpd"])),
     )
 }
 

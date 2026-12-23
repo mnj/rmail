@@ -18,6 +18,7 @@
 
 mod access;
 mod chain;
+mod deadline;
 mod dismissed;
 mod domains;
 mod local;
@@ -29,7 +30,7 @@ mod spf;
 use serde::Serialize;
 
 pub use dismissed::{dismiss, restore};
-pub use local::{Local, QUOTA_WARNING_PERCENT};
+pub use local::{Local, Memory, QUOTA_WARNING_PERCENT};
 pub use probe::{Options, Ports, Probes, look_up, probe, reach_clamav, reach_rspamd, try_ports};
 pub(crate) use server::advise_owner;
 
@@ -319,9 +320,11 @@ pub fn evaluate(local: &Local, probes: Option<&Probes>) -> Report {
     }
 }
 
+/// How many of a list are named.
+const SHOWN: usize = 5;
+
 /// `items` in a sentence: the first few, and how many more there are.
 fn listed<T: AsRef<str>>(items: &[T]) -> String {
-    const SHOWN: usize = 5;
     let names = items
         .iter()
         .take(SHOWN)
@@ -351,10 +354,18 @@ fn days(seconds: i64) -> i64 {
 
 /// How long ago `then` was, roughly.
 fn ago(now: i64, then: i64) -> String {
+    match now.saturating_sub(then) {
+        ..60 => "just now".to_string(),
+        _ => format!("{} ago", between(then, now)),
+    }
+}
+
+/// How long it is from `then` to `now`, roughly.
+fn between(then: i64, now: i64) -> String {
     let seconds = now.saturating_sub(then).max(0);
-    let count = |unit: i64, name: &str| format!("{} ago", plural((seconds / unit) as u64, name));
+    let count = |unit: i64, name: &str| plural((seconds / unit) as u64, name);
     match seconds {
-        0..60 => "just now".to_string(),
+        0..60 => "less than a minute".to_string(),
         60..7_200 => count(60, "minute"),
         7_200..172_800 => count(3_600, "hour"),
         _ => count(86_400, "day"),
