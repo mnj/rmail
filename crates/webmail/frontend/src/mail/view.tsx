@@ -6,7 +6,7 @@ import { MessageRef } from '../maillist';
 import { FolderShareDialog } from '../sharing';
 import { Api, Organize } from '../types';
 import { useMedia } from '../prefs';
-import { Modal } from '../ui';
+import { Guard, Modal, NotShown } from '../ui';
 import { Folders } from './folders';
 import { List } from './list';
 import { RawDialog } from './parts';
@@ -47,9 +47,19 @@ export function MailView({ api, mail, address, own, canSend, offline, composing,
   return (
     <div className={`mail ${mail.open ? 'reading' : ''}`} hidden={hidden}>
       {beside && <Folders mail={mail} onCompose={onCompose} onShare={setSharing} />}
-      <List mail={mail} offline={offline} searchRef={searchRef} canSearchMeaning={Boolean(organize?.search_enabled)} awayNote={awayNote} onAway={onAway} onFolders={() => setDrawer(true)} onCompose={onCompose} />
-      <Reader api={api} mail={mail} address={address} own={own} canSend={canSend} crypto={crypto} organize={organize}
-        onAnswer={onAnswer} onEditDraft={onEditDraft} onSaveContact={onSaveContact} onSource={setSource} onAssistSettings={onAssistSettings} />
+      <Guard of={mail.list} fallback={() => (
+        <section className="mailbox" aria-label="Messages"><div className="pane-status"><NotShown what="This list">
+          <button className="secondary" onClick={mail.refresh}>Try again</button>
+          {mail.list.folder !== 'INBOX' && <button className="secondary" onClick={() => mail.chooseFolder('INBOX')}>Go to the Inbox</button>}
+        </NotShown></div></section>
+      )}>{() => <List mail={mail} offline={offline} searchRef={searchRef} canSearchMeaning={Boolean(organize?.search_enabled)} awayNote={awayNote} onAway={onAway} onFolders={() => setDrawer(true)} onCompose={onCompose} />}</Guard>
+      <Guard of={mail.open ? `${mail.open.folder}/${mail.open.uid}` : ''} fallback={(again) => (
+        <section className="reader" aria-label="Message"><div className="pane-status"><NotShown what="This message">
+          <button className="secondary" onClick={again}>Try again</button>
+          <button className="secondary" onClick={mail.closeMessage}>Close message</button>
+        </NotShown></div></section>
+      )}>{() => <Reader api={api} mail={mail} address={address} own={own} canSend={canSend} crypto={crypto} organize={organize}
+        onAnswer={onAnswer} onEditDraft={onEditDraft} onSaveContact={onSaveContact} onSource={setSource} onAssistSettings={onAssistSettings} />}</Guard>
       {drawer && !beside && !hidden && (
         <Modal title="Folders" className="drawer" onClose={() => setDrawer(false)}>
           <Folders mail={mail} onCompose={onCompose && (() => { setDrawer(false); onCompose(); })} onShare={(name) => { setDrawer(false); setSharing(name); }} onChosen={() => setDrawer(false)} />

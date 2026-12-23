@@ -282,22 +282,40 @@ export function Part({ title, onClose, children }: { title: string; onClose?: ()
     ? <Modal title={title} small onClose={onClose}>{body}</Modal>
     : <section className="page pane-status" aria-label={title}>{body}</section>);
   return (
-    <PartBoundary fallback={frame(<div className="part-failed" role="alert"><p><AlertTriangle size={16} /> {title} could not be loaded. Check your connection, or reload to get the latest version.</p><button type="button" className="secondary" onClick={() => window.location.reload()}>Reload</button></div>)}>
-      <React.Suspense fallback={frame(<p className="muted part-loading" role="status">Loading…</p>)}>{children}</React.Suspense>
-    </PartBoundary>
+    <Guard fallback={() => frame(<div className="part-failed" role="alert"><p><AlertTriangle size={16} /> {title} could not be shown. Check your connection, or reload to get the latest version.</p><button type="button" className="secondary" onClick={() => window.location.reload()}>Reload</button></div>)}>
+      {() => <React.Suspense fallback={frame(<p className="muted part-loading" role="status">Loading…</p>)}>{children}</React.Suspense>}
+    </Guard>
   );
 }
 
-class PartBoundary extends React.Component<{ fallback: React.ReactNode; children: React.ReactNode }, { failed: boolean }> {
+/** Draws inside the boundary: what fails in `draw` fails there. */
+const Drawn = ({ draw }: { draw: () => React.ReactNode }) => draw();
+
+/**
+ * Around what is made of other people's data. When it cannot be drawn,
+ * `fallback` takes its place and the rest of the page stays, with a way on;
+ * without this React takes everything off the screen, also after a reload. It
+ * is tried again when `of` changes: another message, a list that was loaded again.
+ */
+export class Guard extends React.Component<{ of?: unknown; fallback: (again: () => void) => React.ReactNode; children: () => React.ReactNode }, { failed: boolean }> {
   state = { failed: false };
 
   static getDerivedStateFromError() {
     return { failed: true };
   }
 
-  render() {
-    return this.state.failed ? this.props.fallback : this.props.children;
+  componentDidUpdate(before: { of?: unknown }) {
+    if (this.state.failed && before.of !== this.props.of) this.setState({ failed: false });
   }
+
+  render() {
+    return this.state.failed ? this.props.fallback(() => this.setState({ failed: false })) : <Drawn draw={this.props.children} />;
+  }
+}
+
+/** What stands where something could not be drawn, and what can be done instead. */
+export function NotShown({ what, children }: { what: string; children: React.ReactNode }) {
+  return <div className="part-failed" role="alert"><p><AlertTriangle size={16} /> {what} could not be shown.</p><div className="part-ways">{children}</div></div>;
 }
 
 /** Whether an element is narrower than `width`. */

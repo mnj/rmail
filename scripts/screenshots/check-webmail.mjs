@@ -544,6 +544,63 @@ const checks = {
     }
   },
 
+  /** What cannot be drawn says so, and the rest goes on. */
+  async broken() {
+    const { context, page } = await open(desktop);
+    const change = async (match, edit) => { await page.route(match, async (route) => { if (route.request().method() !== 'GET') { await route.fallback(); return; } const response = await route.fetch(); const json = await response.json(); edit(json); await route.fulfill({ response, json }); }); return () => page.unroute(match); };
+    const detail = /\/messages\/\d+$/;
+    // The check of the sender alone.
+    await page.evaluate(() => { const { normalize } = String.prototype; window.mend = () => { String.prototype.normalize = normalize; }; String.prototype.normalize = () => { throw new Error('On purpose'); }; });
+    await openRow(page, 'Sample via');
+    expect(await page.isVisible('.letter-head .banner.info:has-text("could not be checked")'), 'nothing says that the sender was not checked');
+    await page.evaluate(() => window.mend());
+
+    provoked = /./;
+    // The message; then so much of it that its own page fails too.
+    for (const [edit, bar] of [[(m) => { m.attachments = null; }, true], [(m) => { m.subject = {}; }, false]]) {
+      const mend = await change(detail, edit);
+      await page.click('.message-list .row-main:has-text("Sample 01")');
+      await page.waitForSelector('.reader [role=alert]:has-text("This message could not be shown")');
+      expect((await page.locator('.message-list .row').count()) > 10 && await page.isVisible('.reader-actions button:has-text("Reply")') === bar, 'more than the message is gone');
+      await page.reload(); await page.waitForSelector('.reader [role=alert]:has-text("could not be shown")');
+      await mend();
+      await openRow(page, 'Sample 02');
+      expect(!(await page.isVisible('.reader [role=alert]')), 'the next message is not shown');
+    }
+    // One row of the list, and all of it.
+    let mend = await change('**/api/folders/INBOX/messages?*', ({ messages }) => { messages[1].from = null; });
+    await page.reload(); await page.waitForSelector('.message-list .row:has-text("could not be shown")');
+    expect((await page.locator('.message-list .subject').count()) > 10, 'one row takes the others with it');
+    await mend();
+    mend = await change('**/api/folders/INBOX/messages?*', ({ messages }) => { messages[0].flags = null; });
+    await page.reload(); await page.waitForSelector('.message-list .row:has-text("could not be shown")');
+    await page.click('.list-head input[type=checkbox]'); await page.waitForSelector('.mailbox [role=alert]:has-text("This list could not be shown")');
+    expect(await page.isVisible('.folders a:has-text("Sent")'), 'the folders go with the list');
+    await mend();
+    await page.click('.mailbox button:has-text("Try again")'); await page.waitForSelector('.message-list .row');
+    // What is being written.
+    await ask(page, 'POST', '/api/drafts', { to: ['x@y.test'], subject: 'Sample draft', text: 'x' });
+    await go(page, '#/mail/Drafts', '.list-head h1:has-text("Drafts")'); await page.waitForSelector('.message-list .row');
+    mend = await change(detail, (m) => { m.subject = 5; });
+    await page.click('.message-list .row-main >> nth=0'); await page.click('.reader-actions button:has-text("Edit draft")');
+    await page.waitForSelector('.compose [role=alert]:has-text("This message could not be shown")');
+    await page.click('.compose button:has-text("Close")');
+    expect(!(await page.isVisible('.compose')), 'what could not be shown cannot be closed');
+    await mend();
+    // Another view, and what is left when everything fails.
+    mend = await change('**/api/tasks*', (json) => { for (const list of [json, ...Object.values(json)]) if (Array.isArray(list)) list.forEach((one) => { one.summary = {}; }); });
+    await go(page, '#/tasks', 'main [role=alert]:has-text("Tasks could not be shown")');
+    expect(await page.isVisible('.rail a:has-text("Mail")'), 'a view takes the rest with it');
+    await mend();
+    mend = await change('**/api/identities', (list) => { list.push(null); });
+    await page.reload(); await page.waitForSelector('[role=alert]:has-text("Webmail could not be shown")');
+    await mend();
+    await page.click('button:has-text("Start again")'); await page.waitForSelector('.message-list .row');
+    expect(await hash(page) === '#/mail/INBOX', `after a new start, at ${await hash(page)}`);
+    provoked = null;
+    await context.close();
+  },
+
   async ranges() {
     const { context, page } = await open(desktop);
     const selected = async () => Number((await page.textContent('.bulk > span').catch(() => '0')).split(' ')[0]);

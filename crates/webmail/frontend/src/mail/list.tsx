@@ -4,7 +4,7 @@ import { AlertOctagon, AlertTriangle, Archive, FolderInput, Mail as MailIcon, Ma
 import { Group, Row, groupRows, recipients, refKey, rowDate } from '../maillist';
 import { formatRoute } from '../routes';
 import { Folder, brief, can, hasFlag, methodLabel } from '../types';
-import { Banner, IconButton, Menu, plainClick, useNarrower } from '../ui';
+import { Banner, Guard, IconButton, Menu, plainClick, useNarrower } from '../ui';
 import { LabelChips, MoveItems } from './parts';
 import { splitSender } from './sender';
 import { Mail, PAGE, allowed, folderLabel } from './state';
@@ -148,8 +148,10 @@ export function List({ mail, offline, searchRef, canSearchMeaning, awayNote, onA
           const rows = (
             <ul role="list" aria-label={group.label || 'Messages'}>
               {group.rows.map((m) => (
-                <MessageRow key={refKey(m)} m={m} query={list.query} meaning={list.meaning}
-                  folder={current} outgoing={mail.outgoing} today={today} open={mail.openIs(m)} ticked={mail.checkedKeys.has(refKey(m))} actions={actions} />
+                <Guard key={refKey(m)} fallback={() => (
+                  <li data-ref={refKey(m)} className={`row ${mail.openIs(m) ? 'selected' : ''}`}><a className="row-main" href={formatRoute({ view: 'mail', folder: m.folder, query: list.query, meaning: list.meaning, message: { uid: m.uid, uidvalidity: m.uidvalidity } })}>This message could not be shown.</a></li>
+                )}>{() => <MessageRow m={m} query={list.query} meaning={list.meaning}
+                  folder={current} outgoing={mail.outgoing} today={today} open={mail.openIs(m)} ticked={mail.checkedKeys.has(refKey(m))} actions={actions} />}</Guard>
               ))}
             </ul>
           );

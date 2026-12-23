@@ -137,6 +137,7 @@ button.danger:hover:not(:disabled) { border-color: var(--danger-hover); backgrou
 .empty p { color: var(--text-2); font-size: var(--type-heading); }
 .part-loading { animation: appear .2s .3s both; }
 .part-failed { display: grid; justify-items: start; gap: var(--s3); }
+.part-ways { display: flex; flex-wrap: wrap; gap: var(--s2); }
 
 @media (forced-colors: active) {
   .choice button[aria-pressed="true"], .icon.active { outline: 2px solid Highlight; outline-offset: -2px; }

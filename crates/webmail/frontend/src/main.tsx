@@ -1,7 +1,7 @@
 import { createRoot } from 'react-dom/client';
 import { App } from './app';
 import { restorePlace } from './login';
-import { ignoreHeldEnter } from './ui';
+import { Guard, NotShown, ignoreHeldEnter } from './ui';
 import './styles/tokens.css';
 import './styles/base.css';
 import './styles/shell.css';
@@ -13,4 +13,9 @@ import './styles/touch.css';
 
 restorePlace();
 document.addEventListener('keydown', ignoreHeldEnter, true);
-createRoot(document.getElementById('root')!).render(<App />);
+createRoot(document.getElementById('root')!).render(
+  // The last one: whatever fails outside the others does not leave an empty page, nor the same one after a reload.
+  <Guard fallback={() => (
+    <main className="boot"><NotShown what="Webmail"><button className="primary" onClick={() => { window.location.hash = '#/mail/INBOX'; window.location.reload(); }}>Start again in the Inbox</button></NotShown></main>
+  )}>{() => <App />}</Guard>,
+);

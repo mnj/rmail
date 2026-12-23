@@ -11,7 +11,7 @@ import { BookingCard, InvitationCard } from '../invitation';
 import { MessageRef, OpenMessage, recipients } from '../maillist';
 import { RelatedPanel } from '../related';
 import { Api, Organize, addressList, brief, can, formatFullDate, hasFlag, methodLabel } from '../types';
-import { Banner, IconButton, Menu, useNarrower } from '../ui';
+import { Banner, Guard, IconButton, Menu, NotShown, useNarrower } from '../ui';
 import { MessageFrame, TextMessage } from './frame';
 import { useInsights } from './insights';
 import { Attachments, LabelChips, MoveItems } from './parts';
@@ -187,9 +187,18 @@ export function Reader({ api, mail, address, own: addresses, canSend, crypto, or
                   ? <div className="reader-error" role="alert"><p>{open.error}</p><button className="secondary" onClick={mail.retryOpen}>Try again</button></div>
                   : <p className="muted part-loading" role="status">Loading…</p>}
               </header>
-            ) : selected.protection ? (
+            ) : <Guard fallback={(again) => (
+              // The bar above still works: archive it, go on to the next, look at the source.
+              <header className="letter-head">
+                <h1 className="subject-line" tabIndex={-1} ref={mail.headingRef}>{selected.subject || '(no subject)'}</h1>
+                <NotShown what="This message">
+                  <button className="secondary" onClick={again}>Try again</button>
+                  {openRef && <button className="secondary" onClick={() => onSource(openRef)}>View source</button>}
+                </NotShown>
+              </header>
+            )}>{() => (selected.protection ? (
               <ProtectedMessage crypto={crypto} folder={selected.folder} uid={selected.uid} protection={selected.protection} from={selected.from} textBody={selected.text_body}>{(notes, content) => letter(selected, notes, content)}</ProtectedMessage>
-            ) : letter(selected, null, null)}
+            ) : letter(selected, null, null))}</Guard>}
           </article>
         </div>
       )}

@@ -21,7 +21,7 @@ import { SecuritySettings } from './security';
 import { Api, ComposePrefs, Identity, MessageDetail, Organize, SendResult, formatFullDate } from './types';
 import { SettingsPage } from './settings/page';
 import { SharingSettings } from './sharing';
-import { Part, lazyPart, overlayOpen } from './ui';
+import { Guard, NotShown, Part, lazyPart, overlayOpen } from './ui';
 
 const CalendarView = lazyPart(() => import('./calendar').then((m) => m.CalendarView));
 const ContactsView = lazyPart(() => import('./contacts').then((m) => m.ContactsView));
@@ -221,8 +221,12 @@ export function Shell({ api, address, canSend, files, onLogout }: { api: Api; ad
         {route.view !== 'mail' && <Part key={route.view} title={viewTitles[route.view]}>{page()}</Part>}
       </main>
       {compose && (
-        <ComposeWindow
-          key={compose.id}
+        <Guard key={compose.id} fallback={(again) => (
+          <section className="compose" role="dialog" aria-label="Message">
+            <NotShown what="This message"><button className="secondary" onClick={again}>Try again</button><button className="secondary" onClick={() => { setCompose(null); mail.mailWritten(); }}>Close</button></NotShown>
+            <p className="muted small">What was saved of it before is in Drafts.</p>
+          </section>
+        )}>{() => <ComposeWindow
           handle={writing}
           api={api}
           from={address}
@@ -235,7 +239,7 @@ export function Shell({ api, address, canSend, files, onLogout }: { api: Api; ad
           onClose={(note) => { setCompose(null); if (note) { flash(note); mail.mailWritten(); } }}
           onSent={sent}
           crypto={crypto}
-        />
+        />}</Guard>
       )}
       {cryptoPrompt}
       <Toast {...notices} onFocusLost={takeFocus} />
