@@ -3797,6 +3797,17 @@ pub(crate) mod tests {
         let again = call("POST", format!("/api/scheduled/{held_id}/cancel"), vec![]).await;
         assert_eq!(again.status, 404);
 
+        // One nobody tries to send says so, once it is clearly late.
+        for (late, told) in [(60, false), (3600, true)] {
+            let mut due: rmail_common::hold::Held = serde_json::from_str(&waiting).unwrap();
+            due.release_at = chrono::Utc::now().timestamp() - late;
+            let due = rmail_common::hold::hold(&root, due, b"Subject: Late\r\n\r\nx").unwrap();
+            let list = json(&call("GET", "/api/scheduled".into(), vec![]).await.body);
+            let problem = list[0]["problem"].as_str().unwrap_or_default();
+            assert_eq!(problem.contains("administrator"), told, "{problem}");
+            assert!(rmail_common::hold::cancel(&root, &due.id).unwrap());
+        }
+
         // One that may have been sent is not sent again if they say so.
         let mut unsure: rmail_common::hold::Held = serde_json::from_str(&waiting).unwrap();
         unsure.unconfirmed = 1;

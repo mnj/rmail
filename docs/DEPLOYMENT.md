@@ -610,7 +610,7 @@ Mail-protocol resource limits are the `security.*` settings:
 - `imap_max_commands_per_minute` — per-session rolling IMAP command limit (default: `300`)
 
 - `smtp_max_concurrent_sessions` — process-wide concurrent SMTP sessions (default: `1000`)
-- `smtp_max_connections_per_minute` — accepted TCP connections per source IP in a rolling minute (default: `60`). Webmail's own submissions and scheduled mail, which come from loopback, do not count and get through when other programs on the host have used up the rate
+- `smtp_max_connections_per_minute` — accepted TCP connections per source IP in a rolling minute (default: `60`). Webmail's own submissions and scheduled mail, which come from loopback, do not count. When other programs on the host have used up the rate, up to 128 more connections have two seconds each to sign in as webmail does. That is enough for a busy monitor, but not against a local program that keeps taking all of these places
 - `smtp_max_commands_per_minute` — per-session rolling command limit (default: `120`)
 - `smtp_max_recipients` — recipients per port-25 transaction (default: `100`)
 - `submission_max_recipients` — recipients per authenticated submission transaction (default: `50`)
@@ -1663,9 +1663,14 @@ Webmail lists all of these under Compose settings, Scheduled messages, with the 
 A message can be taken back as a draft until it is handed over; one that may have been sent can
 only be stopped from being sent again. The worker hands over four messages at a time, one of each
 user, so a user with many due messages does not hold up the others; one that takes longer than 30
-seconds makes room for another, up to 16 of them. When it is stopped it finishes
-those first, for up to 80 seconds; `TimeoutStopSec=90s` in its unit allows for that. An entry that
-cannot be read is logged as `held_entry_damaged` and left in place.
+seconds makes room for another, up to 32 of them. When it is stopped it finishes those first, for
+up to 80 seconds; `TimeoutStopSec=90s` in its unit allows for that. An entry that cannot be read is
+logged as `held_entry_damaged` and left in place.
+
+- The mail root needs a file system with `flock`. Without it no scheduled message is sent: each
+  attempt is logged as `held_release_failed`, and webmail says so once a message is 15 minutes late.
+- Versions before this one do not know how often a message may have been sent. After a downgrade
+  such messages are sent again as if they were new, so stop them in webmail first.
 
 A copy of each sent message (including Bcc) is saved to Sent; replies mark the original
 `\Answered` and forwards `$Forwarded`. Drafts are saved to Drafts and can be reopened and sent.

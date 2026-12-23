@@ -274,11 +274,27 @@ impl Files {
         self.json.exists()
     }
 
+    fn write(&self, held: &Held) -> Result<()> {
+        write_atomic(&self.json, &serde_json::to_vec(held)?)?;
+        self.stay_cancelled()
+    }
+
     /// Put the entry `from` in place of the current one. Unlike a write this
     /// needs no room.
     fn replace_with(&self, from: &Path) -> Result<()> {
         std::fs::rename(from, &self.json)?;
-        sync_dir(&self.json)
+        sync_dir(&self.json)?;
+        self.stay_cancelled()
+    }
+
+    /// [`cancel`] waits for nobody. When it came while the entry was being
+    /// written, the message is gone, and the entry has to go too.
+    fn stay_cancelled(&self) -> Result<()> {
+        if self.eml.exists() {
+            Ok(())
+        } else {
+            self.remove()
+        }
     }
 
     /// The entry goes first: without it the rest is nothing.
@@ -370,6 +386,9 @@ pub fn cancel(mail_root: &Path, id: &str) -> Result<bool> {
     // A worker that is about to hand it over finds the entry gone and stops.
     let was_there = remove_if_there(&files.json)?;
     files.remove()?;
+    // One that was writing the entry just then may have put it back before
+    // the message went; after that it removes the entry itself.
+    remove_if_there(&files.json)?;
     Ok(was_there)
 }
 
@@ -478,7 +497,7 @@ impl Claim {
         if held.is_done() || !self.files.exists() {
             self.files.remove()?;
         } else {
-            write_atomic(&self.files.json, &serde_json::to_vec(&held)?)?;
+            self.files.write(&held)?;
         }
         self.held = held;
         Ok(())
@@ -752,7 +771,7 @@ const HANDOVERS: usize = 4;
 /// one user's mail, which the others should not wait for.
 const SLOW_AFTER: Duration = Duration::from_secs(30);
 /// Handovers that may do so at a time.
-const SLOW_HANDOVERS: usize = 16;
+const SLOW_HANDOVERS: usize = 32;
 /// Messages of one user in a pass. The rest wait for the next, behind what
 /// others have waiting.
 const PER_USER_IN_PASS: usize = 5;
@@ -998,6 +1017,8 @@ impl Shared {
                     .await;
             }
         };
+        // It may take minutes, and is on the disk if it is needed again.
+        claim.data = Vec::new();
         let refused = offer.refused.clone();
         let accepted = held.after(now, &refused, Rest::Sent);
         let reason = "the server got the message and has not confirmed it".to_string();
@@ -1092,6 +1113,10 @@ impl Shared {
         }
         let shared = self.clone();
         tokio::task::spawn_blocking(move || {
+            if !claim.files.exists() {
+                return Ok(());
+            }
+            let data = std::fs::read(&claim.files.eml)?;
             let mut told = claim.held.clone();
             told.unreported.clear();
             if !told.is_done() {
@@ -1099,7 +1124,7 @@ impl Shared {
                 // repeated.
                 write_atomic(&claim.files.accepted(), &serde_json::to_vec(&told)?)?;
             }
-            match notify_refusal(&shared.mail_root, &claim.held, &claim.data) {
+            match notify_refusal(&shared.mail_root, &claim.held, &data) {
                 Ok(()) => {
                     claim.accept(&told)?;
                     if told.is_done() {
@@ -2063,6 +2088,43 @@ mod tests {
         child.kill().unwrap();
         child.wait().unwrap();
         assert!(take_back(&root, &id).unwrap());
+    }
+
+    /// Removing an account waits for nobody, and what it cancels is gone.
+    #[test]
+    fn an_entry_written_during_a_cancellation_does_not_return() {
+        let fixture = Fixture::without_account();
+        let root = fixture.root();
+        // The message went while the entry was being written.
+        let id = fixture.hold(&["to@remote.test"]);
+        let mut claim = claimed(root, &id);
+        std::fs::remove_file(&claim.files.eml).unwrap();
+        claim.save(claim.held.clone()).unwrap();
+        assert!(fixture.files().is_empty(), "{:?}", fixture.files());
+        // As a race, with every way to write one.
+        for round in 0..60 {
+            let id = fixture.hold(&["to@remote.test"]);
+            let mut claim = claimed(root, &id);
+            let mut accepted = claim.held.clone();
+            accepted.partly_sent = true;
+            let start = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    start.wait();
+                    cancel(root, &id).unwrap();
+                });
+                start.wait();
+                let next = claim.held.clone();
+                if claim.hand_over(&accepted, next.clone()).is_ok() {
+                    let _ = match round % 2 {
+                        0 => claim.accept(&accepted),
+                        _ => claim.refuse(next),
+                    };
+                }
+            });
+            drop(claim);
+            assert!(fixture.entry(&id).is_none(), "round {round}");
+        }
     }
 
     #[tokio::test]

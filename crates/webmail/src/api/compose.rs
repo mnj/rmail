@@ -604,6 +604,10 @@ async fn scheduled(app: State<Shared>, headers: HeaderMap) -> Response {
     }
 }
 
+/// A due message nobody tried to send by then points to a problem with the
+/// server. A user with many of them has to wait a while (`hold::Releaser`).
+const LATE_SECONDS: i64 = 15 * 60;
+
 /// What the sender should know about a scheduled message that is late.
 fn problem(held: &hold::Held) -> Option<String> {
     if !held.unreported.is_empty() {
@@ -629,7 +633,14 @@ fn problem(held: &hold::Held) -> Option<String> {
                 .to_string(),
         );
     }
-    let error = held.last_error.as_ref()?;
+    let Some(error) = &held.last_error else {
+        // Nobody tried, or what happened cannot be written down.
+        let late = chrono::Utc::now().timestamp() - held.release_at;
+        return (late > LATE_SECONDS).then(|| {
+            "Not sent: the server is not sending scheduled messages. Please tell its administrator."
+                .to_string()
+        });
+    };
     Some(if held.partly_sent {
         format!("Sent to the others. For these it will be tried again: {error}")
     } else {
