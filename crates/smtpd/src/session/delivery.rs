@@ -1226,3 +1226,40 @@ fn srs_sender(db_path: &str, sender: &str, srs_domain: &str) -> anyhow::Result<O
     }
     rmail_common::srs::forward(sender, srs_domain, crate::srs_key()).map(Some)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Whatever the order of the targets behind an address.
+    #[test]
+    fn one_status_speaks_for_all_targets_of_an_address() {
+        for (statuses, expected, partly) in [
+            (&[DELIVERED, MAIL_LOOP][..], DELIVERED, false),
+            (&[MAIL_LOOP, MAIL_LOOP], MAIL_LOOP, false),
+            (&[MAIL_LOOP, REFUSED], REFUSED, true),
+            (&[MAIL_LOOP, REFUSED, DELIVERED], REFUSED, true),
+            (&[MAIL_LOOP, OVER_QUOTA], OVER_QUOTA, true),
+            (&[MAIL_LOOP, REFUSED, OVER_QUOTA], OVER_QUOTA, true),
+            (&[REFUSED, OVER_QUOTA], OVER_QUOTA, false),
+            (&[DELIVERED, TEMPORARY_FAILURE], TEMPORARY_FAILURE, true),
+        ] {
+            for start in 0..statuses.len() {
+                let targets: Vec<String> = (0..statuses.len()).map(|n| format!("t{n}@x")).collect();
+                let mut report = DeliveryReport::new(&targets);
+                for (n, target) in targets.iter().enumerate() {
+                    report
+                        .status
+                        .insert(target.clone(), statuses[(start + n) % statuses.len()]);
+                }
+                let group = RecipientGroup {
+                    given: "a@x".to_string(),
+                    targets,
+                    dsn: Default::default(),
+                };
+                assert_eq!(report.group_status(&group), expected, "{statuses:?}");
+                assert_eq!(report.partly_reached(&group), partly, "{statuses:?}");
+            }
+        }
+    }
+}
