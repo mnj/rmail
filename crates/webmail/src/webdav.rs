@@ -593,14 +593,14 @@ impl Drop for Temporary {
 
 /// How much more fits, not counting what is at `target` now. Uploads under
 /// way count with what they have written.
-async fn room_for(root: &Path, target: &Path, quota: u64) -> Result<u64, Response> {
+async fn room_for(root: &Path, target: &Path, quota: u64) -> Result<u64, Box<Response>> {
     let (root, target) = (root.to_path_buf(), target.to_path_buf());
     tokio::task::spawn_blocking(move || {
         let others = usage(&root).saturating_sub(entry_usage(&target));
         quota.saturating_sub(others)
     })
     .await
-    .map_err(jmap::internal_response)
+    .map_err(|error| Box::new(jmap::internal_response(error)))
 }
 
 /// Why no file can be at `target`, if so.
@@ -624,7 +624,7 @@ async fn put(
     );
     match receive(root, target, headers, body, quota, max_file).await {
         Ok(temporary) => place(root, target, temporary, quota).await,
-        Err(refusal) => refusal,
+        Err(refusal) => *refusal,
     }
 }
 
@@ -637,7 +637,7 @@ async fn receive(
     body: Body,
     quota: u64,
     max_file: u64,
-) -> Result<Temporary, Response> {
+) -> Result<Temporary, Box<Response>> {
     let (checked_root, checked) = (root.to_path_buf(), target.to_path_buf());
     let refusal = tokio::task::spawn_blocking(move || {
         put_refusal(&checked_root, &checked).or_else(|| match checked.exists() {
@@ -647,7 +647,7 @@ async fn receive(
     })
     .await;
     if let Some(refusal) = refusal.map_err(jmap::internal_response)? {
-        return Err(refusal);
+        return Err(refusal.into());
     }
     let writer = writer(root);
     let mut before = writer.received.load(Ordering::Relaxed);
@@ -659,10 +659,10 @@ async fn receive(
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse::<u64>().ok());
     if declared.is_some_and(|length| length > max_file) {
-        return Err(status(StatusCode::PAYLOAD_TOO_LARGE));
+        return Err(status(StatusCode::PAYLOAD_TOO_LARGE).into());
     }
     if declared.is_some_and(|length| length > room) {
-        return Err(status(StatusCode::INSUFFICIENT_STORAGE));
+        return Err(status(StatusCode::INSUFFICIENT_STORAGE).into());
     }
     // Into a temporary file, then into place: a reader never sees half a
     // file, and a failed upload leaves the old one. At the top, as the
@@ -678,12 +678,12 @@ async fn receive(
         let chunk = match tokio::time::timeout(UPLOAD_IDLE_TIMEOUT, stream.next()).await {
             Ok(None) => break,
             Ok(Some(Ok(chunk))) => chunk,
-            Ok(Some(Err(_))) => return Err(status(StatusCode::BAD_REQUEST)),
-            Err(_) => return Err(status(StatusCode::REQUEST_TIMEOUT)),
+            Ok(Some(Err(_))) => return Err(status(StatusCode::BAD_REQUEST).into()),
+            Err(_) => return Err(status(StatusCode::REQUEST_TIMEOUT).into()),
         };
         written += chunk.len() as u64;
         if written > max_file {
-            return Err(status(StatusCode::PAYLOAD_TOO_LARGE));
+            return Err(status(StatusCode::PAYLOAD_TOO_LARGE).into());
         }
         // What other uploads take in meanwhile uses up the same room. When
         // it seems to be gone, look again: some may have been given up.
@@ -695,7 +695,7 @@ async fn receive(
             before = received;
             room = room_for(root, target, quota).await?;
             if room < chunk.len() as u64 {
-                return Err(status(StatusCode::INSUFFICIENT_STORAGE));
+                return Err(status(StatusCode::INSUFFICIENT_STORAGE).into());
             }
             room -= chunk.len() as u64;
         }
