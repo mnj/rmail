@@ -304,9 +304,10 @@ export function ContactsView({ api, seed, onSeedUsed, selected, onWrite }: {
             <p className="muted" role="status">{query ? 'No contacts match.' : 'No contacts yet. Add one here, or sync them from your phone (CardDAV).'}</p>
           ) : (
             <ul role="list">
+              {/* Who it is is not in an address (routes.ts), so a new tab can only show them all. */}
               {shown.map((contact) => (
                 <li key={key(contact)}>
-                  <a className="split-item" href={formatRoute({ view: 'contacts', contact: { book: contact.book, name: contact.name } })} aria-current={is(contact) ? 'true' : undefined}
+                  <a className="split-item" href={formatRoute({ view: 'contacts' })} aria-current={is(contact) ? 'true' : undefined}
                     onClick={(event) => { if (plainClick(event)) { event.preventDefault(); show(contact); if (is(contact)) stopEditing(); } }}>
                     <span className="avatar" aria-hidden="true">{initials(contact)}</span>
                     <span><strong>{displayName(contact)}</strong><small>{contact.emails[0]?.value || contact.phones[0]?.value || contact.org}</small></span>

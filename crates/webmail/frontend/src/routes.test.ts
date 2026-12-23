@@ -24,10 +24,18 @@ test('every address leads back to what it was made from', () => {
   for (const route of routes) expect(parseRoute(formatRoute(route))).toEqual(route);
 });
 
-test('what is searched for and where stays behind the #', () => {
+test('where one is stays behind the #, and what is searched for or looked up is not in the address', () => {
   const url = new URL(formatRoute({ view: 'mail', folder: 'Jo & Co', query: 'jo@example.com', meaning: false }), 'https://mail.example.com/');
   expect(url.search).toBe('');
   expect(url.pathname).toBe('/');
+  expect(url.hash).toMatch(/^#\/mail\/Jo%20%26%20Co\?s=[0-9a-z]{18}$/);
+  expect(formatRoute({ view: 'contacts', contact: { book: 'own:default', name: 'jo@example.com.vcf' } })).toMatch(/^#\/contacts\/[0-9a-z]{18}$/);
+});
+
+test('a key that is not known here is the folder, or all contacts', () => {
+  expect(parseRoute('#/mail/Archive/m/1-2?s=abc')).toEqual({ view: 'mail', folder: 'Archive', query: '', meaning: false, message: { uid: 2, uidvalidity: 1 } });
+  expect(parseRoute('#/mail/Archive?q=old+bookmark&by=meaning')).toEqual({ view: 'mail', folder: 'Archive', query: '', meaning: false });
+  expect(parseRoute('#/contacts/own%3Adefault/priya.vcf')).toEqual({ view: 'contacts' });
 });
 
 test('an address nobody can have made is the Inbox, never an error', () => {
@@ -42,11 +50,6 @@ test('a message needs a real UID; without one its folder is shown', () => {
     expect(parseRoute(`#/mail/Archive/m/${id}`) as object).toEqual(folder);
   }
   expect(parseRoute('#/mail/Archive/m/4294967295-1')).toMatchObject({ message: { uid: 1, uidvalidity: 4294967295 } });
-});
-
-test('meaning without a search is no search', () => {
-  expect(parseRoute('#/mail/INBOX?by=meaning')).toEqual(INBOX);
-  expect(parseRoute('#/mail/INBOX?q=%20%20')).toEqual(INBOX);
 });
 
 test('only dates that exist', () => {

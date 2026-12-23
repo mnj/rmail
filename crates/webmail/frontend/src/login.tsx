@@ -21,6 +21,11 @@ function rememberPlace() {
   try { sessionStorage.setItem(placeKey, window.location.hash); } catch { /* storage unavailable: it will be the Inbox */ }
 }
 
+/** The place is somebody's: gone when they sign out. */
+export function forgetPlace() {
+  try { sessionStorage.removeItem(placeKey); } catch { /* storage unavailable */ }
+}
+
 /** Back from the provider: the address as it was before. To be called before anything reads it. */
 export function restorePlace() {
   try {

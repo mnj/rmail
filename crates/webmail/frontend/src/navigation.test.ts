@@ -206,3 +206,67 @@ test('signing out asks too, and only until the answer is to leave', async () => 
   expect(await nav.mayLeave()).toBe(true);
   expect(asked).toBe(2);
 });
+
+test('what is replaced under something open is not returned to, and that stays open', async () => {
+  const { it, nav } = browser();
+  nav.go(archive);
+  nav.go(message(1));
+  const closed: string[] = [];
+  nav.open(() => closed.push('writing'));
+  nav.open(() => closed.push('menu'));
+  // The draft being written was saved: the message behind the window is gone.
+  nav.go(INBOX, { replace: true });
+  expect(closed).toEqual([]);
+  expect(it.entries).toHaveLength(5);
+  await it.move(-1);
+  expect(closed).toEqual(['menu']);
+  expect(it.hash()).toBe(formatRoute(INBOX));
+  await it.move(-1);
+  expect(closed).toEqual(['menu', 'writing']);
+  expect(it.hash()).toBe(formatRoute(INBOX));
+  expect(nav.route).toEqual(INBOX);
+  await it.move(-1);
+  expect(nav.route).toEqual(archive);
+  // Forward again: not the message that was replaced.
+  await it.move(1);
+  expect(nav.route).toEqual(INBOX);
+});
+
+test('one message after another behind a closed menu is still one step of Back', async () => {
+  const { it, nav } = browser();
+  nav.go(message(1));
+  nav.open(() => undefined)();
+  nav.go(message(2), { replace: true });
+  nav.go(message(3), { replace: true });
+  await it.move(-1);
+  expect(nav.route).toEqual(INBOX);
+  expect(it.index).toBe(0);
+});
+
+test('an entry that takes the place of a replaced one is itself', async () => {
+  const { it, nav } = browser();
+  nav.go(message(1));
+  nav.open(() => undefined);
+  nav.go(message(2), { replace: true });
+  await it.move(-2);
+  nav.go(message(1));
+  nav.go(archive);
+  await it.move(-1);
+  expect(nav.route).toEqual(message(1));
+});
+
+test('after signing out nothing that was shown is in the history', async () => {
+  const { it, nav } = browser();
+  nav.go({ ...INBOX, folder: 'Divorce' });
+  nav.go(message(1));
+  nav.open(() => { throw new Error('nobody is there'); });
+  await it.move(0);
+  nav.go(tasks);
+  await it.move(-1);
+  nav.forget();
+  await it.settle();
+  expect(nav.route).toEqual(INBOX);
+  expect([...new Set(it.entries.map((entry) => entry.url))]).toEqual([formatRoute(INBOX)]);
+  await it.move(-1);
+  expect(it.left).toBe(true);
+});

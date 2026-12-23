@@ -7,7 +7,7 @@
 // And a view with changes that are not saved asks before it is left, however
 // it is left.
 import { useSyncExternalStore } from 'react';
-import { Route, formatRoute, parseRoute, sameRoute } from './routes';
+import { INBOX, Route, formatRoute, parseRoute, sameRoute } from './routes';
 
 /** The parts of the browser this uses, so that tests can stand in for it. */
 export type Host = {
@@ -18,7 +18,8 @@ export type Host = {
   /** Moves in the history; a `popped` follows later. */
   go: (delta: number) => void;
 };
-type Entry = { at: number; layer?: number };
+/** `under` of a layer's entry: where the address below it, and below others it is on top of, is. */
+type Entry = { at: number; layer?: number; under?: number };
 type Layer = { at: number; close: () => void };
 
 const entryOf = (state: unknown): Entry | null =>
@@ -30,6 +31,8 @@ export class Navigation {
   private layers = new Map<number, Layer>();
   private nextLayer: number;
   private listeners = new Set<() => void>();
+  /** Addresses that were replaced while a layer was on top: only the entry on screen can be changed, the others when they are returned to. */
+  private stale = new Map<number, { was: string; now: Route }>();
   private leaving: (() => Promise<boolean>) | null = null;
   /** To do once a move of its own has arrived as a `popped`. */
   private returned: (() => void) | null = null;
@@ -37,7 +40,8 @@ export class Navigation {
   constructor(private host: Host) {
     this.route = parseRoute(host.hash());
     // After a reload the entry may be one of a dialog that is not open any more.
-    this.entry = { at: entryOf(host.state())?.at ?? 0, ...(entryOf(host.state())?.layer ? { layer: -1 } : {}) };
+    const { at = 0, layer, under } = entryOf(host.state()) ?? {};
+    this.entry = { at, ...(layer ? { layer: -1, under } : {}) };
     // Layers of before the reload are still in the history: never the same number again.
     this.nextLayer = Date.now();
     host.replace(this.entry, formatRoute(this.route));
@@ -48,7 +52,10 @@ export class Navigation {
     return () => { this.listeners.delete(listener); };
   };
 
-  /** Show `next`. `replace` when it takes the place of what is shown, so that Back does not return to that. */
+  /**
+   * Show `next`. `replace` when it takes the place of what is shown, so that
+   * Back does not return to that; what is open on top of it stays open.
+   */
   go(next: Route, { replace = false } = {}): void {
     if (sameRoute(next, this.route)) return;
     if (this.leaving) {
@@ -57,21 +64,33 @@ export class Navigation {
     }
     // Going somewhere from a dialog leaves the dialog: its entry makes way.
     const over = this.entry.layer !== undefined;
-    if (over) {
-      const layer = this.layers.get(this.entry.layer!);
-      if (layer) layer.at = -1;
+    if (over && replace) {
+      const was = formatRoute(this.route);
+      for (let at = this.entry.under ?? this.entry.at; at < this.entry.at; at += 1) this.stale.set(at, { was: this.stale.get(at)?.was ?? was, now: next });
+    } else {
+      if (over) {
+        const layer = this.layers.get(this.entry.layer!);
+        if (layer) layer.at = -1;
+      }
+      this.entry = { at: this.entry.at + (replace || over ? 0 : 1) };
     }
-    this.entry = { at: this.entry.at + (replace || over ? 0 : 1) };
-    this.host[replace || over ? 'replace' : 'push'](this.entry, formatRoute(next));
+    this.enter(replace || over, next);
     this.show(next);
+  }
+
+  /** Write the entry on screen into the history. A new one ends what lay ahead. */
+  private enter(replace: boolean, route: Route): void {
+    if (!replace) for (const at of [...this.stale.keys()]) if (at >= this.entry.at) this.stale.delete(at);
+    this.host[replace ? 'replace' : 'push'](this.entry, formatRoute(route));
   }
 
   /** Something is open on top; Back calls `close`. Returns what to call when it is closed in another way. */
   open(close: () => void): () => void {
     const layer = (this.nextLayer += 1);
     const over = this.entry.layer !== undefined && !this.layers.has(this.entry.layer);
-    this.entry = { at: this.entry.at + (over ? 0 : 1), layer };
-    this.host[over ? 'replace' : 'push'](this.entry, formatRoute(this.route));
+    const under = this.entry.layer === undefined ? this.entry.at : this.entry.under;
+    this.entry = { at: this.entry.at + (over ? 0 : 1), layer, under };
+    this.enter(over, this.route);
     this.layers.set(layer, { at: this.entry.at, close });
     return () => { this.layers.delete(layer); };
   }
@@ -96,8 +115,13 @@ export class Navigation {
 
   /** The browser moved in its history, or the address was edited by hand. */
   popped(): void {
-    const next = parseRoute(this.host.hash());
     const entry = entryOf(this.host.state());
+    const stale = entry && this.stale.get(entry.at);
+    if (stale) {
+      this.stale.delete(entry.at);
+      if (stale.was === this.host.hash()) this.host.replace(entry, formatRoute(stale.now));
+    }
+    const next = parseRoute(this.host.hash());
     if (this.returned) {
       const { returned } = this;
       this.returned = null;
@@ -130,6 +154,30 @@ export class Navigation {
       // press of Back always does something.
       this.host.go(Math.sign(step));
     }
+  }
+
+  /**
+   * Take everything that was shown out of the history: the next to use this
+   * tab has no business with it. Entries of before the page was opened anew
+   * (by its address, or by signing in elsewhere) are out of reach.
+   */
+  forget(): void {
+    this.leaving = null;
+    this.layers.clear();
+    this.stale.clear();
+    // On screen at once; the history follows. (Not compared: writing the old
+    // address out would keep what it stands for once more.)
+    this.show(INBOX);
+    const start = () => {
+      this.entry = { at: 0 };
+      this.enter(true, INBOX);
+      // What lay ahead goes when something new is added.
+      this.entry = { at: 1 };
+      this.enter(false, INBOX);
+    };
+    if (this.entry.at === 0) return start();
+    this.returned = start;
+    this.host.go(-this.entry.at);
   }
 
   /** Back to where it was, and only then ask: the question is a layer in the history itself. */
