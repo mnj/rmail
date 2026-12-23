@@ -1,6 +1,6 @@
 //! Runs a compiled script against a message and collects the resulting actions.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use chrono::{DateTime, FixedOffset};
 
@@ -8,7 +8,7 @@ use crate::ast::*;
 use crate::date::{DatePart, Zone, header_date, parse_offset};
 use crate::host::Host;
 use crate::matching::{Work, count_matches, matches_any, truncated};
-use crate::message::{Message, header_text, parse_addresses, split_address};
+use crate::message::{Form, Message, split_address};
 use crate::parser::plain_address;
 use crate::text::{Piece, Text};
 use crate::{Error, Script, TrackedId};
@@ -99,6 +99,9 @@ pub(crate) fn run(script: &Script, msg: &Message<'_>, host: &dyn Host) -> Result
         now: None,
         tracked: Vec::new(),
     };
+    if msg.header_cut() {
+        return Err(Error::Limit("the message header is too large"));
+    }
     state.exec(&script.commands)?;
     if state.implicit_keep {
         let flags = state.flags.clone();
@@ -173,7 +176,7 @@ fn modified(mut value: String, modifiers: &[Modifier]) -> String {
     value
 }
 
-impl Run<'_, '_> {
+impl<'a, 'm> Run<'a, 'm> {
     /// `text` with its variables filled in, `room` being what they may still
     /// add. A megabyte of references to a long variable would otherwise make
     /// gigabytes.
@@ -476,9 +479,10 @@ impl Run<'_, '_> {
         let id = match id {
             UniqueId::Text(text) => self.expand(text)?,
             UniqueId::Header(name) => {
-                let found = self.headers(std::slice::from_ref(name), FieldIndex::All)?;
-                match found.first().map(|value| header_text(value)) {
-                    Some(id) if !id.is_empty() => id,
+                let found =
+                    self.headers(std::slice::from_ref(name), FieldIndex::All, Form::Text)?;
+                match found.first() {
+                    Some(id) if !id.is_empty() => id.to_string(),
                     // Without an ID there is nothing to recognise it by.
                     _ => return Ok(false),
                 }
@@ -502,38 +506,26 @@ impl Run<'_, '_> {
         Ok(seen)
     }
 
-    /// The headers called one of `names`, as sent. `index` counts them in
-    /// the order they have in the message.
-    fn headers(&mut self, names: &[Text], index: FieldIndex) -> Result<Vec<String>, Error> {
+    /// The headers called one of `names`, or the addresses in them. `index`
+    /// counts them in the order they have in the message.
+    fn headers(
+        &mut self,
+        names: &[Text],
+        index: FieldIndex,
+        form: Form,
+    ) -> Result<Vec<&'a str>, Error> {
         let names = self.expand_all(names)?;
-        self.work.spend(names.len() * self.msg.header_count())?;
-        let mut found: Vec<&str> = match index {
-            // A name given twice adds nothing, and must not make copies of a
-            // header that may be as large as the message.
-            FieldIndex::All => {
-                let mut asked = HashSet::new();
-                names
-                    .iter()
-                    .filter(|name| asked.insert(name.to_ascii_lowercase()))
-                    .flat_map(|name| self.msg.header_values(name))
-                    .collect()
-            }
+        self.work.spend(names.len() * self.msg.header_cost())?;
+        let nth = match index {
+            FieldIndex::All => None,
             FieldIndex::Nth { number, from_end } => {
-                let found = self.msg.header_values_of(&names);
-                let index = usize::try_from(number - 1).unwrap_or(usize::MAX);
-                match from_end {
-                    false => found.get(index),
-                    true => found.iter().rev().nth(index),
-                }
-                .into_iter()
-                .copied()
-                .collect()
+                Some((usize::try_from(number - 1).unwrap_or(usize::MAX), from_end))
             }
         };
-        // Decoding and address parsing cost more than comparing.
-        self.work
-            .spend(found.iter().map(|value| 8 * value.len()).sum())?;
-        Ok(found.drain(..).map(str::to_string).collect())
+        let msg: &'a Message<'m> = self.msg;
+        let found = msg.select(&names, nth, form);
+        self.work.spend(32 * found.len())?;
+        Ok(found)
     }
 
     fn matches<S: AsRef<str>>(
@@ -575,7 +567,7 @@ impl Run<'_, '_> {
             }
             Test::Exists(names) => {
                 let names = self.expand_all(names)?;
-                self.work.spend(names.len() * self.msg.header_count())?;
+                self.work.spend(names.len() * self.msg.header_cost())?;
                 names.iter().all(|n| self.msg.has_header(n))
             }
             Test::Size { over, limit } => {
@@ -588,11 +580,7 @@ impl Run<'_, '_> {
                 keys,
                 m,
             } => {
-                let values: Vec<String> = self
-                    .headers(names, *index)?
-                    .iter()
-                    .map(|value| header_text(value))
-                    .collect();
+                let values = self.headers(names, *index, Form::Text)?;
                 self.matches(m, &values, keys)?
             }
             Test::Address {
@@ -602,11 +590,10 @@ impl Run<'_, '_> {
                 keys,
                 m,
             } => {
-                let values: Vec<String> = self
-                    .headers(names, *index)?
+                let values: Vec<&str> = self
+                    .headers(names, *index, Form::Addresses)?
                     .iter()
-                    .flat_map(|value| parse_addresses(value))
-                    .filter_map(|address| part_of(*part, &address))
+                    .filter_map(|address| part_of(*part, address))
                     .collect();
                 self.matches(m, &values, keys)?
             }
@@ -616,7 +603,7 @@ impl Run<'_, '_> {
                 keys,
                 m,
             } => {
-                let mut values: Vec<String> = Vec::new();
+                let mut values: Vec<&str> = Vec::new();
                 for name in self.expand_all(names)? {
                     let addresses = match name.to_ascii_lowercase().as_str() {
                         "from" => std::slice::from_ref(&self.msg.envelope_from),
@@ -649,7 +636,7 @@ impl Run<'_, '_> {
                     .ok_or_else(|| Error::Runtime(format!("unknown date part {name:?}")))?;
                 let dates: Vec<_> = match header {
                     Some((name, index)) => self
-                        .headers(std::slice::from_ref(name), *index)?
+                        .headers(std::slice::from_ref(name), *index, Form::AsSent)?
                         .iter()
                         .filter_map(|value| header_date(value))
                         .map(|date| zone.shift(date))
@@ -763,9 +750,9 @@ fn same_mailbox(name: &str, other: &str) -> bool {
 const DETAIL_SEPARATOR: char = '+';
 
 /// `None` when the address has no such part, which matches nothing.
-fn part_of(part: AddrPart, address: &str) -> Option<String> {
+fn part_of(part: AddrPart, address: &str) -> Option<&str> {
     let (local, domain) = split_address(address);
-    let part = match part {
+    Some(match part {
         AddrPart::All => address,
         AddrPart::LocalPart => local,
         AddrPart::Domain => domain,
@@ -773,6 +760,5 @@ fn part_of(part: AddrPart, address: &str) -> Option<String> {
             .split_once(DETAIL_SEPARATOR)
             .map_or(local, |(user, _)| user),
         AddrPart::Detail => local.split_once(DETAIL_SEPARATOR)?.1,
-    };
-    Some(part.to_string())
+    })
 }

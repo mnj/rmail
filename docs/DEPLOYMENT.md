@@ -1767,6 +1767,11 @@ enabling.
     an alias or a catchall that leads to the account.
   - `fileinto` creates missing folders until the account has 1000; mail for further ones goes to
     the inbox.
+  - A script answers a message once (`vacation`). Like failure reports, automatic replies are not
+    sent to a sender whose domain disowns the message; this also goes for the vacation setting.
+  - Limits: 1 MiB of script, 32 levels of nesting, 64 actions with 4 redirects among them, and a
+    fixed amount of reading and comparing for each message, a few seconds at most. A message whose
+    header is over 1 MiB or 10,000 fields is not filtered. Regular expressions are not supported.
   - A script that fails while it runs is logged as `sieve_script_failed`, one that cannot be read
     as `sieve_script_invalid`, and the message goes to the inbox.
 - Uploads are limited to the largest message (`security.max_message_bytes`, at least 16 MiB) and are removed after a day unless used.

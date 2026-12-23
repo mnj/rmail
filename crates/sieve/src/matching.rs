@@ -62,8 +62,9 @@ pub(crate) fn matches_any<S: AsRef<str>>(
         } else {
             String::new()
         };
+        work.spend(value.len() + 32)?;
         for key in &keys {
-            work.spend(value.len() + key.len() + 1)?;
+            work.spend(value.len() + key.len() + 8)?;
             let found = match m.kind {
                 MatchKind::Matches => {
                     if let Some(wildcards) = glob(work, &folded, key)? {

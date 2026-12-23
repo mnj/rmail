@@ -11,8 +11,10 @@ const MAX_NESTED: usize = 5;
 /// message would otherwise be there [`MAX_NESTED`] times; what is over the
 /// limit counts as a part without parts of its own.
 const MAX_ATTACHED_BYTES: usize = 64 << 20;
-/// Parts looked at; a message with more has the rest left out.
+/// Parts looked at, and bytes of their header fields; a message with more has
+/// the rest left out.
 const MAX_PARTS: usize = 1000;
+const MAX_PART_HEADER_BYTES: usize = 4 << 20;
 
 /// One thing `:content` can match.
 struct Part {
@@ -20,6 +22,8 @@ struct Part {
     content_type: String,
     source: Source,
     texts: OnceLock<Vec<String>>,
+    /// HTML as a reader sees it.
+    visible: OnceLock<String>,
 }
 
 enum Source {
@@ -49,7 +53,7 @@ impl<'a> Body<'a> {
             raw_text: OnceLock::new(),
         };
         if raw.is_some() {
-            body.collect(mime::parse(message), 0, 0);
+            body.collect(parse(message), 0, 0);
         }
         body
     }
@@ -66,6 +70,7 @@ impl<'a> Body<'a> {
             content_type: content_type.to_string(),
             source,
             texts: OnceLock::new(),
+            visible: OnceLock::new(),
         });
     }
 
@@ -98,7 +103,7 @@ impl<'a> Body<'a> {
             let (head, _) = split_message(&message);
             let head = String::from_utf8_lossy(head).into_owned();
             self.push(&part.content_type, Source::Text(vec![head]));
-            let root = mime::parse(&message);
+            let root = parse(&message);
             self.attached.push(message);
             self.collect(root, self.attached.len(), nested + 1);
             return;
@@ -147,7 +152,7 @@ impl<'a> Body<'a> {
     /// `:text`: every text part. HTML is there twice, as its markup and as
     /// what a reader sees, so a test for a link and one for a phrase that
     /// tags interrupt both work.
-    pub(crate) fn text(&self) -> Vec<std::borrow::Cow<'_, str>> {
+    pub(crate) fn text(&self) -> Vec<&str> {
         let mut out = Vec::new();
         for index in 0..self.parts.len() {
             let content_type = self.parts[index].content_type.as_str();
@@ -155,9 +160,10 @@ impl<'a> Body<'a> {
                 continue;
             }
             for text in self.texts(index) {
-                out.push(text.as_str().into());
+                out.push(text.as_str());
                 if content_type == "text/html" {
-                    out.push(visible_text(text).into());
+                    let visible = &self.parts[index].visible;
+                    out.push(visible.get_or_init(|| visible_text(text)));
                 }
             }
         }
@@ -171,6 +177,10 @@ impl<'a> Body<'a> {
             + self.attached.iter().map(Vec::len).sum::<usize>()
             + self.parts.len()
     }
+}
+
+fn parse(message: &[u8]) -> BodyPart {
+    mime::parse_within(message, MAX_PARTS, MAX_PART_HEADER_BYTES)
 }
 
 fn split_message(message: &[u8]) -> (&[u8], &[u8]) {

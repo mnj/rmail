@@ -169,8 +169,26 @@ fn header<'a>(headers: &'a [Header], name: &str) -> Option<&'a str> {
 
 /// Parse a whole message into its part tree.
 pub fn parse(message: &[u8]) -> BodyPart {
-    let mut next_id = 1;
-    parse_part(message, message, "text/plain", 0, &mut next_id)
+    parse_within(message, usize::MAX, usize::MAX)
+}
+
+/// [`parse`], leaving out parts after the first `parts` and what comes after
+/// `header_bytes` of header fields, counted over all parts. Both take many
+/// times their size in memory.
+pub fn parse_within(message: &[u8], parts: usize, header_bytes: usize) -> BodyPart {
+    let mut walk = Walk {
+        next_id: 1,
+        parts,
+        header_bytes,
+    };
+    parse_part(message, message, "text/plain", 0, &mut walk)
+}
+
+struct Walk {
+    next_id: usize,
+    /// What may still be read.
+    parts: usize,
+    header_bytes: usize,
 }
 
 fn offset_of(base: &[u8], slice: &[u8]) -> usize {
@@ -182,8 +200,9 @@ fn parse_part(
     bytes: &[u8],
     default_type: &str,
     depth: usize,
-    next_id: &mut usize,
+    walk: &mut Walk,
 ) -> BodyPart {
+    walk.parts = walk.parts.saturating_sub(1);
     // A part without header fields starts with its empty line.
     let headerless = bytes.strip_prefix(b"\r\n").or(bytes.strip_prefix(b"\n"));
     let (head, body) = match headerless {
@@ -194,6 +213,8 @@ fn parse_part(
     // part without a blank line has an empty body that is not a slice of
     // `base` at all, so its position comes from `bytes`, never from it.
     let body_start = offset_of(base, bytes) + (bytes.len() - body.len());
+    let head = &head[..head.len().min(walk.header_bytes)];
+    walk.header_bytes -= head.len();
     let headers = parse_header_fields(head);
     let content_type_header = header(&headers, "Content-Type").map(unfold);
     let content_type = content_type_header
@@ -267,8 +288,11 @@ fn parse_part(
                 "text/plain"
             };
             for child in split_multipart(body, boundary.as_bytes()) {
+                if walk.parts == 0 {
+                    break;
+                }
                 part.sub_parts
-                    .push(parse_part(base, child, child_default, depth + 1, next_id));
+                    .push(parse_part(base, child, child_default, depth + 1, walk));
             }
             part.charset = None;
             return part;
@@ -277,8 +301,8 @@ fn parse_part(
         part.content_type = "text/plain".to_string();
         part.charset = Some("us-ascii".to_string());
     }
-    part.part_id = Some(next_id.to_string());
-    *next_id += 1;
+    part.part_id = Some(walk.next_id.to_string());
+    walk.next_id += 1;
     part.size = part.decoded(base).len() as u64;
     part
 }
@@ -872,5 +896,23 @@ JVBERi0x\r\n\
         let encoded = encode_word("Hej Jørgen, sådan går det");
         assert!(encoded.split(' ').all(|word| word.len() <= 75));
         assert_eq!(decode_rfc2047_words(&encoded), "Hej Jørgen, sådan går det");
+    }
+
+    #[test]
+    fn parsing_stops_at_the_limits() {
+        let mut message = "Content-Type: multipart/mixed; boundary=b\r\n\r\n".to_string();
+        message.push_str(&"--b\r\nX: 1\r\n\r\ntext\r\n".repeat(50));
+        message.push_str("--b--\r\n");
+        let message = message.as_bytes();
+        assert_eq!(parse(message).sub_parts.len(), 50);
+        // The multipart itself is one of the parts.
+        let root = parse_within(message, 10, usize::MAX);
+        assert_eq!(root.sub_parts.len(), 9);
+        assert_eq!(root.sub_parts[8].decoded(message), b"text");
+        let root = parse_within(message, usize::MAX, 60);
+        assert_eq!(root.sub_parts.len(), 50);
+        assert_eq!(root.sub_parts[0].headers.len(), 1);
+        assert!(root.sub_parts[49].headers.is_empty());
+        assert_eq!(root.sub_parts[49].decoded(message), b"text");
     }
 }

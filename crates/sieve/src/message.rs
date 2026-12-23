@@ -1,16 +1,52 @@
 //! The message a script runs against: parsed headers, body and envelope.
 
+use std::collections::HashSet;
 use std::sync::OnceLock;
 
 use rmail_common::jmap::{address, mime};
 
 use crate::body::Body;
 
+/// Header read, in bytes and fields. Mail that people send stays far below
+/// it; fields cost much more memory and time than their size.
+const MAX_HEADER_BYTES: usize = 1 << 20;
+const MAX_HEADER_FIELDS: usize = 10_000;
+
+/// One header field. A script may ask for it thousands of times, so what is
+/// made of it is kept.
+struct Field {
+    /// Lower-cased.
+    name: String,
+    /// Unfolded, encoded words left as sent.
+    value: String,
+    text: OnceLock<String>,
+    addresses: OnceLock<Vec<String>>,
+}
+
+impl Field {
+    fn text(&self) -> &str {
+        self.text.get_or_init(|| header_text(&self.value))
+    }
+
+    fn addresses(&self) -> &[String] {
+        self.addresses.get_or_init(|| parse_addresses(&self.value))
+    }
+}
+
+/// Which form of a header a test looks at.
+#[derive(Clone, Copy)]
+pub(crate) enum Form {
+    Text,
+    Addresses,
+    AsSent,
+}
+
 /// A message plus its SMTP envelope.
 pub struct Message<'a> {
     raw: &'a [u8],
-    /// Lower-cased names and unfolded values, encoded words left as sent.
-    headers: Vec<(String, String)>,
+    headers: Vec<Field>,
+    /// The header is over the limits, and `headers` only its start.
+    header_cut: bool,
     /// What follows the first empty line; `None` when there is none.
     body: Option<&'a [u8]>,
     /// The body's parts, read when a script first asks for them.
@@ -30,20 +66,32 @@ impl<'a> Message<'a> {
             Some((end, body_start)) => (&raw[..end], Some(&raw[body_start..])),
             None => (raw, None),
         };
-        let mut headers: Vec<(String, String)> = Vec::new();
+        let mut header_cut = head.len() > MAX_HEADER_BYTES;
+        let head = &head[..head.len().min(MAX_HEADER_BYTES)];
+        let mut headers: Vec<Field> = Vec::new();
         for line in String::from_utf8_lossy(head).lines() {
             if line.starts_with([' ', '\t']) {
-                if let Some((_, value)) = headers.last_mut() {
-                    value.push(' ');
-                    value.push_str(line.trim());
+                if let Some(field) = headers.last_mut() {
+                    field.value.push(' ');
+                    field.value.push_str(line.trim());
                 }
             } else if let Some((name, value)) = line.split_once(':') {
-                headers.push((name.trim().to_ascii_lowercase(), value.trim().to_string()));
+                if headers.len() >= MAX_HEADER_FIELDS {
+                    header_cut = true;
+                    break;
+                }
+                headers.push(Field {
+                    name: name.trim().to_ascii_lowercase(),
+                    value: value.trim().to_string(),
+                    text: OnceLock::new(),
+                    addresses: OnceLock::new(),
+                });
             }
         }
         Self {
             raw,
             headers,
+            header_cut,
             body,
             parts: OnceLock::new(),
             envelope_from: envelope_from.to_string(),
@@ -67,21 +115,55 @@ impl<'a> Message<'a> {
     /// Values of every header called `name` (case-insensitive), in order,
     /// as they were sent.
     pub fn header_values(&self, name: &str) -> Vec<&str> {
-        self.headers
-            .iter()
-            .filter(|(n, _)| n.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v.as_str())
+        self.fields(name)
+            .map(|field| field.value.as_str())
             .collect()
     }
 
-    /// Values of every header called one of `names`, in the order of the
-    /// message.
-    pub(crate) fn header_values_of(&self, names: &[String]) -> Vec<&str> {
+    fn fields(&self, name: &str) -> impl Iterator<Item = &Field> {
         self.headers
             .iter()
-            .filter(|(n, _)| names.iter().any(|name| n.eq_ignore_ascii_case(name)))
-            .map(|(_, v)| v.as_str())
-            .collect()
+            .filter(move |field| field.name.eq_ignore_ascii_case(name))
+    }
+
+    /// Every header called one of `names`, in the order of the names, each
+    /// once; or with `nth`, the one at that place among them in the order of
+    /// the message, counted from the end if so asked.
+    pub(crate) fn select(
+        &self,
+        names: &[String],
+        nth: Option<(usize, bool)>,
+        form: Form,
+    ) -> Vec<&str> {
+        let mut asked = HashSet::new();
+        let names = names
+            .iter()
+            .filter(|name| asked.insert(name.to_ascii_lowercase()));
+        let fields: Vec<&Field> = match nth {
+            None => names.flat_map(|name| self.fields(name)).collect(),
+            Some((index, from_end)) => {
+                let names: Vec<&String> = names.collect();
+                let mut found = self
+                    .headers
+                    .iter()
+                    .filter(|field| names.iter().any(|n| field.name.eq_ignore_ascii_case(n)));
+                match from_end {
+                    false => found.nth(index),
+                    true => found.rev().nth(index),
+                }
+                .into_iter()
+                .collect()
+            }
+        };
+        match form {
+            Form::AsSent => fields.iter().map(|field| field.value.as_str()).collect(),
+            Form::Text => fields.iter().map(|field| field.text()).collect(),
+            Form::Addresses => fields
+                .iter()
+                .flat_map(|field| field.addresses())
+                .map(String::as_str)
+                .collect(),
+        }
     }
 
     pub fn has_header(&self, name: &str) -> bool {
@@ -89,19 +171,21 @@ impl<'a> Message<'a> {
     }
 
     pub fn first_header(&self, name: &str) -> Option<&str> {
-        self.headers
-            .iter()
-            .find(|(n, _)| n.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v.as_str())
+        self.fields(name).next().map(|field| field.value.as_str())
     }
 
     pub(crate) fn parts(&self) -> &Body<'a> {
         self.parts.get_or_init(|| Body::new(self.raw, self.body))
     }
 
+    /// The header is too large to be looked at in full.
+    pub(crate) fn header_cut(&self) -> bool {
+        self.header_cut
+    }
+
     /// Roughly what a look through all the headers costs.
-    pub(crate) fn header_count(&self) -> usize {
-        self.headers.len()
+    pub(crate) fn header_cost(&self) -> usize {
+        8 * self.headers.len() + 32
     }
 }
 

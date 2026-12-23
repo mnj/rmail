@@ -709,6 +709,26 @@ fn regular_expressions_are_refused() {
     err("if header :regex \"subject\" \"(a+)+$\" { discard; }");
 }
 
+/// Nobody's mail has a header like that, and reading it costs far more than
+/// its size. The script fails, so the message is kept.
+#[test]
+fn oversized_headers_are_not_filtered() {
+    let script = Script::parse("discard;").unwrap();
+    let run = |raw: &[u8]| script.run(&Message::new(raw, "a@b.test", "c@d.test"));
+    let fields = |count: usize| "a:b\r\n".repeat(count) + "\r\nbody";
+    assert_eq!(run(fields(10_000).as_bytes()).unwrap(), [Action::Discard]);
+    assert!(matches!(
+        run(fields(10_001).as_bytes()),
+        Err(Error::Limit(_))
+    ));
+    let long = |bytes: usize| format!("Subject: {}\r\n\r\nbody", "x".repeat(bytes));
+    assert!(run(long(1_000_000).as_bytes()).is_ok());
+    assert!(matches!(
+        run(long(1 << 20).as_bytes()),
+        Err(Error::Limit(_))
+    ));
+}
+
 /// Asking for a header again does not copy it again.
 #[test]
 fn repeated_header_names_count_once() {
