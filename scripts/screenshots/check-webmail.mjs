@@ -583,6 +583,24 @@ const checks = {
     await settle(page, 800);
     expect(await count() === before, `after Undo there are ${await count()}, not ${before}`);
     expect((await page.locator(`.message-list .subject:text-is(${JSON.stringify(subject)})`).count()) > 0, 'the message is not back');
+    // The button went with the focus: on with the row that came back, or with the page of another view.
+    const back = (subject) => document.activeElement.closest('.message-list .row')?.querySelector('.subject').textContent === subject;
+    await until(page, back, subject);
+    await page.keyboard.press('Escape'); await settle(page);
+    const archive = async () => { await labelled(page, subject).first().locator('input').check({ force: true }); await page.keyboard.press('e'); await page.waitForSelector('.toast >> text=Archived: 1 message'); };
+    await archive();
+    await page.focus('.toast-action'); await page.keyboard.press('Enter'); await page.waitForSelector('.toast >> text=Moved back');
+    await until(page, back, subject);
+    await archive();
+    await go(page, '#/tasks', '.task-row');
+    await page.focus('.toast-action'); await page.keyboard.press('Enter'); await page.waitForSelector('.toast >> text=Moved back');
+    expect((await focused(page)).startsWith('MAIN'), `after Undo in another view, the focus is at ${await focused(page)}`);
+    // Also when the time of the notice is up.
+    await go(page, '#/mail/INBOX', '.message-list .row');
+    await archive();
+    await page.focus('.toast-action'); await page.waitForSelector('.toast', { state: 'detached' });
+    expect(!(await focused(page)).startsWith('BODY'), 'the notice takes the focus with it');
+    await ask(page, 'GET', '/api/folders/Archive/messages?limit=5').then(({ uidvalidity, messages }) => ask(page, 'POST', '/api/folders/Archive/messages/bulk', { action: 'move', target: 'INBOX', uids: messages.filter((m) => m.subject === subject).slice(0, 1).map((m) => m.uid), uidvalidity }));
     await context.close();
   },
 

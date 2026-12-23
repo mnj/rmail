@@ -1,6 +1,6 @@
 // The short notices at the bottom of the screen: what was just done (with
 // Undo where there is one), and what failed.
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { X } from 'lucide-react';
 import { isAborted } from './api';
 import { ApiError } from './types';
@@ -35,9 +35,17 @@ export function useNotices(): Notices {
   return { notice, ...actions };
 }
 
-export function Toast({ notice, dismiss }: Notices) {
+/** `onFocusLost`: the notice went with the focus in it, which has to go somewhere. */
+export function Toast({ notice, dismiss, onFocusLost }: Notices & { onFocusLost: () => void }) {
+  const region = useRef<HTMLDivElement>(null);
+  // Looked at before the change: afterwards the button is gone, and nothing says that it had the focus.
+  const held = Boolean(region.current?.contains(document.activeElement));
+  useEffect(() => {
+    if (held && (!document.activeElement || document.activeElement === document.body)) onFocusLost();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [notice]);
   return (
-    <div className="toast-region" role="status">
+    <div className="toast-region" role="status" ref={region}>
       {notice && (
         <div className={`toast ${notice.error ? 'error' : ''}`} role={notice.error ? 'alert' : undefined}>
           <span>{notice.text}</span>

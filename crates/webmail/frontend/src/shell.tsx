@@ -20,7 +20,7 @@ import { SecuritySettings } from './security';
 import { Api, ComposePrefs, Identity, MessageDetail, Organize, SendResult, formatFullDate } from './types';
 import { SettingsPage } from './settings/page';
 import { SharingSettings } from './sharing';
-import { Part, lazyPart } from './ui';
+import { Part, lazyPart, overlayOpen } from './ui';
 
 const CalendarView = lazyPart(() => import('./calendar').then((m) => m.CalendarView));
 const ContactsView = lazyPart(() => import('./contacts').then((m) => m.ContactsView));
@@ -116,6 +116,13 @@ export function Shell({ api, address, canSend, files, onLogout }: { api: Api; ad
     return true;
   }
 
+  /** To the message or the list, or to the page of another view. */
+  function takeFocus() {
+    if (overlayOpen()) return;
+    if (nav().route.view === 'mail') mail.takeFocus();
+    else main.current?.focus();
+  }
+
   // The window is gone: the focus returns to where it came from, if that is still there.
   useEffect(() => {
     const from = opener.current;
@@ -123,8 +130,7 @@ export function Shell({ api, address, canSend, files, onLogout }: { api: Api; ad
     opener.current = null;
     if (document.activeElement && document.activeElement !== document.body) return;
     if (from !== document.body && from instanceof HTMLElement && from.getClientRects().length && getComputedStyle(from).visibility === 'visible') from.focus();
-    else if (nav().route.view === 'mail') mail.takeFocus();
-    else main.current?.focus();
+    else takeFocus();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [compose]);
 
@@ -231,7 +237,7 @@ export function Shell({ api, address, canSend, files, onLogout }: { api: Api; ad
         />
       )}
       {cryptoPrompt}
-      <Toast {...notices} />
+      <Toast {...notices} onFocusLost={takeFocus} />
     </div>
   );
 }

@@ -594,7 +594,10 @@ export function useMail({ api, offline, notices: { flash, fail, dismiss } }: { a
     const missed = from.uids.length - back.done.length;
     if (missed) fail(new Error(`${back.done.length} of ${messageCount(from.uids.length)} moved back; the rest are no longer in ${from.folder}`));
     else flash(`Moved back: ${messageCount(back.done.length)}`);
-    refresh();
+    await refresh();
+    // On with the row that came back; the button that brought it is gone.
+    const [uid] = back.moved_to?.uids ?? [];
+    if (nav().route.view === 'mail' && listNow.current.rows.some((row) => row.uid === uid && row.folder === to)) focusRow({ folder: to, uid });
   }
 
   async function resolveSuggestion(row: Row, action: 'accept' | 'dismiss') {
