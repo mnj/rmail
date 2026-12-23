@@ -29,6 +29,7 @@ use rmail_common::oauth::OAuthValidator;
 use rmail_common::outbound::{DELIVERBY_MIN_SECONDS, DeliverBy, DeliverByMode, DsnOptions};
 use rmail_common::tracking::new_tracking_id;
 use tokio::io::{AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::sync::OwnedSemaphorePermit;
 use tokio::time::{timeout, timeout_at};
 
 use crate::data::Pace;
@@ -47,6 +48,9 @@ use crate::{
 pub(crate) use delivery::is_forwarded_recipient;
 #[cfg(test)]
 pub(crate) use message::test_results;
+
+/// How long a connection beyond the rate may take to sign in as webmail.
+const WEBMAIL_SIGN_IN_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(crate) type SmtpReader = BufReader<ReplyTrackingStream>;
 
@@ -163,6 +167,9 @@ pub(super) struct Session {
     authenticated_user: Option<String>,
     /// What the user signed in with; the session ends with it.
     access: Option<Access>,
+    /// Beyond the connection rate, for webmail's own sign-in only; see
+    /// [`crate::limits::webmail_only_connection`].
+    webmail_only: Option<OwnedSemaphorePermit>,
     /// The addresses the authenticated user may send as: their own and the
     /// aliases that deliver to them (`db::sender_addresses`).
     sender_addresses: Vec<String>,
@@ -211,6 +218,7 @@ pub(crate) async fn process_stream(
         service,
         trace,
         None,
+        None,
     )
     .await
 }
@@ -232,6 +240,7 @@ pub(crate) async fn process_stream_with_bindings(
     service: SmtpService,
     trace: Option<ConnectionTrace>,
     channel_bindings: Option<ChannelBindings>,
+    webmail_only: Option<OwnedSemaphorePermit>,
 ) -> Result<()> {
     let channel_bindings = match channel_bindings {
         Some(bindings) => bindings,
@@ -276,6 +285,7 @@ pub(crate) async fn process_stream_with_bindings(
         extended_smtp: false,
         authenticated_user: None,
         access: None,
+        webmail_only,
         sender_addresses: Vec::new(),
         local_trusted: false,
         message_id: None,
@@ -296,8 +306,12 @@ pub(crate) async fn process_stream_with_bindings(
         send(&mut reader, greeting.as_bytes()).await?;
     }
 
+    let sign_in_by = tokio::time::Instant::now() + WEBMAIL_SIGN_IN_TIMEOUT;
     loop {
         let mut deadline = tokio::time::Instant::now() + COMMAND_IDLE_TIMEOUT;
+        if session.webmail_only.is_some() {
+            deadline = deadline.min(sign_in_by);
+        }
         if let Some(pace) = session.tx.pace {
             deadline = deadline.min(pace.deadline());
         }
@@ -353,6 +367,7 @@ pub(crate) async fn process_stream_with_bindings(
                             service,
                             Some(session.trace),
                             Some(channel_bindings),
+                            None,
                         ))
                         .await
                     }
@@ -420,6 +435,13 @@ impl Session {
             return reply(reader, b"500 5.5.2 Line too long\r\n").await;
         }
         self.record_command(&command, cmd);
+        if self.webmail_only.is_some()
+            && !matches!(&command, SmtpCommand::Ehlo(_) | SmtpCommand::Quit)
+            && !self.local_webmail_auth(&command)
+        {
+            send(reader, b"421 4.7.0 Connection rate limit exceeded\r\n").await?;
+            return Ok(Flow::Close);
+        }
         if let Some(rejection) = self.policy_rejection(&command) {
             if let SmtpCommand::Bdat(args) = command
                 && !self.discard_refused_chunk(reader, args).await?
@@ -782,6 +804,13 @@ impl Session {
                 session_log!(self, "info", "authentication_succeeded", { "user": user.address(), "mechanism": authenticate::WEBMAIL_MECHANISM });
                 self.signed_in(user).await;
                 self.local_trusted = true;
+                if self.webmail_only.take().is_none()
+                    && let Some(peer) = self.peer
+                {
+                    crate::limits::uncount_connection_from(peer.ip());
+                }
+            } else if self.webmail_only.is_some() {
+                return Ok(Flow::Close);
             }
             return Ok(Flow::Continue);
         }

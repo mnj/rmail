@@ -610,7 +610,7 @@ Mail-protocol resource limits are the `security.*` settings:
 - `imap_max_commands_per_minute` — per-session rolling IMAP command limit (default: `300`)
 
 - `smtp_max_concurrent_sessions` — process-wide concurrent SMTP sessions (default: `1000`)
-- `smtp_max_connections_per_minute` — accepted TCP connections per source IP in a rolling minute (default: `60`)
+- `smtp_max_connections_per_minute` — accepted TCP connections per source IP in a rolling minute (default: `60`). Webmail's own submissions and scheduled mail, which come from loopback, do not count and get through when other programs on the host have used up the rate
 - `smtp_max_commands_per_minute` — per-session rolling command limit (default: `120`)
 - `smtp_max_recipients` — recipients per port-25 transaction (default: `100`)
 - `submission_max_recipients` — recipients per authenticated submission transaction (default: `50`)
