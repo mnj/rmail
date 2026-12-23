@@ -3011,6 +3011,31 @@ fn mail_that_passed_is_remembered() {
     assert!(look().is_err());
 }
 
+/// SQLite keeps what it is given, and that is no damage.
+#[test]
+fn an_account_with_an_odd_date_is_one_without() {
+    let server = Server::set_up();
+    server.sql(
+        "INSERT INTO mailboxes (address, quota_bytes, created_at) VALUES
+         ('a@example.com', 1000, 'last summer'), ('b@example.com', 1000, 1.5),
+         ('c@example.com', 1000, NULL), ('d@example.com', 1000, 1700000000);",
+    );
+    let local = server.gather();
+    let quotas = &local.accounts.as_ref().unwrap().quotas;
+    let created = |address: &str| {
+        let quota = quotas.iter().find(|it| it.address == address);
+        quota.unwrap().created
+    };
+    for address in ["a@example.com", "b@example.com", "c@example.com"] {
+        assert_eq!(created(address), None, "{address}");
+    }
+    assert_eq!(created("d@example.com"), Some(1_700_000_000));
+    assert_ne!(
+        result(&evaluate(&local, None), "data_readable"),
+        Some(Outcome::Problem)
+    );
+}
+
 /// What there was no time for is neither damaged nor in order: no check that
 /// goes by it says that all is well.
 #[tokio::test]

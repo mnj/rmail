@@ -1197,7 +1197,9 @@ fn accounts(conn: &Connection, now: i64) -> Result<Accounts> {
             found.quotas.push(Quota {
                 address,
                 bytes,
-                created: row.get(3)?,
+                // Anything but a number tells no time, and is no damage: SQLite
+                // keeps what it is given.
+                created: row.get_ref(3)?.as_i64().ok(),
             });
         }
     }
