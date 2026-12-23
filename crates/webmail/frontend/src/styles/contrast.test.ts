@@ -41,12 +41,14 @@ const shapes: [string, string[]][] = [
   ['accent', ['canvas', 'surface']],
   ['star', ['surface', 'selected']],
 ];
+/** Nothing to use, but it has to be seen where the sender's words begin. */
+const edges: [string, string[]][] = [['line-edge', ['surface', 'sunken']]];
 
 const light = colours(':root');
 for (const [name, theme] of Object.entries({ light, dark: colours(':root[data-theme="dark"]', light) })) {
   test(`${name} colours can be told apart`, () => {
     const low: string[] = [];
-    for (const [pairs, least] of [[text, 4.5], [shapes, 3]] as const) {
+    for (const [pairs, least] of [[text, 4.5], [shapes, 3], [edges, 2]] as const) {
       for (const [ink, behind] of pairs) {
         for (const ground of behind) {
           const ratio = contrast(theme[ink], theme[ground]);

@@ -101,11 +101,15 @@
 
 /* ---- Reader -------------------------------------------------------------- */
 /* min-width: 0 so a wide toolbar or message cannot widen the grid column. */
-.reader { display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--surface); }
+.reader { container: reader / inline-size; display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--surface); }
 .reader-actions { display: flex; align-items: center; gap: 2px; min-height: 53px; padding: 0 12px; border-bottom: 1px solid var(--line); }
 .divider { flex: none; width: 1px; height: 20px; margin: 0 6px; background: var(--line); }
 .reader-scroll { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow-y: auto; outline-offset: -3px; }
-.letter { flex: 1 0 auto; display: flex; flex-direction: column; gap: var(--s4); width: 100%; max-width: 868px; margin: 0 auto; padding: 22px var(--s5) var(--s6); }
+/* What the app says about a message is in a band of its own, up to a line; under it the sender's words are on a sheet. */
+.letter { --side: max(var(--s5), (100% - 820px) / 2); flex: 1 0 auto; display: flex; flex-direction: column; }
+.letter-head, .letter-body { display: flex; flex-direction: column; gap: var(--s4); }
+.letter-head { gap: var(--s3); padding: 20px var(--side) var(--s4); border-bottom: 1px solid var(--line-edge); background: var(--sunken); }
+.letter-body { flex: 1 0 auto; padding: var(--s4) var(--side) var(--s6); }
 .subject-line { font-size: var(--type-title); letter-spacing: -.01em; overflow-wrap: anywhere; }
 .subject-line:focus-visible { outline: none; }
 .reader-error { display: grid; justify-items: start; gap: var(--s3); }
@@ -114,27 +118,28 @@
 .avatar.large { width: 56px; height: 56px; font-size: var(--type-title); }
 .head-text { min-width: 0; overflow-wrap: anywhere; }
 .head-text strong { font-weight: var(--bold); }
-.head-text > div > span { margin-left: 6px; color: var(--text-3); font-size: var(--type-label); }
+.head-address { margin-left: 6px; color: var(--text-3); font-size: var(--type-label); }
 .head-more { display: inline-flex; align-items: center; gap: 2px; max-width: 100%; padding: 0; border: 0; border-radius: var(--radius-small); background: none; color: var(--text-3); font-size: var(--type-label); text-align: left; }
 .head-more:hover { color: var(--text); }
 .head-more svg { flex: none; transition: transform var(--quick); }
 .head-more[aria-expanded="true"] svg { transform: rotate(180deg); }
-.head-details { grid-column: 2 / -1; display: grid; gap: 4px; margin-top: var(--s2); padding: 10px 12px; border-radius: var(--radius); background: var(--sunken); font-size: var(--type-label); }
+.head-details { grid-column: 2 / -1; display: grid; gap: 4px; margin-top: var(--s2); padding: 10px 12px; border-radius: var(--radius); background: var(--surface); font-size: var(--type-label); }
 .head-details > div { display: grid; grid-template-columns: 64px minmax(0, 1fr); gap: var(--s2); }
 .head-details dt { color: var(--text-3); }
 .head-details dd { overflow-wrap: anywhere; }
 .head-details .link { justify-self: start; margin-top: 4px; }
-.text-message { max-width: 72ch; margin: 0; font-family: inherit; font-size: var(--type-read); line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }
+.text-message { margin: 0; padding: 14px var(--s4); background: var(--surface); font-family: inherit; font-size: var(--type-read); line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }
 
-/* Senders write HTML for a white page. On a dark one it keeps a sheet of its own. */
-.sheet { display: flex; background: #fff; }
+/* Senders write HTML for a white page, so the sheet is white, also on a dark one. */
+.sheet { border: 1px solid var(--line-edge); border-radius: var(--radius); }
+.sheet:has(> iframe) { display: flex; padding: var(--s4); background: #fff; }
 .sheet iframe { display: block; width: 100%; border: 0; }
 .sheet.fitted { flex: none; }
-.sheet.fitted iframe { frame-sizing: content-height; }
+/* Not without end: above this height it scrolls by itself. */
+.sheet.fitted iframe { frame-sizing: content-height; max-height: 20000px; }
 /* A browser that cannot fit a frame to its content: it fills the pane and scrolls. */
 .sheet.filling { flex: 1 0 420px; }
 .sheet.filling iframe { height: auto; }
-[data-theme="dark"] .sheet { padding: var(--s4); border-radius: var(--radius); }
 
 .reader section > h2, .related summary { display: flex; align-items: center; gap: 6px; color: var(--text-2); font-size: var(--type-label); font-weight: var(--bold); }
 .attachments, .related { display: grid; gap: var(--s2); padding-top: var(--s4); border-top: 1px solid var(--line); }
@@ -190,14 +195,20 @@
 
 /* Encrypted and signed mail */
 .crypto-panel { display: grid; gap: var(--s2); }
-.crypto-panel .text-message { margin-top: var(--s2); }
+.crypto-panel:empty { display: none; }
+.letter-head :is(.crypto-locked, .invite-card) { background: var(--surface); }
 .crypto-locked { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s3); padding: 14px 16px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--sunken); }
 .crypto-locked > div { flex: 1 1 16em; }
 .crypto-attachments { display: grid; gap: 4px; list-style: none; }
 .crypto-attachments a { display: inline-flex; align-items: center; gap: 6px; }
 
-@container (max-width: 440px) { .bulk .when-wide { display: none !important; } }
 @container (max-width: 380px) { .meaning > span { display: none; } }
+@container reader (max-width: 400px) { .reader-actions .divider { display: none; } }
+@container reader (max-width: 350px) {
+  .reader-actions { gap: 0; }
+  .reader-actions .reply { min-width: var(--control); padding-inline: 0; }
+  .reader-actions .reply > span { display: none; }
+}
 
 /* The main action where there is no room for the folders it is above. */
 @media (min-width: 1181px) { .compose-float { display: none; } }
@@ -217,7 +228,9 @@
   .mail { grid-template-columns: minmax(0, 1fr); }
   .mailbox { border-right: 0; }
   .mail.reading .mailbox, .mail:not(.reading) .reader { display: none; }
-  .letter { padding: 16px 16px 28px; }
+  .letter { --side: 16px; }
+  .letter-head { padding-top: 16px; }
+  .letter-body { padding-bottom: 28px; }
   .invite-actions { gap: 6px; }
   .invite-actions > .muted { flex-basis: 100%; }
   .invite-actions > .secondary { padding-inline: 6px; }

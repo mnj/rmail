@@ -1,10 +1,12 @@
 // The reading pane's part for signed and encrypted mail: checks signatures
-// and decrypts in the browser, then shows what was inside.
+// and decrypts in the browser, then shows what was inside. What it found goes
+// into the message's header, apart from the content: a message can draw a
+// "valid signature" of its own, but not there.
 
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { ReactNode, useEffect, useMemo, useRef, useState } from 'react';
 import DOMPurify from 'dompurify';
 import { Download, Lock, ShieldAlert, ShieldCheck, ShieldQuestion, Unlock } from 'lucide-react';
-import { MessageFrame } from '../mail/frame';
+import { MessageFrame, TextMessage } from '../mail/frame';
 import { Banner } from '../ui';
 import { Crypto } from './hook';
 import * as keys from './keys';
@@ -187,9 +189,10 @@ function DecryptedFrame({ shown }: { shown: Shown }) {
   return <MessageFrame html={html} title="Decrypted message" />;
 }
 
-/** What a protected message shows: signature verdicts and, once decrypted, its content. */
-export function ProtectedMessage({ crypto, folder, uid, protection, from, textBody }: {
+/** Signature verdicts and, once decrypted, the content of a protected message; `children` puts them in their places. */
+export function ProtectedMessage({ crypto, folder, uid, protection, from, textBody, children }: {
   crypto: Crypto; folder: string; uid: number; protection: string; from: string; textBody: string;
+  children: (notes: ReactNode, content: ReactNode) => ReactNode;
 }) {
   const encrypted = ENCRYPTED.has(protection);
   const [opened, setOpened] = useState<Opened | null>(null);
@@ -227,7 +230,7 @@ export function ProtectedMessage({ crypto, folder, uid, protection, from, textBo
   }, [folder, uid, protection, crypto.state === null]);
 
   const shown = opened?.shown;
-  return (
+  const notes = (
     <div className="crypto-panel">
       {encrypted && !opened && (
         <div className="crypto-locked">
@@ -241,14 +244,10 @@ export function ProtectedMessage({ crypto, folder, uid, protection, from, textBo
       {opened?.verdicts.map((verdict, index) => <Badge key={index} verdict={verdict} crypto={crypto} />)}
       {error && <Banner tone="danger" role="alert" icon={<ShieldAlert size={16} />}>{error}</Banner>}
       {shown?.unread && <UnreadLines unread={shown.unread} />}
-      {encrypted && shown && (
-        <>
-          {shown.html
-            ? <DecryptedFrame shown={shown} />
-            : <pre className="text-message">{shown.text}</pre>}
-          <AttachmentLinks shown={shown} />
-        </>
-      )}
     </div>
   );
+  return children(notes, encrypted && shown && <>
+    {shown.html ? <DecryptedFrame shown={shown} /> : <TextMessage text={shown.text} />}
+    <AttachmentLinks shown={shown} />
+  </>);
 }

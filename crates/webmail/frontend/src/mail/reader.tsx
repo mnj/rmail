@@ -1,5 +1,5 @@
 // The open message.
-import { useRef, useState } from 'react';
+import { ReactNode, useRef, useState } from 'react';
 import {
   AlertOctagon, AlertTriangle, Archive, BookUser, ChevronDown, ChevronLeft, Code2, Download, FolderInput, Forward, Image as ImageIcon, Info, Mail as MailIcon, MoreHorizontal, Pencil, Reply, ReplyAll, Star, Trash2,
 } from 'lucide-react';
@@ -12,10 +12,10 @@ import { MessageRef, OpenMessage, recipients } from '../maillist';
 import { RelatedPanel } from '../related';
 import { Api, Organize, addressList, can, formatFullDate, hasFlag, methodLabel, splitAddress } from '../types';
 import { Banner, IconButton, Menu, useNarrower } from '../ui';
-import { MessageFrame } from './frame';
+import { MessageFrame, TextMessage } from './frame';
 import { useInsights } from './insights';
 import { Attachments, LabelChips, MoveItems } from './parts';
-import { senderNotes } from './sender';
+import { senderNotes, straight } from './sender';
 import { Mail, allowed } from './state';
 
 export type Answer = 'reply' | 'all' | 'forward';
@@ -34,9 +34,10 @@ function Head({ message, address, onSaveContact }: { message: OpenMessage; addre
   ];
   return (
     <div className="message-head">
-      <div className="avatar" aria-hidden="true">{(from.name || '?').charAt(0).toUpperCase()}</div>
+      <div className="avatar" aria-hidden="true">{/[\p{L}\p{N}]/u.exec(from.name)?.[0].toUpperCase() ?? '?'}</div>
       <div className="head-text">
-        <div><strong>{from.name || '(unknown)'}</strong>{from.address && from.address !== from.name && <span>{from.address}</span>}</div>
+        {/* Each on its own: a name with marks that turn text around does not turn the address around. */}
+        <div><bdi><strong>{from.name || '(unknown)'}</strong></bdi>{from.address && from.address !== from.name && <bdi className="head-address">{from.address}</bdi>}</div>
         <button className="head-more" aria-expanded={more} title="Header details" onClick={() => setMore(!more)}>
           <span>To {recipients(message.to || address)}{message.cc && `, cc ${recipients(message.cc)}`}</span><ChevronDown size={14} />
         </button>
@@ -44,8 +45,8 @@ function Head({ message, address, onSaveContact }: { message: OpenMessage; addre
       <time className="muted small" title={message.date}>{formatFullDate(message.internal_date)}</time>
       {more && (
         <dl className="head-details">
-          {lines.filter(([, values]) => values.length).map(([label, values]) => <div key={label}><dt>{label}</dt><dd>{values.map((value, i) => <div key={i}>{value}</div>)}</dd></div>)}
-          <button className="link" onClick={() => onSaveContact({ name: from.name, email: from.address })}>Add {from.name || from.address} to contacts</button>
+          {lines.filter(([, values]) => values.length).map(([label, values]) => <div key={label}><dt>{label}</dt><dd>{values.map((value, i) => <div key={i}>{straight(value)}</div>)}</dd></div>)}
+          <button className="link" onClick={() => onSaveContact({ name: from.name, email: from.address })}>Add {straight(from.name || from.address)} to contacts</button>
         </dl>
       )}
     </div>
@@ -66,11 +67,51 @@ export function Reader({ api, mail, address, canSend, crypto, organize, onAnswer
     api, folder: open?.folder ?? '', message: own ? selected : null, organize,
     onLabelsChanged: () => { if (selected) mail.reloadMessage(selected); }, onOpenSettings: onAssistSettings, onSaveContact,
   });
+  /** With messages ticked the keys are for those (shortcuts.ts). */
+  const label = (text: string, key: string) => (mail.checkedRows.length ? text : `${text} (${key})`);
   const starred = hasFlag(openFlags, '\\Flagged');
   const draft = openFolder?.special_use === '\\Drafts' || hasFlag(openFlags, '\\Draft');
   const notes = selected ? senderNotes(selected) : [];
   const suspicious = notes.some((note) => note.suspicious);
   const locked = Boolean(selected?.protection && ENCRYPTED.has(selected.protection));
+
+  /**
+   * The message: a header with everything the app has to say about it, a line,
+   * and under that the sender's own words on a sheet with an edge. Whatever
+   * those look like, they cannot be taken for the app's.
+   */
+  const letter = (message: OpenMessage, protection: ReactNode, decrypted: ReactNode) => <>
+    <header className="letter-head">
+      <h1 className="subject-line" tabIndex={-1} ref={mail.headingRef}>{message.subject || '(no subject)'}</h1>
+      <LabelChips labels={message.labels} onRemove={can(openFolder, 'w') ? (one) => mail.removeLabel(message, one) : undefined} />
+      <Head message={message} address={address} onSaveContact={onSaveContact} />
+      {notes.length > 0 && (
+        <Banner tone={suspicious ? 'danger' : 'info'} role="note" icon={suspicious ? <AlertTriangle size={16} /> : <Info size={16} />}>{notes.map((note) => <div key={note.text}>{note.text}</div>)}</Banner>
+      )}
+      {protection}
+      {!locked && message.html_body && message.has_remote_content && (
+        <Banner tone="warn" icon={<ImageIcon size={16} />} actions={<button onClick={mail.loadRemoteContent}>Load images</button>}>Images from other servers are not shown: loading them tells the sender that you read this.</Banner>
+      )}
+      {openListed?.suggestion && (
+        <Banner icon={<FolderInput size={16} />} actions={<><button onClick={() => mail.resolveSuggestion(openListed, 'accept')}>Move</button><button onClick={() => mail.resolveSuggestion(openListed, 'dismiss')}>Not this</button></>}>
+          Suggested folder: <strong>{openListed.suggestion.folder}</strong>, based on {methodLabel[openListed.suggestion.method]}.
+        </Banner>
+      )}
+      {panel}
+      {message.invitation && <InvitationCard api={api} folder={message.folder} uid={message.uid} invitation={message.invitation} />}
+      {message.booking && <BookingCard api={api} booking={message.booking} />}
+    </header>
+    <div className="letter-body">
+      {decrypted}
+      {!locked && <>
+        {message.html_body
+          ? <MessageFrame html={message.html_body} title="Message" />
+          : <TextMessage text={message.text_body} />}
+        <Attachments folder={message.folder} uid={message.uid} attachments={message.attachments} />
+      </>}
+      {own && organize?.search_enabled && <RelatedPanel api={api} folder={message.folder} uid={message.uid} onOpen={mail.openRelated} />}
+    </div>
+  </>;
 
   return (
     <section className="reader" aria-label="Message">
@@ -80,24 +121,24 @@ export function Reader({ api, mail, address, canSend, crypto, organize, onAnswer
           {canSend && (draft
             ? <button className="primary" disabled={!selected} onClick={onEditDraft}><Pencil size={15} />Edit draft</button>
             : <>
-              <button className="secondary" disabled={!selected} title="Reply (r)" onClick={() => onAnswer('reply')}><Reply size={16} />Reply</button>
+              <button className="secondary reply" disabled={!selected} aria-label="Reply" title={label('Reply', 'r')} onClick={() => onAnswer('reply')}><Reply size={16} /><span>Reply</span></button>
               {!narrow && <>
-                <IconButton label="Reply all (a)" disabled={!selected} onClick={() => onAnswer('all')}><ReplyAll size={16} /></IconButton>
-                <IconButton label="Forward (f)" disabled={!selected} onClick={() => onAnswer('forward')}><Forward size={16} /></IconButton>
+                <IconButton label={label('Reply all', 'a')} disabled={!selected} onClick={() => onAnswer('all')}><ReplyAll size={16} /></IconButton>
+                <IconButton label={label('Forward', 'f')} disabled={!selected} onClick={() => onAnswer('forward')}><Forward size={16} /></IconButton>
               </>}
             </>)}
           {openRef && <>
             <span className="divider" />
-            {own && <IconButton label="Archive (e)" onClick={() => mail.act('archive', [openRef])}><Archive size={16} /></IconButton>}
-            {allowed(openFolder, 'delete') && <IconButton label="Delete (#)" onClick={() => mail.act('delete', [openRef])}><Trash2 size={16} /></IconButton>}
+            {own && <IconButton label={label('Archive', 'e')} onClick={() => mail.act('archive', [openRef])}><Archive size={16} /></IconButton>}
+            {allowed(openFolder, 'delete') && <IconButton label={label('Delete', '#')} onClick={() => mail.act('delete', [openRef])}><Trash2 size={16} /></IconButton>}
             {own && !narrow && <>
-              <IconButton label="Junk (!)" onClick={() => mail.act('junk', [openRef])}><AlertOctagon size={16} /></IconButton>
+              <IconButton label={label('Junk', '!')} onClick={() => mail.act('junk', [openRef])}><AlertOctagon size={16} /></IconButton>
               <Menu label="Move to…" icon={<FolderInput size={16} />}>{(close) => <MoveItems mail={mail} refs={[openRef]} close={close} />}</Menu>
             </>}
             <span className="spacer" />
             {menu}
-            {allowed(openFolder, 'flag') && <IconButton label={starred ? 'Unstar (s)' : 'Star (s)'} className={starred ? 'starred' : ''} onClick={() => mail.act(starred ? 'unflag' : 'flag', [openRef])}><Star size={16} /></IconButton>}
-            {allowed(openFolder, 'mark_unread') && !narrow && <IconButton label="Mark unread (u)" onClick={() => mail.markUnread(openRef)}><MailIcon size={16} /></IconButton>}
+            {allowed(openFolder, 'flag') && <IconButton label={label(starred ? 'Unstar' : 'Star', 's')} className={starred ? 'starred' : ''} onClick={() => mail.act(starred ? 'unflag' : 'flag', [openRef])}><Star size={16} /></IconButton>}
+            {allowed(openFolder, 'mark_unread') && !narrow && <IconButton label={label('Mark unread', 'u')} onClick={() => mail.markUnread(openRef)}><MailIcon size={16} /></IconButton>}
             <Menu label="More" icon={<MoreHorizontal size={16} />} right onOpen={() => setMoving(false)}>
               {(close) => (moving ? <MoveItems mail={mail} refs={[openRef]} close={close} /> : <>
                 {narrow && <>
@@ -124,39 +165,16 @@ export function Reader({ api, mail, address, canSend, crypto, organize, onAnswer
       {!open ? <div className="empty"><MailIcon size={28} strokeWidth={1.5} /><p>No message selected</p><span className="small">Press <kbd>?</kbd> for keyboard shortcuts</span></div> : (
         <div className="reader-scroll" key={`${open.folder}/${open.uid}`} tabIndex={-1}>
           <article className="letter">
-            {!selected && <>
-              {open.subject && <h1 className="subject-line">{open.subject}</h1>}
-              {open.error
-                ? <div className="reader-error" role="alert"><p>{open.error}</p><button className="secondary" onClick={mail.retryOpen}>Try again</button></div>
-                : <p className="muted part-loading" role="status">Loading…</p>}
-            </>}
-            {selected && <>
-              <h1 className="subject-line" tabIndex={-1} ref={mail.headingRef}>{selected.subject || '(no subject)'}</h1>
-              <LabelChips labels={selected.labels} onRemove={can(openFolder, 'w') ? (label) => mail.removeLabel(selected, label) : undefined} />
-              <Head message={selected} address={address} onSaveContact={onSaveContact} />
-              {notes.length > 0 && (
-                <Banner tone={suspicious ? 'danger' : 'info'} role="note" icon={suspicious ? <AlertTriangle size={16} /> : <Info size={16} />}>{notes.map((note) => <div key={note.text}>{note.text}</div>)}</Banner>
-              )}
-              {openListed?.suggestion && (
-                <Banner icon={<FolderInput size={16} />} actions={<><button onClick={() => mail.resolveSuggestion(openListed, 'accept')}>Move</button><button onClick={() => mail.resolveSuggestion(openListed, 'dismiss')}>Not this</button></>}>
-                  Suggested folder: <strong>{openListed.suggestion.folder}</strong>, based on {methodLabel[openListed.suggestion.method]}.
-                </Banner>
-              )}
-              {panel}
-              {selected.invitation && <InvitationCard api={api} folder={selected.folder} uid={selected.uid} invitation={selected.invitation} />}
-              {selected.booking && <BookingCard api={api} booking={selected.booking} />}
-              {selected.protection && <ProtectedMessage crypto={crypto} folder={selected.folder} uid={selected.uid} protection={selected.protection} from={selected.from} textBody={selected.text_body} />}
-              {!locked && <>
-                {selected.html_body && selected.has_remote_content && (
-                  <Banner tone="warn" icon={<ImageIcon size={16} />} actions={<button onClick={mail.loadRemoteContent}>Load images</button>}>Images from other servers are not shown: loading them tells the sender that you read this.</Banner>
-                )}
-                {selected.html_body
-                  ? <MessageFrame html={selected.html_body} title="Message" />
-                  : <pre className="text-message">{selected.text_body}</pre>}
-                <Attachments folder={selected.folder} uid={selected.uid} attachments={selected.attachments} />
-              </>}
-              {own && organize?.search_enabled && <RelatedPanel api={api} folder={selected.folder} uid={selected.uid} onOpen={mail.openRelated} />}
-            </>}
+            {!selected ? (
+              <header className="letter-head">
+                {open.subject && <h1 className="subject-line">{open.subject}</h1>}
+                {open.error
+                  ? <div className="reader-error" role="alert"><p>{open.error}</p><button className="secondary" onClick={mail.retryOpen}>Try again</button></div>
+                  : <p className="muted part-loading" role="status">Loading…</p>}
+              </header>
+            ) : selected.protection ? (
+              <ProtectedMessage crypto={crypto} folder={selected.folder} uid={selected.uid} protection={selected.protection} from={selected.from} textBody={selected.text_body}>{(notes, content) => letter(selected, notes, content)}</ProtectedMessage>
+            ) : letter(selected, null, null)}
           </article>
         </div>
       )}

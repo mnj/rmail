@@ -2,7 +2,8 @@
 // frame without scripts and of another origin, which also means that the app
 // cannot measure it. Browsers that can (`frame-sizing`) make the frame as
 // high as the message, and the reader scrolls as one; in the others the frame
-// fills the pane and scrolls by itself.
+// fills the pane and scrolls by itself. Either way it has an edge: what is
+// inside is the sender's, and only what is outside is the app's.
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 
 const fits = () => typeof CSS !== 'undefined' && CSS.supports('frame-sizing', 'content-height');
@@ -44,4 +45,9 @@ export function MessageFrame({ html, title }: { html: string; title: string }) {
         srcDoc={fitted ? html.replace('<head>', `<head>${consent()}`) : html} onLoad={() => { loaded.current = true; setHeight(0); }} />
     </div>
   );
+}
+
+/** A message without HTML, on a sheet like the others. */
+export function TextMessage({ text }: { text: string }) {
+  return <pre className="sheet text-message">{text}</pre>;
 }

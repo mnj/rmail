@@ -17,8 +17,9 @@
   --hover: #f1f1f5;
   --selected: #edeaf8;
 
-  /* Lines divide; strong ones are the edge of something to use. */
+  /* Lines divide, an edge says whose something is; strong ones are around something to use. */
   --line: #e3e3e9;
+  --line-edge: #b0b0bc;
   --line-strong: #84848f;
 
   --text: #1b1b22;
@@ -99,6 +100,7 @@
   --hover: #25252d;
   --selected: #2f2947;
   --line: #2e2e38;
+  --line-edge: #5c5c69;
   --line-strong: #7a7a88;
   --text: #ececf1;
   --text-2: #c3c3cd;
@@ -141,8 +143,8 @@
   :root, :root[data-theme="dark"] { --hover: transparent; }
 }
 @media (prefers-contrast: more) {
-  :root { --line: #84848f; --line-strong: #43434e; --text-2: #1b1b22; --text-3: #43434e; }
-  :root[data-theme="dark"] { --line: #7a7a88; --line-strong: #c3c3cd; --text-2: #ececf1; --text-3: #c3c3cd; }
+  :root { --line: #84848f; --line-edge: #43434e; --line-strong: #43434e; --text-2: #1b1b22; --text-3: #43434e; }
+  :root[data-theme="dark"] { --line: #7a7a88; --line-edge: #c3c3cd; --line-strong: #c3c3cd; --text-2: #ececf1; --text-3: #c3c3cd; }
 }
 @media (prefers-reduced-motion: reduce) {
   :root { --quick: 0ms; }
