@@ -47,7 +47,8 @@ export function useMail({ api, offline, notices: { flash, fail, dismiss } }: { a
   /** Until the server has listed the folders: how often it failed to, and whether the user asked again. */
   const [foldersWait, setFoldersWait] = useState<{ failures: number; asked?: boolean } | null>({ failures: 0 });
   const [list, setList] = useState<MailList>(() => emptyList({ folder: 'INBOX', query: '', meaning: false }));
-  const [listError, setListError] = useState('');
+  /** Why a list with nothing in it yet could not be loaded, and how often in a row. */
+  const [listFailed, setListFailed] = useState<{ error: Error; failures: number } | null>(null);
   /** Why the last refresh in the background failed, other than being offline. */
   const [syncError, setSyncError] = useState('');
   const [loading, setLoading] = useState(false);
@@ -113,20 +114,26 @@ export function useMail({ api, offline, notices: { flash, fail, dismiss } }: { a
     held.current = [];
   }, [list.rows]);
 
-  const loadFolders = async () => {
+  /** Whether the server has listed them, now. */
+  const loadFolders = async (): Promise<boolean> => {
     const ticket = requests.folders.begin();
     const waiting = () => foldersNow.current === standardFolders;
     try {
       const next = sortFolders(await api<Folder[]>('/api/folders'));
       // The first answer counts even when they were asked for again since: those of a slow server would never be shown.
-      if (!ticket.current() && !waiting()) return;
+      if (!ticket.current() && !waiting()) return false;
+      const first = waiting();
       foldersNow.current = next;
       setFolders(next);
       setFoldersWait(null);
+      // What kept the folders away probably kept the list away too.
+      if (first && !listNow.current.loaded && !requests.list.pending) background(syncList());
+      return true;
     } catch (err) {
       if (!waiting()) throw err;
       // Said where the folders would be. After having been offline they are asked for anyway.
       if (ticket.current()) setFoldersWait((wait) => ({ failures: isShownElsewhere(err) ? 0 : (wait?.failures ?? 0) + 1 }));
+      return false;
     } finally {
       ticket.end();
     }
@@ -154,7 +161,6 @@ export function useMail({ api, offline, notices: { flash, fail, dismiss } }: { a
     const ticket = requests.list.begin();
     setLoading(true);
     const shown = listNow.current;
-    if (!shown.loaded) setListError('');
     try {
       let page: MessagePage;
       let seen: number;
@@ -164,24 +170,40 @@ export function useMail({ api, offline, notices: { flash, fail, dismiss } }: { a
         if (!ticket.current()) return;
       } while (seen !== changes.current);
       updateList((current) => refreshList(current, page, gone));
+      setListFailed(null);
     } catch (err) {
       if (!ticket.current()) return;
       if (err instanceof ApiError && err.status === 404 && shown.folder !== 'INBOX') {
-        // Gone, or just failing?
+        // Gone, or just failing? Only a list of the folders without it says so: a mailbox that is locked for a moment has no folders at all.
         const was = folderNamed(shown.folder);
-        await loadFolders().catch(() => undefined);
-        if (ticket.current() && !folderNamed(shown.folder)) {
+        const listed = await loadFolders().catch(() => false);
+        if (ticket.current() && listed && !folderNamed(shown.folder)) {
           leaveFolder(shown.folder, was);
           return;
         }
       }
       if (!ticket.current()) return;
       if (shown.loaded) throw err;
-      setListError((err as Error).message);
+      setListFailed((failed) => ({ error: err as Error, failures: (failed?.failures ?? 0) + 1 }));
     } finally {
       if (ticket.end()) setLoading(false);
     }
   }
+
+  function retryList() {
+    // The button goes while it is tried.
+    listEl.current?.focus({ preventScroll: true });
+    setListFailed(null);
+    background(syncList());
+  }
+  useEffect(() => {
+    // Asking again does not change a refusal; not found can be a locked mailbox.
+    const { error } = listFailed ?? {};
+    if (offline || !listFailed || (error instanceof ApiError && error.status >= 400 && error.status < 500 && error.status !== 404)) return;
+    const id = window.setTimeout(() => { if (!requests.list.pending) background(syncList()); }, retryDelay(listFailed.failures));
+    return () => window.clearTimeout(id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [listFailed, offline]);
 
   /** Go to the Inbox from a folder that was deleted or renamed elsewhere, or is not shared any more. */
   function leaveFolder(name: string, was?: Folder) {
@@ -195,6 +217,7 @@ export function useMail({ api, offline, notices: { flash, fail, dismiss } }: { a
   /** Show another folder or search. The rows go at once, so nothing can be done to the ones before. */
   function show(next: View): Promise<void> {
     updateList(() => emptyList(next));
+    setListFailed(null);
     setChecked([]);
     tickedLast.current = null;
     return syncList().catch(fail);
@@ -575,19 +598,22 @@ export function useMail({ api, offline, notices: { flash, fail, dismiss } }: { a
     const missed = refs.length - done.length;
     const text = !done.length ? `${missed === 1 ? 'That message is' : 'Those messages are'} no longer in this folder`
       : `${verb}: ${missed ? `${done.length} of ${messageCount(refs.length)}; the rest were no longer here` : messageCount(done.length)}`;
-    if (movedTo && done.length) flash(text, { label: 'Undo', run: () => undoMove(movedTo, name) }, 10);
+    if (movedTo && done.length) flash(text, { label: 'Undo', run: (keyboard) => { undoMove(movedTo, name, keyboard); } }, 10);
     else flash(text);
     background(loadFolders());
   }
 
   /** Move messages back to where a bulk action took them from. */
-  async function undoMove(from: NonNullable<BulkMoved['moved_to']>, to: string) {
+  async function undoMove(from: NonNullable<BulkMoved['moved_to']>, to: string, keyboard: boolean) {
     dismiss();
+    // Where the focus goes when the button is gone; it is left alone if the user has moved it since.
+    let place: Element | null = null;
+    requestAnimationFrame(() => { place = document.activeElement; });
     let back: BulkMoved;
     try {
       back = await api<BulkMoved>(`${folderPath(from.folder)}/messages/bulk`, { method: 'POST', body: JSON.stringify({ action: 'move', uids: from.uids, uidvalidity: from.uidvalidity, target: to }) });
     } catch (err) {
-      fail(err, 'Could not undo', () => undoMove(from, to));
+      fail(err, 'Could not undo', (again) => { undoMove(from, to, again); });
       return;
     }
     removed(from.uids.map((uid) => ({ folder: from.folder, uidvalidity: from.uidvalidity, uid })));
@@ -595,9 +621,19 @@ export function useMail({ api, offline, notices: { flash, fail, dismiss } }: { a
     if (missed) fail(new Error(`${back.done.length} of ${messageCount(from.uids.length)} moved back; the rest are no longer in ${from.folder}`));
     else flash(`Moved back: ${messageCount(back.done.length)}`);
     await refresh();
-    // On with the row that came back; the button that brought it is gone.
+    // On with the row that came back. With a mouse the list stays as it is.
     const [uid] = back.moved_to?.uids ?? [];
-    if (nav().route.view === 'mail' && listNow.current.rows.some((row) => row.uid === uid && row.folder === to)) focusRow({ folder: to, uid });
+    const row = keyboard && nav().route.view === 'mail' && listNow.current.rows.find((one) => one.uid === uid && one.folder === to);
+    // It is drawn a moment after it is known, on a busy machine a longer one.
+    for (let frame = 0; row && frame < 60; frame += 1) {
+      await new Promise(requestAnimationFrame);
+      const active = document.activeElement;
+      if (overlayOpen() || (active && active !== document.body && active !== place)) return;
+      const target = rowElement(refKey(row))?.querySelector<HTMLElement>('.row-main');
+      if (!target) continue;
+      target.focus();
+      return;
+    }
   }
 
   async function resolveSuggestion(row: Row, action: 'accept' | 'dismiss') {
@@ -698,11 +734,11 @@ export function useMail({ api, offline, notices: { flash, fail, dismiss } }: { a
 
   return {
     place, keyOf: refKey, nameOf: folderLabel,
-    folders, foldersWait, retryFolders, folder, current, userFolders, list, messages, total, loading, listError, syncError, checkedRows, checkedKeys,
+    folders, foldersWait, retryFolders, folder, current, userFolders, list, messages, total, loading, listError: listFailed && (listFailed.error.message || 'The messages could not be loaded.'), syncError, checkedRows, checkedKeys,
     query, setQuery, byMeaning, setByMeaning, outgoing,
     open, selected, openRef, openFolder, openListed, openFlags, remoteLoaded,
     listEl, headingRef, takeFocus,
-    refresh, syncList, loadFolders, loadMore, background, folderNamed,
+    refresh, retryList, syncList, loadFolders, loadMore, background, folderNamed,
     openRow, openRelated, openIs, retryOpen, closeMessage, chooseFolder, search, tick, tickAll, loadRemoteContent,
     act, markUnread, resolveSuggestion, acceptAll, reloadMessage, removeLabel, newFolder, renameFolder, deleteFolder,
     mailWritten, draftGone,

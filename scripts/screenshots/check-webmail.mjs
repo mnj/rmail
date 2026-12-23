@@ -312,9 +312,33 @@ const checks = {
     const before = asked;
     for (let i = 0; i < 60 && asked === before; i++) await settle(page, 500);
     expect(asked > before, 'nothing asks for the folders by itself');
+    await page.focus('.folders-wait button');
     await page.unroute(list);
+    await page.keyboard.press('Enter');
     await page.waitForSelector('.new-folder');
     expect(!(await page.isVisible('.folders-wait')), 'the failure still shows');
+    expect(await page.evaluate(() => Boolean(document.activeElement.closest('.folders nav'))), `after Try again, the focus is at ${await focused(page)}`);
+
+    // A mailbox that is locked for a moment: not found, and no folders. It is no reason to leave the folder.
+    await ask(page, 'POST', '/api/folders', { name: 'Check locked' });
+    for (const [folder, title] of [['Check%20locked', 'Check locked'], ['INBOX', 'Inbox']]) {
+      provoked = /status of (?:404|500)/;
+      const messages = `**/api/folders/${folder}/messages?*`;
+      await refuse(page);
+      await page.route(messages, (route) => route.fulfill({ status: 404, body: '' }));
+      await go(page, `#/mail/${folder}`, '.list-head'); await page.reload();
+      await page.waitForSelector('.empty-list[role=alert] button'); await page.waitForSelector('.folders-wait [role=alert]');
+      await settle(page, 1000);
+      expect(await page.textContent('.list-head h1') === title && !(await page.isVisible('.toast')), `with the mailbox locked, ${title} is left`);
+      await page.unroute(messages); await page.unroute(list);
+      await page.waitForSelector('.new-folder', { timeout: 60000 });
+      await page.waitForSelector('.empty-list[role=alert]', { state: 'detached', timeout: 5000 });
+      await until(page, () => document.querySelector('.message-list .row, .empty-list'));
+    }
+    // One that the server has listed the folders without is gone.
+    await ask(page, 'DELETE', '/api/folders/Check%20locked');
+    await go(page, '#/mail/Check%20locked', '.toast >> text=no longer there');
+    expect(await hash(page) === '#/mail/INBOX', 'a folder that is gone is not left');
     await context.close();
 
     // Where the folders are in a drawer, it is said above the list as well.
@@ -590,14 +614,23 @@ const checks = {
     await settle(page, 800);
     expect(await count() === before, `after Undo there are ${await count()}, not ${before}`);
     expect((await page.locator(`.message-list .subject:text-is(${JSON.stringify(subject)})`).count()) > 0, 'the message is not back');
-    // The button went with the focus: on with the row that came back, or with the page of another view.
+    expect(!(await focused(page)).startsWith('BODY'), 'after Undo, the focus is nowhere');
+    // By keyboard, on with the row that came back, or with the page of another view.
     const back = (subject) => document.activeElement.closest('.message-list .row')?.querySelector('.subject').textContent === subject;
-    await until(page, back, subject);
     await page.keyboard.press('Escape'); await settle(page);
     const archive = async () => { await labelled(page, subject).first().locator('input').check({ force: true }); await page.keyboard.press('e'); await page.waitForSelector('.toast >> text=Archived: 1 message'); };
     await archive();
     await page.focus('.toast-action'); await page.keyboard.press('Enter'); await page.waitForSelector('.toast >> text=Moved back');
     await until(page, back, subject);
+    // With a mouse the list stays where it is, here far from that row.
+    await archive();
+    await page.evaluate(() => { document.querySelector('.message-list').scrollTop = 1500; }); await settle(page);
+    const seen = () => page.evaluate(() => { const box = document.querySelector('.message-list'); const edge = box.getBoundingClientRect().top; const row = [...box.querySelectorAll('.row')].find((one) => one.getBoundingClientRect().top > edge); return `${row.dataset.ref} ${Math.round(row.getBoundingClientRect().top)}`; });
+    const place = await seen();
+    await page.click('.toast-action'); await page.waitForSelector('.toast >> text=Moved back');
+    await labelled(page, subject).first().waitFor({ state: 'attached' }); await settle(page, 1000);
+    expect(await seen() === place, `after Undo with the mouse, ${await seen()} is on top, not ${place}`);
+    expect(!(await focused(page)).startsWith('BODY'), 'Undo with the mouse loses the focus');
     await archive();
     await go(page, '#/tasks', '.task-row');
     await page.focus('.toast-action'); await page.keyboard.press('Enter'); await page.waitForSelector('.toast >> text=Moved back');

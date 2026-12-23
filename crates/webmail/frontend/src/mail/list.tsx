@@ -156,7 +156,7 @@ export function List({ mail, offline, searchRef, canSearchMeaning, awayNote, onA
           return group.label ? <section key={`${group.label} ${index}`}><h2>{group.label}</h2>{rows}</section> : <React.Fragment key="all">{rows}</React.Fragment>;
         })}
         {!list.loaded && (mail.listError
-          ? <div className="empty-list" role="alert"><p>{mail.listError}</p><button className="secondary" onClick={() => mail.syncList()}>Try again</button></div>
+          ? <div className="empty-list" role="alert"><p>{mail.listError}</p><button className="secondary" onClick={mail.retryList}>Try again</button></div>
           : <ul className="waiting" aria-hidden="true">{Array.from({ length: 8 }, (_, i) => <li key={i}><i /><i /><i /></li>)}</ul>)}
         {list.loaded && messages.length === 0 && total === 0 && (
           <div className="empty-list">

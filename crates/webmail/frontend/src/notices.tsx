@@ -5,13 +5,14 @@ import { X } from 'lucide-react';
 import { isAborted } from './api';
 import { ApiError } from './types';
 
-type Action = { label: string; run: () => void };
+/** `keyboard`: pressed with a key, so the user goes on from where the focus is. */
+type Action = { label: string; run: (keyboard: boolean) => void };
 export type Notice = { text: string; action?: Action; error?: boolean };
 export type Notices = {
   notice: Notice | null;
   flash: (text: string, action?: Action, seconds?: number) => void;
   /** Say that something the user asked for failed. It stays until dismissed. */
-  fail: (err: unknown, what?: string, retry?: () => void) => void;
+  fail: (err: unknown, what?: string, retry?: (keyboard: boolean) => void) => void;
   dismiss: () => void;
 };
 
@@ -23,7 +24,7 @@ export function useNotices(): Notices {
       setNotice(next);
       window.setTimeout(() => setNotice((current) => (current === next ? null : current)), seconds * 1000);
     },
-    fail: (err: unknown, what?: string, retry?: () => void) => {
+    fail: (err: unknown, what?: string, retry?: (keyboard: boolean) => void) => {
       if (isAborted(err) || (err instanceof ApiError && err.status === 401)) return;
       const reason = (err as Error).message;
       // Asking again does not change a refusal.
@@ -49,7 +50,7 @@ export function Toast({ notice, dismiss, onFocusLost }: Notices & { onFocusLost:
       {notice && (
         <div className={`toast ${notice.error ? 'error' : ''}`} role={notice.error ? 'alert' : undefined}>
           <span>{notice.text}</span>
-          {notice.action && <button className="toast-action" onClick={notice.action.run}>{notice.action.label}</button>}
+          {notice.action && <button className="toast-action" onClick={(event) => notice.action!.run(event.detail === 0)}>{notice.action.label}</button>}
           {notice.error && <button className="toast-close" aria-label="Dismiss" title="Dismiss" onClick={dismiss}><X size={14} /></button>}
         </div>
       )}
