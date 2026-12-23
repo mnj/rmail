@@ -1593,7 +1593,8 @@ under **Encryption** in webmail. Nothing needs enabling.
   after the passphrase (keys stay unlocked until the tab is closed). Mail encrypted to someone is
   also encrypted to the sender, so the Sent copy can be read. Drafts are saved unencrypted, and
   encrypted mail cannot have Bcc recipients (whose keys would show). Decrypted HTML is shown
-  under a policy that loads nothing from the network.
+  under a policy that loads nothing from the network. Lines in the headers inside a signed or
+  encrypted message that are no header fields are listed above the message, up to 1000 characters.
 - Limits: S/MIME certificates are not checked against trusted certificate authorities (the reader
   names the issuer); S/MIME uses RSA keys and AES-CBC content encryption (no `authEnveloped-data`);
   encrypted mail cannot be searched on the server; keys are not looked up automatically (no WKD or

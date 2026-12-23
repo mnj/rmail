@@ -1,6 +1,9 @@
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { beforeAll, describe, expect, test } from 'bun:test';
 import { generateKeyPairSync } from 'node:crypto';
 import forge from 'node-forge';
+import { UnreadLines } from './unread';
 import { binaryToBytes, bytesToBinary, encryptedPayload, protectionOf, readEntity, signedBytes, signedEntity, smimeEncryptedEntity, splitSigned } from './mime';
 import * as smime from './smime';
 
@@ -119,7 +122,95 @@ test('a line without a colon in a header does not turn the rest into text', asyn
     expect(shown.html?.trim()).toBe('<b>hi</b>');
     expect(shown.text).not.toContain('stray');
   }
-  // Without a blank line before it, the body is still all there.
-  const shown = await readEntity('Content-Type: text/plain\r\nbody starts\r\nnote: here\r\n\r\nrest\r\n');
-  expect(shown.text).toContain('body starts\nnote: here\n\nrest');
+  // After the last field about the content, too, in text and in an attachment.
+  const text = await readEntity('Content-Type: text/plain\r\nstray\r\nX-Other: 1\r\n\r\nbody\r\n');
+  expect(text.text.trimEnd()).toBe('body');
+  const file = await readEntity('Content-Type: application/pdf\r\nstray\r\n\r\n%PDF\r\n');
+  expect(bytesToBinary(file.attachments[0].content)).toBe('%PDF\r\n');
+  // White space in place of the empty line ends the header as well.
+  const spaced = await readEntity('Content-Type: text/html\r\nstray\r\n \r\n<b>hi</b>\r\n\r\nmore\r\n');
+  expect(spaced.html).toContain('<b>hi</b>\n\nmore');
+});
+
+test('lines dropped from a header are named, and bodies keep theirs', async () => {
+  const dropped = 'Hello Bob,\r\nthe price is 900.\r\n';
+  const offer = await readEntity(`Content-Type: text/plain\r\n${dropped}\r\nRegards\r\n`);
+  expect(offer.text.trimEnd()).toBe('Regards');
+  expect(offer.unread).toEqual({ text: 'Hello Bob,\nthe price is 900.', cut: 0 });
+
+  // Those that would pass for a field without a name do not show either, nor
+  // folds, wherever they are.
+  for (const [entity, text, unread] of [
+    ['Content-Type: text/plain\r\nFrom now on 900\r\n\r\nbody', 'body', 'From now on 900'],
+    ['From now on 900\r\n\r\nbody', 'body', 'From now on 900'],
+    ['Content-Type: text/plain\r\n: 900\r\n\r\nbody', 'body', ': 900'],
+    [' it is 900\r\nContent-Type: text/plain\r\n\r\nbody', 'body', ' it is 900'],
+    [' it is 900\r\nor so\r\n\r\nbody', 'or so\n\nbody', ' it is 900'],
+    ['Content-Type: text/plain\r\nit is\r\n 900 \u00e2\u0082\u00ac\r\nX: y\r\n\r\nbody', 'body', 'it is\n 900 €'],
+    ['Content-Type: text/plain\r\nFrom now on 900\r\nbody\r\nFrom me', 'body\nFrom me', 'From now on 900'],
+    ['Content-Type: text/plain\r\nX: y\r\n z\r\n\r\nFrom me\r\nstray', 'From me\nstray', null],
+    ['Hello Bob\r\nas agreed\r\n\r\nmore', 'Hello Bob\nas agreed\n\nmore', null],
+    [' \r\nHello\r\n\r\nmore', 'Hello\n\nmore', null],
+  ] as const) {
+    const shown = await readEntity(entity);
+    expect([shown.text.trimEnd(), shown.unread?.text ?? null]).toEqual([text, unread]);
+  }
+
+  // Of a part as well; its content stays as it is.
+  const quoted = `Content-Type: text/plain\r\n${dropped}\r\nend`;
+  const mixed = await readEntity([
+    'Content-Type: multipart/mixed; boundary=b', '',
+    '--b', 'Content-Type: text/plain', '', 'hi',
+    '--b', 'Content-Type: text/x-mail', 'it is 900', 'Content-Disposition: attachment; filename=a.txt', '', quoted,
+    '--b--', '',
+  ].join('\r\n'));
+  expect(mixed.unread).toEqual({ text: 'it is 900', cut: 0 });
+  expect(bytesToBinary(mixed.attachments[0].content)).toBe(quoted);
+});
+
+test('the notice about dropped lines is bounded plain text', async () => {
+  const line = `<b>${'x'.repeat(996)}\u00f0\u009f\u0099\u0082 end`;
+  const { unread } = await readEntity(`Content-Type: text/plain\r\n${line}\r\n\r\nbody`);
+  expect(unread).toEqual({ text: `<b>${'x'.repeat(996)}`, cut: 6 });
+  const html = renderToStaticMarkup(createElement(UnreadLines, { unread: unread! }));
+  expect(html).toContain('These header lines could not be read:');
+  expect(html).toContain('&lt;b&gt;xxx');
+  expect(html).toContain('6 more characters are not shown.');
+});
+
+test('text that is no header stays', async () => {
+  for (const [entity, expected] of [
+    ['Hello Bob\r\nas agreed\r\n\r\nmore\r\n', 'Hello Bob\nas agreed\n\nmore'],
+    // A part whose empty line is missing, up to the next delimiter.
+    ['Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\nbody\r\n--b--\r\n', 'body'],
+  ]) {
+    expect((await readEntity(entity)).text.trimEnd()).toBe(expected);
+  }
+});
+
+test('white space before the colon of a content field', async () => {
+  const shown = await readEntity([
+    'Content-Type : multipart/mixed; boundary=b', '',
+    '--b', 'content-type\t: text/html', '', '<b>hi</b>',
+    '--b', 'Content-Type : text/plain', 'Content-Disposition :attachment; filename=a.txt', '', 'Content-Type : kept',
+    '--b--', '',
+  ].join('\r\n'));
+  expect(shown.html?.trim()).toBe('<b>hi</b>');
+  expect(shown.attachments.map((one) => one.filename)).toEqual(['a.txt']);
+  expect(bytesToBinary(shown.attachments[0].content)).toBe('Content-Type : kept');
+});
+
+test('an attachment that quotes mail source keeps every byte', async () => {
+  const inner = ['Content-Type: multipart/alternative; boundary=in', '', '--in', 'Content-Type: text/plain', '', 'hi'];
+  const quoted = ['--in', 'stray', 'Content-Type : text/html', '', '<b>x</b>', '--in--', '--in', 'more', 'Content-Type: a/b', '', 'end'].join('\r\n');
+  // Whether the inner multipart was ended or the outer one simply went on.
+  for (const ending of [['--in--'], []]) {
+    const shown = await readEntity([
+      'Content-Type: multipart/mixed; boundary=out', '', '--out', ...inner, ...ending,
+      '--out  ', 'Content-Type: text/x-mail', 'Content-Disposition: attachment; filename=source.txt', '', quoted,
+      '--out--', '',
+    ].join('\r\n'));
+    expect(shown.text.trimEnd()).toBe('hi');
+    expect(bytesToBinary(shown.attachments[0].content)).toBe(quoted);
+  }
 });

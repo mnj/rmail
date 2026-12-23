@@ -150,47 +150,133 @@ export type Shown = {
   text: string;
   html: string | null;
   attachments: { filename: string; mimeType: string; contentId: string | null; inline: boolean; content: Uint8Array }[];
+  /** Header lines that are no fields, up to a limit, and how many characters were cut. */
+  unread: { text: string; cut: number } | null;
 };
 
+const UNREAD_LIMIT = 1000;
+// What postal-mime lets through, which is more than what has a name.
+const NAMED = /^[!-9;-~]+[ \t]*:/;
 const FIELD = /^(?:From |[!-9;-~]*[ \t]*:)/;
-const CONTENT_FIELD = /^(?:content-[a-z-]+|mime-version)[ \t]*:/i;
+const CONTENT_FIELD = /^(content-[a-z-]+|mime-version)[ \t]*:/i;
+const EMPTY = /^[\r\n]*$/;
+
+/** The boundaries of the multiparts around a line, and which delimiters they make. */
+class OpenBoundaries {
+  private open: string[] = [];
+  /** Delimiter lines, with the depth of their multipart. The outermost has precedence. */
+  private lines = new Map<string, { depth: number; ends: boolean }>();
+
+  push(boundary: string) {
+    const depth = this.open.push(boundary) - 1;
+    for (const [line, ends] of [[`--${boundary}`, false], [`--${boundary}--`, true]] as const) {
+      if (!this.lines.has(line)) this.lines.set(line, { depth, ends });
+    }
+  }
+
+  /** What `line` delimits, if anything. White space may follow a delimiter. */
+  find(line: string) {
+    if (!this.open.length || !line.startsWith('--')) return undefined;
+    let end = line.length;
+    while (end > 0 && ' \t\r\n'.includes(line[end - 1])) end--;
+    return this.lines.get(line.slice(0, end));
+  }
+
+  /** Forget the multiparts from `depth` on: an outer one has gone on, or this one has ended. */
+  close(depth: number) {
+    for (const boundary of this.open.splice(depth)) {
+      for (const line of [`--${boundary}`, `--${boundary}--`]) {
+        if ((this.lines.get(line)?.depth ?? -1) >= depth) this.lines.delete(line);
+      }
+    }
+  }
+}
+
+/** Where the body begins: after an empty line, or before a delimiter or the end. */
+function headerEnd(lines: string[], start: number, boundaries: OpenBoundaries): { end: number; closed: boolean } {
+  let end = start;
+  for (; end < lines.length && !boundaries.find(lines[end]); end++) {
+    if (EMPTY.test(lines[end])) return { end, closed: true };
+    // White space alone is a fold, unless what follows can only be a body.
+    const next = lines[end + 1];
+    if (/^[ \t]+[\r\n]*$/.test(lines[end]) && next !== undefined && !EMPTY.test(next) && !/^[ \t]/.test(next) && !FIELD.test(next)) {
+      return { end: end + 1, closed: true };
+    }
+  }
+  return { end, closed: false };
+}
 
 /**
- * `entity` without lines that are no header fields but stand between them.
- * postal-mime takes such a line for the start of the body and would show the
- * rest of the header, and HTML as its source. Only where a field about the
- * content follows: otherwise the body may indeed start there.
+ * `entity` with headers that postal-mime reads as the server does. Lines that
+ * are no fields go: postal-mime takes one for the start of the body and would
+ * show the rest of the header, and HTML as its source. White space between
+ * the name of a field about the content and its colon goes too. Bodies stay
+ * as they are. `dropped` are the lines that went, which a signature may cover.
  */
-function withoutStrayHeaderLines(entity: string): string {
+function withReadableHeaders(entity: string): { readable: string; dropped: string[] } {
   const lines = entity.split(/(?<=\n)/);
-  const boundaries = new Set<string>();
+  const boundaries = new OpenBoundaries();
   const out: string[] = [];
+  const dropped: string[] = [];
   for (let at = 0; at < lines.length;) {
-    let end = at;
-    while (end < lines.length && !/^\r?\n?$/.test(lines[end])) end++;
+    const { end, closed } = headerEnd(lines, at, boundaries);
     const header = lines.slice(at, end);
     let last = header.length - 1;
     while (last >= 0 && !CONTENT_FIELD.test(header[last])) last--;
+    // Text without any such field is no header. Where the empty line is
+    // missing, the body may start after the last one.
+    const until = closed && last >= 0 ? header.length : last;
     let stray = false;
+    let inBody = false;
+    let type: string[] | undefined;
+    let inType = false;
     header.forEach((line, index) => {
-      if (!/^[ \t]/.test(line)) stray = index < last && !FIELD.test(line);
-      if (!stray) out.push(line);
+      const indented = /^[ \t]/.test(line);
+      if (!indented || index === 0) {
+        // Those that postal-mime takes for a field would not show either.
+        stray = !inBody && !NAMED.test(line) && (index < until || indented || FIELD.test(line));
+        inBody ||= !stray && !NAMED.test(line);
+        // The first one counts, for postal-mime as well.
+        inType = !type && /^content-type[ \t]*:/i.test(line);
+        if (inType) type = [];
+      }
+      if (stray) {
+        dropped.push(line);
+        return;
+      }
+      if (inType) type!.push(line);
+      out.push(line.replace(CONTENT_FIELD, '$1:'));
     });
-    const boundary = param(parseEntity(header.join('')).headers.get('content-type'), 'boundary');
-    if (boundary) boundaries.add(`--${boundary}`);
+    const value = parseEntity((type ?? []).join('')).headers.get('content-type');
+    const boundary = /^multipart\//i.test(value ?? '') && param(value, 'boundary')?.trimEnd();
+    if (boundary) boundaries.push(boundary);
     // On to the header of the next part.
     for (at = end; at < lines.length;) {
-      out.push(lines[at]);
-      if (boundaries.has(lines[at++].trimEnd())) break;
+      const line = lines[at++];
+      out.push(line);
+      const found = boundaries.find(line);
+      if (!found) continue;
+      boundaries.close(found.ends ? found.depth : found.depth + 1);
+      if (!found.ends) break;
     }
   }
-  return out.join('');
+  return { readable: out.join(''), dropped };
+}
+
+/** As much of the dropped lines as a notice shows. */
+function unreadLines(dropped: string[]): Shown['unread'] {
+  const all = new TextDecoder().decode(binaryToBytes(dropped.map((line) => line.trimEnd()).filter(Boolean).join('\n')));
+  if (!all) return null;
+  // Not through the middle of a character.
+  const text = all.slice(0, UNREAD_LIMIT).replace(/[\uD800-\uDBFF]$/, '');
+  return { text, cut: all.length - text.length };
 }
 
 /** A decrypted entity as the reader shows it. */
 export async function readEntity(entity: string): Promise<Shown> {
   const PostalMime = (await import('postal-mime')).default;
-  const parsed = await PostalMime.parse(binaryToBytes(withoutStrayHeaderLines(entity)));
+  const { readable, dropped } = withReadableHeaders(entity);
+  const parsed = await PostalMime.parse(binaryToBytes(readable));
   return {
     text: parsed.text ?? '',
     html: parsed.html ?? null,
@@ -203,6 +289,7 @@ export async function readEntity(entity: string): Promise<Shown> {
         ? new TextEncoder().encode(attachment.content)
         : new Uint8Array(attachment.content as ArrayBuffer),
     })),
+    unread: unreadLines(dropped),
   };
 }
 

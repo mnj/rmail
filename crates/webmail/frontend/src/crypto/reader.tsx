@@ -9,6 +9,7 @@ import * as keys from './keys';
 import { Shown, binaryToBytes, bytesToBinary, crlf, decodedBody, encryptedPayload, parseEntity, protectionOf, readEntity, splitSigned } from './mime';
 import * as pgp from './pgp';
 import * as smime from './smime';
+import { UnreadLines } from './unread';
 
 type Verdict = {
   kind: 'pgp' | 'smime'; status: 'valid' | 'invalid' | 'unknown_key'; signer: string | null; note?: string;
@@ -130,7 +131,7 @@ async function openInline(text: string, crypto: Crypto): Promise<Opened> {
   const signedBlock = /-----BEGIN PGP SIGNED MESSAGE-----[\s\S]*?-----END PGP SIGNATURE-----/.exec(text);
   if (signedBlock) {
     const result = await pgp.verifyCleartext(signedBlock[0], pgpPublic);
-    return { shown: { text: result.text, html: null, attachments: [] }, verdicts: [{ kind: 'pgp', ...result.verdict }] };
+    return { shown: { text: result.text, html: null, attachments: [], unread: null }, verdicts: [{ kind: 'pgp', ...result.verdict }] };
   }
   const block = /-----BEGIN PGP MESSAGE-----[\s\S]*?-----END PGP MESSAGE-----/.exec(text);
   if (!block) throw new Error('The encrypted block is missing.');
@@ -141,7 +142,7 @@ async function openInline(text: string, crypto: Crypto): Promise<Opened> {
   if (!(await keys.ensureUnlocked(own, crypto.ask))) throw new Error('cancelled');
   const result = await pgp.decrypt(block[0], [keys.openedPgp(own.id)!], pgpPublic);
   const decoded = new TextDecoder().decode(binaryToBytes(result.data));
-  return { shown: { text: decoded, html: null, attachments: [] }, verdicts: result.verdict ? [{ kind: 'pgp', ...result.verdict }] : [] };
+  return { shown: { text: decoded, html: null, attachments: [], unread: null }, verdicts: result.verdict ? [{ kind: 'pgp', ...result.verdict }] : [] };
 }
 
 function Badge({ verdict, crypto }: { verdict: Verdict; crypto: Crypto }) {
@@ -230,6 +231,7 @@ export function ProtectedMessage({ crypto, folder, uid, protection, from, textBo
       {!encrypted && busy && <p className="muted small">Checking the signature…</p>}
       {opened?.verdicts.map((verdict, index) => <Badge key={index} verdict={verdict} crypto={crypto} />)}
       {error && <div className="crypto-badge invalid" role="alert"><ShieldAlert size={16} /><span>{error}</span></div>}
+      {shown?.unread && <UnreadLines unread={shown.unread} />}
       {encrypted && shown && (
         <>
           {opened && opened.verdicts.length === 0 && <div className="crypto-badge plain"><Lock size={16} /><span>Decrypted. The message was not signed.</span></div>}
