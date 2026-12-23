@@ -27,8 +27,10 @@ export function ShortcutList({ canSend }: { canSend: boolean }) {
   );
 }
 
-export function MailView({ api, mail, address, canSend, offline, composing, hidden, crypto, organize, awayNote, onAway, onAssistSettings, onCompose, onAnswer, onEditDraft, onSaveContact }: {
+export function MailView({ api, mail, address, own, canSend, offline, composing, hidden, crypto, organize, awayNote, onAway, onAssistSettings, onCompose, onAnswer, onEditDraft, onSaveContact }: {
   api: Api; mail: Mail; address: string; canSend: boolean; offline: boolean; composing: boolean; crypto: Crypto; organize: Organize | null;
+  /** All addresses of the user. */
+  own: string[];
   /** Another view is in front. Mail stays as it is behind it, scrolled where it was. */
   hidden: boolean;
   awayNote: string | null; onAway: () => void; onAssistSettings: () => void;
@@ -46,7 +48,7 @@ export function MailView({ api, mail, address, canSend, offline, composing, hidd
     <div className={`mail ${mail.open ? 'reading' : ''}`} hidden={hidden}>
       {beside && <Folders mail={mail} onCompose={onCompose} onShare={setSharing} />}
       <List mail={mail} offline={offline} searchRef={searchRef} canSearchMeaning={Boolean(organize?.search_enabled)} awayNote={awayNote} onAway={onAway} onFolders={() => setDrawer(true)} onCompose={onCompose} />
-      <Reader api={api} mail={mail} address={address} canSend={canSend} crypto={crypto} organize={organize}
+      <Reader api={api} mail={mail} address={address} own={own} canSend={canSend} crypto={crypto} organize={organize}
         onAnswer={onAnswer} onEditDraft={onEditDraft} onSaveContact={onSaveContact} onSource={setSource} onAssistSettings={onAssistSettings} />
       {drawer && !beside && !hidden && (
         <Modal title="Folders" className="drawer" onClose={() => setDrawer(false)}>

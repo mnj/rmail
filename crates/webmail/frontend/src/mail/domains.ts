@@ -68,6 +68,3 @@ function ownDomain(domain: string): string {
 
 /** `mail.shop.example`, `news.shop.example` and `shop.example` belong together. */
 export const related = (a: string, b: string) => a === b || ownDomain(readable(a)) === ownDomain(readable(b));
-
-/** The name an organisation has under every ending: `amazon` of `mail.amazon.co.uk`. */
-export const brand = (domain: string) => ownDomain(readable(domain)).split('.')[0];

@@ -110,6 +110,9 @@ const seeded = [
   { subject: 'Sample forged', from: 'Priya Raman <priya@northwind-mail.test>', html: forged },
   { subject: 'Sample claim', from: 'ceo＠example.com <someone@elsewhere.test>', replyTo: 'other@elsewhere.test' },
   { subject: 'Sample turned', from: '\u202emoc.elpmaxe@oec <someone@elsewhere.test>' },
+  { subject: 'Sample via', from: 'ceo@example.com via PayPal <eve@evil.test>' },
+  { subject: 'Sample contact', from: 'marcus@contoso.test (Shared document) <share@elsewhere.test>' },
+  { subject: 'Sample desk', from: 'customer@gmail.com <support@company.zendesk.com>' },
   { subject: 'Sample list', from: 'bob@contoso.test via Dev list <dev@lists.test>' },
   // 60,000 px high, in short lines as SMTP wants them.
   { subject: 'Sample long', html: `<html><body>${'<div style="height:600px">Line</div>\r\n'.repeat(100)}</body></html>` },
@@ -478,6 +481,12 @@ const checks = {
       await openRow(page, 'Sample claim');
       expect(await page.isVisible('.letter-head .banner.danger:has-text("ceo@example.com")'), 'no warning about a false name');
       expect(await page.isVisible('.letter-head .banner:has-text("Replies go to other@elsewhere.test")'), 'a Reply-To at the same domain is not shown');
+      await openRow(page, 'Sample via');
+      expect(await page.isVisible('.letter-head .banner.danger:has-text("ceo@example.com")') && await page.isVisible('.letter-head .banner:has-text("eve@evil.test")'), '"via" in a false name hides the warning');
+      await openRow(page, 'Sample contact');
+      await page.waitForSelector('.letter-head .banner.danger:has-text("marcus@contoso.test")');
+      await openRow(page, 'Sample desk');
+      expect(await page.isVisible('.letter-head .banner.info:has-text("customer@gmail.com"):has-text("support@company.zendesk.com")'), 'a help desk that names its customer is not just noted');
       await openRow(page, 'Sample turned'); await page.click('.head-more');
       expect(await page.isVisible('.letter-head .banner.danger') && !(await page.textContent('.head-details')).includes('\u202e'), 'a name that turns the text after it around');
       await openRow(page, 'Sample list');

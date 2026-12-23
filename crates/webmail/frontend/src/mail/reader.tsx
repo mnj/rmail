@@ -1,5 +1,5 @@
 // The open message.
-import { ReactNode, useRef, useState } from 'react';
+import { ReactNode, useEffect, useRef, useState } from 'react';
 import {
   AlertOctagon, AlertTriangle, Archive, BookUser, ChevronDown, ChevronLeft, Code2, Download, FolderInput, Forward, Image as ImageIcon, Info, Mail as MailIcon, MoreHorizontal, Pencil, Reply, ReplyAll, Star, Trash2,
 } from 'lucide-react';
@@ -15,7 +15,7 @@ import { Banner, IconButton, Menu, useNarrower } from '../ui';
 import { MessageFrame, TextMessage } from './frame';
 import { useInsights } from './insights';
 import { Attachments, LabelChips, MoveItems } from './parts';
-import { senderNotes, straight } from './sender';
+import { namesOthers, senderNotes, straight } from './sender';
 import { Mail, allowed } from './state';
 
 export type Answer = 'reply' | 'all' | 'forward';
@@ -53,8 +53,22 @@ function Head({ message, address, onSaveContact }: { message: OpenMessage; addre
   );
 }
 
-export function Reader({ api, mail, address, canSend, crypto, organize, onAnswer, onEditDraft, onSaveContact, onSource, onAssistSettings }: {
-  api: Api; mail: Mail; address: string; canSend: boolean; crypto: Crypto; organize: Organize | null;
+/** The addresses in the address books, asked for only when the message's sender gives one of somebody. Until they are here, and without them, nobody is a contact. */
+function useContactAddresses(api: Api, message: OpenMessage | null): string[] {
+  const [addresses, setAddresses] = useState<string[]>([]);
+  const wanted = message && namesOthers(message.from) ? `${message.folder}/${message.uidvalidity}/${message.uid}` : '';
+  useEffect(() => {
+    if (!wanted) return;
+    let live = true;
+    api<{ contacts: { emails: { value: string }[] }[] }>('/api/addressbook')
+      .then(({ contacts }) => { if (live) setAddresses(contacts.flatMap((one) => one.emails.map((email) => email.value))); }, () => undefined);
+    return () => { live = false; };
+  }, [api, wanted]);
+  return addresses;
+}
+
+export function Reader({ api, mail, address, own: addresses, canSend, crypto, organize, onAnswer, onEditDraft, onSaveContact, onSource, onAssistSettings }: {
+  api: Api; mail: Mail; address: string; own: string[]; canSend: boolean; crypto: Crypto; organize: Organize | null;
   onAnswer: (kind: Answer) => void; onEditDraft: () => void; onSaveContact: (seed: ContactSeed) => void; onSource: (ref: MessageRef) => void; onAssistSettings: () => void;
 }) {
   const { open, selected, openRef, openFolder, openFlags, openListed } = mail;
@@ -71,7 +85,8 @@ export function Reader({ api, mail, address, canSend, crypto, organize, onAnswer
   const label = (text: string, key: string) => (mail.checkedRows.length ? text : `${text} (${key})`);
   const starred = hasFlag(openFlags, '\\Flagged');
   const draft = openFolder?.special_use === '\\Drafts' || hasFlag(openFlags, '\\Draft');
-  const notes = selected ? senderNotes(selected) : [];
+  const contacts = useContactAddresses(api, selected);
+  const notes = selected ? senderNotes(selected, { own: addresses, contacts }) : [];
   const suspicious = notes.some((note) => note.suspicious);
   const locked = Boolean(selected?.protection && ENCRYPTED.has(selected.protection));
 

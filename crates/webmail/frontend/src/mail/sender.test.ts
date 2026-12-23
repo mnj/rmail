@@ -1,8 +1,10 @@
 import { describe, expect, test } from 'bun:test';
 import { decodePunycode, mixesScripts, readable, related } from './domains';
-import { senderNotes, straight } from './sender';
+import { namesOthers, senderNotes, straight } from './sender';
 
-const notes = (from: string, reply_to = '') => senderNotes({ from, reply_to });
+/** Alice, who also has an address at another domain, and two contacts. */
+const known = { own: ['alice@example.com', 'alice@firm.example'], contacts: ['Sam@partner.test', 'list@lists.example'] };
+const notes = (from: string, reply_to = '') => senderNotes({ from, reply_to }, known);
 /** `red` when any note is, `blue` when there are only others. */
 const colour = (from: string, reply_to = '') => {
   const all = notes(from, reply_to);
@@ -25,6 +27,7 @@ const cases: Record<'none' | 'blue' | 'red', [what: string, from: string, reply_
     ['a user name that ends like a domain', 'jo.info <jo.info@example.test>'],
     ['a name with a product in it', 'Node.js <news@openjs.test>'],
     ['a comment that is a name', 'jo@x.test (Jo Doe)'],
+    ['a contact by another domain of their organisation', '"sam@partner.test" <news@mail.partner.test>'],
     ['a time and a place', '"Lunch @ 12.30" <jo@x.test>'],
   ],
   blue: [
@@ -37,14 +40,45 @@ const cases: Record<'none' | 'blue' | 'red', [what: string, from: string, reply_
     ['the same with the address behind', '"Bob Smith via dev (bob@contoso.com)" <dev@lists.example>', 'bob@contoso.com'],
     ['another mailbox of the same domain', '"boss@example.com" <jo@example.com>'],
     ['a country’s domain as the name, or a short surname', 'anna.li <ali@university.test>'],
+    // Ordinary mail that names somebody the reader has nothing to do with.
+    ['a help desk for a customer', '"customer@gmail.com" <support@company.zendesk.com>'],
+    ['a tracker for a colleague of theirs', '"anna@contoso.com (Jira)" <jira@contoso.atlassian.net>'],
+    ['a list that rewrites the sender', '"Bob Smith (bob@contoso.com)" <dev@lists.example.org>'],
+    ['on behalf of', '"bob@contoso.com on behalf of Contoso" <mail@sender.test>'],
+    ['a comment in a document', '"bob@contoso.com (Document comments)" <comments-noreply@docs.test>'],
+    ['a site and its domain for mail', 'Udemy.com <hello@e.udemymail.com>'],
+    ['another one', 'facebook.com <notification@facebookmail.com>'],
+    ['a domain as the name', 'paypal.com <x@evil.test>'],
+    ['the same with www', 'www.PayPal.com <x@evil.test>'],
+    ['one of a country, with two parts', 'service.gov.uk <x@evil.test>'],
+    ['a bank that is not the reader’s', '"Bank (service@bank.test)" <x@other.test>'],
+    ['another shop of the same country’s ending', '"help@bank.co.uk" <help@evil.co.uk>'],
+    ['the address the reader has elsewhere', '"alice@example.org" <alice@freemail.test>'],
+    ['somebody from the reader’s own domain for a contact', '"sam@partner.test" <crm@example.com>'],
+    ['a contact for another', '"sam@partner.test via List" <list@lists.example>'],
+    ['a name at a company', '"Sarah @ Monday.com" <sarah@mondaymail.test>'],
     ['a shop under another ending', 'Amazon.com <shop@amazon.co.uk>'],
     ['replies to another domain', 'List <list@a.test>', 'team@b.test'],
     ['replies to another mailbox of the same domain', 'Alice Boss <alice.boss@freemail.test>', 'alice.b0ss@freemail.test'],
     ['replies to one of two others', 'A <a@a.test>', '"Doe, Jo" <a@a.test>, b@b.test'],
   ],
   red: [
+    ['one of the reader’s domains, "via"', '"ceo@example.com via PayPal" <eve@evil.test>'],
+    ['the same on a list', '"ceo@example.com via Dev list" <dev@lists.example.org>'],
+    ['the same on a list among the contacts', '"ceo@example.com via Dev list" <list@lists.example>'],
+    ['on behalf of', '"ceo@example.com on behalf of PayPal" <eve@evil.test>'],
+    ['the reader at another domain', '"alice@example.com" <alice@example.org>'],
+    ['the other domain of the reader', '"ceo@firm.example" <x@evil.test>'],
+    ['a part of the reader’s domain', '"it@help.example.com" <x@evil.test>'],
+    ['after an address of nobody', '"bob@contoso.com, ceo@example.com" <x@evil.test>'],
+    ['a contact', '"sam@partner.test" <x@evil.test>'],
+    ['a contact, "via"', '"SAM+work@Partner.test via Docs" <x@evil.test>'],
+    ['a contact, from the mailbox next to theirs', '"sam@partner.test" <sam.b@partner.test>'],
+    ['the reader’s domain as the name', 'Firm.example <x@evil.test>'],
+    ['the same as the sender’s mailbox', 'example.com <example.com@evil.test>'],
+    ['the reader’s domain with a Cyrillic letter', '"ceo@exаmple.com" <x@evil.test>'],
     ['another address as the name', '"accounts@example.com" <billing@pay-portal.test>'],
-    ['in the name', '"Bank (service@bank.test)" <x@other.test>'],
+    ['in the name', '"Accounts (accounts@example.com)" <x@other.test>'],
     ['full-width at sign', '"ceo＠example.com" <x@evil.test>'],
     ['full-width letters', '"ｃｅｏ@ｅｘａｍｐｌｅ．ｃｏｍ" <x@evil.test>'],
     ['small at sign, ideographic dot', '"ceo﹫example。com" <x@evil.test>'],
@@ -54,9 +88,6 @@ const cases: Record<'none' | 'blue' | 'red', [what: string, from: string, reply_
     ['(at) and (dot)', '"ceo (at) example (dot) com" <x@evil.test>'],
     ['invisible characters in it', '"ceo\u200b@\u2060exam\u00adple.com" <x@evil.test>'],
     ['a Hangul filler in it', '"ceo\u3164@example.com" <x@evil.test>'],
-    ['a domain as the name', 'paypal.com <x@evil.test>'],
-    ['the same with www', 'www.PayPal.com <x@evil.test>'],
-    ['one of a country, with www or two parts', 'service.gov.uk <x@evil.test>'],
     ['text turned around', '"\u202emoc.elpmaxe@oec" <x@evil.test>'],
     ['a comment after the address', 'x@evil.test (ceo@example.com)'],
     ['a comment after a name and an address', 'CEO <x@evil.test> (ceo@example.com)'],
@@ -66,7 +97,6 @@ const cases: Record<'none' | 'blue' | 'red', [what: string, from: string, reply_
     ['a full-width letter in the address', 'Bank <service@bａnk.test>'],
     ['an invisible one in the address', 'Bank <service@ba\u200bnk.test>'],
     ['an invisible one before the at sign', 'Bank <ser\u202evice@bank.test>'],
-    ['another shop of the same country’s ending', '"help@bank.co.uk" <help@evil.co.uk>'],
   ],
 };
 
@@ -76,15 +106,28 @@ describe('notes about the sender', () => {
   }
 
   test('they say what was claimed and what is so', () => {
-    const [note] = notes('"ceo [at] example.com" <billing@pay-portal.test>');
-    expect(note.text).toContain('ceo@example.com');
-    expect(note.text).toContain('billing@pay-portal.test');
+    expect(notes('"ceo@example.com via PayPal" <eve@evil.test>')[0].text).toBe('The sender calls itself ceo@example.com, but the address is eve@evil.test.');
+    expect(notes('"customer@gmail.com" <support@company.zendesk.com>')[0].text).toBe('The name gives customer@gmail.com, but this was sent from support@company.zendesk.com.');
     expect(notes('A <info@xn--mller-kva.de>')[0].text).toBe('The sender’s domain is müller.de, which has other letters than a to z (xn--mller-kva.de).');
     expect(notes('A <a@a.test>', 'B <b@a.test>, b@a.test')).toEqual([{ suspicious: false, text: 'Replies go to b@a.test.' }]);
   });
 
+  test('they quote what the name has in it, and no address made of parts of it', () => {
+    expect(notes('"Sarah @ Monday.com" <sarah@mondaymail.test>')[0].text).toBe('The name gives “Sarah @ Monday.com”, but this was sent from sarah@mondaymail.test.');
+    expect(notes('"ceo [at] example.com" <x@evil.test>')[0].text).toContain('“ceo [at] example.com”');
+    expect(notes('"The ceo (at) example (dot) com" <x@evil.test>')[0].text).toContain('“The ceo (at) example (dot) com”');
+  });
+
+  test('without the address book, only the own domains are red', () => {
+    const early = (from: string) => senderNotes({ from, reply_to: '' }, { ...known, contacts: [] }).map((note) => note.suspicious);
+    expect(early('"sam@partner.test" <x@evil.test>')).toEqual([false]);
+    expect(early('"ceo@example.com" <x@evil.test>')).toEqual([true]);
+    // It is asked for only when it can say more.
+    expect(['"sam@partner.test" <x@evil.test>', 'x@evil.test (sam@partner.test)', 'Sam <sam@partner.test>', 'sam@partner.test', 'Sam at Partner <x@evil.test>'].map(namesOthers)).toEqual([true, true, false, false, false]);
+  });
+
   test('replies elsewhere are suspicious only with a false name', () => {
-    expect(notes('"me@a.test" <x@b.test>', 'y@c.test').map((note) => note.suspicious)).toEqual([true, true]);
+    expect(notes('"me@example.com" <x@b.test>', 'y@c.test').map((note) => note.suspicious)).toEqual([true, true]);
     expect(notes('"bob@contoso.com via Dev" <dev@lists.test>', 'bob@contoso.com').map((note) => note.suspicious)).toEqual([false, false]);
   });
 

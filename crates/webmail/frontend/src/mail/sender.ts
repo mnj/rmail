@@ -1,11 +1,15 @@
 // What is odd about a message's sender, from the message itself. The name in
 // front of an address is whatever the sender typed; these are the ways it is
-// used to pass for somebody else. Red is for what cannot be right: a warning
-// on ordinary mail teaches people not to look.
+// used to pass for somebody else. Red is for what cannot be right, such as an
+// address of the reader's own organisation in front of one from elsewhere. An
+// address of others there is ordinary (help desks, lists, shared documents),
+// and a warning on ordinary mail teaches people not to look.
 import { MessageDetail, addressList, splitAddress } from '../types';
-import { brand, mixesScripts, readable, related } from './domains';
+import { mixesScripts, readable, related } from './domains';
 
 export type SenderNote = { text: string; suspicious: boolean };
+/** Addresses the reader knows: their own, and those of their contacts. */
+export type Known = { own: string[]; contacts: string[] };
 
 /** Longer names than this are not looked at any further than this. */
 const MAX_NAME = 1000;
@@ -44,24 +48,53 @@ function sender(from: string): { name: string; address: string } {
   return { name: `${name === address ? '' : name} ${commented[2]}`.trim(), address };
 }
 
+/** An address the name gives, and how to quote it: as it is there, never put together from parts of it. */
+type Claim = { address: string; written: string };
+
+/** The addresses in a name that are not the sender's. */
+function claims(name: string, address: string): Claim[] {
+  const written = plain(name);
+  return [...written.replace(dots, '.').matchAll(spelled)]
+    .map(([raw, local, at]) => ({ address: `${local}@${at}`, written: written.includes(`${local}@${at}`) ? `${local}@${at}` : `“${written.includes(raw) ? raw : written.slice(0, 100)}”` }))
+    .filter((one) => mailboxOf(one.address) !== mailboxOf(address));
+}
+
+/** Whether the name gives an address that only the reader's contacts can tell more about. */
+export function namesOthers(from: string): boolean {
+  const { name, address } = sender(from);
+  return name !== address && claims(name, address).length > 0;
+}
+
 /** What the name says the address is, when that is not so. */
-function claim(name: string, address: string): SenderNote | null {
+function claim(name: string, address: string, known: Known): SenderNote | null {
   if (reversing.test(name)) return { suspicious: true, text: `The sender’s name has characters in it that turn text around, so that it can be read as something else. The address is ${seen(address)}.` };
-  const shown = plain(name).replace(dots, '.');
   const domain = domainOf(address);
-  const said = [...shown.matchAll(spelled)].map(([, local, at]) => `${local}@${at}`).filter((one) => mailboxOf(one) !== mailboxOf(address));
-  const other = said.find((one) => !related(domainOf(one), domain));
-  if (other) {
-    // Lists send in their own name for the one who wrote, and say so.
-    if (/\bvia\b/i.test(shown)) return { suspicious: false, text: `The name gives ${other}, but this was sent from ${seen(address)}, as mailing lists do.` };
-    return { suspicious: true, text: `The sender calls itself ${other}, but the address is ${seen(address)}.` };
+  const own = (one: string) => known.own.some((mine) => related(one, domainOf(mine)));
+  const contact = (one: string) => known.contacts.some((theirs) => mailboxOf(theirs) === mailboxOf(one));
+  const red = (what: string) => ({ suspicious: true, text: `The sender calls itself ${what}, but the address is ${seen(address)}.` });
+  const blue = (what: string) => ({ suspicious: false, text: `The name gives ${what}, but this was sent from ${seen(address)}.` });
+
+  const said = claims(name, address);
+  if (!own(domain)) {
+    // What else the name says ("via", "on behalf of") the sender wrote as well: it explains nothing.
+    const mine = said.find((one) => own(domainOf(one.address)));
+    if (mine) return red(mine.written);
+    // Another part of the contact's own organisation is not somebody else; another mailbox next to theirs can be.
+    const theirs = contact(address) ? undefined : said.find((one) => contact(one.address) && (domainOf(one.address) === domain || !related(domainOf(one.address), domain)));
+    if (theirs) return red(theirs.written);
   }
-  // The same organisation, or another mailbox of the same provider.
-  if (said.some((one) => domainOf(one) === domain)) return { suspicious: false, text: `The sender calls itself ${said[0]}, but the address is ${seen(address)}.` };
-  const [, site, last] = bare.exec(shown) ?? [];
-  if (!site || related(site.toLowerCase(), domain) || site.toLowerCase() === address.slice(0, address.lastIndexOf('@')).toLowerCase()) return null;
-  if (!ending.test(last) && !country.test(last)) return null;
-  return { suspicious: brand(site) !== brand(domain) && (ending.test(last) || site.split('.').length > 2), text: `The sender calls itself ${site}, but the address is ${seen(address)}.` };
+  // Made to look like a domain that it is not.
+  const lookalike = said.find((one) => mixesScripts(readable(domainOf(one.address))));
+  if (lookalike) return red(lookalike.written);
+  const other = said.find((one) => !related(domainOf(one.address), domain)) ?? said.find((one) => domainOf(one.address) === domain);
+  if (other) return blue(other.written);
+
+  const [, site, last] = bare.exec(plain(name).replace(dots, '.')) ?? [];
+  if (!site || related(site.toLowerCase(), domain)) return null;
+  if (own(site.toLowerCase()) && !own(domain)) return red(site);
+  if (mixesScripts(readable(site))) return red(site);
+  if (site.toLowerCase() === address.slice(0, address.lastIndexOf('@')).toLowerCase()) return null;
+  return ending.test(last) || country.test(last) ? blue(site) : null;
 }
 
 /** A domain in other letters than a to z. Most are what they seem. */
@@ -74,9 +107,9 @@ function international(address: string): SenderNote | null {
   return { suspicious: false, text: `The sender’s domain is ${shown}, which has other letters than a to z${shown === domain ? '' : ` (${domain})`}.` };
 }
 
-export function senderNotes(message: Pick<MessageDetail, 'from' | 'reply_to'>): SenderNote[] {
+export function senderNotes(message: Pick<MessageDetail, 'from' | 'reply_to'>, known: Known): SenderNote[] {
   const { name, address } = sender(message.from);
-  const notes = [name === address ? null : claim(name, address), international(address)].filter((note) => note !== null);
+  const notes = [name === address ? null : claim(name, address, known), international(address)].filter((note) => note !== null);
   // Also another mailbox of the same provider: that is where the answer goes.
   const replies = addressList(message.reply_to).map((one) => sender(one).address);
   const elsewhere = [...new Set(replies)].filter((one) => one.includes('@') && one.toLowerCase() !== address.toLowerCase());
