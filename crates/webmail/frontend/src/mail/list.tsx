@@ -139,6 +139,8 @@ export function List({ mail, offline, searchRef, canSearchMeaning, awayNote, onA
       </div>
       <p className="sr-only" role="status">{said}</p>
       {awayNote && <Banner className="strip" tone="info" icon={<Plane size={15} />} actions={<button onClick={onAway}>Change</button>}>{awayNote}</Banner>}
+      {/* Next to the list, the folders say it themselves. */}
+      {Boolean(mail.foldersWait?.failures) && !offline && <Banner className="strip only-drawer" tone="warn" role="status" icon={<AlertTriangle size={15} />} actions={<button onClick={mail.retryFolders}>{mail.foldersWait?.asked ? 'Trying again…' : 'Try again'}</button>}>Your other folders could not be loaded.</Banner>}
       {mail.syncError && !offline && <Banner className="strip" tone="warn" role="status" icon={<AlertTriangle size={15} />} actions={<button onClick={mail.refresh}>Try again</button>}>Could not refresh: {mail.syncError}</Banner>}
       <div className={`message-list ${checkedRows.length ? 'ticking' : ''}`} aria-busy={loading} tabIndex={-1} ref={mail.listEl}>
         {groups.map((group, index) => {

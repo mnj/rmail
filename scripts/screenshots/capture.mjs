@@ -143,7 +143,12 @@ async function signIn(page) {
   await page.waitForSelector('.login-panel');
   await page.fill('input[autocomplete=username]', 'alice@example.com');
   await page.fill('input[type=password]', password);
-  await page.click('button[type=submit]');
+  await mailShown(page, page.click('button[type=submit]'));
+}
+
+/** Wait for the messages after `action`, and for the folders: they come on their own, and later when the machine is busy. */
+async function mailShown(page, action) {
+  await Promise.all([page.waitForResponse((answer) => new URL(answer.url()).pathname === '/api/folders' && answer.ok(), { timeout: 60000 }), action]);
   await page.waitForSelector('.message-list .row');
 }
 
@@ -534,8 +539,7 @@ if (process.env.DEMO_DIR) {
   await page.waitForSelector('.radio-list label:has-text("On the server") input:checked');
   await page.waitForSelector('.item-list li:has-text("S/MIME")');
   await show(page, '#/mail/INBOX', '.message-list .row');
-  await page.reload();
-  await page.waitForSelector('.message-list .row');
+  await mailShown(page, page.reload());
   await folder(page, 'Inbox');
   await openMessage(page, 'S/MIME hello');
   await page.click('.crypto-locked button:has-text("Decrypt")');

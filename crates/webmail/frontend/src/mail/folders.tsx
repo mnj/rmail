@@ -39,13 +39,26 @@ export function Folders({ mail, onCompose, onShare, onChosen }: { mail: Mail; on
       </li>
     );
   };
+  const wait = mail.foldersWait;
   const shared = mail.folders.filter((f) => f.owner);
   return (
     <div className="folders">
       {onCompose && <button className="primary" onClick={onCompose}><PenSquare size={16} />New message</button>}
       <nav aria-label="Folders">
         <ul role="list">{mail.folders.filter((f) => !f.owner).map(row)}</ul>
-        <button className="new-folder" onClick={mail.newFolder}><FolderPlus size={16} />New folder</button>
+        {/* The user's own folders come between the ones every account has and this button: it waits for them, so as not to move. */}
+        {!wait && <button className="new-folder" onClick={mail.newFolder}><FolderPlus size={16} />New folder</button>}
+        {wait && (
+          <div className="folders-wait">
+            {wait.failures > 0 ? <>
+              <p role="alert">Your other folders could not be loaded.</p>
+              <button className="link" onClick={mail.retryFolders}>{wait.asked ? 'Trying again…' : 'Try again'}</button>
+            </> : <>
+              <p className="sr-only">Loading your other folders…</p>
+              <i /><i /><i />
+            </>}
+          </div>
+        )}
         {shared.length > 0 && <><h2>Shared with me</h2><ul role="list">{shared.map(row)}</ul></>}
       </nav>
     </div>

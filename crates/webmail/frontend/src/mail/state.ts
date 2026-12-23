@@ -8,13 +8,14 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { folderPath, isShownElsewhere } from '../api';
 import { prompt } from '../ask';
+import { retryDelay } from '../connection';
 import {
   Latest, MailList, MessageRef, OpenMessage, Row, View, appendPage, emptyList, fetchShown, refKey, refreshList, removeRows, rowAfter, tickRows, updateRows, withFlag,
 } from '../maillist';
 import { nav } from '../navigation';
 import { Notices } from '../notices';
 import { INBOX, MailRoute } from '../routes';
-import { Api, ApiError, BulkMoved, Folder, Label, MessageDetail, MessagePage, can, hasFlag, isTrash, isUserFolder, sharedFolderName, sortFolders } from '../types';
+import { Api, ApiError, BulkMoved, Folder, Label, MessageDetail, MessagePage, can, hasFlag, isTrash, isUserFolder, sharedFolderName, sortFolders, standardFolders } from '../types';
 import { overlayOpen } from '../ui';
 
 export const PAGE = 50;
@@ -42,7 +43,9 @@ export function allowed(folder: Folder | undefined, action: string) {
 
 /** Everything the mail views need. Lives as long as the user is signed in, so that mail is as it was left on return from the calendar. */
 export function useMail({ api, offline, notices: { flash, fail, dismiss } }: { api: Api; offline: boolean; notices: Notices }) {
-  const [folders, setFolders] = useState<Folder[]>([]);
+  const [folders, setFolders] = useState(standardFolders);
+  /** Until the server has listed the folders: how often it failed to, and whether the user asked again. */
+  const [foldersWait, setFoldersWait] = useState<{ failures: number; asked?: boolean } | null>({ failures: 0 });
   const [list, setList] = useState<MailList>(() => emptyList({ folder: 'INBOX', query: '', meaning: false }));
   const [listError, setListError] = useState('');
   /** Why the last refresh in the background failed, other than being offline. */
@@ -112,15 +115,32 @@ export function useMail({ api, offline, notices: { flash, fail, dismiss } }: { a
 
   const loadFolders = async () => {
     const ticket = requests.folders.begin();
+    const waiting = () => foldersNow.current === standardFolders;
     try {
       const next = sortFolders(await api<Folder[]>('/api/folders'));
-      if (!ticket.current()) return;
+      // The first answer counts even when they were asked for again since: those of a slow server would never be shown.
+      if (!ticket.current() && !waiting()) return;
       foldersNow.current = next;
       setFolders(next);
+      setFoldersWait(null);
+    } catch (err) {
+      if (!waiting()) throw err;
+      // Said where the folders would be. After having been offline they are asked for anyway.
+      if (ticket.current()) setFoldersWait((wait) => ({ failures: isShownElsewhere(err) ? 0 : (wait?.failures ?? 0) + 1 }));
     } finally {
       ticket.end();
     }
   };
+  const retryFolders = () => {
+    setFoldersWait((wait) => wait && { ...wait, asked: true });
+    loadFolders();
+  };
+  useEffect(() => {
+    if (offline || !foldersWait?.failures || foldersWait.asked) return;
+    const id = window.setTimeout(loadFolders, retryDelay(foldersWait.failures));
+    return () => window.clearTimeout(id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [foldersWait, offline]);
 
   const fetchPage = (shown: View, limit: number, offset: number, signal: AbortSignal) => {
     const params = new URLSearchParams({ limit: String(limit), offset: String(offset) });
@@ -675,7 +695,7 @@ export function useMail({ api, offline, notices: { flash, fail, dismiss } }: { a
 
   return {
     place, keyOf: refKey, nameOf: folderLabel,
-    folders, folder, current, userFolders, list, messages, total, loading, listError, syncError, checkedRows, checkedKeys,
+    folders, foldersWait, retryFolders, folder, current, userFolders, list, messages, total, loading, listError, syncError, checkedRows, checkedKeys,
     query, setQuery, byMeaning, setByMeaning, outgoing,
     open, selected, openRef, openFolder, openListed, openFlags, remoteLoaded,
     listEl, headingRef, takeFocus,

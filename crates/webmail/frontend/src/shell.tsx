@@ -122,7 +122,7 @@ export function Shell({ api, address, canSend, files, onLogout }: { api: Api; ad
     if (compose || !from) return;
     opener.current = null;
     if (document.activeElement && document.activeElement !== document.body) return;
-    if (from !== document.body && from instanceof HTMLElement && from.getClientRects().length) from.focus();
+    if (from !== document.body && from instanceof HTMLElement && from.getClientRects().length && getComputedStyle(from).visibility === 'visible') from.focus();
     else if (nav().route.view === 'mail') mail.takeFocus();
     else main.current?.focus();
     // eslint-disable-next-line react-hooks/exhaustive-deps

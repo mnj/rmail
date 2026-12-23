@@ -260,6 +260,98 @@ const checks = {
     await context.close();
   },
 
+  /** Folders that come late, or not at all at first: the ones every account has are there, and nothing moves. */
+  async folders() {
+    const list = '**/api/folders';
+    const standard = ['Inbox', 'Drafts', 'Sent', 'Archive', 'Junk', 'Trash'];
+    const waiting = async (page, when) => {
+      const heading = await page.textContent('.list-head h1');
+      expect(heading === 'Inbox' && await page.isVisible('input[aria-label="Search Inbox"]') && (await page.title()).startsWith('Inbox'), `${when}, the title is ${heading}, ${await page.title()}`);
+      if (!(await page.isVisible('.folders'))) return null;
+      const names = await page.locator('.folder-name').allTextContents();
+      expect(names.join() === standard.join(), `${when}, the folders are ${names}`);
+      expect(!(await page.isVisible('.new-folder')), `${when}, New folder is where a folder will be`);
+      return page.evaluate(() => ({ trash: document.querySelector('.folder:last-child').getBoundingClientRect().top, height: document.querySelector('.folders-wait').getBoundingClientRect().height }));
+    };
+    const { context, page } = await open(desktop);
+    const held = [];
+    await page.route(list, async (route) => { const response = await route.fetch(); await new Promise((release) => { held.push(release); }); await route.fulfill({ response }); });
+    await page.reload(); await page.waitForSelector('.message-list .row'); await page.waitForSelector('.folders-wait > i');
+    const late = await waiting(page, 'while they load');
+    await page.click('.folders a:has-text("Sent")'); await page.waitForSelector('.list-head h1:has-text("Sent")');
+    await page.goBack(); await page.waitForSelector('.message-list .row');
+    // Asked for again, the first answer is still good.
+    await page.click('button[aria-label=Refresh]');
+    for (let i = 0; i < 60 && held.length < 2; i++) await settle(page, 500);
+    held[0]();
+    await page.waitForSelector('.new-folder');
+    expect(!(await page.isVisible('.folders-wait')), 'the placeholder stays');
+    expect(await page.locator('.folder:has-text("Trash")').first().evaluate((row) => row.getBoundingClientRect().top) === late.trash, 'the folders move when the others come');
+    held[1]();
+    await settle(page); await page.unroute(list);
+
+    provoked = /status of 500/;
+    let asked = 0;
+    const refuse = async (page) => { asked = 0; await page.route(list, (route) => { asked++; return route.fulfill({ status: 500, contentType: 'application/json', body: '{"error":"Not now"}' }); }); };
+    await refuse(page);
+    await page.reload(); await page.waitForSelector('.message-list .row'); await page.waitForSelector('.folders-wait [role=alert]');
+    const failed = await waiting(page, 'when they fail');
+    expect(failed.trash === late.trash && failed.height === late.height, `the place of the folders is ${JSON.stringify(late)}, and ${JSON.stringify(failed)} when they fail`);
+    expect(await page.locator('.banner.warn:visible').count() === 0, 'the failure is said twice');
+    await lookOver(page);
+    const once = asked;
+    await page.focus('.folders-wait button'); await page.keyboard.press('Enter');
+    await settle(page);
+    expect(asked > once, 'Try again does not ask again');
+    const before = asked;
+    for (let i = 0; i < 60 && asked === before; i++) await settle(page, 500);
+    expect(asked > before, 'nothing asks for the folders by itself');
+    await page.unroute(list);
+    await page.waitForSelector('.new-folder');
+    expect(!(await page.isVisible('.folders-wait')), 'the failure still shows');
+    await context.close();
+
+    // Where the folders are in a drawer, it is said above the list as well.
+    for (const [name, options] of Object.entries({ laptop, phone })) {
+      where = `folders ${name}`;
+      const { context, page } = await open(options);
+      await refuse(page);
+      await page.reload(); await page.waitForSelector('.message-list .row'); await page.waitForSelector('.banner:has-text("folders could not be loaded")');
+      await waiting(page, 'when they fail');
+      await lookOver(page, name === 'phone');
+      await page.click('button[aria-label=Folders]'); await page.waitForSelector('.drawer .folders-wait button');
+      await lookOver(page, name === 'phone');
+      await page.unroute(list);
+      await page.click('.drawer .folders-wait button'); await page.waitForSelector('.drawer .new-folder');
+      await page.keyboard.press('Escape');
+      expect(!(await page.isVisible('.banner:has-text("folders could not be loaded")')), 'the failure still shows');
+      await context.close();
+    }
+    provoked = null;
+  },
+
+  /** One button for a new message at a time, and the apps stay in their place. */
+  async write() {
+    const { context, page } = await open(desktop);
+    const place = () => page.locator('.rail a:has-text("Mail")').evaluate((link) => link.getBoundingClientRect().top);
+    const inMail = await place();
+    expect(!(await page.isVisible('.rail-write')) && await page.isVisible('.folders > .primary'), 'mail has two buttons for a new message, or none');
+    await go(page, '#/calendar', '.calendar-bar');
+    expect(await page.isVisible('.rail-write') && await place() === inMail, 'the rail is another one in the calendar');
+    // Begun there and given up in mail, where that button is not.
+    await page.click('.rail-write'); await page.waitForSelector('.compose .editor-root');
+    await go(page, '#/mail/INBOX', '.message-list .row');
+    await page.click('.compose button[aria-label=Discard]'); await page.waitForSelector('.compose', { state: 'detached' }); await settle(page);
+    expect(!(await focused(page)).startsWith('BODY'), `after discarding, the focus is at ${await focused(page)}`);
+    // Over the list where there is no room for the folders, and not while something is being written.
+    await page.setViewportSize(laptop.viewport); await settle(page);
+    expect(!(await page.isVisible('.rail-write')) && await page.isVisible('.compose-float'), 'without the folders, mail has two buttons for a new message, or none');
+    await page.click('.compose-float'); await page.waitForSelector('.compose .editor-root');
+    expect(await page.isVisible('.rail-write') && !(await page.isVisible('.compose-float')), 'next to what is being written there are two buttons for another, or none');
+    expect(await place() === inMail, 'the apps in the rail move');
+    await context.close();
+  },
+
   /** Which messages are new shows in the list, and follows what is done to them. */
   async unread() {
     const { context, page } = await open(desktop);

@@ -11,8 +11,10 @@
 .rail a:hover, .rail button:hover { background: var(--hover); color: var(--text); }
 .rail a[aria-current] { background: var(--selected); color: var(--accent-ink); font-weight: var(--bold); }
 .rail .menu-anchor { display: grid; }
-/* In every view, and quieter than the button above the folders. */
+/* Away while mail shows its own button for a new message, above the folders or over the list. Its place stays, so that the apps do not move. */
 .rail .rail-write { flex: none; margin-bottom: 6px; }
+@media (min-width: 1181px) { .shell:has(.mail:not([hidden])) .rail-write { visibility: hidden; } }
+@media (max-width: 1180px) { .shell:has(.mail:not([hidden])):not(:has(.compose:not([hidden]))) .rail-write { visibility: hidden; } }
 .rail-dot { position: absolute; top: 6px; left: calc(50% + 8px); width: 8px; height: 8px; border: 1px solid var(--canvas); border-radius: 50%; background: var(--mark); }
 
 /* A page: a bar with its title and what can be done, and the rest. */

@@ -4,6 +4,9 @@ import { useSyncExternalStore } from 'react';
 
 const RETRY_SECONDS = [2, 5, 10, 20, 30];
 
+/** How long to wait after so many failures in a row. */
+export const retryDelay = (failures: number) => RETRY_SECONDS[Math.min(failures, RETRY_SECONDS.length) - 1] * 1000;
+
 let offline = false;
 let attempts = 0;
 let timer: number | undefined;
@@ -27,7 +30,7 @@ async function probe() {
     }
   } catch { /* still away */ }
   set(true);
-  if (timer === undefined) timer = window.setTimeout(probe, RETRY_SECONDS[Math.min(attempts++, RETRY_SECONDS.length - 1)] * 1000);
+  if (timer === undefined) timer = window.setTimeout(probe, retryDelay(++attempts));
 }
 
 export const isGatewayError = (status: number) => status >= 502 && status <= 504;

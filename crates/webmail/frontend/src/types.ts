@@ -195,6 +195,12 @@ export function sortFolders(folders: Folder[]): Folder[] {
   return [...folders].sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name));
 }
 
+/** The folders every account has (STANDARD_FOLDERS in rmail_common's maildir.rs), as they are known before the server has listed them all. */
+export const standardFolders: Folder[] = sortFolders([
+  { name: 'INBOX', special_use: null, messages: 0, unread: 0 },
+  ...Object.keys(specialOrder).map((use) => ({ name: use.slice(1), special_use: use, messages: 0, unread: 0 })),
+]);
+
 /** Deleting here is for good (the server goes by the name, also in folders shared by others). */
 export const isTrash = (f: Folder | undefined) => Boolean(f) && sharedFolderName(f!).toLowerCase() === 'trash';
 

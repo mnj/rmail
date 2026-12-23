@@ -25,6 +25,13 @@
 .folders h2 { margin: var(--s4) 10px 4px; color: var(--text-3); font-size: var(--type-small); }
 .new-folder { display: flex; align-items: center; gap: 10px; width: 100%; min-height: var(--control); margin-top: var(--s1); padding: 0 10px; border: 0; border-radius: var(--radius); background: none; color: var(--text-3); }
 .new-folder:hover { background: var(--hover); color: var(--text); }
+/* In place of the folders not known yet: as high while they load as when that failed. */
+.folders-wait { display: grid; grid-auto-rows: var(--control); align-items: center; min-height: calc(3 * var(--control)); margin-top: 1px; padding: 0 10px; animation: appear .2s .15s both; }
+.folders-wait > i { height: 9px; margin-left: 26px; border-radius: var(--radius-small); background: var(--hover); }
+.folders-wait > i:nth-of-type(1) { width: 55%; }
+.folders-wait > i:nth-of-type(2) { width: 75%; }
+.folders-wait > i:nth-of-type(3) { width: 40%; }
+.folders-wait:has([role="alert"]) { grid-auto-rows: auto; align-content: start; justify-items: start; gap: 4px; padding-top: var(--s2); color: var(--text-2); font-size: var(--type-label); }
 
 /* ---- List ---------------------------------------------------------------- */
 .mailbox { display: flex; flex-direction: column; min-width: 0; min-height: 0; border-right: 1px solid var(--line); background: var(--surface); }
