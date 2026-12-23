@@ -6,7 +6,7 @@ import { Security, Technology, protect, technologies } from './crypto/compose';
 import { REWRITE_STYLES, RewriteStyle, assist, attachTextareaGhost, ghostTextPlugin, insertIntoTextarea } from './assist';
 import { EditorHandle, EditorPlugin, RichEditor, escapeHtml, textToHtml } from './editor';
 import {
-  Api, Attachment, ComposePrefs, Contact, Identity, MessageDetail, SendResult, formatAddress, formatFullDate, formatSize, splitAddress,
+  Api, Attachment, ComposePrefs, Contact, Identity, MessageDetail, SendResult, addressList, addressParts, formatAddress, formatFullDate, formatSize, otherRecipients, splitAddress,
 } from './types';
 
 /** Until the server's own limit is known. */
@@ -39,10 +39,6 @@ export type ComposeSeed = {
   draft_uidvalidity?: number;
 };
 
-function addressList(value: string): string[] {
-  return value.split(/[,;\n]/).map((part) => part.trim()).filter(Boolean);
-}
-
 const prefixed = (subject: string, prefix: 'Re' | 'Fwd') =>
   new RegExp(`^${prefix}:`, 'i').test(subject.trim()) ? subject.trim() : `${prefix}: ${subject.trim()}`;
 
@@ -59,10 +55,7 @@ async function sourceHtml(api: Api, folder: string, uid: number, remote: boolean
 /** Seed for replying to `message`; reply-all adds the other recipients, never yourself. */
 export async function replySeed(api: Api, message: MessageDetail, folder: string, self: string, all: boolean, remote = false): Promise<ComposeSeed> {
   const sender = message.reply_to || message.from;
-  const me = self.toLowerCase();
-  const others = all
-    ? [...addressList(message.to), ...addressList(message.cc)].filter((a) => splitAddress(a).address.toLowerCase() !== me && splitAddress(a).address.toLowerCase() !== splitAddress(sender).address.toLowerCase())
-    : [];
+  const others = all ? otherRecipients(message, self) : [];
   const intro = `On ${formatFullDate(message.internal_date)}, ${message.from} wrote:`;
   const original = message.html_body ? await sourceHtml(api, folder, message.uid, remote) : null;
   return {
@@ -147,7 +140,7 @@ function AddressInput({ api, label, value, onChange, autoFocus, lang }: { api: A
   const [suggestions, setSuggestions] = useState<Contact[]>([]);
   const [active, setActive] = useState(0);
   const timer = useRef<number | undefined>(undefined);
-  const query = (text: string) => text.split(/[,;]/).pop()!.trim();
+  const query = (text: string) => addressParts(text).pop()!.trim();
 
   function changed(text: string) {
     onChange(text);
@@ -166,9 +159,7 @@ function AddressInput({ api, label, value, onChange, autoFocus, lang }: { api: A
   }
 
   function choose(contact: Contact) {
-    const parts = value.split(/[,;]/);
-    parts.pop();
-    const kept = parts.map((p) => p.trim()).filter(Boolean);
+    const kept = addressParts(value).slice(0, -1).map((p) => p.trim()).filter(Boolean);
     onChange([...kept, formatAddress(contact.name, contact.email)].join(', ') + ', ');
     setSuggestions([]);
   }

@@ -127,10 +127,10 @@ fn split(value: &str) -> Option<(String, String)> {
     let value = value.trim();
     let (name, address) = match (value.rfind('<'), value.rfind('>')) {
         (Some(start), Some(end)) if start < end => (
-            value[..start].trim().trim_matches('"').trim(),
+            crate::compose::plain_name(&value[..start]),
             value[start + 1..end].trim(),
         ),
-        _ => ("", value),
+        _ => (String::new(), value),
     };
     (address.contains('@') && !address.chars().any(char::is_whitespace))
         .then(|| (name.chars().take(200).collect(), address.to_string()))
@@ -384,6 +384,7 @@ mod tests {
             l,
             &[
                 "\"Søren H.\" <soren@example.test>".into(),
+                "\"Doe, \\\"Jo\\\"\" <jo@other.test>".into(),
                 "Sofie <sofie@other.test>".into(),
                 "not an address".into(),
             ],
@@ -401,6 +402,8 @@ mod tests {
 
         let jonas = suggestions(root, d, l, "jonas", 10).unwrap();
         assert_eq!(jonas[0].name, "Jonas Berg");
+        let jo = suggestions(root, d, l, "doe", 10).unwrap();
+        assert_eq!(jo[0].name, "Doe, \"Jo\"");
         assert!(suggestions(root, d, l, "zzz", 10).unwrap().is_empty());
         assert_eq!(suggestions(root, d, l, "", 2).unwrap().len(), 2);
     }

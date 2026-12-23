@@ -387,19 +387,33 @@ fn encode_words(text: &str) -> String {
         .join(" ")
 }
 
+/// The name before an address, without the quotes around it and the escapes
+/// in it.
+pub(crate) fn plain_name(written: &str) -> String {
+    let written = written.trim();
+    if written.starts_with('"') {
+        let (name, end) = crate::mime_section::quoted_string(written.as_bytes(), 0);
+        if end == written.len() {
+            return String::from_utf8_lossy(&name).trim().to_string();
+        }
+    }
+    written.to_string()
+}
+
 /// `Name <addr>` with the name encoded when it is not ASCII.
 fn encode_address(value: &str) -> String {
     let value = value.trim();
     match (value.rfind('<'), value.rfind('>')) {
         (Some(start), Some(end)) if start < end => {
-            let name = value[..start].trim().trim_matches('"').trim();
+            let name = plain_name(&value[..start]);
             let address = value[start + 1..end].trim();
             if name.is_empty() {
                 format!("<{address}>")
             } else if name.is_ascii() {
-                format!("\"{}\" <{address}>", name.replace(['"', '\\'], ""))
+                let name = name.replace('\\', "\\\\").replace('"', "\\\"");
+                format!("\"{name}\" <{address}>")
             } else {
-                format!("{} <{address}>", encode_words(name))
+                format!("{} <{address}>", encode_words(&name))
             }
         }
         _ => value.to_string(),
@@ -637,6 +651,29 @@ mod tests {
             !raw.contains("\r\nBcc: injected"),
             "header injection is neutralised"
         );
+    }
+
+    #[test]
+    fn names_with_commas_and_quotes_are_written_as_they_are() {
+        for (written, name) in [
+            (r#""Doe, Jo""#, "Doe, Jo"),
+            (r#""Jo \"JD\" Doe""#, r#"Jo "JD" Doe"#),
+            (r#"Jo "JD" Doe"#, r#"Jo "JD" Doe"#),
+            (r#""Døe, \"Jo\"""#, r#"Døe, "Jo""#),
+            (r#""back\\slå""#, r"back\slå"),
+            (r#""Jo"#, "Jo"),
+            (r#""Jo" Doe"#, r#""Jo" Doe"#),
+            (r#""""#, ""),
+        ] {
+            assert_eq!(plain_name(written), name, "{written}");
+            let once = encode_address(&format!("{written} <jo@x.test>"));
+            let (shown, address) = once.rsplit_once(" <").unwrap_or(("", &once[1..]));
+            assert_eq!(address, "jo@x.test>");
+            let shown = crate::mime::decode_rfc2047_words(shown);
+            assert_eq!(plain_name(&shown), name, "{once}");
+            // As often as a draft is saved.
+            assert_eq!(encode_address(&format!("{shown} <jo@x.test>")), once);
+        }
     }
 
     #[test]
