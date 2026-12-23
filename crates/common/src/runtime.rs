@@ -184,31 +184,38 @@ pub fn webmail_submission_key(mail_root: &Path) -> Result<String> {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating {}", parent.display()))?;
     }
-    match OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&path)
-    {
-        Ok(mut file) => {
-            let key: String = (0..32)
-                .map(|_| format!("{:02x}", rand::random::<u8>()))
-                .collect();
-            file.write_all(key.as_bytes())?;
-            file.sync_all()?;
-            Ok(key)
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            let key = std::fs::read_to_string(&path)
-                .with_context(|| format!("reading {}", path.display()))?;
-            let key = key.trim().to_string();
-            if key.len() < 32 {
-                anyhow::bail!("{} is too short", path.display());
+    if !path.exists() {
+        // Written under another name first: whoever finds the key finds all
+        // of it, and of several at once one makes it.
+        let new = path.with_extension(format!("{:016x}", rand::random::<u64>()));
+        let key: String = (0..32)
+            .map(|_| format!("{:02x}", rand::random::<u8>()))
+            .collect();
+        let made = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&new)
+            .and_then(|mut file| {
+                file.write_all(key.as_bytes())?;
+                file.sync_all()?;
+                std::fs::hard_link(&new, &path)
+            });
+        let _ = std::fs::remove_file(&new);
+        match made {
+            Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => {
+                return Err(error).with_context(|| format!("creating {}", path.display()));
             }
-            Ok(key)
+            _ => {}
         }
-        Err(error) => Err(error).with_context(|| format!("creating {}", path.display())),
     }
+    let key =
+        std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+    let key = key.trim().to_string();
+    if key.len() < 32 {
+        anyhow::bail!("{} is too short", path.display());
+    }
+    Ok(key)
 }
 
 /// Byte-wise comparison whose time does not depend on where inputs differ.
@@ -223,6 +230,31 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 mod tests {
     use super::{GracefulShutdown, structured_log_value};
     use std::time::Duration;
+
+    #[test]
+    fn everyone_gets_the_same_submission_key_from_the_start() {
+        for _ in 0..20 {
+            let root = tempfile::tempdir().unwrap();
+            let start = std::sync::Barrier::new(8);
+            let keys: std::collections::HashSet<String> = std::thread::scope(|scope| {
+                let threads: Vec<_> = (0..8)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            start.wait();
+                            super::webmail_submission_key(root.path()).unwrap()
+                        })
+                    })
+                    .collect();
+                threads
+                    .into_iter()
+                    .map(|thread| thread.join().unwrap())
+                    .collect()
+            });
+            assert_eq!(keys.len(), 1);
+            let files = std::fs::read_dir(root.path().join("run")).unwrap();
+            assert_eq!(files.count(), 1);
+        }
+    }
 
     #[tokio::test]
     async fn shutdown_signal_and_session_drain_are_coordinated() {
