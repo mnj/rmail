@@ -5,17 +5,18 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 
 use crate::backup_state;
-use crate::config::ScannerFailureAction;
+use crate::config::{AcmeChallenge, ScannerFailureAction};
 use crate::dnscheck::{Lookup, Status};
 use crate::heartbeat::State;
 use crate::proxy::Network;
 
+use super::chain::Chain;
 use super::domains::{covers, or_unread};
 use super::local::{
-    CertificateFile, Disk, FAILED_DAYS, FEEDBACK_DAYS, INBOUND_DAYS, Local, UNUSED_DAYS,
+    Access, CertificateFile, Disk, FAILED_DAYS, FEEDBACK_DAYS, INBOUND_DAYS, Local, UNUSED_DAYS,
 };
 use super::outbound::Finding;
-use super::probe::{Answer, Listener, Probes, listeners};
+use super::probe::{Answer, Listener, Probes, Speaks, listeners};
 use super::{Check, Fix, Outcome, SKIPPED, ago, days, listed, plural};
 
 const DAY: i64 = 86_400;
@@ -25,9 +26,17 @@ const GIB: u64 = 1024 * MIB;
 const BACKUP_DAYS: i64 = 3;
 /// A message that waits longer than this is not just greylisted.
 const QUEUE_HOURS: i64 = 24;
+/// More messages than this at once are a backlog, or somebody sending spam.
+const QUEUE_MANY: usize = 25;
+/// The services that use the certificate.
+const WITH_TLS: &[&str] = &["smtpd", "imapd", "web", "webmail"];
+/// The check that says when the server's own data could not be read, which
+/// the checks that need it only mention.
+pub(super) const DATA_READABLE: &str = "data_readable";
 
 pub(super) fn checks(local: &Local, probes: Option<&Probes>) -> Vec<Check> {
     let mut checks = vec![
+        data_readable(local),
         services(local, probes),
         receiving(local, probes),
         inbound(local),
@@ -93,6 +102,87 @@ fn restart(services: &[&str]) -> String {
         .map(|service| format!(" --unit {service}"))
         .collect::<String>();
     format!("sudo rmail_ctl service restart{units}")
+}
+
+/// `steps` as one line that ends at the first that fails, for when the next
+/// would then shut out the services.
+fn in_order(steps: &[String]) -> String {
+    steps.join(" && ")
+}
+
+fn set(key: &str, value: &str) -> String {
+    format!("sudo rmail_ctl settings set {key} {}", quoted(value))
+}
+
+/// Everything that is read from the server itself and could not be. What
+/// depends on it says that it was not checked, which alone would look as if
+/// nothing were wrong.
+fn data_readable(local: &Local) -> Check {
+    let title = "The server's own data";
+    let whole = [
+        ("the settings", local.settings.as_ref().err()),
+        ("the domains and signing keys", local.domains.as_ref().err()),
+        ("the accounts and aliases", local.accounts.as_ref().err()),
+        ("the routes", local.smarthost.as_ref().err()),
+        ("the refusals of relays", local.refusals.as_ref().err()),
+        ("the state of the services", local.services.as_ref().err()),
+        ("two-factor sign-in", local.admin_two_factor.as_ref().err()),
+        ("the last renewal", local.renewal.as_ref().err()),
+        ("the record of backups", local.backups.as_ref().err()),
+        ("the DMARC reports", local.dmarc_reports.as_ref().err()),
+        ("the complaints", local.unrecorded_feedback.as_ref().err()),
+        ("the dismissed advice", local.dismissed.as_ref().err()),
+        ("the record of connections", local.inbound.as_ref().err()),
+        ("the queue", local.queue.as_ref().err()),
+        ("the mail folders", local.files.as_ref().err()),
+    ];
+    let disks = local
+        .disks
+        .iter()
+        .map(|disk| ("the free space", disk.as_ref().err()));
+    let mailboxes = local
+        .accounts
+        .iter()
+        .flat_map(|accounts| &accounts.unreadable)
+        .map(|(account, error)| (format!("the mailbox of {account}"), error));
+    let failed = whole
+        .into_iter()
+        .chain(disks)
+        .filter_map(|(what, error)| Some((what.to_string(), error?)))
+        .chain(mailboxes)
+        .collect::<Vec<_>>();
+    if failed.is_empty() {
+        return Check::new(
+            DATA_READABLE,
+            title,
+            Outcome::Ok,
+            "The database, the mail folders and the queue can be read.",
+        );
+    }
+    // One cause often has several effects; the same words are said once.
+    let mut reasons = failed
+        .iter()
+        .map(|(_, error)| error.as_str())
+        .collect::<Vec<_>>();
+    reasons.sort_unstable();
+    reasons.dedup();
+    let what = failed
+        .iter()
+        .map(|(what, _)| what.as_str())
+        .collect::<Vec<_>>();
+    Check::new(
+        DATA_READABLE,
+        title,
+        Outcome::Problem,
+        format!(
+            "Could not be read: {} ({}). The services need it as well, and what depends on it was not checked.",
+            listed(&what),
+            listed(&reasons)
+        ),
+    )
+    .fix(Fix::new(
+        "If rMail was updated just now, start its services and check again: they add what a new version needs. If not, the database or the disk is damaged. Copy the database and the mail folders somewhere safe before trying anything, then restore the newest backup; the deployment guide says how.",
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -168,6 +258,9 @@ fn services(local: &Local, probes: Option<&Probes>) -> Check {
     let names =
         |names: &[&str]| listed(&names.iter().map(|name| described(name)).collect::<Vec<_>>());
     let stopped = find(&|service| is_down(service, &unreachable));
+    // One without ports cannot be seen to be down, only not to report.
+    let silent =
+        find(&|service| service.state == State::Unknown && !is_down(service, &unreachable));
     if !stopped.is_empty() {
         let seen = services
             .iter()
@@ -180,11 +273,18 @@ fn services(local: &Local, probes: Option<&Probes>) -> Check {
             id,
             title,
             Outcome::Problem,
-            format!("Not running: {}.{seen}", names(&stopped)),
+            if silent.is_empty() {
+                format!("Not running: {}.{seen}", names(&stopped))
+            } else {
+                format!(
+                    "Not running: {}.{seen} Never heard from: {}.",
+                    names(&stopped),
+                    names(&silent)
+                )
+            },
         )
-        .fix(start(&stopped));
+        .fix(start(&[stopped, silent].concat()));
     }
-    let silent = find(&|service| service.state == State::Unknown);
     if !silent.is_empty() {
         return Check::new(
             id,
@@ -273,6 +373,18 @@ fn answering(local: &Local, probes: Option<&Probes>, port: &Port) -> Check {
             format!("{} is not running; see \"Services\".", listed(&services)),
         );
     }
+    let no_certificate = !matches!(local.certificate.file, CertificateFile::Installed(_));
+    if no_certificate
+        && mine.iter().all(|(listener, answer)| {
+            matches!(answer, Answer::Fine(_) | Answer::Unencrypted)
+                || (listener.speaks == Speaks::Tls && matches!(answer, Answer::Refused(_)))
+        })
+    {
+        return check(
+            Outcome::NotChecked,
+            "Ports that are encrypted from the start open once there is a certificate; see \"Certificate\".".to_string(),
+        );
+    }
     let failed = failed.into_iter().map(|(_, text)| text).collect::<Vec<_>>();
     check(
         Outcome::Problem,
@@ -299,6 +411,159 @@ fn from_outside(listeners: &[Listener]) -> bool {
         .any(|listener| !is_local_only(listener.address))
 }
 
+/// The setting that says where listeners of `kind` listen.
+fn listener_setting(kind: &str) -> &'static str {
+    match kind {
+        "smtp" => "global.listeners.smtp",
+        "submission" => "global.listeners.submission",
+        "smtps" => "global.listeners.smtps",
+        "imap" => "global.listeners.imap",
+        "imaps" => "global.listeners.imaps",
+        "webmail" => "global.listeners.webmail",
+        "http" => "global.listeners.http",
+        other => unreachable!("no advice is given about {other}"),
+    }
+}
+
+/// Have listeners of `kind` listen on `port` of every address in the families
+/// of `examples`, or of both when there are none, and still wherever else they
+/// do now. Then `text` says what is done.
+fn listen(
+    local: &Local,
+    kind: &'static str,
+    service: &'static str,
+    port: u16,
+    examples: &[IpAddr],
+    text: String,
+) -> Fix {
+    let key = listener_setting(kind);
+    if let Some(taken) = local
+        .others_listening
+        .iter()
+        .find(|address| address.port() == port)
+    {
+        // The service would not start at all.
+        return Fix::new(format!(
+            "Something else on this machine already takes connections on {taken}. Find out what it is, and stop it or have it pass them on to {service}. Only then let {service} listen there."
+        ))
+        .setting(key)
+        .command(format!("sudo ss -ltnp 'sport = :{port}'"));
+    }
+    let wants = |v4: bool| examples.is_empty() || examples.iter().any(|ip| ip.is_ipv4() == v4);
+    // `[::]` is every IPv6 address, and with this setting off every IPv4 one
+    // as well; then a second listener for those could not start.
+    let one_for_both = local.ipv6 && !local.config.global.tcp_listener.ipv6_only;
+    let mut addresses = Vec::new();
+    if one_for_both {
+        addresses.push(format!("[::]:{port}"));
+    } else {
+        if wants(true) {
+            addresses.push(format!("0.0.0.0:{port}"));
+        }
+        if wants(false) && local.ipv6 {
+            addresses.push(format!("[::]:{port}"));
+        }
+    }
+    for listener in configured(local, &[kind]) {
+        let address = listener.address;
+        let included = address.port() == port && (one_for_both || wants(address.is_ipv4()));
+        if !included {
+            addresses.push(address.to_string());
+        }
+    }
+    let value = format!(
+        "[{}]",
+        addresses
+            .iter()
+            .map(|address| format!("\"{address}\""))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    Fix::new(text)
+        .setting(key)
+        .command(set(key, &value))
+        .command(restart(&[service]))
+}
+
+/// The public addresses DNS gives for this server's name, one per family,
+/// that none of its listeners of `kind` takes connections on. Who tries that
+/// address first has to wait, or gets no further.
+fn unserved(local: &Local, probes: Option<&Probes>, kind: &str) -> Vec<IpAddr> {
+    let open = configured(local, &[kind])
+        .into_iter()
+        .map(|listener| listener.address.ip())
+        .filter(|ip| !ip.is_loopback())
+        .collect::<Vec<_>>();
+    let Some(Lookup::Found(announced)) = probes.map(|probes| &probes.host.addresses) else {
+        return Vec::new();
+    };
+    if open.is_empty() {
+        return Vec::new();
+    }
+    let both = !local.config.global.tcp_listener.ipv6_only;
+    [true, false]
+        .into_iter()
+        .filter(|v4| {
+            !open.iter().any(|ip| {
+                ip.is_ipv4() == *v4 || (*v4 && both && ip.is_ipv6() && ip.is_unspecified())
+            })
+        })
+        .filter_map(|v4| {
+            announced
+                .iter()
+                .find(|ip| ip.is_ipv4() == v4 && crate::deliverability::is_public(**ip))
+                .copied()
+        })
+        .collect()
+}
+
+/// A warning when one of `kinds` leaves out an address that DNS announces.
+fn one_family_only(
+    local: &Local,
+    probes: Option<&Probes>,
+    port: &Port,
+    kinds: &[&'static str],
+) -> Option<Check> {
+    let (kind, missing) = kinds
+        .iter()
+        .map(|kind| (*kind, unserved(local, probes, kind)))
+        .find(|(_, missing)| !missing.is_empty())?;
+    let first = configured(local, &[kind])
+        .into_iter()
+        .find(|listener| !is_local_only(listener.address))?;
+    let number = first.address.port();
+    let ip = missing.first()?;
+    let family = if ip.is_ipv4() { "IPv4" } else { "IPv6" };
+    let host = local.config.global.server_hostname();
+    let check = Check::new(
+        port.id,
+        port.title,
+        Outcome::Warning,
+        format!(
+            "DNS gives {host} the {family} address {ip}, but nothing listens on port {number} over {family}. Whoever uses that address {}.",
+            if ip.is_ipv4() {
+                "does not get through, and that is most of the internet"
+            } else {
+                "has to wait and try the other, or does not get through"
+            }
+        ),
+    );
+    Some(check.fix(if ip.is_ipv6() && !local.ipv6 {
+        Fix::new(format!(
+            "This machine does not use IPv6. Remove the AAAA record of {host} at your DNS provider, or turn IPv6 on."
+        ))
+    } else {
+        listen(
+            local,
+            kind,
+            first.service,
+            number,
+            &missing,
+            format!("Listen on every {family} address as well, then restart {}.", first.service),
+        )
+    }))
+}
+
 fn receiving(local: &Local, probes: Option<&Probes>) -> Check {
     let port = Port {
         id: "listener_smtp",
@@ -311,22 +576,42 @@ fn receiving(local: &Local, probes: Option<&Probes>) -> Check {
         return answers;
     }
     let listeners = configured(local, port.kinds);
-    let detail = if !from_outside(&listeners) {
+    // A proxy in front takes the connections and says whose they are, or a
+    // router passes port 25 on to another one here.
+    let proxied = !local
+        .config
+        .security
+        .proxy_protocol_trusted_networks
+        .is_empty();
+    let passed_on = proxied || matches!(local.inbound, Ok(Some(_)));
+    let detail = if !from_outside(&listeners) && !proxied {
         "Port 25 is only open to this machine itself, so no other server can deliver mail here."
-    } else if !listeners
-        .iter()
-        .any(|listener| listener.address.port() == 25)
+    } else if !passed_on
+        && !listeners
+            .iter()
+            .any(|listener| listener.address.port() == 25)
     {
         "Mail is not taken on port 25. Other servers only ever try that port, so unless something passes it on, no mail arrives."
     } else {
-        return answers;
+        return one_family_only(local, probes, &port, &["smtp"]).unwrap_or(answers);
     };
-    Check::new(port.id, port.title, Outcome::Warning, detail).fix(
-        Fix::new("Listen on port 25 of every address, then restart smtpd.")
-            .setting("global.listeners.smtp")
-            .command("sudo rmail_ctl settings set global.listeners.smtp '[\"[::]:25\"]'")
-            .command(restart(&["smtpd"])),
-    )
+    Check::new(port.id, port.title, Outcome::Warning, detail).fix(listen(
+        local,
+        "smtp",
+        "smtpd",
+        25,
+        &[],
+        "Listen on port 25 of every address, then restart smtpd.".to_string(),
+    ))
+}
+
+/// What to add when a port that is encrypted from the start is opened.
+fn once_there_is_a_certificate(local: &Local) -> &'static str {
+    if matches!(local.certificate.file, CertificateFile::Installed(_)) {
+        ""
+    } else {
+        " The port opens once there is a certificate."
+    }
 }
 
 /// The server cannot see itself from outside; what it can see is who came in.
@@ -374,7 +659,11 @@ fn submission(local: &Local, probes: Option<&Probes>) -> Check {
         kinds: &["submission", "smtps"],
     };
     if from_outside(&configured(local, port.kinds)) {
-        return answering(local, probes, &port);
+        let answers = answering(local, probes, &port);
+        if answers.result == Outcome::Problem {
+            return answers;
+        }
+        return one_family_only(local, probes, &port, &["smtps", "submission"]).unwrap_or(answers);
     }
     Check::new(
         port.id,
@@ -382,12 +671,17 @@ fn submission(local: &Local, probes: Option<&Probes>) -> Check {
         Outcome::Advice,
         "Mail apps on phones and computers cannot send through this server, only webmail can.",
     )
-    .fix(
-        Fix::new("Listen on port 465, which is encrypted from the start, then restart smtpd.")
-            .setting("global.listeners.smtps")
-            .command("sudo rmail_ctl settings set global.listeners.smtps '[\"[::]:465\"]'")
-            .command(restart(&["smtpd"])),
-    )
+    .fix(listen(
+        local,
+        "smtps",
+        "smtpd",
+        465,
+        &[],
+        format!(
+            "Listen on port 465, which is encrypted from the start, then restart smtpd.{}",
+            once_there_is_a_certificate(local)
+        ),
+    ))
 }
 
 fn reading(local: &Local, probes: Option<&Probes>) -> Check {
@@ -398,20 +692,36 @@ fn reading(local: &Local, probes: Option<&Probes>) -> Check {
         kinds: &["imap", "imaps"],
     };
     let answers = answering(local, probes, &port);
-    if answers.result == Outcome::Problem || from_outside(&configured(local, &["imaps"])) {
+    if answers.result == Outcome::Problem {
         return answers;
     }
-    let detail = if from_outside(&configured(local, &["imap"])) {
-        "Mail apps can only use port 143, where encryption starts after connecting. Port 993 is encrypted from the start, and is what most apps try first."
+    if from_outside(&configured(local, &["imaps"])) {
+        return one_family_only(local, probes, &port, &["imaps"]).unwrap_or(answers);
+    }
+    let (what, detail) = if from_outside(&configured(local, &["imap"])) {
+        (
+            "starttls",
+            "Mail apps can only use port 143, where encryption starts after connecting. Port 993 is encrypted from the start, and is what most apps try first.",
+        )
     } else {
-        "Mail apps on phones and computers cannot read mail here, only webmail can."
+        (
+            "none",
+            "Mail apps on phones and computers cannot read mail here, only webmail can.",
+        )
     };
-    Check::new(port.id, port.title, Outcome::Advice, detail).fix(
-        Fix::new("Listen on port 993, then restart imapd.")
-            .setting("global.listeners.imaps")
-            .command("sudo rmail_ctl settings set global.listeners.imaps '[\"[::]:993\"]'")
-            .command(restart(&["imapd"])),
-    )
+    Check::new(port.id, port.title, Outcome::Advice, detail)
+        .what(what)
+        .fix(listen(
+            local,
+            "imaps",
+            "imapd",
+            993,
+            &[],
+            format!(
+                "Listen on port 993, then restart imapd.{}",
+                once_there_is_a_certificate(local)
+            ),
+        ))
 }
 
 fn other_listeners(local: &Local, probes: Option<&Probes>) -> Vec<Check> {
@@ -431,7 +741,15 @@ fn other_listeners(local: &Local, probes: Option<&Probes>) -> Vec<Check> {
     ]
     .iter()
     .filter(|port| !configured(local, port.kinds).is_empty())
-    .map(|port| answering(local, probes, port))
+    .map(|port| {
+        let answers = answering(local, probes, port);
+        if port.id == "listener_web" && answers.result != Outcome::Problem {
+            // The console is for whom the administrator chose.
+            one_family_only(local, probes, port, &["webmail", "http"]).unwrap_or(answers)
+        } else {
+            answers
+        }
+    })
     .collect()
 }
 
@@ -584,14 +902,110 @@ fn date(at: i64) -> String {
     )
 }
 
-fn new_certificate() -> Fix {
-    Fix::new("Turn on automatic certificates: Let's Encrypt issues them free of charge, and rMail renews them by itself.")
-        .page("certificates")
-        .command("sudo rmail_ctl settings set acme.enabled true")
-        .command("sudo rmail_ctl acme issue")
+/// The names that `file` is for besides `host`, which one that replaces it
+/// has to be for as well, or what uses them stops working.
+fn other_names(file: &CertificateFile, host: &str) -> Vec<String> {
+    let CertificateFile::Installed(info) = file else {
+        return Vec::new();
+    };
+    if info.self_signed {
+        return Vec::new();
+    }
+    let mut names = info
+        .names
+        .iter()
+        .filter_map(|name| match name.strip_prefix("*.") {
+            Some(base) => Some(format!(
+                "*.{}",
+                crate::domain::canonicalize_domain(base).ok()?
+            )),
+            None => crate::domain::canonicalize_domain(name).ok(),
+        })
+        .filter(|name| name.contains('.') && name != host)
+        // The most that Let's Encrypt puts on one.
+        .take(99)
+        .collect::<Vec<_>>();
+    names.dedup();
+    names
 }
 
-fn certificate(local: &Local) -> Check {
+/// Before a certificate is requested, have it include the names of the present
+/// one, unless the administrator has said which ones it is for.
+fn keep_names(local: &Local, mut fix: Fix) -> Fix {
+    let acme = &local.config.acme;
+    let host = local.config.global.server_hostname();
+    let checked_over_http = acme.challenge == AcmeChallenge::Http01;
+    if acme.domains.is_empty() {
+        let others = other_names(&local.certificate.file, &host);
+        let (wild, others): (Vec<_>, Vec<_>) = others
+            .into_iter()
+            .partition(|name| name.starts_with("*.") && checked_over_http);
+        if !wild.is_empty() {
+            fix = fix.also(&format!(
+                " The present one is also for {}, which takes the check over DNS; without it, add the names you use one by one.",
+                listed(&wild)
+            ));
+        }
+        if !others.is_empty() {
+            let mut names = vec![host];
+            names.extend(others);
+            fix = fix
+                .also(" The names are those of the present one; leave out any that no longer lead to this server.")
+                .command(set("acme.domains", &serde_json::json!(names).to_string()));
+        }
+    }
+    fix
+}
+
+/// How to get a certificate from Let's Encrypt. The one that is there stays
+/// in use until the new one has arrived.
+fn new_certificate(local: &Local) -> Fix {
+    let acme = &local.config.acme;
+    let host = local.config.global.server_hostname();
+    let text = "Let's Encrypt issues certificates free of charge, and rMail renews them by itself.";
+    if !host.contains('.') || host.parse::<IpAddr>().is_ok() {
+        return Fix::new(format!(
+            "{text} First give the server its full name; see \"The server's name\"."
+        ))
+        .page("certificates");
+    }
+    let mut fix = Fix::new(format!(
+        "{text} If another program, such as certbot, looks after the certificate, see there first why it did not. Otherwise turn on automatic certificates; the request marked as a test installs nothing."
+    ))
+    .page("certificates");
+    let checked_over_http = acme.challenge == AcmeChallenge::Http01;
+    let on_80 = configured(local, &["http"])
+        .iter()
+        .any(|listener| listener.address.port() == 80 && !is_local_only(listener.address));
+    if checked_over_http && !on_80 {
+        // The authority connects to port 80 to see whose name it is.
+        let open = listen(local, "http", "web", 80, &[], String::new());
+        if open.commands.len() == 1 {
+            return Fix::new(format!(
+                "{text} It connects to port 80 to see that the name is yours, and there another program, probably a web server, answers. Have that pass on /.well-known/acme-challenge/ to the console, or choose the check over DNS on the certificates page. Then request one there."
+            ))
+            .page("certificates")
+            .command(open.commands[0].clone());
+        }
+        fix.commands.extend(open.commands);
+    }
+    fix = keep_names(local, fix);
+    if !acme.enabled {
+        fix = fix.command(set("acme.enabled", "true"));
+    }
+    let fix = fix
+        .command("sudo rmail_ctl acme issue --test")
+        .command("sudo rmail_ctl acme issue");
+    if local.config.global.tls_cert.is_none() {
+        // Later ones are picked up by themselves. The first is in a new
+        // place, and ports that need one are not open yet.
+        fix.command(restart(WITH_TLS))
+    } else {
+        fix
+    }
+}
+
+pub(super) fn certificate(local: &Local) -> Check {
     let (id, title) = ("certificate", "Certificate");
     let check = |outcome, detail: String| Check::new(id, title, outcome, detail);
     let info = match &local.certificate.file {
@@ -611,7 +1025,7 @@ fn certificate(local: &Local) -> Check {
                 Outcome::Problem,
                 "There is no certificate, which proves to mail apps that they talk to your server and makes encryption possible. Mail apps cannot sign in without one.".to_string(),
             )
-            .fix(new_certificate());
+            .fix(new_certificate(local));
         }
     };
     let now = local.now;
@@ -624,7 +1038,7 @@ fn certificate(local: &Local) -> Check {
                 date(info.not_after)
             ),
         )
-        .fix(new_certificate());
+        .fix(new_certificate(local));
     }
     if info.not_before > now + 3600 {
         return check(
@@ -641,7 +1055,34 @@ fn certificate(local: &Local) -> Check {
             Outcome::Warning,
             "The certificate was made by this server itself, so nobody can tell it from a forged one. Mail apps show a warning, and some refuse to connect.".to_string(),
         )
-        .fix(new_certificate());
+        .fix(new_certificate(local));
+    }
+    let incomplete = |detail: String| {
+        check(Outcome::Problem, detail).fix(if local.config.acme.enabled {
+            keep_names(
+                local,
+                Fix::new("Request it again; what is installed then has everything in it.")
+                    .page("certificates"),
+            )
+            .command("sudo rmail_ctl acme issue")
+        } else {
+            Fix::new("Install the file that has the certificates of the authority in it as well. Certbot calls it fullchain.pem, and cert.pem the one without; others offer it as \"full chain\" or \"bundle\".")
+                .setting("global.tls_cert")
+        })
+    };
+    match &local.certificate.chain {
+        Chain::Complete => {}
+        Chain::Expired { name, not_after } => {
+            return incomplete(format!(
+                "The certificate itself is valid, but the one between it and the authority that comes with it ({name}) expired on {}. Mail apps and other servers refuse to connect or show a warning.",
+                date(*not_after)
+            ));
+        }
+        Chain::Missing { issuer } => {
+            return incomplete(format!(
+                "The file only has the server's own certificate and not the one that signed it ({issuer}). Some browsers make up for that; most mail apps and other servers refuse to connect or show a warning."
+            ));
+        }
     }
     if !info.names.iter().any(|name| covers(name, &host)) {
         return check(
@@ -669,11 +1110,14 @@ fn certificate(local: &Local) -> Check {
             ),
         )
         .fix(if local.config.acme.enabled {
-            Fix::new("See why the renewal does not work, and start it by hand.")
-                .page("certificates")
-                .command("sudo rmail_ctl acme issue")
+            keep_names(
+                local,
+                Fix::new("See why the renewal does not work, and start it by hand.")
+                    .page("certificates"),
+            )
+            .command("sudo rmail_ctl acme issue")
         } else {
-            new_certificate()
+            new_certificate(local)
         });
     }
     check(
@@ -712,10 +1156,7 @@ fn certificate_key(local: &Local) -> Vec<Check> {
             Outcome::Problem,
             format!("Every user and program on this machine can read {path}. Whoever has the key can pretend to be this server."),
         )
-        .fix(
-            Fix::new("Take the access away. If others use this machine, get a new certificate with a new key as well.")
-                .command(format!("sudo chmod o-rwx {}", quoted(&path))),
-        )
+        .fix(close_key(local, &path))
     } else {
         Check::new(
             id,
@@ -724,6 +1165,52 @@ fn certificate_key(local: &Local) -> Vec<Check> {
             "The key belongs to the certificate, and other users of the machine cannot read it.",
         )
     }]
+}
+
+/// Take the key away from everybody but the services. They may be reading it
+/// as "everybody" themselves, so they are given access of their own first; at
+/// no point are they without.
+fn close_key(local: &Local, path: &str) -> Fix {
+    let path = quoted(path);
+    const ALSO: &str = "If others use this machine, get a new certificate with a new key as well.";
+    let text = format!("Take the access away. {ALSO}");
+    match &local.certificate.key_access {
+        Access::Owner => Fix::new(text).command(format!("sudo chmod u+r,o-rwx {path}")),
+        Access::Group => Fix::new(text).command(format!("sudo chmod g+r,o-rwx {path}")),
+        // A group made for sharing keys. Others read it that way, and so can
+        // the services. No other group is safe to put them in.
+        Access::Nothing { group: Some(group) }
+            if group.contains("ssl") || group.contains("cert") =>
+        {
+            Fix::new(format!(
+                "This puts the user of the services in the group {group}, which the file belongs to, and restarts them. Only then does it take the access of everybody else away. {ALSO}"
+            ))
+            // A member of a group that cannot read it is refused, whatever
+            // everybody else may do.
+            .command(in_order(&[
+                format!("sudo chmod g+r {path}"),
+                format!(
+                    "sudo usermod -aG {} {}",
+                    quoted(group),
+                    quoted(&local.user)
+                ),
+                restart(WITH_TLS),
+                format!("sudo chmod o-rwx {path}"),
+            ]))
+        }
+        Access::Nothing { group } => Fix::new(format!(
+            "This gives the file to the group of the services first, and only then takes the access of everybody else away.{} {ALSO}",
+            group
+                .as_ref()
+                .map(|group| format!(" If other programs read it as members of the group {group}, give them a copy of their own."))
+                .unwrap_or_default()
+        ))
+        .command(in_order(&[
+            format!("sudo chmod g+r {path}"),
+            format!("sudo chgrp {} {path}", quoted(&local.group)),
+            format!("sudo chmod o-rwx {path}"),
+        ])),
+    }
 }
 
 /// Whether the services show the certificate that is installed.
@@ -860,9 +1347,12 @@ fn certificate_renewal(local: &Local) -> Option<Check> {
             "Automatic certificates are on, but none has been requested yet.",
         )
         .fix(
-            Fix::new("The console requests it within the hour. To do it now:")
-                .page("certificates")
-                .command("sudo rmail_ctl acme issue"),
+            keep_names(
+                local,
+                Fix::new("The console requests it within the hour. To do it now:")
+                    .page("certificates"),
+            )
+            .command("sudo rmail_ctl acme issue"),
         ),
     })
 }
@@ -876,6 +1366,7 @@ fn plaintext_web(local: &Local) -> Check {
         .filter(|listener| !is_local_only(listener.address))
         .map(|listener| format!("{} on {}", listener.kind, listener.address))
         .collect::<Vec<_>>();
+    let open_webmail = from_outside(&configured(local, &["webmail"]));
     if local.config.global.tls.web_http_only && !open.is_empty() {
         return Check::new(
             id,
@@ -886,12 +1377,16 @@ fn plaintext_web(local: &Local) -> Check {
                 listed(&open)
             ),
         )
-        .fix(
-            Fix::new("Turn encryption on for the web services. If a reverse proxy on this machine does the encryption, let them listen on 127.0.0.1 only.")
+        .fix(if local.config.security.http_trusted_proxies.is_empty() {
+            Fix::new("Turn encryption on for the web services; they are then only reached with https:// in the address. If a reverse proxy does the encryption, leave this and let them listen where only the proxy gets to: on 127.0.0.1 if it is on this machine.")
                 .setting("global.tls.web_http_only")
                 .command("sudo rmail_ctl settings set global.tls.web_http_only false")
-                .command(restart(&["web", "webmail"])),
-        );
+                .command(restart(&["web", "webmail"]))
+        } else {
+            // Turning it on would cut the proxy off.
+            Fix::new("Let them listen where only your reverse proxy gets to: on 127.0.0.1 if it is on this machine, otherwise on an address in the network you share with it, with a firewall that lets nobody else through.")
+                .setting(if open_webmail { "global.listeners.webmail" } else { "global.listeners.admin" })
+        });
     }
     Check::new(
         id,
@@ -956,10 +1451,22 @@ fn host_name(local: &Local, probes: Option<&Probes>) -> Check {
     let (id, title) = ("host_name", "The server's name");
     let host = local.config.global.server_hostname();
     let rename = || {
-        Fix::new("Give the server a full name such as mail.example.com, and add an address record (A, and AAAA for IPv6) for it at your DNS provider.")
-            .setting("global.hostname")
-            .command("sudo rmail_ctl settings set global.hostname mail.example.com")
-            .command(restart(&["smtpd", "outbound"]))
+        let fix = Fix::new("Choose a full name such as mail.example.com, add an address record (A, and AAAA for IPv6) for it at your DNS provider, then tell the server.")
+            .setting("global.hostname");
+        // Under a domain that is really theirs, so that the command can be
+        // used as it is.
+        let domain = local
+            .domains
+            .iter()
+            .flatten()
+            .map(|domain| &domain.name)
+            .find(|name| name.contains('.'));
+        match domain {
+            Some(domain) => fix
+                .command(set("global.hostname", &format!("mail.{domain}")))
+                .command(restart(&["smtpd", "outbound"])),
+            None => fix,
+        }
     };
     if !host.contains('.') || host.parse::<IpAddr>().is_ok() {
         return Check::new(
@@ -1061,7 +1568,9 @@ fn reverse_dns(local: &Local, probes: Option<&Probes>) -> Check {
         )
         .fix(fix())
     } else if let Some(detail) = of(&[Status::Improve]) {
-        Check::new(id, title, Outcome::Advice, detail).fix(fix())
+        Check::new(id, title, Outcome::Advice, detail.clone())
+            .what(detail)
+            .fix(fix())
     } else if let Some(detail) = of(&[Status::Unknown]) {
         Check::new(id, title, Outcome::NotChecked, detail)
     } else if probes.reverse.is_empty() {
@@ -1164,6 +1673,7 @@ fn admin(local: &Local) -> Check {
             if exposed { Outcome::Warning } else { Outcome::Advice },
             "Nobody has created the admin account of the console yet. Doing so takes a code that only this server shows.",
         )
+        .what("no_account")
         .fix(
             Fix::new("Open the console and enter the code this prints.")
                 .command("sudo rmail_ctl setup-code"),
@@ -1231,7 +1741,7 @@ fn passwords(local: &Local) -> Check {
             ),
         )
         .fix(
-            Fix::new("Set the passwords again; that stores them the current way.")
+            Fix::new("Set the passwords again, which stores them the current way. Taking the same one is fine; with another, their mail apps need it too.")
                 .page("accounts")
                 .command(command(first)),
         );
@@ -1278,6 +1788,7 @@ fn app_passwords(local: &Local) -> Check {
             listed(&names)
         ),
     )
+    .names(names)
     .fix(Fix::new(
         "Their owners can remove them in webmail under Settings, those of the console under System.",
     ))
@@ -1311,6 +1822,7 @@ fn catchalls(local: &Local) -> Check {
             listed(&names)
         ),
     )
+    .names(names)
     .fix(Fix::new("Add aliases for the addresses that are used, then remove the catch-all.").page("routing"))
 }
 
@@ -1348,7 +1860,7 @@ fn backup(local: &Local) -> Check {
     };
     let fix = || {
         Fix::new(
-            "Turn on the nightly backup and make the first one now. Its log says why one failed.",
+            "Turn on the nightly backup and make the first one now. The last seven are kept on this machine, so there has to be room for them. The log says why one failed.",
         )
         .command("sudo systemctl enable --now rmail_backup.timer")
         .command("sudo systemctl start rmail_backup.service")
@@ -1364,25 +1876,45 @@ fn backup(local: &Local) -> Check {
         )
         .fix(fix());
     };
-    match judge_backup(local.now, outcome) {
-        Ok(at) => Check::new(
-            id,
-            title,
-            Outcome::Ok,
-            format!(
-                "The last one was made {}, in {}.",
-                ago(local.now, at),
-                outcome.place
-            ),
-        ),
-        Err(reason) => Check::new(
+    let reason = match judge_backup(local.now, outcome) {
+        Ok(at) => {
+            return Check::new(
+                id,
+                title,
+                Outcome::Ok,
+                format!(
+                    "The last one was made {}, in {}.",
+                    ago(local.now, at),
+                    outcome.place
+                ),
+            );
+        }
+        Err(reason) => reason,
+    };
+    if backups.nightly {
+        return Check::new(
             id,
             title,
             Outcome::Warning,
             format!("{reason} Newer mail would be lost with the disk."),
         )
-        .fix(fix()),
+        .fix(
+            Fix::new("Make one now. The log says why one failed.")
+                .command("sudo systemctl start rmail_backup.service")
+                .command("sudo journalctl -u rmail_backup -n 50"),
+        );
     }
+    // One made by hand is no promise of more. Whoever backs up in another way
+    // is told no more than without any, and has dismissed the same.
+    Check::new(
+        id,
+        title,
+        Outcome::Advice,
+        format!(
+            "{reason} The nightly backup is not on, and newer mail would be lost with the disk. If you back up this machine in another way, dismiss this."
+        ),
+    )
+    .fix(fix())
 }
 
 fn judge_backup(now: i64, outcome: &backup_state::Outcome) -> Result<i64, String> {
@@ -1414,6 +1946,7 @@ fn offsite(local: &Local) -> Check {
             Outcome::Advice,
             "Backups stay on this machine. Fire, theft or somebody who breaks in can take them along with the mail.",
         )
+        .what("none")
         .fix(
             Fix::new("Have each backup uploaded to storage somewhere else (S3, Azure or a server with SFTP).")
                 .setting("backup_upload.target"),
@@ -1455,9 +1988,15 @@ fn offsite(local: &Local) -> Check {
     Check::new(
         id,
         title,
-        Outcome::Warning,
+        // Without the timer, copies are only made by hand; see `backup`.
+        if backups.nightly || target.is_err() {
+            Outcome::Warning
+        } else {
+            Outcome::Advice
+        },
         format!("The copies elsewhere are not up to date. {failed}"),
     )
+    .what("old")
     .fix(fix())
 }
 
@@ -1561,12 +2100,21 @@ fn files(local: &Local) -> Check {
                 .collect::<Vec<_>>(),
         )
     };
+    // Where links lead, as neither command follows them.
     let arguments = |paths: &[std::path::PathBuf]| {
         paths
             .iter()
             .take(20)
+            .map(|path| path.canonicalize().unwrap_or_else(|_| path.clone()))
             .map(|path| format!(" {}", quoted(&path.display().to_string())))
             .collect::<String>()
+    };
+    let give = |paths: &[std::path::PathBuf]| {
+        format!(
+            "sudo chown -R -h {}{}",
+            quoted(&local.user),
+            arguments(paths)
+        )
     };
     if !files.exposed.is_empty() {
         return Check::new(
@@ -1579,8 +2127,13 @@ fn files(local: &Local) -> Check {
             ),
         )
         .fix(
-            Fix::new("Take the access away from everyone else.")
-                .command(format!("sudo chmod -R o-rwx{}", arguments(&files.exposed))),
+            // The services may be reading some of it as "everyone else"
+            // themselves, so it becomes theirs first.
+            Fix::new("Make sure that all of it belongs to the user of the services, then take the access away from everyone else.")
+                .command(in_order(&[
+                    give(&files.exposed),
+                    format!("sudo chmod -R o-rwx{}", arguments(&files.exposed)),
+                ])),
         );
     }
     if !files.foreign.is_empty() {
@@ -1596,11 +2149,7 @@ fn files(local: &Local) -> Check {
             ),
         )
         .fix(
-            Fix::new("Give them to the user that owns the mail folder.").command(format!(
-                "sudo chown -R --reference={}{}",
-                quoted(&local.config.global.mail_root),
-                arguments(&files.foreign)
-            )),
+            Fix::new("Give them to the user that owns the mail folder.").command(give(&files.foreign)),
         );
     }
     Check::new(
@@ -1622,10 +2171,32 @@ fn queue(local: &Local) -> Check {
             .page("delivery")
             .command("sudo rmail_queuectl list")
     };
+    let waiting = if queue.waiting == 1 {
+        "1 message is".to_string()
+    } else {
+        format!("{} messages are", queue.waiting)
+    };
     let late = queue
         .oldest
-        .filter(|at| local.now - at > QUEUE_HOURS * 3600 && queue.retrying > 0);
+        .filter(|at| local.now - at > QUEUE_HOURS * 3600);
     if let Some(at) = late {
+        if queue.retrying == 0 {
+            return Check::new(
+                id,
+                title,
+                Outcome::Warning,
+                format!(
+                    "{waiting} waiting to be sent, the oldest since {}, and none was even tried. The service that sends mail does not work through the queue.",
+                    ago(local.now, at)
+                ),
+            )
+            .fix(
+                Fix::new("Restart it. Its log says what keeps it.")
+                    .page("delivery")
+                    .command(restart(&["outbound"]))
+                    .command("sudo journalctl -u rmail_outbound -n 50"),
+            );
+        }
         let said = queue
             .last_error
             .as_ref()
@@ -1636,13 +2207,19 @@ fn queue(local: &Local) -> Check {
             title,
             Outcome::Warning,
             format!(
-                "{} waiting to be sent, the oldest since {}.{said}",
-                if queue.waiting == 1 {
-                    "1 message is".to_string()
-                } else {
-                    format!("{} messages are", queue.waiting)
-                },
+                "{waiting} waiting to be sent, the oldest since {}.{said}",
                 ago(local.now, at)
+            ),
+        )
+        .fix(fix());
+    }
+    if queue.waiting > QUEUE_MANY {
+        return Check::new(
+            id,
+            title,
+            Outcome::Warning,
+            format!(
+                "{waiting} waiting to be sent. If nobody has just written to that many people, an account may be sending spam, or other servers do not take the mail."
             ),
         )
         .fix(fix());
@@ -1657,6 +2234,7 @@ fn queue(local: &Local) -> Check {
                 plural(queue.failed as u64, "message")
             ),
         )
+        .amount(queue.failed as u64)
         .fix(
             Fix::new("The Delivery page shows why each one failed.")
                 .page("delivery")
@@ -1729,7 +2307,7 @@ fn forged_mail(local: &Local) -> Check {
         "Mail that pretends to be from your bank is delivered even when the bank's domain asks to refuse it. Following such requests stops most phishing.",
     )
     .fix(
-        Fix::new("Turn on DMARC enforcement, then restart smtpd.")
+        Fix::new("Turn on DMARC enforcement, then restart smtpd. Mail that a mailing list or another account forwards to you and changes on the way may then be refused as well, when the domain it is from asks for that.")
             .setting("global.enforce_dmarc")
             .command("sudo rmail_ctl settings set global.enforce_dmarc true")
             .command(restart(&["smtpd"])),
@@ -1823,7 +2401,7 @@ fn sender_alignment(local: &Local) -> Check {
         "Anyone with an account can send mail that shows a colleague's address as the sender.",
     )
     .fix(
-        Fix::new("Require the sender address to match the account, then restart smtpd. Leave it if people send from a shared address that is not their alias.")
+        Fix::new("Require the sender address to match the account, then restart smtpd. First make every shared address that people send from an alias of theirs; mail from any other is refused after that.")
             .setting("security.submission_require_from_alignment")
             .command("sudo rmail_ctl settings set security.submission_require_from_alignment true")
             .command(restart(&["smtpd"])),
@@ -1855,6 +2433,8 @@ fn sending_limits(local: &Local) -> Check {
             },
         );
     }
+    // All accounts together as one, twice: nobody who sends today runs into it.
+    let limit = local.busiest_day.saturating_mul(2).div_ceil(500).max(1) * 500;
     Check::new(
         id,
         title,
@@ -1864,10 +2444,18 @@ fn sending_limits(local: &Local) -> Check {
             plural(security.submission_max_messages_per_minute as u64, "message")
         ),
     )
+    .amount(security.submission_max_messages_per_minute as u64)
     .fix(
-        Fix::new("Set a daily limit well above what anyone needs, then restart smtpd.")
+        Fix::new(format!(
+            "Set a daily limit well above what anyone needs, then restart smtpd. {}",
+            if local.busiest_day > 0 {
+                format!("{limit} is at least twice what all accounts together sent on the busiest day of the last week; choose more if somebody now and then writes to many people.")
+            } else {
+                format!("{limit} is plenty for people; choose more for an account that sends a newsletter or the messages of a program.")
+            }
+        ))
             .setting("security.submission_max_messages_per_user_per_day")
-            .command("sudo rmail_ctl settings set security.submission_max_messages_per_user_per_day 500")
+            .command(set("security.submission_max_messages_per_user_per_day", &limit.to_string()))
             .command(restart(&["smtpd"])),
     )
 }
@@ -1890,19 +2478,30 @@ fn message_size(local: &Local) -> Check {
                 size(scanned)
             ),
         )
+        .what("scanned")
+        .amount(most / scanned)
         .fix(
             Fix::new("Set the largest scanned size to 0, which follows the largest message.")
                 .setting("security.scanner_max_message_bytes"),
         );
     }
-    let detail = if most < 10 * MIB {
-        format!(
-            "Files of more than {attachments} do not fit in a message, so mail with a few photos is refused."
+    let (what, amount, detail) = if most < 10 * MIB {
+        (
+            "small",
+            // The smaller, the more is refused.
+            GIB / most.max(1),
+            format!(
+                "Files of more than {attachments} do not fit in a message, so mail with a few photos is refused."
+            ),
         )
     } else if most > 150 * MIB {
-        format!(
-            "Messages of up to {} are taken. Hardly any other server accepts that much, and a few such messages at once can fill the memory.",
-            size(most)
+        (
+            "large",
+            most / MIB,
+            format!(
+                "Messages of up to {} are taken. Hardly any other server accepts that much, and a few such messages at once can fill the memory.",
+                size(most)
+            ),
         )
     } else {
         return Check::new(
@@ -1912,10 +2511,13 @@ fn message_size(local: &Local) -> Check {
             format!("Up to {attachments} of files fit in a message."),
         );
     };
-    Check::new(id, title, Outcome::Advice, detail).fix(
-        Fix::new("Most servers take 25 to 50 MiB; the default is 35.")
-            .setting("security.max_message_bytes"),
-    )
+    Check::new(id, title, Outcome::Advice, detail)
+        .what(what)
+        .amount(amount)
+        .fix(
+            Fix::new("Most servers take 25 to 50 MiB; the default is 35.")
+                .setting("security.max_message_bytes"),
+        )
 }
 
 /// Whether a network is too wide to hold only proxies of one's own.
@@ -2019,6 +2621,8 @@ fn feedback(local: &Local) -> Option<Check> {
                 busiest.recipient
             ),
         )
+        .names(reports.iter().map(|entry| entry.recipient.clone()))
+        .amount(total)
         .fix(
             Fix::new(format!("Add {} as a feedback-loop address.", busiest.recipient))
                 .setting("security.feedback_addresses"),

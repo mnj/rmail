@@ -289,7 +289,18 @@ sudo rmail_ctl doctor --dismiss sending_limits # advice you do not want; --resto
 
 In the JSON, `summary` counts the findings and `checks` lists them. A check's `id` (`backup`,
 `spf:example.com`) stays the same between versions. Only advice can be dismissed, on the command
-line or in the console, and it returns when it grows into a warning or a problem.
+line or in the console. It returns when it grows into a warning or a problem, and when it is about
+something else or clearly more than it was (one undeliverable message then, a hundred now).
+
+The commands are meant to be run as they are, in the order given, and keep what works today: a
+listener is added to those you have, and an SPF record names everyone it named before. Listeners are
+always given as `0.0.0.0` and `[::]` together, because `[::]` alone takes no IPv4 connections (unless
+`global.tcp_listener.ipv6_only` is off).
+
+**The server's own data** is a problem when the database, the queue or the mail folders cannot be
+read. Right after an update, start the services once, which adds what the new version needs. At any
+other time the database or the disk is damaged: copy the files somewhere safe first, then restore the
+newest backup (see [Backup and restore](#backup-and-restore)).
 
 What the check cannot do from inside the server:
 

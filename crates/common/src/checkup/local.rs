@@ -3,14 +3,15 @@
 //! Everything is read as it is. A part that cannot be read keeps the
 //! reason ([`Fact`]), so its check can say so and the others still work.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::{IpAddr, SocketAddr};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 
 use crate::acme::cert::CertificateInfo;
 use crate::backup_state;
@@ -21,6 +22,8 @@ use crate::feedback::Unrecorded;
 use crate::heartbeat;
 use crate::transport::RouteAction;
 
+use super::chain::Chain;
+use super::dismissed::Extent;
 use super::outbound::Observed;
 
 /// Something looked up, or why it could not be.
@@ -45,6 +48,8 @@ const MAX_CONTROL_BYTES: u64 = 256 * 1024;
 const MAX_ENTRIES: usize = 20_000;
 /// Where the packaged backup timer puts its archives.
 const PACKAGED_BACKUPS: &str = "/var/backups/rmail";
+/// Where systemd notes that the timer is enabled.
+const NIGHTLY_TIMER: &str = "/etc/systemd/system/timers.target.wants/rmail_backup.timer";
 
 pub(super) fn unix_now() -> i64 {
     std::time::SystemTime::now()
@@ -95,6 +100,21 @@ pub struct Certificate {
     pub key_path: PathBuf,
     /// Anyone on the machine can read the key.
     pub key_exposed: bool,
+    pub key_access: Access,
+    /// Whether others can follow it back to an authority they know.
+    pub chain: Chain,
+}
+
+/// What lets the services read a file, besides that everybody may.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Access {
+    /// They run as its owner, or as root.
+    #[default]
+    Owner,
+    /// Their user is in its group.
+    Group,
+    /// Nothing; it is `group`'s. `None` stands for root's own group.
+    Nothing { group: Option<String> },
 }
 
 #[derive(Debug, Clone, Default)]
@@ -118,6 +138,8 @@ pub struct Accounts {
     pub unused_app_passwords: Vec<(String, String)>,
     /// `(account, percent)` of those nearly out of space.
     pub near_quota: Vec<(String, u64)>,
+    /// Accounts whose own database cannot be read, and why.
+    pub unreadable: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -132,6 +154,8 @@ pub struct Refusal {
 pub struct Backups {
     pub local: Option<backup_state::Outcome>,
     pub offsite: Option<backup_state::Outcome>,
+    /// The packaged timer that makes one every night is on.
+    pub nightly: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -152,6 +176,7 @@ pub struct Queue {
     pub oldest: Option<i64>,
     /// Those tried at least once.
     pub retrying: usize,
+    /// What the server it is for said about the one that waits longest.
     pub last_error: Option<String>,
     /// Given up on in the last [`FAILED_DAYS`] days.
     pub failed: usize,
@@ -171,7 +196,20 @@ pub struct Local {
     /// Unix seconds.
     pub now: i64,
     pub config: Config,
-    pub dismissed: BTreeSet<String>,
+    /// Whether the settings are really in the database, as opposed to all
+    /// being at their defaults because they could not be found.
+    pub settings: Fact<()>,
+    /// What each dismissed advice was about when it was dismissed.
+    pub dismissed: Fact<BTreeMap<String, Extent>>,
+    /// The user and group the services run as, by whom the data belongs to.
+    pub user: String,
+    pub group: String,
+    /// The machine speaks IPv6.
+    pub ipv6: bool,
+    /// Where other programs than rMail take connections on this machine.
+    pub others_listening: Vec<SocketAddr>,
+    /// The most messages that mail apps handed in on one of the last days.
+    pub busiest_day: u64,
     pub domains: Fact<Vec<Domain>>,
     pub services: Fact<Vec<Service>>,
     pub certificate: Certificate,
@@ -216,6 +254,12 @@ fn known<T: Default>(result: Result<T>) -> Fact<T> {
     }
 }
 
+/// A table that every service makes sure of when it starts. Without it the
+/// database is damaged, or no service of this version has started yet.
+fn required<T>(result: Result<T>) -> Fact<T> {
+    result.map_err(|error| format!("{error:#}"))
+}
+
 impl Local {
     /// Read the state of the server that `config_path` describes. Fails when
     /// it has no database or its settings do not make sense; then no service
@@ -229,26 +273,37 @@ impl Local {
         let config = config_from(&paths, &settings)?;
         let now = unix_now();
 
-        let certificate = certificate(&config);
+        let owner = std::fs::metadata(mail_root).map_or(0, |meta| meta.uid());
+        let (user, groups) = crate::privileges::user(owner)
+            .filter(|(_, groups)| !groups.is_empty())
+            .unwrap_or_else(|| (owner.to_string(), vec![owner]));
+        let certificate = certificate(&config, now, owner, &groups);
         let services = known(services(&conn, &config, now));
         Ok(Self {
             now,
-            dismissed: known(super::dismissed::list(&conn)).unwrap_or_default(),
-            domains: known(domains(&conn, &config)),
+            settings: required(settings_are_there(&conn)),
+            dismissed: known(super::dismissed::list(&conn)),
+            user,
+            group: crate::privileges::group_name(groups[0]),
+            ipv6: speaks_ipv6(),
+            others_listening: others_listening(&config),
+            busiest_day: busiest_day(mail_root, &config, now),
+            domains: required(domains(&conn, &config)),
             services,
             renewal: known(renewal(&conn)),
-            accounts: known(accounts(&conn, mail_root, now)),
+            accounts: required(accounts(&conn, mail_root, now)),
             admin_two_factor: known(
                 crate::two_factor::enabled_secret(&conn, crate::two_factor::ADMIN_KEY)
                     .map(|secret| secret.is_some()),
             ),
-            smarthost: known(smarthost(&conn)),
+            smarthost: required(smarthost(&conn)),
+            // Made when a relay first refuses.
             refusals: known(refusals(&conn)),
-            dmarc_reports: known(crate::dmarc_reports::summary_in(
+            dmarc_reports: required(crate::dmarc_reports::summary_in(
                 &conn,
                 now - DMARC_DAYS * DAY,
             )),
-            unrecorded_feedback: known(crate::feedback::unrecorded_in(
+            unrecorded_feedback: required(crate::feedback::unrecorded_in(
                 &conn,
                 now - FEEDBACK_DAYS * DAY,
             )),
@@ -256,7 +311,7 @@ impl Local {
             disks: disks(mail_root, db),
             files: files(mail_root, db).map_err(|e| format!("{e:#}")),
             queue: queue(mail_root, now).map_err(|error| format!("{error:#}")),
-            inbound: inbound(mail_root, &config.global.smtp_listeners(), now),
+            inbound: inbound(mail_root, &config, now),
             outbound: Observed::load(mail_root),
             certificate,
             config,
@@ -264,11 +319,16 @@ impl Local {
     }
 }
 
+fn settings_are_there(conn: &Connection) -> Result<()> {
+    conn.prepare("SELECT key, value FROM settings LIMIT 1")?;
+    Ok(())
+}
+
 fn config_from(
     paths: &StoragePaths,
-    settings: &std::collections::BTreeMap<String, serde_json::Value>,
+    settings: &BTreeMap<String, serde_json::Value>,
 ) -> Result<Config> {
-    let bootstrap = std::collections::BTreeMap::from([
+    let bootstrap = BTreeMap::from([
         (
             "global.mail_root".to_string(),
             serde_json::Value::from(paths.mail_root.clone()),
@@ -436,9 +496,111 @@ fn unescape_mount(field: &str) -> PathBuf {
 }
 
 // ---------------------------------------------------------------------------
+// Network
+
+/// Whether a socket for IPv6 can be made, which is all that a listener on
+/// `[::]` needs.
+fn speaks_ipv6() -> bool {
+    socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::STREAM, None).is_ok()
+}
+
+/// The addresses of this machine's network interfaces.
+fn own_addresses() -> Vec<IpAddr> {
+    let mut found = Vec::new();
+    let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: `list` is written on success; every entry is valid until it is
+    // freed, and its address has the type its family says.
+    unsafe {
+        if libc::getifaddrs(&mut list) != 0 {
+            return found;
+        }
+        let mut entry = list;
+        while let Some(interface) = entry.as_ref() {
+            entry = interface.ifa_next;
+            let Some(address) = interface.ifa_addr.as_ref() else {
+                continue;
+            };
+            match i32::from(address.sa_family) {
+                libc::AF_INET => {
+                    let address = interface.ifa_addr.cast::<libc::sockaddr_in>();
+                    let bits = u32::from_be((*address).sin_addr.s_addr);
+                    found.push(IpAddr::V4(bits.into()));
+                }
+                libc::AF_INET6 => {
+                    let address = interface.ifa_addr.cast::<libc::sockaddr_in6>();
+                    found.push(IpAddr::V6((*address).sin6_addr.s6_addr.into()));
+                }
+                _ => {}
+            }
+        }
+        libc::freeifaddrs(list);
+    }
+    found
+}
+
+/// Sockets that take connections, going by a table such as `/proc/net/tcp`.
+pub(super) fn listening(table: &str) -> Vec<SocketAddr> {
+    const LISTEN: &str = "0A";
+    table
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let (address, port) = fields.nth(1)?.split_once(':')?;
+            if fields.nth(1)? != LISTEN {
+                return None;
+            }
+            // Groups of 32 bits, each in the byte order of the machine.
+            let words = address
+                .as_bytes()
+                .chunks(8)
+                .map(|word| {
+                    let word = std::str::from_utf8(word).ok().filter(|it| it.len() == 8)?;
+                    Some(u32::from_str_radix(word, 16).ok()?.to_ne_bytes())
+                })
+                .collect::<Option<Vec<_>>>()?
+                .concat();
+            let ip = if let Ok(v4) = <[u8; 4]>::try_from(words.as_slice()) {
+                IpAddr::from(v4)
+            } else {
+                IpAddr::from(<[u8; 16]>::try_from(words.as_slice()).ok()?)
+            };
+            Some(SocketAddr::new(ip, u16::from_str_radix(port, 16).ok()?))
+        })
+        .collect()
+}
+
+fn others_listening(config: &Config) -> Vec<SocketAddr> {
+    let ours = super::probe::listeners(&config.global)
+        .into_iter()
+        .map(|listener| listener.address)
+        .collect::<Vec<_>>();
+    ["/proc/net/tcp", "/proc/net/tcp6"]
+        .into_iter()
+        .filter_map(|table| std::fs::read_to_string(table).ok())
+        .flat_map(|table| listening(&table))
+        .filter(|address| !ours.contains(address))
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
 // Certificate
 
-fn certificate(config: &Config) -> Certificate {
+/// What lets a process of user `uid` in `groups` read the file `meta` is of.
+pub(super) fn access(meta: &std::fs::Metadata, uid: u32, groups: &[u32]) -> Access {
+    if uid == 0 || meta.uid() == uid {
+        Access::Owner
+    } else if groups.contains(&meta.gid()) {
+        Access::Group
+    } else {
+        Access::Nothing {
+            group: (meta.gid() != 0).then(|| crate::privileges::group_name(meta.gid())),
+        }
+    }
+}
+
+/// `uid` and `groups` are those of the user the services run as.
+fn certificate(config: &Config, now: i64, uid: u32, groups: &[u32]) -> Certificate {
     let (path, key_path, _) = crate::acme::certificate_paths(config);
     let configured = config.global.tls_cert.is_some();
     let pem = match std::fs::read(&path) {
@@ -468,7 +630,20 @@ fn certificate(config: &Config) -> Certificate {
     )
     .err()
     .map(|error| format!("{error:#}"));
+    let chain = match &file {
+        // Those have nothing to follow, and are judged by themselves.
+        CertificateFile::Installed(info) if !info.self_signed && info.not_after > now => {
+            let host = config.global.server_hostname();
+            let name = info.names.first().unwrap_or(&host);
+            super::chain::judge(&pem, &super::chain::authorities(), name, now)
+        }
+        _ => Chain::Complete,
+    };
     Certificate {
+        chain,
+        key_access: std::fs::metadata(&key_path)
+            .map(|meta| access(&meta, uid, groups))
+            .unwrap_or_default(),
         file,
         der: crate::acme::cert::leaf_der(&pem).unwrap_or_default(),
         key_error,
@@ -536,11 +711,16 @@ fn accounts(conn: &Connection, mail_root: &Path, now: i64) -> Result<Accounts> {
             }
         }
         let quota = row.get::<_, Option<i64>>(2)?.filter(|quota| *quota > 0);
-        if let Some(quota) = quota
-            && let Some(percent) = used_percent(mail_root, &address, quota)
-            && percent >= QUOTA_WARNING_PERCENT
-        {
-            found.near_quota.push((address.clone(), percent));
+        if let Some(quota) = quota {
+            match used_percent(mail_root, &address, quota) {
+                Ok(Some(percent)) if percent >= QUOTA_WARNING_PERCENT => {
+                    found.near_quota.push((address.clone(), percent));
+                }
+                Ok(_) => {}
+                Err(error) => found
+                    .unreadable
+                    .push((address.clone(), format!("{error:#}"))),
+            }
         }
         found.addresses.insert(address.to_lowercase());
     }
@@ -573,31 +753,42 @@ fn unused_app_passwords(conn: &Connection, now: i64) -> Result<Vec<(String, Stri
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-/// How full an account is, from the count its own database keeps.
-fn used_percent(mail_root: &Path, address: &str, quota: i64) -> Option<u64> {
-    let (local, domain) = address.rsplit_once('@')?;
+/// How full an account is, from the count its own database keeps. `None` for
+/// one that has none yet.
+fn used_percent(mail_root: &Path, address: &str, quota: i64) -> Result<Option<u64>> {
+    use rusqlite::OptionalExtension;
+    let Some((local, domain)) = address.rsplit_once('@') else {
+        return Ok(None);
+    };
     let path = crate::imap_state::state_db_path(mail_root, domain, local);
-    let used: i64 = open_existing(&path)
-        .ok()?
+    if !path.exists() {
+        return Ok(None);
+    }
+    let used = open_existing(&path)?
         .query_row(
             "SELECT used_bytes FROM account_settings WHERE singleton = 1",
             [],
-            |row| row.get(0),
+            |row| row.get::<_, Option<i64>>(0),
         )
-        .ok()?;
-    u64::try_from(i128::from(used.max(0)) * 100 / i128::from(quota)).ok()
+        .optional();
+    let used = known(used.map_err(Into::into)).map_err(anyhow::Error::msg)?;
+    Ok(used
+        .flatten()
+        .and_then(|used| u64::try_from(i128::from(used.max(0)) * 100 / i128::from(quota)).ok()))
 }
 
 // ---------------------------------------------------------------------------
 // Routing
 
+/// Read by itself, as the table of refusals next to it may not be there.
 fn smarthost(conn: &Connection) -> Result<Option<String>> {
-    Ok(crate::transport::list_routes_in(conn)?
-        .into_iter()
-        .find_map(|route| match route.action {
-            RouteAction::Relay { host, .. } if route.domain == "*" => Some(host),
-            _ => None,
-        }))
+    Ok(conn
+        .query_row(
+            "SELECT host FROM transport_routes WHERE domain = '*' AND kind = 'relay'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?)
 }
 
 fn refusals(conn: &Connection) -> Result<Vec<Refusal>> {
@@ -614,17 +805,29 @@ fn refusals(conn: &Connection) -> Result<Vec<Refusal>> {
         .collect())
 }
 
+fn ports(listeners: &[String]) -> Vec<u16> {
+    listeners
+        .iter()
+        .filter_map(|address| Some(address.parse::<SocketAddr>().ok()?.port()))
+        .collect()
+}
+
 /// When a public address last connected to the SMTP service. Mail that comes
 /// in is the only proof this server has that it can.
-fn inbound(mail_root: &Path, listeners: &[String], now: i64) -> Fact<Option<i64>> {
-    let ports = listeners
-        .iter()
-        .filter_map(|address| Some(address.parse::<std::net::SocketAddr>().ok()?.port()))
-        .collect::<Vec<_>>();
+fn inbound(mail_root: &Path, config: &Config, now: i64) -> Fact<Option<i64>> {
+    let ports = ports(&config.global.smtp_listeners());
     let path = crate::tracking::tracking_db_path(mail_root);
     if !path.exists() {
         return Ok(None);
     }
+    // A server that connects to its own public address, as this check does,
+    // has not been on the internet to get there.
+    let mut own = own_addresses();
+    own.extend(
+        Observed::load(mail_root)
+            .into_iter()
+            .flat_map(|seen| seen.addresses),
+    );
     let find = || -> Result<Option<i64>> {
         let conn = open_existing(&path)?;
         // Newest first, and not without end: a server nobody outside reaches
@@ -642,10 +845,15 @@ fn inbound(mail_root: &Path, listeners: &[String], now: i64) -> Fact<Option<i64>
             ) else {
                 continue;
             };
-            let parse = |text: &str| text.parse::<std::net::SocketAddr>().ok();
-            if let (Some(peer), Some(local)) = (parse(&peer), parse(&local))
-                && ports.contains(&local.port())
-                && crate::deliverability::is_public(peer.ip().to_canonical())
+            let parse = |text: &str| text.parse::<SocketAddr>().ok();
+            let (Some(peer), Some(local)) = (parse(&peer), parse(&local)) else {
+                continue;
+            };
+            let ip = peer.ip().to_canonical();
+            if ports.contains(&local.port())
+                && crate::deliverability::is_public(ip)
+                && ip != local.ip().to_canonical()
+                && !own.contains(&ip)
             {
                 return Ok(Some(row.get::<_, i64>(0)? / 1000));
             }
@@ -653,6 +861,48 @@ fn inbound(mail_root: &Path, listeners: &[String], now: i64) -> Fact<Option<i64>
         Ok(None)
     };
     known(find())
+}
+
+/// The most messages that mail apps handed in within a day of the last week,
+/// so that a limit can be suggested that nobody runs into. 0 when it is not
+/// known.
+fn busiest_day(mail_root: &Path, config: &Config, now: i64) -> u64 {
+    let global = &config.global;
+    let mut ports = ports(&global.submission_listeners());
+    ports.extend(self::ports(&global.smtps_listeners()));
+    let path = crate::tracking::tracking_db_path(mail_root);
+    if ports.is_empty() || !path.exists() {
+        return 0;
+    }
+    let count = || -> Result<u64> {
+        let conn = open_existing(&path)?;
+        let mut statement = conn.prepare(
+            "SELECT timestamp_ms / 1000, local_addr FROM events
+             WHERE timestamp_ms >= ?1 AND service = 'smtpd'
+               AND kind = 'message' AND phase = 'accepted'
+             ORDER BY timestamp_ms DESC LIMIT 200000",
+        )?;
+        let mut rows = statement.query([(now - INBOUND_DAYS * DAY) * 1000])?;
+        // The limit counts any 24 hours, so two halves of neighbouring days
+        // may fall into one: days are taken together in pairs.
+        let mut days = [0_u64; INBOUND_DAYS as usize + 2];
+        while let Some(row) = rows.next()? {
+            let local = row.get::<_, Option<String>>(1)?.unwrap_or_default();
+            let day = (now - row.get::<_, i64>(0)?).max(0) / DAY;
+            if let Ok(local) = local.parse::<SocketAddr>()
+                && ports.contains(&local.port())
+                && let Some(count) = usize::try_from(day).ok().and_then(|day| days.get_mut(day))
+            {
+                *count += 1;
+            }
+        }
+        Ok(days
+            .windows(2)
+            .map(|pair| pair[0] + pair[1])
+            .max()
+            .unwrap_or(0))
+    };
+    count().unwrap_or(0)
 }
 
 // ---------------------------------------------------------------------------
@@ -663,6 +913,7 @@ fn backups(conn: &Connection) -> Fact<Backups> {
     let mut found = Backups {
         local: load(backup_state::Kind::Local)?,
         offsite: load(backup_state::Kind::Offsite)?,
+        nightly: Path::new(NIGHTLY_TIMER).symlink_metadata().is_ok(),
     };
     // Backups from before outcomes were noted.
     if found.local.is_none() {
@@ -747,6 +998,12 @@ pub(super) fn others_can_read(path: &Path) -> bool {
             .all(|directory| mode(directory) & 0o001 != 0)
 }
 
+/// What a file system or a tool for snapshots keeps for itself, and root
+/// owns: none of rMail's own names look like this.
+pub(super) fn is_foreign_by_nature(name: &std::ffi::OsStr) -> bool {
+    name == "lost+found" || name.as_bytes().starts_with(b".")
+}
+
 /// Directories of the mail root that are not mail domains.
 fn is_domain_directory(name: &str) -> bool {
     name.contains('.') && !name.starts_with('.') && !name.starts_with('_')
@@ -781,6 +1038,9 @@ fn files(mail_root: &Path, db: &Path) -> Result<Files> {
     for entry in read(mail_root)?.flatten().take(MAX_ENTRIES) {
         let path = entry.path();
         let name = entry.file_name();
+        if is_foreign_by_nature(&name) {
+            continue;
+        }
         let domain = name.to_str().is_some_and(is_domain_directory) && path.is_dir();
         look(path.clone(), false);
         let inside = domain || matches!(name.to_str(), Some("run" | "outbound" | "_tracking"));
@@ -792,7 +1052,9 @@ fn files(mail_root: &Path, db: &Path) -> Result<Files> {
             if seen > MAX_ENTRIES {
                 return Ok(found);
             }
-            look(entry.path(), domain && entry.path().is_dir());
+            if !is_foreign_by_nature(&entry.file_name()) {
+                look(entry.path(), domain && entry.path().is_dir());
+            }
         }
     }
     Ok(found)
@@ -822,16 +1084,12 @@ fn queue(mail_root: &Path, now: i64) -> Result<Queue> {
                 .as_ref()
                 .map(|control| control.queued_since())
                 .or_else(|| modified(&message));
-            if let Some(control) = control.filter(|control| control.attempts > 0) {
-                found.retrying += 1;
-                if since.is_some() && (found.oldest.is_none() || since < found.oldest) {
-                    found.last_error = control.last_error;
-                }
+            let tried = control.filter(|control| control.attempts > 0);
+            found.retrying += usize::from(tried.is_some());
+            if since.is_some() && (found.oldest.is_none() || since < found.oldest) {
+                found.oldest = since;
+                found.last_error = tried.and_then(|control| control.last_error);
             }
-            found.oldest = match (found.oldest, since) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
-            };
         }
     }
     found.failed = messages(outbound.join("failed"))?

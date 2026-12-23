@@ -926,7 +926,7 @@ mod tests {
         ),
         (
             "dismissed_checks",
-            "the administrator's choices; a domain's too",
+            "the administrator's choices and what they were about; a domain's too",
         ),
         ("backup_state", "when the server's data was last copied"),
         ("settings", "the server's"),

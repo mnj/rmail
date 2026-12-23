@@ -152,15 +152,16 @@ async fn dismiss(State(state): State<Shared>, body: Bytes) -> Response {
     };
     // As it is now, not as the page showed it: advice may have become a
     // problem since.
-    match report(&state, false).await {
-        Ok(report) => {
-            if let Err(err) = report.may_dismiss(&advice.id) {
+    let check = match report(&state, false).await {
+        Ok(report) => match report.dismissible(&advice.id) {
+            Ok(check) => check.clone(),
+            Err(err) => {
                 return ApiError(StatusCode::CONFLICT, format!("{err:#}")).into_response();
             }
-        }
+        },
         Err(err) => return err.into_response(),
-    }
-    change(&state, move |db| checkup::dismiss(db, &advice.id)).await
+    };
+    change(&state, move |db| checkup::dismiss(db, &check)).await
 }
 
 async fn restore(State(state): State<Shared>, body: Bytes) -> Response {

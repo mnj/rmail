@@ -373,9 +373,20 @@ pub async fn check_reverse(dns: &impl Dns, host: &Host, ip: IpAddr) -> Reverse {
             };
         }
     };
+    // A line in `/etc/hosts` or DNS with a view for the inside hides from here
+    // what others get when they look the name up.
+    let hidden = |forward: &[IpAddr]| !forward.iter().any(|ip| is_public(*ip));
+    let unconfirmed = |name: &str| {
+        format!(
+            "{ip} reverses to {name}. Seen from this server that name has a private address, so whether it leads back to {ip} was not confirmed."
+        )
+    };
     if names.contains(&host.name) {
         let (status, detail) = match &host.addresses {
             Lookup::Found(forward) if forward.contains(&ip) => (Status::Ok, None),
+            Lookup::Found(forward) if hidden(forward) => {
+                (Status::Unknown, Some(unconfirmed(&host.name)))
+            }
             Lookup::Failed(error) => (
                 Status::Unknown,
                 Some(format!(
@@ -400,7 +411,14 @@ pub async fn check_reverse(dns: &impl Dns, host: &Host, ip: IpAddr) -> Reverse {
     // Some other name: fine for receivers that only want the round trip to
     // work, wrong for those that compare it with the HELO name.
     let confirmed = match dns.ips(&names[0]).await {
-        Lookup::Found(forward) => forward.contains(&ip),
+        Lookup::Found(forward) if forward.contains(&ip) => true,
+        Lookup::Found(forward) if hidden(&forward) => {
+            return Reverse {
+                status: Status::Unknown,
+                detail: Some(unconfirmed(&names[0])),
+                names,
+            };
+        }
         _ => false,
     };
     let (status, detail) = if confirmed {

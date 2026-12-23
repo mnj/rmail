@@ -2,11 +2,16 @@
 
 use crate::discovery::MtaStsMode;
 use crate::dmarc_reports::DomainSummary;
-use crate::dnscheck::{RecordCheck, Status};
+use crate::dnscheck::{Host, Lookup, RecordCheck, Status};
 
 use super::local::{DMARC_DAYS, Domain, Fact, Local};
 use super::probe::{DomainProbe, Policy, Probes};
-use super::{Check, Fix, Outcome, SKIPPED, listed, plural};
+use super::{Check, Fix, Outcome, SKIPPED, listed, plural, server, spf as record};
+
+const MTA_STS: &str = "insisting on encryption (MTA-STS)";
+const TLS_RPT: &str = "reports about encryption (TLS-RPT)";
+const AUTOCONFIG: &str = "automatic setup of mail apps";
+const POSTMASTER: &str = "postmaster and abuse addresses";
 
 /// Fewer reported messages than this say too little to advise on.
 const DMARC_MIN_MESSAGES: u64 = 20;
@@ -14,6 +19,19 @@ const DMARC_MIN_MESSAGES: u64 = 20;
 const DMARC_MIN_SPAN_SECS: i64 = 6 * 24 * 3600;
 /// Independent reporters that must agree before advising a policy change.
 const DMARC_MIN_REPORTERS: usize = 2;
+
+/// The command is only shown with a domain that is theirs, going by the name
+/// of the server.
+fn first_mailbox(local: &Local) -> Fix {
+    let fix = Fix::new("Create the first mailbox; its domain is set up with it.").page("accounts");
+    let host = local.config.global.server_hostname();
+    match host.split_once('.') {
+        Some((_, domain)) if domain.contains('.') => {
+            fix.command(format!("sudo rmail_ctl add-mailbox postmaster@{domain}"))
+        }
+        _ => fix,
+    }
+}
 
 pub(super) fn checks(local: &Local, probes: Option<&Probes>) -> Vec<Check> {
     let domains = match &local.domains {
@@ -25,11 +43,7 @@ pub(super) fn checks(local: &Local, probes: Option<&Probes>) -> Vec<Check> {
                     Outcome::Advice,
                     "This server does not handle mail for any domain yet.",
                 )
-                .fix(
-                    Fix::new("Create the first mailbox; its domain is set up with it.")
-                        .page("accounts")
-                        .command("sudo rmail_ctl add-mailbox you@example.com"),
-                ),
+                .fix(first_mailbox(local)),
             ];
         }
         Ok(domains) => domains,
@@ -56,6 +70,7 @@ pub(super) fn checks(local: &Local, probes: Option<&Probes>) -> Vec<Check> {
                 .command("sudo rmail_ctl settings set security.mta_sts_mode testing"),
         )
     });
+    let with_others = probes.map(with_other_servers).unwrap_or_default();
     domains
         .iter()
         .flat_map(|domain| {
@@ -71,13 +86,141 @@ pub(super) fn checks(local: &Local, probes: Option<&Probes>) -> Vec<Check> {
             } else {
                 SKIPPED
             };
-            one_domain(local, domain, probe.ok_or(missing))
+            let host = probes.map(|probes| &probes.host);
+            one_domain(local, domain, host, &with_others, probe.ok_or(missing))
         })
         .chain(encryption)
         .collect()
 }
 
-fn one_domain(local: &Local, domain: &Domain, probe: Result<&DomainProbe, &str>) -> Vec<Check> {
+/// The domains whose mail other servers take as well. The policy that this
+/// one publishes for all domains names nobody but itself, so once it is
+/// enforced, the others get no more mail while this one is down.
+fn with_other_servers(probes: &Probes) -> Vec<String> {
+    probes
+        .domains
+        .iter()
+        .filter(|(name, probe)| {
+            let mx = Groups::of(name, &probe.records).mx;
+            mx.first()
+                .is_some_and(|mx| mx.status.works() && mx.published.len() > 1)
+        })
+        .map(|(name, _)| name.clone())
+        .collect()
+}
+
+/// Whether this server has any address of the domain `name`, going by its
+/// mailboxes, aliases and catch-alls. A domain without is only there because
+/// mail from it is signed.
+fn has_addresses(local: &Local, name: &str) -> bool {
+    let Ok(accounts) = &local.accounts else {
+        return true;
+    };
+    accounts.addresses.iter().any(|address| {
+        address
+            .rsplit_once('@')
+            .is_some_and(|(_, domain)| domain == name)
+    }) || accounts
+        .catchalls
+        .iter()
+        .any(|(domain, _)| domain.eq_ignore_ascii_case(name))
+}
+
+/// Whether mail for the domain is known not to come here first: DNS sends it
+/// elsewhere or says that there is none, or no address of it exists here.
+fn only_sends(local: &Local, name: &str, mx: Result<&[&RecordCheck], &str>) -> bool {
+    let status = mx.ok().and_then(|found| found.first()).map(|it| it.status);
+    match status {
+        Some(Status::Different | Status::Problem) => true,
+        Some(Status::Ok | Status::Improve) => false,
+        Some(Status::Missing | Status::Unknown) | None => !has_addresses(local, name),
+    }
+}
+
+/// Where the domain's mail goes. Whether that is right depends on what the
+/// domain is for: many are only sent from, or are read elsewhere.
+fn mx(local: &Local, name: &str, found: Result<&[&RecordCheck], &str>) -> Check {
+    let title = format!("{name}: where its mail goes (MX)");
+    let check = |outcome, detail: String| Check::new("mx", &title, outcome, detail);
+    let record = match found {
+        Ok([record, ..]) => record,
+        Ok([]) => return check(Outcome::NotChecked, "No record is suggested.".to_string()),
+        Err(reason) => return check(Outcome::NotChecked, reason.to_string()),
+    };
+    let here = has_addresses(local, name);
+    let point_here = format!(
+        "At your DNS provider, set the MX record {name} to: {}",
+        record.value
+    );
+    let none = record
+        .published
+        .iter()
+        .all(|text| text.split_whitespace().nth(1) == Some("."));
+    match record.status {
+        Status::Ok | Status::Improve => check(
+            Outcome::Ok,
+            "Other servers find this one when they have mail for the domain.".to_string(),
+        ),
+        Status::Unknown => check(Outcome::NotChecked, describe(record)),
+        _ if !here => check(
+            Outcome::Ok,
+            "The domain has no address on this server, which only sends for it. So its mail does not have to come here.".to_string(),
+        ),
+        Status::Missing => check(
+            Outcome::Problem,
+            "The domain has no MX record, which names the server that takes its mail. Mail to it is returned or lost.".to_string(),
+        )
+        .fix(
+            Fix::new(format!(
+                "If the domain is only sent from, set the record to \"0 .\" instead, which says that it takes no mail. {point_here}"
+            ))
+            .page("domains"),
+        ),
+        Status::Different | Status::Problem if none => check(
+            Outcome::Advice,
+            "DNS says that the domain takes no mail. That is right for one that is only sent from; what is written to its addresses is returned.".to_string(),
+        )
+        .what("none")
+        .fix(
+            Fix::new(format!("If people are to write to it, change that. {point_here}"))
+                .page("domains"),
+        ),
+        // It may be meant, so it is no warning, which could not be dismissed.
+        Status::Different | Status::Problem => check(
+            Outcome::Advice,
+            format!(
+                "{} That is right if the mail is read there and this server only sends for the domain.",
+                describe(record)
+            ),
+        )
+        .what("elsewhere")
+        .names(record.published.iter().cloned())
+        .fix(
+            Fix::new(format!(
+                "If the mail is to arrive here, first see that every address of the domain exists on this server; from then on none of it goes where it goes now. {point_here}"
+            ))
+            .page("domains"),
+        ),
+    }
+}
+
+/// The checks that only matter where a domain's mail arrives.
+fn not_needed(id: &str, title: &str) -> Check {
+    Check::new(
+        id,
+        title,
+        Outcome::Ok,
+        "The domain's mail does not come to this server, so there is nothing to set up for that here.",
+    )
+}
+
+fn one_domain(
+    local: &Local,
+    domain: &Domain,
+    host: Option<&Host>,
+    with_others: &[String],
+    probe: Result<&DomainProbe, &str>,
+) -> Vec<Check> {
     let mut checks = Vec::new();
     let groups = probe.map(|probe| Groups::of(&domain.name, &probe.records));
     let of = |pick: for<'a> fn(&'a Groups<'a>) -> &'a [&'a RecordCheck]| {
@@ -88,18 +231,15 @@ fn one_domain(local: &Local, domain: &Domain, probe: Result<&DomainProbe, &str>)
     };
     let name = domain.name.as_str();
 
-    checks.push(judge(
-        &Record {
-            id: "mx",
-            title: format!("{name}: where its mail goes (MX)"),
-            ok: "Other servers find this one when they have mail for the domain.",
-            missing: "The domain has no MX record, which names the server that takes its mail. Mail to it is returned or lost.",
-            when_missing: Outcome::Problem,
-            when_wrong: Outcome::Warning,
-        },
+    checks.push(mx(local, name, of(|groups| &groups.mx)));
+    let only_sends = only_sends(local, name, of(|groups| &groups.mx));
+    checks.push(spf(
+        local,
+        name,
+        host,
         of(|groups| &groups.mx),
+        of(|groups| &groups.spf),
     ));
-    checks.push(spf(local, name, of(|groups| &groups.spf)));
     checks.push(if domain.dkim_keys == 0 {
         Check::new(
             "dkim",
@@ -108,22 +248,12 @@ fn one_domain(local: &Local, domain: &Domain, probe: Result<&DomainProbe, &str>)
             "Mail from the domain is not signed. The large mailbox providers expect a signature and put mail without one in the spam folder more often.",
         )
         .fix(
-            Fix::new("Create a signing key for the domain, then add the record it shows at your DNS provider.")
+            Fix::new("Create a signing key for the domain, then add the record it shows at your DNS provider. If DNS already has a key by that name, choose another name than \"rmail\": it belongs to a server that signs with it.")
                 .page("domains")
-                .command(format!("sudo rmail_ctl dkim add {name} default")),
+                .command(format!("sudo rmail_ctl dkim add {name} rmail")),
         )
     } else {
-        judge(
-            &Record {
-                id: "dkim",
-                title: format!("{name}: signature on outgoing mail (DKIM)"),
-                ok: "Mail is signed, and the key in DNS is the one this server signs with.",
-                missing: "Mail from the domain is signed, but the public key is not in DNS, so nobody can verify the signature.",
-                when_missing: Outcome::Problem,
-                when_wrong: Outcome::Problem,
-            },
-            of(|groups| &groups.dkim),
-        )
+        dkim(name, of(|groups| &groups.dkim))
     });
     let dmarc_records = of(|groups| &groups.dmarc);
     let summary = local
@@ -132,10 +262,23 @@ fn one_domain(local: &Local, domain: &Domain, probe: Result<&DomainProbe, &str>)
         .ok()
         .and_then(|reports| reports.iter().find(|report| report.domain == name));
     checks.extend(dmarc(name, dmarc_records, summary));
+    let title = |what: &str| format!("{name}: {what}");
+    if only_sends {
+        // Following any of these would send people, or other servers, to one
+        // that does not have the mail.
+        if local.config.security.mta_sts_mode != MtaStsMode::None {
+            checks.push(not_needed("mta_sts", &title(MTA_STS)));
+        }
+        checks.push(not_needed("tls_rpt", &title(TLS_RPT)));
+        checks.push(not_needed("autoconfig", &title(AUTOCONFIG)));
+        checks.push(not_needed("postmaster", &title(POSTMASTER)));
+        return checks.into_iter().map(|check| check.about(name)).collect();
+    }
     if local.config.security.mta_sts_mode != MtaStsMode::None {
         checks.push(mta_sts(
             local,
             name,
+            with_others,
             of(|groups| &groups.mta_sts),
             probe.ok().and_then(|probe| probe.policy.as_ref()),
         ));
@@ -143,7 +286,7 @@ fn one_domain(local: &Local, domain: &Domain, probe: Result<&DomainProbe, &str>)
     checks.push(judge(
         &Record {
             id: "tls_rpt",
-            title: format!("{name}: reports about encryption (TLS-RPT)"),
+            title: title(TLS_RPT),
             ok: "Other servers know where to report trouble with encrypted delivery to you.",
             missing: "Other servers have no address to report to when they cannot deliver mail to you encrypted, so you would not learn about it.",
             when_missing: Outcome::Advice,
@@ -154,7 +297,7 @@ fn one_domain(local: &Local, domain: &Domain, probe: Result<&DomainProbe, &str>)
     checks.push(judge(
         &Record {
             id: "autoconfig",
-            title: format!("{name}: automatic setup of mail apps"),
+            title: title(AUTOCONFIG),
             ok: "Mail and calendar apps find this server from an email address alone.",
             missing: "Mail and calendar apps cannot find this server from an email address alone, so people have to type in host names and ports.",
             when_missing: Outcome::Advice,
@@ -253,13 +396,20 @@ fn judge(record: &Record, found: Result<&[&RecordCheck], &str>) -> Check {
         } else {
             record.when_wrong
         };
-        return check(outcome, detail).fix(publish(&wrong));
+        return check(outcome, detail)
+            .names(
+                wrong
+                    .iter()
+                    .map(|check| format!("{} {} {:?}", check.kind, check.name, check.status)),
+            )
+            .fix(publish(&wrong));
     }
     if let Some(unknown) = found.iter().find(|check| check.status == Status::Unknown) {
         return check(Outcome::NotChecked, describe(unknown));
     }
     match found.iter().find(|check| check.status == Status::Improve) {
         Some(improve) => check(Outcome::Advice, describe(improve))
+            .what(describe(improve))
             .fix(Fix::new("Change the record at your DNS provider.").page("domains")),
         None => check(Outcome::Ok, record.ok.to_string()),
     }
@@ -278,8 +428,16 @@ fn describe(check: &RecordCheck) -> String {
 fn publish(records: &[&RecordCheck]) -> Fix {
     Fix::new(match records {
         [one] => format!(
-            "At your DNS provider, set the {} record {} to: {}",
-            one.kind, one.name, one.value
+            "At your DNS provider, {}set the {} record {} to: {}",
+            // Two of a kind make receivers ignore both.
+            if one.published.len() > 1 && one.kind == "TXT" {
+                "delete all but one of these records and "
+            } else {
+                ""
+            },
+            one.kind,
+            one.name,
+            one.value
         ),
         _ => {
             "Add the records at your DNS provider. The console lists them, ready to copy or to download as a file."
@@ -289,17 +447,92 @@ fn publish(records: &[&RecordCheck]) -> Fix {
     .page("domains")
 }
 
-fn spf(local: &Local, name: &str, found: Result<&[&RecordCheck], &str>) -> Check {
+fn dkim(name: &str, found: Result<&[&RecordCheck], &str>) -> Check {
+    let check = judge(
+        &Record {
+            id: "dkim",
+            title: format!("{name}: signature on outgoing mail (DKIM)"),
+            ok: "Mail is signed, and the key in DNS is the one this server signs with.",
+            missing: "Mail from the domain is signed, but the public key is not in DNS, so nobody can verify the signature.",
+            when_missing: Outcome::Problem,
+            when_wrong: Outcome::Problem,
+        },
+        found,
+    );
+    let (Outcome::Problem, Ok(found)) = (check.result, found) else {
+        return check;
+    };
+    let wrong = found
+        .iter()
+        .filter(|record| !record.status.works() && record.status != Status::Unknown)
+        .copied()
+        .collect::<Vec<_>>();
+    let mut fix = publish(&wrong);
+    if wrong.iter().any(|record| record.status != Status::Missing) {
+        fix.text = format!(
+            "If the key in DNS belongs to another server that signs for the domain, leave it: delete the key here and add one by another name. Otherwise replace it. {}",
+            fix.text
+        );
+    }
+    let working = found.iter().filter(|record| record.status.works()).count();
+    if working == 0 {
+        return check.fix(fix);
+    }
+    // Every message is signed with each key, and one good signature will do.
+    let names = wrong
+        .iter()
+        .map(|record| record.name.as_str())
+        .collect::<Vec<_>>();
+    Check::new(
+        "dkim",
+        &check.title,
+        Outcome::Warning,
+        format!(
+            "Mail is signed with {}, and for {} the right public key is not in DNS: {}. Receivers go by the other signature, unless it is of a kind they do not know.",
+            plural(found.len() as u64, "key"),
+            wrong.len(),
+            listed(&names)
+        ),
+    )
+    .fix(fix)
+}
+
+/// `mx` is what was found of the domain's MX record, which the usual SPF
+/// record refers to.
+fn spf(
+    local: &Local,
+    name: &str,
+    host: Option<&Host>,
+    mx: Result<&[&RecordCheck], &str>,
+    found: Result<&[&RecordCheck], &str>,
+) -> Check {
     let title = format!("{name}: servers that may send its mail (SPF)");
+    let judged = judge(
+        &Record {
+            id: "spf",
+            title: title.clone(),
+            ok: "The domain says that this server may send its mail.",
+            missing: "Nothing in DNS says which servers may send mail for the domain, so receivers trust its mail less and forgeries are harder to spot.",
+            when_missing: Outcome::Warning,
+            when_wrong: Outcome::Problem,
+        },
+        found,
+    );
+    let (Ok([found]), Some(host)) = (found, host) else {
+        return judged;
+    };
+    let relay = local.smarthost.as_ref().ok().and_then(Option::as_ref);
+    let for_anyone = |record: &String| {
+        record
+            .split_whitespace()
+            .any(|term| matches!(term.to_ascii_lowercase().as_str(), "all" | "+all"))
+    };
     // Mail leaves from the relay's addresses, so it does not matter whether
     // the record covers this server's. Whether it covers the relay's only its
     // operator can tell.
-    if let (Ok(Some(relay)), Ok([record])) = (&local.smarthost, found)
-        && let [published] = record.published.as_slice()
-        && record.status != Status::Unknown
-        && !published
-            .split_whitespace()
-            .any(|term| matches!(term.to_ascii_lowercase().as_str(), "all" | "+all"))
+    if let (Some(relay), [published]) = (relay, found.published.as_slice())
+        && found.status != Status::Unknown
+        && !for_anyone(published)
     {
         return Check::new(
             "spf",
@@ -314,17 +547,67 @@ fn spf(local: &Local, name: &str, found: Result<&[&RecordCheck], &str>) -> Check
                 .page("domains"),
         );
     }
-    judge(
-        &Record {
-            id: "spf",
-            title,
-            ok: "The domain says that this server may send its mail.",
-            missing: "Nothing in DNS says which servers may send mail for the domain, so receivers trust its mail less and forgeries are harder to spot.",
-            when_missing: Outcome::Warning,
-            when_wrong: Outcome::Problem,
-        },
-        found,
-    )
+    if !matches!(judged.result, Outcome::Problem | Outcome::Warning) {
+        return judged;
+    }
+    let fix = |text: String| Fix::new(text).page("domains");
+    let own = if relay.is_some() {
+        Vec::new()
+    } else {
+        host.public_addresses()
+    };
+    if found.status == Status::Missing {
+        return judged.fix(if let Some(relay) = relay {
+            // The usual record would name this server and shut out the relay.
+            fix(format!(
+                "Ask the operator of {relay}, through which your mail leaves, what to put in the record; usually it is an \"include:\" of theirs. Whoever else sends for the domain belongs in it as well."
+            ))
+        } else {
+            let covered = matches!(mx, Ok([mx, ..]) if mx.status.works());
+            let value = if covered || own.is_empty() {
+                found.value.clone()
+            } else {
+                record::first(&own)
+            };
+            fix(format!(
+                "If others send mail for the domain too (a newsletter or invoicing service, a website, another server), put what they ask for in front of \"-all\"; without that, their mail will be refused. At your DNS provider, add a TXT record {name}: {value}"
+            ))
+        });
+    }
+    if let Some(broken) = found
+        .published
+        .iter()
+        .find(|published| record::is_broken(published))
+    {
+        return judged.fix(fix(format!(
+            "The record has a mistake in it, so receivers ignore all of it. Correct that first, then check again: {}",
+            super::clip(broken, 500)
+        )));
+    }
+    if matches!(host.addresses, Lookup::Missing) && found.published.len() == 1 {
+        return judged.fix(fix(format!(
+            "First add an address record for {}; see \"The server's name\".",
+            host.name
+        )));
+    }
+    let Some(merged) = record::merged(&found.published, &own) else {
+        return judged.fix(fix(
+            "Merge the records into one by hand that names everyone who is named now, and delete the others. Keep \"v=spf1\" once at the beginning and one \"all\" at the end.".to_string(),
+        ));
+    };
+    judged.fix(fix(if found.published.len() > 1 {
+        format!(
+            "Delete all but one of the TXT records of {name} that begin with v=spf1, and change that one to the following, which names everyone that any of them names. Receivers look up ten names at most for one record (each include, a and mx is at least one), so leave out who no longer sends for the domain. The record: {merged}"
+        )
+    } else if found.published.iter().any(for_anyone) {
+        format!(
+            "Find out who else sends for the domain (a newsletter or invoicing service, a website, another server), and put what they ask for in front of \"~all\"; until then their mail is looked at more closely. Change the TXT record {name} that begins with v=spf1 to: {merged}"
+        )
+    } else {
+        format!(
+            "Add this server to the record. Everyone who may send now still may. Change the TXT record {name} that begins with v=spf1 to: {merged}"
+        )
+    }))
 }
 
 /// The policy (`p=`) of the DMARC record a domain publishes, when there is a
@@ -354,6 +637,19 @@ fn dmarc(
         },
         found,
     );
+    if record.result == Outcome::Problem {
+        // What is suggested for a domain without a record would take back the
+        // policy and the address for reports that somebody chose.
+        let several = found.is_ok_and(|found| found.iter().any(|it| it.published.len() > 1));
+        record = record.fix(
+            Fix::new(if several {
+                format!("At your DNS provider, keep the TXT record _dmarc.{name} that says what you want, and delete the others that begin with v=DMARC1.")
+            } else {
+                format!("At your DNS provider, correct the policy in the TXT record _dmarc.{name}: p=none only asks for reports, p=quarantine has forgeries put in the spam folder, p=reject has them refused. Leave the rest as it is.")
+            })
+            .page("domains"),
+        );
+    }
     let mut checks = Vec::new();
     if let Some(summary) = summary.filter(|summary| summary.messages >= DMARC_MIN_MESSAGES) {
         let policy = found.ok().and_then(published_policy);
@@ -385,7 +681,7 @@ fn dmarc(
                     format!("all but {failed}")
                 }
             );
-            record = record.fix(
+            record = record.what("ready").fix(
                 Fix::new(format!(
                     "At your DNS provider, change p=none to p=quarantine in the TXT record _dmarc.{name}."
                 ))
@@ -414,6 +710,7 @@ fn dmarc(
                         listed(&sources)
                     ),
                 )
+                .amount(failed)
                 .fix(
                     Fix::new("If you know those addresses, add them to the domain's SPF record or have them sign with DKIM. If not, a stricter DMARC policy stops them once your own mail passes.")
                         .page("domains"),
@@ -448,10 +745,11 @@ fn parse_policy(text: &str) -> Option<(String, Vec<String>)> {
 fn mta_sts(
     local: &Local,
     name: &str,
+    with_others: &[String],
     found: Result<&[&RecordCheck], &str>,
     policy: Option<&Policy>,
 ) -> Check {
-    let title = format!("{name}: insisting on encryption (MTA-STS)");
+    let title = format!("{name}: {MTA_STS}");
     let records = judge(
         &Record {
             id: "mta_sts",
@@ -463,6 +761,21 @@ fn mta_sts(
         },
         found,
     );
+    if local.config.security.mta_sts_mode == MtaStsMode::Enforce
+        && with_others.iter().any(|other| other == name)
+    {
+        return Check::new(
+            "mta_sts",
+            &title,
+            Outcome::Advice,
+            "The policy only names this server, but DNS names others as well that take the domain's mail. Whoever follows the policy does not deliver to those, so they are of no help while this one is down.",
+        )
+        .fix(
+            Fix::new("If the others are to help out, go back to \"testing\". If they are not, remove them from the MX records.")
+                .setting("security.mta_sts_mode")
+                .command("sudo rmail_ctl settings set security.mta_sts_mode testing"),
+        );
+    }
     if records.result != Outcome::Ok {
         return records;
     }
@@ -482,17 +795,30 @@ fn mta_sts(
                     && matches!(served.as_str(), "testing" | "enforce") =>
             {
                 if served == "testing" {
+                    // Enforced, a certificate that others do not accept keeps
+                    // all mail out.
+                    let accepted = server::certificate(local).result == Outcome::Ok;
+                    let next = if !with_others.is_empty() {
+                        Fix::new(format!(
+                            "Leave it like this as long as other servers take mail as well, which they do for {}. The policy only names this one, and once it is enforced, nobody would deliver to them while this one is down.",
+                            listed(with_others)
+                        ))
+                        .page("domains")
+                    } else if accepted {
+                        Fix::new("When the reports have shown no failures for a few weeks, choose \"enforce\", then update the record's id at your DNS provider.")
+                            .setting("security.mta_sts_mode")
+                            .command("sudo rmail_ctl settings set security.mta_sts_mode enforce")
+                    } else {
+                        Fix::new("Before anything else, put the certificate in order; see \"Certificate\". If the policy were enforced now, no mail would arrive.")
+                            .page("certificates")
+                    };
                     Check::new(
                         "mta_sts",
                         &title,
                         Outcome::Advice,
                         "The policy works, but it is in testing: other servers report failures and still deliver without encryption.",
                     )
-                    .fix(
-                        Fix::new("When the reports have shown no failures for a few weeks, choose \"enforce\", then update the record's id at your DNS provider.")
-                            .setting("security.mta_sts_mode")
-                            .command("sudo rmail_ctl settings set security.mta_sts_mode enforce"),
-                    )
+                    .fix(next)
                 } else {
                     records
                 }
@@ -543,7 +869,7 @@ pub(super) fn covers(pattern: &str, host: &str) -> bool {
 }
 
 fn role_addresses(local: &Local, name: &str) -> Check {
-    let title = format!("{name}: postmaster and abuse addresses");
+    let title = format!("{name}: {POSTMASTER}");
     let accounts = match &local.accounts {
         Ok(accounts) => accounts,
         Err(error) => return unread("postmaster", &title, "accounts", error),
@@ -579,6 +905,7 @@ fn role_addresses(local: &Local, name: &str) -> Check {
             if missing.len() == 1 { "it" } else { "them" },
         ),
     )
+    .names(missing.iter().cloned())
     .fix(
         Fix::new(format!(
             "Add {} as {} to a mailbox that somebody reads.",

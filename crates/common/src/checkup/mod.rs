@@ -16,12 +16,14 @@
 //! address on a blocklist) is taken from [`outbound::Observed`], which the
 //! console's scheduled deliverability test leaves behind.
 
+mod chain;
 mod dismissed;
 mod domains;
 mod local;
 pub mod outbound;
 mod probe;
 mod server;
+mod spf;
 
 use serde::Serialize;
 
@@ -31,6 +33,8 @@ pub use probe::{Options, Ports, Probes, look_up, probe, reach_clamav, reach_rspa
 
 use crate::terminal::printable;
 
+#[cfg(test)]
+mod applied;
 #[cfg(test)]
 mod tests;
 
@@ -109,6 +113,9 @@ pub struct Check {
     pub fix: Option<Fix>,
     /// The administrator does not want this advice.
     pub dismissed: bool,
+    /// What it is about, to notice when that changes after it was dismissed.
+    #[serde(skip)]
+    extent: dismissed::Extent,
 }
 
 /// Why a check that needs the network has no result.
@@ -116,6 +123,9 @@ const SKIPPED: &str = "This needs the network, which was left out of this run.";
 
 /// Text that quotes DNS, certificates or file names can be of any length.
 const MAX_DETAIL_CHARS: usize = 900;
+/// A fix may end in a record to publish, of which half would do harm. One
+/// that is longer than this is not shown at all.
+const MAX_FIX_CHARS: usize = 4000;
 
 impl Check {
     fn new(id: &str, title: &str, result: Outcome, detail: impl Into<String>) -> Self {
@@ -126,7 +136,26 @@ impl Check {
             detail: detail.into(),
             fix: None,
             dismissed: false,
+            extent: dismissed::Extent::default(),
         }
+    }
+
+    /// Which of several pieces of advice this is, where a check has more.
+    fn what(mut self, what: impl Into<String>) -> Self {
+        self.extent.what = what.into();
+        self
+    }
+
+    /// Whom or what the advice names. It is shown again when one is added.
+    fn names<T: Into<String>>(mut self, names: impl IntoIterator<Item = T>) -> Self {
+        self.extent.names = names.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// How much of it there is. It is shown again when that is clearly more.
+    fn amount(mut self, amount: u64) -> Self {
+        self.extent.amount = amount;
+        self
     }
 
     fn fix(mut self, fix: Fix) -> Self {
@@ -149,7 +178,7 @@ impl Check {
         self.title = clip(&printable(&self.title), 200);
         self.detail = clip(&printable(&self.detail), MAX_DETAIL_CHARS);
         if let Some(fix) = &mut self.fix {
-            fix.text = clip(&printable(&fix.text), MAX_DETAIL_CHARS);
+            fix.text = clip(&printable(&fix.text), MAX_FIX_CHARS);
             // Not shortened, as half a command may do harm.
             for command in &mut fix.commands {
                 *command = printable(command);
@@ -203,18 +232,22 @@ impl Report {
         }
     }
 
-    /// Whether the check `id` can be dismissed now: it is advice.
-    pub fn may_dismiss(&self, id: &str) -> anyhow::Result<()> {
+    /// The check `id`, if it can be dismissed now: it is advice.
+    pub fn dismissible(&self, id: &str) -> anyhow::Result<&Check> {
         match self.checks.iter().find(|check| check.id == id) {
-            Some(check) if check.result == Outcome::Advice => Ok(()),
+            Some(check) if check.result == Outcome::Advice => Ok(check),
             Some(_) => anyhow::bail!("only advice can be dismissed"),
             None => anyhow::bail!("there is no check with this id"),
         }
     }
 
-    /// Only what concerns `domain`.
+    /// Only what concerns `domain`, and whether what is known of it could be
+    /// read.
     pub fn for_domain(mut self, domain: &str) -> Self {
-        self.checks.retain(|check| check.subject() == Some(domain));
+        self.checks.retain(|check| {
+            check.subject() == Some(domain)
+                || (check.id == server::DATA_READABLE && check.result == Outcome::Problem)
+        });
         self.summary = summarize(&self.checks);
         self
     }
@@ -244,10 +277,14 @@ pub fn evaluate(local: &Local, probes: Option<&Probes>) -> Report {
         .into_iter()
         .map(|check| {
             let mut check = check.cleaned();
-            // Only advice can be set aside. When it grows into a warning, it
-            // is shown again.
-            check.dismissed =
-                check.result == Outcome::Advice && local.dismissed.contains(&check.id);
+            // Only advice can be set aside. When it grows into a warning, or
+            // is about more than it was, it is shown again.
+            check.dismissed = check.result == Outcome::Advice
+                && local
+                    .dismissed
+                    .iter()
+                    .flatten()
+                    .any(|(id, seen)| *id == check.id && seen.includes(&check.extent));
             check
         })
         .collect::<Vec<_>>();

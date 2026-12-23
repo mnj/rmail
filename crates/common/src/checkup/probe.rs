@@ -304,7 +304,7 @@ async fn look_up_domain(
     let policy = if local.config.security.mta_sts_mode == MtaStsMode::None {
         None
     } else {
-        timeout_at(deadline, policy(dns, &domain.name, &records, web))
+        timeout_at(deadline, policy(dns, &domain.name, &records, host, web))
             .await
             .unwrap_or_else(|_| Some(Policy::Unreachable("no answer in time".to_string())))
     };
@@ -320,12 +320,14 @@ pub(super) async fn look_up_with(
     let deadline = Instant::now() + DEADLINE;
     let wanted = options.domain.as_deref();
     let name = host_name(local);
-    let host = timeout_at(deadline, Host::resolve(dns, &name))
+    let mut host = timeout_at(deadline, Host::resolve(dns, &name))
         .await
         .unwrap_or_else(|_| Host {
             name,
             addresses: Lookup::Failed("no answer in time".to_string()),
+            seen_from: Vec::new(),
         });
+    host.seen_from = observed(local);
 
     // A loop and not closures over the domains, which rustc cannot show to be
     // `Send` for every lifetime.
@@ -368,15 +370,20 @@ pub(super) async fn look_up_with(
     }
 }
 
-/// The addresses mail leaves from: as seen from outside, if that was tested,
-/// or else those of the host name.
-fn sending_addresses(local: &Local, host: &Host) -> Vec<IpAddr> {
-    let observed = local
+/// The addresses others saw this server connect from in the console's test.
+fn observed(local: &Local) -> Vec<IpAddr> {
+    local
         .outbound
         .as_ref()
         .filter(|observed| super::server::is_recent(local.now, observed.at))
         .map(|observed| observed.addresses.clone())
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+/// The addresses mail leaves from: as seen from outside, if that was tested,
+/// or else those of the host name.
+fn sending_addresses(local: &Local, host: &Host) -> Vec<IpAddr> {
+    let observed = observed(local);
     let mut addresses = match &host.addresses {
         _ if !observed.is_empty() => observed,
         Lookup::Found(addresses) => addresses.clone(),
@@ -598,11 +605,13 @@ pub async fn reach_rspamd(url: &str) -> anyhow::Result<()> {
 // MTA-STS
 
 /// Fetch the policy of `domain` as other servers do (RFC 8461, 3.3), if its
-/// name leads to this server.
+/// name leads to this server. Whoever runs the domain's DNS chooses where the
+/// name leads, so of its addresses only this server's own are connected to.
 async fn policy(
     dns: &impl Dns,
     domain: &str,
     records: &[RecordCheck],
+    host: &Host,
     web: &Web,
 ) -> Option<Policy> {
     let name = format!("mta-sts.{domain}");
@@ -615,8 +624,14 @@ async fn policy(
     };
     let addresses = addresses
         .into_iter()
+        .filter(|ip| host.has(*ip))
         .map(|ip| SocketAddr::new(ip, web.port))
         .collect::<Vec<_>>();
+    if addresses.is_empty() {
+        return Some(Policy::Unreachable(format!(
+            "{name} now leads to another server"
+        )));
+    }
     Some(
         timeout(POLICY_TIMEOUT, fetch(&name, &addresses, web))
             .await

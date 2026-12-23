@@ -541,6 +541,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_setup_check_prints_commands_that_exist() {
+        let commands = rmail_common::test_support::PRINTED_COMMANDS
+            .iter()
+            .filter(|command| command.starts_with("rmail_queuectl "))
+            .collect::<Vec<_>>();
+        assert!(!commands.is_empty());
+        for command in commands {
+            match Cli::try_parse_from(command.split(' ')).map(|cli| cli.command) {
+                Ok(Some(Commands::List { spool, .. })) => {
+                    Spool::parse(&spool).unwrap();
+                }
+                Ok(_) => panic!("{command} is not a list"),
+                Err(error) => panic!("{command}: {error}"),
+            }
+        }
+    }
+
+    #[test]
     fn patterns_match_whole_names() {
         for (pattern, matches) in [
             ("1712.9.eml", true),

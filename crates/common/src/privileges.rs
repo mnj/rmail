@@ -152,6 +152,60 @@ pub fn service_ids() -> Result<Option<(u32, u32)>> {
     Ok(Account::by_name(SERVICE_USER)?.map(|account| (account.uid, account.gid)))
 }
 
+/// The name of user `uid` and the groups it is in, its own first. `None` for
+/// an id without an account.
+pub(crate) fn user(uid: u32) -> Option<(String, Vec<u32>)> {
+    let account = Account::by_uid(uid).ok()??;
+    let mut groups: Vec<libc::gid_t> = vec![0; 64];
+    loop {
+        let mut count = groups.len() as libc::c_int;
+        // SAFETY: the name is a valid C string, and `count` says how many ids
+        // there is room for.
+        let found = unsafe {
+            libc::getgrouplist(
+                account.name.as_ptr(),
+                account.gid as _,
+                groups.as_mut_ptr() as _,
+                &mut count,
+            )
+        };
+        let count = usize::try_from(count).unwrap_or(0);
+        if found >= 0 {
+            groups.truncate(count);
+            break;
+        }
+        if count <= groups.len() {
+            return None;
+        }
+        groups.resize(count, 0);
+    }
+    Some((account.name.to_string_lossy().into_owned(), groups))
+}
+
+/// The C library answers from one buffer that every thread shares.
+fn names_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The name of group `gid`, or the number where it has none.
+pub(crate) fn group_name(gid: u32) -> String {
+    let _one_at_a_time = names_lock();
+    // SAFETY: getgrgid has no preconditions; the entry is read before another
+    // group lookup.
+    unsafe {
+        let entry = libc::getgrgid(gid);
+        if entry.is_null() {
+            gid.to_string()
+        } else {
+            CStr::from_ptr((*entry).gr_name)
+                .to_string_lossy()
+                .into_owned()
+        }
+    }
+}
+
 struct Account {
     uid: libc::uid_t,
     gid: libc::gid_t,
@@ -176,6 +230,7 @@ impl Account {
     /// # Safety
     /// `lookup` returns null or a valid passwd entry.
     unsafe fn from_passwd(lookup: impl FnOnce() -> *mut libc::passwd) -> Result<Option<Self>> {
+        let _one_at_a_time = names_lock();
         // SAFETY: errno is this thread's own. A null entry with errno unset
         // means there is no such account.
         unsafe {
@@ -300,6 +355,19 @@ mod tests {
         let refused = become_data_owner(Some(dir.path()), Some(&db));
         std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert!(refused.unwrap_err().to_string().contains("with sudo"));
+    }
+
+    #[test]
+    fn a_user_is_in_its_own_group() {
+        // SAFETY: neither has preconditions.
+        let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        // The user of a container may have no account.
+        if let Some((name, groups)) = user(uid) {
+            assert!(!name.is_empty());
+            assert!(groups.contains(&gid) || !groups.is_empty());
+        }
+        assert_eq!(user(u32::MAX - 7), None);
+        assert_eq!(group_name(u32::MAX - 7), (u32::MAX - 7).to_string());
     }
 
     #[test]

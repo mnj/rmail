@@ -2648,7 +2648,24 @@ fn run_settings(
 
 #[cfg(test)]
 mod tests {
-    use super::{ServiceCommandOptions, normalize_unit_name, selected_units, take_restart_request};
+    use super::{
+        Cli, ServiceCommandOptions, normalize_unit_name, selected_units, take_restart_request,
+    };
+
+    #[test]
+    fn the_setup_check_prints_commands_that_exist() {
+        for command in rmail_common::test_support::PRINTED_COMMANDS {
+            if command.starts_with("rmail_ctl ")
+                && let Err(error) = <Cli as clap::Parser>::try_parse_from(command.split(' '))
+            {
+                panic!("{command}: {error}");
+            }
+        }
+        assert!(normalize_unit_name("backup").is_err());
+        for service in rmail_common::settings::SERVICES {
+            normalize_unit_name(service).unwrap();
+        }
+    }
 
     #[test]
     fn normalizes_service_short_names() {

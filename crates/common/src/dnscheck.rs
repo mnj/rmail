@@ -266,13 +266,65 @@ impl Verdict {
 pub struct Host {
     pub name: String,
     pub addresses: Lookup<IpAddr>,
+    /// Addresses others saw this server connect from, where that is known.
+    pub seen_from: Vec<IpAddr>,
 }
 
 impl Host {
     pub async fn resolve(dns: &impl Dns, hostname: &str) -> Self {
         let name = plain_name(hostname);
         let addresses = dns.ips(&name).await;
-        Self { name, addresses }
+        Self {
+            name,
+            addresses,
+            seen_from: Vec::new(),
+        }
+    }
+
+    /// The addresses others know this server by: those of its name, or where
+    /// the name leads to a private one from here (a line in `/etc/hosts`, DNS
+    /// with a view for the inside), those it was seen from. Empty when there
+    /// is no telling.
+    pub fn public_addresses(&self) -> Vec<IpAddr> {
+        let public = |addresses: &[IpAddr]| {
+            addresses
+                .iter()
+                .copied()
+                .filter(|ip| crate::deliverability::is_public(*ip))
+                .collect::<Vec<_>>()
+        };
+        let named = match &self.addresses {
+            Lookup::Found(addresses) => public(addresses),
+            _ => Vec::new(),
+        };
+        if named.is_empty() {
+            public(&self.seen_from)
+        } else {
+            named
+        }
+    }
+
+    /// Why nothing can be said about the address others see, when the name
+    /// only has a private one from here.
+    fn hidden(&self) -> Option<String> {
+        match &self.addresses {
+            Lookup::Found(addresses) if self.public_addresses().is_empty() => Some(format!(
+                "Seen from this server, {} has the address {}, which is not the one others see, so there was nothing to compare with.",
+                self.name,
+                addresses
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )),
+            _ => None,
+        }
+    }
+
+    /// Whether `ip` is one of this server's addresses.
+    pub(crate) fn has(&self, ip: IpAddr) -> bool {
+        self.seen_from.contains(&ip)
+            || matches!(&self.addresses, Lookup::Found(ours) if ours.contains(&ip))
     }
 }
 
@@ -353,18 +405,23 @@ fn in_cloudflare(ip: IpAddr) -> bool {
 }
 
 /// Whether `name` is this server: the same name, or one resolving to an
-/// address the host name also resolves to. `None` when a lookup failed.
-async fn names_this_server(dns: &impl Dns, host: &Host, name: &str) -> Option<bool> {
+/// address the host name also resolves to. The error is why there is no
+/// telling.
+async fn names_this_server(dns: &impl Dns, host: &Host, name: &str) -> Result<bool, String> {
     if name == host.name {
-        return Some(true);
+        return Ok(true);
     }
-    let Lookup::Found(ours) = &host.addresses else {
-        return matches!(host.addresses, Lookup::Missing).then_some(false);
-    };
-    match dns.ips(name).await {
-        Lookup::Found(theirs) => Some(theirs.iter().any(|ip| ours.contains(ip))),
-        Lookup::Missing => Some(false),
-        Lookup::Failed(_) => None,
+    match (&host.addresses, dns.ips(name).await) {
+        (Lookup::Missing, _) | (_, Lookup::Missing) => Ok(false),
+        (Lookup::Found(_), Lookup::Found(theirs)) => {
+            if theirs.iter().any(|ip| host.has(*ip)) {
+                return Ok(true);
+            }
+            host.hidden().map_or(Ok(false), Err)
+        }
+        (Lookup::Failed(_), _) | (_, Lookup::Failed(_)) => Err(format!(
+            "Could not resolve {name} to see whether it is this server."
+        )),
     }
 }
 
@@ -391,16 +448,10 @@ async fn check_mx(dns: &impl Dns, domain: &str, host: &Host) -> Verdict {
     let mut ours_is_backup = false;
     for (preference, exchange) in &records {
         match names_this_server(dns, host, exchange).await {
-            Some(true) if *preference == best => return Verdict::ok(published),
-            Some(true) => ours_is_backup = true,
-            Some(false) => {}
-            None => {
-                return Verdict::new(
-                    Status::Unknown,
-                    published,
-                    format!("Could not resolve {exchange} to see whether it is this server."),
-                );
-            }
+            Ok(true) if *preference == best => return Verdict::ok(published),
+            Ok(true) => ours_is_backup = true,
+            Ok(false) => {}
+            Err(reason) => return Verdict::new(Status::Unknown, published, reason),
         }
     }
     if ours_is_backup {
@@ -437,7 +488,7 @@ async fn check_spf(dns: &impl Dns, domain: &str, host: &Host) -> Verdict {
                 Status::Problem,
                 published,
                 format!(
-                    "{count} SPF records are published. Receivers treat that as an error and ignore all of them; merge them into one."
+                    "{count} SPF records are published. Receivers treat that as an error and ignore all of them; merge them into one that names every sender."
                 ),
             );
         }
@@ -452,8 +503,8 @@ async fn check_spf(dns: &impl Dns, domain: &str, host: &Host) -> Verdict {
             "The record ends in +all, which lets any server on the internet send as this domain.",
         );
     }
-    let addresses = match &host.addresses {
-        Lookup::Found(addresses) => addresses,
+    match &host.addresses {
+        Lookup::Found(_) => {}
         Lookup::Missing => {
             return Verdict::new(
                 Status::Problem,
@@ -474,17 +525,21 @@ async fn check_spf(dns: &impl Dns, domain: &str, host: &Host) -> Verdict {
                 ),
             );
         }
-    };
+    }
+    // Mail arrives from the public address, which the record is about.
+    if let Some(reason) = host.hidden() {
+        return Verdict::new(Status::Unknown, published, reason);
+    }
     let mut unknown = false;
-    for ip in addresses {
-        match dns.spf(domain, *ip, &host.name).await {
+    for ip in host.public_addresses() {
+        match dns.spf(domain, ip, &host.name).await {
             SpfVerdict::Pass => {}
             SpfVerdict::NotPass(result) => {
                 return Verdict::new(
                     Status::Problem,
                     published,
                     format!(
-                        "The record does not cover this server's address {ip} (SPF result: {result}), so mail sent from it fails SPF."
+                        "The record does not cover this server's address {ip} (SPF result: {result}), so mail sent from it fails SPF. Add the address to the record, and keep what is there: it lets others send for the domain."
                     ),
                 );
             }
@@ -711,19 +766,20 @@ async fn check_alias(dns: &impl Dns, record: &DnsRecord, host: &Host) -> Verdict
         );
     }
     match &host.addresses {
-        Lookup::Found(ours) if addresses.iter().any(|ip| ours.contains(ip)) => {
-            Verdict::ok(published)
-        }
+        Lookup::Found(_) if addresses.iter().any(|ip| host.has(*ip)) => Verdict::ok(published),
         Lookup::Failed(error) => Verdict::new(
             Status::Unknown,
             published,
             format!("Could not resolve {} to compare: {error}", host.name),
         ),
-        _ => Verdict::new(
-            Status::Different,
-            published,
-            format!("Points somewhere other than {}.", host.name),
-        ),
+        _ => match host.hidden() {
+            Some(reason) => Verdict::new(Status::Unknown, published, reason),
+            None => Verdict::new(
+                Status::Different,
+                published,
+                format!("Points somewhere other than {}.", host.name),
+            ),
+        },
     }
 }
 

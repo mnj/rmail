@@ -37,8 +37,19 @@ pub struct DoctorArgs {
 
 pub async fn run(args: DoctorArgs, config_path: &str) -> Result<u8> {
     let (text, status) = answer(&SystemDns, args, config_path).await?;
-    print!("{text}");
+    print(&mut std::io::stdout().lock(), &text)?;
     Ok(status)
+}
+
+/// Whoever reads the report may stop early, as `head` does. That says nothing
+/// about the server, so the status stays that of the report.
+fn print(out: &mut impl std::io::Write, text: &str) -> Result<()> {
+    match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+        Err(error) if error.kind() != std::io::ErrorKind::BrokenPipe => {
+            Err(error).context("printing the report")
+        }
+        _ => Ok(()),
+    }
 }
 
 /// What to print, and the exit status.
@@ -69,8 +80,7 @@ async fn answer(dns: &impl Dns, args: DoctorArgs, config_path: &str) -> Result<(
     };
     let mut report = checkup::evaluate(&local, probes.as_ref());
     if let Some(id) = &args.dismiss {
-        report.may_dismiss(id)?;
-        checkup::dismiss(Path::new(&db), id)?;
+        checkup::dismiss(Path::new(&db), report.dismissible(id)?)?;
         return Ok((
             format!("{id} is dismissed. To see it again: sudo rmail_ctl doctor --restore {id}\n"),
             0,
@@ -260,6 +270,35 @@ mod tests {
     struct Arguments {
         #[command(flatten)]
         args: DoctorArgs,
+    }
+
+    /// Takes a little and then has no reader any more, as `| head` leaves it.
+    struct Closing(usize, std::io::ErrorKind);
+
+    impl std::io::Write for Closing {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if self.0 == 0 {
+                return Err(self.1.into());
+            }
+            let taken = bytes.len().min(self.0);
+            self.0 -= taken;
+            Ok(taken)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_reader_that_stops_early_is_no_error() {
+        use std::io::ErrorKind;
+        let text = "a line\n".repeat(100);
+        for room in [0, 10, 10_000] {
+            print(&mut Closing(room, ErrorKind::BrokenPipe), &text).unwrap();
+        }
+        // A full disk is one: the report is not all there.
+        print(&mut Closing(10, ErrorKind::StorageFull), &text).unwrap_err();
     }
 
     fn args(line: &[&str]) -> DoctorArgs {

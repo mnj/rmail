@@ -9,6 +9,8 @@ use rusqlite::Connection;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
+use super::chain::Chain;
+use super::dismissed::Extent;
 use super::local::{self, Accounts, Disk, Files, Queue, Refusal, Renewal, Service};
 use super::outbound::{Finding, Observed};
 use super::probe::{self, Answer, Policy, Web, look_up_with};
@@ -22,19 +24,19 @@ use crate::dnscheck::Lookup;
 use crate::heartbeat::State;
 use crate::test_support::Zone;
 
-const DOMAIN: &str = "example.com";
-const HOST: &str = "mail.example.com";
-const IP: &str = "93.184.215.14";
-const NOW: i64 = 1_800_000_000;
-const DAY: i64 = 86_400;
+pub(super) const DOMAIN: &str = "example.com";
+pub(super) const HOST: &str = "mail.example.com";
+pub(super) const IP: &str = "93.184.215.14";
+pub(super) const NOW: i64 = 1_800_000_000;
+pub(super) const DAY: i64 = 86_400;
 
 /// A server's directories, with a database in them.
-struct Server {
-    dir: tempfile::TempDir,
+pub(super) struct Server {
+    pub(super) dir: tempfile::TempDir,
 }
 
 impl Server {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let server = Self {
             dir: tempfile::tempdir().unwrap(),
         };
@@ -52,7 +54,7 @@ impl Server {
     }
 
     /// With an account and a signing key.
-    fn set_up() -> Self {
+    pub(super) fn set_up() -> Self {
         let server = Self::new();
         crate::db::init_db(server.db()).unwrap();
         crate::settings::open(server.db()).unwrap();
@@ -72,11 +74,11 @@ impl Server {
         server
     }
 
-    fn mail_root(&self) -> PathBuf {
+    pub(super) fn mail_root(&self) -> PathBuf {
         self.dir.path().join("mail")
     }
 
-    fn db(&self) -> PathBuf {
+    pub(super) fn db(&self) -> PathBuf {
         self.dir.path().join("rmail.db")
     }
 
@@ -88,7 +90,7 @@ impl Server {
             .into_owned()
     }
 
-    fn set(&self, values: &[(&str, serde_json::Value)]) {
+    pub(super) fn set(&self, values: &[(&str, serde_json::Value)]) {
         let changes = values
             .iter()
             .map(|(key, value)| (key.to_string(), value.clone()))
@@ -96,14 +98,14 @@ impl Server {
         crate::settings::update(&mut crate::settings::open(self.db()).unwrap(), &changes).unwrap();
     }
 
-    fn sql(&self, statement: &str) {
+    pub(super) fn sql(&self, statement: &str) {
         Connection::open(self.db())
             .unwrap()
             .execute_batch(statement)
             .unwrap();
     }
 
-    fn gather(&self) -> Local {
+    pub(super) fn gather(&self) -> Local {
         Local::gather(&self.config()).unwrap()
     }
 }
@@ -122,7 +124,7 @@ fn service(name: &'static str) -> Service {
 }
 
 /// A server that every check is content with, as far as it says itself.
-fn healthy() -> Local {
+pub(super) fn healthy() -> Local {
     static SAMPLE: std::sync::OnceLock<Local> = std::sync::OnceLock::new();
     SAMPLE.get_or_init(sample).clone()
 }
@@ -130,8 +132,10 @@ fn healthy() -> Local {
 fn sample() -> Local {
     let mut local = Server::set_up().gather();
     local.now = NOW;
+    local.ipv6 = true;
+    local.others_listening = Vec::new();
     let global = &mut local.config.global;
-    let everywhere = |port: u16| Some(vec![format!("[::]:{port}")]);
+    let everywhere = |port: u16| Some(vec![format!("0.0.0.0:{port}"), format!("[::]:{port}")]);
     global.listeners.smtp = everywhere(25);
     global.listeners.smtps = everywhere(465);
     global.listeners.imaps = everywhere(993);
@@ -190,6 +194,8 @@ fn sample() -> Local {
         key_error: None,
         key_path: "/etc/rmail/key.pem".into(),
         key_exposed: false,
+        key_access: local::Access::Owner,
+        chain: Chain::Complete,
     };
     local.renewal = Ok(Renewal {
         last_success: Some(NOW - 10 * DAY),
@@ -213,6 +219,7 @@ fn sample() -> Local {
     local.backups = Ok(local::Backups {
         local: done("/var/backups/rmail"),
         offsite: done("sftp://backup.example.net"),
+        nightly: true,
     });
     local.disks = vec![Ok(Disk {
         holds: vec!["mail", "the database"],
@@ -233,7 +240,7 @@ fn sample() -> Local {
     local
 }
 
-fn zone(local: &Local) -> Zone {
+pub(super) fn zone(local: &Local) -> Zone {
     let zone = Zone::of(HOST, IP).publish(&local.domains.as_ref().unwrap()[0].records);
     zone.txt(
         "_dmarc.example.com",
@@ -245,7 +252,7 @@ const POLICY: &str =
     "version: STSv1\r\nmode: enforce\r\nmx: mail.example.com\r\nmax_age: 604800\r\n";
 
 /// What the network says about [`healthy`], with DNS as `zone` has it.
-async fn probed(local: &Local, zone: &Zone) -> Probes {
+pub(super) async fn probed(local: &Local, zone: &Zone) -> Probes {
     // The ports of the sample are not there to be tried, and its policy is
     // not there to be fetched.
     let options = Options {
@@ -281,14 +288,14 @@ async fn probed(local: &Local, zone: &Zone) -> Probes {
 }
 
 /// The result of one check, `None` when it was not made.
-fn result(report: &Report, id: &str) -> Option<Outcome> {
+pub(super) fn result(report: &Report, id: &str) -> Option<Outcome> {
     let mut found = report.checks.iter().filter(|check| check.id == id);
     let check = found.next()?;
     assert!(found.next().is_none(), "{id} is there twice");
     Some(check.result)
 }
 
-fn detail<'a>(report: &'a Report, id: &str) -> &'a str {
+pub(super) fn detail<'a>(report: &'a Report, id: &str) -> &'a str {
     &report
         .checks
         .iter()
@@ -349,6 +356,7 @@ async fn ids_do_not_change() {
             "certificate_key",
             "certificate_renewal",
             "data_permissions",
+            "data_readable",
             "disk_space",
             "dkim:example.com",
             "dmarc:example.com",
@@ -465,10 +473,19 @@ async fn ports_have_to_answer_and_be_open_to_others() {
     };
     let here = "127.0.0.1:2525";
     assert_eq!(after("listener_smtp", listen(here)).await, Some(Warning));
-    assert_eq!(
-        after("listener_smtp", listen("0.0.0.0:2525")).await,
-        Some(Warning)
-    );
+    // Somebody came in, so a router passes port 25 on to it.
+    let mapped = listen("0.0.0.0:2525");
+    assert_eq!(after("listener_smtp", &mapped).await, Some(Ok));
+    let unheard = |local: &mut Local, probes: &mut Probes| {
+        mapped(local, probes);
+        local.inbound = Result::Ok(None);
+    };
+    assert_eq!(after("listener_smtp", unheard).await, Some(Warning));
+    let proxied = |local: &mut Local, probes: &mut Probes| {
+        listen(here)(local, probes);
+        local.config.security.proxy_protocol_trusted_networks = vec!["127.0.0.1/32".into()];
+    };
+    assert_eq!(after("listener_smtp", proxied).await, Some(Ok));
     assert_eq!(
         after("listener_submission", listen(here)).await,
         Some(Advice)
@@ -835,7 +852,7 @@ async fn a_domains_records_have_to_be_there_and_be_right() {
         zone.mx(DOMAIN, &[(10, "mx.elsewhere.example")])
             .ips("mx.elsewhere.example", &["198.51.100.7"])
     };
-    assert_eq!(with_zone("mx:example.com", elsewhere).await, Some(Warning));
+    assert_eq!(with_zone("mx:example.com", elsewhere).await, Some(Advice));
     for (id, name, value, expected) in [
         ("spf", DOMAIN, "v=spf1 +all", Problem),
         ("spf", DOMAIN, "v=spf1 ip4:192.0.2.1 -all", Problem),
@@ -872,6 +889,109 @@ async fn a_domains_records_have_to_be_there_and_be_right() {
         after("domains", |local, _| local.domains = Err("locked".into())).await,
         Some(NotChecked)
     );
+}
+
+/// Many domains are only there to send from, or are read elsewhere.
+#[tokio::test]
+async fn a_domain_that_only_sends_needs_nothing_to_receive() {
+    let mut local = healthy();
+    local.accounts.as_mut().unwrap().addresses.clear();
+    let receiving = ["mx", "mta_sts", "tls_rpt", "autoconfig", "postmaster"];
+    let elsewhere = |zone: Zone| {
+        zone.mx(DOMAIN, &[(10, "mx.elsewhere.example")])
+            .ips("mx.elsewhere.example", &["198.51.100.7"])
+    };
+    let nothing = |zone: Zone| {
+        zone.without(DOMAIN)
+            .without("_mta-sts.example.com")
+            .without("_smtp._tls.example.com")
+            .without("autoconfig.example.com")
+            .txt(DOMAIN, &["v=spf1 ip4:93.184.215.14 -all"])
+    };
+    for zone in [nothing(zone(&local)), elsewhere(nothing(zone(&local)))] {
+        let report = evaluate(&local, Some(&probed(&local, &zone).await));
+        for id in receiving {
+            let id = format!("{id}:{DOMAIN}");
+            assert_eq!(result(&report, &id), Some(Outcome::Ok), "{id}");
+        }
+        // It is sent from, though.
+        let without = zone.without(DOMAIN);
+        let report = evaluate(&local, Some(&probed(&local, &without).await));
+        assert_eq!(result(&report, "spf:example.com"), Some(Outcome::Warning));
+    }
+
+    // With addresses here, mail that goes elsewhere may be meant: it can be
+    // dismissed, until it goes somewhere else again.
+    let server = Server::set_up();
+    let mut local = healthy();
+    let null = |zone: Zone| zone.mx(DOMAIN, &[(0, "")]);
+    for zone in [null(zone(&local)), elsewhere(zone(&local))] {
+        let probes = probed(&local, &zone).await;
+        let report = evaluate(&local, Some(&probes));
+        assert_eq!(result(&report, "mta_sts:example.com"), Some(Outcome::Ok));
+        let advice = report.dismissible("mx:example.com").unwrap();
+        assert!(!advice.dismissed, "{advice:?}");
+        dismiss(&server.db(), advice).unwrap();
+        local.dismissed = server.gather().dismissed;
+        let report = evaluate(&local, Some(&probes));
+        assert_eq!(report.summary.dismissed, 1);
+    }
+}
+
+/// One good signature is enough for a message.
+#[tokio::test]
+async fn one_of_two_keys_that_is_not_published_is_no_problem_yet() {
+    let id = "dkim:example.com";
+    let server = Server::set_up();
+    let algorithm = crate::dkim::Algorithm::Ed25519;
+    crate::dkim::add_key(&server.db(), DOMAIN, "second", algorithm, None).unwrap();
+    let mut local = healthy();
+    let keys = &server.gather().domains.unwrap()[0].records;
+    let domain = &mut local.domains.as_mut().unwrap()[0];
+    domain.records.retain(|it| !it.name.contains("_domainkey"));
+    let keys = keys.iter().filter(|it| it.name.contains("_domainkey"));
+    domain.records.extend(keys.cloned());
+    domain.dkim_keys = 2;
+    let judged = async |zone: Zone| evaluate(&local, Some(&probed(&local, &zone).await));
+    assert_eq!(result(&judged(zone(&local)).await, id), Some(Outcome::Ok));
+    let second = "second._domainkey.example.com";
+    let report = judged(zone(&local).without(second)).await;
+    assert_eq!(result(&report, id), Some(Outcome::Warning));
+    assert!(
+        detail(&report, id).contains(second),
+        "{}",
+        detail(&report, id)
+    );
+    assert!(!detail(&report, id).contains("nobody"));
+    let neither = zone(&local)
+        .without(second)
+        .without("default._domainkey.example.com");
+    assert_eq!(result(&judged(neither).await, id), Some(Outcome::Problem));
+}
+
+/// Debian puts the server's name next to 127.0.1.1 in `/etc/hosts`, and DNS
+/// may answer differently inside. What others see is not known then.
+#[tokio::test]
+async fn a_private_address_for_the_own_name_is_no_reason_to_complain() {
+    let ids = ["spf:example.com", "reverse_dns"];
+    for ip in ["127.0.1.1", "192.168.1.2", "fd00::5"] {
+        let mut local = healthy();
+        let zone = zone(&local)
+            .txt(DOMAIN, &["v=spf1 ip4:93.184.215.14 -all"])
+            .ips(HOST, &[ip]);
+        // The console has seen which address mail leaves from.
+        let probes = probed(&local, &zone).await;
+        let report = evaluate(&local, Some(&probes));
+        assert_eq!(result(&report, "spf:example.com"), Some(Outcome::Ok));
+        assert_eq!(result(&report, "reverse_dns"), Some(Outcome::NotChecked));
+        local.outbound = None;
+        let probes = probed(&local, &zone).await;
+        let report = evaluate(&local, Some(&probes));
+        for id in ids {
+            assert_eq!(result(&report, id), Some(Outcome::NotChecked), "{id} {ip}");
+        }
+        assert_eq!(report.summary.problems, 0, "{report:?}");
+    }
 }
 
 /// With a relay the record has to name the relay's addresses, which only its
@@ -1108,6 +1228,7 @@ async fn backups_have_to_be_recent_and_elsewhere() {
                     local.backups = Result::Ok(local::Backups {
                         local: made.clone(),
                         offsite: made,
+                        nightly: true,
                     });
                 })
                 .await,
@@ -1115,6 +1236,33 @@ async fn backups_have_to_be_recent_and_elsewhere() {
                 "{id}"
             );
         }
+    }
+    // Somebody who backs up in another way has dismissed this, and made one
+    // by hand some day. That is no promise of more.
+    let server = Server::set_up();
+    let mut local = healthy();
+    local.backups = Result::Ok(local::Backups::default());
+    let report = evaluate(&local, None);
+    dismiss(&server.db(), report.dismissible("backup").unwrap()).unwrap();
+    local.dismissed = server.gather().dismissed;
+    for (made, expected) in [
+        (outcome(Some(NOW - DAY), None), Ok),
+        (outcome(Some(NOW - 5 * DAY), None), Advice),
+        (outcome(Some(NOW - DAY), Some(NOW - 60)), Advice),
+    ] {
+        let mut local = local.clone();
+        local.backups = Result::Ok(local::Backups {
+            local: made.clone(),
+            offsite: made,
+            nightly: false,
+        });
+        let report = evaluate(&local, None);
+        let check = report.checks.iter().find(|it| it.id == "backup").unwrap();
+        assert_eq!(
+            (check.result, check.dismissed),
+            (expected, expected == Advice)
+        );
+        assert_eq!(result(&report, "backup_offsite"), Some(expected));
     }
     let none = |local: &mut Local, _: &mut Probes| {
         local.backups = Result::Ok(local::Backups::default());
@@ -1192,6 +1340,24 @@ async fn disks_files_and_the_queue_are_looked_at() {
         .await,
         Some(Ok)
     );
+    // Nobody even tries: the service is there and does nothing.
+    let stuck = |it: &mut Queue| (it.waiting, it.oldest) = (300, Some(NOW - 5 * DAY));
+    let report = |change: fn(&mut Queue)| {
+        let mut local = healthy();
+        change(local.queue.as_mut().unwrap());
+        evaluate(&local, None)
+    };
+    assert_eq!(after(id, queue(stuck)).await, Some(Warning));
+    let said = report(stuck);
+    assert!(detail(&said, id).contains("300 messages are waiting"));
+    assert!(detail(&said, id).contains("none was even tried"));
+    let one = report(|it| (it.waiting, it.oldest) = (1, Some(NOW - 2 * DAY)));
+    assert!(detail(&one, id).contains("1 message is waiting"));
+    // Many at once, however new.
+    let many = |it: &mut Queue| (it.waiting, it.oldest) = (26, Some(NOW - 60));
+    assert_eq!(after(id, queue(many)).await, Some(Warning));
+    let some = |it: &mut Queue| (it.waiting, it.oldest) = (25, Some(NOW - 60));
+    assert_eq!(after(id, queue(some)).await, Some(Ok));
     assert_eq!(after(id, queue(|it| it.failed = 2)).await, Some(Advice));
     assert_eq!(
         after(id, |local, _| local.queue = Err("denied".into())).await,
@@ -1367,28 +1533,223 @@ async fn the_worst_comes_first_and_decides_the_exit_status() {
 async fn only_advice_is_dismissed_and_comes_back_when_it_grows() {
     let server = Server::set_up();
     let id = "admin_two_factor";
-    dismiss(&server.db(), id).unwrap();
-    dismiss(&server.db(), id).unwrap();
     let mut local = healthy();
-    local.dismissed = server.gather().dismissed;
     local.admin_two_factor = Ok(false);
+    let report = evaluate(&local, None);
+    report.dismissible("queue").unwrap_err();
+    report.dismissible("nonsense").unwrap_err();
+    let advice = report.dismissible(id).unwrap();
+    dismiss(&server.db(), advice).unwrap();
+    dismiss(&server.db(), advice).unwrap();
+    local.dismissed = server.gather().dismissed;
     let report = evaluate(&local, None);
     let check = report.checks.last().unwrap();
     assert_eq!((check.id.as_str(), check.dismissed), (id, true));
     assert_eq!((report.summary.dismissed, report.summary.advice), (1, 0));
-    report.may_dismiss(id).unwrap();
-    report.may_dismiss("queue").unwrap_err();
-    report.may_dismiss("nonsense").unwrap_err();
 
     local.config.global.listeners.admin = Some(vec!["0.0.0.0:8080".into()]);
     let report = evaluate(&local, None);
     assert_eq!(report.checks[0].id, id);
     assert!(!report.checks[0].dismissed);
-    report.may_dismiss(id).unwrap_err();
+    report.dismissible(id).unwrap_err();
 
     assert!(restore(&server.db(), id).unwrap());
     assert!(!restore(&server.db(), id).unwrap());
-    assert!(server.gather().dismissed.is_empty());
+    assert!(server.gather().dismissed.unwrap().is_empty());
+}
+
+/// Whoever sets something aside has seen it as it is then. Each pair is what
+/// was dismissed, and the same check later: whether it is still hidden.
+#[tokio::test]
+async fn dismissed_advice_returns_when_it_is_about_something_else_or_more() {
+    type Change = fn(&mut Local);
+    fn failed(local: &mut Local, count: usize) {
+        local.queue.as_mut().unwrap().failed = count;
+    }
+    fn size(local: &mut Local, bytes: usize) {
+        local.config.security.max_message_bytes = bytes;
+    }
+    fn catchall(local: &mut Local, domains: &[&str]) {
+        local.accounts.as_mut().unwrap().catchalls = domains
+            .iter()
+            .map(|domain| (domain.to_string(), "alice@example.com".to_string()))
+            .collect();
+    }
+    let cases: [(&str, Change, Change, bool); 9] = [
+        ("queue", |it| failed(it, 1), |it| failed(it, 4), true),
+        ("queue", |it| failed(it, 1), |it| failed(it, 5001), false),
+        ("queue", |it| failed(it, 900), |it| failed(it, 1500), true),
+        ("queue", |it| failed(it, 900), |it| failed(it, 2), true),
+        (
+            "message_size",
+            |it| size(it, 5 << 20),
+            |it| size(it, 6 << 20),
+            true,
+        ),
+        (
+            "message_size",
+            |it| size(it, 5 << 20),
+            |it| size(it, 1 << 20),
+            false,
+        ),
+        (
+            "message_size",
+            |it| size(it, 5 << 20),
+            |it| size(it, 1 << 30),
+            false,
+        ),
+        (
+            "catchalls",
+            |it| catchall(it, &["a.example", "b.example"]),
+            |it| catchall(it, &["b.example"]),
+            true,
+        ),
+        (
+            "catchalls",
+            |it| catchall(it, &["a.example"]),
+            |it| catchall(it, &["a.example", "b.example"]),
+            false,
+        ),
+    ];
+    for (id, then, now, hidden) in cases {
+        let server = Server::set_up();
+        let mut local = healthy();
+        then(&mut local);
+        let report = evaluate(&local, None);
+        dismiss(&server.db(), report.dismissible(id).unwrap()).unwrap();
+        let mut local = healthy();
+        now(&mut local);
+        local.dismissed = server.gather().dismissed;
+        let report = evaluate(&local, None);
+        let check = report.checks.iter().find(|check| check.id == id).unwrap();
+        assert_eq!(
+            (check.result, check.dismissed),
+            (Outcome::Advice, hidden),
+            "{id}"
+        );
+        // Set aside again, it stays away as it is now.
+        dismiss(&server.db(), check).unwrap();
+        local.dismissed = server.gather().dismissed;
+        assert_eq!(evaluate(&local, None).summary.dismissed, 1, "{id}");
+    }
+}
+
+/// The table as the first version of the check made it.
+#[test]
+fn a_list_of_dismissed_advice_without_extents_is_brought_up_to_date() {
+    let server = Server::set_up();
+    server.sql(
+        "CREATE TABLE dismissed_checks (id TEXT PRIMARY KEY, dismissed_at INTEGER NOT NULL)
+         WITHOUT ROWID;
+         INSERT INTO dismissed_checks VALUES ('backup_offsite', 1), ('gone', 2);",
+    );
+    // What it was about is not known, so it is shown once more.
+    assert_eq!(server.gather().dismissed, Ok(Default::default()));
+    let report = evaluate(&server.gather(), None);
+    let advice = report.dismissible("backup_offsite").unwrap();
+    for _ in 0..2 {
+        dismiss(&server.db(), advice).unwrap();
+        assert!(
+            evaluate(&server.gather(), None)
+                .checks
+                .last()
+                .unwrap()
+                .dismissed
+        );
+    }
+    assert!(restore(&server.db(), "gone").unwrap());
+    // Text that is no extent hides nothing either.
+    server.sql("UPDATE dismissed_checks SET extent = '{'");
+    assert_eq!(server.gather().dismissed, Ok(Default::default()));
+    assert!(Extent::default().includes(&Extent::default()));
+}
+
+/// What cannot be read is no reason to say that all is well.
+#[tokio::test]
+async fn data_that_cannot_be_read_is_a_problem() {
+    let id = "data_readable";
+    // The tables that every service makes when it starts.
+    for table in [
+        "mailboxes",
+        "aliases",
+        "catchalls",
+        "dkim_keys",
+        "transport_routes",
+        "settings",
+        "dmarc_received_reports",
+        "feedback_unrecorded",
+    ] {
+        let server = Server::set_up();
+        assert_eq!(
+            result(&evaluate(&server.gather(), None), id),
+            Some(Outcome::Ok)
+        );
+        server.sql(&format!("PRAGMA foreign_keys = OFF; DROP TABLE {table}"));
+        let report = evaluate(&server.gather(), None);
+        assert_eq!(result(&report, id), Some(Outcome::Problem), "{table}");
+        assert_eq!(report.exit_code(), 2);
+        assert!(
+            detail(&report, id).contains(table),
+            "{}",
+            detail(&report, id)
+        );
+        // Also when only one domain is asked about.
+        assert_eq!(report.for_domain(DOMAIN).exit_code(), 2);
+    }
+    // There, but not what it was.
+    for (table, damage) in [
+        (
+            "mailboxes",
+            "ALTER TABLE mailboxes RENAME COLUMN password_hash TO x",
+        ),
+        (
+            "aliases",
+            "INSERT INTO aliases (address, targets) VALUES (x'ff00', '[]')",
+        ),
+        ("dkim_keys", "UPDATE dkim_keys SET selector = x'ff'"),
+    ] {
+        let server = Server::set_up();
+        server.sql(&format!("PRAGMA ignore_check_constraints = ON; {damage}"));
+        let report = evaluate(&server.gather(), None);
+        assert_eq!(result(&report, id), Some(Outcome::Problem), "{table}");
+    }
+    let mut changes: Vec<fn(&mut Local)> = vec![
+        |it| it.queue = Err("input/output error".into()),
+        |it| it.files = Err("input/output error".into()),
+        |it| it.disks = vec![Err("input/output error".into())],
+        |it| it.inbound = Err("input/output error".into()),
+        |it| it.dismissed = Err("input/output error".into()),
+        |it| it.services = Err("input/output error".into()),
+        |it| it.backups = Err("input/output error".into()),
+        |it| it.renewal = Err("input/output error".into()),
+        |it| it.admin_two_factor = Err("input/output error".into()),
+    ];
+    changes.push(|it| {
+        it.accounts.as_mut().unwrap().unreadable =
+            vec![("alice@example.com".into(), "input/output error".into())];
+    });
+    for change in changes {
+        let mut local = healthy();
+        change(&mut local);
+        let report = evaluate(&local, None);
+        assert_eq!(result(&report, id), Some(Outcome::Problem));
+        assert!(detail(&report, id).contains("input/output error"));
+    }
+}
+
+/// The count of an account's own database, which its quota is held against.
+#[test]
+fn a_mailbox_whose_database_is_damaged_is_named() {
+    let server = Server::set_up();
+    crate::db::set_mailbox_quota(server.db(), "alice@example.com", Some(1 << 30)).unwrap();
+    // One that was never opened has none, which is fine.
+    assert!(server.gather().accounts.unwrap().unreadable.is_empty());
+    let path = crate::imap_state::state_db_path(&server.mail_root(), DOMAIN, "alice");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, "x".repeat(5000)).unwrap();
+    let report = evaluate(&server.gather(), None);
+    assert_eq!(result(&report, "data_readable"), Some(Outcome::Problem));
+    assert!(detail(&report, "data_readable").contains("alice@example.com"));
 }
 
 #[tokio::test]
@@ -1485,10 +1846,15 @@ fn an_old_database_is_read_as_it_is() {
     );
     let local = server.gather();
     assert_eq!(local.accounts.as_ref().unwrap().addresses.len(), 1);
-    assert!(local.dismissed.is_empty());
+    assert!(local.dismissed.as_ref().is_ok_and(|it| it.is_empty()));
     assert!(local.backups.as_ref().is_ok_and(|it| it.offsite.is_none()));
-    assert!(local.refusals.as_ref().is_ok_and(Vec::is_empty));
-    evaluate(&local, None);
+    // Starting the services adds what is missing; until then it is said.
+    let report = evaluate(&local, None);
+    assert_eq!(result(&report, "data_readable"), Some(Outcome::Problem));
+    crate::db::init_db(server.db()).unwrap();
+    crate::settings::open(server.db()).unwrap();
+    let report = evaluate(&server.gather(), None);
+    assert_eq!(result(&report, "data_readable"), Some(Outcome::Ok));
 }
 
 #[test]
@@ -1509,6 +1875,12 @@ fn what_is_wrong_on_disk_is_found() {
     mode(server.dir.path(), 0o755);
     mode(&server.mail_root(), 0o755);
     mode(&server.mail_root().join("example.com"), 0o755);
+    // A disk of its own has this, which belongs to root and is closed.
+    for name in ["lost+found", ".snapshots"] {
+        std::fs::create_dir(server.mail_root().join(name)).unwrap();
+        assert!(local::is_foreign_by_nature(name.as_ref()));
+    }
+    assert!(!local::is_foreign_by_nature("example.com".as_ref()));
     let files = server.gather().files.unwrap();
     assert!(files.foreign.is_empty());
     assert_eq!(
@@ -1658,6 +2030,17 @@ fn only_a_public_address_shows_that_mail_can_come_in() {
     connect(now, "8.8.8.8:4000", "192.168.1.2:587");
     connect(now - 30 * DAY, "8.8.8.8:4000", "192.168.1.2:25");
     connect(now, "nonsense", "");
+    // This check, where port 25 is open on the public address only.
+    connect(now, "8.8.4.4:4000", "8.8.4.4:25");
+    Observed {
+        at: now,
+        port25: Finding::Good(None),
+        blocklists: Finding::Good(None),
+        addresses: vec!["1.1.1.1".parse().unwrap()],
+    }
+    .save(&server.mail_root())
+    .unwrap();
+    connect(now, "1.1.1.1:4000", "192.168.1.2:25");
     assert_eq!(server.gather().inbound, Ok(None));
     connect(now - 60, "[::ffff:8.8.8.8]:4000", "[::ffff:192.168.1.2]:25");
     assert_eq!(server.gather().inbound, Ok(Some(now - 60)));
@@ -1881,6 +2264,51 @@ async fn a_policy_is_not_fetched_from_elsewhere() {
     };
     let probes = look_up_with(&zone, &local, &options, &web).await;
     assert_eq!(probes.domains[DOMAIN].policy, None);
+
+    // Next to ours, an address inside that whoever runs the DNS chose.
+    let inside = std::net::TcpListener::bind("127.0.0.2:0").unwrap();
+    inside.set_nonblocking(true).unwrap();
+    let web = Web {
+        port: inside.local_addr().unwrap().port(),
+        trusted: None,
+    };
+    let zone = zone
+        .ips(HOST, &["127.0.0.1"])
+        .ips("mta-sts.example.com", &["127.0.0.2", "127.0.0.1"]);
+    let probes = look_up_with(&zone, &local, &options, &web).await;
+    let policy = &probes.domains[DOMAIN].policy;
+    assert!(matches!(policy, Some(Policy::Unreachable(_))), "{policy:?}");
+    let nobody = inside.accept().unwrap_err();
+    assert_eq!(nobody.kind(), std::io::ErrorKind::WouldBlock);
+}
+
+/// Two services on every interface, one over IPv6 to itself, and a
+/// connection, as Linux lists them on a machine of this byte order.
+#[test]
+fn the_ports_of_others_are_read_from_the_system() {
+    if cfg!(target_endian = "big") {
+        return;
+    }
+    let table = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid
+   0: 00000000:0019 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 1 1
+   1: 0100007F:0050 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 1 1
+   2: 0100007F:C001 0100007F:0050 01 00000000:00000000 00:00000000 00000000     0        0 1 1
+   3: nonsense
+   4: 0100:19 0:0 0A
+";
+    let v6 = "head
+   0: 00000000000000000000000001000000:0019 00000000000000000000000000000000:0000 0A 0 0 0
+   1: 00000000000000000000000000000000:01BB 00000000000000000000000000000000:0000 0A 0 0 0
+";
+    let read = |table| {
+        local::listening(table)
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(read(table), ["0.0.0.0:25", "127.0.0.1:80"]);
+    assert_eq!(read(v6), ["[::1]:25", "[::]:443"]);
+    assert!(read("").is_empty());
 }
 
 #[tokio::test]

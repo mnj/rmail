@@ -431,6 +431,33 @@ impl Zone {
         self
     }
 
+    /// Replace the records at the names of `records`, as somebody does who
+    /// enters them at a DNS provider.
+    pub fn enter(mut self, records: &[DnsRecord]) -> Self {
+        for record in records {
+            match record.kind {
+                "MX" => drop(self.mx.remove(&record.name)),
+                "CNAME" => {
+                    self.ips.remove(&record.name);
+                }
+                "SRV" => drop(self.srv.remove(&record.name)),
+                _ => {
+                    // Only the one that begins the same way.
+                    let kind = record.value.split([' ', ';']).next().unwrap_or_default();
+                    self.txt
+                        .entry(record.name.clone())
+                        .or_default()
+                        .retain(|have| {
+                            !have
+                                .to_ascii_lowercase()
+                                .starts_with(&kind.to_ascii_lowercase())
+                        });
+                }
+            }
+        }
+        self.publish(records)
+    }
+
     /// Everything filed under `name` is gone.
     pub fn without(mut self, name: &str) -> Self {
         self.txt.remove(name);
@@ -479,24 +506,121 @@ impl Dns for Zone {
     async fn ptr(&self, ip: IpAddr) -> Lookup<String> {
         self.answer(self.ptr.get(&ip).cloned()).await
     }
-    /// Passes when the record says `mx` and the domain's MX has the address.
     async fn spf(&self, domain: &str, ip: IpAddr, _helo: &str) -> SpfVerdict {
-        let says_mx = self
+        let result = self.evaluate_spf(domain, ip, &mut 0);
+        if result == "pass" {
+            SpfVerdict::Pass
+        } else {
+            SpfVerdict::NotPass(result)
+        }
+    }
+}
+
+/// Every form in which the setup check prints a command of rMail itself. The
+/// check's tests print each of them and nothing else, and those of
+/// `rmail_ctl` and `rmail_queuectl` see that they understand them.
+pub const PRINTED_COMMANDS: &[&str] = &[
+    "rmail_ctl acme issue",
+    "rmail_ctl acme issue --test",
+    "rmail_ctl add-mailbox ACCOUNT",
+    "rmail_ctl backup remote",
+    "rmail_ctl dkim add DOMAIN SELECTOR",
+    "rmail_ctl service paths --allow DIRECTORY",
+    "rmail_ctl service restart --unit UNIT",
+    "rmail_ctl service start --unit UNIT",
+    "rmail_ctl set-password ACCOUNT",
+    "rmail_ctl settings set KEY VALUE",
+    "rmail_ctl setup-code",
+    "rmail_queuectl list",
+    "rmail_queuectl list --spool failed",
+];
+
+/// Whether `ip` is in `network` (`192.0.2.0/24`, or one address).
+fn is_in(network: &str, ip: IpAddr) -> bool {
+    let (address, length) = network.split_once('/').unwrap_or((network, ""));
+    let bits = |ip: IpAddr| match ip {
+        IpAddr::V4(ip) => (u128::from(u32::from(ip)) << 96, 32),
+        IpAddr::V6(ip) => (u128::from(ip), 128),
+    };
+    let Ok(address) = address.parse::<IpAddr>() else {
+        return false;
+    };
+    let (ours, whole) = bits(address);
+    let length = length.parse().unwrap_or(whole);
+    address.is_ipv4() == ip.is_ipv4() && (length == 0 || (ours ^ bits(ip).0) >> (128 - length) == 0)
+}
+
+impl Zone {
+    /// RFC 7208 without macros, `exists` and `ptr`.
+    pub fn evaluate_spf(&self, domain: &str, ip: IpAddr, lookups: &mut u32) -> &'static str {
+        let records = self
             .txt
             .get(domain)
             .into_iter()
             .flatten()
-            .any(|record| record.split(' ').any(|term| term == "mx"));
-        let covered = self
-            .mx
-            .get(domain)
-            .into_iter()
-            .flatten()
-            .any(|(_, host)| self.ips.get(host).is_some_and(|ips| ips.contains(&ip)));
-        if says_mx && covered {
-            SpfVerdict::Pass
-        } else {
-            SpfVerdict::NotPass("fail")
+            .filter(|record| {
+                let mut terms = record.split_whitespace();
+                terms
+                    .next()
+                    .is_some_and(|term| term.eq_ignore_ascii_case("v=spf1"))
+            })
+            .collect::<Vec<_>>();
+        let record = match records.as_slice() {
+            [] => return "none",
+            [record] => record.to_ascii_lowercase(),
+            _ => return "permerror",
+        };
+        let has = |name: &str| self.ips.get(name).is_some_and(|ips| ips.contains(&ip));
+        let mut redirect = None;
+        for term in record.split_whitespace().skip(1) {
+            if let Some(target) = term.strip_prefix("redirect=") {
+                redirect = Some(target);
+                continue;
+            }
+            if term.contains('=') {
+                continue;
+            }
+            let (result, term) = match term.as_bytes()[0] {
+                b'-' => ("fail", &term[1..]),
+                b'~' => ("softfail", &term[1..]),
+                b'?' => ("neutral", &term[1..]),
+                b'+' => ("pass", &term[1..]),
+                _ => ("pass", term),
+            };
+            let (name, value) = term.split_once(':').unwrap_or((term, domain));
+            if matches!(name, "a" | "mx" | "include") {
+                *lookups += 1;
+                if *lookups > 10 {
+                    return "permerror";
+                }
+            }
+            let matches = match name {
+                "all" => true,
+                "ip4" | "ip6" => is_in(value, ip),
+                "a" => has(value),
+                "mx" => self
+                    .mx
+                    .get(value)
+                    .into_iter()
+                    .flatten()
+                    .any(|(_, host)| has(host)),
+                "include" => match self.evaluate_spf(value, ip, lookups) {
+                    "pass" => true,
+                    "none" | "permerror" => return "permerror",
+                    _ => false,
+                },
+                _ => return "permerror",
+            };
+            if matches {
+                return result;
+            }
+        }
+        match redirect {
+            Some(target) => match self.evaluate_spf(target, ip, lookups) {
+                "none" => "permerror",
+                result => result,
+            },
+            None => "neutral",
         }
     }
 }
