@@ -11,6 +11,8 @@
 .rail a:hover, .rail button:hover { background: var(--hover); color: var(--text); }
 .rail a[aria-current] { background: var(--selected); color: var(--accent-ink); font-weight: var(--bold); }
 .rail .menu-anchor { display: grid; }
+/* In every view, and quieter than the button above the folders. */
+.rail .rail-write { flex: none; margin-bottom: 6px; }
 .rail-dot { position: absolute; top: 6px; left: calc(50% + 8px); width: 8px; height: 8px; border: 1px solid var(--canvas); border-radius: 50%; background: var(--accent); }
 
 /* A page: a bar with its title and what can be done, and the rest. */

@@ -7,6 +7,7 @@ import { useOffline } from './connection';
 import type { ContactSeed } from './contacts';
 import { useCrypto } from './crypto/hook';
 import { Answer } from './mail/reader';
+import { useComposeKey } from './mail/shortcuts';
 import { useMail } from './mail/state';
 import { MailView } from './mail/view';
 import { nav, useRoute } from './navigation';
@@ -81,12 +82,15 @@ export function Shell({ api, address, canSend, files, onLogout }: { api: Api; ad
   const [minimized, setMinimized] = useState(false);
   const writing = useRef<ComposeHandle>(null);
   const composeCount = useRef(0);
+  /** What had the focus before the window opened, to give it back. */
+  const opener = useRef<Element | null>(null);
 
   /**
    * Open the compose window once its seed (which may fetch the original's
    * HTML) is ready. A message already being written goes to Drafts first.
    */
   async function startCompose(seed: ComposeSeed | Promise<ComposeSeed>) {
+    const active = document.activeElement;
     try {
       const ready = await seed;
       const before = writing.current;
@@ -97,13 +101,35 @@ export function Shell({ api, address, canSend, files, onLogout }: { api: Api; ad
         if (put === 'saved') { flash('The message you were writing is in Drafts'); mail.mailWritten(); }
       }
       setMinimized(false);
+      if (!active?.closest('.compose, .compose-bar')) opener.current = active;
       setCompose({ seed: ready, id: (composeCount.current += 1) });
     } catch (err) {
       fail(err);
     }
   }
 
+  /** Bring the window forward if that draft is what is being written in it: what is in the folder is older. */
+  function alreadyWriting(draftFolder: string, uid: number): boolean {
+    if (!writing.current?.writes(draftFolder, uid)) return false;
+    setMinimized(false);
+    writing.current.focus();
+    return true;
+  }
+
+  // The window is gone: the focus returns to where it came from, if that is still there.
+  useEffect(() => {
+    const from = opener.current;
+    if (compose || !from) return;
+    opener.current = null;
+    if (document.activeElement && document.activeElement !== document.body) return;
+    if (from !== document.body && from instanceof HTMLElement && from.getClientRects().length) from.focus();
+    else if (nav().route.view === 'mail') mail.takeFocus();
+    else main.current?.focus();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [compose]);
+
   async function openDraft(draftFolder: string, uid: number) {
+    if (alreadyWriting(draftFolder, uid)) return;
     try {
       const detail = await api<MessageDetail>(`${folderPath(draftFolder)}/messages/${uid}`);
       await startCompose(draftSeed(api, detail, draftFolder));
@@ -114,8 +140,8 @@ export function Shell({ api, address, canSend, files, onLogout }: { api: Api; ad
   }
 
   /** After sending: offer to undo a message that waits (undo send, or send later). */
-  function sent(result?: SendResult) {
-    mail.draftGone(compose?.seed.draft_uid);
+  function sent(result?: SendResult, replaced?: number) {
+    mail.draftGone(replaced);
     mail.mailWritten();
     const scheduled = result?.scheduled;
     if (!scheduled) return;
@@ -143,6 +169,9 @@ export function Shell({ api, address, canSend, files, onLogout }: { api: Api; ad
     if ((await writing.current?.putAway()) === 'stuck') { setMinimized(false); return; }
     if (await nav().mayLeave()) onLogout();
   }
+
+  const write = canSend ? () => { startCompose({}); } : undefined;
+  useComposeKey(compose !== null && !minimized, write);
 
   const waiting = <p className="muted pane-status">Loading…</p>;
   const page = () => {
@@ -175,12 +204,12 @@ export function Shell({ api, address, canSend, files, onLogout }: { api: Api; ad
   return (
     <div className={`shell ${route.view === 'mail' && mail.open ? 'reading' : ''}`}>
       <button className="skip primary" onClick={() => main.current?.focus()}>Skip to content</button>
-      <Rail view={route.view} mail={mail.place} unread={inbox?.unread ?? 0} files={files} address={address} onSignOut={signOut} />
+      <Rail view={route.view} mail={mail.place} unread={inbox?.unread ?? 0} files={files} address={address} onSignOut={signOut} onCompose={write} />
       <main ref={main} tabIndex={-1}>
         <MailView api={api} mail={mail} address={address} canSend={canSend} offline={offline} hidden={route.view !== 'mail'} composing={compose !== null && !minimized}
           crypto={crypto} organize={organize} awayNote={vacationNote(vacation)} onAway={() => toSettings('away')} onAssistSettings={() => toSettings('organize')}
-          onCompose={() => startCompose({})} onAnswer={answer}
-          onEditDraft={() => { if (mail.selected) startCompose(draftSeed(api, mail.selected, mail.selected.folder)); }}
+          onCompose={write} onAnswer={answer}
+          onEditDraft={() => { if (mail.selected && !alreadyWriting(mail.selected.folder, mail.selected.uid)) startCompose(draftSeed(api, mail.selected, mail.selected.folder)); }}
           onSaveContact={(seed) => { setContactSeed(seed); nav().go({ view: 'contacts' }); }} />
         {route.view !== 'mail' && <Part key={route.view} title={viewTitles[route.view]}>{page()}</Part>}
       </main>

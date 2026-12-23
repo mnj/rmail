@@ -1,17 +1,18 @@
 // The apps, down the left side; on a phone along the bottom.
-import { BookUser, CalendarDays, HardDrive, ListChecks, LogOut, Mail, MoreHorizontal, Settings, StickyNote, UserRound } from 'lucide-react';
+import { BookUser, CalendarDays, HardDrive, ListChecks, LogOut, Mail, MoreHorizontal, PenLine, Settings, StickyNote, UserRound } from 'lucide-react';
 import { nav } from './navigation';
 import { useMedia } from './prefs';
 import { MailRoute, Route, View, formatRoute } from './routes';
 import { Menu, plainClick } from './ui';
 
-export function Rail({ view, mail, unread, files, address, onSignOut }: {
+export function Rail({ view, mail, unread, files, address, onSignOut, onCompose }: {
   view: View;
   /** Where mail was left. */
   mail: MailRoute;
   /** Unread messages in the Inbox. */
   unread: number;
   files: boolean; address: string; onSignOut: () => void;
+  onCompose?: () => void;
 }) {
   const narrow = useMedia('(max-width: 860px)');
   const apps: [Route, string, typeof Mail][] = [
@@ -59,6 +60,7 @@ export function Rail({ view, mail, unread, files, address, onSignOut }: {
   return (
     <nav className="rail" aria-label="Apps">
       <div className="logo" aria-hidden="true">rM</div>
+      {onCompose && <button type="button" className="rail-write" aria-label="Write a new message" title="New message (c)" onClick={onCompose}><PenLine size={20} strokeWidth={1.8} /><span>Write</span></button>}
       {apps.map((app) => link(app))}
       <span className="spacer" />
       {link(settings)}

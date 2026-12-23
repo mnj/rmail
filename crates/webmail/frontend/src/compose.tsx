@@ -1,4 +1,5 @@
 import React, { useEffect, useImperativeHandle, useRef, useState } from 'react';
+import { flushSync } from 'react-dom';
 import { CalendarClock, ChevronDown, Link2, Lock, Minus, Paperclip, PenSquare, Send, Sparkles, Trash2, Type, X } from 'lucide-react';
 import { FileListing, Linked, uploadAsLink } from './filelinks';
 import { Crypto } from './crypto/hook';
@@ -8,6 +9,7 @@ import { EditorHandle, EditorPlugin, RichEditor, escapeHtml, textToHtml } from '
 import {
   Api, Attachment, ComposePrefs, Contact, Identity, MessageDetail, SendResult, addressList, addressParts, formatAddress, formatFullDate, formatSize, otherRecipients, splitAddress,
 } from './types';
+import { Stored, Upload, filesAfterSave } from './draftfiles';
 import { useBack } from './ui';
 
 /** Until the server's own limit is known. */
@@ -17,8 +19,6 @@ const AUTOSAVE_SECONDS = 20;
 /** Longest selection a rewrite takes (rmail_common::compose_ai::MAX_SELECTION_CHARS). */
 const MAX_REWRITE_CHARS = 4000;
 
-type Upload = { filename: string; content_type: string; data: string; size: number };
-type Stored = { folder: string; uid: number; index: number; filename: string; size: number };
 type Format = 'html' | 'text';
 /** Selected text, and how to replace exactly it later (false when it has changed since). */
 type SelectedText = { text: string; replace: (text: string) => boolean };
@@ -35,9 +35,10 @@ export type ComposeSeed = {
   in_reply_to?: string; references?: string;
   stored?: Stored[];
   source?: { folder: string; uid: number; kind: 'reply' | 'forward' };
-  /** The saved draft this continues, and the UIDVALIDITY of its folder. */
+  /** The saved draft this continues, its folder and the UIDVALIDITY of that. */
   draft_uid?: number;
   draft_uidvalidity?: number;
+  draft_folder?: string;
 };
 
 const prefixed = (subject: string, prefix: 'Re' | 'Fwd') =>
@@ -93,7 +94,7 @@ export async function draftSeed(api: Api, message: MessageDetail, folder: string
     html: html ?? undefined, format: html ? 'html' : 'text',
     in_reply_to: message.in_reply_to || undefined, references: message.references || undefined,
     stored: message.attachments.map((a) => ({ folder, uid: message.uid, index: a.index, filename: a.filename, size: a.size })),
-    draft_uid: message.uid, draft_uidvalidity: message.uidvalidity,
+    draft_uid: message.uid, draft_uidvalidity: message.uidvalidity, draft_folder: folder,
   };
 }
 
@@ -224,11 +225,16 @@ function laterChoices(): [string, Date][] {
 export type ComposeHandle = {
   /** Save what is unsaved, if anything. `stuck`: not possible now, and why is in the window. */
   putAway: () => Promise<'saved' | 'nothing' | 'stuck'>;
+  /** Whether that draft is the message being written, as it is or as it was saved before. */
+  writes: (folder: string, uid: number) => boolean;
+  focus: () => void;
 };
 
 export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onSent, crypto, minimized, full, onMinimize, handle }: {
   api: Api; from: string; seed: ComposeSeed; prefs: ComposePrefs; identities: Identity[];
-  onClose: (note?: string) => void; onSent: (result?: SendResult) => void;
+  onClose: (note?: string) => void;
+  /** Sent, or saved; `replaced` is the draft that is gone with it. */
+  onSent: (result?: SendResult, replaced?: number) => void;
   /** Put aside: only a bar shows, and everything is kept. */
   minimized: boolean; onMinimize: (minimized: boolean) => void;
   /** It covers the screen (a phone), so Back puts it aside. */
@@ -265,9 +271,9 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
   const [linking, setLinking] = useState<{ name: string; sent: number; size: number } | null>(null);
   useEffect(() => { api<FileListing>('/api/files').then(setLinkSettings).catch(() => setLinkSettings(null)); }, [api]);
   const [stored, setStored] = useState<Stored[]>(seed.stored || []);
-  const [draftUid, setDraftUid] = useState<number | undefined>(seed.draft_uid);
-  const [draftUidvalidity, setDraftUidvalidity] = useState(seed.draft_uidvalidity);
-  const [draftFolder, setDraftFolder] = useState<string | null>(null);
+  /** The draft this is saved as; `folder` once this window has saved it. */
+  const [draft, setDraft] = useState<{ uid?: number; uidvalidity?: number; folder?: string }>({ uid: seed.draft_uid, uidvalidity: seed.draft_uidvalidity });
+  const draftUid = draft.uid;
   const [busy, setBusy] = useState<'send' | 'draft' | null>(null);
   const [error, setError] = useState('');
   const [savedAt, setSavedAt] = useState<Date | null>(null);
@@ -277,7 +283,12 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
   const fileRef = useRef<HTMLInputElement>(null);
   const bodyRef = useRef<HTMLTextAreaElement>(null);
   const editorRef = useRef<EditorHandle>(null);
-  const dirty = useRef(false);
+  /** Counts changes: what is typed while a save is under way is not in it. */
+  const revision = useRef(0);
+  const savedRevision = useRef(0);
+  const unsaved = () => revision.current !== savedRevision.current;
+  /** Every draft this message has been, by folder and UID: the list may still show one that was replaced. */
+  const [drafts] = useState(() => new Set(seed.draft_uid !== undefined && seed.draft_folder ? [`${seed.draft_uid}/${seed.draft_folder}`] : []));
   // AI writing suggestions: offered by the server and turned on by the user.
   const aiOn = Boolean(prefs.ai?.available && prefs.ai_suggestions);
   const subjectRef = useRef(subject);
@@ -290,7 +301,7 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
   const busyRef = useRef(busy);
   busyRef.current = busy;
   const total = uploads.reduce((sum, u) => sum + u.size, 0) + stored.reduce((sum, s) => sum + s.size, 0);
-  const touch = () => { dirty.current = true; };
+  const touch = () => { revision.current += 1; };
 
   useEffect(() => {
     // Replies start typing above the quote.
@@ -381,7 +392,7 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
     in_reply_to: seed.in_reply_to, references: seed.references,
     attachments: uploads.map(({ filename, content_type, data }) => ({ filename, content_type, data })),
     stored_attachments: stored.map(({ folder, uid, index }) => ({ folder, uid, index })),
-    source: seed.source, draft_uid: draftUid, draft_uidvalidity: draftUidvalidity,
+    source: seed.source, draft_uid: draftUid, draft_uidvalidity: draft.uidvalidity,
   });
 
   const maxBytes = prefs.max_attachment_bytes ?? DEFAULT_MAX_BYTES;
@@ -448,8 +459,8 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
       const timing = sendAt ? { send_at: Math.floor(sendAt.getTime() / 1000) } : prefs.undo_seconds > 0 ? { delay: prefs.undo_seconds } : {};
       const entity = security !== 'none' && crypto && tech ? await protect(crypto, payload(), security, tech) : undefined;
       const result = await api<SendResult>('/api/send', { method: 'POST', body: JSON.stringify({ ...payload(), ...timing, ...(entity ? { entity } : {}) }) });
-      dirty.current = false;
-      onSent(result);
+      savedRevision.current = revision.current;
+      onSent(result, draftUid);
       onClose(result.scheduled ? undefined : 'Message sent');
     } catch (err) {
       if ((err as Error).message !== 'cancelled') setError((err as Error).message);
@@ -461,55 +472,65 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
   /** A save under way, for one who has to wait for it. */
   const saving = useRef<Promise<boolean>>(Promise.resolve(true));
 
-  function saveDraft(closeAfter: boolean, quiet = false): Promise<boolean> {
+  /** `away`: the window goes after it, so nothing may be left that is not saved. */
+  function saveDraft(away: boolean, quiet = false): Promise<boolean> {
     if (busyRef.current || linking) return Promise.resolve(false);
     busyRef.current = 'draft';
     setBusy('draft');
     if (!quiet) setError('');
-    saving.current = storeDraft(closeAfter, quiet);
+    saving.current = (async () => {
+      try {
+        do await latest.current.store(away); while (away && unsaved());
+        return true;
+      } catch (err) {
+        if (!quiet) setError((err as Error).message);
+        return false;
+      } finally {
+        busyRef.current = null;
+        setBusy(null);
+      }
+    })();
     return saving.current;
   }
 
-  async function storeDraft(closeAfter: boolean, quiet: boolean): Promise<boolean> {
-    try {
-      const saved = await api<{ folder: string; uid: number }>('/api/drafts', { method: 'POST', body: JSON.stringify(payload()) });
-      dirty.current = false;
-      onSent();
-      if (closeAfter) {
-        onClose('Draft saved');
-        return true;
-      }
-      // Keep editing the saved copy; its attachments now live there.
-      const draft = await api<MessageDetail>(`/api/folders/${encodeURIComponent(saved.folder)}/messages/${saved.uid}`);
-      setStored(draft.attachments.map((a) => ({ folder: saved.folder, uid: saved.uid, index: a.index, filename: a.filename, size: a.size })));
-      setDraftUid(saved.uid);
-      setDraftUidvalidity(draft.uidvalidity);
-      setDraftFolder(saved.folder);
-      setUploads([]);
-      setSavedAt(new Date());
-      return true;
-    } catch (err) {
-      if (!quiet) setError((err as Error).message);
-      return false;
-    } finally {
-      setBusy(null);
+  async function storeDraft(away: boolean) {
+    const at = revision.current;
+    const sent = { stored, uploads };
+    const saved = await api<{ folder: string; uid: number }>('/api/drafts', { method: 'POST', body: JSON.stringify(payload()) });
+    drafts.add(`${saved.uid}/${saved.folder}`);
+    onSent(undefined, draftUid);
+    if (away && at === revision.current) {
+      savedRevision.current = at;
+      return;
     }
+    // Keep editing the saved copy; its attachments now live there.
+    const draft = await api<MessageDetail>(`/api/folders/${encodeURIComponent(saved.folder)}/messages/${saved.uid}`);
+    const files = filesAfterSave(sent, latest.current.files, draft.attachments.map((a) => ({ folder: saved.folder, uid: saved.uid, index: a.index, filename: a.filename, size: a.size })));
+    // At once: another save may follow, and replaces this one.
+    flushSync(() => {
+      setStored(files.stored);
+      setUploads(files.uploads);
+      setDraft({ uid: saved.uid, uidvalidity: draft.uidvalidity, folder: saved.folder });
+      setSavedAt(new Date());
+    });
+    savedRevision.current = at;
   }
 
+  /** As of the last render, for what goes on after a response or from a timer. */
+  const latest = useRef({ store: storeDraft, save: saveDraft, hasContent, files: { stored, uploads }, draft });
+  latest.current = { store: storeDraft, save: saveDraft, hasContent, files: { stored, uploads }, draft };
+
   // Autosave: a draft is written while there are unsaved changes.
-  const saveRef = useRef(saveDraft);
-  saveRef.current = saveDraft;
   useEffect(() => {
     const id = window.setInterval(() => {
-      if (dirty.current && !busyRef.current && hasContent()) saveRef.current(false, true);
+      if (unsaved() && !busyRef.current && latest.current.hasContent()) latest.current.save(false, true);
     }, AUTOSAVE_SECONDS * 1000);
     return () => window.clearInterval(id);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   // Leaving the page (a reload, another address) while something is unsaved.
   useEffect(() => {
-    const unload = (event: BeforeUnloadEvent) => { if (dirty.current && hasContent()) event.preventDefault(); };
+    const unload = (event: BeforeUnloadEvent) => { if (unsaved() && hasContent()) event.preventDefault(); };
     window.addEventListener('beforeunload', unload);
     return () => window.removeEventListener('beforeunload', unload);
   });
@@ -522,25 +543,35 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
         setError(linking ? 'Wait until the file has been uploaded, or remove it.' : 'Wait until the message has been sent.');
         return 'stuck';
       }
-      if (!dirty.current || !hasContent()) return 'nothing';
-      return (await saveDraft(false)) ? 'saved' : 'stuck';
+      if (!unsaved() || !latest.current.hasContent()) return 'nothing';
+      return (await latest.current.save(true)) ? 'saved' : 'stuck';
     },
+    writes: (folder, uid) => drafts.has(`${uid}/${folder}`),
+    focus,
   }));
+  const focus = () => (format === 'html' ? editorRef.current?.focus() : bodyRef.current?.focus());
+  const barRef = useRef<HTMLButtonElement>(null);
   const wasMinimized = useRef(minimized);
   useEffect(() => {
-    if (wasMinimized.current && !minimized) (format === 'html' ? editorRef.current?.focus() : bodyRef.current?.focus());
+    if (wasMinimized.current && !minimized) focus();
+    else if (!wasMinimized.current && minimized) barRef.current?.focus();
     wasMinimized.current = minimized;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [minimized]);
 
-  function close() {
+  const closing = useRef(false);
+  async function close() {
     // Closing mid-upload would lose the file (or leave it shared with no message).
     if (linking) {
       setError('Wait until the file has been uploaded, or remove it.');
       return;
     }
-    if (dirty.current && hasContent()) saveDraft(true);
-    else onClose(savedAt ? 'Draft saved' : undefined);
+    if (closing.current) return;
+    closing.current = true;
+    if (busyRef.current === 'draft') await saving.current;
+    const saves = unsaved() && latest.current.hasContent();
+    if (!saves || await latest.current.save(true)) onClose(saves || latest.current.draft.folder ? 'Draft saved' : undefined);
+    closing.current = false;
   }
 
   async function discard() {
@@ -548,12 +579,15 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
       setError('Wait until the file has been uploaded, or remove it.');
       return;
     }
+    // A save under way would leave a draft behind.
+    if (busyRef.current === 'draft') await saving.current;
     // Shared files of a discarded message are not left behind.
     for (const link of links) await api(`/api/files/${link.id}`, { method: 'DELETE' }).catch(() => undefined);
     // A draft this window saved on its own goes too; one the user opened stays.
-    if (draftUid !== undefined && draftFolder && !isDraft) {
-      await api(`/api/folders/${encodeURIComponent(draftFolder)}/messages/bulk`, { method: 'POST', body: JSON.stringify({ action: 'delete', uids: [draftUid], uidvalidity: draftUidvalidity }) }).catch(() => undefined);
-      onSent();
+    const { uid, uidvalidity, folder } = latest.current.draft;
+    if (uid !== undefined && folder && !isDraft) {
+      await api(`/api/folders/${encodeURIComponent(folder)}/messages/bulk`, { method: 'POST', body: JSON.stringify({ action: 'delete', uids: [uid], uidvalidity }) }).catch(() => undefined);
+      onSent(undefined, uid);
     }
     onClose(isDraft ? undefined : 'Discarded');
   }
@@ -595,7 +629,7 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
   return <>
     {minimized && (
       <div className="compose-bar">
-        <button onClick={() => onMinimize(false)} title="Continue writing"><PenSquare size={16} /><span>{subject.trim() || title}</span></button>
+        <button ref={barRef} onClick={() => onMinimize(false)} title="Continue writing"><PenSquare size={16} /><span>{subject.trim() || title}</span></button>
         <button className="icon" aria-label="Close (saves a draft)" title="Close (saves a draft)" onClick={close}><X size={16} /></button>
       </div>
     )}

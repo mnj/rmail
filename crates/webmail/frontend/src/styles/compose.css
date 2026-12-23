@@ -8,7 +8,7 @@
 .compose-bar > button:first-child { flex: 1; min-width: 0; display: flex; align-items: center; gap: var(--s2); min-height: max(36px, var(--control)); padding: 0 10px; border: 0; border-radius: var(--radius); background: none; font-weight: var(--bold); text-align: left; }
 .compose-bar > button:first-child:hover { background: var(--hover); }
 .compose-bar span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.compose-fields { display: grid; }
+.compose-fields { display: grid; grid-template-columns: minmax(0, 1fr); }
 .compose-fields label, .compose-from, .address-row { display: flex; align-items: center; min-height: 40px; border-bottom: 1px solid var(--line); }
 .compose-fields label, .compose-from { gap: var(--s2); padding: 0 16px; }
 .compose-fields label > span, .compose-from > span:first-child { flex: none; width: 56px; color: var(--text-3); font-size: var(--type-label); }
@@ -16,7 +16,7 @@
 .compose-fields label:focus-within, .compose-from:focus-within { box-shadow: inset 2px 0 var(--focus); }
 .from-value { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .address-row { padding-right: 16px; }
-.address-row .address-field { flex: 1; min-height: 0; border-bottom: 0; }
+.address-row .address-field { flex: 1; min-width: 0; min-height: 0; border-bottom: 0; }
 .address-field { position: relative; }
 .suggestions { position: absolute; top: calc(100% - 2px); right: 16px; left: 72px; z-index: 30; max-height: 280px; overflow-y: auto; padding: 4px; border: 1px solid var(--line); border-radius: var(--radius-large); background: var(--raised); box-shadow: var(--shadow-menu); list-style: none; }
 .suggestions li { display: flex; align-items: center; gap: var(--s2); min-width: 0; min-height: var(--control); padding: 4px 10px; border-radius: var(--radius); cursor: pointer; }
@@ -81,13 +81,23 @@
 .rewrite-result { white-space: pre-wrap; }
 .rewrite-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2); }
 
+/* Notices keep clear of Send: next to the window, or where that is too narrow above its last row. */
+.shell:has(.compose:not([hidden])) .toast { bottom: 76px; }
+.shell:has(.compose-bar) .toast { bottom: 64px; }
+@media (min-width: 1041px) {
+  .shell:has(.compose:not([hidden])) .toast { bottom: 20px; left: 16px; max-width: calc(100vw - 660px - 24px - 32px); transform: none; }
+}
 @media (max-width: 860px) {
+  /* Above the buttons, also when they take two rows. */
+  .shell:has(.compose:not([hidden])) .toast { bottom: calc(120px + env(safe-area-inset-bottom)); }
+  .shell:has(.compose-bar) .toast { bottom: calc(132px + env(safe-area-inset-bottom)); }
+  .shell.reading:has(.compose-bar) .toast { bottom: calc(72px + env(safe-area-inset-bottom)); }
   .compose { inset: 0; width: auto; height: auto; border: 0; border-radius: 0; }
   .compose-bar { right: 8px; bottom: calc(66px + env(safe-area-inset-bottom)); left: 8px; width: auto; border: 1px solid var(--line-strong); border-radius: var(--radius-large); }
   .shell.reading .compose-bar { bottom: calc(8px + env(safe-area-inset-bottom)); }
   .shell:has(.compose-bar) .compose-float { bottom: 72px; }
   .compose > footer { padding: 8px 8px calc(8px + env(safe-area-inset-bottom)); }
   .save-state { display: none; }
-  .compose > footer:has(.compose-security) { flex-wrap: wrap; row-gap: 8px; }
+  .compose > footer { flex-wrap: wrap; row-gap: 8px; }
   .compose-security { order: 10; flex-basis: 100%; padding-left: 8px; }
 }
