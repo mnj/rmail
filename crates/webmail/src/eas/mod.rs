@@ -37,6 +37,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::any;
 use base64::Engine;
 use rmail_common::http::Peer;
+use rmail_common::two_factor;
 
 use crate::api::AppState;
 use crate::jmap::{self, User};
@@ -265,6 +266,16 @@ async fn handle(
         Ok(user) => user,
         Err(response) => return *response,
     };
+    // Before the request is read, which can take long.
+    let (db_path, address) = (state.db_path.clone(), user.address.clone());
+    let access =
+        tokio::task::spawn_blocking(move || two_factor::access_stamp(&db_path, &address)).await;
+    let access = match access {
+        Ok(Ok(Some(access))) => access,
+        Ok(Ok(None)) => return jmap::unauthorized(),
+        Ok(Err(error)) => return jmap::internal_response(format!("{error:#}")),
+        Err(error) => return jmap::internal_response(error),
+    };
     let Some(mut params) = params(uri.query().unwrap_or_default()) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
@@ -289,7 +300,7 @@ async fn handle(
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.to_ascii_lowercase().starts_with("message/rfc822"));
-    commands::run(state, user, params, body.bytes.clone(), raw_mime).await
+    commands::run(state, user, access, params, body.bytes.clone(), raw_mime).await
 }
 
 #[cfg(test)]

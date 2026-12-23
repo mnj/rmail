@@ -62,10 +62,25 @@ const PING_POLL: Duration = Duration::from_secs(5);
 pub(super) struct Account {
     pub(super) state: Arc<AppState>,
     pub(super) user: User,
+    /// What the sign-in depended on (`two_factor::access_stamp`).
+    pub(super) access: String,
     pub(super) device: String,
     /// The protocol version the request is in, 141 for 14.1.
     pub(super) version: u8,
 }
+
+/// The sign-in a request came with no longer holds: the password changed, or
+/// the account was removed, and may be someone else's by now.
+#[derive(Debug)]
+struct SignedOut;
+
+impl std::fmt::Display for SignedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the sign-in no longer holds")
+    }
+}
+
+impl std::error::Error for SignedOut {}
 
 impl Account {
     pub(super) fn dir(&self) -> PathBuf {
@@ -75,8 +90,25 @@ impl Account {
             &self.user.localpart,
         )
     }
+    /// What the device has been sent, while the sign-in holds. An account is
+    /// taken out of the accounts database before its directory moves away, so
+    /// when the sign-in still holds after opening, the file is this account's.
     pub(super) fn db(&self) -> anyhow::Result<Connection> {
-        state::open(&self.dir())
+        self.signed_in()?;
+        let dir = self.dir();
+        if !dir.is_dir() {
+            imap_state::init_account(self.root(), &self.user.domain, &self.user.localpart)?;
+        }
+        let db = state::open(&dir)?;
+        self.signed_in()?;
+        Ok(db)
+    }
+    fn signed_in(&self) -> anyhow::Result<()> {
+        let now = two_factor::access_stamp(&self.state.db_path, &self.user.address)?;
+        if now.as_ref() == Some(&self.access) {
+            return Ok(());
+        }
+        Err(SignedOut.into())
     }
     pub(super) fn root(&self) -> &std::path::Path {
         &self.state.mail_root
@@ -92,6 +124,7 @@ impl Account {
 pub(super) async fn run(
     state: Arc<AppState>,
     user: User,
+    access: String,
     params: Params,
     body: Bytes,
     raw_mime: bool,
@@ -99,6 +132,7 @@ pub(super) async fn run(
     let account = Account {
         state,
         user,
+        access,
         device: params.device.clone(),
         version: params.version,
     };
@@ -106,6 +140,9 @@ pub(super) async fn run(
         .db()
         .and_then(|db| state::touch_device(&db, &account.device, &params.device_type))
     {
+        if error.is::<SignedOut>() {
+            return crate::jmap::unauthorized();
+        }
         return crate::jmap::internal_response(format!("{error:#}"));
     }
     if params.command == "Ping" {
@@ -143,6 +180,7 @@ pub(super) async fn run(
     .await;
     match outcome {
         Ok(Ok(response)) => response,
+        Ok(Err(error)) if error.is::<SignedOut>() => crate::jmap::unauthorized(),
         Ok(Err(error)) => {
             webmail_log!("warn", "activesync_failed", { "error": format!("{error:#}") });
             StatusCode::BAD_REQUEST.into_response()
@@ -1107,6 +1145,7 @@ async fn ping(account: Account, body: Bytes) -> Response {
         let account = Account {
             state: account.state.clone(),
             user: account.user.clone(),
+            access: account.access.clone(),
             device: account.device.clone(),
             version: account.version,
         };
@@ -1170,12 +1209,11 @@ async fn ping(account: Account, body: Bytes) -> Response {
         .ok()
         .flatten()
     };
-    let signed_in = access(account.clone()).await;
     loop {
         // A changed password or a removed app password ends the wait; the
         // device then has to sign in again.
         if let Some(now) = access(account.clone()).await
-            && Some(now) != signed_in
+            && now.as_ref() != Some(&account.access)
         {
             return crate::jmap::unauthorized();
         }
@@ -1576,6 +1614,12 @@ fn send(
         && let Err(error) = sending.sent(chrono::Utc::now().timestamp())
     {
         webmail_log!("warn", "sent_message_not_recorded", { "address": user, "error": format!("{error:#}") });
+    }
+    // The copy and the marks belong to the account that sent the message, not
+    // to one made at its address since. (A restored backup replaces the file,
+    // too, but the account stays.)
+    if rmail_common::sqlite_pool::file_replaced(&db) {
+        account.signed_in()?;
     }
     let (root, domain, local) = (
         account.root(),

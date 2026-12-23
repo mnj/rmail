@@ -2108,6 +2108,64 @@ async fn guests_hear_only_of_changes_that_concern_them() {
     assert!(received.try_recv().is_err());
 }
 
+/// Remove the user's account, and make another at the address if `remade`.
+fn replace_account(root: &std::path::Path, remade: bool) {
+    const USER: &str = "user@example.test";
+    let db = root.parent().unwrap().join("accounts.sqlite");
+    rmail_common::accounts::remove(&db, root, USER).unwrap();
+    if remade {
+        rmail_common::db::add_mailbox(&db, USER, Some("plain:secret"), None, None).unwrap();
+        imap_state::init_account(root, "example.test", "user").unwrap();
+    }
+}
+
+/// Nothing of a removed account's device is where the account was.
+fn assert_no_device(root: &std::path::Path, remade: bool) {
+    let maildir = imap_state::account_maildir(root, "example.test", "user");
+    assert_eq!(maildir.exists(), remade);
+    assert!(!maildir.join("rmail-eas.sqlite").exists());
+    if remade {
+        let sent = imap_state::load_folder(root, "example.test", "user", "Sent").unwrap();
+        assert!(sent.1.is_empty());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removed_accounts_devices_go_with_it() {
+    for remade in [false, true] {
+        // While a message of the device's is on its way.
+        let td = tempfile::tempdir().unwrap();
+        let (state, mut received) =
+            sending_phone(&td, move |root| replace_account(root, remade)).await;
+        let message = compose(
+            "ComposeMail:SendMail",
+            b"To: bob@remote.test\r\nSubject: Hi\r\n\r\nHi\r\n",
+            None,
+        );
+        let answer = route(request("SendMail", Some(&message)), &state).await;
+        assert_eq!(answer.status, 401);
+        received.recv().await.unwrap();
+        assert_no_device(&state.mail_root, remade);
+        let kept = state.mail_root.join("removed-accounts/example.test");
+        let kept = std::fs::read_dir(kept).unwrap().next().unwrap().unwrap();
+        assert!(kept.path().join("Maildir/rmail-eas.sqlite").exists());
+
+        // Between the sign-in and the end of the request.
+        for command in ["FolderSync", "Ping", "SendMail"] {
+            let td = tempfile::tempdir().unwrap();
+            let state = phone(&td);
+            let root = state.mail_root.clone();
+            let mut late = request(command, None);
+            *late.body_mut() = Body::from_stream(futures_util::stream::once(async move {
+                replace_account(&root, remade);
+                Ok::<_, std::io::Error>(axum::body::Bytes::new())
+            }));
+            assert_eq!(route(late, &state).await.status, 401, "{command}");
+            assert_no_device(&state.mail_root, remade);
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_sent_message_without_a_copy_was_still_sent() {
     let td = tempfile::tempdir().unwrap();

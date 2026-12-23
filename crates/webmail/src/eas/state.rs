@@ -63,8 +63,9 @@ const SENT_LIFETIME: i64 = 7 * 86_400;
 /// in the middle); a submission times out well before.
 const SENDING_LIFETIME: i64 = 5 * 60;
 
+/// The directory has to be there: made here, it would stand in the place of
+/// a removed account's.
 pub fn open(account_dir: &Path) -> Result<Connection> {
-    std::fs::create_dir_all(account_dir)?;
     let conn = Connection::open(account_dir.join("rmail-eas.sqlite"))?;
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
     conn.execute_batch(SCHEMA)?;
@@ -301,9 +302,19 @@ pub fn claim_message(conn: Connection, device: &str, client_id: &str, now: i64) 
 }
 
 impl Sending {
+    /// Whether the account was removed while the message was on its way,
+    /// which can take minutes. Its records went with it, and are not written
+    /// to any more: another account may have its own at that path.
+    fn account_removed(&self) -> bool {
+        rmail_common::sqlite_pool::file_replaced(&self.conn)
+    }
+
     /// The message is out, whether or not that can be written down.
     pub fn sent(mut self, now: i64) -> Result<()> {
         self.sent = true;
+        if self.account_removed() {
+            return Ok(());
+        }
         self.conn.execute(
             "INSERT INTO sent_messages (device_id, client_id, claim, sent, at)
              VALUES (?1, ?2, ?3, 1, ?4)
@@ -316,7 +327,7 @@ impl Sending {
 
 impl Drop for Sending {
     fn drop(&mut self) {
-        if self.sent {
+        if self.sent || self.account_removed() {
             return;
         }
         // Left behind, it would run out by itself.

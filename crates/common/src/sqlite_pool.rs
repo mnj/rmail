@@ -62,7 +62,7 @@ fn connection_inner(path: &Path) -> Result<SqliteConnection> {
 }
 
 /// Whether the file the connection has open is no longer the one at its path.
-pub(crate) fn file_replaced(connection: &rusqlite::Connection) -> bool {
+pub fn file_replaced(connection: &rusqlite::Connection) -> bool {
     let mut moved: std::ffi::c_int = 0;
     // SAFETY: the handle is valid while `connection` is borrowed, and this
     // file control writes one int through the pointer.
