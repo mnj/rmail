@@ -1,6 +1,7 @@
 //! What the `body` test looks at (RFC 5173): the message's parts with their
 //! transfer encoding undone and their text converted to UTF-8.
 
+use std::collections::HashSet;
 use std::sync::OnceLock;
 
 use rmail_common::jmap::mime::{self, BodyPart};
@@ -135,15 +136,27 @@ impl<'a> Body<'a> {
             .collect()
     }
 
-    /// `:content`: the parts whose type is one of `types`, each on its own.
+    /// `:content`: the parts whose type is one of `types`, each on its own
+    /// (RFC 5173 section 5.2). An empty string is any type, `type` any
+    /// subtype, `type/subtype` exactly that one, and anything else nothing.
     pub(crate) fn content(&self, types: &[String]) -> Vec<&str> {
+        // Looked up, since a script can name far more types than there are.
+        let types: HashSet<String> = types.iter().map(|t| t.to_ascii_lowercase()).collect();
+        let wanted = |content_type: &str| {
+            types.contains("")
+                || match content_type.split_once('/') {
+                    None => types.contains(content_type),
+                    Some((main, sub)) => {
+                        (!main.is_empty() && types.contains(main))
+                            || (!main.is_empty()
+                                && !sub.is_empty()
+                                && !sub.contains('/')
+                                && types.contains(content_type))
+                    }
+                }
+        };
         (0..self.parts.len())
-            .filter(|index| {
-                let content_type = &self.parts[*index].content_type;
-                types
-                    .iter()
-                    .any(|wanted| type_matches(wanted, content_type))
-            })
+            .filter(|index| wanted(&self.parts[*index].content_type))
             .flat_map(|index| self.texts(index))
             .map(String::as_str)
             .collect()
@@ -170,8 +183,11 @@ impl<'a> Body<'a> {
         out
     }
 
-    /// Bytes the tests above have to read through at most, for the script's
-    /// work limit.
+    pub(crate) fn part_count(&self) -> usize {
+        self.parts.len()
+    }
+
+    /// Bytes to decode, convert and strip of markup, at most.
     pub(crate) fn size(&self) -> usize {
         self.raw.map_or(0, <[u8]>::len)
             + self.attached.iter().map(Vec::len).sum::<usize>()
@@ -187,26 +203,6 @@ fn split_message(message: &[u8]) -> (&[u8], &[u8]) {
     match crate::message::find_header_end(message) {
         Some((end, body)) => (&message[..end], &message[body..]),
         None => (message, &[]),
-    }
-}
-
-/// RFC 5173 section 5.2: an empty string is any type, `type` any subtype,
-/// `type/subtype` exactly that one, and anything else nothing.
-fn type_matches(wanted: &str, content_type: &str) -> bool {
-    if wanted.is_empty() {
-        return true;
-    }
-    match wanted.split_once('/') {
-        None => content_type
-            .split('/')
-            .next()
-            .is_some_and(|main| main.eq_ignore_ascii_case(wanted)),
-        Some((main, sub)) => {
-            !main.is_empty()
-                && !sub.is_empty()
-                && !sub.contains('/')
-                && wanted.eq_ignore_ascii_case(content_type)
-        }
     }
 }
 
@@ -347,12 +343,19 @@ mod tests {
     }
 
     #[test]
-    fn content_types() {
-        assert!(type_matches("", "text/plain"));
-        assert!(type_matches("Text", "text/plain"));
-        assert!(type_matches("text/HTML", "text/html"));
-        for wanted in ["text/", "/plain", "text/plain/x", "tex", "text/x", "/"] {
-            assert!(!type_matches(wanted, "text/plain"), "{wanted}");
+    fn content_types_wanted() {
+        let message = b"Subject: x\r\n\r\nbody";
+        let body = Body::new(message, Some(b"body"));
+        let found = |types: &[&str]| {
+            let types: Vec<String> = types.iter().map(|t| t.to_string()).collect();
+            body.content(&types).len()
+        };
+        for wanted in ["", "Text", "text/PLAIN"] {
+            assert_eq!(found(&[wanted]), 1, "{wanted}");
+            assert_eq!(found(&["image", wanted, "text", wanted]), 1, "{wanted}");
+        }
+        for wanted in ["tex", "text/", "/plain", "text/html", "text/plain/x", "/"] {
+            assert_eq!(found(&[wanted]), 0, "{wanted}");
         }
     }
 }

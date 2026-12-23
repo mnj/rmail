@@ -254,7 +254,10 @@ fn runtime_limits_fall_back_to_error() {
         script.run(&Message::new(MSG, "a@b.test", "c@d.test")),
         Err(Error::Limit(_))
     ));
-    let actions = (0..70).map(|_| "keep;").collect::<String>();
+    let actions = (0..70)
+        .map(|n| format!("fileinto \"{n}\";"))
+        .collect::<String>();
+    let actions = format!("require \"fileinto\"; {actions}");
     assert!(matches!(
         Script::parse(&actions)
             .unwrap()
@@ -707,6 +710,119 @@ fn a_script_replies_once() {
 fn regular_expressions_are_refused() {
     assert!(err("require \"regex\"; keep;").contains("regex"));
     err("if header :regex \"subject\" \"(a+)+$\" { discard; }");
+}
+
+/// Units of work a run is charged for.
+fn units(script: &str, raw: &[u8]) -> u64 {
+    let script = Script::parse(script).unwrap();
+    let message = Message::new(raw, "a@b.test", "c@d.test");
+    let (_, work) = crate::eval::run_with(crate::matching::Work::new(), &script, &message, &());
+    work.units()
+}
+
+/// Work that would add up to minutes in a script and a message of full size,
+/// each here a hundredth of it: what is done is what is charged.
+#[test]
+fn everything_that_grows_is_charged() {
+    // Patterns that go back and forth within short values.
+    let keys = format!("\"*{}b\",", "a".repeat(62)).repeat(100);
+    let fields = format!("x:{}\r\n", "a".repeat(124)).repeat(50) + "\r\n";
+    let glob = units(
+        &format!("if header :matches \"x\" [{keys}\"b\"] {{ stop; }}"),
+        fields.as_bytes(),
+    );
+    assert!(glob >= 100 * 50 * 62 * 62 * 8, "{glob}");
+
+    // Changing zones and writing dates.
+    let dates = "Date: Tue, 1 Dec 2026 10:00:00 +0100\r\n".repeat(200) + "\r\n";
+    let tests = "date \"date\" \"std11\" \"x\",".repeat(20);
+    let date = units(
+        &format!("require \"date\"; if anyof({tests} false) {{ stop; }}"),
+        dates.as_bytes(),
+    );
+    assert!(date >= 20 * 200 * 1024, "{date}");
+
+    // Long names, and constant strings however used.
+    let long = "x".repeat(10_000);
+    for test in [
+        format!("exists \"{long}\""),
+        format!("header \"{long}\" \"y\""),
+        format!("header \"subject\" \"{long}\""),
+        format!("header :count \"eq\" \"subject\" \"{long}\""),
+        format!("address \"{long}\" \"y\""),
+        format!("envelope \"from\" \"{long}\""),
+        format!("body :content \"{long}\" \"y\""),
+        format!("hasflag \"{long}\""),
+        format!("string \"{long}\" \"y\""),
+        format!("string :count \"eq\" \"y\" \"{long}\""),
+        format!("mailboxexists \"{long}\""),
+        format!("duplicate :uniqueid \"{long}\""),
+        format!("duplicate :handle \"{long}\" :uniqueid \"y\""),
+    ] {
+        let require = "require [\"envelope\", \"body\", \"imap4flags\", \"variables\", \"mailbox\", \"duplicate\", \"relational\"];";
+        let spent = units(&format!("{require} if {test} {{ stop; }}"), MSG);
+        assert!(spent >= 10_000, "{spent} for {}", &test[..40]);
+    }
+    for command in [
+        format!("setflag \"{long}\";"),
+        format!("removeflag \"{long}\";"),
+        format!("keep :flags \"{long}\";"),
+        format!("fileinto \"{long}\";"),
+        format!("set \"a\" \"{long}\";"),
+        format!("vacation \"{long}\";"),
+        format!("vacation :addresses \"{long}\" \"x\";"),
+    ] {
+        let require = "require [\"imap4flags\", \"variables\", \"fileinto\", \"vacation\"];";
+        let spent = units(&format!("{require} {command}"), MSG);
+        assert!(spent >= 10_000, "{spent} for {}", &command[..20]);
+    }
+
+    // A value is read again by each test, and nothing is quite free.
+    let header = format!("Subject: {long}\r\n\r\n");
+    let tests = "header :contains \"subject\" \"y\",".repeat(10);
+    let read = units(
+        &format!("if anyof({tests} false) {{ stop; }}"),
+        header.as_bytes(),
+    );
+    assert!(read >= 100_000, "{read}");
+    assert!(units(&"keep;".repeat(1000), MSG) >= 100_000);
+}
+
+/// A variable named many times has its flags once.
+#[test]
+fn hasflag_reads_each_variable_once() {
+    let names = "\"A\",\"a\",\"unset\",".repeat(20_000);
+    let script = format!(
+        "require [\"imap4flags\", \"variables\", \"relational\", \"comparator-i;ascii-numeric\"]; setflag \"a\" \"x y z\"; setflag \"b\" \"v w\"; if hasflag :count \"eq\" :comparator \"i;ascii-numeric\" [{names}\"b\"] \"5\" {{ discard; }}"
+    );
+    assert_eq!(run(&script), [Action::Discard]);
+}
+
+/// A date is read once, however often it is asked for.
+#[test]
+fn what_is_made_of_a_header_is_kept() {
+    let raw = b"Date: Tue, 1 Dec 2026 10:00:00 +0100\r\nTo: a@b.test\r\n\r\n";
+    let message = Message::new(raw, "", "c@d.test");
+    let find = |name: &str| message.select(&[name.to_string()], None)[0];
+    assert!(find("date").date().is_some());
+    assert!(std::ptr::eq(find("date").text(), find("DATE").text()));
+    assert!(std::ptr::eq(find("to").addresses(), find("to").addresses()));
+}
+
+/// INBOX has one copy whichever way it is named, and many rules for one
+/// folder are no more than one.
+#[test]
+fn one_copy_for_each_folder() {
+    let run = |script: &str| run(&format!("require [\"fileinto\", \"copy\"]; {script}"));
+    assert_eq!(
+        run("keep; fileinto \"INBOX\"; fileinto \"inbox\"; fileinto \" Inbox \";").len(),
+        1
+    );
+    assert_eq!(run("fileinto \"inbox\"; keep;"), [keep()]);
+    assert_eq!(run("fileinto :copy \"inbox\";").len(), 1);
+    assert_eq!(run("fileinto \"A\"; fileinto \"a\";").len(), 2);
+    assert_eq!(run(&"fileinto \"A\";".repeat(100)), [file("A")]);
+    assert_eq!(run(&"keep;".repeat(100)), [keep()]);
 }
 
 /// Nobody's mail has a header like that, and reading it costs far more than

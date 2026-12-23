@@ -1,5 +1,7 @@
 //! Vacation auto-reply rules (RFC 5230) and reply construction.
 
+use std::collections::HashSet;
+
 use rmail_common::jmap::{address, mime};
 
 use crate::ast::Vacation;
@@ -69,7 +71,7 @@ impl Vacation {
             return None;
         }
         // Only reply when one of the user's addresses is a direct recipient.
-        let mine: Vec<String> = std::iter::once(msg.envelope_to.clone())
+        let mine: HashSet<String> = std::iter::once(msg.envelope_to.clone())
             .chain(self.addresses.iter().cloned())
             .map(|a| a.to_ascii_lowercase())
             .collect();
@@ -119,7 +121,8 @@ impl Vacation {
             clean(date),
             clean(message_id)
         );
-        if let Some(original) = msg.first_header("message-id") {
+        // Longer ones are no message IDs, and would only be sent back.
+        if let Some(original) = msg.first_header("message-id").filter(|id| id.len() < 900) {
             out.push_str(&format!(
                 "In-Reply-To: {}\r\nReferences: {}\r\n",
                 clean(original),

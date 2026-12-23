@@ -1,14 +1,15 @@
 //! Runs a compiled script against a message and collects the resulting actions.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, FixedOffset};
+use rmail_common::maildir::normalize_mailbox_name;
 
 use crate::ast::*;
-use crate::date::{DatePart, Zone, header_date, parse_offset};
+use crate::date::{DatePart, Zone, parse_offset};
 use crate::host::Host;
-use crate::matching::{Work, count_matches, matches_any, truncated};
-use crate::message::{Form, Message, split_address};
+use crate::matching::{Work, cost, count_matches, matches_any, truncated};
+use crate::message::{Field, Message, split_address};
 use crate::parser::plain_address;
 use crate::text::{Piece, Text};
 use crate::{Error, Script, TrackedId};
@@ -22,6 +23,8 @@ const MAX_FLAG_LIST_BYTES: usize = 4000;
 const MAX_VARIABLES: usize = 256;
 /// Message IDs one run may leave behind.
 const MAX_TRACKED: usize = 32;
+/// What it costs to change the zone of a date and write a part of it.
+const DATE: usize = 1024;
 /// What the variables in one command or test may add to its strings.
 const MAX_EXPANSION: usize = 1 << 20;
 
@@ -69,8 +72,6 @@ struct Run<'a, 'm> {
     implicit_keep: bool,
     redirects: usize,
     stopped: bool,
-    /// `keep`, `fileinto` and `redirect` run so far, repeats included.
-    deliveries: usize,
     work: Work,
     /// Whether matches are kept for `${1}` and the like.
     captures: bool,
@@ -83,6 +84,16 @@ struct Run<'a, 'm> {
 }
 
 pub(crate) fn run(script: &Script, msg: &Message<'_>, host: &dyn Host) -> Result<Outcome, Error> {
+    run_with(Work::new(), script, msg, host).0
+}
+
+/// The outcome, and the work after the run.
+pub(crate) fn run_with(
+    work: Work,
+    script: &Script,
+    msg: &Message<'_>,
+    host: &dyn Host,
+) -> (Result<Outcome, Error>, Work) {
     let mut state = Run {
         host,
         msg,
@@ -91,43 +102,53 @@ pub(crate) fn run(script: &Script, msg: &Message<'_>, host: &dyn Host) -> Result
         implicit_keep: true,
         redirects: 0,
         stopped: false,
-        deliveries: 0,
-        work: Work::default(),
+        work,
         captures: script.variables,
         variables: HashMap::new(),
         matched: Vec::new(),
         now: None,
         tracked: Vec::new(),
     };
-    if msg.header_cut() {
-        return Err(Error::Limit("the message header is too large"));
-    }
-    state.exec(&script.commands)?;
-    if state.implicit_keep {
-        let flags = state.flags.clone();
-        state.actions.push(Action::Keep { flags });
-    }
-    Ok(Outcome {
+    let done = state.whole(&script.commands).map(|()| Outcome {
         actions: state.actions,
         tracked: state.tracked,
-    })
+    });
+    (done, state.work)
+}
+
+/// The mailbox of a `keep` or `fileinto`, however its name is written.
+fn target(action: &Action) -> Option<String> {
+    match action {
+        Action::Keep { .. } => Some("INBOX".to_string()),
+        Action::FileInto { folder, .. } => {
+            Some(normalize_mailbox_name(folder).unwrap_or_else(|_| folder.clone()))
+        }
+        _ => None,
+    }
+}
+
+/// Script or message text in an error, which ends up in the log.
+fn excerpt(text: &str) -> String {
+    format!("{:?}", text.chars().take(100).collect::<String>())
 }
 
 /// The flags a list names: strings are split at spaces, repeats and names
 /// IMAP would refuse are left out (RFC 5232 section 2).
-fn normalize(flags: &[String]) -> Vec<String> {
+fn normalize(work: &mut Work, flags: &[String]) -> Result<Vec<String>, Error> {
+    work.spend(16 * cost(flags))?;
+    let mut seen = HashSet::new();
     let mut out: Vec<String> = Vec::new();
     let mut length = 0;
     for flag in flags.iter().flat_map(|f| f.split_whitespace()) {
         if out.len() >= MAX_FLAGS || length + flag.len() > MAX_FLAG_LIST_BYTES {
             break;
         }
-        if valid_flag(flag) && !out.iter().any(|f| f.eq_ignore_ascii_case(flag)) {
+        if valid_flag(flag) && seen.insert(flag.to_ascii_lowercase()) {
             length += flag.len() + 1;
             out.push(flag.to_string());
         }
     }
-    out
+    Ok(out)
 }
 
 /// A keyword (an IMAP atom) or a system flag a client may set.
@@ -181,26 +202,21 @@ impl<'a, 'm> Run<'a, 'm> {
     /// add. A megabyte of references to a long variable would otherwise make
     /// gigabytes.
     fn fill(&mut self, text: &Text, room: &mut usize) -> Result<String, Error> {
-        if let Some(constant) = text.constant() {
-            return Ok(constant.to_string());
-        }
         let mut out = String::new();
         for piece in &text.pieces {
             let value = match piece {
-                Piece::Literal(text) => {
-                    out.push_str(text);
-                    continue;
-                }
-                Piece::Variable(name) => self.variables.get(name),
-                Piece::Match(index) => self.matched.get(*index),
+                Piece::Literal(text) => text,
+                Piece::Variable(name) => self.variables.get(name).map_or("", String::as_str),
+                Piece::Match(index) => self.matched.get(*index).map_or("", String::as_str),
             };
-            let value = value.map_or("", String::as_str);
-            *room = room
-                .checked_sub(value.len())
-                .ok_or(Error::Limit("variables make a string too long"))?;
+            self.work.spend(value.len() + 32)?;
+            if !matches!(piece, Piece::Literal(_)) {
+                *room = room
+                    .checked_sub(value.len())
+                    .ok_or(Error::Limit("variables make a string too long"))?;
+            }
             out.push_str(value);
         }
-        self.work.spend(out.len())?;
         Ok(out)
     }
 
@@ -226,10 +242,13 @@ impl<'a, 'm> Run<'a, 'm> {
     }
 
     /// The flags in a variable, or the current ones.
-    fn flags_in(&self, variable: Option<&str>) -> Vec<String> {
+    fn flags_in(&mut self, variable: Option<&str>) -> Result<Vec<String>, Error> {
         match variable {
-            None => self.flags.clone(),
-            Some(name) => normalize(self.variables.get(name).map_or(&[], std::slice::from_ref)),
+            None => Ok(self.flags.clone()),
+            Some(name) => {
+                let value = self.variables.get(name);
+                normalize(&mut self.work, value.map_or(&[], std::slice::from_ref))
+            }
         }
     }
 
@@ -237,7 +256,10 @@ impl<'a, 'm> Run<'a, 'm> {
     fn flags_for(&mut self, flags: Option<&[Text]>) -> Result<Vec<String>, Error> {
         match flags {
             None => Ok(self.flags.clone()),
-            Some(flags) => Ok(normalize(&self.expand_all(flags)?)),
+            Some(flags) => {
+                let flags = self.expand_all(flags)?;
+                normalize(&mut self.work, &flags)
+            }
         }
     }
 
@@ -257,29 +279,35 @@ impl<'a, 'm> Run<'a, 'm> {
         Ok(())
     }
 
-    fn count_delivery(&mut self) -> Result<(), Error> {
-        self.deliveries += 1;
-        if self.deliveries > MAX_ACTIONS {
-            return Err(Error::Limit("too many actions"));
-        }
-        Ok(())
-    }
-
     /// Keep or file the message. One folder gets one copy, however often a
     /// script names it (RFC 5228 section 2.10.3), with the flags given last
     /// (RFC 5232 section 3).
     fn store(&mut self, action: Action) -> Result<(), Error> {
-        self.count_delivery()?;
-        let earlier = self.actions.iter_mut().find(|a| match (a, &action) {
-            (Action::Keep { .. }, Action::Keep { .. }) => true,
-            (Action::FileInto { folder, .. }, Action::FileInto { folder: new, .. }) => {
-                folder == new
-            }
-            _ => false,
-        });
+        // Each of the earlier ones is looked at.
+        self.work.spend(128 * MAX_ACTIONS)?;
+        let mailbox = target(&action);
+        let earlier = self
+            .actions
+            .iter_mut()
+            .find(|earlier| target(earlier) == mailbox);
         match earlier {
             Some(earlier) => *earlier = action,
             None => self.push(action)?,
+        }
+        Ok(())
+    }
+
+    /// Everything, the implicit keep included.
+    fn whole(&mut self, commands: &[Cmd]) -> Result<(), Error> {
+        if self.msg.header_cut() {
+            return Err(Error::Limit("the message header is too large"));
+        }
+        self.exec(commands)?;
+        // An explicit copy in the inbox (`fileinto :copy`) is that copy.
+        let in_inbox = |action: &Action| target(action).as_deref() == Some("INBOX");
+        if self.implicit_keep && !self.actions.iter().any(in_inbox) {
+            let flags = self.flags.clone();
+            self.actions.push(Action::Keep { flags });
         }
         Ok(())
     }
@@ -289,6 +317,7 @@ impl<'a, 'm> Run<'a, 'm> {
             if self.stopped {
                 return Ok(());
             }
+            self.work.spend(128)?;
             match command {
                 Cmd::If {
                     branches,
@@ -357,11 +386,11 @@ impl<'a, 'm> Run<'a, 'm> {
                     }
                 }
                 Cmd::Redirect { address, copy } => {
-                    self.count_delivery()?;
                     let address = self.expand(address)?;
                     if !plain_address(&address) {
                         return Err(Error::Runtime(format!(
-                            "redirect to {address:?}, which is no address"
+                            "redirect to {}, which is no address",
+                            excerpt(&address)
                         )));
                     }
                     self.redirects += 1;
@@ -384,6 +413,7 @@ impl<'a, 'm> Run<'a, 'm> {
                     modifiers,
                 } => {
                     let value = self.expand(value)?;
+                    self.work.spend(8 * value.len())?;
                     self.set_variable(name, &modified(value, modifiers))?;
                 }
                 Cmd::Flags {
@@ -392,16 +422,21 @@ impl<'a, 'm> Run<'a, 'm> {
                     flags,
                 } => {
                     let named = self.expand_all(flags)?;
-                    let mut current = self.flags_in(variable.as_deref());
+                    let mut current = self.flags_in(variable.as_deref())?;
                     match change {
-                        FlagChange::Set => current = normalize(&named),
+                        FlagChange::Set => current = normalize(&mut self.work, &named)?,
                         FlagChange::Add => {
                             current.extend(named);
-                            current = normalize(&current);
+                            current = normalize(&mut self.work, &current)?;
                         }
                         FlagChange::Remove => {
-                            let remove = normalize(&named);
-                            current.retain(|f| !remove.iter().any(|r| r.eq_ignore_ascii_case(f)));
+                            self.work.spend(16 * cost(&named))?;
+                            let remove: HashSet<String> = named
+                                .iter()
+                                .flat_map(|flags| flags.split_whitespace())
+                                .map(str::to_ascii_lowercase)
+                                .collect();
+                            current.retain(|flag| !remove.contains(&flag.to_ascii_lowercase()));
                         }
                     }
                     match variable {
@@ -479,17 +514,18 @@ impl<'a, 'm> Run<'a, 'm> {
         let id = match id {
             UniqueId::Text(text) => self.expand(text)?,
             UniqueId::Header(name) => {
-                let found =
-                    self.headers(std::slice::from_ref(name), FieldIndex::All, Form::Text)?;
-                match found.first() {
+                let found = self.headers(std::slice::from_ref(name), FieldIndex::All)?;
+                match found.first().map(|field| field.text()) {
                     Some(id) if !id.is_empty() => id.to_string(),
                     // Without an ID there is nothing to recognise it by.
                     _ => return Ok(false),
                 }
             }
         };
-        // A query of the server's database.
-        self.work.spend(1 << 20)?;
+        // A query of the server's database. The ID is hashed for it, and
+        // compared with the others below.
+        self.work
+            .spend((1 << 20) + 64 * (handle.len() + id.len()))?;
         let seen = seconds > 0 && self.host.seen_before(&handle, &id)?;
         let tracked = TrackedId {
             handle,
@@ -506,24 +542,21 @@ impl<'a, 'm> Run<'a, 'm> {
         Ok(seen)
     }
 
-    /// The headers called one of `names`, or the addresses in them. `index`
-    /// counts them in the order they have in the message.
-    fn headers(
-        &mut self,
-        names: &[Text],
-        index: FieldIndex,
-        form: Form,
-    ) -> Result<Vec<&'a str>, Error> {
+    /// The headers called one of `names`. `index` counts them in the order
+    /// they have in the message.
+    fn headers(&mut self, names: &[Text], index: FieldIndex) -> Result<Vec<&'a Field>, Error> {
         let names = self.expand_all(names)?;
-        self.work.spend(names.len() * self.msg.header_cost())?;
+        self.work.spend(4 * cost(&names))?;
         let nth = match index {
             FieldIndex::All => None,
             FieldIndex::Nth { number, from_end } => {
+                // All of them are put in order for it.
+                self.work.spend(4 * self.msg.field_count())?;
                 Some((usize::try_from(number - 1).unwrap_or(usize::MAX), from_end))
             }
         };
         let msg: &'a Message<'m> = self.msg;
-        let found = msg.select(&names, nth, form);
+        let found = msg.select(&names, nth);
         self.work.spend(32 * found.len())?;
         Ok(found)
     }
@@ -535,7 +568,16 @@ impl<'a, 'm> Run<'a, 'm> {
         keys: &[Text],
     ) -> Result<bool, Error> {
         let keys = self.expand_all(keys)?;
-        let Some(captured) = matches_any(&mut self.work, m, values, &keys)? else {
+        self.matches_keys(m, values, &keys)
+    }
+
+    fn matches_keys<S: AsRef<str>>(
+        &mut self,
+        m: &Match,
+        values: &[S],
+        keys: &[String],
+    ) -> Result<bool, Error> {
+        let Some(captured) = matches_any(&mut self.work, m, values, keys)? else {
             return Ok(false);
         };
         if self.captures && !captured.is_empty() {
@@ -545,6 +587,7 @@ impl<'a, 'm> Run<'a, 'm> {
     }
 
     fn test(&mut self, test: &Test) -> Result<bool, Error> {
+        self.work.spend(32)?;
         Ok(match test {
             Test::True => true,
             Test::False => false,
@@ -567,7 +610,7 @@ impl<'a, 'm> Run<'a, 'm> {
             }
             Test::Exists(names) => {
                 let names = self.expand_all(names)?;
-                self.work.spend(names.len() * self.msg.header_cost())?;
+                self.work.spend(4 * cost(&names))?;
                 names.iter().all(|n| self.msg.has_header(n))
             }
             Test::Size { over, limit } => {
@@ -580,7 +623,11 @@ impl<'a, 'm> Run<'a, 'm> {
                 keys,
                 m,
             } => {
-                let values = self.headers(names, *index, Form::Text)?;
+                let values: Vec<&str> = self
+                    .headers(names, *index)?
+                    .iter()
+                    .map(|field| field.text())
+                    .collect();
                 self.matches(m, &values, keys)?
             }
             Test::Address {
@@ -590,9 +637,15 @@ impl<'a, 'm> Run<'a, 'm> {
                 keys,
                 m,
             } => {
-                let values: Vec<&str> = self
-                    .headers(names, *index, Form::Addresses)?
+                let addresses: Vec<&str> = self
+                    .headers(names, *index)?
                     .iter()
+                    .flat_map(|field| field.addresses())
+                    .map(String::as_str)
+                    .collect();
+                self.work.spend(cost(&addresses))?;
+                let values: Vec<&str> = addresses
+                    .into_iter()
                     .filter_map(|address| part_of(*part, address))
                     .collect();
                 self.matches(m, &values, keys)?
@@ -603,15 +656,17 @@ impl<'a, 'm> Run<'a, 'm> {
                 keys,
                 m,
             } => {
-                let mut values: Vec<&str> = Vec::new();
-                for name in self.expand_all(names)? {
-                    let addresses = match name.to_ascii_lowercase().as_str() {
-                        "from" => std::slice::from_ref(&self.msg.envelope_from),
-                        "to" => &self.msg.given_to,
-                        _ => &[],
-                    };
-                    values.extend(addresses.iter().filter_map(|a| part_of(*part, a)));
-                }
+                let names = self.expand_all(names)?;
+                let asked = |name: &str| names.iter().any(|n| n.eq_ignore_ascii_case(name));
+                let from = asked("from").then_some(&self.msg.envelope_from);
+                let to = asked("to").then_some(&self.msg.given_to);
+                let addresses: Vec<&String> =
+                    from.into_iter().chain(to.into_iter().flatten()).collect();
+                self.work.spend(2 * cost(&names) + cost(&addresses))?;
+                let values: Vec<&str> = addresses
+                    .into_iter()
+                    .filter_map(|address| part_of(*part, address))
+                    .collect();
                 self.matches(m, &values, keys)?
             }
             Test::Date {
@@ -627,21 +682,26 @@ impl<'a, 'm> Run<'a, 'm> {
                     ZoneArg::Offset(text) => {
                         let text = self.expand(text)?;
                         Zone::Fixed(parse_offset(&text).ok_or_else(|| {
-                            Error::Runtime(format!("{text:?} is not a zone offset"))
+                            Error::Runtime(format!("{} is not a zone offset", excerpt(&text)))
                         })?)
                     }
                 };
                 let name = self.expand(part)?;
-                let part = DatePart::parse(&name)
-                    .ok_or_else(|| Error::Runtime(format!("unknown date part {name:?}")))?;
+                let part = DatePart::parse(&name).ok_or_else(|| {
+                    Error::Runtime(format!("unknown date part {}", excerpt(&name)))
+                })?;
                 let dates: Vec<_> = match header {
-                    Some((name, index)) => self
-                        .headers(std::slice::from_ref(name), *index, Form::AsSent)?
-                        .iter()
-                        .filter_map(|value| header_date(value))
-                        .map(|date| zone.shift(date))
-                        .collect(),
+                    Some((name, index)) => {
+                        let found = self.headers(std::slice::from_ref(name), *index)?;
+                        self.work.spend(DATE * found.len())?;
+                        found
+                            .iter()
+                            .filter_map(|field| field.date())
+                            .map(|date| zone.shift(date))
+                            .collect()
+                    }
                     None => {
+                        self.work.spend(DATE)?;
                         let now = *self.now.get_or_insert_with(|| self.host.now());
                         // The host's clock is in the server's zone already.
                         vec![match zone {
@@ -654,23 +714,24 @@ impl<'a, 'm> Run<'a, 'm> {
                 self.matches(m, &values, keys)?
             }
             Test::Body { what, keys, m } => {
-                let msg = self.msg;
-                // Decoding, converting and stripping markup, whatever of it
-                // is not done yet.
-                self.work.spend(2 * msg.parts().size())?;
+                let (parts, first) = self.msg.parts();
+                if first {
+                    // Decoded, converted and stripped of markup once.
+                    self.work.spend(8 * parts.size())?;
+                }
+                self.work.spend(32 * parts.part_count())?;
                 let keys = self.expand_all(keys)?;
                 let types = match what {
                     BodyPart::Content(types) => self.expand_all(types)?,
                     _ => Vec::new(),
                 };
+                self.work.spend(4 * cost(&types))?;
                 let work = &mut self.work;
                 // Wildcards here set no variables (RFC 5173 section 6).
                 match what {
-                    BodyPart::Raw => matches_any(work, m, &msg.parts().raw(), &keys)?,
-                    BodyPart::Content(_) => {
-                        matches_any(work, m, &msg.parts().content(&types), &keys)?
-                    }
-                    BodyPart::Text => matches_any(work, m, &msg.parts().text(), &keys)?,
+                    BodyPart::Raw => matches_any(work, m, &parts.raw(), &keys)?,
+                    BodyPart::Content(_) => matches_any(work, m, &parts.content(&types), &keys)?,
+                    BodyPart::Text => matches_any(work, m, &parts.text(), &keys)?,
                 }
                 .is_some()
             }
@@ -720,22 +781,28 @@ impl<'a, 'm> Run<'a, 'm> {
                 self.matches(m, &source, keys)?
             }
             Test::HasFlag { variables, keys, m } => {
-                let flags: Vec<String> = if variables.is_empty() {
-                    self.flags.clone()
-                } else {
-                    variables
-                        .iter()
-                        .flat_map(|name| self.flags_in(Some(name)))
-                        .collect()
-                };
+                self.work.spend(cost(variables))?;
+                let mut asked = HashSet::new();
+                let mut flags = Vec::new();
+                if variables.is_empty() {
+                    flags = self.flags.clone();
+                }
+                for name in variables {
+                    // Only variables that are set have any, so the flags are
+                    // limited in number.
+                    if self.variables.contains_key(name) && asked.insert(name) {
+                        flags.extend(self.flags_in(Some(name))?);
+                    }
+                }
                 // A string of several flags is a list of them here too.
-                let keys: Vec<Text> = self
-                    .expand_all(keys)?
+                let keys = self.expand_all(keys)?;
+                self.work.spend(16 * cost(&keys))?;
+                let keys: Vec<String> = keys
                     .iter()
                     .flat_map(|key| key.split_whitespace())
-                    .map(Text::literal)
+                    .map(str::to_string)
                     .collect();
-                self.matches(m, &flags, &keys)?
+                self.matches_keys(m, &flags, &keys)?
             }
         })
     }

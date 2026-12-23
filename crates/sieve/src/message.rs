@@ -1,11 +1,13 @@
 //! The message a script runs against: parsed headers, body and envelope.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
+use chrono::{DateTime, FixedOffset};
 use rmail_common::jmap::{address, mime};
 
 use crate::body::Body;
+use crate::date::header_date;
 
 /// Header read, in bytes and fields. Mail that people send stays far below
 /// it; fields cost much more memory and time than their size.
@@ -14,37 +16,36 @@ const MAX_HEADER_FIELDS: usize = 10_000;
 
 /// One header field. A script may ask for it thousands of times, so what is
 /// made of it is kept.
-struct Field {
+pub(crate) struct Field {
     /// Lower-cased.
     name: String,
     /// Unfolded, encoded words left as sent.
     value: String,
     text: OnceLock<String>,
     addresses: OnceLock<Vec<String>>,
+    date: OnceLock<Option<DateTime<FixedOffset>>>,
 }
 
 impl Field {
-    fn text(&self) -> &str {
+    pub(crate) fn text(&self) -> &str {
         self.text.get_or_init(|| header_text(&self.value))
     }
 
-    fn addresses(&self) -> &[String] {
+    pub(crate) fn addresses(&self) -> &[String] {
         self.addresses.get_or_init(|| parse_addresses(&self.value))
     }
-}
 
-/// Which form of a header a test looks at.
-#[derive(Clone, Copy)]
-pub(crate) enum Form {
-    Text,
-    Addresses,
-    AsSent,
+    pub(crate) fn date(&self) -> Option<DateTime<FixedOffset>> {
+        *self.date.get_or_init(|| header_date(&self.value))
+    }
 }
 
 /// A message plus its SMTP envelope.
 pub struct Message<'a> {
     raw: &'a [u8],
     headers: Vec<Field>,
+    /// Where the fields of each name are in `headers`.
+    by_name: HashMap<String, Vec<usize>>,
     /// The header is over the limits, and `headers` only its start.
     header_cut: bool,
     /// What follows the first empty line; `None` when there is none.
@@ -85,12 +86,18 @@ impl<'a> Message<'a> {
                     value: value.trim().to_string(),
                     text: OnceLock::new(),
                     addresses: OnceLock::new(),
+                    date: OnceLock::new(),
                 });
             }
+        }
+        let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
+        for (index, field) in headers.iter().enumerate() {
+            by_name.entry(field.name.clone()).or_default().push(index);
         }
         Self {
             raw,
             headers,
+            by_name,
             header_cut,
             body,
             parts: OnceLock::new(),
@@ -121,49 +128,40 @@ impl<'a> Message<'a> {
     }
 
     fn fields(&self, name: &str) -> impl Iterator<Item = &Field> {
-        self.headers
-            .iter()
-            .filter(move |field| field.name.eq_ignore_ascii_case(name))
+        self.by_name
+            .get(&name.to_ascii_lowercase())
+            .into_iter()
+            .flatten()
+            .map(|index| &self.headers[*index])
     }
 
     /// Every header called one of `names`, in the order of the names, each
     /// once; or with `nth`, the one at that place among them in the order of
-    /// the message, counted from the end if so asked.
-    pub(crate) fn select(
-        &self,
-        names: &[String],
-        nth: Option<(usize, bool)>,
-        form: Form,
-    ) -> Vec<&str> {
+    /// the message, counted from the end if so asked. Costs the length of the
+    /// names and a little for each header found.
+    pub(crate) fn select(&self, names: &[String], nth: Option<(usize, bool)>) -> Vec<&Field> {
         let mut asked = HashSet::new();
-        let names = names
-            .iter()
-            .filter(|name| asked.insert(name.to_ascii_lowercase()));
-        let fields: Vec<&Field> = match nth {
-            None => names.flat_map(|name| self.fields(name)).collect(),
-            Some((index, from_end)) => {
-                let names: Vec<&String> = names.collect();
-                let mut found = self
-                    .headers
-                    .iter()
-                    .filter(|field| names.iter().any(|n| field.name.eq_ignore_ascii_case(n)));
-                match from_end {
-                    false => found.nth(index),
-                    true => found.rev().nth(index),
-                }
-                .into_iter()
-                .collect()
+        let mut found: Vec<usize> = Vec::new();
+        for name in names {
+            let name = name.to_ascii_lowercase();
+            if let Some(indexes) = self.by_name.get(&name)
+                && asked.insert(name)
+            {
+                found.extend(indexes);
             }
-        };
-        match form {
-            Form::AsSent => fields.iter().map(|field| field.value.as_str()).collect(),
-            Form::Text => fields.iter().map(|field| field.text()).collect(),
-            Form::Addresses => fields
-                .iter()
-                .flat_map(|field| field.addresses())
-                .map(String::as_str)
-                .collect(),
         }
+        if let Some((index, from_end)) = nth {
+            found.sort_unstable();
+            let index = match from_end {
+                false => Some(index),
+                true => found.len().checked_sub(index.saturating_add(1)),
+            };
+            found = index
+                .and_then(|index| found.get(index).copied())
+                .into_iter()
+                .collect();
+        }
+        found.iter().map(|index| &self.headers[*index]).collect()
     }
 
     pub fn has_header(&self, name: &str) -> bool {
@@ -174,18 +172,20 @@ impl<'a> Message<'a> {
         self.fields(name).next().map(|field| field.value.as_str())
     }
 
-    pub(crate) fn parts(&self) -> &Body<'a> {
-        self.parts.get_or_init(|| Body::new(self.raw, self.body))
+    /// The body's parts, and whether this call was the one that read them.
+    pub(crate) fn parts(&self) -> (&Body<'a>, bool) {
+        let known = self.parts.get().is_some();
+        let parts = self.parts.get_or_init(|| Body::new(self.raw, self.body));
+        (parts, !known)
+    }
+
+    pub(crate) fn field_count(&self) -> usize {
+        self.headers.len()
     }
 
     /// The header is too large to be looked at in full.
     pub(crate) fn header_cut(&self) -> bool {
         self.header_cut
-    }
-
-    /// Roughly what a look through all the headers costs.
-    pub(crate) fn header_cost(&self) -> usize {
-        8 * self.headers.len() + 32
     }
 }
 
