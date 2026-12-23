@@ -17,15 +17,19 @@ use crate::message_trace::Outcome;
 
 /// Refusals of one address that are kept one by one in each [`SPAN_MS`].
 const SINGLE_REFUSALS: u32 = 50;
-/// Events of one address that are written in each [`SPAN_MS`] without a
-/// message being taken: a client can also be busy without being refused.
-const UNTAKEN_EVENTS: u32 = 1_000;
+/// Events of one address that are written in each [`SPAN_MS`] for connections
+/// on which no message was taken: a client can also be busy without being
+/// refused. So many refusals usually have fewer, and it is they who decide.
+const UNTAKEN_EVENTS: u32 = 50 * SINGLE_REFUSALS;
 const SPAN_MS: i64 = 60 * 60 * 1_000;
 /// Commands and replies held back for one connection.
 const HELD_EVENTS: usize = 64;
 /// Addresses looked at each for itself. Those beyond share one entry.
 const MAX_SOURCES: usize = 10_000;
 const MAX_CONNECTIONS: usize = 10_000;
+/// Connections given up at once when there are more, those without an event
+/// for the longest time. Looking for them takes a while, so not each time.
+const GIVEN_UP: usize = MAX_CONNECTIONS / 10;
 /// After this time without an event, the end of a connection was missed.
 const LOST_MS: i64 = 60 * 60 * 1_000;
 /// Messages of one connection whose later events are recognized.
@@ -37,11 +41,13 @@ pub(super) struct Batch {
     pub(super) events: Vec<TrackingEvent>,
     /// Written, in this batch or before, and no message was taken.
     pub(super) untaken: Vec<Part>,
+    /// A message was taken after all, whatever was said of them before.
+    pub(super) taken: Vec<Part>,
     /// Not written, by address and time span.
     pub(super) counted: BTreeMap<(String, i64), Counted>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Part {
     /// The events with this tracking id.
     Message(String),
@@ -80,6 +86,10 @@ struct Connection {
     source: String,
     last_ms: i64,
     current: Option<Message>,
+    /// Events that count for the address in the time span `span`, until a
+    /// message is taken.
+    counting: u32,
+    span: i64,
     /// Ids of messages that were taken, latest last.
     taken: VecDeque<String>,
     /// There was a message, whatever became of it.
@@ -138,6 +148,13 @@ fn source(peer: &str) -> String {
 }
 
 impl Batch {
+    pub(super) fn is_empty(&self) -> bool {
+        self.events.is_empty()
+            && self.untaken.is_empty()
+            && self.taken.is_empty()
+            && self.counted.is_empty()
+    }
+
     fn count(&mut self, source: &str, span: i64, attempts: u32, at_ms: i64) {
         if attempts == 0 {
             return;
@@ -162,14 +179,11 @@ impl Gate {
         if span > self.span || self.span - span > SPAN_MS {
             self.span = span;
             self.sources.clear();
+            self.give_up_lost(now, batch);
         }
         if !self.connections.contains_key(&event.connection_id) {
             if self.connections.len() >= MAX_CONNECTIONS {
-                self.connections
-                    .retain(|_, connection| now - connection.last_ms < LOST_MS);
-            }
-            if self.connections.len() >= MAX_CONNECTIONS {
-                return batch.events.push(event);
+                self.give_up_oldest(batch);
             }
             let connection = Connection {
                 source: source(peer),
@@ -182,12 +196,11 @@ impl Gate {
             return batch.events.push(event);
         };
         connection.last_ms = now;
-        let name =
-            if self.sources.contains_key(&connection.source) || self.sources.len() < MAX_SOURCES {
-                connection.source.clone()
-            } else {
-                String::new()
-            };
+        if connection.span != self.span {
+            connection.span = self.span;
+            connection.counting = 0;
+        }
+        let name = listed_as(&self.sources, &connection.source);
         let source = self.sources.entry(name.clone()).or_default();
         let mut step = Step {
             name: &name,
@@ -203,6 +216,65 @@ impl Gate {
             self.connections.remove(&id);
         }
     }
+
+    /// Decide about everything that was held back, as nothing more will come.
+    pub(super) fn finish(&mut self, batch: &mut Batch) {
+        for (id, connection) in std::mem::take(&mut self.connections) {
+            self.give_up(&id, connection, batch);
+        }
+    }
+
+    /// Those whose end was missed.
+    fn give_up_lost(&mut self, now: i64, batch: &mut Batch) {
+        let lost: Vec<_> = self
+            .connections
+            .extract_if(|_, connection| now.saturating_sub(connection.last_ms) >= LOST_MS)
+            .collect();
+        for (id, connection) in lost {
+            self.give_up(&id, connection, batch);
+        }
+    }
+
+    fn give_up_oldest(&mut self, batch: &mut Batch) {
+        let mut ages: Vec<_> = self
+            .connections
+            .iter()
+            .map(|(id, connection)| (connection.last_ms, id.clone()))
+            .collect();
+        if ages.len() > GIVEN_UP {
+            ages.select_nth_unstable(GIVEN_UP);
+            ages.truncate(GIVEN_UP);
+        }
+        for (_, id) in ages {
+            if let Some(connection) = self.connections.remove(&id) {
+                self.give_up(&id, connection, batch);
+            }
+        }
+    }
+
+    /// Treat a connection as ended. When it goes on after all, it is a new
+    /// one from there, and a message taken on it corrects what was noted.
+    fn give_up(&self, id: &str, mut connection: Connection, batch: &mut Batch) {
+        let name = listed_as(&self.sources, &connection.source);
+        let mut step = Step {
+            name: &name,
+            span: connection.span,
+            // It may not have been refused, so nobody is blamed for it.
+            source: &mut Source::default(),
+            batch,
+        };
+        let last_ms = connection.last_ms;
+        connection.end(id, last_ms, &mut step);
+    }
+}
+
+/// The entry for an address, empty when there are too many of them.
+fn listed_as(sources: &HashMap<String, Source>, address: &str) -> String {
+    if sources.contains_key(address) || sources.len() < MAX_SOURCES {
+        address.to_string()
+    } else {
+        String::new()
+    }
 }
 
 /// Where the events of a connection go.
@@ -214,6 +286,12 @@ struct Step<'a> {
 }
 
 impl Connection {
+    /// The events so far were not wasted on refused mail.
+    fn forgive(&mut self, step: &mut Step<'_>) {
+        step.source.events = step.source.events.saturating_sub(self.counting);
+        self.counting = 0;
+    }
+
     fn add(&mut self, event: TrackingEvent, step: &mut Step<'_>) {
         if let Some(id) = &event.message_id
             && self.taken.contains(id)
@@ -230,8 +308,11 @@ impl Connection {
         }
         if let Some(message) = self.current.take_if(|_| takes(&event)) {
             self.any_message = true;
-            // They were not wasted on refused mail.
-            step.source.events = step.source.events.saturating_sub(message.written);
+            self.forgive(step);
+            step.batch.taken.extend([
+                Part::Message(message.id.clone()),
+                Part::Connection(event.connection_id.clone()),
+            ]);
             step.batch.events.append(&mut self.held);
             step.batch.events.push(event);
             if self.taken.len() == RECENT {
@@ -246,6 +327,7 @@ impl Connection {
             return self.hold(event, step);
         }
         step.source.events += 1;
+        self.counting += 1;
         if is_refusal(&event) {
             step.source.refusals += 1;
         }
@@ -312,6 +394,7 @@ impl Connection {
     fn end(&mut self, id: &str, now: i64, step: &mut Step<'_>) {
         self.end_message(now, step);
         if !self.taken.is_empty() {
+            self.forgive(step);
             step.batch.events.append(&mut self.held);
             return;
         }
@@ -521,6 +604,45 @@ mod tests {
     }
 
     #[test]
+    fn what_a_busy_sender_has_refused_is_kept() {
+        let mut gate = Gate::default();
+        for number in 0..5_000 {
+            let client = Client::new(&format!("c{number}"), "192.0.2.1:25");
+            let id = format!("m{number}");
+            // One connection for each message, as many servers do it.
+            let taken = number % 110 != 0;
+            let events = if taken {
+                let mut events = vec![client.event(None, "connection", "connected")];
+                events.extend((0..8).map(|_| client.event(None, "command", "ehlo")));
+                events.extend((0..8).map(|_| client.event(Some(&id), "command", "data")));
+                events.push(client.message(&id, "stored", Outcome::Delivered));
+                events.extend((0..3).map(|_| client.event(None, "command", "quit")));
+                events.push(client.event(None, "connection", "disconnected"));
+                events
+            } else {
+                client.refused(&id)
+            };
+            let all = events.len();
+            let batch = run(&mut gate, events);
+            assert_eq!((batch.events.len(), attempts(&batch)), (all, 0), "{number}");
+            assert_eq!(batch.untaken.is_empty(), taken);
+        }
+        // Nor on a connection that has other mail taken.
+        let client = Client::new("c", "192.0.2.2:25");
+        for number in 0..40 {
+            let refused = format!("r{number}");
+            let mut events: Vec<_> = (0..60)
+                .map(|_| client.event(Some(&refused), "command", "rcpt"))
+                .collect();
+            events.push(client.message(&refused, "recipient_refused", Outcome::Refused));
+            events.push(client.message(&format!("m{number}"), "stored", Outcome::Delivered));
+            let batch = run(&mut gate, events);
+            assert_eq!(batch.events.len(), 62, "{number}");
+            assert_eq!(batch.untaken, [Part::Message(refused)]);
+        }
+    }
+
+    #[test]
     fn events_of_other_services_pass() {
         let mut gate = Gate::default();
         flood(&mut gate, "192.0.2.1:25");
@@ -535,18 +657,34 @@ mod tests {
     #[test]
     fn many_addresses_and_lost_connections_take_a_bounded_amount_of_memory() {
         let mut gate = Gate::default();
-        for number in 0..2 * MAX_SOURCES as u32 {
+        let mut given_up = 0;
+        let count = 2 * MAX_CONNECTIONS + 1;
+        for number in 0..count as u32 {
             let peer = format!("{}:25", std::net::Ipv4Addr::from(number));
-            let client = Client::new(&format!("c{number}"), &peer);
-            run(&mut gate, [client.event(None, "connection", "connected")]);
+            let client = Client {
+                at_ms: NOW + i64::from(number) / 1_000,
+                ..Client::new(&format!("c{number}"), &peer)
+            };
+            let batch = run(&mut gate, [client.event(None, "connection", "connected")]);
+            // Those that make room are noted, the oldest first.
+            for part in &batch.untaken {
+                let Part::Connection(id) = part else {
+                    panic!("{part:?}");
+                };
+                assert!(id[1..].parse::<u32>().unwrap() + GIVEN_UP as u32 <= number);
+            }
+            given_up += batch.untaken.len() + attempts(&batch) as usize;
+            assert!(gate.connections.len() <= MAX_CONNECTIONS);
         }
-        assert_eq!(gate.connections.len(), MAX_CONNECTIONS);
+        assert_eq!(given_up + gate.connections.len(), count);
         let client = Client {
             at_ms: NOW + 2 * LOST_MS,
             ..Client::new("new", "192.0.2.1:25")
         };
-        run(&mut gate, [client.event(None, "connection", "connected")]);
+        let batch = run(&mut gate, [client.event(None, "connection", "connected")]);
         assert_eq!(gate.connections.len(), 1);
+        given_up += batch.untaken.len() + attempts(&batch) as usize;
+        assert_eq!(given_up, count);
         for number in 0..2 * MAX_SOURCES as u32 {
             let peer = format!("{}:25", std::net::Ipv4Addr::from(number));
             let client = Client {
@@ -557,5 +695,43 @@ mod tests {
         }
         assert!(gate.sources.len() <= MAX_SOURCES + 1);
         assert!(gate.sources[""].floods());
+    }
+
+    #[test]
+    fn a_connection_that_was_given_up_can_go_on() {
+        let mut gate = Gate::default();
+        let client = Client::new("c", "192.0.2.1:25");
+        let (message, connection) = (
+            Part::Message("m".to_string()),
+            Part::Connection("c".to_string()),
+        );
+        run(
+            &mut gate,
+            [
+                client.event(None, "connection", "connected"),
+                client.event(Some("m"), "command", "mail"),
+            ],
+        );
+        let mut batch = Batch::default();
+        gate.finish(&mut batch);
+        assert_eq!(batch.untaken, [message.clone(), connection.clone()]);
+        assert!(gate.connections.is_empty());
+        let batch = run(
+            &mut gate,
+            [client.message("m", "stored", Outcome::Delivered)],
+        );
+        assert_eq!(batch.taken, [message, connection]);
+        assert_eq!(batch.events.len(), 1);
+        // What is held back with a message that was taken gets written.
+        flood(&mut gate, "192.0.2.1:25");
+        assert!(
+            run(&mut gate, [client.event(None, "command", "noop")])
+                .events
+                .is_empty()
+        );
+        let mut batch = Batch::default();
+        gate.finish(&mut batch);
+        assert_eq!(batch.events.len(), 1);
+        assert!(batch.untaken.is_empty());
     }
 }

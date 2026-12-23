@@ -32,8 +32,7 @@ use crate::tracking::{self, TrackingEvent, truncate};
 pub const MAX_PAGE: usize = 200;
 /// How long the database may work on one search.
 const SEARCH_TIME: Duration = Duration::from_secs(4);
-/// How long a search looks for more messages with the wanted outcome before
-/// it shows those it has.
+/// How long a search looks for more messages before it shows those it has.
 const LOOKING_TIME: Duration = Duration::from_secs(2);
 /// Messages looked at in one go when the queue has a say in the outcome.
 const CANDIDATES: usize = 500;
@@ -457,6 +456,76 @@ fn said(event: &TrackingEvent) -> Option<&str> {
     event.detail.as_deref().filter(|_| !is_note)
 }
 
+fn reason_of(event: &TrackingEvent, outcome: Outcome) -> Option<String> {
+    // Those it was passed on to say why, each for itself.
+    let mut reason = said(event)
+        .filter(|_| outcome != Outcome::Forwarded)
+        .map(str::to_string);
+    if let Some(reason) = reason.as_mut() {
+        truncate(reason, MAX_REASON_BYTES);
+    }
+    reason
+}
+
+/// Give everyone who still waits for the message to be decided about the
+/// outcome of a step that names nobody. Returns how many that were.
+fn settle(
+    transaction: &Transaction<'_>,
+    message: i64,
+    event: &TrackingEvent,
+    outcome: Outcome,
+) -> rusqlite::Result<usize> {
+    transaction
+        .prepare_cached(
+            "UPDATE message_recipients SET changed_ms = ?2, outcome = ?3, reason = ?4, smtp_code = ?5, due_at = ?6
+             WHERE message = ?1 AND outcome IN ('unfinished', 'held') AND changed_ms <= ?2",
+        )?
+        .execute(params![
+            message,
+            event.timestamp_ms,
+            outcome.as_str(),
+            reason_of(event, outcome),
+            event.smtp_code,
+            event.facts.as_ref().and_then(|facts| facts.due_at)
+        ])
+}
+
+/// A recipient was written after a newer step of the message. When that step
+/// was about the whole message, such as its cancellation, it did not reach
+/// them, and is looked up here.
+fn settle_late(
+    transaction: &Transaction<'_>,
+    tracking_id: &str,
+    message: i64,
+    since_ms: i64,
+) -> rusqlite::Result<()> {
+    let columns = tracking::event_columns(transaction)?;
+    let mut newer = transaction.prepare_cached(&format!(
+        "SELECT {columns} FROM events
+         WHERE message_id = ?1 AND timestamp_ms >= ?2 AND facts <> '' ORDER BY timestamp_ms, id"
+    ))?;
+    let mut rows = newer.query(params![tracking_id, since_ms])?;
+    while let Some(row) = rows.next()? {
+        let event = tracking::event_from_row(row)?;
+        let whole = event
+            .facts
+            .as_ref()
+            .filter(|facts| facts.recipient.is_none())
+            .and_then(|facts| facts.outcome);
+        if let Some(outcome) = whole
+            && settle(transaction, message, &event, outcome)? > 0
+        {
+            // It stood for the recipients that were not known.
+            transaction
+                .prepare_cached(
+                    "DELETE FROM message_recipients WHERE message = ?1 AND address = ''",
+                )?
+                .execute([message])?;
+        }
+    }
+    Ok(())
+}
+
 /// Bring the message `event` is about up to date.
 pub(crate) fn apply(transaction: &Transaction<'_>, event: &TrackingEvent) -> rusqlite::Result<()> {
     let (Some(tracking_id), Some(facts)) = (event.message_id.as_deref(), event.facts.as_deref())
@@ -472,7 +541,7 @@ pub(crate) fn apply(transaction: &Transaction<'_>, event: &TrackingEvent) -> rus
             .query_row([tracking_id], |row| row.get::<_, bool>(0))
             .optional()?
             .unwrap_or(false);
-    let (message, at_ms, known_sender): (i64, i64, Option<String>) = transaction
+    let (message, at_ms, last_ms, known_sender): (i64, i64, i64, Option<String>) = transaction
         .prepare_cached(
             "INSERT INTO messages(tracking_id, at_ms, last_ms, sender, sender_domain, header_id, parent)
              VALUES(?1, ?2, ?2, ?3, ?4, ?5, ?6)
@@ -482,7 +551,7 @@ pub(crate) fn apply(transaction: &Transaction<'_>, event: &TrackingEvent) -> rus
                  sender_domain = CASE WHEN sender IS NULL THEN excluded.sender_domain ELSE sender_domain END,
                  header_id = COALESCE(header_id, excluded.header_id),
                  parent = COALESCE(parent, excluded.parent)
-             RETURNING id, at_ms, sender",
+             RETURNING id, at_ms, last_ms, sender",
         )?
         .query_row(
             params![
@@ -493,7 +562,7 @@ pub(crate) fn apply(transaction: &Transaction<'_>, event: &TrackingEvent) -> rus
                 facts.header_id,
                 facts.parent
             ],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )?;
     if had_no_sender {
         transaction
@@ -509,13 +578,7 @@ pub(crate) fn apply(transaction: &Transaction<'_>, event: &TrackingEvent) -> rus
     let Some(outcome) = facts.outcome else {
         return Ok(());
     };
-    // Those it was passed on to say why, each for itself.
-    let mut reason = said(event)
-        .filter(|_| outcome != Outcome::Forwarded)
-        .map(str::to_string);
-    if let Some(reason) = reason.as_mut() {
-        truncate(reason, MAX_REASON_BYTES);
-    }
+    let reason = reason_of(event, outcome);
     // The services write independently, so an older step can come later.
     let mut set = transaction.prepare_cached(
         "INSERT INTO message_recipients(message, address, domain, at_ms, changed_ms, outcome, reason, smtp_code, folder, host, queue_file, due_at, sender, sender_domain)
@@ -550,21 +613,12 @@ pub(crate) fn apply(transaction: &Transaction<'_>, event: &TrackingEvent) -> rus
         for target in &facts.targets {
             set(target)?;
         }
+        if last_ms > event.timestamp_ms {
+            settle_late(transaction, tracking_id, message, event.timestamp_ms)?;
+        }
         return Ok(());
     }
-    let settled = transaction
-        .prepare_cached(
-            "UPDATE message_recipients SET changed_ms = ?2, outcome = ?3, reason = ?4, smtp_code = ?5, due_at = ?6
-             WHERE message = ?1 AND outcome IN ('unfinished', 'held')",
-        )?
-        .execute(params![
-            message,
-            event.timestamp_ms,
-            outcome.as_str(),
-            reason,
-            event.smtp_code,
-            facts.due_at
-        ])?;
+    let settled = settle(transaction, message, event, outcome)?;
     if settled == 0 && outcome != Outcome::Forwarded {
         let nobody: bool = transaction
             .prepare_cached(
@@ -846,17 +900,21 @@ impl Limit {
     }
 }
 
-fn explain_interrupt(error: anyhow::Error) -> anyhow::Error {
-    let interrupted = error.chain().any(|cause| {
+fn is_interrupt(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
         cause
             .downcast_ref::<rusqlite::Error>()
             .and_then(rusqlite::Error::sqlite_error_code)
             == Some(rusqlite::ErrorCode::OperationInterrupted)
-    });
-    if interrupted {
-        anyhow::anyhow!("the search took too long; choose a shorter time range or a whole address")
-    } else {
-        error
+    })
+}
+
+/// The result, or `None` when the time was up before there was one.
+fn in_time<T>(result: Result<T>) -> Result<Option<T>> {
+    match result {
+        Ok(result) => Ok(Some(result)),
+        Err(error) if is_interrupt(&error) => Ok(None),
+        Err(error) => Err(error),
     }
 }
 
@@ -910,7 +968,7 @@ pub fn search(mail_root: &Path, search: &Search) -> Result<Found> {
         return Ok(Found::default());
     };
     let _limit = Limit::start(&connection, SEARCH_TIME);
-    find(mail_root, &connection, text, search, after).map_err(explain_interrupt)
+    find(mail_root, &connection, text, search, after, LOOKING_TIME)
 }
 
 /// The outcomes that messages shown with `wanted` can have in the database:
@@ -932,28 +990,37 @@ fn stored_as(wanted: Outcome) -> &'static [Outcome] {
     }
 }
 
+/// Before the first page. A search that found out nothing in its time goes on
+/// from there: what it read is in memory now, so it gets further.
+const START: Position = (i64::MAX, i64::MAX);
+
+/// `looking` is the time after which what was found is enough.
 fn find(
     mail_root: &Path,
     connection: &Connection,
     text: &str,
     search: &Search,
-    mut after: Option<Position>,
+    after: Option<Position>,
+    looking: Duration,
 ) -> Result<Found> {
     let started = Instant::now();
     let limit = search.limit.clamp(1, MAX_PAGE);
-    let first_page = after.is_none();
-    let (matches, too_many_addresses) = matches_for(connection, text, search.role)?;
-    let mut found = Found {
-        too_many_addresses,
-        ..Default::default()
+    let first_page = after.is_none_or(|after| after == START);
+    let mut found = Found::default();
+    // Messages up to here were looked at.
+    let mut position = after.unwrap_or(START);
+    let Some((matches, too_many_addresses)) = in_time(matches_for(connection, text, search.role))?
+    else {
+        found.next = Some(page_after(position));
+        return Ok(found);
     };
+    found.too_many_addresses = too_many_addresses;
     let outcomes: Vec<Option<Outcome>> = match search.outcome {
         Some(wanted) => stored_as(wanted).iter().copied().map(Some).collect(),
         None => vec![None],
     };
     let every = Outcome::ALL.map(Some);
-    let resolves = outcomes.contains(&Some(Outcome::Waiting));
-    let batch = if resolves {
+    let batch = if outcomes.contains(&Some(Outcome::Waiting)) {
         CANDIDATES.max(limit + 1)
     } else {
         limit + 1
@@ -969,34 +1036,49 @@ fn find(
                 _ => &outcomes[..],
             };
             for outcome in outcomes {
-                for position in positions_of(connection, one, *outcome, search, after, batch)? {
+                let after = (position != START).then_some(position);
+                let Some(some) = in_time(positions_of(
+                    connection, one, *outcome, search, after, batch,
+                ))?
+                else {
+                    // Without them there is no telling which are the latest.
+                    found.next = Some(page_after(position));
+                    break 'pages;
+                };
+                for position in some {
                     *positions.entry(position).or_default() |= !one.is_recipient();
                 }
             }
         }
         let more = positions.len() >= batch;
-        for (position, whole) in positions.into_iter().rev().take(batch) {
+        for (next, whole) in positions.into_iter().rev().take(batch) {
+            // Not before the first, or it would never get further.
+            if started.elapsed() >= looking && position != after.unwrap_or(START) {
+                found.next = Some(page_after(position));
+                break 'pages;
+            }
             let recipients = Wanted {
                 matches: &matches,
                 outcome: search.outcome,
                 whole,
                 listed: LISTED_RECIPIENTS,
             };
+            let Some(summary) = in_time(summary(mail_root, connection, next.1, &recipients))?
+            else {
+                found.next = Some(page_after(position));
+                break 'pages;
+            };
             // It may have been removed a moment ago, or the queue has
             // something else to say.
-            if let Some(summary) = summary(mail_root, connection, position.1, &recipients)? {
+            if let Some(summary) = summary {
                 if found.messages.len() == limit {
                     found.next = last;
                     break 'pages;
                 }
                 found.messages.push(summary);
-                last = Some(page_after(position));
+                last = Some(page_after(next));
             }
-            after = Some(position);
-            if resolves && started.elapsed() >= LOOKING_TIME {
-                found.next = Some(page_after(position));
-                break 'pages;
-            }
+            position = next;
         }
         if !more {
             break;
@@ -1007,7 +1089,7 @@ fn find(
         None | Some(Outcome::Refused | Outcome::Deferred | Outcome::Unfinished)
     );
     if first_page && may_be_counted && (text.is_empty() || found.messages.is_empty()) {
-        found.counted = counted(connection, search)?;
+        found.counted = in_time(counted(connection, search))?.unwrap_or_default();
     }
     Ok(found)
 }

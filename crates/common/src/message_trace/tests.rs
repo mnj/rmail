@@ -297,6 +297,55 @@ fn steps_that_arrive_late_do_not_undo_later_ones() {
 }
 
 #[test]
+fn a_cancellation_that_is_written_first_reaches_everyone() {
+    let root = root();
+    let root = root.path();
+    let held = |to: &str| Facts {
+        due_at: Some(NOW / 1_000 + 3_600),
+        ..from("a@example.net", Facts::of(to, Outcome::Held))
+    };
+    let cancelled = || Facts {
+        outcome: Some(Outcome::Cancelled),
+        ..Default::default()
+    };
+    let outcomes = |id: &str| -> Vec<_> {
+        let found = super::search(root, &by(id)).unwrap().messages.remove(0);
+        let recipients = found.recipients.into_iter();
+        recipients
+            .map(|one| (one.address, one.outcome, one.due_at))
+            .collect()
+    };
+    // The web server and the mail service write independently.
+    let late = [
+        event("m1", NOW + 9, "cancelled", "", cancelled()),
+        event("m1", NOW, "held", "", held("b@example.com")),
+        event("m1", NOW + 1, "held", "", held("c@example.com")),
+    ];
+    for one in late {
+        record(root, vec![one]).unwrap();
+    }
+    let all = |outcome| {
+        ["b@example.com", "c@example.com"].map(|address| (address.to_string(), outcome, None))
+    };
+    assert_eq!(outcomes("m1"), all(Outcome::Cancelled));
+    // With one of them in time.
+    let late = [
+        event("m2", NOW, "held", "", held("b@example.com")),
+        event("m2", NOW + 9, "cancelled", "", cancelled()),
+        event("m2", NOW + 1, "held", "", held("c@example.com")),
+    ];
+    record(root, late.to_vec()).unwrap();
+    assert_eq!(outcomes("m2"), all(Outcome::Cancelled));
+    // An older step for everyone does not undo what came after it.
+    let late = [
+        event("m3", NOW + 9, "held", "", held("b@example.com")),
+        event("m3", NOW, "cancelled", "", cancelled()),
+    ];
+    record(root, late.to_vec()).unwrap();
+    assert_eq!(outcomes("m3")[0].1, Outcome::Held);
+}
+
+#[test]
 fn an_outcome_for_everyone_leaves_those_that_have_one() {
     let root = root();
     let root = root.path();
@@ -922,8 +971,49 @@ fn a_search_ends_when_its_time_is_up() {
             |row| row.get::<_, i64>(0),
         )
         .unwrap_err();
-    let error = explain_interrupt(error.into()).to_string();
-    assert!(error.contains("took too long"), "{error}");
+    assert!(in_time::<i64>(Err(error.into())).unwrap().is_none());
+    assert!(in_time::<i64>(Err(anyhow::anyhow!("other"))).is_err());
+}
+
+#[test]
+fn a_search_shows_what_it_found_when_the_disk_is_slow() {
+    let root = root();
+    let root = root.path();
+    for number in 0..7 {
+        let id = format!("m{number}");
+        stored(root, &id, NOW + number, "a@example.net", "b@example.com");
+    }
+    let connection = database(root);
+    let page = |text: &str, after: Option<&str>, looking| {
+        let after = after.map(|after| parse_position(after).unwrap());
+        find(root, &connection, text, &by(text), after, looking).unwrap()
+    };
+    for text in ["", "example.net", "b@example.com", "m"] {
+        // No time at all, and still each page gets further.
+        let (mut seen, mut after) = (Vec::new(), None);
+        loop {
+            let found = page(text, after.as_deref(), Duration::ZERO);
+            assert!(found.messages.len() <= 1);
+            seen.extend(found.messages.into_iter().map(|one| one.id));
+            after = found.next;
+            if after.is_none() {
+                break;
+            }
+        }
+        if text != "m" {
+            assert_eq!(seen, ["m6", "m5", "m4", "m3", "m2", "m1", "m0"], "{text}");
+        }
+        let found = page(text, None, LOOKING_TIME);
+        assert!(found.next.is_none() && found.messages.len() == seen.len());
+    }
+
+    // Stopped before anything was found out: once more from the start.
+    let mut stopped = Connection::open(tracking_db_path(root)).unwrap();
+    stopped.progress_handler(1, Some(|| true)).unwrap();
+    let found = find(root, &stopped, "", &by(""), None, LOOKING_TIME).unwrap();
+    assert!(found.messages.is_empty());
+    let next = found.next.unwrap();
+    assert_eq!(page("", Some(&next), LOOKING_TIME).messages.len(), 7);
 }
 
 #[test]

@@ -1334,7 +1334,10 @@ set the age and count limits, and `max_refused_events` (200,000) is a separate c
 that was refused or never finished, so that a flood of it does not shorten the history of the mail
 that arrived. Zero disables a limit. Every `prune_interval_seconds` one of the services removes what
 is over the limits, in short steps of at most `prune_batch_size` rows with pauses between them; the
-others do not wait for it longer than a step takes.
+others do not wait for it longer than a step takes. Before it removes events because there are too
+many, it counts them, in steps as well, and does so again when the last count is more than a day old.
+An event dated more than a day ahead, from a time when the clock was wrong, is removed together with
+the ones that were recorded after it.
 
 ### What happened to a message
 
@@ -1364,9 +1367,18 @@ sudo rmail_ctl messages show message-19abc123                        # --events 
 - An address that is refused again and again has its first 50 refusals of each hour recorded one by
   one; the others are only counted, and the count is shown with the results. An IPv6 `/64` is one
   address here. If a message from it is taken after all, that message has its history like any other.
-- Services never wait for the history, not even when they start. While the database is locked they
-  keep the steps in memory, up to 8,192 of them; only beyond that are steps left out, and mail goes on.
-  A `rmail_queuectl` command that cannot record what it did within 30 seconds says so.
+- Mail never waits for the history, and a mail service starts whatever is wrong with it. While the
+  database is locked, cannot be opened or has no room on the disk, `rmail_smtpd` and `rmail_outbound`
+  each keep up to 8,192 steps in memory and try again every few seconds; what is beyond that, or cannot
+  be written because the file is damaged, is left out. They log `history_unavailable` once, and again
+  after an hour if it is still so, and `history_available` when it is over.
+- A service that is stopped takes up to 5 seconds to write the steps that are waiting. If that is not
+  enough, it logs `history_not_written` with their number, and they are lost, as they are when it is
+  killed. A `rmail_queuectl` command that cannot record what it did within 30 seconds says so.
+- A damaged history is not repaired. To start a new one, stop the services, move the directory
+  `_tracking` in the mail root away and start them again.
+- A search that takes longer than a few seconds, for example while the disk is busy, shows what it
+  found so far; go on from there with **Older**, or with `--after` as the command prints it.
 - After an update from a version without this page, older messages are not converted. They can still
   be opened by their tracking ID, and the page says from when on searches are complete. Services of
   both versions can run side by side; what an older one does is missing from the searches until it

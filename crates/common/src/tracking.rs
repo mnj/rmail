@@ -5,9 +5,9 @@ use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, SyncSender};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gate::{Batch, Gate};
@@ -25,8 +25,18 @@ const MAX_BATCH: usize = 256;
 /// How long one attempt waits when the database is locked. Services try again
 /// until it is not; more events wait in the queue meanwhile.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
-/// How long a service looks at the database before it starts without it.
+/// How long the first attempt waits, which the live view waits for.
 const START_TIMEOUT: Duration = Duration::from_millis(100);
+/// How long to wait for a look at the queue of events and at new watchers.
+const TURN: Duration = Duration::from_millis(100);
+/// How long to leave a database alone that cannot be opened or written, such
+/// as one on a full disk.
+const RETRY_PAUSE: Duration = Duration::from_secs(5);
+/// How long the same trouble with the history is not logged again.
+const LOG_AGAIN: Duration = Duration::from_secs(60 * 60);
+/// Trouble is over after this time without an error: of a database with one
+/// damaged page, most can still be written.
+const TROUBLE_OVER: Duration = Duration::from_secs(60);
 /// How long an administrator's command waits to write what it did.
 const RECORD_TIMEOUT: Duration = Duration::from_secs(30);
 /// The shortest pause between two steps of removing old events. After a long
@@ -272,98 +282,132 @@ pub fn watcher_directory(mail_root: &Path) -> PathBuf {
     socket_runtime_directory(mail_root).join("watch")
 }
 
+/// Where a service leaves its events. A thread of its own writes them down and
+/// passes them to those who watch. Whatever is wrong with the history, mail
+/// does not wait for it and does not fail with it.
 pub struct TrackingHub {
+    service: String,
     sender: SyncSender<TrackingEvent>,
+    progress: Arc<Progress>,
+}
+
+/// How far the thread that writes is.
+#[derive(Default)]
+struct Progress {
+    /// Events that were accepted and are neither written nor given up.
+    left: AtomicUsize,
+    /// Accepted events that could not be written.
+    lost: AtomicUsize,
+    /// The service is about to end, or the hub is gone.
+    ending: AtomicBool,
+    /// Since then, there was nothing left to do at some moment.
+    ended: AtomicBool,
+}
+
+impl Progress {
+    fn is_ending(&self) -> bool {
+        self.ending.load(Ordering::SeqCst)
+    }
 }
 
 impl TrackingHub {
+    /// A hub with the default settings whose history is ready, or locked, but
+    /// not out of order. Services use [`Self::start_with_config`].
     #[cfg(unix)]
     pub fn start(mail_root: &Path, service: &str) -> Result<Self> {
-        Self::start_with_config(mail_root, service, TrackingConfig::default())
-    }
-
-    #[cfg(unix)]
-    pub fn start_with_config(
-        mail_root: &Path,
-        service: &str,
-        config: TrackingConfig,
-    ) -> Result<Self> {
-        use std::os::unix::net::UnixDatagram;
-
-        let db_path = tracking_db_path(mail_root);
-        let (runtime_dir, fallback) = ensure_socket_runtime_directory(mail_root)?;
-        let socket_path = runtime_dir.join("events").join(format!("{service}.sock"));
-        let watch_dir = runtime_dir.join("watch");
-        if fallback {
-            crate::structured_log!("info", "tracking", "socket_path_fallback", {
-                "service": service,
-                "mail_root": mail_root.display().to_string(),
-                "preferred": mail_root.join("_runtime").display().to_string(),
-                "socket_dir": runtime_dir.display().to_string(),
-                "max_socket_path_bytes": MAX_SOCKET_PATH_BYTES,
-            });
-        }
-        if let Some(parent) = db_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let _ = std::fs::remove_file(&socket_path);
-        let mut store = Store::new(service, db_path);
-
-        let (sender, receiver) = mpsc::sync_channel(EVENT_QUEUE_CAPACITY);
-        let (ready_sender, ready_receiver) = mpsc::sync_channel(1);
-        let service = service.to_string();
-        std::thread::Builder::new()
-            .name(format!("rmail-events-{service}"))
-            .spawn(move || {
-                let initialization = (|| -> Result<UnixDatagram> {
-                    match store.connection(START_TIMEOUT) {
-                        // Mail does not wait for its history.
-                        Err(error) if is_busy(&error) => {
-                            crate::structured_log!("warn", "tracking", "database_busy", { "service": service });
-                        }
-                        opened => {
-                            opened?;
-                        }
-                    }
-                    let socket = UnixDatagram::bind(&socket_path).with_context(|| {
-                        format!("binding event socket {}", socket_path.display())
-                    })?;
-                    socket.set_nonblocking(true)?;
-                    Ok(socket)
-                })();
-                let socket = match initialization {
-                    Ok(socket) => {
-                        let _ = ready_sender.send(Ok(()));
-                        socket
-                    }
-                    Err(error) => {
-                        let _ = ready_sender.send(Err(error.to_string()));
-                        return;
-                    }
-                };
-                run_event_loop(store, &service, socket, receiver, &watch_dir, config);
-                let _ = std::fs::remove_file(socket_path);
-            })
-            .context("spawning event publisher")?;
-        ready_receiver
+        let (hub, ready) = Self::run(mail_root, service, TrackingConfig::default());
+        ready
             .recv()
             .context("waiting for event publisher startup")?
             .map_err(anyhow::Error::msg)?;
-        Ok(Self { sender })
+        Ok(hub)
+    }
+
+    /// Cannot fail and does not wait: the thread opens the history when that
+    /// is possible, and events wait in the queue until then.
+    #[cfg(unix)]
+    pub fn start_with_config(mail_root: &Path, service: &str, config: TrackingConfig) -> Self {
+        Self::run(mail_root, service, config).0
+    }
+
+    /// With the hub comes what the thread says after its first attempt.
+    #[cfg(unix)]
+    fn run(
+        mail_root: &Path,
+        service: &str,
+        config: TrackingConfig,
+    ) -> (Self, mpsc::Receiver<Result<(), String>>) {
+        let (sender, receiver) = mpsc::sync_channel(EVENT_QUEUE_CAPACITY);
+        let (ready_sender, ready_receiver) = mpsc::sync_channel(1);
+        let progress = Arc::new(Progress::default());
+        let store = Store::new(service, tracking_db_path(mail_root));
+        let live = Live::new(mail_root, service);
+        let thread = std::thread::Builder::new()
+            .name(format!("rmail-events-{service}"))
+            .spawn({
+                let progress = Arc::clone(&progress);
+                move || run_event_loop(store, live, &receiver, &ready_sender, &progress, config)
+            });
+        if let Err(error) = thread {
+            crate::structured_log!("error", "tracking", "history_unavailable", { "service": service, "error": error.to_string() });
+        }
+        let hub = Self {
+            service: service.to_string(),
+            sender,
+            progress,
+        };
+        (hub, ready_receiver)
     }
 
     pub fn emit(&self, event: TrackingEvent) -> bool {
+        self.progress.left.fetch_add(1, Ordering::SeqCst);
         let accepted = self.sender.try_send(event.sanitize()).is_ok();
         if !accepted {
+            self.progress.left.fetch_sub(1, Ordering::SeqCst);
             crate::metrics::inc_tracking_events_dropped();
         }
         accepted
+    }
+
+    /// For a service that is about to end: wait up to `wait` until what it
+    /// did is written, [notes](note) too, and log how much is not.
+    pub fn finish(&self, wait: Duration) {
+        let started = Instant::now();
+        let mut lost = self.write_all(wait);
+        if !finish_notes(wait.saturating_sub(started.elapsed())) {
+            lost += NOTES_LEFT.load(Ordering::SeqCst);
+        }
+        if lost > 0 {
+            crate::structured_log!("warn", "tracking", "history_not_written", { "service": self.service, "events": lost });
+        }
+    }
+
+    /// Returns how many events could not be written in the time.
+    fn write_all(&self, wait: Duration) -> usize {
+        let started = Instant::now();
+        let progress = &self.progress;
+        let lost_before = progress.lost.load(Ordering::SeqCst);
+        let is_done =
+            || progress.ended.load(Ordering::SeqCst) && progress.left.load(Ordering::SeqCst) == 0;
+        progress.ended.store(false, Ordering::SeqCst);
+        progress.ending.store(true, Ordering::SeqCst);
+        while !is_done() && started.elapsed() < wait {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        progress.left.load(Ordering::SeqCst) + progress.lost.load(Ordering::SeqCst) - lost_before
+    }
+}
+
+impl Drop for TrackingHub {
+    fn drop(&mut self) {
+        self.progress.ending.store(true, Ordering::SeqCst);
     }
 }
 
 /// The database of a service. It is opened, brought up to date and marked by
 /// the thread that writes, whenever that is possible.
 struct Store {
+    service: String,
     path: PathBuf,
     connection: Option<Connection>,
     /// Set for the service that receives mail: from when on messages are
@@ -374,6 +418,7 @@ struct Store {
 impl Store {
     fn new(service: &str, path: PathBuf) -> Self {
         Self {
+            service: service.to_string(),
             path,
             connection: None,
             receives_since: (service == "smtpd").then(now_millis),
@@ -386,6 +431,12 @@ impl Store {
         let connection = match self.connection.take() {
             Some(connection) => connection,
             None => {
+                // Not the mail root: a service that lost it must not put
+                // another one in its place.
+                if let Some(parent) = self.path.parent().filter(|parent| !parent.is_dir()) {
+                    std::fs::create_dir(parent)
+                        .with_context(|| format!("creating {}", parent.display()))?;
+                }
                 let connection = open_to_write(&self.path, wait)?;
                 if let Some(since) = self.receives_since {
                     message_trace::searchable_from(&connection, since)?;
@@ -395,6 +446,214 @@ impl Store {
             }
         };
         Ok(self.connection.insert(connection))
+    }
+
+    /// Do something with the database. After an error it is opened anew: the
+    /// file may have been replaced by one that works.
+    fn with<T>(
+        &mut self,
+        wait: Duration,
+        action: impl FnOnce(&Connection) -> rusqlite::Result<T>,
+    ) -> Result<T, Failure> {
+        let connection = self.connection(wait).map_err(|error| {
+            if is_busy(&error) {
+                Failure::Busy
+            } else {
+                Failure::Unavailable(format!("{error:#}"))
+            }
+        })?;
+        action(connection).map_err(|error| {
+            if is_locked(&error) {
+                return Failure::Busy;
+            }
+            self.connection = None;
+            match error.sqlite_error_code() {
+                Some(
+                    rusqlite::ErrorCode::DiskFull
+                    | rusqlite::ErrorCode::ReadOnly
+                    | rusqlite::ErrorCode::CannotOpen
+                    | rusqlite::ErrorCode::NotADatabase,
+                ) => Failure::Unavailable(error.to_string()),
+                _ => Failure::Failed(error.to_string()),
+            }
+        })
+    }
+}
+
+/// Why something could not be done with the database.
+#[derive(Debug, PartialEq, Eq)]
+enum Failure {
+    /// It is locked; try again.
+    Busy,
+    /// It cannot be opened or written at all; try again later.
+    Unavailable(String),
+    /// Something else, which another attempt would only meet again: a
+    /// damaged page stays damaged, and must not hold up what comes after.
+    Failed(String),
+}
+
+/// What is wrong with the history, so that it is logged once and not again
+/// with every event.
+struct Trouble {
+    service: String,
+    last: Option<Instant>,
+    logged: Option<Instant>,
+    /// Events lost since that was logged.
+    lost: usize,
+}
+
+impl Trouble {
+    fn new(service: &str) -> Self {
+        Self {
+            service: service.to_string(),
+            last: None,
+            logged: None,
+            lost: 0,
+        }
+    }
+
+    fn add(&mut self, error: &str, lost: usize) {
+        self.last = Some(Instant::now());
+        self.lost += lost;
+        if self.logged.is_none_or(|at| at.elapsed() >= LOG_AGAIN) {
+            crate::structured_log!("error", "tracking", "history_unavailable", { "service": self.service, "error": error, "events_lost": self.lost });
+            self.logged = self.last;
+            self.lost = 0;
+        }
+    }
+
+    /// Something was written.
+    fn eases(&mut self) {
+        if self.last.is_some_and(|at| at.elapsed() >= TROUBLE_OVER) {
+            crate::structured_log!("info", "tracking", "history_available", { "service": self.service, "events_lost": self.lost });
+            *self = Self::new(&self.service);
+        }
+    }
+}
+
+/// The socket for those who watch, and who they are.
+#[cfg(unix)]
+struct Live {
+    service: String,
+    mail_root: PathBuf,
+    socket: Option<BoundSocket>,
+    subscribers: HashSet<PathBuf>,
+    next_try: Instant,
+    logged: bool,
+}
+
+#[cfg(unix)]
+struct BoundSocket {
+    socket: std::os::unix::net::UnixDatagram,
+    path: PathBuf,
+    watch_dir: PathBuf,
+}
+
+#[cfg(unix)]
+impl Live {
+    fn new(mail_root: &Path, service: &str) -> Self {
+        Self {
+            service: service.to_string(),
+            mail_root: mail_root.to_path_buf(),
+            socket: None,
+            subscribers: HashSet::new(),
+            next_try: Instant::now(),
+            logged: false,
+        }
+    }
+
+    /// Make the socket unless there is one. A full disk can prevent that,
+    /// and is no reason to stop.
+    fn open(&mut self) -> Result<(), String> {
+        if self.socket.is_some() || Instant::now() < self.next_try {
+            return Ok(());
+        }
+        match self.bind() {
+            Ok(socket) => {
+                self.socket = Some(socket);
+                self.logged = false;
+                Ok(())
+            }
+            Err(error) => {
+                let error = format!("{error:#}");
+                if !self.logged {
+                    crate::structured_log!("error", "tracking", "live_view_unavailable", { "service": self.service, "error": error });
+                    self.logged = true;
+                }
+                self.next_try = Instant::now() + RETRY_PAUSE;
+                Err(error)
+            }
+        }
+    }
+
+    fn bind(&self) -> Result<BoundSocket> {
+        let (runtime_dir, fallback) = ensure_socket_runtime_directory(&self.mail_root)?;
+        if fallback {
+            crate::structured_log!("info", "tracking", "socket_path_fallback", {
+                "service": self.service,
+                "mail_root": self.mail_root.display().to_string(),
+                "preferred": self.mail_root.join("_runtime").display().to_string(),
+                "socket_dir": runtime_dir.display().to_string(),
+                "max_socket_path_bytes": MAX_SOCKET_PATH_BYTES,
+            });
+        }
+        let path = runtime_dir
+            .join("events")
+            .join(format!("{}.sock", self.service));
+        let _ = std::fs::remove_file(&path);
+        let socket = std::os::unix::net::UnixDatagram::bind(&path)
+            .with_context(|| format!("binding event socket {}", path.display()))?;
+        socket.set_nonblocking(true)?;
+        Ok(BoundSocket {
+            socket,
+            path,
+            watch_dir: runtime_dir.join("watch"),
+        })
+    }
+
+    fn admit(&mut self) {
+        let Some(BoundSocket {
+            socket, watch_dir, ..
+        }) = &self.socket
+        else {
+            return;
+        };
+        let mut buffer = [0_u8; 4096];
+        while let Ok(length) = socket.recv(&mut buffer) {
+            if let Ok(path) = std::str::from_utf8(&buffer[..length]) {
+                let path = PathBuf::from(path);
+                if valid_watcher_path(&path, watch_dir) {
+                    self.subscribers.insert(path.clone());
+                    let _ = socket.send_to(b"{\"subscribed\":true}", path);
+                }
+            }
+        }
+    }
+
+    fn publish(&mut self, event: &TrackingEvent) {
+        let Some(BoundSocket { socket, .. }) = &self.socket else {
+            return;
+        };
+        if self.subscribers.is_empty() {
+            return;
+        }
+        let Ok(serialized) = serde_json::to_vec(event) else {
+            return;
+        };
+        if serialized.len() > MAX_DATAGRAM_BYTES {
+            return;
+        }
+        self.subscribers
+            .retain(|subscriber| socket.send_to(&serialized, subscriber).is_ok());
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Live {
+    fn drop(&mut self) {
+        if let Some(bound) = &self.socket {
+            let _ = std::fs::remove_file(&bound.path);
+        }
     }
 }
 
@@ -414,78 +673,133 @@ fn is_locked(error: &rusqlite::Error) -> bool {
     )
 }
 
+/// Events that are not written yet.
+struct Waiting {
+    batch: Batch,
+    /// What was accepted for it, which those who watch get once it is written.
+    accepted: Vec<TrackingEvent>,
+}
+
 #[cfg(unix)]
 fn run_event_loop(
     mut store: Store,
-    service: &str,
-    socket: std::os::unix::net::UnixDatagram,
-    receiver: mpsc::Receiver<TrackingEvent>,
-    watch_dir: &Path,
+    mut live: Live,
+    receiver: &mpsc::Receiver<TrackingEvent>,
+    ready: &SyncSender<Result<(), String>>,
+    progress: &Progress,
     config: TrackingConfig,
 ) {
-    let mut subscribers = HashSet::<PathBuf>::new();
-    let mut subscribe_buffer = [0_u8; 4096];
+    let service = store.service.clone();
     let prune_interval = Duration::from_secs(config.prune_interval_seconds.max(60));
-    let mut next_prune = Instant::now();
-    let mut pruner = Pruner::new(service);
+    let mut pruner = Pruner::new(&service);
     let mut gate = Gate::default();
-    // Not written yet, with the events that watchers wait for.
-    let mut waiting: Option<(Batch, Vec<TrackingEvent>)> = None;
-    loop {
-        while let Ok(length) = socket.recv(&mut subscribe_buffer) {
-            if let Ok(path) = std::str::from_utf8(&subscribe_buffer[..length]) {
-                let path = PathBuf::from(path);
-                if valid_watcher_path(&path, watch_dir) {
-                    subscribers.insert(path.clone());
-                    let _ = socket.send_to(b"{\"subscribed\":true}", path);
-                }
-            }
+    let mut trouble = Trouble::new(&service);
+    let mut waiting: Option<Waiting> = None;
+    let mut next_try = Instant::now();
+    let mut next_prune = Instant::now();
+
+    let mut first = live.open();
+    match store.with(START_TIMEOUT, |_| Ok(())) {
+        Ok(()) => {}
+        Err(Failure::Busy) => {
+            crate::structured_log!("warn", "tracking", "database_busy", { "service": service });
         }
+        Err(Failure::Unavailable(error) | Failure::Failed(error)) => {
+            trouble.add(&error, 0);
+            next_try = Instant::now() + RETRY_PAUSE;
+            next_prune = Instant::now() + PRUNE_LATER;
+            first = Err(error);
+        }
+    }
+    let _ = ready.send(first);
+
+    loop {
+        let _ = live.open();
+        live.admit();
 
         if waiting.is_none() {
-            match receiver.recv_timeout(Duration::from_millis(100)) {
+            match receiver.recv_timeout(TURN) {
                 Ok(first) => {
-                    let events = batch_from(first, &receiver);
+                    let accepted = batch_from(first, receiver);
                     let mut batch = Batch::default();
-                    for event in events.iter().cloned() {
+                    for event in accepted.iter().cloned() {
                         gate.add(event, &mut batch);
                     }
-                    waiting = Some((batch, events));
+                    waiting = Some(Waiting { batch, accepted });
                 }
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            }
-        }
-        if let Some((batch, events)) = waiting.take() {
-            match persist(&mut store, &batch, BUSY_TIMEOUT) {
-                Persisted::Yes => {
-                    for event in &events {
-                        publish(&socket, &mut subscribers, event);
+                Err(error) => {
+                    let gone = error == mpsc::RecvTimeoutError::Disconnected;
+                    if gone || progress.is_ending() {
+                        // What was held back is decided now or never.
+                        let mut batch = Batch::default();
+                        gate.finish(&mut batch);
+                        if !batch.is_empty() {
+                            waiting = Some(Waiting {
+                                batch,
+                                accepted: Vec::new(),
+                            });
+                        } else if gone {
+                            break;
+                        } else {
+                            progress.ended.store(true, Ordering::SeqCst);
+                        }
                     }
                 }
-                Persisted::Busy => {
-                    waiting = Some((batch, events));
-                    continue;
-                }
-                Persisted::Lost => {}
             }
         }
-        if Instant::now() < next_prune {
+        if let Some(work) = waiting.take() {
+            // The last attempt is made at once.
+            if Instant::now() < next_try && !progress.is_ending() {
+                waiting = Some(work);
+                std::thread::sleep(TURN);
+                continue;
+            }
+            match store.with(BUSY_TIMEOUT, |connection| {
+                write_batch(connection, &work.batch)
+            }) {
+                Ok(()) => {
+                    trouble.eases();
+                    for event in &work.accepted {
+                        live.publish(event);
+                    }
+                }
+                Err(Failure::Busy) => {
+                    waiting = Some(work);
+                    continue;
+                }
+                Err(Failure::Unavailable(error)) if !progress.is_ending() => {
+                    trouble.add(&error, 0);
+                    next_try = Instant::now() + RETRY_PAUSE;
+                    waiting = Some(work);
+                    continue;
+                }
+                Err(Failure::Unavailable(error) | Failure::Failed(error)) => {
+                    let events = work.batch.events.len();
+                    count_dropped(events);
+                    progress.lost.fetch_add(events, Ordering::SeqCst);
+                    trouble.add(&error, events);
+                }
+            }
+            progress
+                .left
+                .fetch_sub(work.accepted.len(), Ordering::SeqCst);
+        }
+        if Instant::now() < next_prune || progress.is_ending() {
             continue;
         }
         // One step at a time: events that arrive meanwhile are written
         // between two of them, and other services get their turn.
         let started = Instant::now();
-        let step = store
-            .connection(BUSY_TIMEOUT)
-            .and_then(|connection| Ok(pruner.step(connection, config)?));
-        let pause = match step {
+        let pause = match store.with(BUSY_TIMEOUT, |connection| pruner.step(connection, config)) {
             Ok(Pruned::Some(_)) => started.elapsed().max(PRUNE_PAUSE),
             Ok(Pruned::Done) => prune_interval,
-            Ok(Pruned::Elsewhere) => PRUNE_LATER,
-            Err(error) if is_busy(&error) => PRUNE_LATER,
-            Err(error) => {
-                crate::structured_log!("warn", "tracking", "prune_failed", { "error": format!("{error:#}") });
+            Ok(Pruned::Elsewhere) | Err(Failure::Busy) => PRUNE_LATER,
+            Err(Failure::Unavailable(error)) => {
+                trouble.add(&error, 0);
+                PRUNE_LATER
+            }
+            Err(Failure::Failed(error)) => {
+                crate::structured_log!("warn", "tracking", "prune_failed", { "error": error });
                 prune_interval
             }
         };
@@ -595,33 +909,10 @@ fn immediate(connection: &Connection) -> rusqlite::Result<rusqlite::Transaction<
     rusqlite::Transaction::new_unchecked(connection, rusqlite::TransactionBehavior::Immediate)
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum Persisted {
-    Yes,
-    /// The database is locked; try again.
-    Busy,
-    Lost,
-}
-
-fn persist(store: &mut Store, batch: &Batch, wait: Duration) -> Persisted {
-    let written = store
-        .connection(wait)
-        .and_then(|connection| Ok(write_batch(connection, batch)?));
-    match written {
-        Ok(()) => Persisted::Yes,
-        Err(error) if is_busy(&error) => Persisted::Busy,
-        Err(error) => {
-            lost(batch.events.len(), &format!("{error:#}"));
-            Persisted::Lost
-        }
-    }
-}
-
-fn lost(events: usize, error: &str) {
+fn count_dropped(events: usize) {
     for _ in 0..events {
         crate::metrics::inc_tracking_events_dropped();
     }
-    crate::structured_log!("warn", "tracking", "event_dropped", { "events": events, "error": error });
 }
 
 /// Write everything in `batch` in one transaction.
@@ -659,28 +950,13 @@ fn write_batch(connection: &Connection, batch: &Batch) -> rusqlite::Result<()> {
     for part in &batch.untaken {
         retention::add_untaken(&transaction, part)?;
     }
+    for part in &batch.taken {
+        retention::remove_untaken(&transaction, part)?;
+    }
     for ((address, from_ms), counted) in &batch.counted {
         retention::add_counted(&transaction, address, *from_ms, counted)?;
     }
     transaction.commit()
-}
-
-#[cfg(unix)]
-fn publish(
-    socket: &std::os::unix::net::UnixDatagram,
-    subscribers: &mut HashSet<PathBuf>,
-    event: &TrackingEvent,
-) {
-    if subscribers.is_empty() {
-        return;
-    }
-    let Ok(serialized) = serde_json::to_vec(event) else {
-        return;
-    };
-    if serialized.len() > MAX_DATAGRAM_BYTES {
-        return;
-    }
-    subscribers.retain(|subscriber| socket.send_to(&serialized, subscriber).is_ok());
 }
 
 /// Add events to the history of `mail_root` and wait until they are written:
@@ -747,16 +1023,18 @@ fn write_notes(receiver: &mpsc::Receiver<Note>) {
             by_root.entry(root).or_default().events.push(event);
         }
         for (root, batch) in by_root {
-            let mut store = Store {
-                path: tracking_db_path(&root),
-                connection: None,
-                receives_since: None,
-            };
+            let mut store = Store::new("notes", tracking_db_path(&root));
             // Asked each time: a mail root can go away meanwhile.
-            while exists(&store.path).unwrap_or(false)
-                && persist(&mut store, &batch, BUSY_TIMEOUT) == Persisted::Busy
-            {
-                std::thread::sleep(Duration::from_millis(20));
+            while exists(&store.path).unwrap_or(false) {
+                match store.with(BUSY_TIMEOUT, |connection| write_batch(connection, &batch)) {
+                    Ok(()) => break,
+                    Err(Failure::Busy) => std::thread::sleep(Duration::from_millis(20)),
+                    Err(Failure::Unavailable(error) | Failure::Failed(error)) => {
+                        count_dropped(batch.events.len());
+                        crate::structured_log!("warn", "tracking", "event_dropped", { "events": batch.events.len(), "error": error });
+                        break;
+                    }
+                }
             }
             NOTES_LEFT.fetch_sub(batch.events.len(), Ordering::SeqCst);
         }
@@ -1015,11 +1293,183 @@ mod tests {
         other.execute_batch("COMMIT").unwrap();
     }
 
+    fn taken(number: usize) -> TrackingEvent {
+        let facts = Facts::of("a@example.com", message_trace::Outcome::Delivered);
+        TrackingEvent::about("smtpd", format!("m{number}"), "message", "stored", facts)
+    }
+
+    /// Overwrite the first page of a table, as a bad disk does.
+    fn damage(root: &Path, table: &str) {
+        use std::io::{Seek, SeekFrom, Write};
+        let path = tracking_db_path(root);
+        let connection = Connection::open(&path).unwrap();
+        let (page, size): (u64, u64) = connection
+            .query_row(
+                "SELECT rootpage, (SELECT page_size FROM pragma_page_size) FROM sqlite_master WHERE name = ?1",
+                [table],
+                |row| Ok((row.get::<_, i64>(0)? as u64, row.get::<_, i64>(1)? as u64)),
+            )
+            .unwrap();
+        connection
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+            .unwrap();
+        drop(connection);
+        let mut file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.seek(SeekFrom::Start((page - 1) * size)).unwrap();
+        file.write_all(&vec![0xa5; size as usize]).unwrap();
+    }
+
     #[test]
-    fn a_start_fails_when_there_can_be_no_history() {
+    fn a_service_starts_whatever_is_wrong_with_the_history() {
+        use std::os::unix::fs::PermissionsExt;
+        let ready = |root: &Path| {
+            let hub = TrackingHub::start(root, "smtpd").unwrap();
+            assert!(hub.emit(taken(0)));
+            assert_eq!(hub.write_all(Duration::from_secs(20)), 0);
+        };
+        let set_mode = |path: &Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        type Step<'a> = &'a (dyn Fn(&Path) + Sync);
+        let set_aside = |root: &Path| {
+            std::fs::rename(root.join("_tracking"), root.join("aside")).unwrap();
+        };
+        let cases: [(&str, Step<'_>, Step<'_>); 6] = [
+            (
+                "damaged before the update",
+                &|root| {
+                    ready(root);
+                    damage(root, "events");
+                    let connection = Connection::open(tracking_db_path(root)).unwrap();
+                    connection.pragma_update(None, "user_version", 0).unwrap();
+                },
+                &set_aside,
+            ),
+            (
+                "damaged events",
+                &|root| {
+                    ready(root);
+                    damage(root, "events");
+                },
+                &set_aside,
+            ),
+            (
+                "damaged marker",
+                &|root| {
+                    ready(root);
+                    damage(root, "message_search");
+                },
+                &set_aside,
+            ),
+            (
+                "no database",
+                &|root| {
+                    std::fs::create_dir(root.join("_tracking")).unwrap();
+                    std::fs::write(tracking_db_path(root), "x".repeat(10_000)).unwrap();
+                },
+                &set_aside,
+            ),
+            (
+                "a file in the place of the directory",
+                &|root| std::fs::write(root.join("_tracking"), "").unwrap(),
+                &set_aside,
+            ),
+            (
+                "read-only",
+                &|root| {
+                    std::fs::create_dir(root.join("_tracking")).unwrap();
+                    set_mode(&root.join("_tracking"), 0o555);
+                },
+                &|root| set_mode(&root.join("_tracking"), 0o755),
+            ),
+        ];
+        std::thread::scope(|scope| {
+            for (name, break_it, repair) in &cases {
+                scope.spawn(move || {
+                    let temporary = tempfile::tempdir().unwrap();
+                    let root = temporary.path();
+                    break_it(root);
+                    let started = Instant::now();
+                    let hub =
+                        TrackingHub::start_with_config(root, "smtpd", TrackingConfig::default());
+                    assert!(started.elapsed() < Duration::from_secs(1), "{name}");
+                    assert!(hub.emit(taken(1)));
+                    std::thread::sleep(Duration::from_millis(500));
+                    repair(root);
+                    until(name, || {
+                        hub.emit(taken(2));
+                        std::thread::sleep(Duration::from_millis(200));
+                        recent_events(root, 5, Some("m2")).is_ok_and(|events| !events.is_empty())
+                    });
+                    assert_eq!(hub.write_all(Duration::from_secs(20)), 0, "{name}");
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn a_service_starts_without_a_place_for_its_socket() {
         let temporary = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(tracking_db_path(temporary.path())).unwrap();
-        assert!(TrackingHub::start(temporary.path(), "smtpd").is_err());
+        let root = temporary.path();
+        std::fs::write(root.join("_runtime"), "").unwrap();
+        assert!(TrackingHub::start(root, "outbound").is_err());
+        let hub = TrackingHub::start_with_config(root, "smtpd", TrackingConfig::default());
+        assert!(hub.emit(taken(1)));
+        assert_eq!(hub.write_all(Duration::from_secs(20)), 0);
+        assert_eq!(recent_events(root, 5, None).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_service_that_ends_writes_what_is_waiting_or_says_how_much_is_lost() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path();
+        let hub = TrackingHub::start(root, "smtpd").unwrap();
+        let other = locked(root);
+        for number in 0..40 {
+            assert!(hub.emit(taken(number)));
+        }
+        assert_eq!(hub.write_all(Duration::from_millis(300)), 40);
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            other.execute_batch("COMMIT").unwrap();
+        });
+        assert_eq!(hub.write_all(Duration::from_secs(20)), 0);
+        assert_eq!(recent_events(root, 100, None).unwrap().len(), 40);
+        release.join().unwrap();
+
+        // What was held back of a flood is counted by then.
+        for number in 0..60 {
+            let mut event = TrackingEvent::new(
+                "smtpd",
+                format!("c{number}"),
+                "inbound",
+                "message",
+                "recipient_refused",
+            );
+            event.message_id = Some(format!("refused{number}"));
+            event.peer_addr = Some("192.0.2.9:25".to_string());
+            assert!(hub.emit(event));
+        }
+        assert_eq!(hub.write_all(Duration::from_secs(20)), 0);
+        let connection = open_to_read(root).unwrap().unwrap();
+        let counted: i64 = connection
+            .query_row("SELECT SUM(attempts) FROM counted_refusals", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(counted, 10);
+
+        // Waiting is of no use without a database that works.
+        let nowhere = tempfile::tempdir().unwrap();
+        std::fs::write(nowhere.path().join("_tracking"), "").unwrap();
+        let hub =
+            TrackingHub::start_with_config(nowhere.path(), "smtpd", TrackingConfig::default());
+        for number in 0..300 {
+            assert!(hub.emit(taken(number)));
+        }
+        let started = Instant::now();
+        assert_eq!(hub.write_all(Duration::from_secs(20)), 300);
+        assert!(started.elapsed() < Duration::from_secs(10));
     }
 
     #[test]
@@ -1092,10 +1542,6 @@ mod tests {
         until("refusals are counted", || {
             count("SELECT attempts FROM counted_refusals") == 650
         });
-        assert_eq!(
-            count("SELECT COUNT(*) FROM events"),
-            count("SELECT events FROM event_count")
-        );
         let search = |outcome| {
             let search = message_trace::Search {
                 outcome,

@@ -384,7 +384,7 @@ async fn run() -> anyhow::Result<()> {
         &base,
         "outbound",
         tracking_config,
-    )?);
+    ));
 
     let recovered = tokio::task::spawn_blocking({
         let maildrop_dir = maildrop_dir.clone();
@@ -597,6 +597,7 @@ async fn run() -> anyhow::Result<()> {
             "error", "outbound", "tlsrpt_flush_failed", { "error": error.to_string() }
         );
     }
+    tracking.finish(Duration::from_secs(5));
     Ok(())
 }
 
@@ -4304,7 +4305,9 @@ mod tests {
     }
 
     /// A message that came in over SMTP and was forwarded, as the submission
-    /// side leaves it, is followed until another server has it.
+    /// side leaves it, is followed until another server has it. It is claimed
+    /// each time through the worker's index of the queue, after the recipient's
+    /// server asked for it and after an administrator did.
     #[tokio::test]
     async fn the_history_shows_a_refusal_for_now_and_the_delivery_after_it() {
         use rmail_common::message_trace::{Search, history, search};
@@ -4312,7 +4315,8 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         route_to_loopback("history.test", listener.local_addr().unwrap().port()).await;
         let server = tokio::spawn(async move {
-            for answer in ["451 4.7.1 Greylisted, \u{1b}[2J come back", "250 2.1.5 OK"] {
+            let later = "451 4.7.1 Greylisted, \u{1b}[2J come back";
+            for answer in [later, later, "250 2.1.5 OK"] {
                 let (stream, _) = listener.accept().await.unwrap();
                 let mut stream = BufReader::new(stream);
                 stream
@@ -4403,18 +4407,40 @@ mod tests {
             }
         };
         let hub = Arc::new(TrackingHub::start(&base, "outbound").unwrap());
-        let mut before = queued;
-        for (outcome, state) in [
+        let maildrop = spool("maildrop");
+        let mut queue = rmail_queue_manager::QueueIndex::new(&maildrop);
+        for (attempt, outcome, state) in [
             (
+                1,
                 Outcome::Waiting,
                 "Waiting: the server for history.test did not take it yet",
             ),
-            (Outcome::Delivered, "Taken by 127.0.0.1"),
+            (
+                2,
+                Outcome::Waiting,
+                "Waiting: the server for history.test did not take it in 2 attempts",
+            ),
+            (3, Outcome::Delivered, "Taken by 127.0.0.1"),
         ] {
-            let eml = spool("maildrop/inflight").join(&name);
-            let json = rmail_common::outbound::control_path_for_eml(&eml);
-            std::fs::rename(rmail_common::outbound::control_path_for_eml(&before), &json).unwrap();
-            std::fs::rename(&before, &eml).unwrap();
+            if attempt == 2 {
+                let node = rmail_common::etrn::Node::Domain("history.test".to_string());
+                assert_eq!(queue.start_queue_runs(&[node]).unwrap(), 1);
+            } else if attempt == 3 {
+                use rmail_queue_manager::spool::{Action, Spool};
+                let names = [name.to_string_lossy().into_owned()];
+                let done =
+                    rmail_queue_manager::history::apply(&base, Spool::Queue, &names, Action::Retry)
+                        .unwrap();
+                rmail_common::tracking::record(&base, done.events).unwrap();
+            }
+            let (eml, json) = loop {
+                let claimed;
+                (queue, claimed) = claim_one(&maildrop, queue, 1).await;
+                match claimed {
+                    Ok(claimed) => break claimed,
+                    Err(wait) => tokio::time::sleep(wait.min(Duration::from_millis(50))).await,
+                }
+            };
             Box::pin(process_claim(
                 eml,
                 json,
@@ -4427,7 +4453,6 @@ mod tests {
                 OutboundConfig::default(),
             ))
             .await;
-            before = spool("maildrop/queue").join(&name);
             let now = far(outcome, state).await;
             assert_eq!(now.outcome, outcome);
             if outcome == Outcome::Waiting {
@@ -4452,6 +4477,9 @@ mod tests {
                 "Started to send it for far@history.test",
                 "The server for history.test did not take it for far@history.test yet",
                 "Attempt 2 to send it for far@history.test",
+                "The server for history.test did not take it for far@history.test yet",
+                "An administrator started another attempt for far@history.test",
+                "Started to send it for far@history.test",
                 "127.0.0.1 took it for far@history.test",
             ]
         );
@@ -4470,10 +4498,15 @@ mod tests {
             [
                 format!("attempt 1 for {file}"),
                 format!("attempt 2 for {file}"),
+                format!("attempt 1 for {file}"),
                 file.to_string()
             ]
         );
-        assert!(told.steps[4].detail.is_none() && told.steps[5].detail.is_none());
+        assert!(
+            [4, 7, 8]
+                .iter()
+                .all(|step| told.steps[*step].detail.is_none())
+        );
         // The commands and replies are there too.
         assert!(told.events.iter().any(|event| event.kind == "reply"));
     }

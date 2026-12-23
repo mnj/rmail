@@ -3,13 +3,13 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 
 use super::{
     Facts, Limit, Outcome, SEARCH_TIME, SHOWN_RECIPIENTS, Summary, Wanted, bare_message_id,
-    explain_interrupt, said, server_name, summary,
+    in_time, said, server_name, summary,
 };
 use crate::tracking::{self, TrackingEvent, event_columns, event_from_row, is_current};
 
@@ -76,7 +76,8 @@ pub fn history(mail_root: &Path, id: &str) -> Result<Option<History>> {
         return Ok(None);
     };
     let _limit = Limit::start(&connection, SEARCH_TIME);
-    read(mail_root, &connection, id).map_err(explain_interrupt)
+    in_time(read(mail_root, &connection, id))?
+        .context("reading the history took too long; try again in a moment")
 }
 
 fn read(mail_root: &Path, connection: &Connection, id: &str) -> Result<Option<History>> {
