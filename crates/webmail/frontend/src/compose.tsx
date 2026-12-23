@@ -1,4 +1,4 @@
-import React, { useEffect, useImperativeHandle, useRef, useState } from 'react';
+import React, { useEffect, useId, useImperativeHandle, useLayoutEffect, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
 import { CalendarClock, ChevronDown, Link2, Lock, Minus, Paperclip, PenSquare, Send, Sparkles, Trash2, Type, X } from 'lucide-react';
 import { FileListing, Linked, uploadAsLink } from './filelinks';
@@ -153,11 +153,22 @@ const signatureHtml = (identity?: Identity) =>
 const signatureText = (identity?: Identity) => (identity?.text_signature ? `\n\n-- \n${identity.text_signature}` : '');
 
 /** An address field that suggests people from the address books and recent recipients while typing. */
-function AddressInput({ api, label, value, onChange, autoFocus, lang }: { api: Api; label: string; value: string; onChange: (value: string) => void; autoFocus?: boolean; lang?: string }) {
+function AddressInput({ api, label, value, onChange, autoFocus, lang, describedBy }: { api: Api; label: string; value: string; onChange: (value: string) => void; autoFocus?: boolean; lang?: string; describedBy?: string }) {
   const [suggestions, setSuggestions] = useState<Contact[]>([]);
   const [active, setActive] = useState(0);
   const timer = useRef<number | undefined>(undefined);
   const query = (text: string) => addressParts(text).pop()!.trim();
+  // As high as what is in it, so that every recipient is seen; where CSS cannot do that, from here.
+  const field = useRef<HTMLTextAreaElement>(null);
+  useLayoutEffect(() => {
+    const el = field.current!;
+    if (CSS.supports('field-sizing', 'content')) return;
+    const fit = () => { el.style.height = 'auto'; el.style.height = `${el.scrollHeight}px`; };
+    fit();
+    const watch = new ResizeObserver(fit);
+    watch.observe(el);
+    return () => watch.disconnect();
+  }, [value]);
 
   function changed(text: string) {
     onChange(text);
@@ -184,13 +195,16 @@ function AddressInput({ api, label, value, onChange, autoFocus, lang }: { api: A
   return (
     <label className="address-field">
       <span>{label}</span>
-      <input
+      <textarea
+        ref={field}
+        rows={1}
         value={value}
         lang={lang}
-        onChange={(e) => changed(e.target.value)}
+        onChange={(e) => changed(e.target.value.replace(/\s*[\r\n]+\s*/g, ', '))}
         onBlur={() => window.setTimeout(() => setSuggestions([]), 150)}
         onKeyDown={(e) => {
-          if (!suggestions.length) return;
+          // It has lines, but none of its own making.
+          if (!suggestions.length) { if (e.key === 'Enter' && !e.ctrlKey && !e.metaKey) e.preventDefault(); return; }
           if (e.key === 'ArrowDown') { e.preventDefault(); setActive((active + 1) % suggestions.length); }
           else if (e.key === 'ArrowUp') { e.preventDefault(); setActive((active - 1 + suggestions.length) % suggestions.length); }
           else if (e.key === 'Enter' || e.key === 'Tab') { if (!e.ctrlKey && !e.metaKey) { e.preventDefault(); choose(suggestions[active]); } }
@@ -204,6 +218,7 @@ function AddressInput({ api, label, value, onChange, autoFocus, lang }: { api: A
         aria-expanded={suggestions.length > 0}
         aria-autocomplete="list"
         aria-label={label}
+        aria-describedby={describedBy}
       />
       {suggestions.length > 0 && (
         <ul className="suggestions" role="listbox">
@@ -295,7 +310,8 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
   const [draft, setDraft] = useState<{ uid?: number; uidvalidity?: number; folder?: string }>(typed?.draft ?? { uid: seed.draft_uid, uidvalidity: seed.draft_uidvalidity });
   const draftUid = draft.uid;
   const [busy, setBusy] = useState<'send' | 'draft' | null>(null);
-  const [error, setError] = useState(seed.note ?? '');
+  const noteId = useId();
+  const [error, setError] = useState('');
   const [savedAt, setSavedAt] = useState<Date | null>(null);
   const [laterOpen, setLaterOpen] = useState(false);
   const [laterValue, setLaterValue] = useState(() => localInput(laterChoices()[0][1]));
@@ -697,9 +713,10 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
           ) : <span className="from-value">{identity ? formatAddress(identity.name, identity.email) : from}</span>}
         </div>
         <div className="address-row">
-          <AddressInput api={api} label="To" value={to} onChange={(v) => { setTo(v); touch(); }} autoFocus={!seed.to} />
+          <AddressInput api={api} label="To" value={to} onChange={(v) => { setTo(v); touch(); }} autoFocus={!seed.to} describedBy={seed.note && !to.includes('@') ? noteId : undefined} />
           {!showCopies && <button type="button" className="link" onClick={() => setShowCopies(true)}>Cc/Bcc</button>}
         </div>
+        {seed.note && !to.includes('@') && <p className="to-note" id={noteId}>{seed.note}</p>}
         {showCopies && <AddressInput api={api} label="Cc" value={cc} onChange={(v) => { setCc(v); touch(); }} />}
         {showCopies && <AddressInput api={api} label="Bcc" value={bcc} onChange={(v) => { setBcc(v); touch(); }} />}
         <label><span>Subject</span><input value={subject} lang={prefs.language || undefined} spellCheck onChange={(e) => { setSubject(e.target.value); touch(); }} /></label>
