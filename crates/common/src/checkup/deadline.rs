@@ -1,0 +1,104 @@
+//! When the check has to be done with looking.
+//!
+//! A mail server can have millions of messages on a slow disk, whoever asked
+//! is waiting, and a database that is being read cannot be cleaned up. So
+//! everything that is looked at gets a part of one deadline, and what was cut
+//! short by it says so ([`TOO_LONG`]) instead of passing for damage.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use rusqlite::Connection;
+
+/// Why something is not known that would have taken too long.
+pub(super) const TOO_LONG: &str = "it took too long";
+/// After how many of SQLite's steps the time is looked at. Each may have to
+/// wait for the disk.
+const STEPS: i32 = 100;
+
+#[derive(Debug, Clone)]
+pub(super) struct Deadline {
+    until: Instant,
+    /// What each part gets is multiplied by this: the disks that tests run on
+    /// can be very slow, and those are not about time.
+    patience: u32,
+    /// Whoever asked does not wait for the answer any more.
+    stopped: Arc<AtomicBool>,
+}
+
+impl Deadline {
+    pub(super) fn after(time: Duration, stopped: Arc<AtomicBool>) -> Self {
+        Self {
+            until: Instant::now() + time,
+            patience: 1,
+            stopped,
+        }
+    }
+
+    /// No more than `time` of what is left.
+    pub(super) fn part(&self, time: Duration) -> Self {
+        Self {
+            until: self.until.min(Instant::now() + time * self.patience),
+            patience: self.patience,
+            stopped: self.stopped.clone(),
+        }
+    }
+
+    pub(super) fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn is_over(&self) -> bool {
+        self.left().is_zero()
+    }
+
+    pub(super) fn left(&self) -> Duration {
+        if self.is_stopped() {
+            return Duration::ZERO;
+        }
+        self.until.saturating_duration_since(Instant::now())
+    }
+
+    /// From now on, whatever `conn` is asked is broken off when time is up.
+    pub(super) fn watch(&self, conn: &mut Connection) -> rusqlite::Result<()> {
+        let deadline = self.clone();
+        conn.progress_handler(STEPS, Some(move || deadline.is_over()))
+    }
+}
+
+/// Whether `error` is only that time was up, be it while waiting for somebody
+/// who writes.
+pub(super) fn is_too_long(error: &anyhow::Error) -> bool {
+    use rusqlite::ErrorCode::{DatabaseBusy, OperationInterrupted};
+    error
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<rusqlite::Error>())
+        .filter_map(rusqlite::Error::sqlite_error_code)
+        .any(|code| matches!(code, OperationInterrupted | DatabaseBusy))
+}
+
+/// What to say of something that could not be read.
+pub(super) fn reason(error: &anyhow::Error) -> String {
+    if is_too_long(error) {
+        TOO_LONG.to_string()
+    } else {
+        format!("{error:#}")
+    }
+}
+
+#[cfg(test)]
+impl Deadline {
+    /// Nobody stops it.
+    pub(super) fn of(time: Duration) -> Self {
+        Self::after(time, Arc::default())
+    }
+
+    /// Enough for any test on any disk.
+    pub(super) fn far() -> Self {
+        Self {
+            patience: 200,
+            ..Self::of(Duration::from_secs(1800))
+        }
+    }
+}

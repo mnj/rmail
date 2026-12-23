@@ -7,6 +7,7 @@
 //! asking again on purpose starts a new one only every [`AGAIN_AFTER`].
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
@@ -44,6 +45,14 @@ pub(crate) struct Cache {
     local: Kept<Local>,
     names: Kept<Probes>,
     ports: Kept<Ports>,
+    stopping: Arc<AtomicBool>,
+}
+
+impl Cache {
+    /// The console ends, and cannot while the check still reads.
+    pub(crate) fn stop(&self) {
+        self.stopping.store(true, Ordering::Relaxed);
+    }
 }
 
 #[cfg(test)]
@@ -80,7 +89,8 @@ pub(super) async fn local(state: &Shared) -> Result<Arc<Local>, ApiError> {
     if let Some(local) = kept(&cache, LOCAL_FRESH, |_| true) {
         return Ok(local);
     }
-    let local = blocking(move || Local::gather(&path))
+    let stopping = state.checkup.stopping.clone();
+    let local = blocking(move || Local::gather_until(&path, &stopping))
         .await
         .map_err(|err| ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}")))?;
     let local = Arc::new(local);

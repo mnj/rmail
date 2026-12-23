@@ -22,8 +22,8 @@ use std::ffi::{CString, OsString};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Component, Path, PathBuf};
-use std::time::{Duration, Instant};
 
+use super::deadline::Deadline;
 use super::local::Fact;
 use super::server::restart;
 use crate::shell;
@@ -459,14 +459,14 @@ fn follow(path: &Path) -> std::io::Result<Way> {
 /// of files, and whoever asked is waiting.
 pub(super) struct Patience {
     pub(super) entries: usize,
-    pub(super) until: Instant,
+    pub(super) deadline: Deadline,
 }
 
-impl Default for Patience {
-    fn default() -> Self {
+impl Patience {
+    pub(super) fn until(deadline: Deadline) -> Self {
         Self {
             entries: 250_000,
-            until: Instant::now() + Duration::from_secs(2),
+            deadline,
         }
     }
 }
@@ -497,6 +497,10 @@ fn all_mounts(text: &[u8]) -> Option<BTreeSet<PathBuf>> {
     Some(mounts(text)).filter(|mounts| mounts.contains(Path::new("/")))
 }
 
+fn mounts_now() -> Option<BTreeSet<PathBuf>> {
+    all_mounts(&std::fs::read("/proc/self/mountinfo").ok()?)
+}
+
 /// Whether all of `path` is `owner`'s, and nobody else can change any of it.
 /// `None` when that could not be found out. Another disk in there, or another
 /// folder that is mounted in there, is somebody's own business, and a command
@@ -518,7 +522,7 @@ fn is_all_of(
     let mut left = vec![path.to_path_buf()];
     while let Some(path) = left.pop() {
         patience.entries = patience.entries.checked_sub(1)?;
-        if Instant::now() >= patience.until {
+        if patience.deadline.is_over() {
             return None;
         }
         let meta = std::fs::symlink_metadata(&path).ok()?;
@@ -549,9 +553,7 @@ impl Found {
     /// `folders` of rMail's or elsewhere.
     pub(super) fn among(folders: &[&Path]) -> Self {
         Self {
-            mounts: std::fs::read("/proc/self/mountinfo")
-                .ok()
-                .and_then(|text| all_mounts(&text)),
+            mounts: mounts_now(),
             folders: folders
                 .iter()
                 .filter_map(|folder| Some(follow(folder).ok()?.real))
@@ -675,6 +677,24 @@ impl Found {
             };
         }
         true
+    }
+
+    /// While folders were looked through, something may have been mounted in
+    /// there.
+    pub(super) fn look_at_mounts_again(&mut self) {
+        self.mounted_since(mounts_now());
+    }
+
+    fn mounted_since(&mut self, now: Option<BTreeSet<PathBuf>>) {
+        self.mounts = self.mounts.take().zip(now).map(|(mut before, now)| {
+            before.extend(now);
+            before
+        });
+        let mounts = self.mounts.as_ref();
+        self.whole.retain(|path| {
+            let inside = |mount: &PathBuf| mount != path && mount.starts_with(path);
+            mounts.is_some_and(|mounts| !mounts.iter().any(inside))
+        });
     }
 
     pub(super) fn is_whole(&self, real: &Path) -> bool {
@@ -1247,6 +1267,8 @@ mod tests {
     use super::super::local::Files;
     use super::super::tests::healthy;
     use super::super::{Check, Outcome, server};
+    use std::time::{Duration, Instant};
+
     use super::*;
 
     const RMAIL: u32 = 990;
@@ -1723,6 +1745,7 @@ mod tests {
             let elsewhere = foreign && through.is_some();
             let exposed = (path == db || path.ends_with("alice")) && !elsewhere && open(path);
             if let Some(link) = through.filter(|_| foreign || exposed) {
+                let link = (link.0, Some(link.1));
                 files.links.insert(path.into(), link);
             }
             if foreign {
@@ -2038,7 +2061,7 @@ mod tests {
         for part in [
             "Something else is mounted at /srv/mail/example.com: another disk",
             "on a disk of its own, give it to the account rmail (user id 990) by hand",
-            "service stop); unmount what is mounted in there (sudo umount /srv/mail/example.com/alice /srv/mail/example.com '/srv/mail/a b'); look there",
+            "service stop); unmount what is mounted in there (sudo umount /srv/mail/example.com/alice /srv/mail/example.com '/srv/mail/a b'); check with findmnt that nothing is left in there, and unmount again what is; look there",
             "belongs to somebody else; ",
             "; mount again what is meant to be there; start the services",
         ] {
@@ -2405,7 +2428,14 @@ mod tests {
         }
         let me = std::fs::metadata(&root).unwrap().uid();
         let none = BTreeSet::new();
-        let all = |owner| is_all_of(owner, &root, Some(&none), &mut Patience::default());
+        let all = |owner| {
+            is_all_of(
+                owner,
+                &root,
+                Some(&none),
+                &mut Patience::until(Deadline::far()),
+            )
+        };
         // Links are not followed, so it does not matter where they lead.
         symlink("/", inside.join("link")).unwrap();
         assert_eq!(all(me), Some(true));
@@ -2428,25 +2458,38 @@ mod tests {
         // the mail folder is asked for with.
         for (mount, whole) in [(&inside, false), (&root, true)] {
             let mounts = [PathBuf::from("/"), mount.clone()].into();
-            let all = is_all_of(me, &root, Some(&mounts), &mut Patience::default());
+            let all = is_all_of(
+                me,
+                &root,
+                Some(&mounts),
+                &mut Patience::until(Deadline::far()),
+            );
             assert_eq!(all, Some(whole));
         }
-        assert_eq!(is_all_of(me, &root, None, &mut Patience::default()), None);
+        assert_eq!(
+            is_all_of(me, &root, None, &mut Patience::until(Deadline::far())),
+            None
+        );
         // Giving up is not the same as finding nothing.
         for entries in [0, 1, 3] {
             let mut patience = Patience {
                 entries,
-                ..Patience::default()
+                ..Patience::until(Deadline::far())
             };
             assert_eq!(is_all_of(me, &root, Some(&none), &mut patience), None);
         }
         let mut late = Patience {
-            until: Instant::now(),
-            ..Patience::default()
+            deadline: Deadline::of(Duration::ZERO),
+            ..Patience::until(Deadline::far())
         };
         assert_eq!(is_all_of(me, &root, Some(&none), &mut late), None);
         assert_eq!(
-            is_all_of(me, &root.join("no"), Some(&none), &mut Patience::default()),
+            is_all_of(
+                me,
+                &root.join("no"),
+                Some(&none),
+                &mut Patience::until(Deadline::far())
+            ),
             None
         );
         std::os::unix::net::UnixListener::bind(inside.join("s")).unwrap();
@@ -2456,6 +2499,31 @@ mod tests {
         // SAFETY: the path ends in NUL.
         assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
         assert_eq!(all(me), Some(false));
+    }
+
+    /// Whoever can mount something may do so while the folders are looked
+    /// through.
+    #[test]
+    fn what_was_mounted_meanwhile_counts() {
+        let set = |mounts: &[&str]| mounts.iter().map(PathBuf::from).collect::<BTreeSet<_>>();
+        let after = |now: Option<BTreeSet<PathBuf>>| {
+            let mut found = Found {
+                mounts: Some(set(&["/", MAIL, "/srv/mail/old"])),
+                whole: set(&[MAIL, DOMAIN]),
+                ..Found::default()
+            };
+            found.mounted_since(now);
+            (found.mounts, found.whole)
+        };
+        let same = set(&["/", MAIL, "/srv/mail/old"]);
+        let (mounts, whole) = after(Some(set(&["/", MAIL])));
+        assert_eq!(mounts, Some(same.clone()));
+        assert_eq!(whole, set(&[DOMAIN]));
+        let (mounts, whole) = after(Some(set(&["/", MAIL, ALICE])));
+        assert!(mounts.unwrap().contains(Path::new(ALICE)));
+        assert!(whole.is_empty());
+        // No telling any more.
+        assert_eq!(after(None), (None, BTreeSet::new()));
     }
 
     /// A subvolume has a number of its own as well, and is no mount.
@@ -2488,7 +2556,7 @@ mod tests {
             }
             found.add(path);
             found.open_above(dir.path());
-            let whole = found.look_through(path, &mut Patience::default());
+            let whole = found.look_through(path, &mut Patience::until(Deadline::far()));
             (whole, found.settled(path).is_ok())
         };
         for path in [&root, &alice] {

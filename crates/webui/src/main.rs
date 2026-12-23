@@ -975,7 +975,7 @@ async fn run() -> Result<()> {
     let app = api::router(state.clone());
     let http_app = api::certificates::http_router(state.clone());
     api::certificates::spawn_renewal_task(cfg_path.clone());
-    api::dnscheck::spawn_check_task(state);
+    api::dnscheck::spawn_check_task(state.clone());
 
     rmail_common::tls::spawn_web_tls_reloader(
         tls.0.clone(),
@@ -1012,6 +1012,7 @@ async fn run() -> Result<()> {
     rmail_common::heartbeat::spawn(&mail_root, "web");
     rmail_common::runtime::wait_for_shutdown_signal().await?;
     web_log!("info", "shutdown_requested", { "active_requests": shutdown.active_sessions() });
+    state.checkup.stop();
     shutdown.request();
     while let Some(result) = listeners.join_next().await {
         if let Err(error) = result {
@@ -2140,6 +2141,19 @@ mod tests {
         let again = post("/api/checkup", "", "");
         let again = json_body(&send_to_state(state.clone(), "t", again).await);
         assert_eq!(again["looked_up_at"], first["looked_up_at"]);
+    }
+
+    /// Reading a large server takes seconds, which the end of the console does
+    /// not wait for.
+    #[tokio::test]
+    async fn a_console_that_ends_checks_nothing_more() {
+        let td = tempdir().unwrap();
+        let state = checkup_state(td.path());
+        state.checkup.stop();
+        let get = "GET /api/checkup HTTP/1.1\r\nHost: localhost\r\n\r\n".to_string();
+        let response = send_to_state(state, "t", get).await;
+        assert!(response.starts_with("HTTP/1.1 500"), "{response}");
+        assert!(response.contains("the check was stopped"), "{response}");
     }
 
     #[tokio::test]

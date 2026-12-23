@@ -319,13 +319,14 @@ command either. What counts is the list of mounts: a btrfs subvolume that is not
 ordinary folder.
 
 The check also looks into every mailbox: at its folders, its state database and a few messages.
-It takes at most two seconds for that, and stops when it has found 2,000 paths of somebody else's. If
+It takes at most three seconds for that, and stops when it has found 2,000 paths of somebody else's. If
 that was not enough for all of them, the check says so, and is "not checked" when nothing else was found.
 
 The package keeps the data in `/opt/rmail`, which belongs to `rmail`. So when a new disk on
 `/opt/rmail/mail` belongs to root, there is no command. Stop the services with
 `sudo rmail_ctl service stop`, unmount what is mounted further in (`sudo umount` and the place; neither
-`chown -R` nor `find -xdev` stops at a folder bound from the same disk), look on the disk for links and
+`chown -R` nor `find -xdev` stops at a folder bound from the same disk), check with `findmnt` that nothing
+is left there (one place can be mounted several times), look on the disk for links and
 for files that do not belong there, give it to the account `rmail`, mount again what is meant to be there,
 and start the services again with `sudo rmail_ctl service start`. This does not stop the timer of the nightly backup
 (`rmail_backup.timer`): a backup that runs in the meantime may fail, and can be made again afterwards.
@@ -341,6 +342,14 @@ it as far as that is quick (large tables are named when they were only begun). M
 that each mailbox has of its own, are not looked through. Right after an update, start the services once, which adds what the new version needs. At any
 other time the database or the disk is damaged: copy the files somewhere safe first, then restore the
 newest backup (see [Backup and restore](#backup-and-restore)).
+
+Reading the server's own state takes at most about nine seconds, however much there is and however slow
+the disk. Each part has a share of that: the main database two seconds, for example, and the record of
+connections one and a half. That record is read from its end and in short pieces, so the services can
+write to it and clean it up meanwhile. When the time is not enough, the check says how far it got ("in
+the last 3 hours") or is "not checked"; it never reports that as damage. Links in the mail folder are
+counted, and only the first five are followed to see where they lead. The console ends the check when it
+is stopped.
 
 What the check cannot do from inside the server:
 
