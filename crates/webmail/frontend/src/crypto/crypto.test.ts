@@ -1,6 +1,7 @@
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { beforeAll, describe, expect, test } from 'bun:test';
+import { execFileSync } from 'node:child_process';
 import { generateKeyPairSync } from 'node:crypto';
 import forge from 'node-forge';
 import { UnreadLines } from './unread';
@@ -58,7 +59,7 @@ describe('S/MIME', () => {
   test('a signature by another key is refused', async () => {
     // Alice's certificate under Bob's signature.
     const signature = await smime.sign(binary, { ...alice, key: bob.key });
-    expect(await smime.verify(signature, binary)).toMatchObject({ status: 'invalid', reason: 'the signature does not match' });
+    expect(await smime.verify(signature, binary)).toMatchObject({ status: 'invalid', note: 'The signature does not match.' });
   });
 
   test('only a recipient decrypts', async () => {
@@ -79,6 +80,103 @@ describe('S/MIME', () => {
     }
     await expect(smime.verify(der, '')).rejects.toThrow();
   });
+});
+
+/** What other programs sign, here OpenSSL; keys go through the environment, not through files. */
+describe('S/MIME as others make it', () => {
+  const run = (script: string, env: Record<string, string> = {}, input = '') => execFileSync('bash', ['-c', `set -eo pipefail; ${script}`], { env: { PATH: process.env.PATH!, ...env }, input: binaryToBytes(input), stdio: 'pipe', maxBuffer: 64 << 20 }).toString('latin1');
+  const RSA = 'rsa:2048';
+  const curve = (name: string) => `ec -pkeyopt ec_paramgen_curve:${name}`;
+  const signedByOneself = (alg: string) => run(`openssl req -x509 -newkey ${alg} -nodes -days 30 -set_serial 1 -subj "/CN=Bob Smith" -addext subjectAltName=email:bob@contoso.test,email:bob@home.test -keyout - -out -`);
+  /** A certificate by an authority under another one, all with the serial number 1; the signer's is not the first. */
+  const chain = (alg: string) => run(`
+    root=$(openssl req -x509 -newkey ${alg} -nodes -days 30 -set_serial 1 -subj "/CN=Root" -keyout - -out -)
+    issue() { openssl x509 -req -days 30 -set_serial 1 -in <(openssl req -new -key <(printf %s "$1") -subj "$2") -CA <(printf %s "$3") -CAkey <(printf %s "$3") -extfile <(printf %s "$4"); }
+    key() { openssl genpkey -algorithm ${alg === RSA ? 'RSA' : `EC -pkeyopt ec_paramgen_curve:${alg.split(':')[1]}`}; }
+    middle=$(key); middle="$middle"$'\\n'"$(issue "$middle" "/CN=Middle" "$root" basicConstraints=critical,CA:TRUE)"
+    leaf=$(key); leaf="$leaf"$'\\n'"$(issue "$leaf" "/CN=Bob Smith" "$middle" subjectAltName=email:bob@contoso.test)"
+    printf '%s\\n' "$leaf"; printf '%s\\n' "$root" "$middle" | sed -n '/BEGIN CERT/,/END CERT/p'`);
+  const multipart = ['Content-Type: multipart/mixed; boundary=m', '', '--m', 'Content-Type: text/plain; charset=utf-8', '', 'Bl\xc3\xa5b\xc3\xa6r.', '--m', 'Content-Type: application/octet-stream', 'Content-Disposition: attachment; filename=a.bin', 'Content-Transfer-Encoding: base64', '', 'x'.repeat(76_000).replace(/.{76}/g, '$&\r\n'), '--m--', ''].join('\r\n');
+  /** The CMS data of `text`, signed with what is in `pem`: the key, its certificate, and any others. */
+  const signed = (pem: string, text: string, options = '') => run(`openssl cms -sign -binary -nodetach -outform DER -signer <(printf %s "$PEM") -inkey <(printf %s "$PEM") -certfile <(printf %s "$PEM") ${options}`, { PEM: pem }, text);
+  let rsa: string;
+  beforeAll(() => { rsa = signedByOneself(RSA); });
+
+  test('a message inside its signature is read and checked', async () => {
+    const issued = await smime.describeCertificate(rsa);
+    for (const [pem, ...options] of [
+      // DER, then in pieces of no length given beforehand, by the identifier of the key, and with no attributes.
+      [rsa, '', '-stream', '-keyid', '-noattr', '-md sha512'],
+      [signedByOneself(curve('P-256')), '', '-stream', '-keyid', '-noattr'],
+      [signedByOneself(curve('P-384')), '-md sha384'],
+      [signedByOneself(curve('P-521')), '-md sha512 -stream'],
+      [chain(RSA), '', '-stream'],
+      [chain(curve('P-256')), '', '-stream'],
+    ]) {
+      for (const option of options) {
+        for (const text of [binary, multipart]) {
+          const der = signed(pem, text, option);
+          expect(smime.isSigned(der)).toBe(true);
+          const result = await smime.verify(der, null);
+          expect({ option, ...result }).toMatchObject({ option, status: 'valid', signer: 'Bob Smith', content: text });
+          expect(result.emails[0]).toBe('bob@contoso.test');
+          expect(result.note ?? result.reason).toBeUndefined();
+          // One letter of the text, wherever that is.
+          const at = der.indexOf('text/plain') + 5;
+          const changed = await smime.verify(`${der.slice(0, at)}q${der.slice(at + 1)}`, null);
+          expect(changed.status).toBe('invalid');
+          expect(changed.emails).toEqual([]);
+        }
+      }
+    }
+    // The fingerprint is the one that OpenSSL gives.
+    expect(issued.id).toBe(run('printf %s "$PEM" | openssl x509 -noout -fingerprint -sha256', { PEM: rsa }).split('=')[1].replace(/[^0-9A-F]/g, ''));
+    expect(issued).toMatchObject({ emails: ['bob@contoso.test', 'bob@home.test'], issuer: 'Bob Smith', encrypts: true });
+  }, 60_000);
+
+  test('beside the message, inside encryption, and with its parts as they were', async () => {
+    for (const pem of [rsa, signedByOneself(curve('P-256'))]) {
+      const der = run('openssl cms -sign -binary -outform DER -signer <(printf %s "$PEM") -inkey <(printf %s "$PEM")', { PEM: pem }, binary);
+      expect(await smime.verify(der, binary)).toMatchObject({ status: 'valid', content: binary });
+      expect(await smime.verify(der, binary.replace('ten', 'two'))).toMatchObject({ status: 'invalid', note: 'The message was changed after it was signed.' });
+      expect(await smime.verify(der, null)).toMatchObject({ status: 'invalid', reason: 'what was signed is not in the message' });
+    }
+    const bob = await smime.unlock(pkcs12('bob', 'x'), 'x');
+    const opaque = `Content-Type: application/pkcs7-mime; smime-type=signed-data; name=smime.p7m\r\nContent-Transfer-Encoding: base64\r\n\r\n${btoa(signed(rsa, multipart, '-stream'))}\r\n`;
+    const sealed = run('openssl cms -encrypt -binary -stream -aes256 -outform DER <(printf %s "$PEM")', { PEM: (await smime.ownCertificate(bob)).pem }, opaque);
+    expect(smime.isSigned(sealed)).toBe(false);
+    const opened = await smime.decrypt(sealed, [bob]);
+    expect(protectionOf(opened)).toBe('smime-opaque');
+    const { status, content } = await smime.verify(encryptedPayload(opened)!, null);
+    const shown = await readEntity(content);
+    expect([status, shown.text.trimEnd(), shown.attachments.map((one) => one.content.length)]).toEqual(['valid', 'Blåbær.', [57_000]]);
+  }, 60_000);
+
+  test('what cannot be checked is not called changed, and what does not fit is refused', async () => {
+    const pss = signed(rsa, binary, '-keyopt rsa_padding_mode:pss');
+    expect(await smime.verify(pss, null)).toMatchObject({ status: 'invalid', reason: 'it is made in a way that cannot be checked here', content: binary, emails: [] });
+    // Of another certificate with the same name and number.
+    const other = signedByOneself(RSA);
+    const der = signed(rsa, binary);
+    const [mine, hers] = [rsa, other].map((pem) => atob(pem.slice(pem.indexOf('CERTIFICATE-----') + 16, pem.indexOf('-----END CERT')).replace(/\s/g, '')));
+    expect(der.includes(mine)).toBe(true);
+    if (mine.length === hers.length) expect(await smime.verify(der.replaceAll(mine, hers), null)).toMatchObject({ status: 'invalid', note: 'The signature does not match.', emails: [] });
+    // Cut short, or with something else than octets for the content.
+    const at = der.indexOf(binary) - 2;
+    expect(der[at]).toBe('\x04');
+    for (const bad of [der.slice(0, -1), der.slice(0, 40), `${der.slice(0, at)}\x0c${der.slice(at + 1)}`, '']) await expect(smime.verify(bad, null)).rejects.toThrow();
+  }, 60_000);
+
+  test('content in pieces without end is refused, and many pieces are quick', async () => {
+    const tlv = (tag: string, body: string) => `${tag}\x83${String.fromCharCode(body.length >> 16, (body.length >> 8) & 0xff, body.length & 0xff)}${body}`;
+    const wrap = (content: string) => tlv('0', `\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x07\x02${tlv('\xa0', tlv('0', `\x02\x01\x011\0${tlv('0', `\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x07\x01${tlv('\xa0', content)}`)}1\0`))}`);
+    let deep = '\x04\x01x';
+    for (let depth = 0; depth < 5000; depth++) deep = tlv('$', deep);
+    await expect(smime.verify(wrap(deep), null)).rejects.toThrow();
+    const started = performance.now();
+    expect(await smime.verify(wrap(tlv('$', '\x04\x01x'.repeat(1_000_000))), null)).toMatchObject({ status: 'invalid', reason: 'nobody signed the message', content: 'x'.repeat(1_000_000) });
+    expect(performance.now() - started).toBeLessThan(10_000);
+  }, 60_000);
 });
 
 describe('the parts of a decrypted message', () => {

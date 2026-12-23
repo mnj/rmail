@@ -6,7 +6,7 @@ import {
 import { folderPath } from '../api';
 import { ContactSeed } from '../contacts';
 import { Crypto } from '../crypto/hook';
-import { ENCRYPTED, ProtectedMessage } from '../crypto/reader';
+import { CLOSED, ProtectedMessage } from '../crypto/reader';
 import { BookingCard, InvitationCard } from '../invitation';
 import { MessageRef, OpenMessage, recipients } from '../maillist';
 import { RelatedPanel } from '../related';
@@ -98,7 +98,7 @@ export function Reader({ api, mail, address, own: addresses, canSend, crypto, or
   const contacts = useContactAddresses(api, selected);
   const notes = selected ? senderNotes(selected, { own: addresses, contacts }) : [];
   const suspicious = notes.some((note) => note.suspicious);
-  const locked = Boolean(selected?.protection && ENCRYPTED.has(selected.protection));
+  const locked = Boolean(selected?.protection && CLOSED.has(selected.protection));
 
   /**
    * The message: a header with everything the app has to say about it, a line,
