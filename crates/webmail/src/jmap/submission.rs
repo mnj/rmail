@@ -307,7 +307,7 @@ fn submit(ctx: &mut Ctx, account: &Account, object: &Map<String, Value>) -> Resu
         .ok_or_else(|| {
             set_error_properties("invalidProperties", "emailId is required", &["emailId"])
         })?;
-    let row = visible_emails(ctx, account, Some(std::slice::from_ref(&email_id)))
+    let row = visible_emails(ctx, account, std::slice::from_ref(&email_id))
         .map_err(|error| super::server_fail(format!("{error:?}")))?
         .into_iter()
         .next()

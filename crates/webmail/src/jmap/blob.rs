@@ -61,7 +61,7 @@ pub(crate) fn blob_bytes(
         Some((email_id, part_id)) => (email_id, Some(part_id)),
         None => (blob_id, None),
     };
-    let Some(row) = visible_emails(ctx, account, Some(&[email_id.to_string()]))?
+    let Some(row) = visible_emails(ctx, account, &[email_id.to_string()])?
         .into_iter()
         .next()
     else {

@@ -15,8 +15,8 @@ use super::account_id;
 use crate::api::tests::route;
 use crate::api::{AppState, router};
 
-const USER: &str = "user@example.test";
-const FRIEND: &str = "friend@example.test";
+pub(super) const USER: &str = "user@example.test";
+pub(super) const FRIEND: &str = "friend@example.test";
 const USING: &[&str] = &[
     super::CORE,
     super::MAIL,
@@ -26,7 +26,10 @@ const USING: &[&str] = &[
     super::CALENDARS,
 ];
 
-fn state(td: &tempfile::TempDir, submission: Option<std::net::SocketAddr>) -> Arc<AppState> {
+pub(super) fn state(
+    td: &tempfile::TempDir,
+    submission: Option<std::net::SocketAddr>,
+) -> Arc<AppState> {
     let db_path = td.path().join("accounts.sqlite");
     db::init_db(&db_path).unwrap();
     for address in [USER, FRIEND] {

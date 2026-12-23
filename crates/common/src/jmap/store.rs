@@ -13,7 +13,7 @@
 //!   on. Emails are indexed lazily, at the start of each JMAP request.
 //! - `jmap_thread_refs` maps every Message-ID seen to its thread.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -658,82 +658,117 @@ pub struct MailboxRow {
     pub unread_threads: u64,
 }
 
+/// Every mailbox, with its counts.
 pub fn mailboxes(conn: &Connection) -> Result<Vec<MailboxRow>> {
-    let subscribed = {
-        let mut statement = conn.prepare("SELECT name FROM subscriptions")?;
-        statement
-            .query_map([], |row| row.get::<_, String>(0))?
-            .collect::<rusqlite::Result<HashSet<_>>>()?
-    };
-    let mut statement = conn.prepare(
-        "SELECT f.id, f.name, f.special_use, f.mailbox_id FROM folders f
-         WHERE f.mailbox_id IS NOT NULL ORDER BY f.name",
-    )?;
-    let folders = statement
-        .query_map([], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, Option<String>>(2)?,
-                row.get::<_, String>(3)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    // Per folder: (email, thread, seen) for counting emails and threads.
-    let mut members: HashMap<i64, Vec<(String, Option<String>, bool)>> = HashMap::new();
-    let mut statement = conn.prepare(
-        "SELECT m.folder_id, m.email_id, e.thread_id, m.flags FROM messages m
-         LEFT JOIN jmap_emails e ON e.email_id = m.email_id
-         WHERE m.email_id IS NOT NULL",
-    )?;
-    let rows = statement.query_map([], |row| {
-        Ok((
-            row.get::<_, i64>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, Option<String>>(2)?,
-            row.get::<_, String>(3)?,
-        ))
-    })?;
-    for row in rows {
-        let (folder_id, email_id, thread_id, flags) = row?;
-        let flags = imap_state::flags_from_text(&flags)?;
-        let seen = flags.iter().any(|flag| flag.eq_ignore_ascii_case("\\Seen"));
-        members
-            .entry(folder_id)
-            .or_default()
-            .push((email_id, thread_id, seen));
+    let _snapshot = snapshot(conn)?;
+    let mut rows = folder_mailboxes(conn)?;
+    let mut counts = mailbox_counts(conn)?;
+    for (folder_id, row) in &mut rows {
+        let counts = counts.remove(folder_id).unwrap_or_default();
+        row.total_emails = counts.emails;
+        row.unread_emails = counts.unread_emails;
+        row.total_threads = counts.threads;
+        row.unread_threads = counts.unread_threads;
     }
-    Ok(folders
-        .into_iter()
-        .map(|(id, name, special_use, mailbox_id)| {
-            let rows = members.remove(&id).unwrap_or_default();
-            let emails = rows.iter().map(|row| &row.0).collect::<HashSet<_>>();
-            let unread = rows
-                .iter()
-                .filter(|row| !row.2)
-                .map(|row| &row.0)
-                .collect::<HashSet<_>>();
-            let threads = rows
-                .iter()
-                .map(|row| row.1.as_ref().unwrap_or(&row.0))
-                .collect::<HashSet<_>>();
-            let unread_threads = rows
-                .iter()
-                .filter(|row| !row.2)
-                .map(|row| row.1.as_ref().unwrap_or(&row.0))
-                .collect::<HashSet<_>>();
+    Ok(rows.into_iter().map(|(_, row)| row).collect())
+}
+
+/// Every mailbox, with all counts left at zero: counting is most of the work.
+pub fn mailboxes_without_counts(conn: &Connection) -> Result<Vec<MailboxRow>> {
+    let rows = folder_mailboxes(conn)?;
+    Ok(rows.into_iter().map(|(_, row)| row).collect())
+}
+
+/// [`mailboxes_without_counts`], each with its folder's row id.
+fn folder_mailboxes(conn: &Connection) -> Result<Vec<(i64, MailboxRow)>> {
+    conn.prepare_cached(
+        "SELECT f.id, f.name, f.special_use, f.mailbox_id,
+                EXISTS(SELECT 1 FROM subscriptions s WHERE s.name = f.name)
+         FROM folders f WHERE f.mailbox_id IS NOT NULL ORDER BY f.name",
+    )?
+    .query_map([], |row| {
+        Ok((
+            row.get(0)?,
             MailboxRow {
-                mailbox_id,
-                subscribed: subscribed.contains(&name),
-                name,
-                special_use,
-                total_emails: emails.len() as u64,
-                unread_emails: unread.len() as u64,
-                total_threads: threads.len() as u64,
-                unread_threads: unread_threads.len() as u64,
-            }
-        })
-        .collect())
+                name: row.get(1)?,
+                special_use: row.get(2)?,
+                mailbox_id: row.get(3)?,
+                subscribed: row.get(4)?,
+                total_emails: 0,
+                unread_emails: 0,
+                total_threads: 0,
+                unread_threads: 0,
+            },
+        ))
+    })?
+    .collect::<rusqlite::Result<_>>()
+    .map_err(Into::into)
+}
+
+#[derive(Default)]
+struct MailboxCounts {
+    emails: u64,
+    unread_emails: u64,
+    threads: u64,
+    unread_threads: u64,
+}
+
+/// Distinct emails and threads per folder. This looks at every message, but
+/// only in indexes that hold just what is counted. An email that is not
+/// indexed yet counts as a thread of its own.
+fn mailbox_counts(conn: &Connection) -> Result<HashMap<i64, MailboxCounts>> {
+    let mut counts: HashMap<i64, MailboxCounts> = HashMap::new();
+    // Threads get small numbers: hashing and comparing those is much cheaper
+    // than the ids, and each thread turns up once per email.
+    let mut numbers: HashMap<String, usize> = HashMap::new();
+    let mut threads: HashMap<String, usize> = HashMap::new();
+    let mut statement = conn.prepare_cached("SELECT email_id, thread_id FROM jmap_emails")?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let next = numbers.len();
+        let number = *numbers.entry(row.get(1)?).or_insert(next);
+        threads.insert(row.get(0)?, number);
+    }
+    let mut count = |sql: &str, add: fn(&mut MailboxCounts, bool, bool)| -> Result<()> {
+        let mut seen: HashSet<(i64, usize)> = HashSet::new();
+        let mut last: Option<(i64, String)> = None;
+        let mut statement = conn.prepare_cached(sql)?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            let (email, folder): (String, i64) = (row.get(0)?, row.get(1)?);
+            let next = numbers.len();
+            let number = match threads.get(&email) {
+                Some(number) => *number,
+                None => *numbers.entry(email.clone()).or_insert(next),
+            };
+            // Copies of an email in one folder follow each other.
+            let copy = Some((folder, email));
+            let entry = counts.entry(folder).or_default();
+            add(entry, copy != last, seen.insert((folder, number)));
+            last = copy;
+        }
+        Ok(())
+    };
+    count(
+        "SELECT email_id, folder_id FROM messages WHERE email_id IS NOT NULL
+         ORDER BY email_id, folder_id",
+        |counts, email, thread| {
+            counts.emails += u64::from(email);
+            counts.threads += u64::from(thread);
+        },
+    )?;
+    count(
+        &format!(
+            "SELECT email_id, folder_id FROM messages
+             WHERE email_id IS NOT NULL AND {} ORDER BY folder_id, email_id",
+            crate::folder_view::unseen("")
+        ),
+        |counts, email, thread| {
+            counts.unread_emails += u64::from(email);
+            counts.unread_threads += u64::from(thread);
+        },
+    )?;
+    Ok(counts)
 }
 
 /// One stored copy of an email.
@@ -787,70 +822,285 @@ impl EmailRow {
     }
 }
 
-/// Every indexed email, or only `ids` when given.
+/// A read transaction, unless the connection is in one already: what several
+/// statements read then fits together. While it is open, nobody can commit, so
+/// it must not be held while reading message files.
+pub fn snapshot(conn: &Connection) -> Result<Option<Transaction<'_>>> {
+    Ok(match conn.is_autocommit() {
+        true => Some(conn.unchecked_transaction()?),
+        false => None,
+    })
+}
+
+/// The indexed emails among `ids`, by ascending id.
 pub fn emails(
     conn: &Connection,
     maildir_root: &Path,
     domain: &str,
     localpart: &str,
-    ids: Option<&[String]>,
+    ids: &[String],
 ) -> Result<Vec<EmailRow>> {
-    let wanted: Option<HashSet<&str>> = ids.map(|ids| ids.iter().map(String::as_str).collect());
-    let mut statement = conn.prepare(
+    let ids = ids.iter().collect::<BTreeSet<_>>();
+    let _snapshot = snapshot(conn)?;
+    let mut statement = conn.prepare_cached(
         "SELECT e.email_id, e.thread_id, e.received_at, e.sent_at, e.size, e.subject, e.from_text,
                 e.to_text, e.cc_text, e.bcc_text, e.preview, e.has_attachment,
                 f.mailbox_id, f.name, m.uid, m.flags, m.subdir, m.filename
          FROM jmap_emails e
          JOIN messages m ON m.email_id = e.email_id
          JOIN folders f ON f.id = m.folder_id
-         ORDER BY e.email_id, f.name",
+         WHERE e.email_id = ?1
+         ORDER BY f.name",
     )?;
-    let mut rows = statement.query([])?;
     let mut out: Vec<EmailRow> = Vec::new();
     let mut dirs: HashMap<String, PathBuf> = HashMap::new();
-    while let Some(row) = rows.next()? {
-        let email_id: String = row.get(0)?;
-        if let Some(wanted) = &wanted
-            && !wanted.contains(email_id.as_str())
-        {
-            continue;
-        }
-        let folder: String = row.get(13)?;
-        let dir = match dirs.get(&folder) {
-            Some(dir) => dir.clone(),
-            None => {
-                let dir = mailbox_dir(maildir_root, domain, localpart, &folder)?;
-                dirs.insert(folder.clone(), dir.clone());
-                dir
+    for id in ids {
+        let mut email: Option<EmailRow> = None;
+        let mut rows = statement.query(params![id])?;
+        while let Some(row) = rows.next()? {
+            let folder: String = row.get(13)?;
+            let dir = match dirs.get(&folder) {
+                Some(dir) => dir.clone(),
+                None => {
+                    let dir = mailbox_dir(maildir_root, domain, localpart, &folder)?;
+                    dirs.insert(folder.clone(), dir.clone());
+                    dir
+                }
+            };
+            let copy = Copy {
+                mailbox_id: row.get(12)?,
+                uid: row.get::<_, i64>(14)? as u64,
+                flags: imap_state::flags_from_text(&row.get::<_, String>(15)?)?,
+                path: message_path(&dir, &row.get::<_, String>(16)?, &row.get::<_, String>(17)?)?,
+                folder,
+            };
+            match &mut email {
+                Some(email) => email.copies.push(copy),
+                None => {
+                    email = Some(EmailRow {
+                        email_id: row.get(0)?,
+                        thread_id: row.get(1)?,
+                        received_at: row.get(2)?,
+                        sent_at: row.get(3)?,
+                        size: row.get::<_, i64>(4)? as u64,
+                        subject: row.get(5)?,
+                        from: row.get(6)?,
+                        to: row.get(7)?,
+                        cc: row.get(8)?,
+                        bcc: row.get(9)?,
+                        preview: row.get(10)?,
+                        has_attachment: row.get::<_, i64>(11)? != 0,
+                        copies: vec![copy],
+                    });
+                }
             }
-        };
-        let copy = Copy {
-            mailbox_id: row.get(12)?,
-            uid: row.get::<_, i64>(14)? as u64,
-            flags: imap_state::flags_from_text(&row.get::<_, String>(15)?)?,
-            path: message_path(&dir, &row.get::<_, String>(16)?, &row.get::<_, String>(17)?)?,
-            folder,
-        };
-        match out.last_mut() {
-            Some(last) if last.email_id == email_id => last.copies.push(copy),
-            _ => out.push(EmailRow {
-                email_id,
-                thread_id: row.get(1)?,
-                received_at: row.get(2)?,
-                sent_at: row.get(3)?,
-                size: row.get::<_, i64>(4)? as u64,
-                subject: row.get(5)?,
-                from: row.get(6)?,
-                to: row.get(7)?,
-                cc: row.get(8)?,
-                bcc: row.get(9)?,
-                preview: row.get(10)?,
-                has_attachment: row.get::<_, i64>(11)? != 0,
-                copies: vec![copy],
-            }),
         }
+        out.extend(email);
     }
     Ok(out)
+}
+
+/// What a query looks at to decide whether an email belongs in its result,
+/// and where. The header fields and the copies are only there when asked for:
+/// they are most of the cost.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Candidate {
+    pub email_id: String,
+    pub thread_id: String,
+    pub received_at: i64,
+    pub sent_at: Option<i64>,
+    pub size: u64,
+    pub has_attachment: bool,
+    pub subject: String,
+    pub from: String,
+    pub to: String,
+    pub cc: String,
+    pub bcc: String,
+    /// MAILBOXID and flags of each copy the user may read.
+    pub copies: Vec<(String, Vec<String>)>,
+}
+
+impl Candidate {
+    pub fn has_flag(&self, flag: &str) -> bool {
+        self.copies
+            .iter()
+            .flat_map(|(_, flags)| flags)
+            .any(|known| known.eq_ignore_ascii_case(flag))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReceivedOrder {
+    NewestFirst,
+    OldestFirst,
+}
+
+/// Which emails a query has to look at, and how much of them.
+pub struct Scan<'a> {
+    /// Only emails with a copy in the mailbox with this id.
+    pub mailbox: Option<&'a str>,
+    /// Only emails without `\Seen` in `mailbox`. An unread email has it on
+    /// none of its copies, so this only leaves out what cannot be one.
+    pub unseen: bool,
+    /// Whether the user may read the mailbox with this id.
+    pub reads: &'a dyn Fn(&str) -> bool,
+    pub order: ReceivedOrder,
+    pub fields: bool,
+    pub copies: bool,
+}
+
+/// A folder is read as a whole and sorted when it holds less than this part of
+/// the account's messages. Otherwise the account's emails are walked in order,
+/// skipping those in other folders, which can stop early.
+const SMALL_FOLDER: i64 = 20;
+
+/// The page cache during a [`scan`], in KiB. It goes through the emails by date
+/// and looks each up in the index of messages, which has them in random order:
+/// with less cache than that index needs, nearly every lookup reads a page.
+const SCAN_CACHE_KIB: i64 = 16_000;
+/// The page cache at any other time: SQLite's default.
+const CACHE_KIB: i64 = 2_000;
+
+/// Show `visit` the emails of a scan until it returns `false`, ordered by the
+/// time received and then by ascending id. Everything it is shown is from one
+/// snapshot; see [`snapshot`] for what it must not do.
+pub fn scan(
+    conn: &Connection,
+    scan: &Scan<'_>,
+    visit: impl FnMut(Candidate) -> Result<bool>,
+) -> Result<()> {
+    // Pages are cached only as they are read, so a short scan pays nothing.
+    conn.pragma_update(None, "cache_size", -SCAN_CACHE_KIB)?;
+    let shown = scan_rows(conn, scan, visit);
+    conn.pragma_update(None, "cache_size", -CACHE_KIB)?;
+    shown
+}
+
+fn scan_rows(
+    conn: &Connection,
+    scan: &Scan<'_>,
+    mut visit: impl FnMut(Candidate) -> Result<bool>,
+) -> Result<()> {
+    let _snapshot = snapshot(conn)?;
+    let folders = conn
+        .prepare_cached("SELECT id, mailbox_id, message_count, unseen_count FROM folders")?
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let all: i64 = folders.iter().map(|(_, _, messages, _)| messages).sum();
+    let mut readable = HashMap::new();
+    let (mut wanted, mut expected) = (Vec::new(), 0);
+    for (id, mailbox_id, messages, unseen) in folders {
+        let Some(mailbox_id) = mailbox_id.filter(|id| (scan.reads)(id)) else {
+            continue;
+        };
+        if scan.mailbox.is_none_or(|wanted| wanted == mailbox_id) {
+            wanted.push(id.to_string());
+            expected = if scan.unseen { unseen } else { messages };
+        }
+        readable.insert(id, mailbox_id);
+    }
+    if wanted.is_empty() {
+        return Ok(());
+    }
+    let wanted = wanted.join(", ");
+    let fields = match scan.fields {
+        true => {
+            ", e.sent_at, e.size, e.has_attachment, e.subject, e.from_text, e.to_text,
+               e.cc_text, e.bcc_text"
+        }
+        false => "",
+    };
+    let direction = match scan.order {
+        ReceivedOrder::NewestFirst => "DESC",
+        ReceivedOrder::OldestFirst => "ASC",
+    };
+    let from = if scan.mailbox.is_some() && expected.saturating_mul(SMALL_FOLDER) < all {
+        let unseen = match scan.unseen {
+            true => format!("AND {}", crate::folder_view::unseen("")),
+            false => String::new(),
+        };
+        format!(
+            "(SELECT DISTINCT email_id FROM messages WHERE folder_id = {wanted} {unseen}) m
+             CROSS JOIN jmap_emails e ON e.email_id = m.email_id"
+        )
+    } else {
+        format!(
+            "jmap_emails e WHERE EXISTS (SELECT 1 FROM messages m
+                 WHERE m.email_id = e.email_id AND m.folder_id IN ({wanted}))"
+        )
+    };
+    let mut statement = conn.prepare(&format!(
+        "SELECT e.email_id, e.thread_id, e.received_at {fields} FROM {from}
+         ORDER BY e.received_at {direction}, e.email_id"
+    ))?;
+    let mut copies =
+        conn.prepare_cached("SELECT folder_id, flags FROM messages WHERE email_id = ?1")?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let mut candidate = Candidate {
+            email_id: row.get(0)?,
+            thread_id: row.get(1)?,
+            received_at: row.get(2)?,
+            ..Default::default()
+        };
+        if scan.fields {
+            candidate.sent_at = row.get(3)?;
+            candidate.size = row.get::<_, i64>(4)? as u64;
+            candidate.has_attachment = row.get::<_, i64>(5)? != 0;
+            candidate.subject = row.get(6)?;
+            candidate.from = row.get(7)?;
+            candidate.to = row.get(8)?;
+            candidate.cc = row.get(9)?;
+            candidate.bcc = row.get(10)?;
+        }
+        if scan.copies {
+            let mut found = copies.query(params![candidate.email_id])?;
+            while let Some(copy) = found.next()? {
+                if let Some(mailbox_id) = readable.get(&copy.get::<_, i64>(0)?) {
+                    let flags = imap_state::flags_from_text(&copy.get::<_, String>(1)?)?;
+                    candidate.copies.push((mailbox_id.clone(), flags));
+                }
+            }
+        }
+        if !visit(candidate)? {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// How many emails a [`scan`] of a mailbox would show.
+pub fn count_in_mailbox(conn: &Connection, mailbox_id: &str) -> Result<usize> {
+    // Emails that arrived since the last indexing are in no scan yet.
+    let all_indexed: bool = conn
+        .prepare_cached(
+            "SELECT s.indexed_seq >= 0 AND NOT EXISTS (
+                 SELECT 1 FROM jmap_changes c
+                 WHERE c.kind = 'Email' AND c.seq > s.indexed_seq AND c.destroyed = 0
+                   AND NOT EXISTS (SELECT 1 FROM jmap_emails e WHERE e.email_id = c.object_id))
+             FROM jmap_state s WHERE s.singleton = 1",
+        )?
+        .query_row([], |row| row.get(0))?;
+    let indexed = match all_indexed {
+        true => "",
+        false => "AND EXISTS (SELECT 1 FROM jmap_emails e WHERE e.email_id = m.email_id)",
+    };
+    // The `+` keeps SQLite from reading the folder's rows, in any order, when
+    // the index on both columns has them by email already.
+    let count: i64 = conn
+        .prepare_cached(&format!(
+            "SELECT COUNT(DISTINCT m.email_id) FROM messages m
+             WHERE +m.folder_id = (SELECT id FROM folders WHERE mailbox_id = ?1) {indexed}"
+        ))?
+        .query_row(params![mailbox_id], |row| row.get(0))?;
+    Ok(count as usize)
 }
 
 /// The email ids of each requested thread, oldest first.
@@ -943,6 +1193,14 @@ mod tests {
         (dir, root)
     }
 
+    fn all_emails(conn: &Connection, root: &Path) -> Result<Vec<EmailRow>> {
+        let ids = conn
+            .prepare("SELECT email_id FROM jmap_emails")?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        emails(conn, root, "example.test", "user", &ids)
+    }
+
     fn message(id: &str, refs: &str, subject: &str) -> Vec<u8> {
         format!(
             "From: A <a@x.test>\r\nTo: b@x.test\r\nSubject: {subject}\r\nMessage-ID: <{id}>\r\n{refs}\
@@ -995,7 +1253,7 @@ mod tests {
             .unwrap();
         assert_eq!(since_append.updated, vec![email_id.clone()]);
         assert!(since_append.created.is_empty());
-        let rows = emails(&conn, &root, "example.test", "user", None).unwrap();
+        let rows = all_emails(&conn, &root).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].copies.len(), 2);
         assert!(rows[0].has_flag("\\seen"));
@@ -1031,7 +1289,7 @@ mod tests {
             .unwrap();
         assert!(threads_moved.created.is_empty() && threads_moved.destroyed.is_empty());
         assert_eq!(
-            emails(&conn, &root, "example.test", "user", None).unwrap()[0].thread_id,
+            all_emails(&conn, &root).unwrap()[0].thread_id,
             thread_before
         );
 
@@ -1100,7 +1358,7 @@ mod tests {
         }
         sync_account(&root, "example.test", "user").unwrap();
         let conn = open(&root, "example.test", "user").unwrap();
-        let rows = emails(&conn, &root, "example.test", "user", None).unwrap();
+        let rows = all_emails(&conn, &root).unwrap();
         let thread_of = |subject: &str| {
             rows.iter()
                 .find(|row| row.subject == subject)

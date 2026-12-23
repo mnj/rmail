@@ -1,9 +1,12 @@
-//! The answers of `folder_view` compared with what they replaced: loading everything and counting, sorting and filtering in memory.
+//! The answers of `folder_view` and `jmap::store` compared with what they
+//! replaced: loading everything and counting, sorting and filtering in memory.
 
 use super::*;
 use crate::imap_state::{self, flags_from_text, load_folder, state_db_path};
+use crate::jmap::store::{self, Candidate, Copy, EmailRow, MailboxRow, ReceivedOrder, Scan};
+use crate::maildir::message_path;
 use crate::sqlite_pool::work;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 
 const D: &str = "example.test";
@@ -75,6 +78,103 @@ fn counted(folder: &str, root: &Path) -> FolderSummary {
         deleted_size: deleted.map(|message| message.size).sum(),
         size: messages.iter().map(|message| message.size).sum(),
     }
+}
+
+/// Every email with all its copies, read in one go.
+fn every_email(conn: &Connection, root: &Path) -> Vec<EmailRow> {
+    let mut statement = conn
+        .prepare(
+            "SELECT e.email_id, e.thread_id, e.received_at, e.sent_at, e.size, e.subject,
+                    e.from_text, e.to_text, e.cc_text, e.bcc_text, e.preview, e.has_attachment,
+                    f.mailbox_id, f.name, m.uid, m.flags, m.subdir, m.filename
+             FROM jmap_emails e
+             JOIN messages m ON m.email_id = e.email_id
+             JOIN folders f ON f.id = m.folder_id
+             ORDER BY e.email_id, f.name, m.uid",
+        )
+        .unwrap();
+    let mut rows = statement.query([]).unwrap();
+    let mut out: Vec<EmailRow> = Vec::new();
+    while let Some(row) = rows.next().unwrap() {
+        let text = |column: usize| row.get::<_, String>(column).unwrap();
+        let folder = text(13);
+        let dir = mailbox_dir(root, D, L, &folder).unwrap();
+        let copy = Copy {
+            mailbox_id: text(12),
+            uid: row.get::<_, i64>(14).unwrap() as u64,
+            flags: flags_from_text(&text(15)).unwrap(),
+            path: message_path(&dir, &text(16), &text(17)).unwrap(),
+            folder,
+        };
+        match out.last_mut() {
+            Some(last) if last.email_id == text(0) => last.copies.push(copy),
+            _ => out.push(EmailRow {
+                email_id: text(0),
+                thread_id: text(1),
+                received_at: row.get(2).unwrap(),
+                sent_at: row.get(3).unwrap(),
+                size: row.get::<_, i64>(4).unwrap() as u64,
+                subject: text(5),
+                from: text(6),
+                to: text(7),
+                cc: text(8),
+                bcc: text(9),
+                preview: text(10),
+                has_attachment: row.get(11).unwrap(),
+                copies: vec![copy],
+            }),
+        }
+    }
+    out
+}
+
+/// Counting emails and threads with sets of their ids.
+fn counted_mailboxes(conn: &Connection) -> Vec<MailboxRow> {
+    let mut members: HashMap<i64, Vec<(String, String, bool)>> = HashMap::new();
+    let mut statement = conn
+        .prepare(
+            "SELECT m.folder_id, m.email_id, COALESCE(e.thread_id, m.email_id), m.flags
+             FROM messages m LEFT JOIN jmap_emails e ON e.email_id = m.email_id",
+        )
+        .unwrap();
+    let mut rows = statement.query([]).unwrap();
+    while let Some(row) = rows.next().unwrap() {
+        let flags = flags_from_text(&row.get::<_, String>(3).unwrap()).unwrap();
+        let seen = flags.iter().any(|flag| flag.eq_ignore_ascii_case("\\Seen"));
+        members.entry(row.get(0).unwrap()).or_default().push((
+            row.get(1).unwrap(),
+            row.get(2).unwrap(),
+            seen,
+        ));
+    }
+    let distinct = |rows: &[(String, String, bool)], thread: bool, unread: bool| {
+        rows.iter()
+            .filter(|(_, _, seen)| !(unread && *seen))
+            .map(|(email, of, _)| if thread { of } else { email })
+            .collect::<HashSet<_>>()
+            .len() as u64
+    };
+    conn.prepare(
+        "SELECT id, name, special_use, mailbox_id, name IN (SELECT name FROM subscriptions)
+         FROM folders ORDER BY name",
+    )
+    .unwrap()
+    .query_map([], |row| {
+        let rows = members.remove(&row.get(0)?).unwrap_or_default();
+        Ok(MailboxRow {
+            name: row.get(1)?,
+            special_use: row.get(2)?,
+            mailbox_id: row.get(3)?,
+            subscribed: row.get(4)?,
+            total_emails: distinct(&rows, false, false),
+            unread_emails: distinct(&rows, false, true),
+            total_threads: distinct(&rows, true, false),
+            unread_threads: distinct(&rows, true, true),
+        })
+    })
+    .unwrap()
+    .collect::<rusqlite::Result<_>>()
+    .unwrap()
 }
 
 /// Small numbers from a fixed sequence (a linear congruential generator).
@@ -255,6 +355,121 @@ impl Mailbox {
             let (_, found) = messages_by_uid(&root, D, L, &folder.name, &uids).unwrap();
             assert_eq!(found, all);
         }
+
+        // What JMAP reads.
+        let conn = store::open(&root, D, L).unwrap();
+        assert_eq!(store::mailboxes(&conn).unwrap(), counted_mailboxes(&conn));
+        store::sync_account(&root, D, L).unwrap();
+        assert_totals(&conn);
+        let mailboxes = store::mailboxes(&conn).unwrap();
+        assert_eq!(mailboxes, counted_mailboxes(&conn));
+        let every = every_email(&conn, &root);
+        let mut wanted = every
+            .iter()
+            .map(|row| row.email_id.clone())
+            .collect::<Vec<_>>();
+        wanted.retain(|_| self.dice.roll(3) > 0);
+        wanted.reverse();
+        wanted.extend(["nothing".to_string(), "'".to_string()]);
+        wanted.extend(wanted.first().cloned());
+        let mut found = store::emails(&conn, &root, D, L, &wanted).unwrap();
+        for row in &mut found {
+            row.copies
+                .sort_by(|a, b| (&a.folder, a.uid).cmp(&(&b.folder, b.uid)));
+        }
+        let expected = every.iter().filter(|row| wanted.contains(&row.email_id));
+        assert!(found.iter().eq(expected));
+
+        // Scans, by a user who may read everything or only some mailboxes.
+        for shared in [false, true] {
+            let readable = mailboxes
+                .iter()
+                .map(|row| row.mailbox_id.clone())
+                .filter(|_| !shared || self.dice.roll(2) == 0)
+                .collect::<HashSet<_>>();
+            let mut wanted = vec![None, Some("nowhere")];
+            wanted.extend(mailboxes.iter().map(|row| Some(row.mailbox_id.as_str())));
+            for mailbox in wanted {
+                for unseen in [false, mailbox.is_some()] {
+                    self.check_scan(&conn, &every, &readable, mailbox, unseen);
+                }
+            }
+        }
+    }
+
+    fn check_scan(
+        &mut self,
+        conn: &Connection,
+        every: &[EmailRow],
+        readable: &HashSet<String>,
+        mailbox: Option<&str>,
+        unseen: bool,
+    ) {
+        let order = *self
+            .dice
+            .pick(&[ReceivedOrder::NewestFirst, ReceivedOrder::OldestFirst]);
+        let scan = Scan {
+            mailbox,
+            unseen,
+            reads: &|id| readable.contains(id),
+            order,
+            fields: true,
+            copies: true,
+        };
+        let mut found = Vec::new();
+        store::scan(conn, &scan, |mut email| {
+            email.copies.sort();
+            found.push(email);
+            Ok(true)
+        })
+        .unwrap();
+        let mut expected = every
+            .iter()
+            .map(|row| {
+                let mut copies = row
+                    .copies
+                    .iter()
+                    .filter(|copy| readable.contains(&copy.mailbox_id))
+                    .map(|copy| (copy.mailbox_id.clone(), copy.flags.clone()))
+                    .collect::<Vec<_>>();
+                copies.sort();
+                Candidate {
+                    email_id: row.email_id.clone(),
+                    thread_id: row.thread_id.clone(),
+                    received_at: row.received_at,
+                    sent_at: row.sent_at,
+                    size: row.size,
+                    has_attachment: row.has_attachment,
+                    subject: row.subject.clone(),
+                    from: row.from.clone(),
+                    to: row.to.clone(),
+                    cc: row.cc.clone(),
+                    bcc: row.bcc.clone(),
+                    copies,
+                }
+            })
+            .filter(|email| match mailbox {
+                None => !email.copies.is_empty(),
+                Some(wanted) => email.copies.iter().any(|(id, _)| id == wanted),
+            })
+            .collect::<Vec<_>>();
+        expected.sort_by(|a, b| {
+            let received = a.received_at.cmp(&b.received_at);
+            match order {
+                ReceivedOrder::NewestFirst => received.reverse(),
+                ReceivedOrder::OldestFirst => received,
+            }
+            .then_with(|| a.email_id.cmp(&b.email_id))
+        });
+        if unseen {
+            // It may show more than the unread ones, but never fewer.
+            found.retain(|email| !email.has_flag("\\Seen"));
+            expected.retain(|email| !email.has_flag("\\Seen"));
+        } else if let Some(mailbox) = mailbox.filter(|id| readable.contains(*id)) {
+            let count = store::count_in_mailbox(conn, mailbox).unwrap();
+            assert_eq!(count, expected.len());
+        }
+        assert_eq!(found, expected);
     }
 }
 
@@ -273,6 +488,60 @@ fn answers_equal_those_from_loading_everything() {
             mailbox.check();
         }
     }
+}
+
+/// Emails that arrived since the last indexing are counted by no scan.
+#[test]
+fn an_email_that_is_not_indexed_yet_is_not_counted() {
+    let mut mailbox = Mailbox::new(1);
+    let count = |mailbox: &Mailbox| {
+        let conn = store::open(&mailbox.root, D, L).unwrap();
+        let inbox = imap_state::find_folder(&mailbox.root, D, L, "INBOX").unwrap();
+        store::count_in_mailbox(&conn, &inbox.unwrap().mailbox_id).unwrap()
+    };
+    mailbox.append("INBOX");
+    assert_eq!(count(&mailbox), 0);
+    store::sync_account(&mailbox.root, D, L).unwrap();
+    assert_eq!(count(&mailbox), 1);
+    mailbox.append("INBOX");
+    assert_eq!(count(&mailbox), 1);
+    store::sync_account(&mailbox.root, D, L).unwrap();
+    assert_eq!(count(&mailbox), 2);
+}
+
+/// A folder that is small in its account is read on its own (`SMALL_FOLDER`).
+#[test]
+fn an_email_that_is_twice_in_a_small_folder_is_shown_once() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    imap_state::init_account(root, D, L).unwrap();
+    for _ in 0..60 {
+        imap_state::append_message(root, D, L, "INBOX", b"Subject: x\r\n\r\n", vec![]).unwrap();
+    }
+    imap_state::create_folder(root, D, L, "Few").unwrap();
+    for uids in [vec![5, 7], vec![5]] {
+        imap_state::transfer_messages_by_uid(root, D, L, "INBOX", &uids, "Few", false).unwrap();
+    }
+    store::sync_account(root, D, L).unwrap();
+    let conn = store::open(root, D, L).unwrap();
+    let few = store::mailboxes(&conn).unwrap();
+    let few = few.iter().find(|row| row.name == "Few").unwrap();
+    let mut shown = Vec::new();
+    let scan = Scan {
+        mailbox: Some(&few.mailbox_id),
+        unseen: true,
+        reads: &|_| true,
+        order: ReceivedOrder::NewestFirst,
+        fields: false,
+        copies: true,
+    };
+    store::scan(&conn, &scan, |email| {
+        shown.push(email.copies.len());
+        Ok(true)
+    })
+    .unwrap();
+    shown.sort();
+    assert_eq!(shown, [2, 3]);
 }
 
 /// A mailbox ten times as large makes these no more expensive.
@@ -294,6 +563,9 @@ fn the_work_does_not_grow_with_the_folder() {
             )
             .unwrap();
         }
+        store::sync_account(root, D, local).unwrap();
+        store::sync_account(root, D, local).unwrap();
+        let conn = store::open(root, D, local).unwrap();
         let mut found: Vec<(&str, u64)> = Vec::new();
         let mut measure = |name, run: &dyn Fn()| {
             let database = state_db_path(root, D, local);
@@ -310,6 +582,38 @@ fn the_work_does_not_grow_with_the_folder() {
             let (_, message) = message_by_uid(root, D, local, "INBOX", 9).unwrap();
             assert!(message.is_some());
         });
+        let id = &message_by_uid(root, D, local, "INBOX", 9)
+            .unwrap()
+            .1
+            .unwrap()
+            .email_id;
+        measure("emails", &|| {
+            let found = store::emails(&conn, root, D, local, std::slice::from_ref(id));
+            assert_eq!(found.unwrap().len(), 1);
+        });
+        measure("prune", &|| store::prune(&conn).unwrap());
+        let inbox = imap_state::find_folder(root, D, local, "INBOX")
+            .unwrap()
+            .unwrap();
+        for order in [ReceivedOrder::NewestFirst, ReceivedOrder::OldestFirst] {
+            measure("scan", &|| {
+                let scan = Scan {
+                    mailbox: Some(&inbox.mailbox_id),
+                    unseen: false,
+                    reads: &|_| true,
+                    order,
+                    fields: true,
+                    copies: true,
+                };
+                let mut shown = 0;
+                store::scan(&conn, &scan, |_| {
+                    shown += 1;
+                    Ok(shown < 20)
+                })
+                .unwrap();
+                assert_eq!(shown, 20);
+            });
+        }
         found
     };
     let (small, large) = (messages("small", 100), messages("large", 1000));

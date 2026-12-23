@@ -125,12 +125,12 @@ fn is_header_property(property: &str) -> bool {
     HeaderProperty::parse(property).is_some()
 }
 
-/// The emails of `account` the user may read, with only their readable
-/// copies (all of them in the user's own account).
+/// The emails of `account` among `ids` the user may read, with only their
+/// readable copies (all of them in the user's own account).
 pub(crate) fn visible_emails(
     ctx: &Ctx,
     account: &Account,
-    ids: Option<&[String]>,
+    ids: &[String],
 ) -> Result<Vec<EmailRow>, MethodError> {
     let conn = ctx.open(account)?;
     let mut rows = store::emails(
@@ -147,6 +147,25 @@ pub(crate) fn visible_emails(
         rows.retain(|row| !row.copies.is_empty());
     }
     Ok(rows)
+}
+
+/// Show `visit` every email of `account` the user may read, without its header
+/// fields and copies, until it returns `false`.
+pub(crate) fn scan_all(
+    ctx: &Ctx,
+    account: &Account,
+    mut visit: impl FnMut(store::Candidate) -> bool,
+) -> Result<(), MethodError> {
+    let scan = store::Scan {
+        mailbox: None,
+        unseen: false,
+        reads: &|mailbox_id| account.reads(mailbox_id),
+        order: store::ReceivedOrder::NewestFirst,
+        fields: false,
+        copies: false,
+    };
+    store::scan(&*ctx.open(account)?, &scan, |email| Ok(visit(email)))?;
+    Ok(())
 }
 
 pub(crate) fn keywords_json(row: &EmailRow) -> Value {
@@ -362,16 +381,22 @@ pub(crate) fn get(ctx: &mut Ctx, args: Map<String, Value>) -> MethodResult {
     )?;
     let body = BodyOptions::from_args(&args)?;
     let state = current_state(ctx, &account)?;
-    let rows = visible_emails(ctx, &account, ids.as_deref())?;
     let ids = match ids {
         Some(ids) => ids,
         None => {
-            if rows.len() > super::MAX_OBJECTS_IN_GET {
+            let mut ids = Vec::new();
+            scan_all(ctx, &account, |email| {
+                ids.push(email.email_id);
+                ids.len() <= super::MAX_OBJECTS_IN_GET
+            })?;
+            if ids.len() > super::MAX_OBJECTS_IN_GET {
                 return Err(MethodError::new("requestTooLarge"));
             }
-            rows.iter().map(|row| row.email_id.clone()).collect()
+            ids.sort();
+            ids
         }
     };
+    let rows = visible_emails(ctx, &account, &ids)?;
     let by_id = rows
         .iter()
         .map(|row| (row.email_id.as_str(), row))
@@ -441,16 +466,15 @@ pub(crate) fn changes(ctx: &mut Ctx, args: Map<String, Value>) -> MethodResult {
                 .chain(&changes.updated)
                 .cloned()
                 .collect::<Vec<_>>();
-            let visible =
-                store::emails(conn, root, &account.domain, &account.localpart, Some(&ids))?
-                    .into_iter()
-                    .filter(|row| {
-                        row.copies
-                            .iter()
-                            .any(|copy| account.reads(&copy.mailbox_id))
-                    })
-                    .map(|row| row.email_id)
-                    .collect::<HashSet<_>>();
+            let visible = store::emails(conn, root, &account.domain, &account.localpart, &ids)?
+                .into_iter()
+                .filter(|row| {
+                    row.copies
+                        .iter()
+                        .any(|copy| account.reads(&copy.mailbox_id))
+                })
+                .map(|row| row.email_id)
+                .collect::<HashSet<_>>();
             changes.created.retain(|id| visible.contains(id));
             let (kept, hidden): (Vec<_>, Vec<_>) = changes
                 .updated
@@ -1043,7 +1067,7 @@ fn created_json(
     ctx.touched(account);
     let account = ctx.account_by_id(&account.id)?;
     let wanted = ids.values().cloned().collect::<Vec<_>>();
-    let rows = visible_emails(ctx, &account, Some(&wanted))?;
+    let rows = visible_emails(ctx, &account, &wanted)?;
     let mut out = Map::new();
     for (creation_id, id) in ids {
         if let Some(row) = rows.iter().find(|row| &row.email_id == id) {
@@ -1351,7 +1375,7 @@ pub(crate) fn set_inner(
         .keys()
         .map(|id| ctx.resolve_id(id).unwrap_or_else(|| id.clone()))
         .collect::<Vec<_>>();
-    let rows = visible_emails(ctx, account, Some(&update_ids))?;
+    let rows = visible_emails(ctx, account, &update_ids)?;
     for (id, patch) in update {
         let id = ctx.resolve_id(&id).unwrap_or(id);
         let Some(row) = rows.iter().find(|row| row.email_id == id) else {
@@ -1374,7 +1398,7 @@ pub(crate) fn set_inner(
 
     let mut destroyed = Vec::new();
     let mut not_destroyed = Map::new();
-    let rows = visible_emails(ctx, account, Some(&destroy))?;
+    let rows = visible_emails(ctx, account, &destroy)?;
     for id in destroy {
         let Some(row) = rows.iter().find(|row| row.email_id == id) else {
             not_destroyed.insert(id, set_error("notFound", "no such email"));
@@ -1528,7 +1552,7 @@ pub(crate) fn copy(ctx: &mut Ctx, args: Map<String, Value>) -> MethodResult {
             let source_id = object.get("id").and_then(Value::as_str).ok_or_else(|| {
                 set_error_properties("invalidProperties", "id is required", &["id"])
             })?;
-            let source = visible_emails(ctx, &from, Some(&[source_id.to_string()]))
+            let source = visible_emails(ctx, &from, &[source_id.to_string()])
                 .map_err(|error| super::server_fail(format!("{error:?}")))?
                 .into_iter()
                 .next()
