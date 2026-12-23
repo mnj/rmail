@@ -2,7 +2,7 @@
 // again; turning 2FA on or off signs out the user's other sessions.
 
 import { useCallback, useEffect, useState } from 'react';
-import { Copy, KeyRound, ShieldCheck, Trash2 } from 'lucide-react';
+import { AlertTriangle, Copy, KeyRound, ShieldCheck, Trash2 } from 'lucide-react';
 import { confirmed } from './ask';
 import { Section } from './settings/section';
 import { Api, formatFullDate } from './types';
@@ -154,6 +154,7 @@ function Security({ api, address, onChanged }: { api: Api; address: string; onCh
             {needsCode && <label className="field"><span>Code from your app, or a recovery code</span><input inputMode="numeric" autoComplete="one-time-code" value={code} onChange={(e) => setCode(e.target.value)} /></label>}
             <div className="buttons"><button type="button" className="secondary" onClick={reset}>Cancel</button><span className="spacer" />
               <button className={passwordStep.then === 'disable' ? 'danger' : 'primary'} disabled={busy || !password || (needsCode ? !code.trim() : false)}>
+                {passwordStep.then === 'disable' && <AlertTriangle size={16} />}
                 {passwordStep.then === 'start' ? 'Continue' : passwordStep.then === 'disable' ? 'Turn off' : 'Make new codes'}
               </button>
             </div>

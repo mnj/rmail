@@ -42,6 +42,7 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--accent); width
 .secondary:hover:not(:disabled) { background: var(--hover); }
 .primary { border-color: var(--accent); background: var(--accent); color: var(--on-accent); font-weight: var(--bold); }
 .primary:hover:not(:disabled) { border-color: var(--accent-hover); background: var(--accent-hover); }
+/* With a warning sign in it: its colour alone does not tell it from the main button. */
 button.danger { border-color: var(--danger); background: var(--danger); color: #fff; font-weight: var(--bold); }
 button.danger:hover:not(:disabled) { border-color: var(--danger-hover); background: var(--danger-hover); }
 .quiet { border-color: transparent; background: transparent; }
@@ -86,7 +87,8 @@ button.danger:hover:not(:disabled) { border-color: var(--danger-hover); backgrou
 .banner { display: flex; align-items: flex-start; gap: var(--s2) 10px; padding: 9px 12px; border: 1px solid var(--info-line); border-radius: var(--radius); background: var(--info-bg); color: var(--info-ink); font-size: var(--type-label); }
 .banner.ok { border-color: var(--ok-line); background: var(--ok-bg); color: var(--ok-ink); }
 .banner.warn { border-color: var(--warn-line); background: var(--warn-bg); color: var(--warn-ink); }
-.banner.danger { border-color: var(--danger-line); background: var(--danger-bg); color: var(--danger-ink); font-weight: 400; }
+/* The thick edge is for who does not see red. */
+.banner.danger { border-color: var(--danger-line); border-left: 4px solid var(--danger); background: var(--danger-bg); color: var(--danger-ink); font-weight: 400; }
 .banner > svg { flex: none; margin-top: 1px; }
 .banner-text { flex: 1 1 14em; min-width: 0; overflow-wrap: anywhere; }
 .banner-text pre { max-height: 9em; margin: 4px 0; overflow: auto; }

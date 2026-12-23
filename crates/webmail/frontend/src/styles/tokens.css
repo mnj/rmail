@@ -9,54 +9,58 @@
 :root {
   color-scheme: light;
 
-  /* Behind everything, what is read, what lies a step lower, what floats. */
-  --canvas: #f3f3f6;
-  --surface: #ffffff;
-  --sunken: #f8f8fa;
+  /* Behind everything, what is read, what lies a step lower, what floats.
+     Hover is a shade over whichever of them it is on. */
+  --canvas: #f0eee6;
+  --surface: #fcfbf8;
+  --sunken: #f7f5ef;
   --raised: #ffffff;
-  --hover: #f1f1f5;
-  --selected: #edeaf8;
+  --hover: rgb(74 60 32 / .08);
+  --selected: #e9dccb;
 
   /* Lines divide, an edge says whose something is; strong ones are around something to use. */
-  --line: #e3e3e9;
-  --line-edge: #b0b0bc;
-  --line-strong: #84848f;
+  --line: #e3e0d6;
+  --line-edge: #b0aca0;
+  --line-strong: #807d74;
 
-  --text: #1b1b22;
-  --text-2: #43434e;
-  --text-3: #62626e;
+  --text: #1f1e1c;
+  --text-2: #45433e;
+  --text-3: #605d56;
 
-  /* The one accent: the main action, what is selected, links. */
-  --accent: #6941c6;
-  --accent-hover: #5632a8;
+  /* The one accent: the main action, what is selected, links. Danger is a cooler
+     red and the star a yellower gold, so that neither is taken for it. */
+  --accent: #b0522f;
+  --accent-hover: #964325;
   --on-accent: #ffffff;
-  --accent-ink: #5a33b8;
-  --accent-tint: #f0edfa;
-  --focus: #6941c6;
-  --star: #b45309;
+  --accent-ink: #97431f;
+  --accent-tint: #f0e5d9;
+  --focus: #b0522f;
+  /* What is new and what is open: small, so brighter than a button where it is dark. */
+  --mark: #b0522f;
+  --star: #a37200;
 
-  --info-bg: #eef4fb;
-  --info-ink: #1f4e87;
-  --info-line: #c4d8ef;
-  --ok-bg: #edf7f0;
-  --ok-ink: #1c613a;
-  --ok-line: #bfe0cb;
-  --warn-bg: #fdf5e3;
-  --warn-ink: #734708;
-  --warn-line: #efd9a7;
-  --danger-bg: #fdf0ef;
-  --danger-ink: #a82820;
-  --danger-line: #f2c6c2;
-  --danger: #c4332a;
-  --danger-hover: #a82820;
+  --info-bg: #ebf1f5;
+  --info-ink: #22506f;
+  --info-line: #c1d3de;
+  --ok-bg: #ecf3e7;
+  --ok-ink: #2c5c31;
+  --ok-line: #c0d8b9;
+  --warn-bg: #fbf2d5;
+  --warn-ink: #664900;
+  --warn-line: #e6d190;
+  --danger-bg: #fbecec;
+  --danger-ink: #a3132c;
+  --danger-line: #ecc0c3;
+  --danger: #c41e3d;
+  --danger-hover: #a31531;
 
-  --notice-bg: #26262e;
-  --notice-ink: #f6f6f8;
-  --notice-action: #c9bafa;
-  --notice-danger: #8c221b;
-  --scrim: rgb(20 20 28 / .4);
-  --shadow-menu: 0 1px 2px rgb(20 20 28 / .08), 0 6px 20px rgb(20 20 28 / .14);
-  --shadow-dialog: 0 2px 6px rgb(20 20 28 / .1), 0 18px 48px rgb(20 20 28 / .22);
+  --notice-bg: #2c2a26;
+  --notice-ink: #f7f5ef;
+  --notice-action: #f0b8a0;
+  --notice-danger: #8a1730;
+  --scrim: rgb(31 27 20 / .4);
+  --shadow-menu: 0 1px 2px rgb(48 38 20 / .08), 0 6px 20px rgb(48 38 20 / .14);
+  --shadow-dialog: 0 2px 6px rgb(48 38 20 / .1), 0 18px 48px rgb(48 38 20 / .22);
 
   /* Type */
   --font: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans", sans-serif;
@@ -93,43 +97,44 @@
 
 :root[data-theme="dark"] {
   color-scheme: dark;
-  --canvas: #131318;
-  --surface: #1a1a20;
-  --sunken: #16161c;
-  --raised: #24242c;
-  --hover: #25252d;
-  --selected: #2f2947;
-  --line: #2e2e38;
-  --line-edge: #5c5c69;
-  --line-strong: #7a7a88;
-  --text: #ececf1;
-  --text-2: #c3c3cd;
-  --text-3: #a0a0ad;
-  --accent: #7a55d8;
-  --accent-hover: #6a45c8;
+  --canvas: #1d1c1a;
+  --surface: #262523;
+  --sunken: #21201e;
+  --raised: #302f2c;
+  --hover: rgb(255 244 220 / .07);
+  --selected: #43382f;
+  --line: #3a3936;
+  --line-edge: #69665e;
+  --line-strong: #8b887f;
+  --text: #f2f0e9;
+  --text-2: #c9c6bc;
+  --text-3: #aca99f;
+  --accent: #b65631;
+  --accent-hover: #a34a28;
   --on-accent: #ffffff;
-  --accent-ink: #b9a5f5;
-  --accent-tint: #2b2542;
-  --focus: #a48ef0;
-  --star: #e8a33d;
-  --info-bg: #1b2736;
-  --info-ink: #a9cbf2;
-  --info-line: #2f4660;
-  --ok-bg: #18291f;
-  --ok-ink: #97d3ad;
-  --ok-line: #2a4a37;
-  --warn-bg: #2d2413;
-  --warn-ink: #eac57c;
-  --warn-line: #524220;
-  --danger-bg: #341d1c;
-  --danger-ink: #f3a49d;
-  --danger-line: #5e322f;
-  --danger: #c4332a;
-  --danger-hover: #a82820;
-  --notice-bg: #34343f;
-  --notice-ink: #f6f6f8;
-  --notice-action: #c9bafa;
-  --notice-danger: #8c221b;
+  --accent-ink: #eba488;
+  --accent-tint: #3a312a;
+  --focus: #dd8566;
+  --mark: #dd8566;
+  --star: #e5b53c;
+  --info-bg: #202a31;
+  --info-ink: #a9cce2;
+  --info-line: #364a57;
+  --ok-bg: #212b1f;
+  --ok-ink: #a5d0a0;
+  --ok-line: #374b33;
+  --warn-bg: #2f2813;
+  --warn-ink: #e6c978;
+  --warn-line: #574a22;
+  --danger-bg: #371f22;
+  --danger-ink: #ffa3b2;
+  --danger-line: #67363c;
+  --danger: #cb2a48;
+  --danger-hover: #b01f3b;
+  --notice-bg: #3b3935;
+  --notice-ink: #f7f5ef;
+  --notice-action: #f0b8a0;
+  --notice-danger: #8a1730;
   --scrim: rgb(0 0 0 / .6);
   --shadow-menu: 0 0 0 1px rgb(255 255 255 / .06), 0 6px 20px rgb(0 0 0 / .5);
   --shadow-dialog: 0 0 0 1px rgb(255 255 255 / .06), 0 18px 48px rgb(0 0 0 / .6);
@@ -143,8 +148,8 @@
   :root, :root[data-theme="dark"] { --hover: transparent; }
 }
 @media (prefers-contrast: more) {
-  :root { --line: #84848f; --line-edge: #43434e; --line-strong: #43434e; --text-2: #1b1b22; --text-3: #43434e; }
-  :root[data-theme="dark"] { --line: #7a7a88; --line-edge: #c3c3cd; --line-strong: #c3c3cd; --text-2: #ececf1; --text-3: #c3c3cd; }
+  :root { --line: #807d74; --line-edge: #45433e; --line-strong: #45433e; --text-2: #1f1e1c; --text-3: #45433e; }
+  :root[data-theme="dark"] { --line: #87847b; --line-edge: #c9c6bc; --line-strong: #c9c6bc; --text-2: #f2f0e9; --text-3: #c9c6bc; }
 }
 @media (prefers-reduced-motion: reduce) {
   :root { --quick: 0ms; }

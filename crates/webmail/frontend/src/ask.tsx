@@ -2,6 +2,7 @@
 // browser's: "Delete this?", "What is the new folder called?". Callable from
 // anywhere; `Asking` shows them, above everything else.
 import React, { useEffect, useState, useSyncExternalStore } from 'react';
+import { AlertTriangle } from 'lucide-react';
 import { nav } from './navigation';
 import { Modal } from './ui';
 
@@ -61,7 +62,7 @@ function PromptDialog({ title, label, note, initial, placeholder, confirm, dange
     }
   }
   return (
-    <Modal title={title} small onClose={cancel} onSubmit={submit} footer={<><button type="button" className="secondary" autoFocus={danger} onClick={cancel}>Cancel</button><button className={danger ? 'danger' : 'primary'} disabled={busy || (!!label && !value.trim())} autoFocus={!label && !danger}>{confirm}</button></>}>
+    <Modal title={title} small onClose={cancel} onSubmit={submit} footer={<><button type="button" className="secondary" autoFocus={danger} onClick={cancel}>Cancel</button><button className={danger ? 'danger' : 'primary'} disabled={busy || (!!label && !value.trim())} autoFocus={!label && !danger}>{danger && <AlertTriangle size={16} />}{confirm}</button></>}>
       {note && <p>{note}</p>}
       {label && <label className="field"><span>{label}</span><input autoFocus value={value} onChange={(e) => setValue(e.target.value)} placeholder={placeholder} /></label>}
       {error && <p className="error" role="alert">{error}</p>}

@@ -13,7 +13,7 @@
 .rail .menu-anchor { display: grid; }
 /* In every view, and quieter than the button above the folders. */
 .rail .rail-write { flex: none; margin-bottom: 6px; }
-.rail-dot { position: absolute; top: 6px; left: calc(50% + 8px); width: 8px; height: 8px; border: 1px solid var(--canvas); border-radius: 50%; background: var(--accent); }
+.rail-dot { position: absolute; top: 6px; left: calc(50% + 8px); width: 8px; height: 8px; border: 1px solid var(--canvas); border-radius: 50%; background: var(--mark); }
 
 /* A page: a bar with its title and what can be done, and the rest. */
 .page { display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--surface); }

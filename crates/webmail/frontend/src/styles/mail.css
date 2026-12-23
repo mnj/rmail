@@ -48,7 +48,7 @@
 .row { position: relative; display: grid; grid-template-columns: 40px minmax(0, 1fr); scroll-margin-top: 28px; border-bottom: 1px solid var(--line); }
 .row:hover { background: var(--hover); }
 .row.checked, .row.selected { background: var(--selected); }
-.row.selected::after { content: ""; position: absolute; inset: 0 auto 0 0; width: 3px; background: var(--accent); }
+.row.selected::after { content: ""; position: absolute; inset: 0 auto 0 0; width: 3px; background: var(--mark); }
 .row-main { grid-column: 2; grid-row: 1; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 1px var(--s3); padding: 9px 12px 9px 0; color: var(--text-2); text-decoration: none; }
 /* The whole row opens the message, not only its text. */
 .row-main::before { content: ""; position: absolute; inset: 0; }
@@ -58,7 +58,7 @@
 .row .tick { grid-column: 1; grid-row: 1; height: 38px; }
 .row .tick input { opacity: 0; }
 .row:hover .tick input, .row .tick input:focus-visible, .row .tick input:checked, .message-list.ticking .tick input { opacity: 1; }
-.row.unread::before { content: ""; position: absolute; left: 16px; top: 15px; width: 8px; height: 8px; border-radius: 50%; background: var(--accent); }
+.row.unread::before { content: ""; position: absolute; left: 16px; top: 15px; width: 8px; height: 8px; border-radius: 50%; background: var(--mark); }
 .row.unread:hover::before, .row.unread:has(.tick input:is(:focus-visible, :checked))::before, .ticking .row.unread::before { opacity: 0; }
 .from, .subject, .snippet { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .from { color: var(--text); }
