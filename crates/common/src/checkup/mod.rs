@@ -31,6 +31,7 @@ use serde::Serialize;
 pub use dismissed::{dismiss, restore};
 pub use local::{Local, QUOTA_WARNING_PERCENT};
 pub use probe::{Options, Ports, Probes, look_up, probe, reach_clamav, reach_rspamd, try_ports};
+pub(crate) use server::advise_owner;
 
 use crate::terminal::printable;
 
@@ -336,8 +337,8 @@ fn ago(now: i64, then: i64) -> String {
     let seconds = now.saturating_sub(then).max(0);
     let count = |unit: i64, name: &str| format!("{} ago", plural((seconds / unit) as u64, name));
     match seconds {
-        0..120 => "just now".to_string(),
-        120..7_200 => count(60, "minute"),
+        0..60 => "just now".to_string(),
+        60..7_200 => count(60, "minute"),
         7_200..172_800 => count(3_600, "hour"),
         _ => count(86_400, "day"),
     }

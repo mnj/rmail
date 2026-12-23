@@ -198,7 +198,7 @@ fn sample() -> Local {
         key_path: "/etc/rmail/key.pem".into(),
         key_exposed: false,
         key_files: Found::made(&[("/etc/rmail/key.pem", 990, 990, 0o600, false)]),
-        key_mismatched: false,
+        key_defect: None,
         chain: Chain::Complete,
     };
     local.renewal = Ok(Renewal {
@@ -662,7 +662,8 @@ async fn the_certificate_is_judged_by_name_date_and_origin() {
     assert_eq!(after(id, file(CertificateFile::None)).await, None);
     let mut local = healthy();
     local.certificate.key_error = Some("no match".into());
-    local.certificate.key_mismatched = true;
+    local.certificate.key_defect =
+        Some("the private key does not belong to the certificate".into());
     for (acme, says) in [(true, "acme issue"), (false, "without a restart")] {
         local.config.acme.enabled = acme;
         let report = evaluate(&local, None);
@@ -1472,6 +1473,17 @@ async fn disks_files_and_the_queue_are_looked_at() {
         after(id, files(|it| it.foreign = vec!["/srv/mail".into()])).await,
         Some(Warning)
     );
+    let closed = |local: &mut Local, _: &mut Probes| {
+        local.config.global.mail_root = "/srv/mail".into();
+        local.config.global.db_path = "/srv/db/rmail.db".into();
+        local.files.as_mut().unwrap().closed = vec!["/srv/mail".into()];
+    };
+    assert_eq!(after(id, closed).await, Some(Warning));
+    let closed = |local: &mut Local, probes: &mut Probes| {
+        closed(local, probes);
+        local.files.as_mut().unwrap().closed = vec!["/srv/db".into()];
+    };
+    assert_eq!(after(id, closed).await, Some(Problem));
     assert_eq!(
         after(id, |local, _| local.files = Err("denied".into())).await,
         Some(NotChecked)
@@ -2151,6 +2163,23 @@ fn what_is_wrong_on_disk_is_found() {
     mode(&account, 0o700);
     mode(&server.db(), 0o600);
     assert!(!server.gather().files.unwrap().exposed.contains(&account));
+
+    // Somebody put a link to something of root's in the place of a folder.
+    if !crate::privileges::is_root() {
+        let domain = server.mail_root().join("example.net");
+        let inside = server.mail_root().join("example.com/bob");
+        for link in [&domain, &inside] {
+            std::os::unix::fs::symlink("/usr", link).unwrap();
+        }
+        let files = server.gather().files.unwrap();
+        for link in [&domain, &inside] {
+            assert!(files.foreign.contains(link));
+            assert_eq!(files.links[link], (link.clone(), "/usr".into()));
+            std::fs::remove_file(link).unwrap();
+        }
+        // What is in there is none of rMail's.
+        assert_eq!(files.foreign.len(), 2, "{:?}", files.foreign);
+    }
 
     server.sql(&format!(
         "INSERT INTO mailboxes (address, password_hash) VALUES

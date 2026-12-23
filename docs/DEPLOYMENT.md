@@ -300,9 +300,15 @@ record that takes more, alone or once merged from several, there is no finished 
 know which services can go.
 
 Commands that change whose files are, or who may read them, are only given for the stored data and the
-certificate's key, and only when two things are certain: which user the services run as, going by the
-running services, their units and the `rmail` account, and that this user can still use every file after
-each step. Otherwise the check describes what is wrong and leaves the command to you.
+certificate's key, and only when three things are certain: which user the services run as, going by the
+running services, their units and the `rmail` account; that this user can still use every file after
+each step; and that nobody but root can put something else in the place of what the command names. The
+services can write in the mail folder, so somebody who broke into one could leave a link there to a file
+of the system, which root would then hand over. So a command names the mail folder itself, the folder of
+the database or the key only when every folder and link on the way to it is root's and closed to
+changes by others. It goes into a folder (`-R`) only when all that is in it was found to be root's, as
+after a copy that did not keep the owners. For everything else, the check names the path, and for a link
+in the mail folder also where it leads. Find out who made it before you change anything there.
 
 **The server's own data** is a problem when the database is damaged, or when it, the queue or the mail
 folders cannot be read. The beginning of every table of the main database is read each time, and all of

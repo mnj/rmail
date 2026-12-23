@@ -11,7 +11,7 @@ use std::process::Command;
 
 use super::access::{Found, ServiceUser};
 use super::chain::Chain;
-use super::local::{CertificateFile, Files, Local};
+use super::local::{CertificateFile, Local};
 use super::probe::{Answer, Probes};
 use super::tests::*;
 use super::{Check, Fix, Outcome, Report, evaluate};
@@ -683,53 +683,146 @@ async fn the_services_can_read_the_key_at_every_step() {
     assert!(fix.text.contains("Another program that uses the key"));
 }
 
-#[tokio::test]
-async fn data_is_closed_to_others_where_links_lead() {
-    let mut machine = Machine::new(&[], &[IP]).await;
-    let elsewhere = machine.server.dir.path().join("big disk/example.com");
-    std::fs::create_dir_all(elsewhere.join("alice")).unwrap();
-    let message = elsewhere.join("alice/1.eml");
-    std::fs::write(&message, "mail").unwrap();
-    let mode = |path: &Path, mode| {
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
-    };
-    mode(&message, 0o644);
-    mode(&elsewhere.join("alice"), 0o755);
-    let link = machine.server.mail_root().join("example.com");
-    std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
-    machine.local.user = Ok(me());
-    machine.local.config.global.mail_root = machine.server.mail_root().display().to_string();
-    let found = |path: &Path| {
-        let mut found = Found::default();
-        found.add(path);
-        found.open_above(&machine.server.dir.path().canonicalize().unwrap());
-        found
-    };
-    let (inside, all) = (found(&link.join("alice")), found(&link));
-
-    machine.local.files = Ok(Files {
-        exposed: vec![link.join("alice")],
-        found: inside,
-        ..Files::default()
-    });
-    machine.follow("data_permissions");
-    for path in [&message, &elsewhere.join("alice")] {
-        let mode = std::fs::metadata(path).unwrap().mode();
-        assert_eq!((mode & 0o007, mode & 0o600), (0, 0o600));
-    }
-
-    machine.local.files = Ok(Files {
-        foreign: vec![link],
-        found: all,
-        ..Files::default()
-    });
-    let fix = machine.follow("data_permissions");
-    // `chown -R` does not follow a link it is given.
-    let real = elsewhere.canonicalize().unwrap();
-    assert!(
-        fix.commands[0].contains(&format!("'{}'", real.display())),
-        "{fix:?}"
+/// Everything there is to see of `path` and what is in it, and when that was
+/// last changed.
+fn seen(path: &Path) -> Vec<(u32, u32, u32, i64, i64)> {
+    let mut paths = vec![path.to_path_buf()];
+    paths.extend(
+        std::fs::read_dir(path)
+            .unwrap()
+            .map(|it| it.unwrap().path()),
     );
+    paths.sort();
+    let meta = paths
+        .iter()
+        .map(|it| std::fs::symlink_metadata(it).unwrap());
+    meta.map(|it| (it.mode(), it.uid(), it.gid(), it.ctime(), it.ctime_nsec()))
+        .collect()
+}
+
+/// The services can write in the mail folder. If somebody has taken one over,
+/// what the check saw there is something else when the command is run. The
+/// directory of the test stands for the folder of root's that all is in, and
+/// `system` for what is none of rMail's.
+#[tokio::test]
+async fn a_folder_that_is_swapped_after_the_check_leads_nowhere() {
+    for planted_before in [false, true] {
+        let mut machine = Machine::new(&[], &[IP]).await;
+        let top = machine.server.dir.path().canonicalize().unwrap();
+        let (mail, db) = (top.join("mail"), machine.server.db());
+        assert_eq!(mail, machine.server.mail_root().canonicalize().unwrap());
+        let system = top.join("system");
+        std::fs::create_dir(&system).unwrap();
+        std::fs::write(system.join("passwords"), "secret").unwrap();
+        let domain = mail.join("example.com");
+        let alice = domain.join("alice");
+        std::fs::create_dir_all(&alice).unwrap();
+        std::fs::write(alice.join("1.eml"), "mail").unwrap();
+        let open = |path: &Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        for path in [&mail, &system, &domain, &alice] {
+            open(path, 0o755);
+        }
+        open(&system.join("passwords"), 0o644);
+
+        let strike = || {
+            let link = |place: &Path, target: &Path| {
+                let aside = place.with_extension("aside");
+                if std::fs::symlink_metadata(place).is_ok() && !aside.exists() {
+                    std::fs::rename(place, &aside).unwrap();
+                }
+                let _ = std::fs::remove_file(place);
+                std::os::unix::fs::symlink(target, place).unwrap();
+            };
+            if !domain.is_symlink() {
+                link(&alice, &system);
+            }
+            link(&domain, &system);
+            let second = mail.join("second name");
+            if !second.exists() {
+                std::fs::hard_link(system.join("passwords"), second).unwrap();
+            }
+        };
+        if planted_before {
+            strike();
+        }
+
+        // All of it belongs to somebody else than the services, whose name is
+        // one that a test may give files to.
+        let mut user = me();
+        (user.uid, user.groups) = (user.uid + 1, Vec::new());
+        let mut files = super::local::files(&mail, &db, Some(&user)).unwrap();
+        files.found.open_above(&top);
+        machine.local.user = Ok(user);
+        machine.local.config.global.mail_root = mail.display().to_string();
+        machine.local.config.global.db_path = db.display().to_string();
+        machine.local.files = Ok(files);
+
+        let fix = machine.check("data_permissions").fix.unwrap();
+        let [command] = &fix.commands[..] else {
+            panic!("{fix:?}");
+        };
+        assert!(
+            command.contains(&format!(" {}", mail.display())),
+            "{command}"
+        );
+        for name in ["example.com", "system", "second", " -R"] {
+            assert!(!command.contains(name), "{command}");
+        }
+        if planted_before {
+            let told = format!("{} leads to {}", domain.display(), system.display());
+            assert!(fix.text.contains(&told), "{fix:?}");
+            assert!(fix.text.contains("second name"), "{fix:?}");
+        } else {
+            let told = format!("Others than root can change what is in {}", mail.display());
+            assert!(fix.text.contains(&told), "{fix:?}");
+        }
+
+        if !planted_before {
+            // It would have led there.
+            strike();
+        }
+        let before = seen(&system);
+        for step in command.split(" && ") {
+            strike();
+            shell(step);
+        }
+        assert_eq!(seen(&system), before, "{command}");
+        shell(&format!("chmod o-rwx '{}'", domain.display()));
+        assert_ne!(seen(&system), before);
+    }
+}
+
+/// Where root alone has had its hands on all of it, that is given at once.
+#[tokio::test]
+async fn a_copy_that_lost_its_owners_can_be_given_as_a_whole() {
+    let mut machine = Machine::new(&[], &[IP]).await;
+    let top = machine.server.dir.path().canonicalize().unwrap();
+    let mail = top.join("mail");
+    let alice = mail.join("example.com/alice");
+    std::fs::create_dir_all(&alice).unwrap();
+    std::fs::write(alice.join("1.eml"), "mail").unwrap();
+    std::os::unix::fs::symlink("/usr", alice.join("link")).unwrap();
+    for (path, mode) in [(alice.join("1.eml"), 0o044), (alice.clone(), 0o555)] {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+    let mut user = me();
+    (user.uid, user.groups) = (user.uid + 1, Vec::new());
+    let mut files = super::local::files(&mail, &machine.server.db(), Some(&user)).unwrap();
+    files.found.open_above(&mail);
+    files.found.all_roots(&mail);
+    machine.local.user = Ok(user);
+    machine.local.config.global.mail_root = mail.display().to_string();
+    machine.local.config.global.db_path = machine.server.db().display().to_string();
+    machine.local.files = Ok(files);
+    let fix = machine.follow("data_permissions");
+    let given = format!("sudo chown -R -h {} {}", me().name, mail.display());
+    assert!(fix.commands[0].contains(&given), "{fix:?}");
+    for (path, wanted) in [(alice.join("1.eml"), 0o600), (alice, 0o700)] {
+        let mode = std::fs::metadata(&path).unwrap().mode();
+        assert_eq!(mode & 0o700, wanted, "{}", path.display());
+    }
 }
 
 type Change = fn(&mut Machine);

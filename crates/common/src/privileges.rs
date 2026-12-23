@@ -58,7 +58,12 @@ pub fn become_data_owner(mail_root: Option<&Path>, db_path: Option<&Path>) -> Re
         .map(|path| owner_of(&path).map(|uid| (path, uid)))
         .collect::<Result<Vec<_>>>()?;
     let service = Account::by_name(SERVICE_USER)?.map(|account| account.uid);
-    let uid = common_owner(&owned, service)?;
+    let uid = common_owner(&owned, service, |uid| match (mail_root, db_path) {
+        (Some(mail_root), Some(db_path)) if mail_root.is_dir() && db_path.is_file() => {
+            crate::checkup::advise_owner(mail_root, db_path, uid)
+        }
+        _ => "Create the mail folder and the database first, as that user.".to_string(),
+    })?;
     if uid == 0 {
         return Ok(false);
     }
@@ -122,26 +127,49 @@ fn owner_of(path: &Path) -> Result<u32> {
 }
 
 /// The one user id that owns everything in `owned`. `service` is the service
-/// user's id, on a machine that has that account.
-fn common_owner(owned: &[(PathBuf, u32)], service: Option<u32>) -> Result<u32> {
-    let fix = format!(
-        "give the data to the user the services run as: chown -R {SERVICE_USER}:{SERVICE_USER} <directory>"
-    );
+/// user's id, on a machine that has that account. `advise` says how to give
+/// the data to a user.
+fn common_owner(
+    owned: &[(PathBuf, u32)],
+    service: Option<u32>,
+    advise: impl Fn(u32) -> String,
+) -> Result<u32> {
     let Some((first, uid)) = owned.first() else {
         bail!("no data directory to take the owner of");
     };
+    let mut users = owned.iter().map(|(_, uid)| *uid).filter(|uid| *uid != 0);
+    // Data that is one user's but for what root made or copied is that user's.
+    let meant = users
+        .next()
+        .or(service)
+        .filter(|meant| users.all(|uid| uid == *meant));
+    let fix = || match meant {
+        Some(meant) => {
+            let mut wrong = owned
+                .iter()
+                .filter(|(_, uid)| *uid != meant)
+                .map(|(path, _)| path.display().to_string())
+                .collect::<Vec<_>>();
+            wrong.dedup();
+            let wrong = wrong.join(" and ");
+            let advice = advise(meant);
+            format!("{wrong} should belong to user id {meant}. {advice}")
+        }
+        None => "all of it should belong to the user the services run as".to_string(),
+    };
     if let Some((path, other)) = owned.iter().find(|(_, other)| other != uid) {
         bail!(
-            "{} belongs to user id {uid} but {} to user id {other}; {fix}",
+            "{} belongs to user id {uid} but {} to user id {other}; {}",
             first.display(),
-            path.display()
+            path.display(),
+            fix()
         );
     }
     if *uid == 0 && service.is_some() {
         bail!(
-            "{} belongs to root, so the services could not use what this command writes; \
-             create the data directories and {fix}",
-            first.display()
+            "{} belongs to root, so the services could not use what this command writes; {}",
+            first.display(),
+            fix()
         );
     }
     Ok(*uid)
@@ -314,35 +342,60 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn the_owner_is_the_one_all_the_data_belongs_to() {
-        let data = owned(&[("/opt/rmail/mail", 990), ("/opt/rmail/config", 990)]);
-        assert_eq!(common_owner(&data, Some(990)).unwrap(), 990);
-        // Another service user is fine as long as the data agrees.
-        assert_eq!(common_owner(&data, Some(5)).unwrap(), 990);
+    /// What `common_owner` says, with the user it would give the data to.
+    fn said(data: &[(PathBuf, u32)], service: Option<u32>) -> std::result::Result<u32, String> {
+        common_owner(data, service, |uid| format!("Give it to {uid}."))
+            .map_err(|error| error.to_string())
     }
 
     #[test]
-    fn a_database_root_created_is_refused_with_the_way_to_fix_it() {
+    fn the_owner_is_the_one_all_the_data_belongs_to() {
+        let data = owned(&[("/opt/rmail/mail", 990), ("/opt/rmail/config", 990)]);
+        assert_eq!(said(&data, Some(990)), Ok(990));
+        // Another service user is fine as long as the data agrees.
+        assert_eq!(said(&data, Some(5)), Ok(990));
+    }
+
+    #[test]
+    fn data_of_two_users_is_refused_with_what_is_wrong() {
         let data = owned(&[
             ("/opt/rmail/mail", 990),
             ("/opt/rmail/config", 990),
             ("/opt/rmail/config/rmail.db", 0),
         ]);
-        let error = common_owner(&data, Some(990)).unwrap_err().to_string();
-        assert!(
-            error.contains("/opt/rmail/config/rmail.db to user id 0"),
-            "{error}"
-        );
-        assert!(error.contains("chown -R rmail:rmail"), "{error}");
+        let error = said(&data, Some(990)).unwrap_err();
+        for part in [
+            "/opt/rmail/config/rmail.db to user id 0; ",
+            "; /opt/rmail/config/rmail.db should belong to user id 990. Give it to 990.",
+        ] {
+            assert!(error.contains(part), "{error}");
+        }
+
+        // A new disk on the mail folder, which is named and nothing else,
+        // whoever the user of the data is.
+        let data = owned(&[("/srv/mail", 0), ("/srv/db", 7), ("/srv/db/rmail.db", 7)]);
+        for service in [None, Some(990)] {
+            let error = said(&data, service).unwrap_err();
+            let end = "; /srv/mail should belong to user id 7. Give it to 7.";
+            assert!(error.ends_with(end), "{error}");
+        }
+
+        // Nobody can say whose it should be.
+        let data = owned(&[("/srv/mail", 8), ("/srv/db", 7)]);
+        let error = said(&data, Some(7)).unwrap_err();
+        assert!(!error.contains("Give it"), "{error}");
     }
 
     #[test]
     fn data_owned_by_root_is_refused_only_where_there_is_a_service_user() {
         let data = owned(&[("/opt/rmail/mail", 0)]);
-        assert!(common_owner(&data, Some(990)).is_err());
-        assert_eq!(common_owner(&data, None).unwrap(), 0);
-        assert!(common_owner(&[], None).is_err());
+        assert!(
+            said(&data, Some(990))
+                .unwrap_err()
+                .contains("Give it to 990.")
+        );
+        assert_eq!(said(&data, None), Ok(0));
+        assert!(said(&[], None).is_err());
     }
 
     #[test]

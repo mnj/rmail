@@ -10,11 +10,12 @@ use crate::dnscheck::{Lookup, Status};
 use crate::heartbeat::State;
 use crate::proxy::Network;
 
-use super::access::{self, Need, Reach, Step};
+use super::access::{self, Need, Reach, ServiceUser, Step};
 use super::chain::Chain;
 use super::domains::{covers, or_unread};
 use super::local::{
-    CertificateFile, Disk, FAILED_DAYS, FEEDBACK_DAYS, Files, INBOUND_DAYS, Local, UNUSED_DAYS,
+    CertificateFile, Disk, FAILED_DAYS, FEEDBACK_DAYS, Fact, Files, INBOUND_DAYS, Local,
+    UNUSED_DAYS,
 };
 use super::outbound::Finding;
 use super::probe::{Answer, Listener, Probes, Speaks, listeners};
@@ -1173,12 +1174,12 @@ pub(super) fn certificate_key(local: &Local) -> Vec<Check> {
         return Vec::new();
     }
     let path = local.certificate.key_path.display().to_string();
-    vec![if local.certificate.key_mismatched {
+    vec![if let Some(defect) = &local.certificate.key_defect {
         let check = Check::new(
             id,
             title,
             Outcome::Problem,
-            format!("The key {path} does not belong to the certificate. {UNUSABLE}"),
+            format!("The certificate cannot be used with its key {path}: {defect}. {UNUSABLE}"),
         );
         check.fix(if local.config.acme.enabled {
             keep_names(
@@ -1189,7 +1190,7 @@ pub(super) fn certificate_key(local: &Local) -> Vec<Check> {
             .command("sudo rmail_ctl acme issue")
         } else {
             Fix::new(format!(
-                "Put the key there that was made together with the certificate, or the certificate that goes with this key; certbot keeps the two as privkey.pem and fullchain.pem in one folder. {NO_RESTART}"
+                "Put the key there that was made together with the certificate, or the certificate that goes with this key; certbot keeps the two as privkey.pem and fullchain.pem in one folder. Where one file is both, it has to hold both. {NO_RESTART}"
             ))
             .setting("global.tls_key")
         })
@@ -1226,7 +1227,7 @@ pub(super) fn certificate_key(local: &Local) -> Vec<Check> {
 /// Take the key away from everybody but the services. They may be reading it
 /// as "everybody" themselves, so they are given access of their own first.
 fn close_key(local: &Local) -> Fix {
-    const ALSO: &str = "Another program that uses the key, such as a web server, may also be reading it as \"everybody\"; it loses access as well, so give it a copy of its own first. If others use this machine, get a new certificate with a new key.";
+    const ALSO: &str = "Another program that uses the key, or a certificate that is in the same file, such as a web server, may also be reading it as \"everybody\"; it loses access as well, so give it a copy of its own first. If others use this machine, get a new certificate with a new key.";
     let certificate = &local.certificate;
     let path = certificate.key_path.as_path();
     let needs = [Need { path, write: false }];
@@ -2168,96 +2169,220 @@ pub(super) fn files(local: &Local) -> Check {
                 .collect::<Vec<_>>(),
         )
     };
+    let mut result = Outcome::Ok;
+    let mut detail = Vec::new();
+    let user = local.user.as_ref().ok();
     if !files.exposed.is_empty() {
-        return Check::new(
-            id,
-            title,
-            Outcome::Problem,
-            format!(
-                "Every user and program on this machine can read {}, which holds mail or passwords.",
-                shown(&files.exposed)
-            ),
-        )
-        .fix(hand_over(
-            local,
-            files,
-            &files.exposed,
-            true,
-            "Make sure that all of it belongs to the user of the services, then take the access away from everyone else.",
+        result = Outcome::Problem;
+        detail.push(format!(
+            "Every user and program on this machine can read {}, which holds mail or passwords.",
+            shown(&files.exposed)
+        ));
+    }
+    if !files.closed.is_empty() {
+        let name = user.map_or("another user", |user| user.name.as_str());
+        let holds_db = Path::new(&local.config.global.db_path)
+            .parent()
+            .is_some_and(|folder| files.closed.iter().any(|path| path == folder));
+        result = result.min(if holds_db {
+            Outcome::Problem
+        } else {
+            Outcome::Warning
+        });
+        detail.push(format!(
+            "The services run as {name}, who cannot make files in {}. {} That happens when files are copied as root, or a new disk is put in place.",
+            shown(&files.closed),
+            if holds_db {
+                "They have to beside the database: those that run may go on for a while, but none can start again."
+            } else {
+                "They need to for every new domain."
+            }
         ));
     }
     if !files.foreign.is_empty() {
+        result = result.min(Outcome::Warning);
         let one = files.foreign.len() == 1;
         let belong = if one { "belongs" } else { "belong" };
-        let detail = match &local.user {
-            Ok(user) => format!(
-                "{} {belong} to another user than {}, whom the services run as, so they may not be able to change {}. That happens when files are copied as root, or a new disk is put in place.",
-                shown(&files.foreign),
-                user.name,
-                if one { "it" } else { "them" },
-            ),
-            Err(_) => format!(
-                "{} {belong} to another user than the database, so the services may not be able to change all of it. That happens when files are copied as root, or a new disk is put in place.",
-                shown(&files.foreign),
-            ),
-        };
-        return Check::new(id, title, Outcome::Warning, detail).fix(hand_over(
-            local,
-            files,
-            &files.foreign,
-            false,
-            "Give what is named to the user of the services.",
+        let than = user.map_or("the database".to_string(), |user| {
+            format!("{}, whom the services run as", user.name)
+        });
+        detail.push(format!(
+            "{} {belong} to another user than {than}, so the services may not be able to change {}. That happens when files are copied as root, or a new disk is put in place.",
+            shown(&files.foreign),
+            if one { "it" } else { "them" },
         ));
     }
-    Check::new(
-        id,
-        title,
-        Outcome::Ok,
-        "The mail folders and the database belong to the server's user, and others cannot read them.",
-    )
+    if result == Outcome::Ok {
+        return Check::new(
+            id,
+            title,
+            Outcome::Ok,
+            "The mail folders and the database belong to the server's user, and others cannot read them.",
+        );
+    }
+    Check::new(id, title, result, detail.join(" ")).fix(hand_over(
+        Path::new(&local.config.global.mail_root),
+        Path::new(&local.config.global.db_path),
+        &local.user,
+        files,
+    ))
 }
 
-/// Give `paths` to the user of the services, all that is in them included, and
-/// `close` them to everyone else. Of the mail folder itself only the folder:
-/// what is in it is looked at one by one.
-fn hand_over(local: &Local, files: &Files, paths: &[PathBuf], close: bool, text: &str) -> Fix {
-    let global = &local.config.global;
-    let root = Path::new(&global.mail_root);
-    let db = Path::new(&global.db_path);
-    let some = paths.iter().take(20).map(PathBuf::as_path);
-    let (roots, inside) = some.partition::<Vec<_>, _>(|path| *path == root);
-    let mut steps = Vec::new();
-    let mut needs = Vec::new();
-    // The services may be reading some of it as "everyone else" themselves,
-    // or as its group: the permissions of an owner come before it gets one,
-    // and everyone else's are taken last.
-    for (reach, change, paths) in [
-        (Reach::Itself, "u+rwx", roots),
-        (Reach::Below, "u+rwX", inside),
-    ] {
-        if paths.is_empty() {
+/// More than this in one command is nothing to paste.
+const MAX_HANDED_OVER: usize = 100;
+
+/// Give what the services lack to them, and close to everyone else what they
+/// can read. What somebody else than root could have put there, or still can,
+/// is only spoken of: see [`access`].
+fn hand_over(mail_root: &Path, db: &Path, user: &Fact<ServiceUser>, files: &Files) -> Fix {
+    let folders = [Some(mail_root), db.parent()];
+    let found = &files.found;
+    let real = |path: &Path| found.ways.get(path).map(|way| way.real.as_path());
+    let mut give = BTreeSet::new();
+    let mut close = BTreeSet::new();
+    let mut left = Vec::new();
+    for path in files.closed.iter().chain(&files.foreign) {
+        // What is behind a link in the mail folder may be anything, even where
+        // the link is root's: a copy made by root makes all links root's.
+        match found.settled(path) {
+            _ if files.links.contains_key(path) => {}
+            Ok(_) => {
+                give.insert(path.as_path());
+            }
+            Err(why) => left.push((path, why)),
+        }
+    }
+    for path in &files.exposed {
+        if files.links.contains_key(path) {
             continue;
         }
-        needs.extend(paths.iter().map(|path| Need { path, write: true }));
-        steps.push(Step::Mode(change, reach, paths.clone()));
-        steps.push(Step::Owner(reach, paths.clone()));
-        if close {
-            steps.push(Step::Mode("o-rwx", reach, paths));
+        // Nobody can read what is in a folder that is closed to them.
+        let folder = folders
+            .iter()
+            .flatten()
+            .filter(|folder| {
+                real(path)
+                    .zip(real(folder))
+                    .is_some_and(|(a, b)| a.starts_with(b))
+            })
+            .min_by_key(|folder| real(folder).map(|it| it.components().count()));
+        match folder.map(|folder| found.settled(folder)) {
+            Some(Ok(_)) => {
+                close.insert(*folder.unwrap_or(&path.as_path()));
+            }
+            Some(Err(why)) => left.push((path, why)),
+            None => left.push((path, found.settled(path).err().unwrap_or_default())),
         }
     }
-    // SQLite makes files beside the database.
-    if let Some(directory) = db.parent().filter(|_| paths.iter().any(|path| path == db)) {
-        needs.push(Need {
-            path: directory,
-            write: true,
-        });
+
+    let mut text = Vec::new();
+    if !give.is_empty() || !close.is_empty() {
+        // The services may be reading some of it as "everyone else"
+        // themselves, so that is taken last.
+        let mut steps = found.giving(&give);
+        let handed_over = steps
+            .iter()
+            .map(|step| match step {
+                Step::Owner(_, paths) => paths.len(),
+                _ => 0,
+            })
+            .sum::<usize>();
+        if !close.is_empty() {
+            let close = close.iter().copied().collect();
+            steps.push(Step::Mode("o-rwx", Reach::Itself, close));
+        }
+        let needs = give
+            .union(&close)
+            .map(|path| Need { path, write: true })
+            .collect::<Vec<_>>();
+        let command = if let Some(path) = found.unsure.first() {
+            Err(access::too_large(path))
+        } else if handed_over > MAX_HANDED_OVER {
+            Err("These are too many for one command.".to_string())
+        } else {
+            access::command(found, user, &needs, &steps)
+        };
+        match command {
+            Ok(command) => {
+                if !give.is_empty() {
+                    text.push(
+                        "This gives what the services need to the user they run as.".to_string(),
+                    );
+                    let alone = give
+                        .iter()
+                        .filter(|path| {
+                            !folders.contains(&Some(**path))
+                                && found.entry(path).is_some_and(|entry| entry.directory)
+                                && real(path).is_some_and(|real| !found.is_whole(real))
+                        })
+                        .map(|path| path.display().to_string())
+                        .collect::<Vec<_>>();
+                    if !alone.is_empty() {
+                        text.push(format!(
+                            "Of {} only the folder itself is given, because others than root may have put something in there. Look at what is in there as well: the services need it to be theirs.",
+                            listed(&alone)
+                        ));
+                    }
+                }
+                if !close.is_empty() {
+                    let folders = close
+                        .iter()
+                        .map(|path| path.display().to_string())
+                        .collect::<Vec<_>>();
+                    text.push(format!(
+                        "This keeps everyone else out of {}, and so away from all that is in there. Another program that uses something in there loses access as well.",
+                        listed(&folders)
+                    ));
+                }
+                return finish(text, &left, files).command(command);
+            }
+            Err(why) => text.push(format!(
+                "All of it has to belong to the user the services run as, who also has to get through the folders on the way. {why} So no command is given here: the wrong one would keep the services from starting. The line \"User=\" in their units (rmail_smtpd.service and the others) says who it should be."
+            )),
+        }
     }
-    match access::command(&files.found, &local.user, &needs, &steps) {
-        Ok(command) => Fix::new(text).command(command),
-        Err(why) => Fix::new(format!(
-            "All of it has to belong to the user the services run as, who also has to get through the folders on the way. {why} So no command is given here: the wrong one would keep the services from starting. The line \"User=\" in their units (rmail_smtpd.service and the others) says who it should be."
-        )),
+    finish(text, &left, files)
+}
+
+/// How to give the data to user `uid`, for a tool that will not touch it as it
+/// is.
+pub(crate) fn advise_owner(mail_root: &Path, db: &Path, uid: u32) -> String {
+    let user = ServiceUser::of(uid);
+    let files = super::local::files(mail_root, db, user.as_ref().ok());
+    match files {
+        Ok(mut files) => {
+            files.exposed.clear();
+            let fix = hand_over(mail_root, db, &user, &files);
+            [&[fix.text], &fix.commands[..]].concat().join("\n")
+        }
+        Err(error) => format!("{error:#}"),
     }
+}
+
+/// What to do about the paths no command is given for.
+fn finish(mut text: Vec<String>, left: &[(&PathBuf, String)], files: &Files) -> Fix {
+    let links = files.links.values().collect::<BTreeSet<_>>();
+    if !links.is_empty() {
+        let links = links
+            .iter()
+            .map(|(link, target)| format!("{} leads to {}", link.display(), target.display()))
+            .collect::<Vec<_>>();
+        text.push(format!(
+            "There are links in the mail folder: {}. Find out who made them. If it was not an administrator, somebody may be trying to get at files that are not theirs: remove the link, and change nothing where it leads. For links no command is given.",
+            listed(&links)
+        ));
+    }
+    if let Some((_, why)) = left.first() {
+        let paths = left
+            .iter()
+            .map(|(path, _)| path.display().to_string())
+            .collect::<Vec<_>>();
+        text.push(format!(
+            "For {} no command is given. {why} Look at what it is and who put it there. If it is rMail's, it has to belong to the user the services run as and be closed to everyone else.",
+            listed(&paths)
+        ));
+    }
+    Fix::new(text.join(" "))
 }
 
 fn queue(local: &Local) -> Check {

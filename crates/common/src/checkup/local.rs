@@ -23,7 +23,7 @@ use crate::feedback::Unrecorded;
 use crate::heartbeat;
 use crate::transport::RouteAction;
 
-use super::access::{Entry, Found, ServiceUser};
+use super::access::{Entry, Found, Patience, ServiceUser};
 use super::chain::Chain;
 use super::dismissed::Extent;
 use super::outbound::Observed;
@@ -104,8 +104,8 @@ pub struct Certificate {
     pub key_exposed: bool,
     /// The owners and permissions of the key and the way to it.
     pub key_files: Found,
-    /// Key and certificate can be read, but do not belong together.
-    pub key_mismatched: bool,
+    /// Both files can be read, but there is no key to this certificate.
+    pub key_defect: Option<String>,
     /// Whether others can follow it back to an authority they know.
     pub chain: Chain,
 }
@@ -182,7 +182,13 @@ pub struct Files {
     /// What belongs to another user than the services run as, or, where it is
     /// not certain who that is, than the database.
     pub foreign: Vec<PathBuf>,
-    /// The owners and permissions of both, and of the way to them.
+    /// The mail folder and that of the database, where the services cannot
+    /// make files in it.
+    pub closed: Vec<PathBuf>,
+    /// For those of `exposed` and `foreign` that are reached through a link in
+    /// the mail folder: that link, and where it leads.
+    pub links: BTreeMap<PathBuf, (PathBuf, PathBuf)>,
+    /// The owners and permissions of all of them, and of the way to them.
     pub found: Found,
 }
 
@@ -799,10 +805,13 @@ fn certificate(config: &Config, now: i64) -> Certificate {
     };
     Certificate {
         chain,
-        key_mismatched: crate::tls::is_mismatched(&path, &key_path),
+        key_defect: crate::tls::key_defect(&path, &key_path),
         key_files: {
             let mut found = Found::default();
             found.add(&key_path);
+            // One file may be both.
+            found.add(&path);
+            found.know_names(&[&key_path, &path]);
             found
         },
         file,
@@ -1170,7 +1179,7 @@ fn is_domain_directory(name: &str) -> bool {
     name.contains('.') && !name.starts_with('.') && !name.starts_with('_')
 }
 
-fn files(mail_root: &Path, db: &Path, user: Option<&ServiceUser>) -> Result<Files> {
+pub(super) fn files(mail_root: &Path, db: &Path, user: Option<&ServiceUser>) -> Result<Files> {
     let read = |path: &Path| {
         std::fs::read_dir(path).with_context(|| format!("reading {}", path.display()))
     };
@@ -1180,29 +1189,40 @@ fn files(mail_root: &Path, db: &Path, user: Option<&ServiceUser>) -> Result<File
         None => std::fs::metadata(db).ok().map(|meta| meta.uid()),
     };
     let mut found = Files::default();
-    let mut look = |path: PathBuf, private: bool| {
-        // The link's own owner does not matter.
-        let Ok(meta) = std::fs::metadata(&path) else {
-            return;
+    // Whether it can be gone into: what is behind a link to something that is
+    // not the services' is not rMail's.
+    let mut look = |path: &Path, private: bool, link: Option<&(PathBuf, PathBuf)>| {
+        // The services go by what a link leads to, whoever made it.
+        let Ok(meta) = std::fs::metadata(path) else {
+            return false;
         };
-        if private && others_can_read(&path) {
-            found.exposed.push(path.clone());
+        let foreign = owner.is_some_and(|owner| meta.uid() != owner);
+        let elsewhere = foreign && link.is_some();
+        let exposed = private && !elsewhere && others_can_read(path);
+        if let Some(link) = link.filter(|_| exposed || foreign) {
+            found.links.insert(path.to_path_buf(), link.clone());
         }
-        if owner.is_some_and(|owner| meta.uid() != owner) {
-            found.foreign.push(path);
+        if exposed {
+            found.exposed.push(path.to_path_buf());
         }
+        if foreign {
+            found.foreign.push(path.to_path_buf());
+        }
+        meta.is_dir() && !elsewhere
+    };
+    let link = |path: &Path| {
+        std::fs::symlink_metadata(path)
+            .is_ok_and(|meta| meta.is_symlink())
+            .then(|| {
+                let target = path.canonicalize().unwrap_or_default();
+                (path.to_path_buf(), target)
+            })
     };
     for suffix in ["", "-wal", "-shm"] {
         let mut name = db.as_os_str().to_owned();
         name.push(suffix);
-        look(PathBuf::from(name), true);
-    }
-    // New domains are made in there. It may be root's and open to a group.
-    let writable = |meta: &std::fs::Metadata| {
-        user.is_some_and(|user| Entry::of(mail_root, meta).lets(user.uid, &user.groups, 0o7))
-    };
-    if std::fs::metadata(mail_root).is_ok_and(|meta| !writable(&meta)) {
-        look(mail_root.to_path_buf(), false);
+        let path = PathBuf::from(name);
+        look(&path, true, link(&path).as_ref());
     }
     let mut seen = 0;
     'domains: for entry in read(mail_root)?.flatten().take(MAX_ENTRIES) {
@@ -1211,10 +1231,11 @@ fn files(mail_root: &Path, db: &Path, user: Option<&ServiceUser>) -> Result<File
         if is_foreign_by_nature(&name) {
             continue;
         }
-        let domain = name.to_str().is_some_and(is_domain_directory) && path.is_dir();
-        look(path.clone(), false);
+        let through = link(&path);
+        let go_in = look(&path, false, through.as_ref());
+        let domain = name.to_str().is_some_and(is_domain_directory);
         let inside = domain || matches!(name.to_str(), Some("run" | "outbound" | "_tracking"));
-        if !inside || !path.is_dir() {
+        if !inside || !go_in {
             continue;
         }
         for entry in std::fs::read_dir(&path).into_iter().flatten().flatten() {
@@ -1223,20 +1244,55 @@ fn files(mail_root: &Path, db: &Path, user: Option<&ServiceUser>) -> Result<File
                 break 'domains;
             }
             if !is_foreign_by_nature(&entry.file_name()) {
-                look(entry.path(), domain && entry.path().is_dir());
+                let path = entry.path();
+                let through = link(&path).or_else(|| through.clone());
+                look(&path, domain && path.is_dir(), through.as_ref());
             }
         }
     }
+    // New domains are made in the one, and SQLite makes files beside the
+    // database. The folders may be root's and open to a group.
+    for folder in [Some(mail_root), db.parent()].into_iter().flatten() {
+        let Ok(meta) = std::fs::metadata(folder) else {
+            continue;
+        };
+        match user {
+            Some(user) if user.uid == 0 => {}
+            Some(user) => {
+                if !Entry::of(folder, &meta).lets(user.uid, &user.groups, 0o7) {
+                    found.closed.push(folder.to_path_buf());
+                }
+            }
+            None => {
+                if owner.is_some_and(|owner| meta.uid() != owner) {
+                    found.foreign.push(folder.to_path_buf());
+                }
+            }
+        }
+        found.found.add(folder);
+    }
     // Where the database is in the mail folder, it was seen twice.
-    for paths in [&mut found.exposed, &mut found.foreign] {
+    for paths in [&mut found.exposed, &mut found.foreign, &mut found.closed] {
         let mut seen = BTreeSet::new();
         paths.retain(|path| seen.insert(path.clone()));
         for path in paths {
             found.found.add(path);
         }
     }
-    if let Some(directory) = db.parent() {
-        found.found.add(directory);
+    // A folder can be given with all that is in it when all of that is root's.
+    // The mail folder may hold more than that, and what is in it is then
+    // looked at one by one.
+    if found.closed.iter().any(|path| path == mail_root) {
+        found
+            .found
+            .look_through(mail_root, &mut Patience::default());
+        found.found.unsure.clear();
+    }
+    let mut patience = Patience::default();
+    for path in &found.foreign {
+        if found.found.settled(path).is_ok() {
+            found.found.look_through(path, &mut patience);
+        }
     }
     Ok(found)
 }
