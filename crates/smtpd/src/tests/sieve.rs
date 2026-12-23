@@ -426,6 +426,79 @@ async fn sieve_duplicate_counts_only_delivered_messages() {
     assert_eq!(accepted(&responses), 0, "{responses:?}");
 }
 
+/// A full mailbox is told to the client whatever else the script does, and
+/// what it does happens once, when the message is stored.
+#[tokio::test]
+async fn sieve_reports_an_own_copy_that_failed() {
+    let mail = message(
+        "a@remote.test",
+        &[ACCOUNT],
+        &format!("To: {ACCOUNT}\r\nSubject: x\r\n\r\nb"),
+    );
+    for (script, sent) in [
+        ("require \"fileinto\"; fileinto \"X\"; discard;", vec![]),
+        (
+            "require \"copy\"; redirect :copy \"x@forward.test\";",
+            vec!["x@forward.test"],
+        ),
+        ("redirect \"x@forward.test\"; keep;", vec!["x@forward.test"]),
+        (
+            "require \"vacation\"; vacation \"away\";",
+            vec!["a@remote.test"],
+        ),
+    ] {
+        let server = Server::new().script(ACCOUNT, script);
+        rmail_common::db::set_mailbox_quota(&server.db, ACCOUNT, Some(50)).unwrap();
+        let (responses, server) = server.session(&mail.repeat(2)).await;
+        assert_eq!(accepted(&responses), 0, "{script}: {responses:?}");
+        assert!(
+            responses.iter().any(|reply| reply.starts_with("452")),
+            "{script}: {responses:?}"
+        );
+        assert!(queued_eml(&server.td).is_empty(), "{script}");
+
+        rmail_common::db::set_mailbox_quota(&server.db, ACCOUNT, None).unwrap();
+        let (responses, server) = server.session(&mail).await;
+        assert_eq!(accepted(&responses), 1, "{script}: {responses:?}");
+        let stored = server.stored(ACCOUNT, "INBOX") + server.stored(ACCOUNT, "X");
+        assert_eq!(stored, 1, "{script}");
+        assert_eq!(queued_eml(&server.td).len(), sent.len(), "{script}");
+        for address in sent {
+            assert_eq!(queued_for(&server.td, address).len(), 1, "{script}");
+        }
+    }
+}
+
+/// When another recipient took the message nobody sends it again, so the
+/// redirect goes out and the sender hears about the copy that failed.
+#[tokio::test]
+async fn sieve_redirects_what_others_accepted() {
+    let other = "other@example.test";
+    for rcpts in [[ACCOUNT, other], [other, ACCOUNT]] {
+        for service in [SmtpService::Mta, SmtpService::Lmtp] {
+            let mut server = Server::new().mailbox(other).script(
+                ACCOUNT,
+                "require \"copy\"; redirect :copy \"x@forward.test\";",
+            );
+            server.service = service;
+            rmail_common::db::set_mailbox_quota(&server.db, ACCOUNT, Some(50)).unwrap();
+            let mail = message("a@remote.test", &rcpts, "Subject: x\r\n\r\nb");
+            let (responses, server) = server.session(&mail).await;
+            assert_eq!(server.stored(other, "INBOX"), 1);
+            assert_eq!(server.stored(ACCOUNT, "INBOX"), 0);
+            // LMTP has a reply for each, and the message comes again.
+            let due = usize::from(service != SmtpService::Lmtp);
+            assert_eq!(queued_for(&server.td, "x@forward.test").len(), due);
+            assert_eq!(queued_for(&server.td, "a@remote.test").len(), due);
+            assert_eq!(
+                responses.iter().any(|reply| reply.starts_with("452")),
+                due == 0,
+                "{responses:?}"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn sieve_files_by_special_use() {
     let server = Server::new().script(

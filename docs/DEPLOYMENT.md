@@ -1769,9 +1769,17 @@ enabling.
     the inbox.
   - A script answers a message once (`vacation`). Like failure reports, automatic replies are not
     sent to a sender whose domain disowns the message; this also goes for the vacation setting.
-  - Limits: 1 MiB of script, 32 levels of nesting, 64 actions with 4 redirects among them, and a
-    fixed amount of reading and comparing for each message, a few seconds at most. A message whose
-    header is over 1 MiB or 10,000 fields is not filtered. Regular expressions are not supported.
+  - Limits: 1 MiB of script, 32 levels of nesting, 64 different actions with 4 redirects among
+    them, and a fixed amount of work for each message, stopped after 4 seconds in any case. A
+    message whose header is over 1 MiB or 10,000 fields is not filtered. Regular expressions are
+    not supported.
+  - Two messages for the same account are filtered at a time, and 16 in all. One that waits
+    longer than 10 seconds, or needs more than 2 minutes for all its recipients, is delivered to
+    the inbox without its filter (`sieve_script_failed` in the log).
+  - When none of the account's own copies can be stored (a full mailbox, say), the script does
+    nothing else and the client hears of the failure: no redirect, reply or `discard`. A rule that
+    forwards and keeps a copy therefore forwards once there is room for the copy. If another
+    recipient took the message, it is forwarded at once and the sender gets a failure report.
   - A script that fails while it runs is logged as `sieve_script_failed`, one that cannot be read
     as `sieve_script_invalid`, and the message goes to the inbox.
 - Uploads are limited to the largest message (`security.max_message_bytes`, at least 16 MiB) and are removed after a day unless used.

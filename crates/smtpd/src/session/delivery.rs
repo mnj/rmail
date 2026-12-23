@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use bytes::Bytes;
@@ -31,6 +31,11 @@ pub(super) struct DeliveryReport {
     status: HashMap<String, &'static str>,
     /// Recipients whose Sieve script refused the message.
     pub refusals: Vec<Refusal>,
+    /// Redirects left out because the account's own copy could not be
+    /// stored: the account and the addresses.
+    postponed: Vec<(String, Vec<String>)>,
+    /// Time spent on Sieve scripts, waiting for a turn included.
+    filtering: Duration,
 }
 
 impl DeliveryReport {
@@ -41,6 +46,8 @@ impl DeliveryReport {
                 .map(|target| (target.clone(), TEMPORARY_FAILURE))
                 .collect(),
             refusals: Vec::new(),
+            postponed: Vec::new(),
+            filtering: Duration::ZERO,
         }
     }
 
@@ -198,6 +205,15 @@ impl Session {
             };
             if self.queue_remote(&mail_root, rcpt, body, forwarded).await {
                 report.delivered(rcpt);
+            }
+        }
+        // The client is about to hear that the message was accepted, so it
+        // does not come again and these are due. The sender is told about
+        // the copy that failed.
+        if self.service != SmtpService::Lmtp && report.any_accepted() {
+            for (rcpt, addresses) in std::mem::take(&mut report.postponed) {
+                self.sieve_redirect(&mail_root, &rcpt, &addresses, data)
+                    .await;
             }
         }
         self.settle_refusals(&mail_root, data, &stored, &mut report)
@@ -607,9 +623,7 @@ impl Session {
             mime,
             handle: Some("jmap-vacation-response".to_string()),
         };
-        let message =
-            rmail_sieve::Message::new(data, self.tx.mail_from.as_deref().unwrap_or(""), rcpt);
-        self.sieve_vacation(mail_root, rcpt, &vacation, &message, auth)
+        self.sieve_vacation(mail_root, rcpt, vacation, data, auth)
             .await;
     }
 
@@ -669,7 +683,7 @@ impl Session {
         report: &mut DeliveryReport,
     ) -> Option<SieveOutcome> {
         let dmarc = &auth.dmarc;
-        use rmail_sieve::{Action, Message};
+        use rmail_sieve::Action;
 
         let db_path = self.db_path.clone()?;
         let account = rcpt.to_string();
@@ -697,7 +711,11 @@ impl Session {
                 .map(|group| group.given.clone())
                 .collect(),
         };
-        let (actions, tracked) = match filter.run(filed.clone()).await {
+        let started = Instant::now();
+        let patience = filter::MAX_FILTERING.saturating_sub(report.filtering);
+        let outcome = filter.run(filed.clone(), patience).await;
+        report.filtering += started.elapsed();
+        let (actions, tracked) = match outcome {
             Ok(outcome) => (outcome.actions, outcome.tracked),
             Err(error) => {
                 let event = match error {
@@ -708,177 +726,109 @@ impl Session {
                 return None;
             }
         };
-        let message = Message::new(filed, mail_from, rcpt);
-
-        let mut stored = false;
-        // Stored in one of the account's own mailboxes (not discarded or
-        // only forwarded).
-        let mut kept = false;
-        // A redirect did not happen, so the message is kept instead unless
-        // another action already stored it (RFC 5228 section 2.10.6).
-        let mut undone = false;
+        let (mut folders, mut redirects) = (Vec::new(), Vec::new());
+        let (mut refusal, mut reply, mut discarded) = (None, None, false);
         // Redirecting to oneself is a keep, unless the script already keeps.
-        let keeps = actions
-            .iter()
-            .any(|action| matches!(action, Action::Keep { .. }));
+        let mut keeps = actions.iter().any(|action| match action {
+            Action::Keep { .. } => true,
+            Action::FileInto { folder, .. } => folder.eq_ignore_ascii_case("INBOX"),
+            _ => false,
+        });
         for action in actions {
-            let started = Instant::now();
             match action {
-                Action::Redirect { address } if is_own_address(&address, rcpt) => {
-                    if keeps {
-                        continue;
-                    }
-                    let result = self
-                        .sieve_store(
-                            mail_root,
-                            domain,
-                            local,
-                            quota_bytes,
-                            "INBOX",
-                            filed,
-                            Vec::new(),
-                        )
-                        .await;
-                    let local = self
-                        .finish_local(
-                            mail_root,
-                            rcpt,
-                            "INBOX",
-                            result,
-                            filed.len(),
-                            started,
-                            dmarc,
-                            report,
-                        )
-                        .await;
-                    stored |= local;
-                    kept |= local;
-                }
-                Action::Keep { flags } => {
-                    let result = self
-                        .sieve_store(mail_root, domain, local, quota_bytes, "INBOX", filed, flags)
-                        .await;
-                    let local = self
-                        .finish_local(
-                            mail_root,
-                            rcpt,
-                            "INBOX",
-                            result,
-                            filed.len(),
-                            started,
-                            dmarc,
-                            report,
-                        )
-                        .await;
-                    stored |= local;
-                    kept |= local;
-                }
+                Action::Keep { flags } => folders.push(("INBOX".to_string(), flags, None)),
                 Action::FileInto {
                     folder,
                     flags,
                     special_use,
-                } => {
-                    let mut target = folder.clone();
-                    let mut result = self
-                        .sieve_file_into(
-                            mail_root,
-                            domain,
-                            local,
-                            quota_bytes,
-                            &folder,
-                            special_use.as_deref(),
-                            filed,
-                            flags.clone(),
-                        )
-                        .await;
-                    // A folder that cannot be used falls back to the inbox
-                    // (RFC 5228 section 4.1); a full mailbox does not.
-                    if let Err(error) = &result
-                        && error
-                            .downcast_ref::<imap_state::StorageQuotaExceeded>()
-                            .is_none()
-                    {
-                        session_log!(self, "warn", "sieve_fileinto_failed", { "rcpt": rcpt, "folder": folder, "error": format!("{error:#}") });
-                        target = "INBOX".to_string();
-                        result = self
-                            .sieve_store(
-                                mail_root,
-                                domain,
-                                local,
-                                quota_bytes,
-                                "INBOX",
-                                filed,
-                                flags,
-                            )
-                            .await;
-                    }
-                    let local = self
-                        .finish_local(
-                            mail_root,
-                            rcpt,
-                            &target,
-                            result,
-                            filed.len(),
-                            started,
-                            dmarc,
-                            report,
-                        )
-                        .await;
-                    stored |= local;
-                    kept |= local;
-                }
-                Action::Discard => {
-                    report.delivered(rcpt);
-                    session_log!(self, "info", "sieve_discarded", { "message_id": self.message_id, "rcpt": rcpt });
-                    stored = true;
-                }
-                Action::Redirect { address } => {
-                    if trace_headers::forwarded_before(data, rcpt, crate::srs_key()) {
-                        session_log!(self, "warn", "forwarding_loop", { "message_id": self.message_id, "rcpt": rcpt, "to": address });
-                        undone = true;
-                        continue;
-                    }
-                    // Redirected mail is forwarded mail: ARC-seal it like an alias.
-                    let body = match self.arc_seal(data).await {
-                        Ok(sealed) => [
-                            trace_headers::forwarded_marker(data, rcpt, crate::srs_key())
-                                .as_bytes(),
-                            sealed.as_slice(),
-                        ]
-                        .concat(),
-                        Err(error) => {
-                            session_log!(self, "error", "arc_seal_failed", { "message_id": self.message_id, "rcpt": rcpt, "error": format!("{error:#}") });
-                            undone = true;
-                            continue;
-                        }
-                    };
-                    session_log!(self, "info", "sieve_redirect", { "message_id": self.message_id, "rcpt": rcpt, "to": address });
-                    if self.queue_remote(mail_root, &address, body, true).await {
-                        report.delivered(rcpt);
-                        stored = true;
-                    } else {
-                        undone = true;
+                } => folders.push((folder, flags, special_use)),
+                Action::Redirect { address } if is_own_address(&address, rcpt) => {
+                    if !keeps {
+                        folders.push(("INBOX".to_string(), Vec::new(), None));
+                        keeps = true;
                     }
                 }
-                Action::Reject { reason, extended } => {
-                    session_log!(self, "info", "sieve_rejected", { "message_id": self.message_id, "rcpt": rcpt });
-                    report.failed(rcpt, REFUSED);
-                    // One report for an account the client named twice.
-                    if !report.refusals.iter().any(|refusal| refusal.rcpt == rcpt) {
-                        report.refusals.push(Refusal {
-                            rcpt: rcpt.to_string(),
-                            reason,
-                            extended,
-                        });
-                    }
-                }
-                Action::Vacation(vacation) => {
-                    self.sieve_vacation(mail_root, rcpt, &vacation, &message, auth)
-                        .await;
-                }
+                Action::Redirect { address } => redirects.push(address),
+                Action::Discard => discarded = true,
+                Action::Reject { reason, extended } => refusal = Some((reason, extended)),
+                Action::Vacation(vacation) => reply = Some(vacation),
             }
         }
-        if undone && !kept {
+
+        // The account's own copies come first. When there should be one and
+        // none could be stored, nothing else is done: the client hears of
+        // the failure and sends the message again, which would repeat a
+        // redirect or a reply, and `discard` does not make up for it.
+        let own_copies = !folders.is_empty();
+        let mut kept = false;
+        for (folder, flags, special_use) in folders {
+            let started = Instant::now();
+            let mut target = folder.clone();
+            let mut result = if folder == "INBOX" {
+                self.sieve_store(
+                    mail_root,
+                    domain,
+                    local,
+                    quota_bytes,
+                    "INBOX",
+                    filed,
+                    flags.clone(),
+                )
+                .await
+            } else {
+                self.sieve_file_into(
+                    mail_root,
+                    domain,
+                    local,
+                    quota_bytes,
+                    &folder,
+                    special_use.as_deref(),
+                    filed,
+                    flags.clone(),
+                )
+                .await
+            };
+            // A folder that cannot be used falls back to the inbox (RFC 5228
+            // section 4.1); a full mailbox does not.
+            if let Err(error) = &result
+                && folder != "INBOX"
+                && error
+                    .downcast_ref::<imap_state::StorageQuotaExceeded>()
+                    .is_none()
+            {
+                session_log!(self, "warn", "sieve_fileinto_failed", { "rcpt": rcpt, "folder": folder, "error": format!("{error:#}") });
+                target = "INBOX".to_string();
+                result = self
+                    .sieve_store(mail_root, domain, local, quota_bytes, "INBOX", filed, flags)
+                    .await;
+            }
+            kept |= self
+                .finish_local(
+                    mail_root,
+                    rcpt,
+                    &target,
+                    result,
+                    filed.len(),
+                    started,
+                    dmarc,
+                    report,
+                )
+                .await;
+        }
+        if own_copies && !kept {
+            if !redirects.is_empty() {
+                report.postponed.push((rcpt.to_string(), redirects));
+            }
+            return Some(SieveOutcome {
+                stored: false,
+                kept: false,
+            });
+        }
+
+        let sent = self.sieve_redirect(mail_root, rcpt, &redirects, data).await;
+        // A redirect that did not happen keeps the message instead, unless
+        // the account has it already (RFC 5228 section 2.10.6).
+        if sent < redirects.len() && !kept {
             let started = Instant::now();
             let result = self
                 .sieve_store(
@@ -903,7 +853,35 @@ impl Session {
                     report,
                 )
                 .await;
-            stored |= kept;
+            if !kept {
+                return Some(SieveOutcome {
+                    stored: false,
+                    kept: false,
+                });
+            }
+        }
+        if discarded {
+            session_log!(self, "info", "sieve_discarded", { "message_id": self.message_id, "rcpt": rcpt });
+        }
+        let stored = kept || discarded || sent > 0;
+        if stored {
+            report.delivered(rcpt);
+        }
+        if let Some((reason, extended)) = refusal {
+            session_log!(self, "info", "sieve_rejected", { "message_id": self.message_id, "rcpt": rcpt });
+            report.failed(rcpt, REFUSED);
+            // One report for an account the client named twice.
+            if !report.refusals.iter().any(|refusal| refusal.rcpt == rcpt) {
+                report.refusals.push(Refusal {
+                    rcpt: rcpt.to_string(),
+                    reason,
+                    extended,
+                });
+            }
+        }
+        if let Some(vacation) = reply {
+            self.sieve_vacation(mail_root, rcpt, vacation, filed, auth)
+                .await;
         }
         // Not when nothing worked or the message was refused: it may come
         // again, and is no duplicate then.
@@ -914,6 +892,45 @@ impl Session {
             session_log!(self, "error", "sieve_duplicate_failed", { "rcpt": rcpt, "error": format!("{error:#}") });
         }
         Some(SieveOutcome { stored, kept })
+    }
+
+    /// Send the message on to each of `addresses`. Returns how many it went
+    /// to.
+    async fn sieve_redirect(
+        &self,
+        mail_root: &Path,
+        rcpt: &str,
+        addresses: &[String],
+        data: &Bytes,
+    ) -> usize {
+        if addresses.is_empty() {
+            return 0;
+        }
+        if trace_headers::forwarded_before(data, rcpt, crate::srs_key()) {
+            session_log!(self, "warn", "forwarding_loop", { "message_id": self.message_id, "rcpt": rcpt, "to": addresses });
+            return 0;
+        }
+        // Redirected mail is forwarded mail: ARC-seal it like an alias.
+        let sealed = match self.arc_seal(data).await {
+            Ok(sealed) => sealed,
+            Err(error) => {
+                session_log!(self, "error", "arc_seal_failed", { "message_id": self.message_id, "rcpt": rcpt, "error": format!("{error:#}") });
+                return 0;
+            }
+        };
+        let marker = trace_headers::forwarded_marker(data, rcpt, crate::srs_key());
+        let body = [marker.as_bytes(), sealed.as_slice()].concat();
+        let mut sent = 0;
+        for address in addresses {
+            session_log!(self, "info", "sieve_redirect", { "message_id": self.message_id, "rcpt": rcpt, "to": address });
+            if self
+                .queue_remote(mail_root, address, body.clone(), true)
+                .await
+            {
+                sent += 1;
+            }
+        }
+        sent
     }
 
     /// Store the message in `folder`, off the async workers: this syncs the
@@ -975,8 +992,8 @@ impl Session {
         &self,
         mail_root: &Path,
         rcpt: &str,
-        vacation: &rmail_sieve::Vacation,
-        message: &rmail_sieve::Message<'_>,
+        vacation: rmail_sieve::Vacation,
+        data: &Bytes,
         auth: &AuthenticationResults,
     ) {
         // The reply goes to the envelope sender, like a failure report.
@@ -986,52 +1003,46 @@ impl Session {
         let Some(db_path) = self.db_path.clone() else {
             return;
         };
-        let Some(target) = vacation.reply_target(message) else {
-            return;
-        };
-        if is_own_address(&target, rcpt) {
-            return;
-        }
-        let claim = {
-            let (account, target, key, days) = (
-                rcpt.to_string(),
-                target.clone(),
-                vacation.dedupe_key(),
-                vacation.days,
-            );
-            tokio::task::spawn_blocking(move || {
-                rmail_common::db::vacation_claim_reply(&db_path, &account, &target, &key, days)
-            })
-            .await
-        };
-        if !matches!(claim, Ok(Ok(true))) {
-            return;
-        }
-        let reply = vacation.build_reply(
-            message,
-            rcpt,
-            &target,
-            &chrono::Utc::now().to_rfc2822(),
-            &format!(
+        let mail_from = self.tx.mail_from.clone().unwrap_or_default();
+        let (root, account, data) = (mail_root.to_path_buf(), rcpt.to_string(), data.clone());
+        // Off the async workers: the message is read once more, and both
+        // its header and the script's addresses can be long.
+        let sent = tokio::task::spawn_blocking(move || -> Result<Option<String>> {
+            let message = rmail_sieve::Message::new(&data, &mail_from, &account);
+            let Some(target) = vacation
+                .reply_target(&message)
+                .filter(|target| !is_own_address(target, &account))
+            else {
+                return Ok(None);
+            };
+            let key = vacation.dedupe_key();
+            if !db::vacation_claim_reply(&db_path, &account, &target, &key, vacation.days)? {
+                return Ok(None);
+            }
+            let now = chrono::Utc::now();
+            let id = format!(
                 "<{:x}.{:x}@{}>",
-                chrono::Utc::now().timestamp_micros(),
+                now.timestamp_micros(),
                 rand::random::<u32>(),
                 crate::server_hostname()
-            ),
-        );
-        let mail_root = mail_root.to_path_buf();
-        let recipient = target.clone();
-        // Auto-replies use the null reverse-path so they can never bounce back.
-        let queued = tokio::task::spawn_blocking(move || {
-            rmail_common::outbound::queue_outbound(&mail_root, &recipient, &reply, None)
+            );
+            let reply = vacation.build_reply(&message, &account, &target, &now.to_rfc2822(), &id);
+            // Auto-replies use the null reverse-path so they can never
+            // bounce back.
+            rmail_common::outbound::queue_outbound(&root, &target, &reply, None)?;
+            Ok(Some(target))
         })
         .await;
-        match queued {
-            Ok(Ok(_)) => {
+        match sent {
+            Ok(Ok(None)) => {}
+            Ok(Ok(Some(target))) => {
                 session_log!(self, "info", "sieve_vacation_sent", { "rcpt": rcpt, "to": target });
             }
-            _ => {
-                session_log!(self, "error", "sieve_vacation_failed", { "rcpt": rcpt, "to": target });
+            Ok(Err(error)) => {
+                session_log!(self, "error", "sieve_vacation_failed", { "rcpt": rcpt, "error": format!("{error:#}") });
+            }
+            Err(error) => {
+                session_log!(self, "error", "sieve_vacation_failed", { "rcpt": rcpt, "error": error.to_string() });
             }
         }
     }
