@@ -13,6 +13,17 @@ test('a quote that is still open quotes nothing', () => {
   expect(addressParts('"Doe, Jo" <jo@x.test>, "B, c\\')).toEqual(['"Doe, Jo" <jo@x.test>', ' "B', ' c\\']);
 });
 
+test('stray quotes never make one recipient out of two', () => {
+  const [a, b] = ['<a@x.test>', '<b@x.test>'];
+  for (const [first, second] of [
+    [`5" pipe ${a}`, `6" pipe ${b}`], [`Al" ${a}`, `Bo" ${b}`], [`"Al ${a}`, `"Bo" ${b}`],
+    ['a@x.test"', `"Bo" ${b}`], [`"Al ${a}`, `"Doe, Bo" ${b}`], [`"Al" "A ${a}`, `B" ${b}`],
+    [`"Al" A ${a}`, `"B" B ${b}`],
+  ]) {
+    expect(addressList(`${first}, ${second}`)).toEqual([first, second]);
+  }
+});
+
 test('the name and the address are told apart', () => {
   for (const [value, name, address] of [
     ['Jonas Berg <jonas@x.test>', 'Jonas Berg', 'jonas@x.test'],
@@ -41,7 +52,7 @@ test('what is written for a contact is read back as one address', () => {
 
 test('long and hostile fields are split in proportion to their length', () => {
   const started = performance.now();
-  for (const piece of ['"', '\\"', ' ', '",', '<']) {
+  for (const piece of ['"', '\\"', ' ', '",', '<', ',"a', '"a" ', ' ,"\\"', ',""  ']) {
     const field = piece.repeat(200_000);
     addressList(field);
     splitAddress(field);

@@ -83,22 +83,28 @@ export const formatAddress = (name: string, email: string) =>
 
 /**
  * The parts of a recipient field between its separators, as they are written.
- * One in a quoted name (`"Doe, Jo" <jo@x>`) separates nothing, but a quote that
- * is never closed, as while typing, quotes nothing.
+ * One in a quoted name (`"Doe, Jo" <jo@x>`) separates nothing. Only quotes
+ * around a whole name count: with a stray one, as in `5" pipe`, two recipients
+ * must not become one, of which only the last would get the message.
  */
 export function addressParts(value: string): string[] {
   const parts: string[] = [];
+  const afterName = /\s*(?:[<,;]|$)/y;
   let start = 0;
-  let closed = true;
+  let blank = true;
   for (let at = 0; at < value.length; at++) {
-    if (value[at] === '"' && closed) {
-      let end = at + 1;
-      while (end < value.length && value[end] !== '"') end += value[end] === '\\' ? 2 : 1;
-      closed = end < value.length;
-      if (closed) at = end;
-    } else if (',;\n'.includes(value[at])) {
+    if (',;\n'.includes(value[at])) {
       parts.push(value.slice(start, at));
       start = at + 1;
+      blank = true;
+    } else if (blank && value[at] === '"') {
+      let end = at + 1;
+      while (end < value.length && value[end] !== '"') end += value[end] === '\\' ? 2 : 1;
+      afterName.lastIndex = end + 1;
+      if (end < value.length && afterName.test(value)) at = end;
+      blank = false;
+    } else if (value[at].trim()) {
+      blank = false;
     }
   }
   return [...parts, value.slice(start)];
