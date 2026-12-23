@@ -602,22 +602,28 @@ pub enum Refused {
 
 /// Change settings from `step`, if they still are at the `revision` that the
 /// administrator has seen, and note the way back. `dismissed` is the advice
-/// that is set aside with it.
+/// that is set aside with it. Not made either when a service could then not
+/// have its addresses, on the server as it is in `local`.
 pub fn change(
-    db: &Path,
+    local: &Local,
     step: Step,
     changes: &BTreeMap<String, Value>,
     dismissed: &[String],
     revision: u64,
 ) -> Result<std::result::Result<(), Refused>> {
-    let mut conn = open(db)?;
+    let mut conn = open(Path::new(&local.config.global.db_path))?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if crate::settings::revision(&tx)? != revision {
         return Ok(Err(Refused::Outdated));
     }
+    let was = local.config_with(&crate::settings::load_all(&tx)?)?;
     let before = values(&tx, changes.keys())?;
     if let Err(error) = crate::settings::update_in(&tx, changes) {
         return Ok(Err(Refused::Invalid(format!("{error:#}"))));
+    }
+    let is = local.config_with(&crate::settings::load_all(&tx)?)?;
+    if let Some(why) = super::presets::conflict(&was.global, &is.global, &local.others_listening) {
+        return Ok(Err(Refused::Unusable(why)));
     }
     let undo = Undo {
         after: values(&tx, changes.keys())?,

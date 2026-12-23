@@ -2511,10 +2511,13 @@ mod tests {
         // As a preset does it, which leaves out ports that something on this
         // machine has.
         let revision = guide(&state).await["revision"].as_u64().unwrap();
+        let config = state.config_path.as_ref().unwrap();
+        let mut local = rmail_common::checkup::Local::gather(config).unwrap();
+        local.others_listening = Vec::new();
         let key = "global.listeners.webmail".to_string();
         let changes = [(key, serde_json::json!(["0.0.0.0:443"]))].into();
         rmail_common::checkup::guide::change(
-            std::path::Path::new(&db),
+            &local,
             rmail_common::checkup::guide::Step::Services,
             &changes,
             &[],
@@ -2522,14 +2525,19 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        set(
-            "global.listeners.admin",
-            serde_json::json!(["127.0.0.1:8081"]),
-        );
-        let undo = serde_json::json!({ "step": "services" });
-        let refused = ask_guide(&state, "undo", undo).await;
-        assert!(refused.starts_with("HTTP/1.1 409"), "{refused}");
-        assert!(refused.contains("this console is on it"), "{refused}");
+        for (admin, ipv6_only, said) in [
+            ("127.0.0.1:8081", true, "this console is on it"),
+            ("[::]:8081", false, "this console is on [::]:8081"),
+        ] {
+            set("global.listeners.admin", serde_json::json!([admin]));
+            set("global.tcp_listener.ipv6_only", ipv6_only.into());
+            let before = guide(&state).await["revision"].clone();
+            let undo = serde_json::json!({ "step": "services" });
+            let refused = ask_guide(&state, "undo", undo).await;
+            assert!(refused.starts_with("HTTP/1.1 409"), "{refused}");
+            assert!(refused.contains(said), "{refused}");
+            assert_eq!(guide(&state).await["revision"], before);
+        }
     }
 
     /// The advice that comes with a choice goes away with it, and is back when

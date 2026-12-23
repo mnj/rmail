@@ -303,15 +303,15 @@ fn refused(refused: Refused) -> Box<Response> {
 /// Make the changes, if nobody changed the settings after `revision`.
 async fn change(
     state: &Shared,
+    local: Arc<Local>,
     peer: Peer,
     step: Step,
     changes: BTreeMap<String, Value>,
     dismissed: Vec<String>,
     revision: u64,
 ) -> Result<(), Box<Response>> {
-    let db = PathBuf::from(require_db(state)?);
     let keys = changes.keys().cloned().collect::<Vec<_>>();
-    blocking(move || guide::change(&db, step, &changes, &dismissed, revision))
+    blocking(move || guide::change(&local, step, &changes, &dismissed, revision))
         .await
         .map_err(failed)?
         .map_err(refused)?;
@@ -343,7 +343,16 @@ async fn settings(
         let local = super::checkup::local(&state).await?;
         scanners_answer(&local, &input.changes).await?;
         let (step, revision) = (input.step, input.revision);
-        change(&state, peer, step, input.changes, Vec::new(), revision).await?;
+        change(
+            &state,
+            local,
+            peer,
+            step,
+            input.changes,
+            Vec::new(),
+            revision,
+        )
+        .await?;
         view(&state).await
     };
     answer(work.await)
@@ -393,6 +402,7 @@ async fn preset(
             let set_aside = plan.dismisses.clone();
             change(
                 &state,
+                local,
                 peer,
                 Step::Services,
                 plan.changes,

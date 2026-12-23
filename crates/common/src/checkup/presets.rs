@@ -7,7 +7,7 @@
 //! service would not start with it.
 
 use std::collections::BTreeMap;
-use std::net::{Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -105,19 +105,19 @@ fn service(kind: &str) -> &'static str {
     }
 }
 
-fn is_set(local: &Local, kind: &str) -> bool {
-    let listeners = &local.config.global.listeners;
+/// Where `kind` is set to listen, unless it is not set at all.
+fn setting<'a>(global: &'a mut Global, kind: &str) -> &'a mut Option<Vec<String>> {
+    let listeners = &mut global.listeners;
     match kind {
-        "smtp" => &listeners.smtp,
-        "http" => &listeners.http,
-        "webmail" => &listeners.webmail,
-        "smtps" => &listeners.smtps,
-        "submission" => &listeners.submission,
-        "imaps" => &listeners.imaps,
-        "imap" => &listeners.imap,
-        _ => &listeners.pop3s,
+        "smtp" => &mut listeners.smtp,
+        "http" => &mut listeners.http,
+        "webmail" => &mut listeners.webmail,
+        "smtps" => &mut listeners.smtps,
+        "submission" => &mut listeners.submission,
+        "imaps" => &mut listeners.imaps,
+        "imap" => &mut listeners.imap,
+        _ => &mut listeners.pop3s,
     }
-    .is_some()
 }
 
 /// Why `kind` cannot have `port`, if it cannot.
@@ -174,38 +174,63 @@ fn taken(local: &Local, kind: &str, port: u16) -> Option<String> {
 /// Whichever of two services comes first gets an address, and if it is not the
 /// console, nobody can sign in to put it right.
 pub(super) fn conflict(before: &Global, after: &Global, others: &[SocketAddr]) -> Option<String> {
+    let one_for_both = !after.tcp_listener.ipv6_only;
+    // Then `[::]` takes more than it did, without being new itself.
+    let widened = one_for_both && before.tcp_listener.ipv6_only;
     let (was, is) = (listeners(before), listeners(after));
-    let new = is.iter().filter(|new| {
-        !was.iter()
-            .any(|old| (old.kind, old.address) == (new.kind, new.address))
+    let new = is.iter().enumerate().filter(|(_, new)| {
+        (widened && new.address.ip() == Ipv6Addr::UNSPECIFIED)
+            || !was
+                .iter()
+                .any(|old| (old.kind, old.address) == (new.kind, new.address))
     });
-    for new in new {
+    for (index, new) in new {
         let address = new.address;
-        let other = is
-            .iter()
-            .find(|it| it.kind != new.kind && overlap(it.address, address));
+        let clashing = is.iter().enumerate().filter(|(other, it)| {
+            *other != index
+                // With this on, a service may have two sockets for the same.
+                && !(it.kind == new.kind && after.tcp_listener.reuse_port)
+                && overlap(it.address, address, one_for_both)
+        });
+        // Nothing is as bad as losing the console.
+        let other = clashing
+            .map(|(_, it)| it)
+            .max_by_key(|it| it.kind == "admin");
         if let Some(other) = other {
-            let console = [new.kind, other.kind].contains(&"admin");
-            return Some(if console {
+            let (console, service) = if new.kind == "admin" {
+                (new, other)
+            } else {
+                (other, new)
+            };
+            let (at, name) = (service.address, service.service);
+            return Some(if service.kind == console.kind {
                 format!(
-                    "{address} was used by {} then, and this console is on it now. It would no longer be reached.",
-                    if new.kind == "admin" {
-                        other.service
-                    } else {
-                        new.service
-                    }
+                    "{name} cannot listen on {at} and {} at once, as each takes connections meant for the other.",
+                    console.address
+                )
+            } else if console.kind != "admin" {
+                format!(
+                    "{at} would be used by two services of rMail at once, {name} and {}.",
+                    console.service
+                )
+            } else if console.address == at {
+                format!(
+                    "{at} was used by {name} then, and this console is on it now. It would no longer be reached."
                 )
             } else {
                 format!(
-                    "{address} would be used by two services of rMail at once, {} and {}.",
-                    new.service, other.service
+                    "{at} would be used by {name}, but this console is on {} now, which takes the same connections. It would no longer be reached.",
+                    console.address
                 )
             });
         }
         if let Some(other) = others.iter().find(|it| {
             // On most machines one for all of IPv6 takes IPv4 as well.
-            overlap(**it, address)
-                || (it.port() == address.port() && it.ip() == Ipv6Addr::UNSPECIFIED)
+            overlap(
+                **it,
+                address,
+                one_for_both || it.ip() == Ipv6Addr::UNSPECIFIED,
+            )
         }) {
             return Some(format!(
                 "Port {} is used by another program now, on {other}, and {} would not get it. To see which it is: sudo ss -ltnp 'sport = :{}'",
@@ -218,11 +243,16 @@ pub(super) fn conflict(before: &Global, after: &Global, others: &[SocketAddr]) -
     None
 }
 
-/// Whether two sockets cannot both take connections on these.
-fn overlap(a: SocketAddr, b: SocketAddr) -> bool {
-    a.port() == b.port()
-        && a.is_ipv4() == b.is_ipv4()
-        && (a.ip() == b.ip() || a.ip().is_unspecified() || b.ip().is_unspecified())
+/// Whether two sockets cannot both take connections on these. With
+/// `one_for_both`, one for every IPv6 address takes those over IPv4 as well.
+fn overlap(a: SocketAddr, b: SocketAddr, one_for_both: bool) -> bool {
+    // An IPv4 address can be written as an IPv6 one.
+    let (x, y) = (a.ip().to_canonical(), b.ip().to_canonical());
+    let covers = |all: IpAddr, other: IpAddr| {
+        all.is_unspecified()
+            && (all.is_ipv4() == other.is_ipv4() || (one_for_both && all.is_ipv6()))
+    };
+    a.port() == b.port() && (x == y || covers(x, y) || covers(y, x))
 }
 
 /// What each preset would do to the server as it is now.
@@ -270,25 +300,36 @@ pub fn plan(local: &Local, preset: Preset) -> Plan {
                 .map(|listener| listener.address.to_string())
                 .collect::<Vec<_>>()
         };
+        let mut global = local.config.global.clone();
+        let is_set = setting(&mut global, kind).is_some();
+        // A port that it has on one address may be somebody else's on others.
+        let mut clash = |next: &[String]| {
+            *setting(&mut global, kind) = Some(next.to_vec());
+            conflict(&local.config.global, &global, &local.others_listening)
+        };
         let next = match wanted {
             Wanted::Everywhere(port) => {
                 let has = now.iter().any(|listener| listener.address.port() == port);
-                match taken(local, kind, port).filter(|_| !has) {
+                let mut all = everywhere(local, kind, port, |_| true);
+                // What it is without being set is only good for trying out;
+                // what somebody chose is kept.
+                if !is_set {
+                    let old = as_now();
+                    all.retain(|address| {
+                        !old.contains(address) || address.ends_with(&format!(":{port}"))
+                    });
+                }
+                let taken = taken(local, kind, port);
+                let why = match clash(&all) {
+                    Some(why) => Some(taken.unwrap_or(why)),
+                    None => taken.filter(|_| !has),
+                };
+                match why {
                     Some(why) => {
                         plan.left_out.push(why);
                         as_now()
                     }
-                    // What it is without being set is only good for trying
-                    // out; what somebody chose is kept.
-                    None if is_set(local, kind) => everywhere(local, kind, port, |_| true),
-                    None => {
-                        let mut all = everywhere(local, kind, port, |_| true);
-                        let old = as_now();
-                        all.retain(|address| {
-                            !old.contains(address) || address.ends_with(&format!(":{port}"))
-                        });
-                        all
-                    }
+                    None => all,
                 }
             }
             Wanted::Here(port) => {
@@ -299,9 +340,11 @@ pub fn plan(local: &Local, preset: Preset) -> Plan {
                     .collect::<Vec<_>>();
                 if here.is_empty() {
                     let ours = now.iter().any(|listener| listener.address.port() == port);
-                    match taken(local, kind, port).filter(|_| !ours) {
-                        Some(_) => as_now(),
-                        None => vec![format!("127.0.0.1:{port}")],
+                    let next = vec![format!("127.0.0.1:{port}")];
+                    if clash(&next).is_some() || (!ours && taken(local, kind, port).is_some()) {
+                        as_now()
+                    } else {
+                        next
                     }
                 } else {
                     here
@@ -347,4 +390,148 @@ pub fn plan(local: &Local, preset: Preset) -> Plan {
     plan.ports.sort();
     plan.opens.sort_unstable();
     plan
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::net::{TcpListenerConfig, bind_tcp_listener_with_config};
+
+    /// What cannot be used together is what the system refuses, whichever of
+    /// the two services is started first.
+    #[tokio::test]
+    async fn addresses_overlap_where_the_system_says_so() {
+        let v6 = std::net::TcpListener::bind("[::1]:0").is_ok();
+        let all = [
+            "0.0.0.0",
+            "127.0.0.1",
+            "127.0.0.2",
+            "[::]",
+            "[::1]",
+            "[::ffff:127.0.0.1]",
+        ];
+        for ipv6_only in [true, false] {
+            let config = TcpListenerConfig {
+                ipv6_only,
+                ..TcpListenerConfig::default()
+            };
+            let usable = all.iter().filter(|it| {
+                // One that is written as IPv6 needs a socket for both.
+                (v6 || !it.starts_with('[')) && !(ipv6_only && it.contains("ffff"))
+            });
+            let usable = usable.collect::<Vec<_>>();
+            for (a, b) in usable
+                .iter()
+                .flat_map(|a| usable.iter().map(move |b| (*a, *b)))
+            {
+                let mut attempt = 0;
+                loop {
+                    let first = bind_tcp_listener_with_config(&format!("{a}:0"), &config).unwrap();
+                    let port = first.local_addr().unwrap().port();
+                    let (a, b) = (format!("{a}:{port}"), format!("{b}:{port}"));
+                    let both = bind_tcp_listener_with_config(&b, &config).is_ok();
+                    let said = overlap(a.parse().unwrap(), b.parse().unwrap(), !ipv6_only);
+                    if both != said {
+                        break;
+                    }
+                    // Another test may have had the port on the other address.
+                    attempt += 1;
+                    assert!(
+                        said || attempt < 20,
+                        "{a} and {b}, only: {ipv6_only}, both: {both}"
+                    );
+                    assert!(!both, "{a} and {b} go together, only: {ipv6_only}");
+                }
+            }
+        }
+        let at = |address: &str| address.parse::<SocketAddr>().unwrap();
+        assert!(!overlap(at("[::]:1"), at("0.0.0.0:2"), true));
+        assert!(!overlap(at("[2001:db8::1]:1"), at("0.0.0.0:1"), true));
+    }
+
+    fn set(ipv6_only: bool, listeners: &[(&str, &[&str])]) -> Global {
+        let text = "[global]\nmail_root = \"mail\"\ndb_path = \"rmail.db\"\n";
+        let mut global = toml::from_str::<crate::config::Config>(text)
+            .unwrap()
+            .global;
+        global.tcp_listener.ipv6_only = ipv6_only;
+        for (kind, addresses) in listeners {
+            let addresses = addresses.iter().map(ToString::to_string).collect();
+            let at = match *kind {
+                "admin" => &mut global.listeners.admin,
+                kind => setting(&mut global, kind),
+            };
+            *at = Some(addresses);
+        }
+        global
+    }
+
+    #[test]
+    fn one_socket_for_both_protocols_is_in_the_way_of_ipv4() {
+        const AT: &str = "[::]:8081";
+        let before = |only| set(only, &[("admin", &[AT]), ("webmail", &[])]);
+        for (webmail, only, refused) in [
+            ("127.0.0.1:8081", false, true),
+            ("0.0.0.0:8081", false, true),
+            ("10.0.0.1:8081", false, true),
+            ("[::ffff:127.0.0.1]:8081", false, true),
+            ("[::1]:8081", false, true),
+            ("127.0.0.1:8082", false, false),
+            ("127.0.0.1:8081", true, false),
+            ("[::1]:8081", true, true),
+        ] {
+            let after = set(only, &[("admin", &[AT]), ("webmail", &[webmail])]);
+            let found = conflict(&before(only), &after, &[]);
+            assert_eq!(found.is_some(), refused, "{webmail} {only}: {found:?}");
+            if let Some(why) = found {
+                assert!(why.contains("this console is on [::]:8081 now"), "{why}");
+                assert!(why.contains("webmail"), "{why}");
+            }
+        }
+        // The other way round, and a single IPv6 address, which takes no more.
+        for (admin, webmail, refused) in [
+            ("127.0.0.1:8081", "[::]:8081", true),
+            ("[::1]:8081", "127.0.0.1:8081", false),
+            ("[2001:db8::1]:8081", "0.0.0.0:8081", false),
+            ("[2001:db8::1]:8081", "[::]:8081", true),
+            ("[::ffff:127.0.0.1]:8081", "127.0.0.1:8081", true),
+        ] {
+            let was = set(false, &[("admin", &[admin]), ("webmail", &[])]);
+            let is = set(false, &[("admin", &[admin]), ("webmail", &[webmail])]);
+            let found = conflict(&was, &is, &[]);
+            assert_eq!(found.is_some(), refused, "{admin} {webmail}: {found:?}");
+        }
+    }
+
+    /// The addresses stay as they are, and one of them takes more than before.
+    #[test]
+    fn changing_what_ipv6_addresses_take_is_looked_at_as_well() {
+        let listeners: &[(&str, &[&str])] =
+            &[("admin", &["[::]:8081"]), ("webmail", &["127.0.0.1:8081"])];
+        let (apart, one) = (set(true, listeners), set(false, listeners));
+        assert!(conflict(&apart, &one, &[]).unwrap().contains("console"));
+        // It is no worse than it was, or better.
+        assert_eq!(conflict(&one, &one, &[]), None);
+        assert_eq!(conflict(&one, &apart, &[]), None);
+
+        // A service with one socket for each cannot start either, unless the
+        // system is told that it may.
+        let listeners: &[(&str, &[&str])] = &[("smtp", &["0.0.0.0:25", "[::]:25"])];
+        let (apart, mut one) = (set(true, listeners), set(false, listeners));
+        let why = conflict(&apart, &one, &[]).unwrap();
+        assert!(why.contains("smtpd cannot listen on"), "{why}");
+        one.tcp_listener.reuse_port = true;
+        assert_eq!(conflict(&apart, &one, &[]), None);
+
+        // Nor beside another program.
+        let listeners: &[(&str, &[&str])] = &[("smtp", &["[::]:25"])];
+        let (apart, one) = (set(true, listeners), set(false, listeners));
+        let other = ["127.0.0.1:25".parse().unwrap()];
+        assert!(
+            conflict(&apart, &one, &other)
+                .unwrap()
+                .contains("127.0.0.1:25")
+        );
+        assert_eq!(conflict(&one, &apart, &other), None);
+    }
 }

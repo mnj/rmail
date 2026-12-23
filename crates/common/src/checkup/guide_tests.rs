@@ -512,10 +512,10 @@ fn enforce() -> BTreeMap<String, Value> {
 #[test]
 fn two_administrators_do_not_overwrite_each_other() {
     let server = Server::set_up();
-    let db = server.db();
     let seen = at_first(&server).revision;
     // Both looked at the same settings; the first one is faster.
-    let change = |changes| guide::change(&db, Step::Filter, &changes, &[], seen).unwrap();
+    let change =
+        |changes| guide::change(&server.gather(), Step::Filter, &changes, &[], seen).unwrap();
     let greylist = [("security.greylist_enabled".to_string(), json!(true))].into();
     assert_eq!(change(greylist), Ok(()));
     assert_eq!(change(enforce()), Err(Refused::Outdated));
@@ -539,10 +539,9 @@ fn two_administrators_do_not_overwrite_each_other() {
 #[test]
 fn a_change_can_be_undone_once() {
     let server = Server::set_up();
-    let db = server.db();
     let change = |changes: &BTreeMap<String, Value>| {
         let seen = at_first(&server).revision;
-        guide::change(&db, Step::Filter, changes, &["x".into()], seen).unwrap()
+        guide::change(&server.gather(), Step::Filter, changes, &["x".into()], seen).unwrap()
     };
     assert_eq!(change(&enforce()), Ok(()));
     let undo = at_first(&server).steps[Step::Filter as usize].undo.clone();
@@ -571,13 +570,12 @@ fn a_change_can_be_undone_once() {
 #[test]
 fn addresses_that_are_taken_by_now_are_not_given_back() {
     let server = Server::set_up();
-    let db = server.db();
     let mut seen = server.gather();
     // Whatever runs on this machine.
     seen.others_listening = Vec::new();
     let changes = plan(&seen, Preset::Webmail).changes;
-    let seen = at_first(&server).revision;
-    guide::change(&db, Step::Services, &changes, &[], seen)
+    let revision = at_first(&server).revision;
+    guide::change(&seen, Step::Services, &changes, &[], revision)
         .unwrap()
         .unwrap();
     let undo = |change: fn(&mut Local)| {
@@ -592,7 +590,19 @@ fn addresses_that_are_taken_by_now_are_not_given_back() {
         panic!("the console would be gone");
     };
     assert!(why.contains("127.0.0.1:8081") && why.contains("this console"));
-    server.set(&[("global.listeners.admin", Value::Null)]);
+    // One for every IPv6 address may take those over IPv4 as well.
+    let both = "global.tcp_listener.ipv6_only";
+    for console in ["[::]:8081", "[::ffff:127.0.0.1]:8081"] {
+        server.set(&[
+            (both, json!(false)),
+            ("global.listeners.admin", json!([console])),
+        ]);
+        let Err(Refused::Unusable(why)) = undo(|_| ()) else {
+            panic!("the console would be gone from {console}");
+        };
+        assert!(why.contains(console) && why.contains("webmail"), "{why}");
+    }
+    server.set(&[(both, Value::Null), ("global.listeners.admin", Value::Null)]);
 
     for (other, name) in [("0.0.0.0:143", "imapd"), ("[::]:143", "imapd")] {
         let mut local = server.gather();
@@ -808,6 +818,52 @@ fn a_preset_never_takes_the_consoles_port() {
             assert!(!plan.opens.contains(&port));
         }
     }
+}
+
+/// It may have the port on one address, and another service on a second.
+#[test]
+fn a_preset_does_not_spread_to_an_address_that_is_used() {
+    for (webmail, admin, only) in [
+        ("10.0.0.1:443", "127.0.0.1:443", true),
+        ("[2001:db8::1]:443", "127.0.0.1:443", false),
+        ("[::1]:443", "127.0.0.1:443", false),
+    ] {
+        let (_server, mut local) = fresh();
+        let global = &mut local.config.global;
+        global.tcp_listener.ipv6_only = only;
+        global.listeners.webmail = Some(vec![webmail.into()]);
+        global.listeners.admin = Some(vec![admin.into()]);
+        let plan = plan(&local, Preset::Webmail);
+        assert!(!plan.changes.contains_key("global.listeners.webmail"));
+        let [why] = plan.left_out.as_slice() else {
+            panic!("{plan:?}");
+        };
+        assert!(why.contains("443") && why.contains("this console"), "{why}");
+    }
+}
+
+/// Whatever was worked out, nothing is saved that takes the console away.
+#[test]
+fn saving_does_not_take_an_address_that_is_used() {
+    let server = Server::set_up();
+    let console = ("global.listeners.admin", json!(["[::]:8081"]));
+    let elsewhere = ("global.listeners.webmail", json!(["127.0.0.1:8082"]));
+    let one_for_both = ("global.tcp_listener.ipv6_only", json!(false));
+    server.set(&[one_for_both, console, elsewhere]);
+    let webmail = |at: &str| [("global.listeners.webmail".to_string(), json!([at]))].into();
+    let mut local = server.gather();
+    local.others_listening = Vec::new();
+    let change = |changes: &BTreeMap<String, Value>| {
+        let revision = at_first(&server).revision;
+        guide::change(&local, Step::Services, changes, &[], revision).unwrap()
+    };
+    let before = at_first(&server).revision;
+    let Err(Refused::Unusable(why)) = change(&webmail("127.0.0.1:8081")) else {
+        panic!("the console would be gone");
+    };
+    assert!(why.contains("this console"), "{why}");
+    assert_eq!(at_first(&server).revision, before);
+    assert_eq!(change(&webmail("127.0.0.1:8083")), Ok(()));
 }
 
 #[test]
