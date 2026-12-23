@@ -19,7 +19,7 @@ use super::chain::Chain;
 use super::deadline::{Deadline, LOCKED, TOO_LONG, is_only_time};
 use super::domains::{covers, or_unread};
 use super::local::{
-    CertificateFile, Disk, FAILED_DAYS, FEEDBACK_DAYS, Fact, Files, INBOUND_DAYS, Local,
+    CertificateFile, Cut, Disk, FAILED_DAYS, FEEDBACK_DAYS, Fact, Files, INBOUND_DAYS, Local,
     UNUSED_DAYS,
 };
 use super::outbound::Finding;
@@ -140,7 +140,11 @@ fn data_readable(local: &Local) -> Check {
         .accounts
         .iter()
         .flat_map(|accounts| &accounts.unreadable)
-        .map(|(account, error)| (format!("the mailbox of {account}"), error));
+        .map(|(account, error)| {
+            let seen = seen_earlier(local, account).map(|ago| format!(", as seen {ago}"));
+            let seen = seen.unwrap_or_default();
+            (format!("the mailbox of {account}{seen}"), error)
+        });
     let failed = whole.into_iter().chain(mailboxes).collect::<Vec<_>>();
     let only_history = matches!(&*failed, [(what, _)] if what == HISTORY);
     let (locked, slow): (Vec<_>, Vec<_>) = cut_short
@@ -176,15 +180,38 @@ fn data_readable(local: &Local) -> Check {
             );
         }
         let begun = local.database.as_ref().ok().map(|looked| &looked.begun);
+        // Those say themselves how far they got.
+        let files = local.files.as_ref().ok().and_then(|files| files.partly);
+        let queue = local.queue.as_ref().ok().and_then(|queue| queue.partly);
+        let partly = [
+            files.map(|_| "the mail folders"),
+            queue.map(|_| "the queue"),
+        ];
+        let partly = partly.into_iter().flatten().collect::<Vec<_>>();
         return Check::new(
             DATA_READABLE,
             title,
             Outcome::Ok,
             format!(
-                "What this check needs from the mail folders and the queue can be read, and a quick look through the main database found no damage{}. The messages, and the database that each mailbox has of its own, are not looked through.",
+                "A quick look through the main database found no damage{}. The mail folders and the queue can be read.{}{} The messages, and the database that each mailbox has of its own, are not looked through.",
                 begun
                     .filter(|begun| !begun.is_empty())
                     .map(|begun| format!("; large tables were only begun ({})", listed(begun)))
+                    .unwrap_or_default(),
+                if partly.is_empty() {
+                    String::new()
+                } else {
+                    format!(" Only part of {} was looked at.", listed(&partly))
+                },
+                local
+                    .history_from
+                    .map(|from| match local.now - from {
+                        ..60 => format!(" Of {HISTORY}, only the end was read."),
+                        _ => format!(
+                            " Of {HISTORY}, only the last {} could be read in time.",
+                            between(from, local.now)
+                        ),
+                    })
                     .unwrap_or_default()
             ),
         );
@@ -217,13 +244,22 @@ fn data_readable(local: &Local) -> Check {
         ),
     )
     .fix(Fix::new(if only_history {
-        "A damaged history is not repaired. To start a new one, stop the services (sudo rmail_ctl service stop), move the folder _tracking in the mail folder somewhere else, and start them again (sudo rmail_ctl service start). If other files on that disk cannot be read either, the disk is failing: copy everything somewhere safe first."
+        "A damaged history is not repaired. To start a new one, stop the services (sudo rmail_ctl service stop), move the folder _tracking in the mail folder somewhere else, and start them again (sudo rmail_ctl service start). What happened to earlier messages can then no longer be looked up in the console; the mail itself is not touched. You can keep the folder you moved. If other files on that disk cannot be read either, the disk is failing: copy everything somewhere safe first."
     } else {
         "If rMail was updated just now, start its services and check again: they add what a new version needs. If not, the database or the disk is damaged. Copy the database and the mail folders somewhere safe before trying anything, then restore the newest backup; the deployment guide says how."
     }))
 }
 
-/// What was read, but not all of it.
+/// When something was found of `account`, if there was no time to see whether
+/// it is still so.
+fn seen_earlier(local: &Local, account: &str) -> Option<String> {
+    let accounts = local.accounts.as_ref().ok()?;
+    let at = accounts.earlier.get(account)?;
+    Some(ago(local.now, *at))
+}
+
+/// What may be damaged without another check saying that not all of it was
+/// looked at.
 fn looked_at_in_part(local: &Local) -> Vec<String> {
     let mut left = Vec::new();
     let database = local.database.as_ref().ok();
@@ -242,15 +278,6 @@ fn looked_at_in_part(local: &Local) -> Vec<String> {
         };
         let mailboxes = plural(mailboxes as u64, "mailbox");
         left.push(format!("the {databases} of {mailboxes}"));
-    }
-    if local.files.as_ref().is_ok_and(|files| files.partly) {
-        left.push("all of the mail folders".to_string());
-    }
-    if local.queue.as_ref().is_ok_and(|queue| queue.partly) {
-        left.push("all of the queue".to_string());
-    }
-    if local.history_from.is_some() {
-        left.push(format!("all of {HISTORY}"));
     }
     left
 }
@@ -728,12 +755,22 @@ fn inbound(local: &Local) -> Check {
         ),
         other => {
             let host = local.config.global.server_hostname();
-            let why = match (other, local.history_from) {
+            let why = match (other, local.history_from.or(local.history_begins)) {
                 (Err(error), _) if error == TOO_LONG => {
                     "There was not enough time to read the record of connections, and".to_string()
                 }
                 (Err(error), _) => {
                     format!("The record of connections could not be read ({error}), and")
+                }
+                (_, Some(from)) if local.history_from.is_none() => {
+                    let length = match local.now - from {
+                        ..60 => "The record of connections has only just begun".to_string(),
+                        _ => format!(
+                            "No server on the internet has connected in the last {}, and the record of connections does not go back further",
+                            between(from, local.now)
+                        ),
+                    };
+                    format!("{length}. That is normal for a new server, but")
                 }
                 (_, Some(from)) if local.now - from < 60 => {
                     "There was only enough time to read the end of the record of connections, and"
@@ -2000,7 +2037,10 @@ fn quotas(local: &Local) -> Option<Check> {
     }
     let names = full
         .iter()
-        .map(|(account, percent)| format!("{account} ({percent}%)"))
+        .map(|(account, percent)| match seen_earlier(local, account) {
+            None => format!("{account} ({percent}%)"),
+            Some(ago) => format!("{account} ({percent}% {ago})"),
+        })
         .collect::<Vec<_>>();
     Some(
         Check::new(
@@ -2312,9 +2352,21 @@ pub(super) fn files(local: &Local) -> Check {
             if one { "it" } else { "them" },
         ));
     }
-    if files.partly {
+    if let Some(cut) = files.partly {
         result = result.min(Outcome::NotChecked);
-        detail.push("There is too much in the mail folder to look at all of it in the time there is, so some of it may belong to another user than the services run as, or be open to others, without being named here.".to_string());
+        let why = match cut {
+            Cut::Time => {
+                "There is too much in the mail folder to look at all of it in the time there is"
+                    .to_string()
+            }
+            Cut::Many(most) => format!(
+                "There is too much in the mail folder: this check looks at no more than {most} files and folders"
+            ),
+            Cut::Enough(most) => format!(
+                "After the first {most} that belong to another user, this check looked for no more"
+            ),
+        };
+        detail.push(format!("{why}, so some of it may belong to another user than the services run as, or be open to others, without being named here."));
     }
     if result == Outcome::NotChecked {
         detail.push("What was looked at is as it should be.".to_string());
@@ -2672,15 +2724,15 @@ fn queue(local: &Local) -> Check {
             .command("sudo rmail_queuectl list")
     };
     let waiting = match queue.waiting {
-        1 if !queue.partly => "1 message is".to_string(),
-        waiting if queue.partly => format!("At least {waiting} messages are"),
+        1 if queue.partly.is_none() => "1 message is".to_string(),
+        waiting if queue.partly.is_some() => format!("At least {waiting} messages are"),
         waiting => format!("{waiting} messages are"),
     };
     let late = queue
         .oldest
         .filter(|at| local.now - at > QUEUE_HOURS * 3600);
     if let Some(at) = late {
-        if queue.retrying == 0 && !queue.partly {
+        if queue.retrying == 0 && queue.partly.is_none() {
             return Check::new(
                 id,
                 title,
@@ -2730,7 +2782,12 @@ fn queue(local: &Local) -> Check {
             title,
             Outcome::Advice,
             format!(
-                "{} could not be delivered in the last {FAILED_DAYS} days. The senders have been told. A few are normal, usually because of mistyped addresses.",
+                "{}{} could not be delivered in the last {FAILED_DAYS} days. The senders have been told. A few are normal, usually because of mistyped addresses.",
+                if queue.partly.is_some() {
+                    "At least "
+                } else {
+                    ""
+                },
                 plural(queue.failed as u64, "message")
             ),
         )
@@ -2741,13 +2798,19 @@ fn queue(local: &Local) -> Check {
                 .command("sudo rmail_queuectl list --spool failed"),
         );
     }
-    if queue.partly {
+    if let Some(cut) = queue.partly {
+        let why = match cut {
+            Cut::Time => "There was not enough time to look at each".to_string(),
+            Cut::Many(most) | Cut::Enough(most) => format!(
+                "One of the folders of the queue holds more than {most} files, and this check looks at no more than that"
+            ),
+        };
         return Check::new(
             id,
             title,
             Outcome::NotChecked,
             format!(
-                "{waiting} waiting to be sent. There was not enough time to look at each, so some may have been waiting for long, or could not be delivered."
+                "{waiting} waiting to be sent. {why}, so some may have been waiting for long, or could not be delivered."
             ),
         )
         .fix(fix());
@@ -2962,15 +3025,20 @@ fn sending_limits(local: &Local) -> Check {
     };
     // Mail is sent at some hours and not at others, so less than a day says
     // nothing about one, and too low a limit stops mail.
-    let counted = match (&local.inbound, local.history_from) {
+    let since = local.history_from.or(local.history_begins);
+    let counted = match (&local.inbound, since) {
         (Err(_), _) => Err("the record of what was sent could not be read".to_string()),
-        (_, Some(from)) if local.now - from < DAY => Err(format!(
-            "there was only enough time to look at {} of what was sent",
-            match local.now - from {
+        (_, Some(from)) if local.now - from < DAY => {
+            let length = match local.now - from {
                 ..60 => "less than a minute".to_string(),
                 _ => format!("the last {}", between(from, local.now)),
-            }
-        )),
+            };
+            Err(if local.history_from.is_some() {
+                format!("there was only enough time to look at {length} of what was sent")
+            } else {
+                format!("the record of what was sent covers {length}")
+            })
+        }
         (_, Some(from)) => Ok(format!("the last {}", between(from, local.now))),
         (_, None) => Ok("the last week".to_string()),
     };

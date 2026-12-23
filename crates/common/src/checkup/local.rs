@@ -62,10 +62,15 @@ const HISTORY_TIME: Duration = Duration::from_millis(1500);
 const QUOTAS_TIME: Duration = Duration::from_millis(1500);
 /// One account may be locked, as while a backup of it is put in its place.
 const ACCOUNT_TIME: Duration = Duration::from_millis(250);
+/// How long to look again at accounts something was wrong with, and at how
+/// many. The others are to have their turn as well.
+const AGAIN_TIME: Duration = Duration::from_millis(500);
+pub(super) const MAX_AGAIN: usize = 100;
 /// Bounds on what is looked at, so a check stays quick on a large server.
 const MAX_QUEUE_FILES: usize = 20_000;
 const MAX_CONTROL_BYTES: u64 = 256 * 1024;
-const MAX_ENTRIES: usize = 20_000;
+/// This one is for the memory it takes; the time is limited as well.
+const MAX_ENTRIES: usize = 100_000;
 /// Where the packaged backup timer puts its archives.
 const PACKAGED_BACKUPS: &str = "/var/backups/rmail";
 /// Where systemd notes that the timer is enabled.
@@ -147,14 +152,36 @@ pub struct Accounts {
     pub unusable: Vec<String>,
     /// `(account, name)` of app passwords that are not used.
     pub unused_app_passwords: Vec<(String, String)>,
-    /// `(account, bytes)` of those that may not hold more than that.
-    pub quotas: Vec<(String, i64)>,
+    pub quotas: Vec<Quota>,
     /// `(account, percent)` of those nearly out of space.
     pub near_quota: Vec<(String, u64)>,
     /// Accounts whose own database cannot be read, and why.
     pub unreadable: Vec<(String, String)>,
     /// How many with a quota there was no time for, now or before.
     pub not_measured: usize,
+    /// When those of `near_quota` and `unreadable` were looked at that there
+    /// was no time for now.
+    pub earlier: BTreeMap<String, i64>,
+}
+
+/// An account that may only hold so much.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Quota {
+    pub address: String,
+    pub bytes: i64,
+    /// When the account was made: its address may be somebody else's by now.
+    pub created: Option<i64>,
+}
+
+/// Why not all of something was looked at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cut {
+    /// Time was up.
+    Time,
+    /// There is more than this many, and the check never looks at more.
+    Many(usize),
+    /// This many were found that are not as they should be.
+    Enough(usize),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -195,8 +222,8 @@ pub struct Queue {
     pub last_error: Option<String>,
     /// Given up on in the last [`FAILED_DAYS`] days.
     pub failed: usize,
-    /// There are more, or there was no time to look at each.
-    pub partly: bool,
+    /// Why there may be more, or each was not looked at.
+    pub partly: Option<Cut>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -215,9 +242,8 @@ pub struct Files {
     pub links: BTreeMap<PathBuf, (PathBuf, Option<PathBuf>)>,
     /// The owners and permissions of all of them, and of the way to them.
     pub found: Found,
-    /// Some of the folders were not looked into, as that took too long or
-    /// more than enough was found.
-    pub partly: bool,
+    /// Why some of the folders were not looked into.
+    pub partly: Option<Cut>,
 }
 
 /// How far the tables of the database were looked through.
@@ -245,7 +271,24 @@ pub(super) struct Sizes {
     /// always the same ones that there is no time for.
     pub(super) next: Option<String>,
     /// What was found when each was last opened.
-    known: BTreeMap<String, Fact<Option<i64>>>,
+    known: BTreeMap<String, Size>,
+}
+
+/// What was found of one account, and when.
+struct Size {
+    /// See [`Quota::created`].
+    created: Option<i64>,
+    at: i64,
+    used: Fact<Option<i64>>,
+}
+
+impl Size {
+    /// How much of `quota` that is.
+    fn percent(&self, quota: i64) -> Result<u64, &String> {
+        let used = self.used.as_ref()?.unwrap_or(0).max(0);
+        let percent = i128::from(used) * 100 / i128::from(quota.max(1));
+        Ok(u64::try_from(percent).unwrap_or(u64::MAX))
+    }
 }
 
 /// Everything the rules need that is not asked over the network.
@@ -274,6 +317,8 @@ pub struct Local {
     /// Since when that and `inbound` are known, where the last week was too
     /// much to look through.
     pub history_from: Option<i64>,
+    /// When the record of that begins, where it does not go back a week.
+    pub history_begins: Option<i64>,
     pub domains: Fact<Vec<Domain>>,
     pub services: Fact<Vec<Service>>,
     pub certificate: Certificate,
@@ -355,7 +400,13 @@ impl Local {
         let paths = StoragePaths::read(config_path)?;
         let db = Path::new(&paths.db_path);
         let mail_root = Path::new(&paths.mail_root);
-        let mut conn = open_existing(db, deadline)?;
+        let mut conn = open_existing(db, deadline).map_err(|error| {
+            if is_too_long(&error) {
+                anyhow::Error::msg(reason(&error)).context("opening the database")
+            } else {
+                error
+            }
+        })?;
         let settings = known(crate::settings::load_all(&conn))
             .map_err(anyhow::Error::msg)
             .context("reading the settings")?;
@@ -415,7 +466,7 @@ impl Local {
         let history = history(mail_root, &config, now, &deadline.part(HISTORY_TIME));
         let accounts = accounts.map(|mut accounts| {
             let mut sizes = memory.sizes.lock().unwrap_or_else(PoisonError::into_inner);
-            accounts.measure(mail_root, &mut sizes, &deadline.part(QUOTAS_TIME));
+            accounts.measure(mail_root, &mut sizes, now, &deadline.part(QUOTAS_TIME));
             accounts
         });
         let read = history.as_ref().ok();
@@ -429,6 +480,7 @@ impl Local {
             still_listening,
             busiest_day: read.map_or(0, |history| history.busiest_day),
             history_from: read.and_then(|history| history.from),
+            history_begins: read.and_then(|history| history.begins),
             domains,
             services,
             renewal,
@@ -1018,8 +1070,9 @@ pub(super) fn judge_hash(hash: &str) -> Hash {
 
 fn accounts(conn: &Connection, now: i64) -> Result<Accounts> {
     let mut found = Accounts::default();
-    let mut statement =
-        conn.prepare("SELECT address, password_hash, quota_bytes FROM mailboxes ORDER BY address")?;
+    let mut statement = conn.prepare(
+        "SELECT address, password_hash, quota_bytes, created_at FROM mailboxes ORDER BY address",
+    )?;
     let mut rows = statement.query([])?;
     while let Some(row) = rows.next()? {
         let address: String = row.get(0)?;
@@ -1032,9 +1085,13 @@ fn accounts(conn: &Connection, now: i64) -> Result<Accounts> {
         }
         let quota = row.get::<_, Option<i64>>(2)?.filter(|quota| *quota > 0);
         found.addresses.insert(address.to_lowercase());
-        found
-            .quotas
-            .extend(quota.map(|quota| (address.clone(), quota)));
+        if let Some(bytes) = quota {
+            found.quotas.push(Quota {
+                address,
+                bytes,
+                created: row.get(3)?,
+            });
+        }
     }
     let mut statement = conn.prepare("SELECT address FROM aliases")?;
     for address in statement.query_map([], |row| row.get::<_, String>(0))? {
@@ -1055,39 +1112,84 @@ impl Accounts {
     /// Find out how full those with a quota are. Each has a database of its
     /// own, so the main one is not kept open for this. Where there is no time
     /// for one, what `sizes` has of it still counts.
-    pub(super) fn measure(&mut self, mail_root: &Path, sizes: &mut Sizes, deadline: &Deadline) {
+    pub(super) fn measure(
+        &mut self,
+        mail_root: &Path,
+        sizes: &mut Sizes,
+        now: i64,
+        deadline: &Deadline,
+    ) {
         self.quotas.sort();
-        let place = |address: &String| self.quotas.binary_search_by_key(&address, |it| &it.0);
-        sizes.known.retain(|address, _| place(address).is_ok());
+        let quotas = &self.quotas;
+        let place = |address: &String| quotas.binary_search_by_key(&address, |it| &it.address);
+        let known = &mut sizes.known;
+        known.retain(|address, size| {
+            place(address).is_ok_and(|place| quotas[place].created == size.created)
+        });
+        // What is shown as wrong may have been put right. There may be too
+        // many of those as well, so the one that waits longest comes first.
+        let mut wrong = quotas
+            .iter()
+            .filter_map(|quota| Some((known.get(&quota.address)?, quota)))
+            .filter(|(size, quota)| {
+                size.percent(quota.bytes)
+                    .map_or(true, |percent| percent >= QUOTA_WARNING_PERCENT)
+            })
+            .map(|(size, quota)| (size.at, quota))
+            .collect::<Vec<_>>();
+        wrong.sort_by_key(|(at, _)| *at);
+        let mut tried = BTreeSet::new();
+        let mut look = |quota: &Quota| {
+            if !tried.insert(quota.address.clone()) {
+                return;
+            }
+            let deadline = deadline.part(ACCOUNT_TIME);
+            let used = match used_bytes(mail_root, &quota.address, &deadline) {
+                Err(error) if is_too_long(&error) => return,
+                used => used.map_err(|error| format!("{error:#}")),
+            };
+            let size = Size {
+                created: quota.created,
+                at: now,
+                used,
+            };
+            known.insert(quota.address.clone(), size);
+        };
+        let again = deadline.part(AGAIN_TIME);
+        for (_, quota) in wrong.into_iter().take(MAX_AGAIN) {
+            if again.is_over() {
+                break;
+            }
+            look(quota);
+        }
         let first = match &sizes.next {
             Some(next) => place(next).unwrap_or_else(|after| after),
             None => std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |elapsed| elapsed.subsec_micros() as usize),
         };
-        let first = first % self.quotas.len().max(1);
-        for (address, _) in self.quotas[first..].iter().chain(&self.quotas[..first]) {
-            sizes.next = Some(address.clone());
+        let first = first % quotas.len().max(1);
+        for quota in quotas[first..].iter().chain(&quotas[..first]) {
+            sizes.next = Some(quota.address.clone());
             if deadline.is_over() {
                 break;
             }
-            let found = match used_bytes(mail_root, address, &deadline.part(ACCOUNT_TIME)) {
-                Err(error) if is_too_long(&error) => continue,
-                found => found.map_err(|error| format!("{error:#}")),
-            };
-            sizes.known.insert(address.clone(), found);
+            look(quota);
         }
-        for (address, quota) in &self.quotas {
-            match sizes.known.get(address) {
-                None => self.not_measured += 1,
-                Some(Err(error)) => self.unreadable.push((address.clone(), error.clone())),
-                Some(Ok(used)) => {
-                    let percent = i128::from(used.unwrap_or(0).max(0)) * 100 / i128::from(*quota);
-                    let percent = u64::try_from(percent).unwrap_or(u64::MAX);
-                    if percent >= QUOTA_WARNING_PERCENT {
-                        self.near_quota.push((address.clone(), percent));
-                    }
+        for Quota { address, bytes, .. } in quotas {
+            let Some(size) = sizes.known.get(address) else {
+                self.not_measured += 1;
+                continue;
+            };
+            match size.percent(*bytes) {
+                Err(error) => self.unreadable.push((address.clone(), error.clone())),
+                Ok(percent) if percent >= QUOTA_WARNING_PERCENT => {
+                    self.near_quota.push((address.clone(), percent));
                 }
+                Ok(_) => continue,
+            }
+            if size.at < now {
+                self.earlier.insert(address.clone(), size.at);
             }
         }
         self.near_quota
@@ -1187,6 +1289,9 @@ pub(super) struct History {
     /// Where time was up before all of it was read: what came before this was
     /// not.
     pub(super) from: Option<i64>,
+    /// When the record itself begins, if it does not go back that far: it may
+    /// be new, or only so many entries are kept.
+    pub(super) begins: Option<i64>,
 }
 
 /// How much of the record is read at once. In between, the database can be
@@ -1213,6 +1318,7 @@ pub(super) fn history(
     let path = crate::tracking::tracking_db_path(mail_root);
     let mut found = History::default();
     if !path.exists() {
+        found.begins = Some(now);
         return Ok(found);
     }
     // A server that connects to its own public address, as this check does,
@@ -1234,6 +1340,13 @@ pub(super) fn history(
     // Whether that was all that is wanted.
     let mut read = || -> Result<bool> {
         let conn = open_existing(&path, deadline)?;
+        let oldest = conn.query_row("SELECT MIN(timestamp_ms) FROM events", [], |row| {
+            row.get::<_, Option<i64>>(0)
+        })?;
+        found.begins = match oldest {
+            Some(at) => (at > first).then_some((at / 1000).min(now)),
+            None => Some(now),
+        };
         let mut statement = conn.prepare(
             "SELECT timestamp_ms, id, service IS 'smtpd' AND direction IS 'inbound',
                     service IS 'smtpd' AND kind IS 'message' AND phase IS 'accepted',
@@ -1536,6 +1649,15 @@ fn take_in(
     });
 }
 
+/// Why there is an end to it when either `most` were looked at or time is up.
+pub(super) fn cut(time: &Deadline, most: usize) -> Cut {
+    if time.is_over() {
+        Cut::Time
+    } else {
+        Cut::Many(most)
+    }
+}
+
 fn mailbox_of(mail_root: &Path, path: &Path) -> Option<PathBuf> {
     let mut parts = path.strip_prefix(mail_root).ok()?.components();
     Some(mail_root.join(parts.next()?).join(parts.next()?))
@@ -1597,7 +1719,7 @@ pub(super) fn files(
         let path = PathBuf::from(name);
         look(&path, true, link(&path).as_ref());
     }
-    let mut partly = false;
+    let mut partly = None;
     // What is reached through a link comes last: anybody who can write in the
     // mail folder can make thousands, each of which takes long to follow.
     let mut places = VecDeque::new();
@@ -1610,7 +1732,7 @@ pub(super) fn files(
     };
     for (number, entry) in read(mail_root)?.flatten().enumerate() {
         if number >= MAX_ENTRIES || time.is_over() {
-            partly = true;
+            partly = Some(cut(&time, MAX_ENTRIES));
             break;
         }
         take_in(entry, &top, &mut places, &mut linked);
@@ -1626,7 +1748,7 @@ pub(super) fn files(
         }
         while let Some(mut place) = places.pop_front() {
             if time.is_over() {
-                partly = true;
+                partly.get_or_insert(Cut::Time);
                 break;
             }
             if place.depth > 1 {
@@ -1650,7 +1772,7 @@ pub(super) fn files(
             {
                 seen += 1;
                 if seen > MAX_ENTRIES || time.is_over() {
-                    partly = true;
+                    partly.get_or_insert(cut(&time, MAX_ENTRIES));
                     break;
                 }
                 take_in(entry, &place, &mut places, &mut linked);
@@ -1660,7 +1782,7 @@ pub(super) fn files(
         if owner.is_none() {
             continue;
         }
-        partly |= !look_into(mailboxes, &time, |path, through| {
+        let all = look_into(mailboxes, &time, |path, through| {
             // Nearly all are as they should be, and there are many.
             let meta = std::fs::symlink_metadata(path).ok()?;
             let is_link = meta.is_symlink();
@@ -1683,8 +1805,14 @@ pub(super) fn files(
                 .or_else(|| through.clone());
             look(path, false, through.as_ref()).then_some(through)
         });
+        if !all {
+            partly.get_or_insert(Cut::Time);
+        }
     }
-    found.partly = partly || strangers.get() >= MAX_FOREIGN;
+    if strangers.get() >= MAX_FOREIGN {
+        partly = Some(Cut::Enough(MAX_FOREIGN));
+    }
+    found.partly = partly;
     // New domains are made in the one, and SQLite makes files beside the
     // database. The folders may be root's and open to a group.
     for folder in folders {
@@ -1763,14 +1891,15 @@ fn follow_first(links: &mut BTreeMap<PathBuf, (PathBuf, Option<PathBuf>)>, deadl
 pub(super) fn queue(mail_root: &Path, now: i64, deadline: &Deadline) -> Result<Queue> {
     let mut found = Queue::default();
     let outbound = mail_root.join("outbound");
-    let partly = std::cell::Cell::new(false);
+    let partly = std::cell::Cell::new(None);
+    let cut_short = |why| partly.set(partly.get().or(Some(why)));
     let messages = |directory: PathBuf| -> Result<Vec<PathBuf>> {
         match std::fs::read_dir(&directory) {
             Ok(entries) => {
                 let mut messages = Vec::new();
                 for entry in entries.flatten() {
                     if messages.len() == MAX_QUEUE_FILES || deadline.is_over() {
-                        partly.set(true);
+                        cut_short(cut(deadline, MAX_QUEUE_FILES));
                         break;
                     }
                     let path = entry.path();
@@ -1790,7 +1919,7 @@ pub(super) fn queue(mail_root: &Path, now: i64, deadline: &Deadline) -> Result<Q
             found.waiting += 1;
             // They are counted all the same.
             if deadline.is_over() {
-                partly.set(true);
+                cut_short(Cut::Time);
                 continue;
             }
             let control = read_control(&message);
@@ -1809,8 +1938,11 @@ pub(super) fn queue(mail_root: &Path, now: i64, deadline: &Deadline) -> Result<Q
     found.failed = messages(outbound.join("failed"))?
         .iter()
         .take_while(|_| {
-            partly.set(partly.get() || deadline.is_over());
-            !deadline.is_over()
+            let over = deadline.is_over();
+            if over {
+                cut_short(Cut::Time);
+            }
+            !over
         })
         .filter_map(|path| std::fs::metadata(path).ok())
         // The change time is when it was moved there.

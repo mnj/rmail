@@ -19,7 +19,8 @@ pub(super) const LOCKED: &str = "the database is locked by another program";
 const LOCK_TIME: Duration = Duration::from_secs(5);
 /// After how many of SQLite's steps the time is looked at. Each may have to
 /// wait for the disk.
-const STEPS: i32 = 100;
+/// The tests have time run out at each of them, down to the first.
+const STEPS: i32 = if cfg!(test) { 1 } else { 100 };
 
 #[derive(Debug, Clone)]
 pub(super) struct Deadline {

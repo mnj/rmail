@@ -15,7 +15,9 @@ use super::access::{Found, ServiceUser};
 use super::chain::Chain;
 use super::deadline::Deadline;
 use super::dismissed::Extent;
-use super::local::{self, Accounts, Disk, Files, Looked, Queue, Refusal, Renewal, Service, Sizes};
+use super::local::{
+    self, Accounts, Cut, Disk, Files, Looked, Queue, Quota, Refusal, Renewal, Service, Sizes,
+};
 use super::outbound::{Finding, Observed};
 use super::probe::{self, Answer, Policy, Web, look_up_with};
 use super::*;
@@ -238,6 +240,7 @@ fn sample() -> Local {
     local.files = Ok(Files::default());
     local.queue = Ok(Queue::default());
     local.inbound = Ok(Some(NOW - 3600));
+    local.history_begins = None;
     local.outbound = Some(Observed {
         at: NOW - 600,
         port25: Finding::Good(None),
@@ -1478,10 +1481,11 @@ async fn disks_files_and_the_queue_are_looked_at() {
     );
     // Not to have looked at all of it is not to have found nothing.
     assert_eq!(
-        after(id, files(|it| it.partly = true)).await,
+        after(id, files(|it| it.partly = Some(Cut::Time))).await,
         Some(NotChecked)
     );
-    let both = |it: &mut Files| (it.partly, it.foreign) = (true, vec!["/srv/mail".into()]);
+    let both =
+        |it: &mut Files| (it.partly, it.foreign) = (Some(Cut::Time), vec!["/srv/mail".into()]);
     assert_eq!(after(id, files(both)).await, Some(Warning));
     let closed = |local: &mut Local, _: &mut Probes| {
         local.config.global.mail_root = "/srv/mail".into();
@@ -2033,6 +2037,14 @@ fn looking_for_damage_has_a_time_limit() {
     assert_eq!(looked.through, 1);
 }
 
+fn quota(address: &str, bytes: i64) -> Quota {
+    Quota {
+        address: address.to_string(),
+        bytes,
+        created: Some(NOW - DAY),
+    }
+}
+
 /// The count of an account's own database, which its quota is held against.
 #[test]
 fn a_mailbox_whose_database_is_damaged_is_named() {
@@ -2082,13 +2094,13 @@ fn an_account_that_is_being_updated_is_not_damaged() {
     open("carol")
         .execute_batch("CREATE TABLE account_settings (singleton INTEGER, quota_bytes INTEGER)")
         .unwrap();
-    let quota = |account: &str| (format!("{account}@{DOMAIN}"), 100);
+    let quota = |account: &str| quota(&format!("{account}@{DOMAIN}"), 100);
     let mut accounts = Accounts {
         quotas: ["bob", "carol", "alice"].map(quota).into(),
         ..Accounts::default()
     };
     let mut sizes = Sizes::default();
-    accounts.measure(mail, &mut sizes, &Deadline::far());
+    accounts.measure(mail, &mut sizes, NOW, &Deadline::far());
     assert_eq!(accounts.unreadable, []);
     assert_eq!(accounts.near_quota, [("alice@example.com".to_string(), 95)]);
     assert_eq!(accounts.not_measured, 1);
@@ -2098,7 +2110,7 @@ fn an_account_that_is_being_updated_is_not_damaged() {
         quotas: accounts.quotas,
         ..Accounts::default()
     };
-    again.measure(mail, &mut sizes, &Deadline::of(Duration::ZERO));
+    again.measure(mail, &mut sizes, NOW, &Deadline::of(Duration::ZERO));
     assert_eq!(again.near_quota, accounts.near_quota);
     assert_eq!(again.not_measured, 1);
 }
@@ -2128,10 +2140,12 @@ fn every_mailbox_has_its_turn() {
     }
     let look = |sizes: &mut Sizes, time| {
         let mut accounts = Accounts {
-            quotas: (0..many).map(|number| (account(number), 100)).collect(),
+            quotas: (0..many)
+                .map(|number| quota(&account(number), 100))
+                .collect(),
             ..Accounts::default()
         };
-        accounts.measure(mail, sizes, &time);
+        accounts.measure(mail, sizes, NOW, &time);
         accounts
     };
     let mut sizes = Sizes::default();
@@ -2156,7 +2170,7 @@ fn every_mailbox_has_its_turn() {
     std::fs::remove_file(path).unwrap();
     assert!(look(&mut sizes, Deadline::far()).unreadable.is_empty());
     let mut none = Accounts::default();
-    none.measure(mail, &mut sizes, &Deadline::far());
+    none.measure(mail, &mut sizes, NOW, &Deadline::far());
     assert_eq!(
         look(&mut sizes, Deadline::of(Duration::ZERO)).not_measured,
         many
@@ -2170,6 +2184,121 @@ fn every_mailbox_has_its_turn() {
     };
     let first = begin();
     assert!((0..10_000).any(|_| begin() != first));
+}
+
+/// What was put right is seen at the next check and not a round later, and
+/// what there was no time to look at again says how old it is.
+#[test]
+fn what_is_wrong_with_a_mailbox_is_looked_at_again_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let mail = dir.path();
+    let state = |number: usize| {
+        let path = crate::imap_state::state_db_path(mail, DOMAIN, &format!("user{number:03}"));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        path
+    };
+    let holds = |number: usize, bytes: i64| {
+        std::fs::remove_file(state(number)).unwrap_or_default();
+        let conn = Connection::open(state(number)).unwrap();
+        conn.execute_batch(&format!(
+            "CREATE TABLE account_settings (singleton INTEGER, used_bytes INTEGER);
+             INSERT INTO account_settings VALUES (1, {bytes});"
+        ))
+        .unwrap();
+    };
+    let address = |number: usize| format!("user{number:03}@{DOMAIN}");
+    for number in 0..3 {
+        std::fs::write(state(number), "x".repeat(5000)).unwrap();
+    }
+    let look = |sizes: &mut Sizes, now: i64, some: &[usize], time: &Deadline| {
+        let mut accounts = Accounts {
+            quotas: some.iter().map(|it| quota(&address(*it), 100)).collect(),
+            ..Accounts::default()
+        };
+        accounts.measure(mail, sizes, now, time);
+        accounts
+    };
+    let none = Deadline::of(Duration::ZERO);
+
+    // Three of which two are put right, with next to no time each time.
+    let mut sizes = Sizes::default();
+    let three = [0, 1, 2];
+    let found = look(&mut sizes, NOW, &three, &Deadline::far());
+    assert_eq!((found.unreadable.len(), found.earlier.len()), (3, 0));
+    let found = look(&mut sizes, NOW + 7200, &three, &none);
+    assert_eq!((found.unreadable.len(), found.earlier.len()), (3, 3));
+    let mut local = healthy();
+    local.now = NOW + 7200;
+    local.accounts = Ok(found);
+    let report = evaluate(&local, None);
+    let text = detail(&report, "data_readable");
+    assert!(
+        text.contains("user001@example.com, as seen 2 hours ago"),
+        "{text}"
+    );
+    holds(0, 5);
+    holds(1, 95);
+    let found = look(&mut sizes, NOW + 7300, &three, &Deadline::far());
+    assert_eq!(found.unreadable.len(), 1);
+    assert_eq!(found.near_quota, [(address(1), 95)]);
+    assert!(found.earlier.is_empty());
+    let found = look(&mut sizes, NOW + 7300 + 7200, &three, &none);
+    local.now = NOW + 7300 + 7200;
+    local.accounts = Ok(found);
+    let report = evaluate(&local, None);
+    let text = detail(&report, "mailbox_quota");
+    assert!(
+        text.contains("user001@example.com (95% 2 hours ago)"),
+        "{text}"
+    );
+
+    // The address is somebody else's by now, and nothing is known of theirs.
+    let mut accounts = Accounts {
+        quotas: vec![Quota {
+            created: Some(NOW + 1),
+            ..quota(&address(2), 100)
+        }],
+        ..Accounts::default()
+    };
+    accounts.measure(mail, &mut sizes, NOW + 20_000, &none);
+    assert_eq!((accounts.unreadable.len(), accounts.not_measured), (0, 1));
+
+    // It comes before all others, wherever those go on. With hardly more time
+    // each time, one that is enough for it is not enough for many.
+    let all = (0..40).collect::<Vec<_>>();
+    for number in 0..39 {
+        holds(number, 5);
+    }
+    std::fs::write(state(39), "x".repeat(5000)).unwrap();
+    let mut sizes = Sizes::default();
+    look(&mut sizes, NOW, &all, &Deadline::far());
+    let mut time = Duration::from_micros(20);
+    loop {
+        sizes.next = Some(address(0));
+        let found = look(&mut sizes, NOW + 1, &all, &Deadline::of(time));
+        assert_eq!((found.unreadable.len(), found.not_measured), (1, 0));
+        if found.earlier.is_empty() {
+            break;
+        }
+        time = time * 11 / 10;
+    }
+    assert!(sizes.next < Some(address(39)), "{:?}", sizes.next);
+
+    // However many are wrong, the others have their turn as well.
+    let mut sizes = Sizes::default();
+    let many = local::MAX_AGAIN + 20;
+    let all = (0..many).collect::<Vec<_>>();
+    for number in all.iter().skip(1) {
+        std::fs::write(state(*number), "x".repeat(5000)).unwrap();
+    }
+    look(&mut sizes, NOW, &all, &Deadline::far());
+    let mut time = Duration::from_micros(20);
+    let mut turns = BTreeSet::new();
+    while turns.len() < 5 {
+        look(&mut sizes, NOW + 1, &all, &Deadline::of(time));
+        turns.insert(sizes.next.clone());
+        time = time * 11 / 10;
+    }
 }
 
 /// A service that keeps the database locked is not a slow disk.
@@ -2273,10 +2402,11 @@ fn a_server_that_is_not_there_is_not_made() {
 fn an_old_database_is_read_as_it_is() {
     let server = Server::new();
     server.sql(
-        "CREATE TABLE mailboxes(address TEXT PRIMARY KEY, password_hash TEXT, quota_bytes INTEGER);
+        "CREATE TABLE mailboxes(address TEXT PRIMARY KEY, password_hash TEXT, created_at INTEGER,
+                                quota_bytes INTEGER);
          CREATE TABLE aliases(address TEXT PRIMARY KEY, targets TEXT NOT NULL);
          CREATE TABLE catchalls(domain TEXT PRIMARY KEY, target TEXT);
-         INSERT INTO mailboxes VALUES ('alice@example.com', NULL, NULL);",
+         INSERT INTO mailboxes VALUES ('alice@example.com', NULL, NULL, NULL);",
     );
     let local = server.gather();
     assert_eq!(local.accounts.as_ref().unwrap().addresses.len(), 1);
@@ -2370,7 +2500,7 @@ fn what_is_in_a_mailbox_is_looked_at() {
     let look = || local::files(&mail, &db, Some(&user), &Deadline::far()).unwrap();
     let files = look();
     assert!(files.foreign.is_empty(), "{:?}", files.foreign);
-    assert!(files.closed.is_empty() && !files.partly);
+    assert!(files.closed.is_empty() && files.partly.is_none());
 
     let mut tried = 0;
     for path in paths.iter().filter(|path| path.starts_with(&account)) {
@@ -2386,7 +2516,8 @@ fn what_is_in_a_mailbox_is_looked_at() {
         std::fs::write(account.join(number.to_string()), "").unwrap();
     }
     let files = look();
-    assert_eq!((files.foreign.len(), files.partly), (2_000, true));
+    let enough = Some(Cut::Enough(2_000));
+    assert_eq!((files.foreign.len(), files.partly), (2_000, enough));
 }
 
 #[test]
@@ -2673,6 +2804,7 @@ async fn no_part_that_was_cut_short_is_in_order() {
         still_listening: _,
         busiest_day: _,
         history_from: _,
+        history_begins: _,
         domains: _,
         services: _,
         certificate: _,
@@ -2767,17 +2899,19 @@ async fn no_part_that_was_cut_short_is_in_order() {
         .map(|it| it.id.as_str());
     let known = known.collect::<BTreeSet<_>>();
     let mut looked_for = BTreeSet::new();
-    let mut check = |part: &str, local: &Local, ids: &[&'static str], named: &str| {
+    // Whatever no other check answers for is told of with the server's data.
+    let mut check = |part: &str, local: &Local, ids: &[&'static str], data, named: &str| {
         let report = evaluate(local, Some(&probes));
-        for id in ids.iter().chain(&["data_readable"]) {
+        for id in ids {
             assert_ne!(result(&report, id), Some(Outcome::Ok), "{part}: {id}");
             assert_ne!(result(&report, id), Some(Outcome::Problem), "{part}: {id}");
             looked_for.insert(*id);
         }
-        assert_eq!(result(&report, "data_readable"), Some(Outcome::NotChecked));
+        assert_eq!(result(&report, "data_readable"), Some(data), "{part}");
         let text = detail(&report, "data_readable");
         assert!(text.contains(named), "{part}: {text}");
     };
+    let not_checked = Outcome::NotChecked;
     for (part, cut, ids) in unread {
         for (why, named) in [
             (super::deadline::TOO_LONG, "not enough time to look at "),
@@ -2788,7 +2922,7 @@ async fn no_part_that_was_cut_short_is_in_order() {
         ] {
             let mut local = healthy();
             cut(&mut local, why.to_string());
-            check(part, &local, ids, named);
+            check(part, &local, ids, not_checked, named);
         }
     }
 
@@ -2805,19 +2939,29 @@ async fn no_part_that_was_cut_short_is_in_order() {
         "files",
         &local,
         &["data_permissions"],
-        "all of the mail folders",
+        Outcome::Ok,
+        "Only part of the mail folders was looked at",
     );
     let mut local = healthy();
     local.queue = Ok(local::queue(&mail, now, &none).unwrap());
-    check("queue", &local, &["queue"], "all of the queue");
+    check(
+        "queue",
+        &local,
+        &["queue"],
+        Outcome::Ok,
+        "Only part of the queue was looked at",
+    );
     let mut local = healthy();
     let accounts = local.accounts.as_mut().unwrap();
-    accounts.quotas = (0..300).map(|it| (format!("{it}@{DOMAIN}"), 1)).collect();
-    accounts.measure(&mail, &mut Sizes::default(), &none);
+    accounts.quotas = (0..300)
+        .map(|it| quota(&format!("{it}@{DOMAIN}"), 1))
+        .collect();
+    accounts.measure(&mail, &mut Sizes::default(), now, &none);
     check(
         "sizes",
         &local,
         &["mailbox_quota"],
+        not_checked,
         "the databases of 300 mailboxes",
     );
     let mut local = healthy();
@@ -2827,7 +2971,8 @@ async fn no_part_that_was_cut_short_is_in_order() {
         "history",
         &local,
         &["inbound_reachable"],
-        "all of the record of connections",
+        Outcome::Ok,
+        "Of the record of connections, only the last 2 hours could be read in time.",
     );
     let mut local = healthy();
     for service in local.services.as_mut().unwrap() {
@@ -2862,7 +3007,7 @@ async fn no_part_that_was_cut_short_is_in_order() {
             "2 tables of"
         };
         local.database = Ok(looked);
-        check("tables", &local, &[], named);
+        check("tables", &local, &[], not_checked, named);
     }
     // Whatever is not in order anyway shows nothing. These are only there when
     // there is something to say.
@@ -2870,6 +3015,84 @@ async fn no_part_that_was_cut_short_is_in_order() {
     for id in looked_for {
         assert!(known.contains(id) || others.contains(&id), "{id}");
     }
+}
+
+/// Checking again helps where there was no time, and not where there is more
+/// than is ever looked at.
+#[test]
+fn the_reason_is_the_true_one() {
+    for (cut, files, queue) in [
+        (
+            Cut::Time,
+            "in the time there is",
+            Some("not enough time to look at each"),
+        ),
+        (
+            Cut::Many(1234),
+            "no more than 1234 files and folders",
+            Some("holds more than 1234 files"),
+        ),
+        (Cut::Enough(1234), "After the first 1234 that belong", None),
+    ] {
+        let mut local = healthy();
+        local.files.as_mut().unwrap().partly = Some(cut);
+        local.queue.as_mut().unwrap().partly = Some(cut);
+        let report = evaluate(&local, None);
+        for (id, named) in [("data_permissions", Some(files)), ("queue", queue)] {
+            let text = detail(&report, id);
+            assert_eq!(result(&report, id), Some(Outcome::NotChecked), "{id}");
+            assert!(text.contains(named.unwrap_or_default()), "{text}");
+            assert_eq!(text.contains("time"), cut == Cut::Time, "{text}");
+        }
+        let text = detail(&report, "data_readable");
+        assert!(
+            text.contains("Only part of the mail folders and the queue"),
+            "{text}"
+        );
+        assert!(!text.contains("slow or busy"), "{text}");
+    }
+    let mut local = healthy();
+    let queue = local.queue.as_mut().unwrap();
+    (queue.failed, queue.partly) = (20, Some(Cut::Many(20)));
+    let report = evaluate(&local, None);
+    assert!(detail(&report, "queue").starts_with("At least 20 messages could not"));
+    assert_eq!(local::cut(&Deadline::far(), 7), Cut::Many(7));
+    assert_eq!(local::cut(&Deadline::of(Duration::ZERO), 7), Cut::Time);
+}
+
+/// However little time there was, a person reads why and not what SQLite
+/// calls it.
+#[test]
+fn time_that_is_up_is_said_in_words() {
+    let server = Server::set_up();
+    server.sql(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2000)
+         INSERT INTO mailboxes (address, quota_bytes) SELECT i || '@example.com', 1 FROM n;",
+    );
+    let config = server.config();
+    let mut time = Duration::ZERO;
+    let mut failed = 0;
+    loop {
+        let found = Local::gather_by(&config, &Deadline::of(time), &Memory::default());
+        let said = match &found {
+            Ok(local) => {
+                let checks = evaluate(local, None).checks;
+                checks.into_iter().map(|it| it.detail).collect::<String>()
+            }
+            Err(error) => {
+                failed += 1;
+                format!("{error:#}")
+            }
+        };
+        assert!(!said.contains("interrupted"), "{said}");
+        if found.is_err() {
+            assert!(said.contains(super::deadline::TOO_LONG), "{said}");
+        } else if time > Duration::from_secs(1) {
+            break;
+        }
+        time = (time * 3 / 2).max(Duration::from_micros(50));
+    }
+    assert!(failed > 0);
 }
 
 /// One damaged mailbox is a problem however many there was no time for.
@@ -2896,9 +3119,9 @@ fn what_there_was_time_for_is_said() {
     let mut local = healthy();
     local.inbound = Ok(None);
     local.history_from = Some(local.now - 3 * 3600);
-    local.accounts.as_mut().unwrap().quotas = vec![("alice@example.com".into(), 1); 3];
+    local.accounts.as_mut().unwrap().quotas = vec![quota("alice@example.com", 1); 3];
     local.accounts.as_mut().unwrap().not_measured = 2;
-    local.queue.as_mut().unwrap().partly = true;
+    local.queue.as_mut().unwrap().partly = Some(Cut::Time);
     local.queue.as_mut().unwrap().waiting = 7;
     let report = evaluate(&local, None);
     for (id, part) in [
@@ -2967,6 +3190,58 @@ fn a_limit_is_only_suggested_by_what_can_carry_it() {
     );
 }
 
+/// Nobody can have come in, or sent anything, before the record begins.
+#[test]
+fn a_short_record_says_how_long_it_is() {
+    let said = |begins: Option<i64>| {
+        let mut local = healthy();
+        local.inbound = Ok(None);
+        local.busiest_day = 100;
+        local.history_begins = begins.map(|age| local.now - age);
+        local
+            .config
+            .security
+            .submission_max_messages_per_user_per_day = 0;
+        let report = evaluate(&local, None);
+        assert_eq!(result(&report, "data_readable"), Some(Outcome::Ok));
+        let id = "inbound_reachable";
+        assert_eq!(result(&report, id), Some(Outcome::NotChecked));
+        let inbound = detail(&report, id).to_string();
+        let mut checks = report.checks.into_iter();
+        let fix = checks.find(|it| it.id == "sending_limits");
+        let fix = fix.unwrap().fix.unwrap();
+        (inbound, fix.text, fix.commands.len())
+    };
+    let (inbound, limit, commands) = said(Some(0));
+    assert!(inbound.contains("has only just begun"), "{inbound}");
+    assert!(limit.contains("covers less than a minute"), "{limit}");
+    assert_eq!(commands, 0);
+    let (inbound, limit, commands) = said(Some(5 * 3600));
+    assert!(
+        inbound.contains("the last 5 hours, and the record"),
+        "{inbound}"
+    );
+    assert!(limit.contains("covers the last 5 hours"), "{limit}");
+    assert_eq!(commands, 0);
+    let (inbound, limit, commands) = said(Some(3 * DAY));
+    assert!(
+        inbound.contains("in the last 3 days, and the record"),
+        "{inbound}"
+    );
+    assert!(
+        limit.contains("the busiest day of the last 3 days"),
+        "{limit}"
+    );
+    assert_eq!(commands, 2);
+    let (inbound, limit, commands) = said(None);
+    assert!(inbound.contains("in the last 7 days."), "{inbound}");
+    assert!(
+        limit.contains("the busiest day of the last week"),
+        "{limit}"
+    );
+    assert_eq!(commands, 2);
+}
+
 /// The history as the services write it, and what becomes of it.
 #[test]
 fn the_history_of_this_version_is_read() {
@@ -3005,6 +3280,7 @@ fn the_history_of_this_version_is_read() {
     record(&mail, events.clone()).unwrap();
     let local = server.gather();
     assert_eq!((&local.inbound, local.history_from), (&Ok(None), None));
+    assert_eq!(local.history_begins, Some(local.now));
     events.clear();
     events.push(event(
         now - 100,
@@ -3026,6 +3302,16 @@ fn the_history_of_this_version_is_read() {
     let local = server.gather();
     assert_eq!(local.inbound, Ok(Some(now - 100)));
     assert_eq!((local.busiest_day, local.history_from), (700, None));
+    assert_eq!(local.history_begins, Some(now - 899));
+    let old = event(
+        now - 8 * DAY,
+        "connection",
+        "opened",
+        "10.0.0.1:1",
+        "10.0.0.2:25",
+    );
+    record(&mail, vec![old]).unwrap();
+    assert_eq!(server.gather().history_begins, None);
 
     // Damage to it stops no mail, and a backup is not what it needs.
     for end in ["-wal", "-shm"] {
@@ -3048,6 +3334,11 @@ fn the_history_of_this_version_is_read() {
     );
     let text = &check.fix.as_ref().unwrap().text;
     assert!(text.contains("move the folder _tracking"), "{text}");
+    assert!(
+        text.contains("no longer be looked up in the console"),
+        "{text}"
+    );
+    assert!(text.contains("You can keep the folder"), "{text}");
     assert!(!text.contains("newest backup"), "{text}");
 }
 
@@ -3089,7 +3380,7 @@ fn links_are_looked_at_after_what_is_really_there() {
                 assert!(files.foreign.contains(path), "{}", path.display());
             }
         }
-        if !files.partly {
+        if files.partly.is_none() {
             // Those in a mailbox are looked at in the end as well.
             assert!(
                 files
@@ -3132,18 +3423,19 @@ fn every_part_ends_when_time_is_up() {
         (Deadline::far(), true),
     ] {
         let files = local::files(&mail, &db, None, &deadline).unwrap();
-        assert_eq!(files.partly, !all);
+        assert_eq!(files.partly, (!all).then_some(Cut::Time));
         let written = local::written_directories(&mail, &db, &deadline);
         assert_eq!(written.all, all);
         assert_eq!(written.directories.contains(&"/usr".into()), all);
-        assert_eq!(local::queue(&mail, now, &deadline).unwrap().partly, !all);
+        let queue = local::queue(&mail, now, &deadline).unwrap();
+        assert_eq!(queue.partly, (!all).then_some(Cut::Time));
         let newest = local::newest_backup(backups.path(), &deadline);
         assert_eq!(newest.is_ok(), all);
         let mut accounts = local::Accounts {
-            quotas: vec![("alice@example.com".into(), 1)],
+            quotas: vec![quota("alice@example.com", 1)],
             ..Default::default()
         };
-        accounts.measure(&mail, &mut Sizes::default(), &deadline);
+        accounts.measure(&mail, &mut Sizes::default(), now, &deadline);
         assert_eq!(accounts.not_measured, usize::from(!all));
     }
 }
@@ -3175,7 +3467,8 @@ fn links_that_lead_through_many_others_are_not_all_followed() {
     let written = local::written_directories(&mail, &db, &short);
     assert!(!written.all);
     let short = Deadline::of(Duration::from_millis(20));
-    assert!(local::files(&mail, &db, None, &short).unwrap().partly);
+    let files = local::files(&mail, &db, None, &short).unwrap();
+    assert_eq!(files.partly, Some(Cut::Time));
 
     // With all the time there is, only those that are named are followed.
     for number in 0..1980 {
@@ -3183,7 +3476,7 @@ fn links_that_lead_through_many_others_are_not_all_followed() {
     }
     if !crate::privileges::is_root() {
         let files = local::files(&mail, &db, None, &Deadline::far()).unwrap();
-        assert_eq!((files.links.len(), files.partly), (20, false));
+        assert_eq!((files.links.len(), files.partly), (20, None));
         let known = files
             .links
             .values()
@@ -3212,7 +3505,11 @@ fn only_a_public_address_shows_that_mail_can_come_in() {
     let server = Server::set_up();
     let listener = serde_json::json!(["[::]:25"]);
     server.set(&[("global.listeners.smtp", listener)]);
-    assert_eq!(server.gather().inbound, Ok(None));
+    let local = server.gather();
+    assert_eq!(
+        (&local.inbound, local.history_begins),
+        (&Ok(None), Some(local.now))
+    );
     let path = crate::tracking::tracking_db_path(&server.mail_root());
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     let conn = Connection::open(&path).unwrap();
