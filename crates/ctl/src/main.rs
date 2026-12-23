@@ -356,7 +356,7 @@ enum SettingsAction {
     List,
     /// Print one setting as JSON
     Get { key: String },
-    /// Store a setting. VALUE is JSON (e.g. 42, true, ["[::]:25"]) or plain text
+    /// Store a setting. VALUE is JSON (e.g. 42, true, ["0.0.0.0:25", "[::]:25"]) or plain text
     Set { key: String, value: String },
     /// Remove a stored setting so its default applies
     Unset { key: String },

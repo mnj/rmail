@@ -84,7 +84,7 @@ export function SettingControl({ setting, value, onChange, labels }: { setting: 
           {...named}
           rows={Math.max(2, Math.min(6, (Array.isArray(effective) ? effective.length : 0) + 1))}
           value={listToText(effective)}
-          placeholder={kind.type === 'address_list' ? 'One address per line, e.g. [::]:25 or 127.0.0.1:8080' : 'One value per line'}
+          placeholder={kind.type === 'address_list' ? 'One address per line, e.g. 0.0.0.0:25 and [::]:25' : 'One value per line'}
           onChange={(event) => onChange(textToList(event.target.value))}
           spellCheck={false}
         />
