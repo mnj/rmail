@@ -199,13 +199,14 @@ fn same_for_attendees(one: &Component, other: &Component) -> bool {
                     || !series.is_some_and(|series| repeats_series(component, series))
             })
             .map(|component| content_lines(component, &[]))
-            .collect::<Vec<_>>()
+            .collect::<BTreeSet<_>>()
     };
     content(one, other) == content(other, one)
 }
 
 /// The properties of `component` that attendees see, in a fixed order and
-/// without those named in `except`.
+/// without those named in `except`. Whether the event makes the organizer
+/// busy, and who else may read it, is theirs alone.
 fn content_lines(component: &Component, except: &[&str]) -> Vec<String> {
     let mut lines = component
         .properties
@@ -213,12 +214,32 @@ fn content_lines(component: &Component, except: &[&str]) -> Vec<String> {
         .filter(|property| {
             !matches!(
                 property.name.as_str(),
-                "DTSTAMP" | "LAST-MODIFIED" | "CREATED" | "SEQUENCE" | "ATTENDEE"
+                "DTSTAMP"
+                    | "LAST-MODIFIED"
+                    | "CREATED"
+                    | "SEQUENCE"
+                    | "ATTENDEE"
+                    | "TRANSP"
+                    | "CLASS"
             ) && !property.name.starts_with("X-")
                 && !except.contains(&property.name.as_str())
         })
-        .map(|property| {
-            let mut property = property.clone();
+        .flat_map(|property| {
+            // Clients list several dates in one line, or write one each.
+            let values = if matches!(property.name.as_str(), "EXDATE" | "RDATE") {
+                property.value.split(',').map(str::trim).collect()
+            } else {
+                vec![property.value.as_str()]
+            };
+            values
+                .into_iter()
+                .map(|value| Property {
+                    value: value.to_string(),
+                    ..property.clone()
+                })
+                .collect::<Vec<_>>()
+        })
+        .map(|mut property| {
             if property.name == "ORGANIZER" {
                 property.value = address(&property.value).unwrap_or(property.value);
                 for param in SCHEDULING_PARAMS {
@@ -781,7 +802,8 @@ pub fn strip_force_send(calendar: &mut Component) -> bool {
 // Receiving
 
 /// The recipient's copy after a `REQUEST`: the organizer's version, with
-/// the recipient's alarms kept. A request with only some instances updates
+/// the recipient's alarms kept, and whether it shows them as busy and who
+/// may read it. A request with only some instances updates
 /// those in a copy of the series (RFC 5546 3.2.2); otherwise it replaces
 /// the copy, as it holds everything the recipient is invited to.
 pub fn apply_request(existing: Option<&Component>, message: &Component) -> Component {
@@ -818,11 +840,35 @@ pub fn apply_request(existing: Option<&Component>, message: &Component) -> Compo
     merged
 }
 
+/// What a recipient sets for themselves, on a phone for example.
+const OWN: &[&str] = &["TRANSP", "CLASS", "X-MICROSOFT-CDO-BUSYSTATUS"];
+
+/// Give an updated `component` what the recipient's copy `existing` has of
+/// [`OWN`], which for a new override is what its series has.
+fn keep_own(existing: Option<&Component>, component: &mut Component) {
+    let key = recurrence_key(component);
+    let Some(known) = existing.and_then(|existing| {
+        scheduled(existing)
+            .find(|known| recurrence_key(known) == key)
+            .or_else(|| master(existing))
+    }) else {
+        return;
+    };
+    component
+        .properties
+        .retain(|property| !OWN.contains(&property.name.as_str()));
+    let own = known.properties.iter();
+    component
+        .properties
+        .extend(own.filter(|p| OWN.contains(&p.name.as_str())).cloned());
+}
+
 fn request_copy(existing: Option<&Component>, message: &Component) -> Component {
     let mut copy = message.clone();
     copy.properties.retain(|property| property.name != "METHOD");
     strip_force_send(&mut copy);
     for component in scheduled_mut(&mut copy) {
+        keep_own(existing, component);
         if component.components.iter().any(|sub| sub.name == "VALARM") {
             continue;
         }
@@ -1612,6 +1658,40 @@ mod tests {
     }
 
     #[test]
+    fn an_update_keeps_what_guests_set_for_themselves() {
+        let guests = [("bob@example.test", "ACCEPTED")];
+        let sent = |summary: &str, more: &str| {
+            let event = event(&guests, summary, &format!("RRULE:FREQ=WEEKLY\r\n{more}"));
+            organizer_messages(None, Some(&event), ORGANIZER)
+                .remove(0)
+                .calendar
+        };
+        let first = apply_request(None, &sent("Plan", "TRANSP:OPAQUE\r\nCLASS:PUBLIC\r\n"));
+        assert!(first.to_text().contains("CLASS:PUBLIC"));
+        let mut own = first.clone();
+        for (name, value) in [
+            ("TRANSP", "TRANSPARENT"),
+            ("CLASS", "PRIVATE"),
+            ("X-MICROSOFT-CDO-BUSYSTATUS", "FREE"),
+        ] {
+            own.components[0].set_property(name, value);
+        }
+        let mut update = sent("Plans", "TRANSP:OPAQUE\r\n");
+        let mut occurrence = update.components[0].clone();
+        occurrence.properties.retain(|p| p.name != "RRULE");
+        occurrence.set_property("RECURRENCE-ID", "20261019T090000Z");
+        update.components.push(occurrence);
+        let now = apply_request(Some(&own), &update);
+        for component in &now.components {
+            let value = |name: &str| component.property(name).map(|p| p.value.as_str());
+            assert_eq!(value("SUMMARY"), Some("Plans"));
+            assert_eq!(value("TRANSP"), Some("TRANSPARENT"));
+            assert_eq!(value("CLASS"), Some("PRIVATE"));
+            assert_eq!(value("X-MICROSOFT-CDO-BUSYSTATUS"), Some("FREE"));
+        }
+    }
+
+    #[test]
     fn a_raised_sequence_or_an_alarm_is_nothing_to_tell_guests() {
         let guests = [("bob@example.test", "ACCEPTED")];
         let rule = "RRULE:FREQ=WEEKLY\r\nSEQUENCE:2\r\n";
@@ -1640,6 +1720,22 @@ mod tests {
         after.components.push(alone);
         assert!(organizer_messages(Some(&before), Some(&after), ORGANIZER).is_empty());
         assert!(organizer_messages(Some(&after), Some(&before), ORGANIZER).is_empty());
+        // Nor what is the organizer's own, or another order of the same.
+        let mut own = after.clone();
+        own.components[0].set_property("TRANSP", "TRANSPARENT");
+        own.components[0].set_property("CLASS", "PRIVATE");
+        own.components.reverse();
+        assert!(organizer_messages(Some(&after), Some(&own), ORGANIZER).is_empty());
+        let dates = |lines: &str| event(&guests, "Plan", &format!("{rule}{lines}"));
+        let (one, two) = ("20261026T090000Z", "20261102T090000Z");
+        let listed = dates(&format!("EXDATE:{one},{two}\r\n"));
+        let split = dates(&format!("EXDATE:{two}\r\nEXDATE:{one}\r\n"));
+        assert!(organizer_messages(Some(&listed), Some(&split), ORGANIZER).is_empty());
+        let fewer = dates(&format!("EXDATE:{two}\r\n"));
+        assert_eq!(
+            organizer_messages(Some(&listed), Some(&fewer), ORGANIZER).len(),
+            1
+        );
         // Their answers name the version they know.
         let mut kept = after.clone();
         assert!(keep_sequence(&before, &mut kept));
