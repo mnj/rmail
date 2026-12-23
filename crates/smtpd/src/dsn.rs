@@ -141,9 +141,9 @@ pub(crate) fn queue_failure_notification(
         let address = dsn_header_value(&recipient.address);
         // "452 4.2.2 text". The enhanced code becomes permanent: nobody will
         // try again.
-        let reply = recipient.status.unwrap_or(
-            "550 5.0.0 Delivered to some, but not all, of the people this address stands for",
-        );
+        let reply = recipient
+            .status
+            .unwrap_or("550 5.0.0 Not delivered to everyone this address stands for");
         let mut parts = reply.splitn(3, ' ');
         let _ = parts.next();
         let code = parts.next().unwrap_or("5.0.0");

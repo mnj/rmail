@@ -474,7 +474,9 @@ async fn a_partly_reached_alias_is_reported_as_such() {
         "{report}"
     );
     assert!(
-        report.contains("<staff@example.test>: Delivered to some, but not all, of the people"),
+        report.contains(
+            "<staff@example.test>: Not delivered to everyone this address stands for\r\n"
+        ),
         "{report}"
     );
     assert!(report.contains("\r\nStatus: 5.0.0\r\n"), "{report}");
@@ -693,6 +695,31 @@ async fn loops_are_reported_to_signed_in_senders_only() {
     assert_eq!(reply, ACCEPTED);
     let report = inside.queued_for("user@example.test").remove(0);
     assert!(report.contains("Status: 5.4.6\r\n"), "{report}");
+}
+
+#[tokio::test]
+async fn a_loop_does_not_hide_that_somebody_else_missed_the_message() {
+    let fixture = Fixture::new()
+        .quota("user@example.test", 50)
+        .alias("a@example.test", &["b@them.test", "user@example.test"]);
+    let from = "x@sender.test";
+    let to = ["postmaster@example.test", "a@example.test"];
+    fixture.send(from, &to, MESSAGE).await;
+    let looped = returned(&fixture.queued_for("b@them.test").remove(0));
+    let told = fixture.queued_for(from).len();
+    assert_eq!(fixture.send(from, &to, &looped).await, ACCEPTED);
+    let reports = fixture.queued_for(from);
+    assert_eq!(reports.len(), told + 1);
+    let not_everyone = "<a@example.test>: Not delivered to everyone this address stands for\r\n";
+    for report in reports {
+        assert!(report.contains(not_everyone), "{report}");
+        assert!(!report.contains("loop"), "{report}");
+        assert!(!report.contains("storage limit"), "{report}");
+    }
+
+    // With nobody else to reach, it is worth another try.
+    let reply = fixture.send(from, &to[1..], &looped).await;
+    assert!(reply.starts_with("452 4.2.2 "), "{reply}");
 }
 
 #[tokio::test]
