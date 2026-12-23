@@ -1,19 +1,21 @@
 // The list: search, what is chosen, and the messages by day.
 import React, { memo, useMemo, useRef } from 'react';
-import { AlertOctagon, AlertTriangle, Archive, FolderInput, Mail as MailIcon, MailOpen, Menu as MenuIcon, Paperclip, PenSquare, Plane, RefreshCw, Search, Sparkles, Star, Trash2, X } from 'lucide-react';
+import { AlertOctagon, AlertTriangle, Archive, FolderInput, Mail as MailIcon, MailOpen, Menu as MenuIcon, MoreHorizontal, Paperclip, PenSquare, Plane, RefreshCw, Search, Sparkles, Star, Trash2, X } from 'lucide-react';
 import { Group, Row, groupRows, recipients, refKey, rowDate } from '../maillist';
 import { formatRoute } from '../routes';
 import { Folder, can, hasFlag, methodLabel, splitAddress } from '../types';
-import { Banner, IconButton, Menu, plainClick } from '../ui';
+import { Banner, IconButton, Menu, plainClick, useNarrower } from '../ui';
 import { LabelChips, MoveItems } from './parts';
 import { Mail, PAGE, allowed, folderLabel } from './state';
 
 /** What a row does; one object for all rows and for good, so that only rows that change are drawn again. */
 type RowActions = Pick<Mail, 'openRow' | 'tick' | 'act' | 'removeLabel' | 'resolveSuggestion'>;
 
-const MessageRow = memo(function MessageRow({ m, href, folder, outgoing, date, open, ticked, actions }: {
-  m: Row; href: string; folder: Folder | undefined; outgoing: boolean; date: string; open: boolean; ticked: boolean; actions: React.RefObject<RowActions>;
+const MessageRow = memo(function MessageRow({ m, query, meaning, folder, outgoing, today, open, ticked, actions }: {
+  m: Row; query: string; meaning: boolean; folder: Folder | undefined; outgoing: boolean; today: string; open: boolean; ticked: boolean; actions: React.RefObject<RowActions>;
 }) {
+  // Writing dates takes longer than all the rest: only for rows that change, or when the day does.
+  const date = useMemo(() => rowDate(m.internal_date), [m.internal_date, today]); // eslint-disable-line react-hooks/exhaustive-deps
   const from = splitAddress(m.from);
   const unread = !hasFlag(m.flags, '\\Seen');
   const starred = hasFlag(m.flags, '\\Flagged');
@@ -25,7 +27,7 @@ const MessageRow = memo(function MessageRow({ m, href, folder, outgoing, date, o
         <input type="checkbox" aria-label={`Select ${m.subject || 'message'}`} checked={ticked}
           onChange={(event) => actions.current.tick(m, event.target.checked, (event.nativeEvent as MouseEvent).shiftKey)} />
       </label>
-      <a className="row-main" href={href} aria-current={open ? 'true' : undefined}
+      <a className="row-main" href={formatRoute({ view: 'mail', folder: m.folder, query, meaning, message: { uid: m.uid, uidvalidity: m.uidvalidity } })} aria-current={open ? 'true' : undefined}
         onClick={(event) => {
           if (event.shiftKey) {
             event.preventDefault();
@@ -80,6 +82,8 @@ export function List({ mail, offline, searchRef, canSearchMeaning, awayNote, onA
   const suggested = list.folder === 'INBOX' ? messages.filter((m) => m.suggestion).length : 0;
   const all = messages.length > 0 && checkedRows.length === messages.length;
   const unread = checkedRows.some((m) => !hasFlag(m.flags, '\\Seen'));
+  const head = useRef<HTMLDivElement>(null);
+  const narrow = useNarrower(head, 330);
   const shared = Boolean(current?.owner);
   const said = !list.loaded || loading ? '' : list.query ? (total ? `${total} result${total === 1 ? '' : 's'} for ${list.query}` : 'No messages match your search') : `${name}, ${total} message${total === 1 ? '' : 's'}`;
 
@@ -95,21 +99,37 @@ export function List({ mail, offline, searchRef, canSearchMeaning, awayNote, onA
         </form>
         <IconButton label="Refresh" onClick={mail.refresh}><RefreshCw size={16} className={loading ? 'spin' : ''} /></IconButton>
       </div>
-      <div className="list-head">
+      <div className="list-head" ref={head}>
         <label className="tick"><input type="checkbox" aria-label="Select all" disabled={!messages.length} checked={all} ref={(element) => { if (element) element.indeterminate = checkedRows.length > 0 && !all; }} onChange={(event) => mail.tickAll(event.target.checked)} /></label>
         {checkedRows.length > 0 ? (
           <div className="bulk" role="toolbar" aria-label="Selected messages">
-            <span>{checkedRows.length} selected</span>
+            <span>{checkedRows.length}<span className="word"> selected</span></span>
             {!shared && <IconButton label="Archive (e)" onClick={() => mail.act('archive', checkedRows)}><Archive size={16} /></IconButton>}
             {allowed(current, 'delete') && <IconButton label="Delete (#)" onClick={() => mail.act('delete', checkedRows)}><Trash2 size={16} /></IconButton>}
             {!shared && <>
               <IconButton label="Junk (!)" onClick={() => mail.act('junk', checkedRows)}><AlertOctagon size={16} /></IconButton>
               <Menu label="Move to…" icon={<FolderInput size={16} />} right>{(close) => <MoveItems mail={mail} refs={checkedRows} close={close} />}</Menu>
             </>}
-            {allowed(current, 'mark_read') && (unread
+            {allowed(current, 'mark_read') && !narrow && (unread
               ? <IconButton label="Mark read" onClick={() => mail.act('mark_read', checkedRows)}><MailOpen size={16} /></IconButton>
-              : <IconButton label="Mark unread" onClick={() => mail.act('mark_unread', checkedRows)}><MailIcon size={16} /></IconButton>)}
-            {allowed(current, 'flag') && <IconButton label="Star" className="when-wide" onClick={() => mail.act('flag', checkedRows)}><Star size={16} /></IconButton>}
+              : <IconButton label="Mark unread (u)" onClick={() => mail.act('mark_unread', checkedRows)}><MailIcon size={16} /></IconButton>)}
+            {(allowed(current, 'mark_read') || allowed(current, 'flag')) && (
+              <Menu label="More for the selection" icon={<MoreHorizontal size={16} />} right>
+                {(close) => {
+                  const item = (action: string, text: string, icon: React.ReactNode) => <button role="menuitem" onClick={() => { close(); mail.act(action, checkedRows); }}>{icon}{text}</button>;
+                  return <>
+                    {allowed(current, 'mark_read') && <>
+                      {item('mark_read', 'Mark read', <MailOpen size={16} />)}
+                      {item('mark_unread', 'Mark unread', <MailIcon size={16} />)}
+                    </>}
+                    {allowed(current, 'flag') && <>
+                      {item('flag', 'Star', <Star size={16} />)}
+                      {item('unflag', 'Unstar', <Star size={16} />)}
+                    </>}
+                  </>;
+                }}
+              </Menu>
+            )}
           </div>
         ) : <>
           <h1 title={title}>{title}</h1>
@@ -125,8 +145,8 @@ export function List({ mail, offline, searchRef, canSearchMeaning, awayNote, onA
           const rows = (
             <ul role="list" aria-label={group.label || 'Messages'}>
               {group.rows.map((m) => (
-                <MessageRow key={refKey(m)} m={m} href={formatRoute({ view: 'mail', folder: m.folder, query: list.query, meaning: list.meaning, message: { uid: m.uid, uidvalidity: m.uidvalidity } })}
-                  folder={current} outgoing={mail.outgoing} date={rowDate(m.internal_date)} open={mail.openIs(m)} ticked={mail.checked.includes(refKey(m))} actions={actions} />
+                <MessageRow key={refKey(m)} m={m} query={list.query} meaning={list.meaning}
+                  folder={current} outgoing={mail.outgoing} today={today} open={mail.openIs(m)} ticked={mail.checkedKeys.has(refKey(m))} actions={actions} />
               ))}
             </ul>
           );

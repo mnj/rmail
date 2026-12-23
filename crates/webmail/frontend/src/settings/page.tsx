@@ -87,7 +87,7 @@ export function SettingsPage({ section, canSend, files, sections }: {
           {shown && (
             <Part key={shown.section} title={shown.title}>
               {shown.section === 'general' ? <GeneralSettings />
-                : shown.section === 'shortcuts' ? <Section title="Keyboard shortcuts" intro="They work in your mail while nothing is being typed."><ShortcutList canSend={canSend} /></Section>
+                : shown.section === 'shortcuts' ? <Section title="Keyboard shortcuts" intro="They work while nothing is being typed, and all but the one for a new message in your mail."><ShortcutList canSend={canSend} /></Section>
                 : sections[shown.section]}
             </Part>
           )}

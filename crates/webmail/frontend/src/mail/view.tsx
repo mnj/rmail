@@ -11,16 +11,19 @@ import { Folders } from './folders';
 import { List } from './list';
 import { RawDialog } from './parts';
 import { Answer, Reader } from './reader';
-import { SHORTCUTS, useShortcuts } from './shortcuts';
+import { SHORTCUTS, SHORTCUT_NOTE, useShortcuts } from './shortcuts';
 import { Mail } from './state';
 
 export function ShortcutList({ canSend }: { canSend: boolean }) {
   return (
-    <dl className="shortcuts">
-      {SHORTCUTS.filter(([, , sending]) => canSend || !sending).map(([keys, does]) => (
-        <div key={does}><dt>{does}</dt><dd>{keys.map((key) => <span key={key}> <kbd>{key}</kbd></span>)}</dd></div>
-      ))}
-    </dl>
+    <>
+      <dl className="shortcuts">
+        {SHORTCUTS.filter(([, , sending]) => canSend || !sending).map(([keys, does]) => (
+          <div key={does}><dt>{does}</dt><dd>{keys.map((key) => <span key={key}> <kbd>{key}</kbd></span>)}</dd></div>
+        ))}
+      </dl>
+      <p className="hint">{SHORTCUT_NOTE}</p>
+    </>
   );
 }
 
@@ -29,7 +32,7 @@ export function MailView({ api, mail, address, canSend, offline, composing, hidd
   /** Another view is in front. Mail stays as it is behind it, scrolled where it was. */
   hidden: boolean;
   awayNote: string | null; onAway: () => void; onAssistSettings: () => void;
-  onCompose: () => void; onAnswer: (kind: Answer) => void; onEditDraft: () => void; onSaveContact: (seed: ContactSeed) => void;
+  onCompose?: () => void; onAnswer: (kind: Answer) => void; onEditDraft: () => void; onSaveContact: (seed: ContactSeed) => void;
 }) {
   const searchRef = useRef<HTMLInputElement>(null);
   const [drawer, setDrawer] = useState(false);
@@ -37,18 +40,17 @@ export function MailView({ api, mail, address, canSend, offline, composing, hidd
   const [sharing, setSharing] = useState<string | null>(null);
   const [source, setSource] = useState<MessageRef | null>(null);
   const beside = useMedia('(min-width: 1181px)');
-  const compose = canSend ? onCompose : undefined;
-  useShortcuts(mail, hidden || composing, { compose, answer: canSend ? onAnswer : undefined, search: () => searchRef.current?.focus(), help: () => setHelp(true) });
+  useShortcuts(mail, hidden || composing, { answer: canSend ? onAnswer : undefined, search: () => searchRef.current?.focus(), help: () => setHelp(true) });
 
   return (
     <div className={`mail ${mail.open ? 'reading' : ''}`} hidden={hidden}>
-      {beside && <Folders mail={mail} onCompose={compose} onShare={setSharing} />}
-      <List mail={mail} offline={offline} searchRef={searchRef} canSearchMeaning={Boolean(organize?.search_enabled)} awayNote={awayNote} onAway={onAway} onFolders={() => setDrawer(true)} onCompose={compose} />
+      {beside && <Folders mail={mail} onCompose={onCompose} onShare={setSharing} />}
+      <List mail={mail} offline={offline} searchRef={searchRef} canSearchMeaning={Boolean(organize?.search_enabled)} awayNote={awayNote} onAway={onAway} onFolders={() => setDrawer(true)} onCompose={onCompose} />
       <Reader api={api} mail={mail} address={address} canSend={canSend} crypto={crypto} organize={organize}
         onAnswer={onAnswer} onEditDraft={onEditDraft} onSaveContact={onSaveContact} onSource={setSource} onAssistSettings={onAssistSettings} />
       {drawer && !beside && !hidden && (
         <Modal title="Folders" className="drawer" onClose={() => setDrawer(false)}>
-          <Folders mail={mail} onCompose={compose && (() => { setDrawer(false); compose(); })} onShare={(name) => { setDrawer(false); setSharing(name); }} onChosen={() => setDrawer(false)} />
+          <Folders mail={mail} onCompose={onCompose && (() => { setDrawer(false); onCompose(); })} onShare={(name) => { setDrawer(false); setSharing(name); }} onChosen={() => setDrawer(false)} />
         </Modal>
       )}
       {help && <Modal title="Keyboard shortcuts" onClose={() => setHelp(false)}><ShortcutList canSend={canSend} /></Modal>}

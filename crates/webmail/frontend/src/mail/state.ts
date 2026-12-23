@@ -88,10 +88,15 @@ export function useMail({ api, offline, notices: { flash, fail, dismiss } }: { a
   const updateList = (change: (list: MailList) => MailList) => {
     const box = listEl.current;
     // At the very top, new mail should push the rest down instead.
-    held.current = !box || box.scrollTop === 0 ? [] : Array.from(box.querySelectorAll<HTMLElement>('[data-ref]'))
-      .map((row) => ({ key: row.dataset.ref!, rect: row.getBoundingClientRect() }))
-      .filter(({ rect }) => rect.bottom > box.getBoundingClientRect().top)
-      .slice(0, 30).map(({ key, rect }) => ({ key, top: rect.top }));
+    held.current = [];
+    if (box && box.scrollTop > 0) {
+      const edge = box.getBoundingClientRect().top;
+      for (const row of box.querySelectorAll<HTMLElement>('[data-ref]')) {
+        const { top, bottom } = row.getBoundingClientRect();
+        if (bottom > edge) held.current.push({ key: row.dataset.ref!, top });
+        if (held.current.length === 30) break;
+      }
+    }
     listNow.current = change(listNow.current);
     setList(listNow.current);
   };
@@ -161,7 +166,8 @@ export function useMail({ api, offline, notices: { flash, fail, dismiss } }: { a
   /** Go to the Inbox from a folder that was deleted or renamed elsewhere, or is not shared any more. */
   function leaveFolder(name: string, was?: Folder) {
     if (openNow.current?.folder === name) leaveMessage();
-    flash(`The folder ${was ? folderLabel(was) : name} is no longer there. This is your Inbox.`, undefined, 10);
+    // A name that was never among the folders comes from a link, and can say anything.
+    flash(`${was ? `The folder ${folderLabel(was)} is no longer there.` : 'There is no such folder.'} This is your Inbox.`, undefined, 10);
     focusRow({ folder: name, uid: 0 });
     goMail({ folder: 'INBOX' }, true);
   }
@@ -226,7 +232,8 @@ export function useMail({ api, offline, notices: { flash, fail, dismiss } }: { a
   const folderNamed = (name: string) => foldersNow.current.find((f) => f.name === name);
   const current = useMemo(() => folders.find((f) => f.name === folder), [folders, folder]);
   const userFolders = useMemo(() => folders.filter(isUserFolder), [folders]);
-  const checkedRows = messages.filter((m) => checked.includes(refKey(m)));
+  const checkedKeys = useMemo(() => new Set(checked), [checked]);
+  const checkedRows = useMemo(() => messages.filter((m) => checkedKeys.has(refKey(m))), [messages, checkedKeys]);
   /** Sent and Drafts list who a message is for; the sender is always the user. */
   const outgoing = current?.special_use === '\\Sent' || current?.special_use === '\\Drafts';
 
@@ -331,7 +338,10 @@ export function useMail({ api, offline, notices: { flash, fail, dismiss } }: { a
   useEffect(() => {
     const look = () => {
       const { route } = nav();
-      if (route.view === 'mail') following.current(route);
+      const there = route.view === 'mail' && route.message;
+      // Back to a message that was moved away while another view was in front.
+      if (there && there.uidvalidity && gone.has(refKey({ folder: route.folder, uid: there.uid, uidvalidity: there.uidvalidity }))) nav().go({ ...route, message: undefined }, { replace: true });
+      else if (route.view === 'mail') following.current(route);
       else if (!started.current) following.current(INBOX);
     };
     look();
@@ -396,12 +406,39 @@ export function useMail({ api, offline, notices: { flash, fail, dismiss } }: { a
   function focusRow(ref: { folder: string; uid: number }) {
     requestAnimationFrame(() => {
       const active = document.activeElement;
-      if (overlayOpen() || (active && active !== document.body && !active.closest('.reader'))) return;
+      if (overlayOpen() || (active && active !== document.body && active !== listEl.current && !active.closest('.reader'))) return;
       const row = listNow.current.rows.find((r) => r.uid === ref.uid && r.folder === ref.folder);
       const target = row && rowElement(refKey(row))?.querySelector<HTMLElement>('.row-main');
       (target ?? listEl.current)?.focus();
     });
   }
+
+  /** The focus goes to what is being read, or else to the list. */
+  function takeFocus() {
+    const heading = openNow.current && headingRef.current;
+    if (heading) heading.focus({ preventScroll: true });
+    else if (openNow.current) focusRow(openNow.current);
+    else listEl.current?.focus({ preventScroll: true });
+  }
+
+  // The bar of the selection goes with the selection, and the row that had the
+  // focus with an action: on from the row after those.
+  const focusNext = useRef<Row | undefined>(undefined);
+  const ticking = checkedRows.length > 0;
+  const wasTicking = useRef(false);
+  useEffect(() => {
+    const active = document.activeElement;
+    // Only when a selection ends: a page just opened starts at its first button.
+    const ended = wasTicking.current && !ticking;
+    wasTicking.current = ticking;
+    if (ended && nav().route.view === 'mail' && !overlayOpen() && (!active || active === document.body)) {
+      const row = focusNext.current && rowElement(refKey(focusNext.current))?.querySelector<HTMLElement>('.row-main');
+      if (row) row.focus();
+      else takeFocus();
+    }
+    focusNext.current = undefined;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ticking]);
 
   // A message that has been opened from the list takes the focus, for the
   // keyboard and screen readers; other places keep it.
@@ -451,7 +488,8 @@ export function useMail({ api, offline, notices: { flash, fail, dismiss } }: { a
     updateList((rows) => removeRows(rows, refs));
     if (!listNow.current.rows.length && listNow.current.total) background(syncList());
     if (!wasOpen) return;
-    if (next) openRow(next, true);
+    // Not behind the calendar: a message nobody sees is not read.
+    if (next && nav().route.view === 'mail') openRow(next, true);
     else closeMessage();
   }
 
@@ -507,6 +545,7 @@ export function useMail({ api, offline, notices: { flash, fail, dismiss } }: { a
       flash(`Already in ${name}`);
       return;
     }
+    focusNext.current = rowAfter(listNow.current.rows, refs, refs[refs.length - 1]);
     // Those not in `done` had left the folder before.
     removed(refs);
     // Only these: others may have been ticked since.
@@ -621,10 +660,12 @@ export function useMail({ api, offline, notices: { flash, fail, dismiss } }: { a
     if (special === '\\Drafts' || special === '\\Sent') background(syncList());
   }
 
-  /** The draft `uid` was sent: it is not there any more to be read. */
+  /** The draft `uid` was sent, or saved again as another: it is not there any more to be read. */
   function draftGone(uid: number | undefined) {
     const shown = openNow.current;
-    if (shown && shown.uid === uid && folderNamed(shown.folder)?.special_use === '\\Drafts') closeMessage();
+    if (!shown || shown.uid !== uid || folderNamed(shown.folder)?.special_use !== '\\Drafts') return;
+    if (shown.uidvalidity !== undefined) gone.add(refKey({ ...shown, uidvalidity: shown.uidvalidity }));
+    closeMessage();
   }
 
   function markUnread(ref: MessageRef) {
@@ -634,10 +675,10 @@ export function useMail({ api, offline, notices: { flash, fail, dismiss } }: { a
 
   return {
     place, keyOf: refKey, nameOf: folderLabel,
-    folders, folder, current, userFolders, list, messages, total, loading, listError, syncError, checkedRows, checked,
+    folders, folder, current, userFolders, list, messages, total, loading, listError, syncError, checkedRows, checkedKeys,
     query, setQuery, byMeaning, setByMeaning, outgoing,
     open, selected, openRef, openFolder, openListed, openFlags, remoteLoaded,
-    listEl, headingRef,
+    listEl, headingRef, takeFocus,
     refresh, syncList, loadFolders, loadMore, background, folderNamed,
     openRow, openRelated, openIs, retryOpen, closeMessage, chooseFolder, search, tick, tickAll, loadRemoteContent,
     act, markUnread, resolveSuggestion, acceptAll, reloadMessage, removeLabel, newFolder, renameFolder, deleteFolder,

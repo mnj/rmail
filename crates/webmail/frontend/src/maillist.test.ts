@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { Latest, MAX_PAGE, MailList, MessageRef, appendPage, emptyList, fetchShown, groupRows, recipients, refKey, refreshList, removeRows, rowAfter, rowDate, tickRows, updateRows, withFlag } from './maillist';
+import { Latest, MAX_PAGE, MailList, MessageRef, appendPage, emptyList, fetchShown, groupRows, keyTargets, recipients, refKey, refreshList, removeRows, rowAfter, rowDate, tickRows, updateRows, withFlag } from './maillist';
 import type { Message, MessagePage } from './types';
 
 const inbox = { folder: 'INBOX', query: '', meaning: false };
@@ -247,4 +247,25 @@ describe('headings', () => {
     expect(rowDate(at(2026, 11, 17, 9, 5), now)).toMatch(/9[:.]05/);
     expect(rowDate(at(2026, 11, 16, 9, 5), now)).not.toMatch(/[:]/);
   });
+});
+
+
+test('the keys act on what is ticked, and without ticks on the open message', () => {
+  // Message 7 is open, 11 to 13 are ticked: Delete must not take 7.
+  expect(keyTargets([ref(11), ref(12), ref(13)], ref(7), true)).toEqual({ refs: [ref(11), ref(12), ref(13)], answers: false });
+  expect(keyTargets([], ref(7), true)).toEqual({ refs: [ref(7)], answers: true });
+  expect(keyTargets([ref(11)], null, false)).toEqual({ refs: [ref(11)], answers: false });
+  expect(keyTargets([], null, false)).toEqual({ refs: [], answers: false });
+});
+
+test('the keys to answer are for the open message, while no other is ticked', () => {
+  expect(keyTargets([ref(7)], ref(7), true).answers).toBe(true);
+  expect(keyTargets([ref(11)], ref(7), true).answers).toBe(false);
+  // The same number in another folder, or in one that was made anew, is another message.
+  expect(keyTargets([{ ...ref(7), folder: 'Archive' }], ref(7), true).answers).toBe(false);
+  expect(keyTargets([{ ...ref(7), uidvalidity: 2 }], ref(7), true).answers).toBe(false);
+});
+
+test('a message that is gone is not acted on', () => {
+  expect(keyTargets([], null, true).refs).toEqual([]);
 });

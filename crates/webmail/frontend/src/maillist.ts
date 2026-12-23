@@ -127,6 +127,16 @@ export function rowAfter(rows: Row[], removed: MessageRef[], open: MessageRef): 
 }
 
 /**
+ * What the keys act on: the ticked messages, as the bar above them says, and
+ * only without any the open one. Whether they can answer too: only that one,
+ * while no other is ticked.
+ */
+export function keyTargets<T extends MessageRef>(checkedRows: T[], openRef: MessageRef | null, open: boolean): { refs: MessageRef[]; answers: boolean } {
+  if (!checkedRows.length) return { refs: openRef ? [openRef] : [], answers: open };
+  return { refs: checkedRows, answers: open && checkedRows.length === 1 && sameRef(checkedRows[0], openRef) };
+}
+
+/**
  * Only the newest of a kind of request counts. Starting one aborts the one
  * before, and a response is used only while its ticket is still current: an
  * abort can come too late to stop a response already on its way.
