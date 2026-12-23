@@ -13,6 +13,10 @@ use rusqlite::Connection;
 
 /// Why something is not known that would have taken too long.
 pub(super) const TOO_LONG: &str = "it took too long";
+/// The same for a database that somebody else kept locked meanwhile.
+pub(super) const LOCKED: &str = "the database is locked by another program";
+/// How long to wait for that at most.
+const LOCK_TIME: Duration = Duration::from_secs(5);
 /// After how many of SQLite's steps the time is looked at. Each may have to
 /// wait for the disk.
 const STEPS: i32 = 100;
@@ -62,6 +66,7 @@ impl Deadline {
 
     /// From now on, whatever `conn` is asked is broken off when time is up.
     pub(super) fn watch(&self, conn: &mut Connection) -> rusqlite::Result<()> {
+        conn.busy_timeout(self.left().min(LOCK_TIME))?;
         let deadline = self.clone();
         conn.progress_handler(STEPS, Some(move || deadline.is_over()))
     }
@@ -70,21 +75,28 @@ impl Deadline {
 /// Whether `error` is only that time was up, be it while waiting for somebody
 /// who writes.
 pub(super) fn is_too_long(error: &anyhow::Error) -> bool {
-    use rusqlite::ErrorCode::{DatabaseBusy, OperationInterrupted};
+    only_time(error).is_some()
+}
+
+fn only_time(error: &anyhow::Error) -> Option<&'static str> {
     error
         .chain()
         .filter_map(|cause| cause.downcast_ref::<rusqlite::Error>())
-        .filter_map(rusqlite::Error::sqlite_error_code)
-        .any(|code| matches!(code, OperationInterrupted | DatabaseBusy))
+        .find_map(|cause| match cause.sqlite_error_code()? {
+            rusqlite::ErrorCode::OperationInterrupted => Some(TOO_LONG),
+            rusqlite::ErrorCode::DatabaseBusy => Some(LOCKED),
+            _ => None,
+        })
+}
+
+/// Whether what [`reason`] gave says that nothing is wrong with it.
+pub(super) fn is_only_time(reason: &str) -> bool {
+    [TOO_LONG, LOCKED].contains(&reason)
 }
 
 /// What to say of something that could not be read.
 pub(super) fn reason(error: &anyhow::Error) -> String {
-    if is_too_long(error) {
-        TOO_LONG.to_string()
-    } else {
-        format!("{error:#}")
-    }
+    only_time(error).map_or_else(|| format!("{error:#}"), str::to_string)
 }
 
 #[cfg(test)]

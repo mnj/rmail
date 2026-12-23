@@ -16,7 +16,7 @@ use crate::terminal::printable;
 
 use super::access::{self, Need, Reach, ServiceUser, Step};
 use super::chain::Chain;
-use super::deadline::{Deadline, TOO_LONG};
+use super::deadline::{Deadline, LOCKED, TOO_LONG, is_only_time};
 use super::domains::{covers, or_unread};
 use super::local::{
     CertificateFile, Disk, FAILED_DAYS, FEEDBACK_DAYS, Fact, Files, INBOUND_DAYS, Local,
@@ -40,6 +40,7 @@ const WITH_TLS: &[&str] = &["smtpd", "imapd", "web", "webmail"];
 /// The check that says when the server's own data could not be read, which
 /// the checks that need it only mention.
 pub(super) const DATA_READABLE: &str = "data_readable";
+const HISTORY: &str = "the record of connections";
 
 pub(super) fn checks(local: &Local, probes: Option<&Probes>) -> Vec<Check> {
     let mut checks = vec![
@@ -122,7 +123,7 @@ fn data_readable(local: &Local) -> Check {
         ("the DMARC reports", local.dmarc_reports.as_ref().err()),
         ("the complaints", local.unrecorded_feedback.as_ref().err()),
         ("the dismissed advice", local.dismissed.as_ref().err()),
-        ("the record of connections", local.inbound.as_ref().err()),
+        (HISTORY, local.inbound.as_ref().err()),
         ("the queue", local.queue.as_ref().err()),
         ("the mail folders", local.files.as_ref().err()),
     ];
@@ -134,35 +135,56 @@ fn data_readable(local: &Local) -> Check {
         .into_iter()
         .chain(disks)
         .filter_map(|(what, error)| Some((what.to_string(), error?)))
-        .partition(|(_, error)| *error == TOO_LONG);
+        .partition(|(_, error)| is_only_time(error));
     let mailboxes = local
         .accounts
         .iter()
         .flat_map(|accounts| &accounts.unreadable)
         .map(|(account, error)| (format!("the mailbox of {account}"), error));
     let failed = whole.into_iter().chain(mailboxes).collect::<Vec<_>>();
-    if failed.is_empty() && !cut_short.is_empty() {
-        let what = cut_short.into_iter().map(|(what, _)| what);
-        return Check::new(
-            DATA_READABLE,
-            title,
-            Outcome::NotChecked,
-            format!(
-                "There was not enough time to read: {}. What depends on it was not checked. Nothing else was found to be damaged. The disk is slow or busy, or there is a lot of it; check again later.",
-                listed(&what.collect::<Vec<_>>())
-            ),
-        );
+    let only_history = matches!(&*failed, [(what, _)] if what == HISTORY);
+    let (locked, slow): (Vec<_>, Vec<_>) = cut_short
+        .into_iter()
+        .partition(|(_, error)| error.as_str() == LOCKED);
+    let names = |parts: Vec<(String, &String)>| -> Vec<String> {
+        parts.into_iter().map(|(what, _)| what).collect()
+    };
+    let locked = names(locked);
+    let mut slow = names(slow);
+    slow.extend(looked_at_in_part(local));
+    let mut left = Vec::new();
+    if !slow.is_empty() {
+        left.push(format!(
+            "There was not enough time to look at {}, so any damage there was not found. The disk is slow or busy, or there is a lot of it.",
+            listed(&slow)
+        ));
     }
+    if !locked.is_empty() {
+        left.push(format!(
+            "Another program kept the database locked, so this could not be read: {}. Check again later.",
+            listed(&locked)
+        ));
+    }
+    let left = (!left.is_empty()).then(|| left.join(" "));
     if failed.is_empty() {
-        let partly = local.database.as_ref().ok().filter(|it| !it.is_empty());
+        if let Some(left) = left {
+            return Check::new(
+                DATA_READABLE,
+                title,
+                Outcome::NotChecked,
+                format!("{left} In what was looked at, no damage was found."),
+            );
+        }
+        let begun = local.database.as_ref().ok().map(|looked| &looked.begun);
         return Check::new(
             DATA_READABLE,
             title,
             Outcome::Ok,
             format!(
                 "What this check needs from the mail folders and the queue can be read, and a quick look through the main database found no damage{}. The messages, and the database that each mailbox has of its own, are not looked through.",
-                partly
-                    .map(|partly| format!("; large tables were only begun ({})", listed(partly)))
+                begun
+                    .filter(|begun| !begun.is_empty())
+                    .map(|begun| format!("; large tables were only begun ({})", listed(begun)))
                     .unwrap_or_default()
             ),
         );
@@ -183,14 +205,54 @@ fn data_readable(local: &Local) -> Check {
         title,
         Outcome::Problem,
         format!(
-            "Could not be read: {} ({}). The services need it as well, and what depends on it was not checked.",
+            "Could not be read: {} ({}). {}, and what depends on it was not checked.{}",
             listed(&what),
-            listed(&reasons)
+            listed(&reasons),
+            if only_history {
+                "Mail does not wait for it, but what happens to messages may not be recorded"
+            } else {
+                "The services need it as well"
+            },
+            left.map(|left| format!(" {left}")).unwrap_or_default()
         ),
     )
-    .fix(Fix::new(
-        "If rMail was updated just now, start its services and check again: they add what a new version needs. If not, the database or the disk is damaged. Copy the database and the mail folders somewhere safe before trying anything, then restore the newest backup; the deployment guide says how.",
-    ))
+    .fix(Fix::new(if only_history {
+        "A damaged history is not repaired. To start a new one, stop the services (sudo rmail_ctl service stop), move the folder _tracking in the mail folder somewhere else, and start them again (sudo rmail_ctl service start). If other files on that disk cannot be read either, the disk is failing: copy everything somewhere safe first."
+    } else {
+        "If rMail was updated just now, start its services and check again: they add what a new version needs. If not, the database or the disk is damaged. Copy the database and the mail folders somewhere safe before trying anything, then restore the newest backup; the deployment guide says how."
+    }))
+}
+
+/// What was read, but not all of it.
+fn looked_at_in_part(local: &Local) -> Vec<String> {
+    let mut left = Vec::new();
+    let database = local.database.as_ref().ok();
+    if let Some(looked) = database.filter(|looked| !looked.is_enough()) {
+        left.push(match looked.through {
+            0 => "the tables of the main database".to_string(),
+            _ => plural(looked.left as u64, "table") + " of the main database",
+        });
+    }
+    let mailboxes = local.accounts.as_ref().map_or(0, |it| it.not_measured);
+    if mailboxes > 0 {
+        let databases = if mailboxes == 1 {
+            "database"
+        } else {
+            "databases"
+        };
+        let mailboxes = plural(mailboxes as u64, "mailbox");
+        left.push(format!("the {databases} of {mailboxes}"));
+    }
+    if local.files.as_ref().is_ok_and(|files| files.partly) {
+        left.push("all of the mail folders".to_string());
+    }
+    if local.queue.as_ref().is_ok_and(|queue| queue.partly) {
+        left.push("all of the queue".to_string());
+    }
+    if local.history_from.is_some() {
+        left.push(format!("all of {HISTORY}"));
+    }
+    left
 }
 
 // ---------------------------------------------------------------------------
@@ -672,6 +734,10 @@ fn inbound(local: &Local) -> Check {
                 }
                 (Err(error), _) => {
                     format!("The record of connections could not be read ({error}), and")
+                }
+                (_, Some(from)) if local.now - from < 60 => {
+                    "There was only enough time to read the end of the record of connections, and"
+                        .to_string()
                 }
                 (_, Some(from)) => format!(
                     "No server on the internet has connected in the last {}. There was not enough time to look further back, and",
@@ -1919,7 +1985,7 @@ fn quotas(local: &Local) -> Option<Check> {
     let full = &accounts.near_quota;
     let left = (accounts.not_measured > 0).then(|| {
         format!(
-            "There was not enough time to find out how full {} of {} with a quota {}.",
+            "There was not enough time to find out how full {} of {} with a quota {}. Each check begins with other ones.",
             accounts.not_measured,
             plural(accounts.quotas.len() as u64, "mailbox"),
             if accounts.not_measured == 1 {
@@ -2878,18 +2944,7 @@ fn sending_limits(local: &Local) -> Check {
             },
         );
     }
-    // Where there was no time to count the whole week, a day like the part that
-    // was, unless that is too little to go by.
-    let counted = local
-        .history_from
-        .map(|from| (from, local.now.saturating_sub(from).max(0) as u64));
-    let busiest_day = match counted {
-        Some((_, seconds @ 3_600..86_400)) => local.busiest_day.saturating_mul(86_400) / seconds,
-        _ => local.busiest_day,
-    };
-    // All accounts together as one, twice: nobody who sends today runs into it.
-    let limit = busiest_day.saturating_mul(2).div_ceil(500).max(1) * 500;
-    Check::new(
+    let advice = Check::new(
         id,
         title,
         Outcome::Advice,
@@ -2898,21 +2953,49 @@ fn sending_limits(local: &Local) -> Check {
             plural(security.submission_max_messages_per_minute as u64, "message")
         ),
     )
-    .amount(security.submission_max_messages_per_minute as u64)
-    .fix(
+    .amount(security.submission_max_messages_per_minute as u64);
+    let set_one = |how: String| {
         Fix::new(format!(
-            "Set a daily limit well above what anyone needs, then restart smtpd. {}",
-            if let Some((from, 3_600..)) = counted && busiest_day > 0 {
-                format!("There was not enough time to count what was sent in the last week. In the last {}, all accounts together sent {}, and {limit} is at least twice as many as that makes in a day; choose more if they send more at other times, or if somebody now and then writes to many people.", between(from, local.now), plural(local.busiest_day, "message"))
-            } else if counted.is_none() && busiest_day > 0 {
-                format!("{limit} is at least twice what all accounts together sent on the busiest day of the last week; choose more if somebody now and then writes to many people.")
-            } else {
-                format!("{limit} is plenty for people; choose more for an account that sends a newsletter or the messages of a program.")
-            }
+            "Set a daily limit well above what anyone needs, then restart smtpd. {how}"
         ))
-            .setting("security.submission_max_messages_per_user_per_day")
-            .command_if(set("security.submission_max_messages_per_user_per_day", &limit.to_string()))
-            .command(restart(&["smtpd"])),
+        .setting("security.submission_max_messages_per_user_per_day")
+    };
+    // Mail is sent at some hours and not at others, so less than a day says
+    // nothing about one, and too low a limit stops mail.
+    let counted = match (&local.inbound, local.history_from) {
+        (Err(_), _) => Err("the record of what was sent could not be read".to_string()),
+        (_, Some(from)) if local.now - from < DAY => Err(format!(
+            "there was only enough time to look at {} of what was sent",
+            match local.now - from {
+                ..60 => "less than a minute".to_string(),
+                _ => format!("the last {}", between(from, local.now)),
+            }
+        )),
+        (_, Some(from)) => Ok(format!("the last {}", between(from, local.now))),
+        (_, None) => Ok("the last week".to_string()),
+    };
+    let stretch = match counted {
+        Ok(stretch) => stretch,
+        Err(why) => {
+            return advice.fix(set_one(format!(
+                "No number is suggested here, because {why}, and one that is too low stops mail that people send. Think of the busiest day, and of newsletters."
+            )));
+        }
+    };
+    // All accounts together as one, twice: nobody who sends today runs into it.
+    let limit = local.busiest_day.saturating_mul(2).div_ceil(500).max(1) * 500;
+    let set = set(
+        "security.submission_max_messages_per_user_per_day",
+        &limit.to_string(),
+    );
+    advice.fix(
+        set_one(if local.busiest_day > 0 {
+            format!("{limit} is at least twice what all accounts together sent on the busiest day of {stretch}; choose more if somebody now and then writes to many people.")
+        } else {
+            format!("{limit} is plenty for people; choose more for an account that sends a newsletter or the messages of a program.")
+        })
+        .command_if(set)
+        .command(restart(&["smtpd"])),
     )
 }
 

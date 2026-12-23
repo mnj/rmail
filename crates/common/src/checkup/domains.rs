@@ -591,6 +591,18 @@ fn spf(
                 .page("domains"),
         );
     }
+    if judged.result == Outcome::Ok
+        && let Err(error) = &local.smarthost
+    {
+        return Check::new(
+            "spf",
+            &title,
+            Outcome::NotChecked,
+            format!(
+                "The record names this server. Whether mail leaves through another one could not be read: {error}"
+            ),
+        );
+    }
     if !matches!(judged.result, Outcome::Problem | Outcome::Warning) {
         return judged;
     }

@@ -16,7 +16,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use rmail_common::checkup::{self, Local, Options, Ports, Probes, Report};
+use rmail_common::checkup::{self, Local, Memory, Options, Ports, Probes, Report};
 use rmail_common::dnscheck::SystemDns;
 use serde::Deserialize;
 use tokio::sync::Mutex;
@@ -46,6 +46,7 @@ pub(crate) struct Cache {
     names: Kept<Probes>,
     ports: Kept<Ports>,
     stopping: Arc<AtomicBool>,
+    memory: Arc<Memory>,
 }
 
 impl Cache {
@@ -90,7 +91,8 @@ pub(super) async fn local(state: &Shared) -> Result<Arc<Local>, ApiError> {
         return Ok(local);
     }
     let stopping = state.checkup.stopping.clone();
-    let local = blocking(move || Local::gather_until(&path, &stopping))
+    let memory = state.checkup.memory.clone();
+    let local = blocking(move || Local::gather_until(&path, &stopping, &memory))
         .await
         .map_err(|err| ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}")))?;
     let local = Arc::new(local);

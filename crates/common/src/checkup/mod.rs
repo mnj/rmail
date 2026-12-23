@@ -30,7 +30,7 @@ mod spf;
 use serde::Serialize;
 
 pub use dismissed::{dismiss, restore};
-pub use local::{Local, QUOTA_WARNING_PERCENT};
+pub use local::{Local, Memory, QUOTA_WARNING_PERCENT};
 pub use probe::{Options, Ports, Probes, look_up, probe, reach_clamav, reach_rspamd, try_ports};
 pub(crate) use server::advise_owner;
 
@@ -365,7 +365,7 @@ fn between(then: i64, now: i64) -> String {
     let seconds = now.saturating_sub(then).max(0);
     let count = |unit: i64, name: &str| plural((seconds / unit) as u64, name);
     match seconds {
-        0..60 => count(1, "second"),
+        0..60 => "less than a minute".to_string(),
         60..7_200 => count(60, "minute"),
         7_200..172_800 => count(3_600, "hour"),
         _ => count(86_400, "day"),

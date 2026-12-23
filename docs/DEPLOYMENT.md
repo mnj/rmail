@@ -339,17 +339,26 @@ read those in different ways. The commands mean the same in `sh`, `bash`, `zsh` 
 **The server's own data** is a problem when the database is damaged, or when it, the queue or the mail
 folders cannot be read. The beginning of every table of the main database is read each time, and all of
 it as far as that is quick (large tables are named when they were only begun). Messages, and the database
-that each mailbox has of its own, are not looked through. Right after an update, start the services once, which adds what the new version needs. At any
-other time the database or the disk is damaged: copy the files somewhere safe first, then restore the
-newest backup (see [Backup and restore](#backup-and-restore)).
+that each mailbox has of its own, are not looked through. When there was no time for a part, such as some
+of the mailboxes' databases, it is "not checked" and names that part. Right after an update, start the
+services once, which adds what the new version needs. At any other time the database or the disk is
+damaged: copy the files somewhere safe first, then restore the newest backup (see
+[Backup and restore](#backup-and-restore)). Only the record of connections needs no backup: stop the
+services, move the directory `_tracking` in the mail root away and start them again.
 
 Reading the server's own state takes at most about nine seconds, however much there is and however slow
 the disk. Each part has a share of that: the main database two seconds, for example, and the record of
 connections one and a half. That record is read from its end and in short pieces, so the services can
 write to it and clean it up meanwhile. When the time is not enough, the check says how far it got ("in
-the last 3 hours") or is "not checked"; it never reports that as damage. Links in the mail folder are
-counted, and only the first five are followed to see where they lead. The console ends the check when it
-is stopped.
+the last 3 hours") or is "not checked"; it never reports that as damage, nor as in order. Links in the
+mail folder are looked at after everything else in it. They are counted, and only the first five are
+followed to see where they lead. The console ends the check when it is stopped.
+
+Where there are too many mailboxes with a quota to open the databases of all in that time, each check
+begins with other ones. The console goes on where it stopped, and keeps showing what it found of a mailbox
+until it has looked at that one again. `rmail_ctl doctor` remembers nothing and begins anywhere, so on such
+a server two runs can find different things. A daily sending limit is only suggested when at least one
+whole day of the record could be read.
 
 What the check cannot do from inside the server:
 
