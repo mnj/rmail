@@ -162,14 +162,19 @@ fn attendees(calendar: &Component, organizer: &str) -> BTreeSet<String> {
         .collect()
 }
 
+/// Whether the client asks for the message `method` although nothing changed
+/// for whom `property` names (RFC 6638 7.2).
+fn forces(property: &Property, method: Method) -> bool {
+    server_schedules(property)
+        && property
+            .param("SCHEDULE-FORCE-SEND")
+            .is_some_and(|force| force.eq_ignore_ascii_case(method.as_str()))
+}
+
 fn force_send(calendar: &Component, organizer: &str) -> BTreeSet<String> {
     scheduled(calendar)
         .flat_map(|component| component.properties_named("ATTENDEE"))
-        .filter(|attendee| {
-            attendee
-                .param("SCHEDULE-FORCE-SEND")
-                .is_some_and(|force| force.eq_ignore_ascii_case("REQUEST"))
-        })
+        .filter(|attendee| forces(attendee, Method::Request))
         .filter_map(|attendee| address(&attendee.value))
         .filter(|found| !found.eq_ignore_ascii_case(organizer))
         .collect()
@@ -676,8 +681,8 @@ fn reply_of(calendar: &Component, keep: &[usize], user: &str, organizer: String)
     }
 }
 
-/// The reply an attendee's change sends, if their participation changed:
-/// `current` is `None` when they deleted the event, which declines it.
+/// The reply an attendee's change sends, if their participation changed or
+/// they ask for one: `current` is `None` when they deleted the event, which declines it.
 pub fn attendee_reply(
     previous: Option<&Component>,
     current: Option<&Component>,
@@ -724,7 +729,12 @@ pub fn attendee_reply(
         .enumerate()
         .filter(|(_, component)| component.name != "VTIMEZONE")
         .filter(|(_, component)| {
-            partstat(component, user).is_some_and(|now| now != before(&recurrence_key(component)))
+            partstat(component, user).is_some_and(|now| {
+                now != before(&recurrence_key(component))
+                    || component
+                        .property("ORGANIZER")
+                        .is_some_and(|organizer| forces(organizer, Method::Reply))
+            })
         })
         .map(|(index, _)| index)
         .collect::<Vec<_>>();
@@ -752,8 +762,8 @@ pub fn set_statuses(calendar: &mut Component, property: &str, statuses: &[(Strin
     }
 }
 
-/// Remove what clients may not store: `SCHEDULE-FORCE-SEND` is a one-off
-/// request (RFC 6638 7.2).
+/// Remove what is never stored: `SCHEDULE-FORCE-SEND` is a one-off request
+/// (RFC 6638 7.2), to be read before.
 pub fn strip_force_send(calendar: &mut Component) -> bool {
     let mut changed = false;
     for component in scheduled_mut(calendar) {
@@ -811,6 +821,7 @@ pub fn apply_request(existing: Option<&Component>, message: &Component) -> Compo
 fn request_copy(existing: Option<&Component>, message: &Component) -> Component {
     let mut copy = message.clone();
     copy.properties.retain(|property| property.name != "METHOD");
+    strip_force_send(&mut copy);
     for component in scheduled_mut(&mut copy) {
         if component.components.iter().any(|sub| sub.name == "VALARM") {
             continue;

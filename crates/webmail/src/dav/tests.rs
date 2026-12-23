@@ -2029,3 +2029,104 @@ async fn expand_property_answers_what_apple_calendar_asks() {
     let hostile = report(principal, r#"<A:property name="a/&gt;&lt;b"/>"#).await;
     assert!(!hostile.body.contains("<b"), "{}", hostile.body);
 }
+
+/// The bodies of the scheduling messages in the guest's inbox.
+async fn guest_mail(state: &Arc<AppState>) -> Vec<String> {
+    objects_in(state, OTHER, OTHER_INBOX)
+        .await
+        .into_iter()
+        .map(|(_, data)| data)
+        .collect()
+}
+
+#[tokio::test]
+async fn a_message_is_sent_again_to_those_the_client_names() {
+    const THIRD: &str = "third@example.test";
+    const THIRD_INBOX: &str = "/dav/calendars/third@example.test/inbox/";
+    let td = tempfile::tempdir().unwrap();
+    let state = state(&td);
+    let meet = format!("{CALENDAR}meet.ics");
+    let guests = [(OTHER, "NEEDS-ACTION"), (THIRD, "NEEDS-ACTION")];
+    let invite = meeting(&guests, "Planning", "");
+    let force = |data: &str, line: &str, with: &str| {
+        let forced = data.replacen(line, &format!("{line};{with}"), 1);
+        assert_ne!(forced, data);
+        forced
+    };
+    assert_eq!(dav(&state, "PUT", &meet, &[], &invite).await.status, 201);
+    let heard = async || {
+        (
+            guest_mail(&state).await.len(),
+            objects_in(&state, THIRD, THIRD_INBOX).await.len(),
+        )
+    };
+    assert_eq!(heard().await, (1, 1));
+    assert_eq!(dav(&state, "PUT", &meet, &[], &invite).await.status, 204);
+    assert_eq!(heard().await, (1, 1));
+
+    // The first attendee line after the organizer's own is OTHER's.
+    let again = force(&invite, "ATTENDEE;CN=Guest", "SCHEDULE-FORCE-SEND=REQUEST");
+    assert_eq!(dav(&state, "PUT", &meet, &[], &again).await.status, 204);
+    assert_eq!(heard().await, (2, 1));
+    let kept = dav(&state, "GET", &meet, &[], "").await.body;
+    assert!(!kept.contains("FORCE-SEND"), "{kept}");
+    assert!(
+        guest_mail(&state)
+            .await
+            .iter()
+            .all(|message| !message.contains("FORCE-SEND"))
+    );
+    // Not for a guest the client itself sends to, nor as another message.
+    for (agent, method) in [("CLIENT", "REQUEST"), ("SERVER", "REPLY")] {
+        let other = format!("{CALENDAR}{agent}.ics");
+        let given = force(
+            &meeting(&guests, "Planning", "").replace("meet-1", agent),
+            "ATTENDEE;CN=Guest",
+            &format!("SCHEDULE-AGENT={agent}"),
+        );
+        assert_eq!(dav(&state, "PUT", &other, &[], &given).await.status, 201);
+        let before = heard().await;
+        let given = force(
+            &given,
+            "ATTENDEE;CN=Guest",
+            &format!("SCHEDULE-FORCE-SEND={method}"),
+        );
+        assert_eq!(dav(&state, "PUT", &other, &[], &given).await.status, 204);
+        assert_eq!(heard().await, before, "{agent}");
+        let kept = dav(&state, "GET", &other, &[], "").await.body;
+        assert!(!kept.contains("FORCE-SEND"), "{kept}");
+        dav(&state, "DELETE", &other, &[], "").await;
+    }
+
+    // The guest's answer, once more.
+    let (href, copy) = objects_in(&state, OTHER, OTHER_CALENDAR)
+        .await
+        .into_iter()
+        .find(|(_, data)| data.contains("UID:meet-1"))
+        .unwrap();
+    let answers = async || {
+        let inbox = "/dav/calendars/user@example.test/inbox/";
+        objects_in(&state, USER, inbox).await.len()
+    };
+    let reply = force(&copy, "ORGANIZER", "SCHEDULE-FORCE-SEND=REPLY");
+    for (data, sent) in [(&copy, 0), (&reply, 1), (&copy, 1)] {
+        let put = dav_as(&state, OTHER, "PUT", &href, &[], data).await;
+        assert_eq!(put.status, 204, "{}", put.body);
+        assert_eq!(answers().await, sent);
+    }
+    let kept = dav_as(&state, OTHER, "GET", &href, &[], "").await.body;
+    assert!(!kept.contains("FORCE-SEND"), "{kept}");
+
+    // Nor is it kept in an event that is none of the user's meetings.
+    let private = force(
+        &invite
+            .replace("meet-1", "alien")
+            .replace(USER, "x@remote.test"),
+        "ORGANIZER",
+        "SCHEDULE-FORCE-SEND=REPLY",
+    );
+    let alien = format!("{CALENDAR}alien.ics");
+    assert_eq!(dav(&state, "PUT", &alien, &[], &private).await.status, 201);
+    let kept = dav(&state, "GET", &alien, &[], "").await.body;
+    assert!(!kept.contains("FORCE-SEND"), "{kept}");
+}

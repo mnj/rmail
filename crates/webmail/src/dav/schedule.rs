@@ -328,20 +328,28 @@ fn prepare_put(
     };
     let involved = involves(&calendar, &own);
     if !involved && before.is_none() {
-        return Ok((unchanged(ScheduleTag::None), Vec::new()));
+        let prepared = if itip::strip_force_send(&mut calendar) {
+            Prepared {
+                data: calendar.to_text(),
+                schedule_tag: ScheduleTag::None,
+            }
+        } else {
+            unchanged(ScheduleTag::None)
+        };
+        return Ok((prepared, Vec::new()));
     }
     // Another name for the same time zone is no change to tell anyone of.
     if let Some(before) = &mut before {
         crate::eas::zone::follow_names(before, &calendar);
     }
-    let mut changed = itip::strip_force_send(&mut calendar);
+    let mut changed = false;
     // Clients raise SEQUENCE when only a reminder changed, too.
     if let Some(before) = &before
         && own
             .iter()
             .any(|address| itip::role(&calendar, address) == Role::Organizer)
     {
-        changed |= itip::keep_sequence(before, &mut calendar);
+        changed = itip::keep_sequence(before, &mut calendar);
     }
     // A copy stored without the guests takes nothing from one that still has
     // them.
@@ -350,6 +358,8 @@ fn prepare_put(
         _ => &calendar,
     };
     let (messages, user, property) = messages_between(&own, before.as_ref(), Some(after));
+    // Only now: it decides who gets a message.
+    changed |= itip::strip_force_send(&mut calendar);
     let outgoing = plan(app, owner, user, &own, messages);
     let statuses = outgoing
         .iter()
