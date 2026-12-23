@@ -1,3 +1,4 @@
+import type { Page } from './main';
 // Thin fetch wrapper for the admin API.
 //
 // Every request carries X-Rmail-Admin: the server rejects state-changing
@@ -94,8 +95,8 @@ export type Overview = {
   top_mailboxes: { address: string; messages: number; unseen: number; folders: number }[];
   queue: QueueSummary;
   used_bytes: number;
-  near_quota: { address: string; used_bytes: number; quota_bytes: number }[];
-  refused_relays: (RelayAuthFailure & { domain: string; host: string })[];
+  /** How many mailboxes are nearly full; the setup check names them. */
+  near_quota: number;
 };
 /** A relay refuses the route's stored credentials; its mail waits in the queue. */
 export type RelayAuthFailure = { error: string; since: number };
@@ -148,7 +149,6 @@ export type DnsStatus = 'ok' | 'improve' | 'missing' | 'different' | 'problem' |
 export type Need = 'required' | 'recommended' | 'optional';
 /** The live verdict on one suggested record; name, type and value match its DnsRecord. */
 export type DnsCheck = { name: string; type: string; value: string; need: Need; status: DnsStatus; published: string[]; detail: string | null };
-export type SetupStep = { id: string; need: Need; title: string; why: string; state: 'done' | 'todo' | 'unknown'; detail: string | null; page: 'domains' | 'settings' | 'certificates' | 'routing' | 'delivery' | null };
 /** Whether other mail servers answer on port 25 over one address family. */
 export type Reach = { state: 'open'; target: string } | { state: 'blocked'; error: string } | { state: 'unavailable' } | { state: 'unknown'; error: string };
 export type BlocklistResult = { zone: string; name: string; status: 'clean' | 'listed' | 'unknown'; code: string | null; detail: string | null };
@@ -161,17 +161,33 @@ export type DmarcReportSummary = { domain: string; reports: number; reporters: s
 export type DnsProvider = 'cloudflare' | 'route53';
 /** How a signed test message from a domain fared when verified like inbound mail. */
 export type AuthTest = { domain: string; address: string | null; checks: { name: string; result: string; ok: boolean; detail: string }[] };
-/** Something the server noticed that the admin may want to act on. */
-export type Recommendation = { id: string; title: string; detail: string; page: 'domains' | 'settings' | 'certificates' | 'routing' | 'delivery' };
+export type CheckResult = 'problem' | 'warning' | 'advice' | 'not_checked' | 'ok';
+/** One line of the security and setup check; only advice can be dismissed. */
+export type Check = {
+  id: string;
+  title: string;
+  result: CheckResult;
+  detail: string;
+  /** `setting` is the one to show on the settings page. */
+  fix?: { text: string; page?: Page; setting?: string; commands?: string[] };
+  dismissed: boolean;
+};
+/** The same report as `rmail_ctl doctor --json`, the worst first. */
+export type Checkup = {
+  version: string;
+  hostname: string;
+  checked_at: number;
+  looked_up_at: number | null;
+  summary: { problems: number; warnings: number; advice: number; not_checked: number; ok: number; dismissed: number };
+  checks: Check[];
+};
 export type DnsChecks = {
   checked_at: number;
   hostname: string;
   addresses: string[];
-  server: SetupStep[];
-  domains: { domain: string; records: DnsCheck[]; steps: SetupStep[]; dmarc_reports: DmarcReportSummary | null; provider: DnsProvider | null }[];
+  domains: { domain: string; records: DnsCheck[]; dmarc_reports: DmarcReportSummary | null; provider: DnsProvider | null }[];
   /** Null when a smarthost sends the mail, so the server's own address does not matter. */
   outbound: Deliverability | null;
-  recommendations: Recommendation[];
 };
 /** Required records that are published wrongly or not at all. */
 export function failingRequired(records: DnsCheck[]): DnsCheck[] {

@@ -172,7 +172,8 @@ export function SettingsPage() {
   const { run, confirm, notify } = useFeedback();
   const resource = useResource(() => api<SettingsView>('/api/settings'), [], undefined, 'settings');
   const [drafts, setDrafts] = useState<Drafts>({});
-  const [filter, setFilter] = useState('');
+  // The setup check links here with the setting to change.
+  const [filter, setFilter] = useState(() => new URLSearchParams(window.location.search).get('find') ?? '');
   const [group, setGroup] = useState<string>('all');
   const [saving, setSaving] = useState(false);
   const view = resource.data;

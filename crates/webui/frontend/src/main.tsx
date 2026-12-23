@@ -201,11 +201,12 @@ function Console({ session, setSession }: { session: Session; setSession: (sessi
     document.title = `${pageMeta[page].label} · rMail Admin`;
   }, [page]);
 
-  const navigate = useCallback(async (next: Page) => {
+  /** `query` tells the page what to show first, and stays in its address. */
+  const navigate = useCallback(async (next: Page, query?: Record<string, string>) => {
     setMobileNav(false);
     if (next === pageRef.current) return;
     if (!await confirmLeave()) return;
-    window.history.pushState({}, '', pageMeta[next].path);
+    window.history.pushState({}, '', pageMeta[next].path + (query ? `?${new URLSearchParams(query)}` : ''));
     setPage(next);
     setMobileNav(false);
     window.scrollTo({ top: 0 });
