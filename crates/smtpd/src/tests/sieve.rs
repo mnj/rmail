@@ -544,3 +544,34 @@ async fn sieve_falls_back_to_one_inbox_copy() {
         assert_eq!(server.stored(ACCOUNT, "INBOX"), 1, "{actions}");
     }
 }
+
+/// A script does not run on a header it cannot read in full, so padding must
+/// not take a message past it.
+#[tokio::test]
+async fn sieve_is_not_avoided_with_a_padded_header() {
+    let script = "if header :is \"subject\" \"spam\" { discard; }";
+    let deliver = async |service, padding: String| {
+        let mail = message(
+            "a@remote.test",
+            &[ACCOUNT],
+            &format!("{padding}Subject: spam\r\n\r\nb"),
+        );
+        let mut server = Server::new().script(ACCOUNT, script);
+        server.service = service;
+        let (responses, server) = server.session(&mail).await;
+        let refused = responses.iter().any(|reply| reply.starts_with("552 5.3.4"));
+        assert_eq!(server.stored(ACCOUNT, "INBOX"), 0);
+        (refused, server.stored(ACCOUNT, "Junk"))
+    };
+    let long = format!("X: {}\r\n", "a".repeat(900));
+    for padding in ["X: y\r\n".repeat(5_000), long.repeat(600)] {
+        assert_eq!(deliver(SmtpService::Mta, padding.clone()).await, (true, 0));
+        // The relay has accepted it already, and would send a bounce.
+        assert_eq!(deliver(SmtpService::Lmtp, padding).await, (false, 1));
+    }
+    for padding in ["X: y\r\n".repeat(4_999), long.repeat(500)] {
+        for service in [SmtpService::Mta, SmtpService::Lmtp] {
+            assert_eq!(deliver(service, padding.clone()).await, (false, 0));
+        }
+    }
+}

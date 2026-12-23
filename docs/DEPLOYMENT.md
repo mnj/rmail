@@ -779,6 +779,9 @@ policy applies to mail from other servers on port 25, not to signed-in users or 
   over LMTP the message goes to Junk). If that header names authors in several domains, each
   domain is evaluated and the strictest result counts.
 
+A header of more than 500 KiB or 5,000 fields is refused with `552 5.3.4`, as Gmail does: filters
+could not read it in full. Over LMTP such a message goes to Junk.
+
 Mail stored in a mailbox starts with `Return-Path` (the envelope sender) and
 `Authentication-Results` (RFC 8601) under this server's host name. Incoming `Return-Path` headers
 and `Authentication-Results` that claim to be from this server are removed, so a mail app or Sieve
@@ -1805,9 +1808,8 @@ enabling.
   - A script answers a message once (`vacation`). Like failure reports, automatic replies are not
     sent to a sender whose domain disowns the message; this also goes for the vacation setting.
   - Limits: 1 MiB of script, 32 levels of nesting, 64 different actions with 4 redirects among
-    them, and a fixed amount of work for each message, stopped after 4 seconds in any case. A
-    message whose header is over 1 MiB or 10,000 fields is not filtered. Regular expressions are
-    not supported.
+    them, and a fixed amount of work for each message, stopped after 4 seconds in any case. Regular
+    expressions are not supported.
   - Two messages for the same account are filtered at a time, and 16 in all. One that waits
     longer than 10 seconds, or needs more than 2 minutes for all its recipients, is delivered to
     the inbox without its filter (`sieve_script_failed` in the log).
