@@ -9,8 +9,17 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use rmail_common::outbound::QueueControl;
 
+mod index;
 pub mod spool;
+pub use index::QueueIndex;
 use spool::lock_spool;
+
+fn now_seconds() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
 
 /// Seconds until the next attempt: a minute, doubling with each attempt up
 /// to `longest`.
@@ -61,82 +70,6 @@ fn read_envelope_to(eml_path: &Path) -> Result<Option<String>> {
         }
     }
     Ok(None)
-}
-
-#[allow(dead_code)]
-#[derive(Debug, Clone)]
-struct QueueEntry {
-    pub filename: String,
-    pub eml_path: PathBuf,
-    pub json_path: Option<PathBuf>,
-    pub control: QueueControl,
-    pub created_at: i64,
-    pub envelope_to: Option<String>,
-    pub domain: Option<String>,
-}
-
-fn list_queue_entries(maildrop_dir: &Path) -> Result<Vec<QueueEntry>> {
-    let queue_dir = maildrop_dir.join("queue");
-    let mut out: Vec<QueueEntry> = Vec::new();
-    let read_dir = match fs::read_dir(&queue_dir) {
-        Ok(rd) => rd,
-        Err(_) => return Ok(out),
-    };
-    for e in read_dir.filter_map(|r| r.ok()) {
-        let p = e.path();
-        if !p.is_file() {
-            continue;
-        }
-        if p.extension()
-            .and_then(|s| s.to_str())
-            .map(|s| s == "eml")
-            .unwrap_or(false)
-        {
-            let filename = p
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or_default()
-                .to_string();
-            let json_path = find_json_for_eml(&p);
-            let control = if let Some(ref jp) = json_path {
-                match fs::read_to_string(jp) {
-                    Ok(s) => serde_json::from_str::<QueueControl>(&s)
-                        .unwrap_or_else(|_| QueueControl::default_with_timestamp(0)),
-                    Err(_) => QueueControl::default_with_timestamp(0),
-                }
-            } else {
-                QueueControl::default_with_timestamp(0)
-            };
-            let created_at = if control.created_at != 0 {
-                control.created_at
-            } else {
-                match fs::metadata(&p).and_then(|m| m.modified()) {
-                    Ok(t) => t
-                        .duration_since(UNIX_EPOCH)
-                        .map(|d| d.as_secs() as i64)
-                        .unwrap_or(0),
-                    Err(_) => 0,
-                }
-            };
-            let envelope_to = read_envelope_to(&p).ok().flatten();
-            let domain = envelope_to.as_ref().and_then(|recipient| {
-                recipient
-                    .rfind('@')
-                    .map(|index| recipient[index + 1..].to_lowercase())
-            });
-
-            out.push(QueueEntry {
-                filename,
-                eml_path: p,
-                json_path,
-                control,
-                created_at,
-                envelope_to,
-                domain,
-            });
-        }
-    }
-    Ok(out)
 }
 
 fn count_inflight_by_domain(maildrop_dir: &Path) -> Result<HashMap<String, usize>> {
@@ -490,101 +423,6 @@ pub fn recover_abandoned_inflight(maildrop_dir: &Path) -> Result<usize> {
     Ok(recovered)
 }
 
-/// Claim an eligible message respecting per-destination concurrency limits.
-/// Returns the inflight eml/json paths if a claim succeeded.
-pub fn claim_one_with_limit(
-    maildrop_dir: &Path,
-    per_destination_limit: usize,
-) -> Result<Option<(PathBuf, PathBuf)>> {
-    let _queue_dir = maildrop_dir.join("queue");
-    let inflight_dir = maildrop_dir.join("inflight");
-    fs::create_dir_all(&inflight_dir)
-        .with_context(|| format!("creating inflight dir {:?}", inflight_dir))?;
-
-    let mut entries = list_queue_entries(maildrop_dir)?;
-    // filter by next_try
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64;
-    entries.retain(|e| {
-        if let Some(nt) = e.control.next_try {
-            nt <= now
-        } else {
-            true
-        }
-    });
-
-    // sort by priority desc, created_at asc
-    entries.sort_by(|a, b| {
-        b.control
-            .priority
-            .cmp(&a.control.priority)
-            .then_with(|| a.created_at.cmp(&b.created_at))
-    });
-
-    let mut inflight_counts = count_inflight_by_domain(maildrop_dir)?;
-
-    for ent in entries {
-        let domain = ent.domain.clone().unwrap_or_else(|| "".to_string());
-        let cur = *inflight_counts.get(&domain).unwrap_or(&0);
-        if cur >= per_destination_limit {
-            continue;
-        }
-
-        let eml_src = ent.eml_path.clone();
-        let eml_dst = inflight_dir.join(eml_src.file_name().unwrap());
-
-        let _lock = lock_spool(maildrop_dir)?;
-        if !eml_src.exists() {
-            continue; // deleted since it was listed
-        }
-        // determine json src (if any) and destination name
-        let json_src_opt = find_json_for_eml(&eml_src);
-        let inflight_json_dst = match move_pair(&eml_src, json_src_opt.as_deref(), &eml_dst, false)
-        {
-            Ok(path) => path,
-            Err(_) => continue, // contention or an incomplete competing claim
-        };
-
-        // increment inflight count for domain
-        *inflight_counts.entry(domain).or_insert(0) += 1;
-
-        return Ok(Some((eml_dst, inflight_json_dst)));
-    }
-
-    Ok(None)
-}
-
-/// Start a queue run for each ETRN node (RFC 1985): queued messages for
-/// it that wait for a retry become due now. Attempts are left alone, so a
-/// run never extends a message's life. Returns the messages made due.
-///
-/// Called by the outbound worker between claims, so a message is never
-/// claimed while its sidecar is rewritten here.
-pub fn start_queue_runs(maildrop_dir: &Path, nodes: &[rmail_common::etrn::Node]) -> Result<usize> {
-    if nodes.is_empty() {
-        return Ok(0);
-    }
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64;
-    let mut started = 0;
-    for entry in list_queue_entries(maildrop_dir)? {
-        let Some(domain) = entry.domain.as_deref() else {
-            continue;
-        };
-        if entry.control.next_try.is_some_and(|next| next > now)
-            && nodes.iter().any(|node| node.matches(domain))
-            && make_due(maildrop_dir, &entry.eml_path, now)?
-        {
-            started += 1;
-        }
-    }
-    Ok(started)
-}
-
 /// Let a queued message that waits for a retry go now. Its record is read
 /// under the lock: an administrator may have changed or deleted the message
 /// since it was listed.
@@ -789,6 +627,15 @@ mod tests {
     use std::io::Write;
     use tempfile::tempdir;
 
+    /// A claim by a worker that has just started.
+    fn claim_one_with_limit(maildrop: &Path, limit: usize) -> Result<Option<(PathBuf, PathBuf)>> {
+        QueueIndex::new(maildrop).claim(limit)
+    }
+
+    fn start_queue_runs(maildrop: &Path, nodes: &[rmail_common::etrn::Node]) -> Result<usize> {
+        QueueIndex::new(maildrop).start_queue_runs(nodes)
+    }
+
     #[test]
     fn test_next_backoff_seconds() {
         assert_eq!(next_backoff_seconds(0, 7200), 60);
@@ -985,9 +832,13 @@ mod tests {
             worker.join().unwrap();
             queued.unwrap();
         });
-        let entries = list_queue_entries(&maildrop).unwrap();
-        assert_eq!(entries.len(), 200);
-        assert!(entries.iter().all(|entry| entry.json_path.is_some()));
+        let queued = fs::read_dir(maildrop.join("queue"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|extension| extension == "eml"))
+            .collect::<Vec<_>>();
+        assert_eq!(queued.len(), 200);
+        assert!(queued.iter().all(|eml| find_json_for_eml(eml).is_some()));
         assert_eq!(fs::read_dir(maildrop.join("tmp")).unwrap().count(), 0);
     }
 

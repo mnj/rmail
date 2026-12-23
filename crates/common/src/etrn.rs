@@ -3,7 +3,7 @@
 //! The SMTP server records a request as `<mail_root>/outbound/etrn/<node>`
 //! and answers at once; the outbound worker picks the requests up between
 //! claims and makes the matching queued messages due now (see
-//! `rmail_queue_manager::start_queue_runs`). Requests are named after their
+//! `rmail_queue_manager::QueueIndex::start_queue_runs`). Requests are named after their
 //! node, so asking twice before the worker gets to it is one request, and
 //! their number is capped so a client cannot fill the disk with them.
 

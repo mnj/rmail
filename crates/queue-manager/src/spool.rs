@@ -780,7 +780,7 @@ fn explain_status(detail: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{claim_one_with_limit, recover_abandoned_inflight};
+    use crate::{QueueIndex, recover_abandoned_inflight};
 
     fn put(root: &Path, spool: Spool, name: &str, from: &str, to: &str) -> PathBuf {
         let dir = spool.dir(root);
@@ -1160,7 +1160,7 @@ mod tests {
         let maildrop = td.path().join("outbound/maildrop");
         assert_eq!(recover_abandoned_inflight(&maildrop).unwrap(), 0);
         assert!(!control_path_for_eml(&eml).exists());
-        assert!(claim_one_with_limit(&maildrop, 5).unwrap().is_none());
+        assert!(QueueIndex::new(&maildrop).claim(5).unwrap().is_none());
     }
 
     #[test]
@@ -1257,7 +1257,8 @@ mod tests {
                 let mut claimed = 0;
                 for _ in 0..40 {
                     claimed += usize::from(
-                        claim_one_with_limit(&maildrop, usize::MAX)
+                        QueueIndex::new(&maildrop)
+                            .claim(usize::MAX)
                             .unwrap()
                             .is_some(),
                     );
