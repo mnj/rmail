@@ -967,6 +967,8 @@ async fn run() -> Result<()> {
     if let Some(code) = rmail_common::admin_setup::start(&mut conn)? {
         web_log!("warn", "admin_setup_mode", { "setup_code": code, "reason": "no admin account exists; open the console on this machine and enter the setup code (also shown by `rmail_ctl setup-code`)" });
     }
+    // What the console sends is signed like all other mail.
+    rmail_common::dkim::use_database(&cfg.global.db_path);
     if let Some(db) = &state.db_path
         && let Err(error) = rmail_common::checkup::guide::start(Path::new(db))
     {
