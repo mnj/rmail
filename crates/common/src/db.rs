@@ -1106,6 +1106,47 @@ pub fn add_alias<P: AsRef<Path>>(path: P, address: &str, targets: &[&str]) -> Re
     Ok(())
 }
 
+/// Where people expect to reach whoever runs a domain's mail (RFC 2142).
+pub const ROLES: [&str; 2] = ["postmaster", "abuse"];
+
+/// Have the [`ROLES`] of `domain` that nobody has yet delivered to `mailbox`,
+/// and give their addresses. One that exists is left as it is, also when
+/// somebody else makes it at the same time.
+pub fn add_role_addresses<P: AsRef<Path>>(
+    path: P,
+    domain: &str,
+    mailbox: &str,
+) -> Result<Vec<String>> {
+    let mailbox = crate::domain::canonicalize_mailbox_address(mailbox)?;
+    let mut conn = Connection::open(path)?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let exists = |address: &str| {
+        tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM mailboxes WHERE address = ?1),
+                    EXISTS(SELECT 1 FROM aliases WHERE address = ?1)",
+            [address],
+            |row| Ok((row.get::<_, bool>(0)?, row.get::<_, bool>(1)?)),
+        )
+    };
+    if !exists(&mailbox)?.0 {
+        anyhow::bail!("there is no mailbox {mailbox}");
+    }
+    let mut added = Vec::new();
+    for role in ROLES {
+        let address = crate::domain::canonicalize_mailbox_address(&format!("{role}@{domain}"))?;
+        if exists(&address)? == (false, false) {
+            tx.execute(
+                "INSERT INTO aliases (address, targets, created_at)
+                 VALUES (?1, ?2, strftime('%s','now'))",
+                params![address, serde_json::to_string(&[&mailbox])?],
+            )?;
+            added.push(address);
+        }
+    }
+    tx.commit()?;
+    Ok(added)
+}
+
 /// Get alias targets for an exact address, or None if no alias exists.
 pub fn get_alias_targets<P: AsRef<Path>>(path: P, address: &str) -> Result<Option<Vec<String>>> {
     let address = crate::domain::canonicalize_mailbox_address(address)?;
@@ -1581,6 +1622,29 @@ mod tests {
     use tempfile::tempdir;
 
     #[cfg(unix)]
+    #[test]
+    fn role_addresses_are_added_where_there_are_none() {
+        use super::{add_role_addresses, get_alias_targets};
+        let td = tempfile::tempdir().unwrap();
+        let path = td.path().join("rmail.db");
+        init_db(&path).unwrap();
+        let conn = Connection::open(&path).unwrap();
+        for address in ["alice@example.com", "abuse@example.com"] {
+            conn.execute("INSERT INTO mailboxes (address) VALUES (?1)", [address])
+                .unwrap();
+        }
+        assert!(add_role_addresses(&path, "example.com", "bob@example.com").is_err());
+        let add = || add_role_addresses(&path, "example.com", "alice@Example.com").unwrap();
+        assert_eq!(add(), ["postmaster@example.com"]);
+        assert!(add().is_empty());
+        let target = |address| get_alias_targets(&path, address).unwrap();
+        assert_eq!(
+            target("postmaster@example.com"),
+            Some(vec!["alice@example.com".to_string()])
+        );
+        assert_eq!(target("abuse@example.com"), None);
+    }
+
     #[test]
     fn database_files_are_readable_by_their_owner_only() {
         use std::os::unix::fs::PermissionsExt;
