@@ -1998,6 +1998,25 @@ async fn a_message_sent_again_goes_out_once() {
         assert!(received.try_recv().is_err());
     }
     assert_eq!(stored(&state, "Sent").len(), 3);
+    // Another message under an id that was used is not lost.
+    let first = compose(
+        "ComposeMail:SendMail",
+        b"To: bob@remote.test\r\nSubject: One\r\n\r\nHi\r\n",
+        None,
+    );
+    let mut second = compose(
+        "ComposeMail:SendMail",
+        b"To: bob@remote.test\r\nSubject: Two\r\n\r\nHi\r\n",
+        None,
+    );
+    second.children[0] = first.children[0].clone();
+    for (message, subject) in [(&first, "Subject: One"), (&second, "Subject: Two")] {
+        assert_eq!(send(&state, message).await, None);
+        assert!(received.recv().await.unwrap().1.contains(subject));
+    }
+    for message in [&first, &second] {
+        assert_eq!(send(&state, message).await.as_deref(), Some("118"));
+    }
     // An id no device makes up, and messages without one.
     let mut message = compose(
         "ComposeMail:SendMail",

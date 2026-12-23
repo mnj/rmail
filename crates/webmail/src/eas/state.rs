@@ -46,10 +46,11 @@ const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS sent_messages (
         device_id TEXT NOT NULL,
         client_id TEXT NOT NULL,
+        digest BLOB NOT NULL,
         claim INTEGER NOT NULL,
         sent INTEGER NOT NULL DEFAULT 0,
         at INTEGER NOT NULL,
-        PRIMARY KEY (device_id, client_id)
+        PRIMARY KEY (device_id, client_id, digest)
     );
 ";
 
@@ -253,14 +254,22 @@ pub struct Sending {
     conn: Connection,
     device: String,
     client_id: String,
+    digest: [u8; 32],
     /// Tells this claim from a later one on the same message.
     claim: i64,
     sent: bool,
 }
 
 /// Take the message `client_id` of a device to send it. Of requests that
-/// come at once, one gets it.
-pub fn claim_message(conn: Connection, device: &str, client_id: &str, now: i64) -> Result<Claim> {
+/// come at once, one gets it. Another message, by its `digest`, is one of its
+/// own: a device that uses an id twice would otherwise lose the second.
+pub fn claim_message(
+    conn: Connection,
+    device: &str,
+    client_id: &str,
+    digest: [u8; 32],
+    now: i64,
+) -> Result<Claim> {
     let transaction =
         rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)?;
     transaction.execute(
@@ -269,8 +278,9 @@ pub fn claim_message(conn: Connection, device: &str, client_id: &str, now: i64) 
     )?;
     let known: Option<bool> = transaction
         .query_row(
-            "SELECT sent FROM sent_messages WHERE device_id = ?1 AND client_id = ?2",
-            params![device, client_id],
+            "SELECT sent FROM sent_messages
+             WHERE device_id = ?1 AND client_id = ?2 AND digest = ?3",
+            params![device, client_id, digest],
             |row| row.get(0),
         )
         .optional()?;
@@ -283,8 +293,9 @@ pub fn claim_message(conn: Connection, device: &str, client_id: &str, now: i64) 
             params![device, MAX_SENT - 1],
         )?;
         transaction.execute(
-            "INSERT INTO sent_messages (device_id, client_id, claim, at) VALUES (?1, ?2, ?3, ?4)",
-            params![device, client_id, claim, now],
+            "INSERT INTO sent_messages (device_id, client_id, digest, claim, at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![device, client_id, digest, claim, now],
         )?;
     }
     transaction.commit()?;
@@ -295,6 +306,7 @@ pub fn claim_message(conn: Connection, device: &str, client_id: &str, now: i64) 
             conn,
             device: device.to_string(),
             client_id: client_id.to_string(),
+            digest,
             claim,
             sent: false,
         }),
@@ -316,10 +328,10 @@ impl Sending {
             return Ok(());
         }
         self.conn.execute(
-            "INSERT INTO sent_messages (device_id, client_id, claim, sent, at)
-             VALUES (?1, ?2, ?3, 1, ?4)
-             ON CONFLICT(device_id, client_id) DO UPDATE SET sent = 1, at = excluded.at",
-            params![self.device, self.client_id, self.claim, now],
+            "INSERT INTO sent_messages (device_id, client_id, digest, claim, sent, at)
+             VALUES (?1, ?2, ?3, ?4, 1, ?5)
+             ON CONFLICT(device_id, client_id, digest) DO UPDATE SET sent = 1, at = excluded.at",
+            params![self.device, self.client_id, self.digest, self.claim, now],
         )?;
         Ok(())
     }
@@ -333,8 +345,8 @@ impl Drop for Sending {
         // Left behind, it would run out by itself.
         let _ = self.conn.execute(
             "DELETE FROM sent_messages
-             WHERE device_id = ?1 AND client_id = ?2 AND claim = ?3 AND sent = 0",
-            params![self.device, self.client_id, self.claim],
+             WHERE device_id = ?1 AND client_id = ?2 AND digest = ?3 AND claim = ?4 AND sent = 0",
+            params![self.device, self.client_id, self.digest, self.claim],
         );
     }
 }
@@ -404,7 +416,7 @@ mod tests {
     fn a_message_is_sent_once_and_remembered_for_a_while() {
         let td = tempfile::tempdir().unwrap();
         let claim = |device: &str, id: &str, now: i64| {
-            claim_message(open(td.path()).unwrap(), device, id, now).unwrap()
+            claim_message(open(td.path()).unwrap(), device, id, [1; 32], now).unwrap()
         };
         let Claim::Send(sending) = claim("phone", "1", 0) else {
             panic!("new");

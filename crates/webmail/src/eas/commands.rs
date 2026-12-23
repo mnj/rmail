@@ -14,6 +14,7 @@ use rmail_common::imap_state::{self, Folder, Message};
 use rmail_common::mime;
 use rmail_common::two_factor;
 use rusqlite::Connection;
+use sha2::{Digest, Sha256};
 
 use super::state::{self, Claim, Snapshot};
 use super::wbxml::{self, Element};
@@ -1475,6 +1476,20 @@ fn source(
     })
 }
 
+/// Tells what a device asks to be sent from another message under the same
+/// ClientId.
+fn message_digest(
+    command: &str,
+    source: &Option<(String, String)>,
+    replace: bool,
+    mime: &[u8],
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(format!("{command} {source:?} {replace}\n"));
+    hasher.update(mime);
+    hasher.finalize().into()
+}
+
 /// The longest ClientId taken; the protocol allows 40 characters.
 const MAX_CLIENT_ID: usize = 200;
 
@@ -1546,6 +1561,7 @@ fn send(
                 account.db()?,
                 &params.device,
                 id.trim(),
+                message_digest(command, &source, replace, &mime_bytes),
                 chrono::Utc::now().timestamp(),
             )? {
                 Claim::Send(sending) => Some(sending),
