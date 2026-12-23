@@ -197,8 +197,10 @@ pub(crate) fn uncount_connection_from(ip: IpAddr) {
 /// Room for connections from this host that come when loopback has used up
 /// its rate. Webmail and scheduled mail share that address with whatever
 /// else runs here and must get through, so such a connection may do nothing
-/// but sign in the way they do, and holds its place until then.
-static WEBMAIL_ONLY: Lazy<Arc<Semaphore>> = Lazy::new(|| Arc::new(Semaphore::new(16)));
+/// but sign in the way they do, and holds its place until then. The places
+/// are for whoever comes first, so they are many and soon free again; a
+/// program that keeps taking all of them still shuts the others out.
+static WEBMAIL_ONLY: Lazy<Arc<Semaphore>> = Lazy::new(|| Arc::new(Semaphore::new(128)));
 
 pub(crate) fn webmail_only_connection() -> Option<OwnedSemaphorePermit> {
     WEBMAIL_ONLY.clone().try_acquire_owned().ok()

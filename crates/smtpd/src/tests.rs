@@ -2982,6 +2982,34 @@ async fn webmail_gets_through_when_loopback_is_over_its_connection_rate() {
     // Beyond the limit it gets through, and nothing else does.
     let said = session("127.0.0.78", submission, webmail(false)).await;
     assert!(said.contains("\r\n250 2.1.0"), "{said}");
+    // Also next to connections that say nothing, which are soon closed.
+    let mut idle = tokio::task::JoinSet::new();
+    let (opened, mut all_opened) = tokio::sync::mpsc::channel::<()>(1);
+    for _ in 0..40 {
+        let opened = opened.clone();
+        idle.spawn(async move {
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            socket.bind("127.0.0.78:0".parse().unwrap()).unwrap();
+            let mut stream = BufReader::new(socket.connect(submission).await.unwrap());
+            let mut said = String::new();
+            stream.read_line(&mut said).await.unwrap();
+            drop(opened);
+            while stream.read_line(&mut said).await.unwrap() > 0 {}
+            said
+        });
+    }
+    drop(opened);
+    assert!(all_opened.recv().await.is_none());
+    let said = session("127.0.0.78", submission, webmail(false)).await;
+    assert!(said.contains("\r\n250 2.1.0"), "{said}");
+    let closed = tokio::time::timeout(std::time::Duration::from_secs(8), idle.join_all()).await;
+    for said in closed.expect("closed soon") {
+        assert!(
+            said.starts_with("220 ") && said.ends_with("421 4.4.2 Timeout\r\n"),
+            "{said}"
+        );
+    }
+
     let said = session("127.0.0.78", submission, webmail(true)).await;
     assert!(said.contains("\r\n454 4.7.0 "), "{said}");
     assert!(!said.contains("\r\n530 ") && !said.contains("\r\n221 "));

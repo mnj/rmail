@@ -49,8 +49,9 @@ pub(crate) use delivery::is_forwarded_recipient;
 #[cfg(test)]
 pub(crate) use message::test_results;
 
-/// How long a connection beyond the rate may take to sign in as webmail.
-const WEBMAIL_SIGN_IN_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a connection beyond the rate may take to send webmail's sign-in,
+/// which comes at once.
+const WEBMAIL_SIGN_IN_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub(crate) type SmtpReader = BufReader<ReplyTrackingStream>;
 
