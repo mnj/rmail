@@ -527,3 +527,20 @@ async fn sieve_files_by_special_use() {
     assert_eq!(named(&server, "\\Archive"), Some(archive.clone()));
     assert_eq!(server.stored(ACCOUNT, &archive), 1);
 }
+
+/// Two folders that cannot be used, or one and a `keep`, are one copy in the
+/// inbox.
+#[tokio::test]
+async fn sieve_falls_back_to_one_inbox_copy() {
+    for actions in [
+        "fileinto \"../../etc\"; fileinto \"a/../../b\";",
+        "keep; fileinto \"../../etc\";",
+        "fileinto \"../../etc\"; fileinto \"inbox\";",
+    ] {
+        let script = format!("require \"fileinto\"; {actions}");
+        let mail = message("a@remote.test", &[ACCOUNT], "Subject: x\r\n\r\nb");
+        let (responses, server) = Server::new().script(ACCOUNT, &script).session(&mail).await;
+        assert_eq!(accepted(&responses), 1, "{actions}: {responses:?}");
+        assert_eq!(server.stored(ACCOUNT, "INBOX"), 1, "{actions}");
+    }
+}

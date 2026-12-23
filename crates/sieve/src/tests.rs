@@ -823,6 +823,14 @@ fn one_copy_for_each_folder() {
     assert_eq!(run("fileinto \"A\"; fileinto \"a\";").len(), 2);
     assert_eq!(run(&"fileinto \"A\";".repeat(100)), [file("A")]);
     assert_eq!(run(&"keep;".repeat(100)), [keep()]);
+    assert_eq!(run(&"discard;".repeat(100)), [Action::Discard]);
+    let to = |address: &str| Action::Redirect {
+        address: address.to_string(),
+    };
+    assert_eq!(
+        run(&"redirect \"a@x.test\"; redirect \"A@x.test\"; redirect \"b@x.test\";".repeat(9)),
+        [to("a@x.test"), to("b@x.test")]
+    );
 }
 
 /// Nobody's mail has a header like that, and reading it costs far more than

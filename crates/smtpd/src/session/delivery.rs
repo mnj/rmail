@@ -776,6 +776,9 @@ impl Session {
         // redirect or a reply, and `discard` does not make up for it.
         let own_copies = !folders.is_empty();
         let mut kept = false;
+        // The inbox before the folders that may fall back to it.
+        folders.sort_by_key(|(folder, ..)| !folder.eq_ignore_ascii_case("INBOX"));
+        let mut in_inbox = false;
         for (folder, flags, special_use) in folders {
             let started = Instant::now();
             let mut target = folder.clone();
@@ -813,6 +816,10 @@ impl Session {
                 && !error.is::<StoreBusy>()
             {
                 session_log!(self, "warn", "sieve_fileinto_failed", { "rcpt": rcpt, "folder": folder, "error": format!("{error:#}") });
+                // One copy there is enough.
+                if in_inbox {
+                    continue;
+                }
                 target = "INBOX".to_string();
                 result = self
                     .sieve_store(
@@ -840,6 +847,7 @@ impl Session {
                 )
                 .await;
             kept |= stored;
+            in_inbox |= stored && target.eq_ignore_ascii_case("INBOX");
         }
         if own_copies && !kept {
             if !redirects.is_empty() {

@@ -70,7 +70,6 @@ struct Run<'a, 'm> {
     flags: Vec<String>,
     actions: Vec<Action>,
     implicit_keep: bool,
-    redirects: usize,
     stopped: bool,
     work: Work,
     /// Whether matches are kept for `${1}` and the like.
@@ -100,7 +99,6 @@ pub(crate) fn run_with(
         flags: Vec::new(),
         actions: Vec::new(),
         implicit_keep: true,
-        redirects: 0,
         stopped: false,
         work,
         captures: script.variables,
@@ -348,7 +346,10 @@ impl<'a, 'm> Run<'a, 'm> {
                     self.implicit_keep = false;
                 }
                 Cmd::Discard => {
-                    if !matches!(self.actions.as_slice(), [Action::Reject { .. }]) {
+                    self.work.spend(16 * MAX_ACTIONS)?;
+                    if !matches!(self.actions.as_slice(), [Action::Reject { .. }])
+                        && !self.actions.contains(&Action::Discard)
+                    {
                         self.push(Action::Discard)?;
                     }
                     self.implicit_keep = false;
@@ -393,14 +394,19 @@ impl<'a, 'm> Run<'a, 'm> {
                             excerpt(&address)
                         )));
                     }
-                    self.redirects += 1;
-                    if self.redirects > MAX_REDIRECTS {
-                        return Err(Error::Limit("too many redirects"));
-                    }
-                    let duplicate = self.actions.iter().any(|a| {
-                        matches!(a, Action::Redirect { address: x } if x.eq_ignore_ascii_case(&address))
-                    });
-                    if !duplicate {
+                    self.work.spend(16 * MAX_ACTIONS + address.len())?;
+                    let earlier: Vec<&String> = self
+                        .actions
+                        .iter()
+                        .filter_map(|action| match action {
+                            Action::Redirect { address } => Some(address),
+                            _ => None,
+                        })
+                        .collect();
+                    if !earlier.iter().any(|e| e.eq_ignore_ascii_case(&address)) {
+                        if earlier.len() >= MAX_REDIRECTS {
+                            return Err(Error::Limit("too many redirects"));
+                        }
                         self.push(Action::Redirect { address })?;
                     }
                     if !copy {
