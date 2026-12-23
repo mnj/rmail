@@ -967,6 +967,11 @@ async fn run() -> Result<()> {
     if let Some(code) = rmail_common::admin_setup::start(&mut conn)? {
         web_log!("warn", "admin_setup_mode", { "setup_code": code, "reason": "no admin account exists; open the console on this machine and enter the setup code (also shown by `rmail_ctl setup-code`)" });
     }
+    if let Some(db) = &state.db_path
+        && let Err(error) = rmail_common::checkup::guide::start(Path::new(db))
+    {
+        web_log!("warn", "setup_guide_not_prepared", { "error": format!("{error:#}") });
+    }
     if let Some(db) = &state.db_path {
         let (db, mail_root) = (PathBuf::from(db), state.mail_root.clone());
         std::thread::spawn(move || finish_removals(&db, &mail_root));
@@ -2213,6 +2218,322 @@ mod tests {
         let anonymous = "GET /api/checkup HTTP/1.1\r\n\r\n".to_string();
         let anonymous = send_to_state(state.clone(), "t", anonymous).await;
         assert!(anonymous.starts_with("HTTP/1.1 401"), "{anonymous}");
+    }
+
+    async fn guide(state: &Arc<api::AdminState>) -> serde_json::Value {
+        let get = "GET /api/setup-guide HTTP/1.1\r\nHost: localhost\r\n\r\n".to_string();
+        json_body(&send_to_state(state.clone(), "t", get).await)
+    }
+
+    async fn ask_guide(
+        state: &Arc<api::AdminState>,
+        action: &str,
+        body: serde_json::Value,
+    ) -> String {
+        let request = post(&format!("/api/setup-guide/{action}"), &body.to_string(), "");
+        send_to_state(state.clone(), "t", request).await
+    }
+
+    fn guide_step<'a>(guide: &'a serde_json::Value, step: &str) -> &'a serde_json::Value {
+        let mut steps = guide["steps"].as_array().unwrap().iter();
+        steps.find(|it| it["step"] == step).unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_setup_guide_is_for_admins() {
+        let td = tempdir().unwrap();
+        let mut state = checkup_state(td.path());
+        Arc::get_mut(&mut state).unwrap().file_admin =
+            Some(("admin".into(), hash("correct horse battery")));
+        let basic = base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            "admin:correct horse battery",
+        );
+        for action in [
+            "/check",
+            "/skip",
+            "/put-away",
+            "/dismiss",
+            "/settings",
+            "/preset",
+            "/undo",
+            "/scanners",
+            "/role-addresses",
+            "/test-message",
+        ] {
+            let path = format!("/api/setup-guide{action}");
+            let anonymous = send_to_state(state.clone(), "t", post(&path, "{}", "")).await;
+            assert!(anonymous.starts_with("HTTP/1.1 401"), "{path} {anonymous}");
+            let no_csrf = format!(
+                "POST {path} HTTP/1.1\r\nAuthorization: Basic {basic}\r\nContent-Length: 2\r\n\r\n{{}}"
+            );
+            let no_csrf = send_to_state(state.clone(), "t", no_csrf).await;
+            assert!(no_csrf.starts_with("HTTP/1.1 403"), "{path} {no_csrf}");
+        }
+        for path in ["/api/setup-guide"] {
+            let anonymous = format!("GET {path} HTTP/1.1\r\nX-Rmail-Admin: 1\r\n\r\n");
+            let anonymous = send_to_state(state.clone(), "t", anonymous).await;
+            assert!(anonymous.starts_with("HTTP/1.1 401"), "{path} {anonymous}");
+        }
+    }
+
+    /// Before there is an admin account there is only the setup code.
+    #[tokio::test]
+    async fn the_setup_guide_is_closed_until_there_is_an_admin() {
+        let td = tempdir().unwrap();
+        let mut state = checkup_state(td.path());
+        Arc::get_mut(&mut state).unwrap().file_admin = None;
+        for request in [
+            "GET /api/setup-guide HTTP/1.1\r\nX-Rmail-Admin: 1\r\n\r\n".to_string(),
+            post("/api/setup-guide/check", r#"{"ask":"others"}"#, ""),
+            post("/api/setup-guide/put-away", r#"{"away":true}"#, ""),
+        ] {
+            let refused = send_to_state(state.clone(), "t", request).await;
+            assert!(!refused.starts_with("HTTP/1.1 2"), "{refused}");
+        }
+        assert!(!state.checkup.has_names().await);
+    }
+
+    #[tokio::test]
+    async fn reading_the_guide_asks_no_name_server() {
+        let td = tempdir().unwrap();
+        let state = checkup_state(td.path());
+        let first = guide(&state).await;
+        assert_eq!(first["looked_up_at"], serde_json::Value::Null);
+        let itself = serde_json::json!({ "ask": "itself" });
+        json_body(&ask_guide(&state, "check", itself).await);
+        assert!(!state.checkup.has_names().await);
+        let [domain] = first["domains"].as_array().unwrap().as_slice() else {
+            panic!("{first}");
+        };
+        assert_eq!(domain["looked_up"], false);
+        for record in domain["records"].as_array().unwrap() {
+            assert_eq!(record["status"], "unknown");
+        }
+        let mx = |guide: &serde_json::Value| {
+            let mut checks = guide_step(guide, "dns")["checks"]
+                .as_array()
+                .unwrap()
+                .iter();
+            checks.find(|it| it["id"] == "mx:example.com").unwrap()["result"].clone()
+        };
+        assert_eq!(mx(&first), "not_checked");
+
+        checkup_as_doctor(&state).await;
+        let asked = guide(&state).await;
+        assert!(asked["looked_up_at"].is_i64());
+        assert_eq!(asked["domains"][0]["looked_up"], true);
+        assert_eq!(mx(&asked), "problem");
+    }
+
+    #[tokio::test]
+    async fn steps_are_skipped_and_the_guide_put_away() {
+        let td = tempdir().unwrap();
+        let state = checkup_state(td.path());
+        // In use already, so it is not offered by itself.
+        assert_eq!(guide(&state).await["offered"], false);
+        let again =
+            json_body(&ask_guide(&state, "put-away", serde_json::json!({ "away": false })).await);
+        assert_eq!(again["offered"], true);
+        let skip = serde_json::json!({ "step": "backup", "skipped": true });
+        let skipped = json_body(&ask_guide(&state, "skip", skip).await);
+        assert_eq!(guide_step(&skipped, "backup")["state"], "skipped");
+        // Whoever else looks sees the same.
+        assert_eq!(guide(&state).await["steps"], skipped["steps"]);
+        for (action, body) in [
+            (
+                "skip",
+                serde_json::json!({ "step": "root", "skipped": true }),
+            ),
+            ("skip", serde_json::json!({ "step": "backup" })),
+            ("put-away", serde_json::json!([])),
+            ("undo", serde_json::json!({ "step": 3 })),
+        ] {
+            let refused = ask_guide(&state, action, body).await;
+            assert!(refused.starts_with("HTTP/1.1 400"), "{refused}");
+        }
+    }
+
+    #[tokio::test]
+    async fn two_admins_in_the_guide_do_not_overwrite_each_other() {
+        let td = tempdir().unwrap();
+        let state = checkup_state(td.path());
+        let seen = guide(&state).await["revision"].clone();
+        let change = |key: &str, value: serde_json::Value| serde_json::json!({ "step": "filter", "revision": seen, "changes": { key: value } });
+        let first = change("global.enforce_dmarc", true.into());
+        let first = json_body(&ask_guide(&state, "settings", first).await);
+        assert!(guide_step(&first, "filter")["undo"].is_object());
+
+        let second = change("security.greylist_enabled", true.into());
+        let second = ask_guide(&state, "settings", second).await;
+        assert!(second.starts_with("HTTP/1.1 409"), "{second}");
+        let preset = serde_json::json!({ "preset": "webmail", "revision": seen });
+        let preset = ask_guide(&state, "preset", preset).await;
+        assert!(preset.starts_with("HTTP/1.1 409"), "{preset}");
+
+        let undo = serde_json::json!({ "step": "filter" });
+        let undone = json_body(&ask_guide(&state, "undo", undo.clone()).await);
+        assert!(guide_step(&undone, "filter")["undo"].is_null());
+        let twice = ask_guide(&state, "undo", undo).await;
+        assert!(twice.starts_with("HTTP/1.1 409"), "{twice}");
+    }
+
+    #[tokio::test]
+    async fn the_guide_refuses_what_would_do_harm() {
+        let td = tempdir().unwrap();
+        let state = checkup_state(td.path());
+        let before = guide(&state).await["revision"].clone();
+        for (step, key, value, status) in [
+            // Not a setting of this step.
+            (
+                "filter",
+                "global.listeners.admin",
+                serde_json::json!([]),
+                422,
+            ),
+            ("name", "global.enforce_dmarc", serde_json::json!(true), 422),
+            ("name", "nonsense", serde_json::json!(true), 422),
+            // Not a value it can have.
+            ("name", "global.hostname", serde_json::json!(["a"]), 422),
+            // Nothing is there that would answer, and mail would wait for it.
+            (
+                "filter",
+                "security.rspamd_enabled",
+                serde_json::json!(true),
+                409,
+            ),
+        ] {
+            let body =
+                serde_json::json!({ "step": step, "revision": before, "changes": { key: value } });
+            let refused = ask_guide(&state, "settings", body).await;
+            assert!(
+                refused.starts_with(&format!("HTTP/1.1 {status}")),
+                "{key}: {refused}"
+            );
+        }
+        assert_eq!(guide(&state).await["revision"], before);
+    }
+
+    /// The advice that comes with a choice goes away with it, and is back when
+    /// the choice is undone.
+    #[tokio::test]
+    async fn a_preset_is_set_and_undone() {
+        let td = tempdir().unwrap();
+        let state = checkup_state(td.path());
+        let first = guide(&state).await;
+        let choice = serde_json::json!({ "preset": "webmail", "revision": first["revision"] });
+        let set = json_body(&ask_guide(&state, "preset", choice).await);
+        let presets = set["presets"].as_array().unwrap();
+        let webmail = presets.iter().find(|it| it["preset"] == "webmail").unwrap();
+        assert_eq!(webmail["changes"], serde_json::json!({}));
+        let dismissed = |guide: &serde_json::Value| {
+            let checks = guide_step(guide, "services")["checks"].as_array().unwrap();
+            checks.iter().filter(|it| it["dismissed"] == true).count()
+        };
+        assert!(dismissed(&set) > 0, "{set}");
+        let undo = serde_json::json!({ "step": "services" });
+        let undone = json_body(&ask_guide(&state, "undo", undo).await);
+        assert_eq!(dismissed(&undone), 0);
+        assert_eq!(undone["presets"], first["presets"]);
+    }
+
+    #[tokio::test]
+    async fn a_test_message_goes_from_a_mailbox_to_somebody_else() {
+        let td = tempdir().unwrap();
+        let state = checkup_state(td.path());
+        let mailbox = guide(&state).await["domains"][0]["mailboxes"][0].clone();
+        let own = mailbox.as_str().unwrap();
+        for (from, to) in [
+            (own, own),
+            (own, "postmaster@EXAMPLE.com"),
+            ("nobody@example.com", "me@example.net"),
+            ("me@example.net", "you@example.net"),
+            (own, "nobody"),
+            (own, ""),
+            (own, "me@example.net\r\nBcc: you@example.net"),
+            (own, "me@example.net, you@example.net"),
+            (own, "<me@example.net>"),
+        ] {
+            let body = serde_json::json!({ "from": from, "to": to });
+            let refused = ask_guide(&state, "test-message", body).await;
+            assert!(refused.starts_with("HTTP/1.1 400"), "{to}: {refused}");
+        }
+        let queue = td.path().join("mail/outbound/maildrop/queue");
+        assert!(fs::read_dir(&queue).map_or(0, |files| files.count()) == 0);
+
+        let body = serde_json::json!({ "from": own, "to": "me@example.net" });
+        // The services make the history; the console only adds to it.
+        let root = state.mail_root.clone();
+        drop(rmail_common::tracking::TrackingHub::start(&root, "outbound").unwrap());
+        let sent = json_body(&ask_guide(&state, "test-message", body).await);
+        let id = sent["id"].as_str().unwrap();
+        assert_eq!(fs::read_dir(&queue).unwrap().count(), 2);
+
+        // It is on the Messages page from the start, with who wrote to whom.
+        let get = format!("GET /api/messages/show?id={id} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        let mut found = String::new();
+        for _ in 0..100 {
+            found = send_to_state(state.clone(), "t", get.clone()).await;
+            if found.starts_with("HTTP/1.1 200") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let message = &json_body(&found)["message"];
+        assert_eq!(message["sender"], own);
+        assert_eq!(message["recipients"][0]["address"], "me@example.net");
+        assert_eq!(message["recipients"][0]["outcome"], "waiting");
+        assert!(message["header_id"].is_string());
+    }
+
+    /// The work of some steps is done by the endpoints of other pages.
+    #[tokio::test]
+    async fn the_guide_sees_what_was_done_elsewhere_at_once() {
+        let td = tempdir().unwrap();
+        let state = checkup_state(td.path());
+        assert_eq!(guide(&state).await["domains"].as_array().unwrap().len(), 1);
+        let account = r#"{"address":"bob@example.org","password":"correct horse battery"}"#;
+        let made = send_to_state(state.clone(), "t", post("/api/accounts", account, "")).await;
+        assert!(made.starts_with("HTTP/1.1 2"), "{made}");
+        let roles = serde_json::json!({ "domain": "example.org", "mailbox": "bob@example.org" });
+        let roles = json_body(&ask_guide(&state, "role-addresses", roles).await);
+        assert_eq!(roles["domains"].as_array().unwrap().len(), 2);
+
+        let key = r#"{"domain":"example.org","selector":"rmail","algorithm":"ed25519"}"#;
+        let made = send_to_state(state.clone(), "t", post("/api/dkim", key, "")).await;
+        assert!(made.starts_with("HTTP/1.1 2"), "{made}");
+        let now = guide(&state).await;
+        let mut domains = now["domains"].as_array().unwrap().iter();
+        let org = domains.find(|it| it["name"] == "example.org").unwrap();
+        assert_eq!(org["has_key"], true);
+    }
+
+    #[tokio::test]
+    async fn postmaster_and_abuse_are_added_to_a_domain_of_this_server() {
+        let td = tempdir().unwrap();
+        let state = checkup_state(td.path());
+        let first = guide(&state).await;
+        let own = first["domains"][0]["mailboxes"][0].clone();
+        assert!(
+            !first["domains"][0]["missing_roles"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        for (domain, mailbox, status) in [
+            ("example.net", own.clone(), 404),
+            ("example.com", "nobody@example.com".into(), 400),
+        ] {
+            let body = serde_json::json!({ "domain": domain, "mailbox": mailbox });
+            let refused = ask_guide(&state, "role-addresses", body).await;
+            assert!(
+                refused.starts_with(&format!("HTTP/1.1 {status}")),
+                "{refused}"
+            );
+        }
+        let body = serde_json::json!({ "domain": "example.com", "mailbox": own });
+        let added = json_body(&ask_guide(&state, "role-addresses", body).await);
+        assert_eq!(added["domains"][0]["missing_roles"], serde_json::json!([]));
     }
 
     #[tokio::test]

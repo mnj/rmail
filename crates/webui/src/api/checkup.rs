@@ -58,6 +58,11 @@ impl Cache {
 
 #[cfg(test)]
 impl Cache {
+    /// Whether DNS was asked.
+    pub(crate) async fn has_names(&self) -> bool {
+        self.names.lock().await.is_some()
+    }
+
     /// As if these had just been looked up.
     pub(crate) async fn put(&self, probes: Probes) {
         *self.ports.lock().await = Some((Instant::now(), Arc::new(probes.ports.clone())));
@@ -114,6 +119,30 @@ pub(super) async fn names(state: &Shared, local: &Local, again: bool) -> Arc<Pro
     let names = Arc::new(checkup::look_up(&SystemDns, local, &Options::default()).await);
     *cache = Some((Instant::now(), names.clone()));
     names
+}
+
+/// What is known of the server's names without asking for any.
+pub(super) async fn known(state: &Shared, local: &Local) -> Probes {
+    let ports = (*ports(state, local, false).await).clone();
+    match &*state.checkup.names.lock().await {
+        Some((_, names)) => names.that_apply(local, ports),
+        None => Probes::without_names(local, ports),
+    }
+}
+
+/// Ask DNS about the names, and try the ports, again.
+pub(super) async fn ask(state: &Shared, local: &Local) {
+    tokio::join!(names(state, local, true), ports(state, local, true));
+}
+
+/// Try the ports again.
+pub(super) async fn ask_itself(state: &Shared, local: &Local) {
+    ports(state, local, true).await;
+}
+
+/// Read the server's own state again the next time it is needed.
+pub(super) async fn forget_local(state: &Shared) {
+    *state.checkup.local.lock().await = None;
 }
 
 async fn ports(state: &Shared, local: &Local, again: bool) -> Arc<Ports> {
@@ -200,6 +229,6 @@ async fn change(
     if let Err(err) = blocking(move || change(std::path::Path::new(&db))).await {
         return ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}")).into_response();
     }
-    *state.checkup.local.lock().await = None;
+    forget_local(state).await;
     respond(state, false).await
 }

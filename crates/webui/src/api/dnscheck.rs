@@ -261,6 +261,11 @@ async fn snapshot_for(state: &Shared, local: &Local, again: bool) -> Snapshot {
     Snapshot { names, outside }
 }
 
+/// Ask the others now, as the administrator wants to know.
+pub(super) async fn ask(state: &Shared, local: &Local) {
+    snapshot_for(state, local, true).await;
+}
+
 async fn respond(state: Shared, again: bool) -> Response {
     let local = match checkup::local(&state).await {
         Ok(local) => local,
@@ -482,6 +487,9 @@ pub(crate) fn spawn_check_task(state: Shared) {
         let mut reported = Vec::new();
         loop {
             match checkup::local(&state).await {
+                // Without a domain there is nothing to look after yet, and the
+                // setup guide promises to ask others only when told to.
+                Ok(local) if matches!(&local.domains, Ok(domains) if domains.is_empty()) => {}
                 Ok(local) => {
                     let snapshot = snapshot_for(&state, &local, true).await;
                     let failures =

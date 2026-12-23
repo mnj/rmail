@@ -36,6 +36,7 @@ mod organization;
 mod queue;
 mod security;
 pub(crate) mod services;
+mod setup_guide;
 
 pub(crate) const SESSION_COOKIE: &str = "rmail_admin";
 const SESSION_TTL_SECS: u64 = 12 * 60 * 60;
@@ -161,6 +162,7 @@ pub(crate) fn router(state: Shared) -> Router {
         .merge(checkup::routes())
         .merge(dnscheck::routes())
         .merge(certificates::routes())
+        .merge(setup_guide::routes())
         .route_layer(middleware::from_fn_with_state(state.clone(), require_admin));
     let app = Router::new()
         .route(
