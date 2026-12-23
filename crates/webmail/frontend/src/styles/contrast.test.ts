@@ -77,6 +77,25 @@ for (const [name, colour] of Object.entries(themes)) {
   });
 }
 
+/** `percent` of a colour in another, as color-mix has it in sRGB. */
+const mixed = (colour: string, ground: string, percent: number) => over(`rgb(${[1, 3, 5].map((at) => parseInt(colour.slice(at, at + 2), 16)).join(' ')} / ${percent / 100})`, ground);
+
+test('events can be read on the colour of their calendar, also while hovered', () => {
+  const views = readFileSync(new URL('./views.css', import.meta.url), 'utf8');
+  const palette = /const palette = \[(.*?)\]/.exec(readFileSync(new URL('../calendar.tsx', import.meta.url), 'utf8'))![1];
+  const rules = [...views.matchAll(/([^{}]*\.(?:chip|week-event|agenda-event)\b[^{}]*)\{([^}]*)\}/g)].map(([, selector, body]) => ({ selector: selector.replace(/\/\*.*?\*\//gs, '').trim(), body }));
+  const shares = new Set(rules.flatMap(({ body }) => [...body.matchAll(/var\(--event\) (\d+)%, var\(--surface\)/g)].map((m) => Number(m[1]))));
+  expect([...shares]).toContain(28);
+  const inks = rules.flatMap(({ selector, body }) => [...body.matchAll(/(?<![\w-])color: var\(--([\w-]+)\)/g)].map((m) => [selector, m[1]]));
+  expect(inks.map(([selector]) => selector)).toContain('.chip small');
+  const low: string[] = [];
+  for (const [name, theme] of Object.entries(themes)) for (const event of [theme.accent, ...palette.match(/#[0-9a-f]{6}/g)!]) for (const share of [0, ...shares]) for (const [selector, ink] of inks) {
+    const ratio = contrast(theme[ink], mixed(event, theme.surface, share));
+    if (!(ratio >= 4.5)) low.push(`${name}: ${selector}, ${ink} on ${share}% of ${event}: ${ratio.toFixed(2)}`);
+  }
+  expect(low).toEqual([]);
+});
+
 test('the other files have no colours of their own', () => {
   const src = new URL('../', import.meta.url);
   const own = readdirSync(src, { recursive: true, encoding: 'utf8' })
