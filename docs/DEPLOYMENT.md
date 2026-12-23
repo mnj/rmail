@@ -1662,7 +1662,8 @@ mailbox is full, say, it is tried again every hour.
 Webmail lists all of these under Compose settings, Scheduled messages, with the reason for a delay.
 A message can be taken back as a draft until it is handed over; one that may have been sent can
 only be stopped from being sent again. The worker hands over four messages at a time, one of each
-user, so a user with many due messages does not hold up the others. When it is stopped it finishes
+user, so a user with many due messages does not hold up the others; one that takes longer than 30
+seconds makes room for another, up to 16 of them. When it is stopped it finishes
 those first, for up to 80 seconds; `TimeoutStopSec=90s` in its unit allows for that. An entry that
 cannot be read is logged as `held_entry_damaged` and left in place.
 

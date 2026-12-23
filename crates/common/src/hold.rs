@@ -747,6 +747,12 @@ pub const STOP_GRACE: Duration = Duration::from_secs(80);
 const PASS_INTERVAL: Duration = Duration::from_secs(15);
 /// Messages handed over at once, at most one of each user.
 const HANDOVERS: usize = 4;
+/// After this long a handover makes room for another. The service is on this
+/// host and mostly answers at once, but may take minutes when it is stuck on
+/// one user's mail, which the others should not wait for.
+const SLOW_AFTER: Duration = Duration::from_secs(30);
+/// Handovers that may do so at a time.
+const SLOW_HANDOVERS: usize = 16;
 /// Messages of one user in a pass. The rest wait for the next, behind what
 /// others have waiting.
 const PER_USER_IN_PASS: usize = 5;
@@ -763,6 +769,8 @@ struct Shared {
     clock: Clock,
     /// Permits go to whoever asked first, so users take turns.
     handovers: tokio::sync::Semaphore,
+    slow_handovers: tokio::sync::Semaphore,
+    slow_after: Duration,
     stopping: AtomicBool,
 }
 
@@ -790,6 +798,8 @@ impl Releaser {
                 submission,
                 clock,
                 handovers: tokio::sync::Semaphore::new(HANDOVERS),
+                slow_handovers: tokio::sync::Semaphore::new(SLOW_HANDOVERS),
+                slow_after: SLOW_AFTER,
                 stopping: AtomicBool::new(false),
             }),
             tasks: tokio::task::JoinSet::new(),
@@ -895,13 +905,13 @@ impl Shared {
     async fn release_all(self: Arc<Self>, ids: VecDeque<String>) -> Vec<String> {
         let mut put_off = Vec::new();
         for id in ids {
-            let Ok(_permit) = self.handovers.acquire().await else {
+            let Ok(permit) = self.handovers.acquire().await else {
                 break;
             };
             if self.stopping.load(Ordering::Relaxed) {
                 break;
             }
-            if let Err(error) = self.release(&id).await {
+            if let Err(error) = self.release_in_turn(&id, permit).await {
                 crate::structured_log!("error", "outbound", "held_release_failed", {
                     "id": id,
                     "error": format!("{error:#}"),
@@ -910,6 +920,27 @@ impl Shared {
             }
         }
         put_off
+    }
+
+    /// Release a message, and let the next have the turn if it takes long.
+    async fn release_in_turn(
+        self: &Arc<Self>,
+        id: &str,
+        turn: tokio::sync::SemaphorePermit<'_>,
+    ) -> Result<()> {
+        let release = self.release(id);
+        tokio::pin!(release);
+        if let Ok(released) = tokio::time::timeout(self.slow_after, &mut release).await {
+            return released;
+        }
+        let slow = self.slow_handovers.try_acquire();
+        let _turn = if slow.is_ok() {
+            drop(turn);
+            None
+        } else {
+            Some(turn)
+        };
+        release.await
     }
 
     /// Fails only when what happened could not be recorded.
@@ -1308,7 +1339,10 @@ mod tests {
         fn worker(&self, address: SocketAddr) -> Releaser {
             let time = self.time.clone();
             let clock = Arc::new(move || time.load(Ordering::SeqCst));
-            Releaser::with_clock(self.root(), address, clock)
+            let mut worker = Releaser::with_clock(self.root(), address, clock);
+            // However long a busy disk takes.
+            Arc::get_mut(&mut worker.shared).unwrap().slow_after = Duration::MAX;
+            worker
         }
 
         /// One pass of a new worker, to its end. Returns the messages it
@@ -1862,6 +1896,42 @@ mod tests {
         let turns = begun.iter().filter(|from| **from == busy).count();
         assert!(turns <= 2, "{begun:?}");
         worker.tasks.shutdown().await;
+    }
+
+    /// Handovers that hang make room, though not for any number.
+    #[tokio::test]
+    async fn slow_handovers_do_not_hold_up_everybody() {
+        let fixture = Fixture::new();
+        let (service, mut arrivals) = Service::asking().await;
+        for user in 0..=HANDOVERS + SLOW_HANDOVERS {
+            let mut entry = held(fixture.now());
+            entry.user = format!("user{user}@example.test");
+            hold(fixture.root(), entry, b"x").unwrap();
+        }
+        let mut worker = fixture.worker(service.address);
+        let shared = Arc::get_mut(&mut worker.shared).unwrap();
+        shared.slow_after = Duration::ZERO;
+        worker.pass().await;
+        let mut next = async || {
+            let arrival = tokio::time::timeout(Duration::from_secs(60), arrivals.recv()).await;
+            arrival.expect("another handover").unwrap()
+        };
+        let mut open = Vec::new();
+        for _ in 0..HANDOVERS + SLOW_HANDOVERS {
+            open.push(next().await);
+        }
+        assert_eq!(worker.shared.slow_handovers.available_permits(), 0);
+        assert_eq!(worker.shared.handovers.available_permits(), 0);
+        for arrival in open {
+            arrival.answer.send("250 ok").unwrap();
+        }
+        next().await.answer.send("250 ok").unwrap();
+        while let Some(done) = worker.tasks.join_next().await {
+            done.unwrap();
+        }
+        // Each was sent once.
+        assert_eq!(service.copies(), HANDOVERS + SLOW_HANDOVERS + 1);
+        assert!(fixture.files().is_empty());
     }
 
     #[tokio::test]
