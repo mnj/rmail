@@ -479,7 +479,6 @@ dependencies = [
  "iana-time-zone",
  "js-sys",
  "num-traits",
- "serde",
  "wasm-bindgen",
  "windows-link",
 ]
@@ -3412,13 +3411,11 @@ dependencies = [
  "rmail_common",
  "rmail_sieve",
  "rusqlite",
- "rustls 0.21.12",
  "rustls-pemfile",
  "sha2 0.10.9",
  "tempfile",
  "tokio",
  "tokio-rustls 0.23.4",
- "tracing",
  "unicode-normalization",
 ]
 
@@ -3440,7 +3437,6 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-openssl",
- "tracing",
  "trust-dns-resolver",
 ]
 
@@ -3449,8 +3445,6 @@ name = "rmail_queue_manager"
 version = "1.0.0"
 dependencies = [
  "anyhow",
- "chrono",
- "log",
  "rmail_common",
  "serde",
  "serde_json",
@@ -3497,13 +3491,11 @@ dependencies = [
  "rand 0.8.8",
  "rmail_common",
  "rmail_sieve",
- "rustls 0.21.12",
  "rustls-pemfile",
  "sha2 0.10.9",
  "tempfile",
  "tokio",
  "tokio-rustls 0.23.4",
- "tracing",
 ]
 
 [[package]]
@@ -3520,7 +3512,6 @@ dependencies = [
  "reqwest",
  "rmail_common",
  "rmail_queue_manager",
- "rustls-pemfile",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -3670,18 +3661,6 @@ dependencies = [
 
 [[package]]
 name = "rustls"
-version = "0.21.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3f56a14d1f48b391359b22f731fd4bd7e43c97f3c50eee276f3aa09c94784d3e"
-dependencies = [
- "log",
- "ring 0.17.14",
- "rustls-webpki 0.101.7",
- "sct",
-]
-
-[[package]]
-name = "rustls"
 version = "0.23.45"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0d41d731c7d2f962d1ccc364cec258de3c0e93b38c2fb3ba97ac74513048d634"
@@ -3689,7 +3668,7 @@ dependencies = [
  "once_cell",
  "ring 0.17.14",
  "rustls-pki-types",
- "rustls-webpki 0.103.15",
+ "rustls-webpki",
  "subtle",
  "zeroize",
 ]
@@ -3739,7 +3718,7 @@ dependencies = [
  "rustls 0.23.45",
  "rustls-native-certs",
  "rustls-platform-verifier-android",
- "rustls-webpki 0.103.15",
+ "rustls-webpki",
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
@@ -3751,16 +3730,6 @@ name = "rustls-platform-verifier-android"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "eec689c0bc40ff2458a5977b6619cb718087084a18e02a131c599b62d05e1a5f"
-
-[[package]]
-name = "rustls-webpki"
-version = "0.101.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8b6275d1ee7a1cd780b64aca7726599a1dbc893b1e64144529e55c3c2f745765"
-dependencies = [
- "ring 0.17.14",
- "untrusted 0.9.0",
-]
 
 [[package]]
 name = "rustls-webpki"
