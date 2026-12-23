@@ -1658,9 +1658,14 @@ their content, and the page itself after checking that it is current. API answer
 compressed. A reverse proxy should pass `Accept-Encoding`, `ETag` and `If-None-Match` through and not
 compress `/api/` either.
 
-Webmail keeps its place (folder, message, search, calendar date, settings section) after the `#` of
-the address. Browsers do not send that part, so it is in no server's or proxy's log, and a reverse
-proxy needs no rule for it.
+Webmail keeps its place (folder, message, calendar date, path in Files, settings section) after the
+`#` of the address. Browsers do not send that part, so it is in no server's or proxy's log, and a
+reverse proxy needs no rule for it. Browsers do keep it in their history and bookmarks. A search and
+a contact are therefore only a random key there: the text is in the tab's session storage, for the
+signed-in account, so Back and reload work and a bookmark or another tab shows the folder without the
+search. Names of folders and files are in the address. Signing out clears the session storage and
+takes the places visited since webmail was opened in that tab out of its Back list; the browser's own
+history of visited pages stays, as for every site.
 
 **Tasks**: webmail's Tasks view lists the to-dos (`VTODO`) of the user's calendars and of
 calendars shared with them, grouped as overdue, today, upcoming, no date and done. Tasks are added,
