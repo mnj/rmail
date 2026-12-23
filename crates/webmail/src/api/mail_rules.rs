@@ -742,6 +742,7 @@ mod tests {
             actions.contains(&rmail_sieve::Action::FileInto {
                 folder: "News".into(),
                 flags: vec!["\\Seen".into()],
+                special_use: None,
             }),
             "{actions:?}"
         );
@@ -750,6 +751,35 @@ mod tests {
             run(b"From: friend@example.test\r\n\r\nbody").as_slice(),
             [rmail_sieve::Action::Keep { .. }]
         ));
+    }
+
+    /// Names and subjects outside ASCII arrive as encoded words, and rules
+    /// written before those were decoded need no change to match them.
+    #[test]
+    fn rules_match_encoded_subjects_and_names() {
+        let subject = Condition {
+            field: Field::Subject,
+            header: String::new(),
+            op: Op::Contains,
+            value: "på lørdag".into(),
+        };
+        let rules = vec![Rule {
+            any: true,
+            ..rule(vec![subject, from("Jørgen")], vec![Action::Delete])
+        }];
+        let source = script(&rules);
+        assert_eq!(rules_of(&source), Some(rules));
+        let compiled = rmail_sieve::Script::parse(&source).unwrap();
+        for raw in [
+            &b"Subject: =?iso-8859-1?Q?F=F8dselsdag_p=E5_l=F8rdag?=\r\n\r\nb"[..],
+            b"From: =?UTF-8?B?SsO4cmdlbg==?= <j@example.test>\r\n\r\nb",
+        ] {
+            let message = rmail_sieve::Message::new(raw, "a@b.test", "me@example.test");
+            assert_eq!(
+                compiled.run(&message).unwrap(),
+                [rmail_sieve::Action::Discard]
+            );
+        }
     }
 
     /// Through the router: the out-of-office reply, rules, and a

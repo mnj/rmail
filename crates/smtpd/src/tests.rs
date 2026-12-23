@@ -1,5 +1,6 @@
 //! Session-level tests driving `process_stream` over in-memory streams.
 mod inbound;
+mod sieve;
 
 use super::{
     ConnectionTrace, ReplyTraceState, ReplyTrackingStream, SmtpService, TRACKING_TEST_EVENTS,
@@ -2988,6 +2989,7 @@ async fn sieve_redirect_to_own_address_keeps_the_message() {
     for script in [
         "redirect \"User@example.test\";",
         "keep; redirect \"user@example.test\";",
+        "require \"fileinto\"; fileinto \"inbox\"; redirect \"user@example.test\";",
     ] {
         let (responses, td) =
             deliver_with_script(script, &[("a@remote.test", "Subject: x\r\n\r\nb")]).await;

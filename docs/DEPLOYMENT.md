@@ -1758,6 +1758,30 @@ enabling.
   elsewhere (ManageSieve, or `webmail` edited by hand) is never overwritten unasked: webmail shows
   it as text and checks edits with the delivery parser, and replacing it with rules keeps it,
   switched off.
+- Hand-written scripts can use the Sieve extensions listed in the README. Some behaviour to know:
+  - `reject` and `ereject` refuse the message in the SMTP reply when none of its recipients took
+    it. When others did, a sender that signed in gets a report. Any other sender address may be
+    forged, so nothing is sent to it, and the message stays in the inbox of the account that
+    refused it (`sieve_reject_kept` in the log).
+  - `envelope "to"` and `:detail` see the address the sender wrote. Mail for `user+detail` needs
+    an alias or a catchall that leads to the account.
+  - `fileinto` creates missing folders until the account has 1000; mail for further ones goes to
+    the inbox.
+  - A script answers a message once (`vacation`). Like failure reports, automatic replies are not
+    sent to a sender whose domain disowns the message; this also goes for the vacation setting.
+  - Limits: 1 MiB of script, 32 levels of nesting, 64 different actions with 4 redirects among
+    them, and a fixed amount of work for each message, stopped after 4 seconds in any case. A
+    message whose header is over 1 MiB or 10,000 fields is not filtered. Regular expressions are
+    not supported.
+  - Two messages for the same account are filtered at a time, and 16 in all. One that waits
+    longer than 10 seconds, or needs more than 2 minutes for all its recipients, is delivered to
+    the inbox without its filter (`sieve_script_failed` in the log).
+  - When none of the account's own copies can be stored (a full mailbox, say), the script does
+    nothing else and the client hears of the failure: no redirect, reply or `discard`. A rule that
+    forwards and keeps a copy therefore forwards once there is room for the copy. If another
+    recipient took the message, it is forwarded at once and the sender gets a failure report.
+  - A script that fails while it runs is logged as `sieve_script_failed`, one that cannot be read
+    as `sieve_script_invalid`, and the message goes to the inbox.
 - Uploads are limited to the largest message (`security.max_message_bytes`, at least 16 MiB) and are removed after a day unless used.
 
 ### Calendars and contacts

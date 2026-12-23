@@ -64,6 +64,7 @@ pub mod runtime;
 pub mod scanner;
 pub mod search_index;
 pub mod settings;
+pub mod sieve_duplicates;
 pub mod sqlite_pool;
 pub mod srs;
 pub mod static_files;

@@ -11,7 +11,7 @@ use rmail_common::trace_headers;
 use rmail_common::urlauth::{self, Refusal, Requester};
 use tokio::io::AsyncWriteExt;
 
-use super::delivery::{DeliveryReport, OVER_QUOTA};
+use super::delivery::{DeliveryReport, OVER_QUOTA, REFUSED};
 use super::{Flow, Session, SmtpReader, reply, send, session_log};
 use crate::data::{
     ChunkRead, ContentLimits, DataReadResult, Pace, discard_chunk, read_chunk, read_smtp_data,
@@ -710,10 +710,14 @@ impl Session {
                 metrics::inc_lmtp_message_received(self.peer);
             }
             for group in &self.tx.groups {
+                let status = report.group_status(group);
+                if status == REFUSED {
+                    let refused = self.refusal_reply(report, &group.targets);
+                    writer.write_all(refused.as_bytes()).await?;
+                    continue;
+                }
                 writer
-                    .write_all(
-                        format!("{} <{}>\r\n", report.group_status(group), group.given).as_bytes(),
-                    )
+                    .write_all(format!("{status} <{}>\r\n", group.given).as_bytes())
                     .await?;
             }
         } else if report.any_accepted() {
@@ -745,7 +749,12 @@ impl Session {
         } else {
             let status = report.refusal();
             session_log!(self, "warn", "data_completed", { "message_id": self.message_id, "result": "refused", "status": status });
-            writer.write_all(format!("{status}\r\n").as_bytes()).await?;
+            let line = if status == REFUSED {
+                self.refusal_reply(report, &self.tx.rcpts)
+            } else {
+                format!("{status}\r\n")
+            };
+            writer.write_all(line.as_bytes()).await?;
         }
         writer.flush().await?;
         Ok(())

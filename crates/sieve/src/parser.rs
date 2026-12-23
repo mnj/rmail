@@ -3,11 +3,17 @@
 use std::collections::HashSet;
 
 use crate::ast::*;
+use crate::date::{DatePart, parse_offset};
 use crate::lexer::{Tok, Token, lex};
+use crate::text::{Text, is_variable_name};
 use crate::{Error, Script};
 
 const MAX_DEPTH: usize = 32;
 const MAX_SCRIPT_BYTES: usize = 1 << 20;
+/// How long `duplicate` remembers a message, unless told, and at most (RFC
+/// 7352 section 3.2).
+const DUPLICATE_SECONDS: u32 = 7 * 86_400;
+const MAX_DUPLICATE_SECONDS: u32 = 90 * 86_400;
 
 /// Extensions a script may `require`, as advertised by ManageSieve.
 pub const SUPPORTED_EXTENSIONS: &[&str] = &[
@@ -18,6 +24,15 @@ pub const SUPPORTED_EXTENSIONS: &[&str] = &[
     "body",
     "relational",
     "vacation",
+    "mailbox",
+    "variables",
+    "subaddress",
+    "date",
+    "index",
+    "reject",
+    "ereject",
+    "duplicate",
+    "special-use",
     "comparator-i;ascii-casemap",
     "comparator-i;octet",
     "comparator-i;ascii-numeric",
@@ -209,6 +224,13 @@ fn takes_value(tag: &str) -> bool {
             | "addresses"
             | "handle"
             | "flags"
+            | "content"
+            | "index"
+            | "zone"
+            | "header"
+            | "uniqueid"
+            | "seconds"
+            | "specialuse"
     )
 }
 
@@ -271,6 +293,84 @@ impl Compiler {
         }
     }
 
+    /// A string argument with its variable references found.
+    fn compile(&self, source: &str, line: usize) -> Result<Text, Error> {
+        if self.ext.contains("variables") {
+            Text::with_variables(source).map_err(|message| Error::syntax(line, message))
+        } else {
+            Ok(Text::literal(source))
+        }
+    }
+
+    fn text(&self, arg: &Arg, line: usize, what: &str) -> Result<Text, Error> {
+        self.compile(&one_string(arg, line, what)?, line)
+    }
+
+    fn texts(&self, arg: &Arg, line: usize, what: &str) -> Result<Vec<Text>, Error> {
+        strings(arg, line, what)?
+            .iter()
+            .map(|source| self.compile(source, line))
+            .collect()
+    }
+
+    /// The name of a variable a command writes or a test reads.
+    fn variable(&self, name: &str, line: usize) -> Result<String, Error> {
+        self.need("variables", line)?;
+        if !is_variable_name(name) {
+            return Err(Error::syntax(
+                line,
+                format!("invalid variable name {name:?}"),
+            ));
+        }
+        Ok(name.to_ascii_lowercase())
+    }
+
+    /// Take `:index` and `:last` out of the tags.
+    fn field_index(&self, parsed: &mut Parsed, line: usize) -> Result<FieldIndex, Error> {
+        let mut number = None;
+        let mut from_end = false;
+        for (tag, value) in take_tags(parsed, &["index", "last"]) {
+            self.need("index", line)?;
+            if tag == "last" {
+                from_end = true;
+                continue;
+            }
+            match value {
+                Some(Arg::Num(n)) if n > 0 && number.is_none() => number = Some(n),
+                _ => {
+                    return Err(Error::syntax(line, ":index needs one number, from 1"));
+                }
+            }
+        }
+        match number {
+            Some(number) => Ok(FieldIndex::Nth { number, from_end }),
+            None if from_end => Err(Error::syntax(line, ":last needs :index")),
+            None => Ok(FieldIndex::All),
+        }
+    }
+
+    /// Take `:zone` and `:originalzone` out of the tags.
+    fn zone(&self, parsed: &mut Parsed, line: usize) -> Result<ZoneArg, Error> {
+        match take_tags(parsed, &["zone", "originalzone"]).as_slice() {
+            [] => Ok(ZoneArg::Local),
+            [(tag, Some(zone))] if tag == "zone" => {
+                let zone = self.text(zone, line, ":zone")?;
+                if zone.constant().is_some_and(|z| parse_offset(z).is_none()) {
+                    return Err(Error::syntax(
+                        line,
+                        ":zone needs an offset such as \"+0100\"",
+                    ));
+                }
+                Ok(ZoneArg::Offset(zone))
+            }
+            [_] => Ok(ZoneArg::Original),
+            _ => Err(Error::syntax(
+                line,
+                "only one :zone or :originalzone is allowed",
+            )),
+        }
+    }
+
     fn matcher(
         &self,
         parsed: &Parsed,
@@ -279,7 +379,7 @@ impl Compiler {
     ) -> Result<(Match, Option<AddrPart>), Error> {
         let mut kind = MatchKind::Is;
         let mut cmp = Comparator::AsciiCasemap;
-        let mut part = None;
+        let mut part: Option<AddrPart> = None;
         let mut kind_set = false;
         for (tag, value) in &parsed.tags {
             let mut set_kind = |new: MatchKind| {
@@ -288,6 +388,15 @@ impl Compiler {
                 }
                 kind_set = true;
                 kind = new;
+                Ok(())
+            };
+            // Scripts from before subaddress may have two; the last one counts.
+            let strict = self.ext.contains("subaddress");
+            let mut set_part = |new: AddrPart| {
+                if strict && part.is_some() {
+                    return Err(Error::syntax(line, "only one address part is allowed"));
+                }
+                part = Some(new);
                 Ok(())
             };
             match tag.as_str() {
@@ -340,9 +449,17 @@ impl Compiler {
                         self.need(&ext, line)?;
                     }
                 }
-                "all" if address => part = Some(AddrPart::All),
-                "localpart" if address => part = Some(AddrPart::LocalPart),
-                "domain" if address => part = Some(AddrPart::Domain),
+                "all" if address => set_part(AddrPart::All)?,
+                "localpart" if address => set_part(AddrPart::LocalPart)?,
+                "domain" if address => set_part(AddrPart::Domain)?,
+                "user" | "detail" if address => {
+                    self.need("subaddress", line)?;
+                    set_part(if tag == "user" {
+                        AddrPart::User
+                    } else {
+                        AddrPart::Detail
+                    })?;
+                }
                 other => return Err(Error::syntax(line, format!("unknown tag :{other}"))),
             }
         }
@@ -351,9 +468,10 @@ impl Compiler {
 
     fn test(&self, node: &Node) -> Result<Test, Error> {
         let line = node.line;
-        let parsed = split_args(node)?;
+        let mut parsed = split_args(node)?;
+        let given = parsed.pos.len();
         let arity = |n: usize| -> Result<(), Error> {
-            if parsed.pos.len() == n {
+            if given == n {
                 Ok(())
             } else {
                 Err(Error::syntax(
@@ -411,7 +529,11 @@ impl Compiler {
             "exists" => {
                 arity(1)?;
                 no_tests()?;
-                Ok(Test::Exists(strings(&parsed.pos[0], line, "header names")?))
+                Ok(Test::Exists(self.texts(
+                    &parsed.pos[0],
+                    line,
+                    "header names",
+                )?))
             }
             "size" => {
                 no_tests()?;
@@ -429,10 +551,12 @@ impl Compiler {
             "header" => {
                 no_tests()?;
                 arity(2)?;
+                let index = self.field_index(&mut parsed, line)?;
                 let (m, _) = self.matcher(&parsed, line, false)?;
                 Ok(Test::Header {
-                    names: strings(&parsed.pos[0], line, "header names")?,
-                    keys: strings(&parsed.pos[1], line, "keys")?,
+                    names: self.texts(&parsed.pos[0], line, "header names")?,
+                    index,
+                    keys: self.texts(&parsed.pos[1], line, "keys")?,
                     m,
                 })
             }
@@ -442,13 +566,18 @@ impl Compiler {
                     self.need("envelope", line)?;
                 }
                 arity(2)?;
+                let index = match node.name.as_str() {
+                    "address" => self.field_index(&mut parsed, line)?,
+                    _ => FieldIndex::All,
+                };
                 let (m, part) = self.matcher(&parsed, line, true)?;
-                let names = strings(&parsed.pos[0], line, "names")?;
-                let keys = strings(&parsed.pos[1], line, "keys")?;
+                let names = self.texts(&parsed.pos[0], line, "names")?;
+                let keys = self.texts(&parsed.pos[1], line, "keys")?;
                 let part = part.unwrap_or(AddrPart::All);
                 if node.name == "envelope" {
                     if names
                         .iter()
+                        .filter_map(Text::constant)
                         .any(|n| !n.eq_ignore_ascii_case("from") && !n.eq_ignore_ascii_case("to"))
                     {
                         return Err(Error::syntax(
@@ -466,29 +595,174 @@ impl Compiler {
                     Ok(Test::Address {
                         part,
                         names,
+                        index,
                         keys,
                         m,
                     })
                 }
             }
+            "date" | "currentdate" => {
+                no_tests()?;
+                self.need("date", line)?;
+                let current = node.name == "currentdate";
+                arity(if current { 2 } else { 3 })?;
+                let zone = self.zone(&mut parsed, line)?;
+                if current && zone == ZoneArg::Original {
+                    return Err(Error::syntax(line, "`currentdate` has no original zone"));
+                }
+                let header = if current {
+                    None
+                } else {
+                    let index = self.field_index(&mut parsed, line)?;
+                    let name = parsed.pos.remove(0);
+                    Some((self.text(&name, line, "header name")?, index))
+                };
+                let (m, _) = self.matcher(&parsed, line, false)?;
+                let part = self.text(&parsed.pos[0], line, "date part")?;
+                if let Some(name) = part.constant()
+                    && DatePart::parse(name).is_none()
+                {
+                    return Err(Error::syntax(line, format!("unknown date part {name:?}")));
+                }
+                Ok(Test::Date {
+                    header,
+                    zone,
+                    part,
+                    keys: self.texts(&parsed.pos[1], line, "keys")?,
+                    m,
+                })
+            }
             "body" => {
                 no_tests()?;
                 self.need("body", line)?;
-                // Body transform tags (:raw, :text) are accepted; the interpreter
-                // matches the undecoded body text.
-                let filtered = Parsed {
-                    tags: parsed
-                        .tags
-                        .iter()
-                        .filter(|(tag, _)| !matches!(tag.as_str(), "raw" | "text"))
-                        .cloned()
-                        .collect(),
-                    pos: parsed.pos.clone(),
-                };
                 arity(1)?;
-                let (m, _) = self.matcher(&filtered, line, false)?;
+                let transforms = take_tags(&mut parsed, &["raw", "text", "content"]);
+                let what = match transforms.as_slice() {
+                    [] => BodyPart::Text,
+                    [(tag, Some(types))] if tag == "content" => {
+                        BodyPart::Content(self.texts(types, line, ":content")?)
+                    }
+                    [(tag, _)] if tag == "raw" => BodyPart::Raw,
+                    [_] => BodyPart::Text,
+                    _ => {
+                        return Err(Error::syntax(
+                            line,
+                            "`body` takes only one of :raw, :content and :text",
+                        ));
+                    }
+                };
+                let (m, _) = self.matcher(&parsed, line, false)?;
                 Ok(Test::Body {
-                    keys: strings(&parsed.pos[0], line, "keys")?,
+                    what,
+                    keys: self.texts(&parsed.pos[0], line, "keys")?,
+                    m,
+                })
+            }
+            "duplicate" => {
+                no_tests()?;
+                self.need("duplicate", line)?;
+                arity(0)?;
+                let mut handle = None;
+                let mut id = None;
+                let mut seconds = DUPLICATE_SECONDS;
+                let mut last = false;
+                for (tag, value) in &parsed.tags {
+                    let text = |what: &str| match value {
+                        Some(value) => self.text(value, line, what),
+                        None => Err(Error::syntax(line, format!(":{tag} needs a value"))),
+                    };
+                    match tag.as_str() {
+                        "handle" => handle = Some(text(":handle")?),
+                        "header" | "uniqueid" if id.is_some() => {
+                            return Err(Error::syntax(
+                                line,
+                                "only one :header or :uniqueid is allowed",
+                            ));
+                        }
+                        "header" => id = Some(UniqueId::Header(text(":header")?)),
+                        "uniqueid" => id = Some(UniqueId::Text(text(":uniqueid")?)),
+                        "seconds" => {
+                            let Some(Arg::Num(number)) = value else {
+                                return Err(Error::syntax(line, ":seconds needs a number"));
+                            };
+                            seconds = (*number).min(u64::from(MAX_DUPLICATE_SECONDS)) as u32;
+                        }
+                        "last" => last = true,
+                        _ => return Err(Error::syntax(line, format!("unknown tag :{tag}"))),
+                    }
+                }
+                Ok(Test::Duplicate {
+                    handle,
+                    id: id.unwrap_or_else(|| UniqueId::Header(Text::literal("message-id"))),
+                    seconds,
+                    last,
+                })
+            }
+            "mailboxexists" => {
+                no_tests()?;
+                self.need("mailbox", line)?;
+                arity(1)?;
+                if !parsed.tags.is_empty() {
+                    return Err(Error::syntax(line, "`mailboxexists` takes no tags"));
+                }
+                Ok(Test::MailboxExists(self.texts(
+                    &parsed.pos[0],
+                    line,
+                    "mailbox names",
+                )?))
+            }
+            "specialuse_exists" => {
+                no_tests()?;
+                self.need("special-use", line)?;
+                if !parsed.tags.is_empty() {
+                    return Err(Error::syntax(line, "`specialuse_exists` takes no tags"));
+                }
+                let (mailbox, attributes) = match parsed.pos.as_slice() {
+                    [attributes] => (None, attributes),
+                    [mailbox, attributes] => {
+                        (Some(self.text(mailbox, line, "mailbox name")?), attributes)
+                    }
+                    _ => {
+                        return Err(Error::syntax(
+                            line,
+                            "`specialuse_exists` needs a list of attributes",
+                        ));
+                    }
+                };
+                Ok(Test::SpecialUseExists {
+                    mailbox,
+                    attributes: self.texts(attributes, line, "attributes")?,
+                })
+            }
+            "hasflag" => {
+                no_tests()?;
+                self.need("imap4flags", line)?;
+                let (m, _) = self.matcher(&parsed, line, false)?;
+                let (variables, keys) = match parsed.pos.as_slice() {
+                    [keys] => (Vec::new(), keys),
+                    [names, keys] => (
+                        strings(names, line, "variable names")?
+                            .iter()
+                            .map(|name| self.variable(name, line))
+                            .collect::<Result<_, _>>()?,
+                        keys,
+                    ),
+                    _ => return Err(Error::syntax(line, "`hasflag` needs a list of flags")),
+                };
+                Ok(Test::HasFlag {
+                    variables,
+                    keys: self.texts(keys, line, "flags")?,
+                    m,
+                })
+            }
+            "string" => {
+                no_tests()?;
+                self.need("variables", line)?;
+                arity(2)?;
+                let (m, _) = self.matcher(&parsed, line, false)?;
+                Ok(Test::String {
+                    source: self.texts(&parsed.pos[0], line, "source")?,
+                    keys: self.texts(&parsed.pos[1], line, "keys")?,
                     m,
                 })
             }
@@ -496,11 +770,11 @@ impl Compiler {
         }
     }
 
-    fn flags_tag(&self, parsed: &Parsed, line: usize) -> Result<Option<Vec<String>>, Error> {
+    fn flags_tag(&self, parsed: &Parsed, line: usize) -> Result<Option<Vec<Text>>, Error> {
         for (tag, value) in &parsed.tags {
             if tag == "flags" {
                 self.need("imap4flags", line)?;
-                return Ok(Some(strings(value.as_ref().unwrap(), line, ":flags")?));
+                return Ok(Some(self.texts(value.as_ref().unwrap(), line, ":flags")?));
             }
         }
         Ok(None)
@@ -525,36 +799,24 @@ impl Compiler {
                 "if" => {
                     let cond = self.test(single_test(node)?)?;
                     let then = self.block(block_of(node)?, false)?;
-                    // Gather `elsif`/`else` into nested otherwise-branches.
-                    let mut tail: Vec<(Option<Test>, Vec<Cmd>)> = Vec::new();
+                    let mut branches = vec![(cond, then)];
+                    let mut otherwise = Vec::new();
                     while i < nodes.len() && matches!(nodes[i].name.as_str(), "elsif" | "else") {
                         let next = &nodes[i];
                         i += 1;
                         let body = self.block(block_of(next)?, false)?;
                         if next.name == "elsif" {
-                            tail.push((Some(self.test(single_test(next)?)?), body));
+                            branches.push((self.test(single_test(next)?)?, body));
                         } else {
                             if !next.tests.is_empty() || !next.args.is_empty() {
                                 return Err(Error::syntax(next.line, "`else` takes no arguments"));
                             }
-                            tail.push((None, body));
+                            otherwise = body;
                             break;
                         }
                     }
-                    let mut otherwise = Vec::new();
-                    for (cond, body) in tail.into_iter().rev() {
-                        otherwise = match cond {
-                            Some(cond) => vec![Cmd::If {
-                                cond,
-                                then: body,
-                                otherwise,
-                            }],
-                            None => body,
-                        };
-                    }
                     out.push(Cmd::If {
-                        cond,
-                        then,
+                        branches,
                         otherwise,
                     });
                 }
@@ -620,13 +882,28 @@ impl Compiler {
             }
             "fileinto" => {
                 self.need("fileinto", line)?;
-                only_tags(&["copy", "flags"])?;
+                only_tags(&["copy", "flags", "create", "specialuse"])?;
                 if has_tag("copy") {
                     self.need("copy", line)?;
                 }
+                // Delivery creates a missing folder with or without :create
+                // (RFC 5490 section 3.2), so there is nothing to remember.
+                if has_tag("create") {
+                    self.need("mailbox", line)?;
+                }
                 positional(1)?;
+                let mut special_use = None;
+                for (tag, value) in &parsed.tags {
+                    if tag == "specialuse"
+                        && let Some(attribute) = value
+                    {
+                        self.need("special-use", line)?;
+                        special_use = Some(self.text(attribute, line, ":specialuse")?);
+                    }
+                }
                 Ok(Cmd::FileInto {
-                    folder: one_string(&parsed.pos[0], line, "folder")?,
+                    folder: self.text(&parsed.pos[0], line, "folder")?,
+                    special_use,
                     copy: has_tag("copy"),
                     flags: self.flags_tag(&parsed, line)?,
                 })
@@ -637,8 +914,9 @@ impl Compiler {
                     self.need("copy", line)?;
                 }
                 positional(1)?;
-                let address = one_string(&parsed.pos[0], line, "address")?;
-                if !address.contains('@') || address.contains(['\r', '\n', ' ', '<', '>']) {
+                let address = self.text(&parsed.pos[0], line, "address")?;
+                // One with variables is checked when the script runs.
+                if address.constant().is_some_and(|a| !plain_address(a)) {
                     return Err(Error::syntax(line, "redirect needs a plain email address"));
                 }
                 Ok(Cmd::Redirect {
@@ -646,23 +924,80 @@ impl Compiler {
                     copy: has_tag("copy"),
                 })
             }
+            "reject" | "ereject" => {
+                self.need(&node.name, line)?;
+                only_tags(&[])?;
+                positional(1)?;
+                Ok(Cmd::Reject {
+                    reason: self.text(&parsed.pos[0], line, "reason")?,
+                    extended: node.name == "ereject",
+                })
+            }
             "setflag" | "addflag" | "removeflag" => {
                 self.need("imap4flags", line)?;
                 only_tags(&[])?;
-                positional(1)?;
-                let flags = strings(&parsed.pos[0], line, "flags")?;
-                Ok(match node.name.as_str() {
-                    "setflag" => Cmd::SetFlag(flags),
-                    "addflag" => Cmd::AddFlag(flags),
-                    _ => Cmd::RemoveFlag(flags),
+                let (variable, flags) = match parsed.pos.as_slice() {
+                    [flags] => (None, flags),
+                    [name, flags] => {
+                        let name = one_string(name, line, "variable name")?;
+                        (Some(self.variable(&name, line)?), flags)
+                    }
+                    _ => {
+                        return Err(Error::syntax(
+                            line,
+                            format!("`{}` needs a list of flags", node.name),
+                        ));
+                    }
+                };
+                Ok(Cmd::Flags {
+                    change: match node.name.as_str() {
+                        "setflag" => FlagChange::Set,
+                        "addflag" => FlagChange::Add,
+                        _ => FlagChange::Remove,
+                    },
+                    variable,
+                    flags: self.texts(flags, line, "flags")?,
+                })
+            }
+            "set" => {
+                self.need("variables", line)?;
+                positional(2)?;
+                let name = one_string(&parsed.pos[0], line, "variable name")?;
+                let mut modifiers = Vec::new();
+                for (tag, _) in &parsed.tags {
+                    let modifier = match tag.as_str() {
+                        "lower" => Modifier::Lower,
+                        "upper" => Modifier::Upper,
+                        "lowerfirst" => Modifier::LowerFirst,
+                        "upperfirst" => Modifier::UpperFirst,
+                        "quotewildcard" => Modifier::QuoteWildcard,
+                        "length" => Modifier::Length,
+                        _ => return Err(Error::syntax(line, format!("unknown tag :{tag}"))),
+                    };
+                    if modifiers
+                        .iter()
+                        .any(|other: &Modifier| other.group() == modifier.group())
+                    {
+                        return Err(Error::syntax(
+                            line,
+                            format!(":{tag} does not go with another modifier given"),
+                        ));
+                    }
+                    modifiers.push(modifier);
+                }
+                modifiers.sort();
+                Ok(Cmd::Set {
+                    name: self.variable(&name, line)?,
+                    value: self.text(&parsed.pos[1], line, "value")?,
+                    modifiers,
                 })
             }
             "vacation" => {
                 self.need("vacation", line)?;
                 only_tags(&["days", "subject", "from", "addresses", "mime", "handle"])?;
                 positional(1)?;
-                let mut vacation = Vacation {
-                    reason: one_string(&parsed.pos[0], line, "reason")?,
+                let mut vacation = VacationCmd {
+                    reason: self.text(&parsed.pos[0], line, "reason")?,
                     subject: None,
                     from: None,
                     days: 7,
@@ -679,10 +1014,12 @@ impl Compiler {
                             };
                             vacation.days = (*days).clamp(1, 365) as u32;
                         }
-                        "subject" => vacation.subject = Some(one_string(value, line, ":subject")?),
-                        "from" => vacation.from = Some(one_string(value, line, ":from")?),
-                        "handle" => vacation.handle = Some(one_string(value, line, ":handle")?),
-                        "addresses" => vacation.addresses = strings(value, line, ":addresses")?,
+                        "subject" => vacation.subject = Some(self.text(value, line, ":subject")?),
+                        "from" => vacation.from = Some(self.text(value, line, ":from")?),
+                        "handle" => vacation.handle = Some(self.text(value, line, ":handle")?),
+                        "addresses" => {
+                            vacation.addresses = self.texts(value, line, ":addresses")?
+                        }
                         _ => {}
                     }
                 }
@@ -691,6 +1028,21 @@ impl Compiler {
             other => Err(Error::syntax(line, format!("unknown command `{other}`"))),
         }
     }
+}
+
+/// Take the tags called `names` out of `parsed`.
+fn take_tags(parsed: &mut Parsed, names: &[&str]) -> Vec<(String, Option<Arg>)> {
+    let (taken, rest) = std::mem::take(&mut parsed.tags)
+        .into_iter()
+        .partition(|(tag, _)| names.contains(&tag.as_str()));
+    parsed.tags = rest;
+    taken
+}
+
+/// An address `redirect` can send to.
+pub(crate) fn plain_address(address: &str) -> bool {
+    address.contains('@')
+        && !address.contains(|c: char| c.is_control() || matches!(c, ' ' | '<' | '>'))
 }
 
 fn single_test(node: &Node) -> Result<&Node, Error> {
@@ -757,5 +1109,8 @@ pub(crate) fn parse(source: &str) -> Result<Script, Error> {
     }
     let compiler = Compiler { ext };
     let commands = compiler.block(&nodes, true)?;
-    Ok(Script { commands })
+    Ok(Script {
+        commands,
+        variables: compiler.ext.contains("variables"),
+    })
 }

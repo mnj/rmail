@@ -16,8 +16,9 @@ screenshots of every page, and a quick start.
   QUOTA, METADATA, NOTIFY, UIDONLY, REPLACE, COMPRESS and SCRAM-SHA-256-PLUS.
 - **Mail authentication**: inbound SPF, DKIM, DMARC (with aggregate reports) and ARC; outbound DKIM
   and ARC signing; optional ClamAV and rspamd filtering.
-- **POP3 and Sieve**: POP3 with STLS, server-side Sieve filtering with vacation replies, and
-  ManageSieve for clients to edit scripts.
+- **POP3 and Sieve**: POP3 with STLS, server-side Sieve filtering (variables, dates, duplicate
+  detection, refusing mail, vacation replies and more), and ManageSieve for clients to edit
+  scripts.
 - **Outbound relay queue** that retries for days (5 by default) before it gives up, with
   per-destination limits, connection reuse, IPv4 and IPv6, MTA-STS, opt-in DANE, Null MX handling,
   daily SMTP TLS reports (TLS-RPT), and delivery routes (smarthost with AUTH, per-domain relays).
@@ -232,7 +233,17 @@ methodology as the tables above.
 | RFC 6186 | SRV service discovery | 90% | One IMAP and one submission SRV record (`_imaps`/`_submissions` when implicit TLS listeners exist, otherwise `_imap`/`_submission`) are included in the suggested DNS records; the opposite variant is not offered, and records are suggestions the operator must publish. |
 | RFC 8314 | Implicit TLS preference | 100% | Autoconfig, autodiscover and SRV suggestions prefer implicit TLS (465/993) when those listeners exist. |
 | RFC 1939 / RFC 2449 / RFC 5034 | POP3 | 95% | USER/PASS, AUTH PLAIN, CAPA, UIDL, TOP and STLS (RFC 2595) on the INBOX, with exclusive access per account. |
-| RFC 5228 / RFC 5230 | Sieve and vacation | 85% | `fileinto`, `envelope`, `imap4flags`, `copy`, `body`, `relational` and `vacation` at local delivery; header values are not RFC 2047-decoded. |
+| RFC 5228 | Sieve | 95% | At local delivery, with `fileinto`, `envelope`, `copy` (RFC 3894), `relational` (RFC 5231) and the extensions below. Encoded words in headers are decoded. Scripts are limited (1 MiB, 4 redirects, 64 actions, and how much text one run compares), and a script that fails leaves the message in the inbox. `encoded-character`, `include` (RFC 6609), `editheader` (RFC 5293), `environment` (RFC 5183), `enotify` and `regex` are not implemented. |
+| RFC 5173 | Sieve `body` | 95% | `:raw`, `:content` and `:text` on decoded text converted to UTF-8; attached messages are searched too. |
+| RFC 5229 | Sieve `variables` | 100% | `set` with every modifier, `string`, and match variables up to `${99}`. A value holds 4096 characters. |
+| RFC 5230 | Sieve `vacation` | 95% | One reply per sender and period, 7 days unless the script says otherwise. `:seconds` (RFC 6131) is not implemented. |
+| RFC 5232 | Sieve `imap4flags` | 100% | `setflag`, `addflag`, `removeflag`, `hasflag` and `:flags`, with flag lists in variables. |
+| RFC 5233 | Sieve `subaddress` | 90% | `:user` and `:detail`, separated by `+`. `envelope "to"` is the address the sender used; the server accepts `user+detail` addresses only through an alias or catchall. |
+| RFC 5260 | Sieve `date` and `index` | 100% | `date`, `currentdate`, `:zone`, `:originalzone`, `:index` and `:last`. |
+| RFC 5429 | Sieve `reject` and `ereject` | 95% | The refusal is the reply to the message, or the recipient's own reply over LMTP. When other recipients accepted it, an authenticated sender gets a report; for anyone else a report would be backscatter, so the message is kept in the inbox. |
+| RFC 5490 | Sieve `mailbox` | 90% | `mailboxexists` and `fileinto :create`; `fileinto` creates missing folders either way. `mboxmetadata` and `servermetadata` are not implemented. |
+| RFC 7352 | Sieve `duplicate` | 100% | IDs are remembered per account for 7 days unless the script says otherwise, 90 days at most, and 10,000 at a time. |
+| RFC 8579 | Sieve `special-use` | 100% | `specialuse_exists` and `fileinto :specialuse`; a folder it creates gets the attribute. |
 | RFC 5804 | ManageSieve | 95% | Script upload, activation, CHECKSCRIPT and STARTTLS; SASL PLAIN only. |
 | HAProxy spec | PROXY protocol v1/v2 | 100% | Connections from `security.proxy_protocol_trusted_networks` must start with a PROXY header; others are never parsed for one. |
 | RFC 8555 | ACME certificates | 95% | `http-01` and `dns-01` challenges, optional External Account Binding, renewal, and hot reload are implemented. |
