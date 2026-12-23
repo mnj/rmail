@@ -4,6 +4,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import DOMPurify from 'dompurify';
 import { Download, Lock, ShieldAlert, ShieldCheck, ShieldQuestion, Unlock } from 'lucide-react';
+import { MessageFrame } from '../mail/frame';
+import { Banner } from '../ui';
 import { Crypto } from './hook';
 import * as keys from './keys';
 import { Shown, binaryToBytes, bytesToBinary, crlf, decodedBody, encryptedPayload, parseEntity, protectionOf, readEntity, splitSigned } from './mime';
@@ -160,11 +162,11 @@ function Badge({ verdict, crypto }: { verdict: Verdict; crypto: Crypto }) {
     : verdict.status === 'unknown_key'
       ? `Signed (${tech}) with ${verdict.signer ?? 'a key'} you do not have. Add the sender's public key to check it.`
       : `The ${tech} signature${verdict.signer ? ` from ${verdict.signer}` : ''} is not valid: the message may have been changed.`;
+  const tone = verdict.status === 'valid' ? 'ok' : verdict.status === 'unknown_key' ? 'warn' : 'danger';
   return (
-    <div className={`crypto-badge ${verdict.status}`} role="status">
-      <Icon size={16} /><span>{text}{verdict.note && <small className="muted"> {verdict.note}</small>}</span>
-      {verdict.certificate && !kept && <button type="button" className="secondary small-button" onClick={() => keep().catch(() => undefined)}>Use to encrypt to {verdict.certificate.address}</button>}
-    </div>
+    <Banner tone={tone} role="status" icon={<Icon size={16} />} actions={verdict.certificate && !kept && <button type="button" onClick={() => keep().catch(() => undefined)}>Use to encrypt to {verdict.certificate.address}</button>}>
+      {text}{verdict.note && ` ${verdict.note}`}
+    </Banner>
   );
 }
 
@@ -177,6 +179,12 @@ function AttachmentLinks({ shown }: { shown: Shown }) {
       {urls.map((a) => <li key={a.url}><a href={a.url} download={a.filename}><Download size={14} />{a.filename}</a> <small className="muted">{Math.max(1, Math.round(a.content.length / 1024))} KB</small></li>)}
     </ul>
   );
+}
+
+/** Cleaned once: the frame loads again when its text changes. */
+function DecryptedFrame({ shown }: { shown: Shown }) {
+  const html = useMemo(() => htmlDocument(shown.html!, shown), [shown]);
+  return <MessageFrame html={html} title="Decrypted message" />;
 }
 
 /** What a protected message shows: signature verdicts and, once decrypted, its content. */
@@ -229,14 +237,14 @@ export function ProtectedMessage({ crypto, folder, uid, protection, from, textBo
         </div>
       )}
       {!encrypted && busy && <p className="muted small">Checking the signature…</p>}
+      {encrypted && shown && <Banner tone="info" icon={<Lock size={16} />}>Encrypted; decrypted here in your browser.{opened?.verdicts.length === 0 && ' It was not signed.'}</Banner>}
       {opened?.verdicts.map((verdict, index) => <Badge key={index} verdict={verdict} crypto={crypto} />)}
-      {error && <div className="crypto-badge invalid" role="alert"><ShieldAlert size={16} /><span>{error}</span></div>}
+      {error && <Banner tone="danger" role="alert" icon={<ShieldAlert size={16} />}>{error}</Banner>}
       {shown?.unread && <UnreadLines unread={shown.unread} />}
       {encrypted && shown && (
         <>
-          {opened && opened.verdicts.length === 0 && <div className="crypto-badge plain"><Lock size={16} /><span>Decrypted. The message was not signed.</span></div>}
           {shown.html
-            ? <iframe className="html-message" title="Decrypted message" sandbox="allow-popups allow-popups-to-escape-sandbox" srcDoc={htmlDocument(shown.html, shown)} />
+            ? <DecryptedFrame shown={shown} />
             : <pre className="text-message">{shown.text}</pre>}
           <AttachmentLinks shown={shown} />
         </>

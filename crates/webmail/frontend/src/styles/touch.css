@@ -1,0 +1,52 @@
+/* Fingers: 44 px to hit, and nothing that only shows under a pointer. The
+   heights of buttons and fields follow from --control. */
+
+/* Safari on iPhones zooms in on a focused field with smaller text, and stays there. */
+@media (pointer: coarse), (max-width: 860px) {
+  input:not([type="checkbox"]):not([type="radio"]), select, textarea, .editor-root { font-size: 16px !important; }
+}
+@media (pointer: coarse) {
+  .tick { width: 44px; }
+  .tick input, .check-row input, .inline-check input { width: 20px; height: 20px; }
+  .icon.tiny { width: 44px; height: 44px; }
+  .list-head { height: 48px; padding-left: 0; }
+  .list-count { padding-right: 4px; }
+  .search-field { padding-right: 0; }
+  .meaning, .search-field .icon { min-width: 44px; min-height: 44px; }
+  .choice { padding: 0; }
+  .calendar-filters { min-height: 57px; }
+  .choice button { min-height: 44px; }
+  .files-path a { display: inline-flex; align-items: center; min-height: 44px; }
+  .task-row, .task-row > button { min-height: 44px; }
+  .row { grid-template-columns: 44px minmax(0, 1fr) 44px; }
+  .message-list h2 { padding-left: 44px; }
+  .row .tick, [data-density="compact"] .row .tick { height: 44px; }
+  .row .tick input { opacity: 1; }
+  /* The dot goes in front of the name: its place is taken. */
+  .row.unread::before, .row.unread:hover::before, .ticking .row.unread::before { left: 3px; top: 19px; width: 6px; height: 6px; opacity: 1 !important; }
+  .row-main { padding-right: 0; }
+  .row .star, [data-density="compact"] .row .star { grid-column: 3; place-self: start; width: 44px; height: 44px; margin: 0; opacity: 1; }
+  .row .star:not(.starred) { color: var(--line-strong); }
+  .snippet { padding-right: 0; }
+  .label-chip:has(button), .suggestion-chip button { min-height: 44px; }
+  .label-chip button { min-width: 44px; min-height: 44px; }
+  .folder .menu-anchor { display: inline-flex; }
+  .folder .icon { width: 44px; height: 44px; }
+  .reader-actions { padding: 0 4px; }
+  .head-more, .link, .add-link, .banner-actions button, .toast-action, .related a, .calendar-filter label, .invite-guests > button, .contact-list a { min-height: 44px; }
+  .link, .add-link, .banner-actions button, .contact-list a { display: inline-flex; align-items: center; }
+  .banner:has(.banner-actions) { flex-wrap: wrap; align-items: center; }
+  .toast-close { width: 44px; height: 44px; margin: -8px -12px -8px 0; }
+  .file-chip button { min-width: 44px; min-height: 44px; }
+  .chip { min-height: 28px; }
+  .editor-toolbar { flex-wrap: nowrap; overflow-x: auto; }
+  .tool, .tool-select { min-width: 44px; height: 44px; }
+  .tool-select { flex: none; width: auto; }
+  .files-list li, .item-list > li { min-height: 52px; }
+  .check-row, .inline-check { min-height: 44px; }
+}
+@media (pointer: coarse) and (max-width: 480px) {
+  .compose > footer { gap: 0; }
+  /* Closing saves a draft too, and its place is needed. */
+  .compose > footer > .secondary { display: none; }
+}

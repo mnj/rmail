@@ -1,0 +1,59 @@
+// Mail as one page: folders, list and reader, and the keys for them.
+import { useRef, useState } from 'react';
+import { Crypto } from '../crypto/hook';
+import { ContactSeed } from '../contacts';
+import { MessageRef } from '../maillist';
+import { FolderShareDialog } from '../sharing';
+import { Api, Organize } from '../types';
+import { useMedia } from '../prefs';
+import { Modal } from '../ui';
+import { Folders } from './folders';
+import { List } from './list';
+import { RawDialog } from './parts';
+import { Answer, Reader } from './reader';
+import { SHORTCUTS, useShortcuts } from './shortcuts';
+import { Mail } from './state';
+
+export function ShortcutList({ canSend }: { canSend: boolean }) {
+  return (
+    <dl className="shortcuts">
+      {SHORTCUTS.filter(([, , sending]) => canSend || !sending).map(([keys, does]) => (
+        <div key={does}><dt>{does}</dt><dd>{keys.map((key) => <span key={key}> <kbd>{key}</kbd></span>)}</dd></div>
+      ))}
+    </dl>
+  );
+}
+
+export function MailView({ api, mail, address, canSend, offline, composing, hidden, crypto, organize, awayNote, onAway, onAssistSettings, onCompose, onAnswer, onEditDraft, onSaveContact }: {
+  api: Api; mail: Mail; address: string; canSend: boolean; offline: boolean; composing: boolean; crypto: Crypto; organize: Organize | null;
+  /** Another view is in front. Mail stays as it is behind it, scrolled where it was. */
+  hidden: boolean;
+  awayNote: string | null; onAway: () => void; onAssistSettings: () => void;
+  onCompose: () => void; onAnswer: (kind: Answer) => void; onEditDraft: () => void; onSaveContact: (seed: ContactSeed) => void;
+}) {
+  const searchRef = useRef<HTMLInputElement>(null);
+  const [drawer, setDrawer] = useState(false);
+  const [help, setHelp] = useState(false);
+  const [sharing, setSharing] = useState<string | null>(null);
+  const [source, setSource] = useState<MessageRef | null>(null);
+  const beside = useMedia('(min-width: 1181px)');
+  const compose = canSend ? onCompose : undefined;
+  useShortcuts(mail, hidden || composing, { compose, answer: canSend ? onAnswer : undefined, search: () => searchRef.current?.focus(), help: () => setHelp(true) });
+
+  return (
+    <div className={`mail ${mail.open ? 'reading' : ''}`} hidden={hidden}>
+      {beside && <Folders mail={mail} onCompose={compose} onShare={setSharing} />}
+      <List mail={mail} offline={offline} searchRef={searchRef} canSearchMeaning={Boolean(organize?.search_enabled)} awayNote={awayNote} onAway={onAway} onFolders={() => setDrawer(true)} onCompose={compose} />
+      <Reader api={api} mail={mail} address={address} canSend={canSend} crypto={crypto} organize={organize}
+        onAnswer={onAnswer} onEditDraft={onEditDraft} onSaveContact={onSaveContact} onSource={setSource} onAssistSettings={onAssistSettings} />
+      {drawer && !beside && !hidden && (
+        <Modal title="Folders" className="drawer" onClose={() => setDrawer(false)}>
+          <Folders mail={mail} onCompose={compose && (() => { setDrawer(false); compose(); })} onShare={(name) => { setDrawer(false); setSharing(name); }} onChosen={() => setDrawer(false)} />
+        </Modal>
+      )}
+      {help && <Modal title="Keyboard shortcuts" onClose={() => setHelp(false)}><ShortcutList canSend={canSend} /></Modal>}
+      {sharing !== null && <FolderShareDialog api={api} folder={sharing} onClose={() => setSharing(null)} />}
+      {source && <RawDialog api={api} folder={source.folder} uid={source.uid} onClose={() => setSource(null)} />}
+    </div>
+  );
+}

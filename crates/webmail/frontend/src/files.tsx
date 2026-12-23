@@ -2,10 +2,13 @@
 // upload, make folders, rename, delete and download. The same files are
 // reachable from file managers and sync apps at /webdav/.
 
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { ChevronRight, Download, File, Folder, FolderPlus, HardDrive, Pencil, Trash2, Upload } from 'lucide-react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { ChevronRight, Download, File, Folder, FolderOpen, FolderPlus, MoreHorizontal, Pencil, Trash2, Upload } from 'lucide-react';
+import { confirmed, prompt } from './ask';
+import { nav } from './navigation';
+import { formatRoute } from './routes';
 import { formatFullDate, formatSize } from './types';
-import { Modal } from './ui';
+import { Menu, plainClick } from './ui';
 
 type Entry = { name: string; folder: boolean; size: number; modified: number };
 type Listing = { entries: Entry[]; used: number | null; available: number | null };
@@ -59,15 +62,25 @@ function upload(path: string[], file: globalThis.File, progress: (sent: number) 
   });
 }
 
-export function FilesDialog({ address, onClose }: { address: string; onClose: () => void }) {
-  const [path, setPath] = useState<string[]>([]);
+/** A link to a folder of the user's files. */
+function To({ path, current, children }: { path: string[]; current?: boolean; children: React.ReactNode }) {
+  const route = { view: 'files' as const, path };
+  return <a href={formatRoute(route)} aria-current={current ? 'page' : undefined} onClick={(event) => { if (plainClick(event)) { event.preventDefault(); nav().go(route); } }}>{children}</a>;
+}
+
+export function FilesView({ address, path }: { address: string; path: string[] }) {
+  const place = path.join('/');
   const [listing, setListing] = useState<Listing | null>(null);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  const [dropping, setDropping] = useState(false);
   const [sending, setSending] = useState<{ name: string; sent: number; size: number } | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
 
-  const load = useCallback(() => list(path).then(setListing).catch((err) => setError((err as Error).message)), [path]);
+  // The answer for a folder that was left since is dropped.
+  const now = useRef(place);
+  now.current = place;
+  const load = useCallback(() => list(place ? place.split('/') : []).then((next) => { if (now.current === place) setListing(next); }, (err) => { if (now.current === place) setError((err as Error).message); }), [place]);
   useEffect(() => { setListing(null); setError(''); load(); }, [load]);
 
   const run = async (work: () => Promise<void>) => {
@@ -86,66 +99,69 @@ export function FilesDialog({ address, onClose }: { address: string; onClose: ()
     });
     setSending(null);
   }
-  function newFolder() {
-    const name = window.prompt('Name of the new folder')?.trim();
-    if (name && valid(name)) run(() => dav('MKCOL', [...path, name]));
-  }
-  function rename(entry: Entry) {
-    const name = window.prompt(`Rename ${entry.name} to`, entry.name)?.trim();
-    if (name && valid(name) && name !== entry.name) {
-      run(() => dav('MOVE', [...path, entry.name], { Destination: enc([...path, name]), Overwrite: 'F' }));
-    }
-  }
-  function remove(entry: Entry) {
-    if (window.confirm(`Delete ${entry.name}${entry.folder ? ' and everything in it' : ''}?`)) run(() => dav('DELETE', [...path, entry.name]));
+  /** What `label` asks for, as long as it can be the name of a file. */
+  const askName = (title: string, confirm: string, initial: string, use: (name: string) => Promise<void>) => prompt({
+    title, label: 'Name', confirm, initial,
+    onSubmit: async (name) => {
+      if (!valid(name)) throw new Error('A name cannot have a slash in it.');
+      if (name !== initial) await use(name);
+      await load();
+    },
+  });
+  const newFolder = () => askName('New folder', 'Create', '', (name) => dav('MKCOL', [...path, name]));
+  const rename = (entry: Entry) => askName(`Rename ${entry.name}`, 'Rename', entry.name, (name) => dav('MOVE', [...path, entry.name], { Destination: enc([...path, name]), Overwrite: 'F' }));
+  async function remove(entry: Entry) {
+    if (await confirmed({ title: `Delete ${entry.name}?`, note: entry.folder ? 'Everything in it is deleted too.' : undefined, confirm: 'Delete', danger: true })) run(() => dav('DELETE', [...path, entry.name]));
   }
 
   const used = listing?.used ?? null;
   const total = used !== null && listing?.available !== null && listing?.available !== undefined ? used + listing.available : null;
   return (
-    <Modal title="Files" icon={<HardDrive size={18} />} wide className="files-dialog" onClose={onClose}
-      onDragOver={(e) => e.preventDefault()} onDrop={(e) => { e.preventDefault(); uploadFiles(Array.from(e.dataTransfer.files)); }}
-      actions={<>
-        <button type="button" className="secondary" disabled={busy} onClick={newFolder}><FolderPlus size={14} />New folder</button>
-        <button type="button" className="primary" disabled={busy} onClick={() => fileRef.current?.click()}><Upload size={14} />Upload</button>
+    <section className={`page ${dropping ? 'dropping' : ''}`} aria-label="Files"
+      onDragOver={(e) => { if (e.dataTransfer.types.includes('Files')) { e.preventDefault(); setDropping(true); } }}
+      onDragLeave={(e) => { if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDropping(false); }}
+      onDrop={(e) => { e.preventDefault(); setDropping(false); uploadFiles(Array.from(e.dataTransfer.files)); }}>
+      <header className="page-bar">
+        <h1 className="sr-only">Files</h1>
+        <nav className="files-path" aria-label="Path">
+          <To path={[]} current={!path.length}>Files</To>
+          {path.map((name, index) => <React.Fragment key={index}><ChevronRight size={14} /><To path={path.slice(0, index + 1)} current={index === path.length - 1}>{name}</To></React.Fragment>)}
+        </nav>
+        <span className="spacer" />
+        <button type="button" className="secondary" disabled={busy} onClick={newFolder}><FolderPlus size={16} />New folder</button>
+        <button type="button" className="primary" disabled={busy} onClick={() => fileRef.current?.click()}><Upload size={16} />Upload</button>
         <input ref={fileRef} type="file" multiple hidden onChange={(e) => { uploadFiles(Array.from(e.target.files || [])); e.target.value = ''; }} />
-      </>}
-      footer={(
-        <small className="muted">
-          {used !== null && total !== null ? `${formatSize(used)} of ${formatSize(total)} used. ` : ''}
-          Your file manager or sync app can connect to <code>{window.location.origin}/webdav/</code> as {address}, with an app password from Security.
-        </small>
-      )}>
-      <nav className="files-path" aria-label="Folder">
-        <button type="button" className="link" onClick={() => setPath([])}>My files</button>
-        {path.map((name, index) => (
-          <span key={index}><ChevronRight size={13} /><button type="button" className="link" onClick={() => setPath(path.slice(0, index + 1))}>{name}</button></span>
-        ))}
-      </nav>
-      <div className="files-list">
+      </header>
+      <div className="page-body">
         {sending && <div className="files-progress" role="status">Uploading {sending.name}… {Math.round((sending.sent / Math.max(1, sending.size)) * 100)}%<progress max={sending.size} value={sending.sent} /></div>}
-        {error && <p className="error" role="alert">{error}</p>}
-        {listing === null && !error && <p className="muted">Loading…</p>}
-        {listing && listing.entries.length === 0 && <p className="muted">Nothing here yet. Upload files or drop them here.</p>}
+        {error && <p className="error page-error" role="alert">{error}</p>}
+        {listing === null && !error && <p className="muted pane-status part-loading">Loading…</p>}
+        {listing && listing.entries.length === 0 && <div className="empty"><FolderOpen size={28} strokeWidth={1.5} /><p>Nothing here yet</p><span className="small">Upload files, or drop them here.</span></div>}
         {listing && listing.entries.length > 0 && (
-          <ul>
+          <ul className="files-list" role="list">
             {listing.entries.map((entry) => (
               <li key={entry.name}>
                 {entry.folder
-                  ? <button type="button" className="files-name" onClick={() => setPath([...path, entry.name])}><Folder size={16} />{entry.name}</button>
-                  : <a className="files-name" href={enc([...path, entry.name])} download={entry.name}><File size={16} />{entry.name}</a>}
+                  ? <To path={[...path, entry.name]}><Folder size={18} /><span>{entry.name}</span></To>
+                  : <a href={enc([...path, entry.name])} download={entry.name}><File size={18} /><span>{entry.name}</span></a>}
                 <small className="muted">{entry.folder ? '' : formatSize(entry.size)}</small>
                 <small className="muted">{entry.modified ? formatFullDate(entry.modified) : ''}</small>
-                <span className="files-actions">
-                  {!entry.folder && <a className="icon" href={enc([...path, entry.name])} download={entry.name} aria-label={`Download ${entry.name}`} title="Download"><Download size={15} /></a>}
-                  <button type="button" className="icon" aria-label={`Rename ${entry.name}`} title="Rename" disabled={busy} onClick={() => rename(entry)}><Pencil size={15} /></button>
-                  <button type="button" className="icon" aria-label={`Delete ${entry.name}`} title="Delete" disabled={busy} onClick={() => remove(entry)}><Trash2 size={15} /></button>
-                </span>
+                <Menu label={`Actions for ${entry.name}`} icon={<MoreHorizontal size={16} />} right>
+                  {(close) => <>
+                    {!entry.folder && <a role="menuitem" href={enc([...path, entry.name])} download={entry.name} onClick={close}><Download size={16} />Download</a>}
+                    <button role="menuitem" onClick={() => { close(); rename(entry); }}><Pencil size={16} />Rename…</button>
+                    <button role="menuitem" className="danger-quiet" onClick={() => { close(); remove(entry); }}><Trash2 size={16} />Delete…</button>
+                  </>}
+                </Menu>
               </li>
             ))}
           </ul>
         )}
       </div>
-    </Modal>
+      <footer className="page-foot">
+        {used !== null && total !== null ? `${formatSize(used)} of ${formatSize(total)} used. ` : ''}
+        Your file manager or sync app can connect to <code>{window.location.origin}/webdav/</code> as {address}, with an app password from Settings.
+      </footer>
+    </section>
   );
 }

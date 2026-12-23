@@ -1,0 +1,230 @@
+/* Mail: folders, the list and the reader. */
+.mail { display: grid; grid-template-columns: 220px minmax(340px, 400px) minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); min-width: 0; min-height: 0; }
+
+/* ---- Folders ------------------------------------------------------------- */
+.folders { display: flex; flex-direction: column; gap: var(--s3); min-height: 0; padding: 10px 8px; }
+.mail > .folders { border-right: 1px solid var(--line); background: var(--canvas); }
+.folders > .primary { min-height: max(34px, var(--control)); }
+.folders nav { flex: 1; min-height: 0; overflow-y: auto; margin: 0 -2px; padding: 2px; }
+.folders ul { list-style: none; display: grid; gap: 1px; }
+.folder { display: flex; align-items: center; min-height: var(--control); border-radius: var(--radius); }
+.folder:hover { background: var(--hover); }
+.folder.current { background: var(--selected); }
+.folder > a { flex: 1; min-width: 0; display: flex; align-items: center; gap: 10px; min-height: var(--control); padding: 0 8px 0 10px; border-radius: var(--radius); color: var(--text-2); text-decoration: none; }
+.folder svg { flex: none; }
+.folder.current > a { color: var(--accent-ink); font-weight: var(--bold); }
+.folder-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.folder-name small { display: block; overflow: hidden; text-overflow: ellipsis; color: var(--text-3); font-size: var(--type-caption); font-weight: 400; line-height: 1.2; }
+.folder.has-unread > a { color: var(--text); font-weight: var(--bold); }
+.folder.has-unread.current > a { color: var(--accent-ink); }
+.count { font-size: var(--type-small); font-weight: var(--bold); font-variant-numeric: tabular-nums; }
+/* The menu takes the place of the count while the row is pointed at. */
+.folder .menu-anchor { display: none; margin-right: 2px; }
+.folder .icon { width: 28px; height: 28px; }
+.folder:hover .menu-anchor, .folder:focus-within .menu-anchor { display: inline-flex; }
+.folders h2 { margin: var(--s4) 10px 4px; color: var(--text-3); font-size: var(--type-small); }
+.new-folder { display: flex; align-items: center; gap: 10px; width: 100%; min-height: var(--control); margin-top: var(--s1); padding: 0 10px; border: 0; border-radius: var(--radius); background: none; color: var(--text-3); }
+.new-folder:hover { background: var(--hover); color: var(--text); }
+
+/* ---- List ---------------------------------------------------------------- */
+.mailbox { display: flex; flex-direction: column; min-width: 0; min-height: 0; border-right: 1px solid var(--line); background: var(--surface); }
+.list-search { container-type: inline-size; display: flex; align-items: center; gap: 4px; padding: 10px 8px 6px 12px; }
+.list-search form { flex: 1; }
+.meaning { display: inline-flex; align-items: center; justify-content: center; gap: 4px; flex: none; min-height: calc(var(--control) - 8px); padding: 0 8px; border: 0; border-radius: var(--radius-small); background: none; color: var(--text-3); font-size: var(--type-small); white-space: nowrap; }
+.meaning:hover { background: var(--hover); color: var(--text); }
+.meaning[aria-pressed="true"] { background: var(--accent-tint); color: var(--accent-ink); font-weight: var(--bold); }
+/* As high with a selection as without: the rows stay where they are. */
+.list-head { container-type: inline-size; display: flex; align-items: center; height: 44px; padding: 0 12px 0 0; border-bottom: 1px solid var(--line); }
+.list-head h1 { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--type-heading); }
+.list-count { margin-left: var(--s2); color: var(--text-3); font-size: var(--type-small); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.tick { display: grid; place-items: center; flex: none; width: 40px; align-self: stretch; }
+.bulk { flex: 1; min-width: 0; display: flex; align-items: center; }
+.bulk > span:first-child { flex: 1; font-weight: var(--bold); white-space: nowrap; }
+
+/* No scroll anchoring: the list keeps its place itself, in every browser. */
+.message-list { position: relative; flex: 1; min-height: 0; overflow-x: hidden; overflow-y: auto; overflow-anchor: none; outline-offset: -3px; }
+.message-list ul { list-style: none; }
+.message-list h2 { position: sticky; top: 0; z-index: 2; height: 28px; padding: 7px 12px 0 40px; border-bottom: 1px solid var(--line); background: var(--sunken); color: var(--text-3); font-size: var(--type-small); line-height: 1.2; }
+.row { position: relative; display: grid; grid-template-columns: 40px minmax(0, 1fr); scroll-margin-top: 28px; border-bottom: 1px solid var(--line); }
+.row:hover { background: var(--hover); }
+.row.checked, .row.selected { background: var(--selected); }
+.row.selected::after { content: ""; position: absolute; inset: 0 auto 0 0; width: 3px; background: var(--accent); }
+.row-main { grid-column: 2; grid-row: 1; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 1px var(--s3); padding: 9px 12px 9px 0; color: var(--text-2); text-decoration: none; }
+/* The whole row opens the message, not only its text. */
+.row-main::before { content: ""; position: absolute; inset: 0; }
+.row-main:focus-visible { outline: none; }
+.row-main:focus-visible::before { outline: 2px solid var(--focus); outline-offset: -2px; }
+.row .tick, .row .star, .row-extra > * { z-index: 1; }
+.row .tick { grid-column: 1; grid-row: 1; height: 38px; }
+.row .tick input { opacity: 0; }
+.row:hover .tick input, .row .tick input:focus-visible, .row .tick input:checked, .message-list.ticking .tick input { opacity: 1; }
+.row.unread::before { content: ""; position: absolute; left: 16px; top: 15px; width: 8px; height: 8px; border-radius: 50%; background: var(--accent); }
+.row.unread:hover::before, .row.unread:has(.tick input:is(:focus-visible, :checked))::before, .ticking .row.unread::before { opacity: 0; }
+.from, .subject, .snippet { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.from { color: var(--text); }
+.date { display: inline-flex; align-items: center; gap: 5px; color: var(--text-3); font-size: var(--type-small); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.subject { grid-column: 1 / -1; font-size: var(--type-label); }
+.snippet { grid-column: 1 / -1; padding-right: 24px; color: var(--text-3); font-size: var(--type-label); }
+.row.unread .from, .row.unread .subject { color: var(--text); font-weight: var(--bold); }
+.row.unread .date { color: var(--accent-ink); font-weight: var(--bold); }
+.row .star { grid-column: 2; grid-row: 1; place-self: end; width: 28px; height: 28px; margin: 0 6px 5px 0; opacity: 0; }
+.row:hover .star, .row .star:focus-visible, .row .star.starred { opacity: 1; }
+.row-extra { grid-column: 2; display: flex; flex-wrap: wrap; gap: 4px; margin-top: -3px; padding: 0 12px 9px 0; }
+/* Two lines: subject and preview share the second. */
+[data-density="compact"] .row-main { grid-template-columns: minmax(0, auto) minmax(0, 1fr) auto; column-gap: var(--s2); padding-block: 6px; }
+[data-density="compact"] .from { grid-column: 1 / 3; }
+[data-density="compact"] .subject { grid-column: 1; }
+[data-density="compact"] .snippet { grid-column: 2 / -1; }
+[data-density="compact"] .row .tick { height: 32px; }
+[data-density="compact"] .row.unread::before { top: 12px; }
+[data-density="compact"] .row .star { margin-bottom: 2px; }
+.empty-list { display: grid; justify-items: center; gap: var(--s3); padding: 48px var(--s4); color: var(--text-3); text-align: center; }
+.load-more { display: flex; margin: var(--s3) auto var(--s4); }
+/* Rows to come, as high as the real ones. */
+.waiting { animation: appear .2s .15s both; }
+.waiting li { display: grid; align-content: start; gap: 9px; height: 77px; padding: 13px 12px 0 40px; border-bottom: 1px solid var(--line); }
+.waiting i { height: 9px; border-radius: var(--radius-small); background: var(--hover); }
+.waiting i:nth-child(1) { width: 38%; }
+.waiting i:nth-child(2) { width: 72%; }
+.waiting i:nth-child(3) { width: 90%; }
+[data-density="compact"] .waiting li { height: 53px; }
+[data-density="compact"] .waiting i:nth-child(3) { display: none; }
+
+.label-chips { display: flex; flex-wrap: wrap; gap: 4px; }
+.label-chip { display: inline-flex; align-items: center; gap: 4px; min-height: 20px; padding: 0 8px; border-radius: var(--radius-small); background: var(--accent-tint); color: var(--accent-ink); font-size: var(--type-small); white-space: nowrap; }
+.label-chip button { display: grid; place-items: center; margin-right: -6px; padding: 4px; border: 0; border-radius: var(--radius-small); background: none; color: inherit; }
+.label-chip button:hover { background: color-mix(in srgb, currentColor 16%, transparent); }
+.suggestion-chip { display: inline-flex; border: 1px solid var(--info-line); border-radius: var(--radius-small); background: var(--info-bg); color: var(--info-ink); font-size: var(--type-small); }
+.suggestion-chip button { display: inline-flex; align-items: center; gap: 4px; min-height: 20px; padding: 0 6px; border: 0; background: none; color: inherit; }
+.suggestion-chip button:hover { text-decoration: underline; }
+.suggestion-chip button + button { border-left: 1px solid var(--info-line); }
+
+/* ---- Reader -------------------------------------------------------------- */
+/* min-width: 0 so a wide toolbar or message cannot widen the grid column. */
+.reader { display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--surface); }
+.reader-actions { display: flex; align-items: center; gap: 2px; min-height: 53px; padding: 0 12px; border-bottom: 1px solid var(--line); }
+.divider { flex: none; width: 1px; height: 20px; margin: 0 6px; background: var(--line); }
+.reader-scroll { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow-y: auto; outline-offset: -3px; }
+.letter { flex: 1 0 auto; display: flex; flex-direction: column; gap: var(--s4); width: 100%; max-width: 868px; margin: 0 auto; padding: 22px var(--s5) var(--s6); }
+.subject-line { font-size: var(--type-title); letter-spacing: -.01em; overflow-wrap: anywhere; }
+.subject-line:focus-visible { outline: none; }
+.reader-error { display: grid; justify-items: start; gap: var(--s3); }
+.message-head { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; column-gap: var(--s3); align-items: start; }
+.avatar { display: grid; place-items: center; flex: none; width: 36px; height: 36px; border-radius: 50%; background: var(--accent-tint); color: var(--accent-ink); font-size: var(--type-label); font-weight: var(--bold); }
+.avatar.large { width: 56px; height: 56px; font-size: var(--type-title); }
+.head-text { min-width: 0; overflow-wrap: anywhere; }
+.head-text strong { font-weight: var(--bold); }
+.head-text > div > span { margin-left: 6px; color: var(--text-3); font-size: var(--type-label); }
+.head-more { display: inline-flex; align-items: center; gap: 2px; max-width: 100%; padding: 0; border: 0; border-radius: var(--radius-small); background: none; color: var(--text-3); font-size: var(--type-label); text-align: left; }
+.head-more:hover { color: var(--text); }
+.head-more svg { flex: none; transition: transform var(--quick); }
+.head-more[aria-expanded="true"] svg { transform: rotate(180deg); }
+.head-details { grid-column: 2 / -1; display: grid; gap: 4px; margin-top: var(--s2); padding: 10px 12px; border-radius: var(--radius); background: var(--sunken); font-size: var(--type-label); }
+.head-details > div { display: grid; grid-template-columns: 64px minmax(0, 1fr); gap: var(--s2); }
+.head-details dt { color: var(--text-3); }
+.head-details dd { overflow-wrap: anywhere; }
+.head-details .link { justify-self: start; margin-top: 4px; }
+.text-message { max-width: 72ch; margin: 0; font-family: inherit; font-size: var(--type-read); line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }
+
+/* Senders write HTML for a white page. On a dark one it keeps a sheet of its own. */
+.sheet { display: flex; background: #fff; }
+.sheet iframe { display: block; width: 100%; border: 0; }
+.sheet.fitted { flex: none; }
+.sheet.fitted iframe { frame-sizing: content-height; }
+/* A browser that cannot fit a frame to its content: it fills the pane and scrolls. */
+.sheet.filling { flex: 1 0 420px; }
+.sheet.filling iframe { height: auto; }
+[data-theme="dark"] .sheet { padding: var(--s4); border-radius: var(--radius); }
+
+.reader section > h2, .related summary { display: flex; align-items: center; gap: 6px; color: var(--text-2); font-size: var(--type-label); font-weight: var(--bold); }
+.attachments, .related { display: grid; gap: var(--s2); padding-top: var(--s4); border-top: 1px solid var(--line); }
+.attachments h2 small { color: var(--text-3); font-weight: 400; }
+.attachments ul { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: var(--s2); list-style: none; }
+.attachment { display: grid; grid-template-columns: 36px minmax(0, 1fr) auto; align-items: center; gap: 10px; min-height: 52px; padding: 7px 10px 7px 8px; border: 1px solid var(--line); border-radius: var(--radius); color: var(--text-3); text-decoration: none; }
+.attachment:hover { background: var(--hover); }
+.attachment img { width: 36px; height: 36px; border-radius: var(--radius-small); background: var(--sunken); object-fit: cover; }
+.attachment > span:first-child { display: grid; place-items: center; }
+.attachment > span { display: grid; min-width: 0; font-size: var(--type-small); }
+.attachment strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); font-size: var(--type-label); font-weight: 500; }
+.related summary { cursor: pointer; }
+.related ul { list-style: none; }
+.related a { display: grid; padding: 6px 8px; margin: 0 -8px; border-radius: var(--radius); color: var(--text); text-decoration: none; }
+.related a:hover { background: var(--hover); }
+.related a > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* What the assistant found, set off from the message. */
+.insights { display: grid; gap: var(--s2); padding: 10px 12px; border-radius: var(--radius); background: var(--accent-tint); }
+.insights header { display: flex; align-items: center; justify-content: space-between; min-height: 24px; color: var(--accent-ink); font-size: var(--type-label); font-weight: var(--bold); }
+.insights header span { display: inline-flex; align-items: center; gap: 6px; }
+.insights ul { display: grid; gap: var(--s2); list-style: none; }
+.insights li { display: flex; align-items: center; gap: 10px; }
+.insights li > svg { flex: none; }
+.insights li > span:nth-child(2) { flex: 1; min-width: 0; display: grid; overflow-wrap: anywhere; }
+.guesses { display: flex; flex-wrap: wrap; gap: 6px; }
+.guess { display: inline-flex; align-items: center; gap: 5px; min-height: var(--control-small); padding: 0 10px; border: 1px solid var(--line-strong); border-radius: var(--radius); background: var(--surface); color: var(--text-2); font-size: var(--type-label); }
+.guess[aria-pressed="true"] { border-color: var(--accent); background: var(--accent); color: var(--on-accent); }
+
+/* Calendar invitations */
+.invite-card { display: flex; gap: var(--s3); padding: 14px 16px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--sunken); }
+.invite-card.cancelled .invite-title { text-decoration: line-through; }
+.invite-icon { padding-top: 2px; color: var(--accent-ink); }
+.invite-card.cancelled .invite-icon { color: var(--danger-ink); }
+.invite-body { flex: 1; min-width: 0; display: grid; gap: 4px; }
+.invite-title { font-size: var(--type-heading); font-weight: var(--bold); overflow-wrap: anywhere; }
+.invite-line { display: flex; align-items: center; gap: 6px; color: var(--text-2); overflow-wrap: anywhere; }
+.invite-line svg { flex: none; color: var(--text-3); }
+.invite-note { margin-top: 4px; }
+.invite-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2); margin-top: var(--s2); }
+.invite-guests > button { display: inline; color: var(--text-2); font-weight: 400; line-height: 1.5; text-decoration: none; }
+.invite-guests > button svg { margin-right: 6px; color: var(--text-3); vertical-align: -2px; }
+.invite-guests > button .invite-count { text-decoration: underline; }
+.invite-guests ul { display: grid; gap: 4px; max-height: 220px; margin-top: 6px; overflow: auto; list-style: none; }
+.invite-guests li { display: flex; justify-content: space-between; gap: var(--s3); font-size: var(--type-label); }
+.invite-status { color: var(--text-3); white-space: nowrap; }
+.invite-status.accepted { color: var(--ok-ink); }
+.invite-status.declined { color: var(--danger-ink); }
+.invite-was { text-decoration: line-through; }
+.invite-comment { margin: 4px 0 0; padding: 4px 0 4px 10px; border-left: 2px solid var(--line-strong); color: var(--text-2); white-space: pre-wrap; overflow-wrap: anywhere; }
+.invite-propose { display: grid; gap: var(--s2); margin-top: var(--s2); padding-top: 10px; border-top: 1px solid var(--line); }
+.invite-propose-times { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: var(--s2); }
+
+/* Encrypted and signed mail */
+.crypto-panel { display: grid; gap: var(--s2); }
+.crypto-panel .text-message { margin-top: var(--s2); }
+.crypto-locked { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s3); padding: 14px 16px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--sunken); }
+.crypto-locked > div { flex: 1 1 16em; }
+.crypto-attachments { display: grid; gap: 4px; list-style: none; }
+.crypto-attachments a { display: inline-flex; align-items: center; gap: 6px; }
+
+@container (max-width: 440px) { .bulk .when-wide { display: none !important; } }
+@container (max-width: 380px) { .meaning > span { display: none; } }
+
+/* The main action where there is no room for the folders it is above. */
+@media (min-width: 1181px) { .compose-float { display: none; } }
+.shell:has(.compose:not([hidden])) .compose-float { display: none; }
+/* ---- Smaller screens ----------------------------------------------------- */
+@media (min-width: 1181px) { .only-drawer { display: none !important; } }
+@media (max-width: 1180px) {
+  .mail { grid-template-columns: minmax(320px, 380px) minmax(0, 1fr); }
+  .mail > .folders { display: none; }
+  .list-search { padding-left: 4px; }
+  .mailbox { position: relative; }
+  .compose-float { position: absolute; right: 16px; bottom: 16px; z-index: 4; display: inline-flex; align-items: center; gap: var(--s2); min-height: 48px; padding: 0 18px; border: 0; border-radius: var(--radius-round); background: var(--accent); color: var(--on-accent); box-shadow: var(--shadow-menu); font-weight: var(--bold); }
+  /* The last row can be scrolled clear of the button. */
+  .message-list { padding-bottom: 80px; }
+}
+@media (max-width: 860px) {
+  .mail { grid-template-columns: minmax(0, 1fr); }
+  .mailbox { border-right: 0; }
+  .mail.reading .mailbox, .mail:not(.reading) .reader { display: none; }
+  .letter { padding: 16px 16px 28px; }
+  .invite-actions { gap: 6px; }
+  .invite-actions > .muted { flex-basis: 100%; }
+  .invite-actions > .secondary { padding-inline: 6px; }
+  .message-head time { grid-column: 2; grid-row: 2; }
+  .head-details { grid-column: 1 / -1; }
+}
+@media (forced-colors: active) {
+  .row.selected, .row.checked, .folder.current { outline: 2px solid Highlight; outline-offset: -2px; }
+  .row.unread::before { background: CanvasText; forced-color-adjust: none; }
+}

@@ -1,0 +1,208 @@
+// Everything once signed in: the apps and which is in front, the message
+// being written, and what the views share. Mail itself is in mail/.
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { folderPath, isShownElsewhere } from './api';
+import { ComposeHandle, ComposeSeed, ComposeWindow, draftSeed, forwardSeed, replySeed } from './compose';
+import { useOffline } from './connection';
+import type { ContactSeed } from './contacts';
+import { useCrypto } from './crypto/hook';
+import { Answer } from './mail/reader';
+import { useMail } from './mail/state';
+import { MailView } from './mail/view';
+import { nav, useRoute } from './navigation';
+import { Toast, useNotices } from './notices';
+import { useMedia } from './prefs';
+import { Rail } from './rail';
+import { AwaySettings, FilterSettings, Vacation, vacationNote } from './rules';
+import type { Section } from './routes';
+import { SecuritySettings } from './security';
+import { Api, ComposePrefs, Identity, MessageDetail, Organize, SendResult, formatFullDate } from './types';
+import { SettingsPage } from './settings/page';
+import { SharingSettings } from './sharing';
+import { Part, lazyPart } from './ui';
+
+const CalendarView = lazyPart(() => import('./calendar').then((m) => m.CalendarView));
+const ContactsView = lazyPart(() => import('./contacts').then((m) => m.ContactsView));
+const FilesView = lazyPart(() => import('./files').then((m) => m.FilesView));
+const NotesView = lazyPart(() => import('./notes').then((m) => m.NotesView));
+const TasksView = lazyPart(() => import('./tasks').then((m) => m.TasksView));
+const EncryptionSettings = lazyPart(() => import('./crypto/settings').then((m) => m.EncryptionSettings));
+const OrganizeSettings = lazyPart(() => import('./organize').then((m) => m.OrganizeSettings));
+const WritingSettings = lazyPart(() => import('./settings/writing').then((m) => m.WritingSettings));
+const SignatureSettings = lazyPart(() => import('./settings/writing').then((m) => m.SignatureSettings));
+const ScheduledSettings = lazyPart(() => import('./settings/writing').then((m) => m.ScheduledSettings));
+
+const viewTitles = { mail: 'Mail', calendar: 'Calendar', contacts: 'Contacts', tasks: 'Tasks', notes: 'Notes', files: 'Files', settings: 'Settings' };
+
+/** What webmail knows of the user's settings; loaded again when the server is back after having been away. */
+function useSettings(api: Api, offline: boolean, canSend: boolean) {
+  // Known: forms that start from these wait for them.
+  const [prefs, setPrefs] = useState<ComposePrefs | null>(null);
+  const [identities, setIdentities] = useState<Identity[] | null>(null);
+  const [vacation, setVacation] = useState<Vacation | null>(null);
+  const [organize, setOrganize] = useState<Organize | null>(null);
+  const loadCompose = useCallback(() => {
+    if (!canSend) return;
+    api<ComposePrefs>('/api/compose/settings').then(setPrefs).catch(() => undefined);
+    api<Identity[]>('/api/identities').then(setIdentities).catch(() => undefined);
+  }, [api, canSend]);
+  const loadOrganize = useCallback(() => api<Organize>('/api/organize').then(setOrganize).catch((err) => { if (!isShownElsewhere(err)) setOrganize(null); }), [api]);
+  useEffect(() => {
+    if (offline) return;
+    loadCompose();
+    loadOrganize();
+    api<Vacation>('/api/vacation').then(setVacation).catch(() => undefined);
+  }, [api, offline, loadCompose, loadOrganize]);
+  return { prefs, identities, vacation, setVacation, organize, loadCompose, loadOrganize };
+}
+
+export function Shell({ api, address, canSend, files, onLogout }: { api: Api; address: string; canSend: boolean; files: boolean; onLogout: () => void }) {
+  const route = useRoute();
+  const offline = useOffline();
+  const notices = useNotices();
+  const { flash, fail, dismiss } = notices;
+  const mail = useMail({ api, offline, notices });
+  const [crypto, cryptoPrompt] = useCrypto(api, address);
+  const { prefs, identities, vacation, setVacation, organize, loadCompose, loadOrganize } = useSettings(api, offline, canSend);
+  const phone = useMedia('(max-width: 860px)');
+  const [contactSeed, setContactSeed] = useState<ContactSeed | null>(null);
+  const inbox = mail.folders.find((f) => f.name === 'INBOX');
+  const main = useRef<HTMLElement>(null);
+  const toSettings = (section: Section) => nav().go({ view: 'settings', section });
+
+  // No subjects or searches: titles end up in screen shares and window lists.
+  const title = route.view === 'mail' ? (mail.current ? mail.nameOf(mail.current) : 'Mail') : viewTitles[route.view];
+  const unread = route.view === 'mail' ? mail.current?.unread ?? 0 : 0;
+  useEffect(() => { document.title = `${title}${unread ? ` (${unread})` : ''} - rMail`; }, [title, unread]);
+
+  // -- Writing ---------------------------------------------------------------
+
+  const [compose, setCompose] = useState<{ seed: ComposeSeed; id: number } | null>(null);
+  const [minimized, setMinimized] = useState(false);
+  const writing = useRef<ComposeHandle>(null);
+  const composeCount = useRef(0);
+
+  /**
+   * Open the compose window once its seed (which may fetch the original's
+   * HTML) is ready. A message already being written goes to Drafts first.
+   */
+  async function startCompose(seed: ComposeSeed | Promise<ComposeSeed>) {
+    try {
+      const ready = await seed;
+      const before = writing.current;
+      if (before) {
+        // Shown again either way: what keeps it from being put away is said in it.
+        const put = await before.putAway();
+        if (put === 'stuck') { setMinimized(false); return; }
+        if (put === 'saved') { flash('The message you were writing is in Drafts'); mail.mailWritten(); }
+      }
+      setMinimized(false);
+      setCompose({ seed: ready, id: (composeCount.current += 1) });
+    } catch (err) {
+      fail(err);
+    }
+  }
+
+  async function openDraft(draftFolder: string, uid: number) {
+    try {
+      const detail = await api<MessageDetail>(`${folderPath(draftFolder)}/messages/${uid}`);
+      await startCompose(draftSeed(api, detail, draftFolder));
+    } catch (err) {
+      fail(err, 'The draft could not be opened');
+    }
+    mail.mailWritten();
+  }
+
+  /** After sending: offer to undo a message that waits (undo send, or send later). */
+  function sent(result?: SendResult) {
+    mail.draftGone(compose?.seed.draft_uid);
+    mail.mailWritten();
+    const scheduled = result?.scheduled;
+    if (!scheduled) return;
+    const undo = async () => {
+      dismiss();
+      try {
+        const draft = await api<{ folder: string; uid: number }>(`/api/scheduled/${scheduled.id}/cancel`, { method: 'POST' });
+        await openDraft(draft.folder, draft.uid);
+      } catch (err) {
+        fail(err, 'Sending could not be undone', undo);
+      }
+    };
+    const wait = scheduled.send_at - Date.now() / 1000;
+    if (wait <= 120) flash('Sending…', { label: 'Undo', run: undo }, Math.max(3, Math.ceil(wait)));
+    else flash(`Scheduled for ${formatFullDate(scheduled.send_at)}`, { label: 'Undo', run: undo }, 8);
+  }
+
+  function answer(kind: Answer) {
+    const { selected, remoteLoaded } = mail;
+    if (!selected) return;
+    startCompose(kind === 'forward' ? forwardSeed(api, selected, selected.folder, remoteLoaded) : replySeed(api, selected, selected.folder, address, kind === 'all', remoteLoaded));
+  }
+
+  async function signOut() {
+    if ((await writing.current?.putAway()) === 'stuck') { setMinimized(false); return; }
+    if (await nav().mayLeave()) onLogout();
+  }
+
+  const waiting = <p className="muted pane-status">Loading…</p>;
+  const page = () => {
+    switch (route.view) {
+      case 'calendar': return <CalendarView api={api} mode={route.mode} date={route.date} flash={flash} />;
+      case 'tasks': return <TasksView api={api} flash={flash} />;
+      case 'notes': return <NotesView api={api} id={route.note} flash={flash} />;
+      case 'files': return files ? <FilesView address={address} path={route.path} /> : <p className="muted pane-status">Files are not available for this account.</p>;
+      case 'contacts': return (
+        <ContactsView api={api} seed={contactSeed} onSeedUsed={() => setContactSeed(null)} selected={route.contact}
+          onWrite={canSend ? (to, name) => startCompose({ to: name ? `${name} <${to}>` : to }) : undefined} />
+      );
+      case 'settings': return (
+        <SettingsPage section={route.section} canSend={canSend} files={files} sections={{
+          writing: prefs ? <WritingSettings api={api} prefs={prefs} onSaved={loadCompose} /> : waiting,
+          signatures: prefs && identities ? <SignatureSettings api={api} prefs={prefs} identities={identities} onSaved={loadCompose} /> : waiting,
+          scheduled: <ScheduledSettings api={api} onOpenDraft={openDraft} />,
+          organize: <OrganizeSettings api={api} onSaved={() => { mail.refresh(); loadOrganize(); }} />,
+          filters: <FilterSettings api={api} folders={mail.folders} labels={organize?.labels ?? []} />,
+          away: vacation ? <AwaySettings api={api} initial={vacation} onSaved={setVacation} /> : waiting,
+          sharing: <SharingSettings api={api} />,
+          security: <SecuritySettings api={api} address={address} />,
+          encryption: <EncryptionSettings crypto={crypto} />,
+        }} />
+      );
+      default: return null;
+    }
+  };
+
+  return (
+    <div className={`shell ${route.view === 'mail' && mail.open ? 'reading' : ''}`}>
+      <button className="skip primary" onClick={() => main.current?.focus()}>Skip to content</button>
+      <Rail view={route.view} mail={mail.place} unread={inbox?.unread ?? 0} files={files} address={address} onSignOut={signOut} />
+      <main ref={main} tabIndex={-1}>
+        <MailView api={api} mail={mail} address={address} canSend={canSend} offline={offline} hidden={route.view !== 'mail'} composing={compose !== null && !minimized}
+          crypto={crypto} organize={organize} awayNote={vacationNote(vacation)} onAway={() => toSettings('away')} onAssistSettings={() => toSettings('organize')}
+          onCompose={() => startCompose({})} onAnswer={answer}
+          onEditDraft={() => { if (mail.selected) startCompose(draftSeed(api, mail.selected, mail.selected.folder)); }}
+          onSaveContact={(seed) => { setContactSeed(seed); nav().go({ view: 'contacts' }); }} />
+        {route.view !== 'mail' && <Part key={route.view} title={viewTitles[route.view]}>{page()}</Part>}
+      </main>
+      {compose && (
+        <ComposeWindow
+          key={compose.id}
+          handle={writing}
+          api={api}
+          from={address}
+          seed={compose.seed}
+          prefs={prefs ?? { format: 'html', language: '', undo_seconds: 10, ai_suggestions: false }}
+          identities={identities ?? []}
+          minimized={minimized}
+          full={phone}
+          onMinimize={setMinimized}
+          onClose={(note) => { setCompose(null); if (note) { flash(note); mail.mailWritten(); } }}
+          onSent={sent}
+          crypto={crypto}
+        />
+      )}
+      {cryptoPrompt}
+      <Toast {...notices} />
+    </div>
+  );
+}

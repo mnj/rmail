@@ -1,7 +1,8 @@
 // Tasks: the to-dos of the user's calendars (and those shared with them),
 // the same ones Apple Reminders, Thunderbird and phones show.
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { AlertTriangle, Flag, Menu, Plus, Repeat, Trash2 } from 'lucide-react';
+import { Flag, Plus, Repeat, Trash2 } from 'lucide-react';
+import { confirmed } from './ask';
 import { Api } from './types';
 import { useOffline } from './connection';
 import { Modal } from './ui';
@@ -52,7 +53,7 @@ function groupOf(task: Task): Group {
   return date < tomorrow ? 'today' : 'upcoming';
 }
 
-export function TasksView({ api, onShowFolders, flash }: { api: Api; onShowFolders: () => void; flash: (text: string) => void }) {
+export function TasksView({ api, flash }: { api: Api; flash: (text: string) => void }) {
   const [lists, setLists] = useState<TaskList[]>([]);
   const [tasks, setTasks] = useState<Task[] | null>(null);
   const [error, setError] = useState('');
@@ -107,7 +108,7 @@ export function TasksView({ api, onShowFolders, flash }: { api: Api; onShowFolde
   }
 
   async function remove(task: Task) {
-    if (!window.confirm(`Delete "${task.summary}"?`)) return;
+    if (!(await confirmed({ title: `Delete “${task.summary}”?`, confirm: 'Delete task', danger: true }))) return;
     try {
       await api(`/api/tasks/${encodeURIComponent(task.list)}/${encodeURIComponent(task.name)}?etag=${encodeURIComponent(task.etag)}`, { method: 'DELETE' });
       setEditing(null);
@@ -122,10 +123,9 @@ export function TasksView({ api, onShowFolders, flash }: { api: Api; onShowFolde
   const open = visible.filter((t) => !t.completed).length;
 
   return (
-    <section className="calendar-pane tasks-pane" aria-label="Tasks">
-      <header className="calendar-bar">
-        <button className="icon mobile-only" aria-label="Folders" title="Folders" onClick={onShowFolders}><Menu size={18} /></button>
-        <h2>Tasks</h2>
+    <section className="page" aria-label="Tasks">
+      <header className="page-bar">
+        <h1>Tasks</h1>
         {tasks && <span className="muted small">{open} open</span>}
         <span className="spacer" />
         {lists.length > 1 && (
@@ -134,27 +134,27 @@ export function TasksView({ api, onShowFolders, flash }: { api: Api; onShowFolde
             {lists.map((l) => <option key={l.id} value={l.id}>{l.displayname}{l.owner ? ` (${l.owner})` : ''}</option>)}
           </select>
         )}
-        <label className="check-row small"><input type="checkbox" checked={showDone} onChange={(e) => setShowDone(e.target.checked)} /><span>Show done</span></label>
+        <label className="inline-check"><input type="checkbox" checked={showDone} onChange={(e) => setShowDone(e.target.checked)} />Show done</label>
       </header>
-      {error && <p className="error calendar-error" role="alert"><AlertTriangle size={14} /> {error}</p>}
-      <div className="tasks-body">
+      {error && <p className="error page-error" role="alert">{error}</p>}
+      <div className="page-body"><div className="tasks-body">
         {target && (
-          <form className="task-add" onSubmit={add}>
+          <form className="search-field" onSubmit={add}>
             <Plus size={16} aria-hidden="true" />
             <input aria-label="New task" placeholder={`Add a task${lists.length > 1 ? ` to ${listOf(target)?.displayname}` : ''}`} value={title} maxLength={500} onChange={(e) => setTitle(e.target.value)} />
           </form>
         )}
-        {tasks === null && !error && <p className="muted tasks-empty">Loading…</p>}
-        {tasks && visible.length === 0 && <p className="muted tasks-empty">No tasks yet. Tasks from Reminders, Thunderbird and your phone show here too.</p>}
+        {tasks === null && !error && <p className="muted">Loading…</p>}
+        {tasks && visible.length === 0 && <p className="muted">No tasks yet. Tasks from Reminders, Thunderbird and your phone show here too.</p>}
         {groups.filter((g) => grouped[g].length > 0).map((g) => (
           <section key={g} className={`task-group ${g}`}>
-            <h3>{groupTitles[g]} <span className="muted">{grouped[g].length}</span></h3>
+            <h2>{groupTitles[g]}<span className="muted">{grouped[g].length}</span></h2>
             <ul>
               {grouped[g].map((task) => {
                 const list = listOf(task.list);
                 return (
                   <li key={`${task.list}/${task.name}`} className={`task-row ${task.completed ? 'done' : ''}`}>
-                    <input type="checkbox" aria-label={task.completed ? `Mark "${task.summary}" not done` : `Mark "${task.summary}" done`} checked={task.completed} disabled={!task.editable} onChange={() => toggle(task)} />
+                    <label className="tick"><input type="checkbox" aria-label={task.completed ? `Mark "${task.summary}" not done` : `Mark "${task.summary}" done`} checked={task.completed} disabled={!task.editable} onChange={() => toggle(task)} /></label>
                     <button type="button" className="task-main" onClick={() => setEditing(task)}>
                       <span className="task-title">{task.summary || '(no title)'}</span>
                       <span className="task-meta">
@@ -171,7 +171,7 @@ export function TasksView({ api, onShowFolders, flash }: { api: Api; onShowFolde
             </ul>
           </section>
         ))}
-      </div>
+      </div></div>
       {editing && <TaskEditor task={editing} list={listOf(editing.list)} onClose={() => setEditing(null)} onDelete={() => remove(editing)} onSave={async (fields) => { await save(editing.list, editing.name, fields, editing.etag); setEditing(null); }} />}
     </section>
   );
@@ -218,9 +218,9 @@ function TaskEditor({ task, list, onClose, onSave, onDelete }: { task: Task; lis
       <button type="button" className="secondary" onClick={onClose}>Cancel</button>
       {!readOnly && <button className="primary" disabled={busy || !summary.trim()}>{busy ? 'Saving…' : 'Save'}</button>}
     </>}>
-      <fieldset className="rules-fieldset" disabled={readOnly}>
+      <fieldset className="rules" disabled={readOnly}>
         <label className="field"><span>Title</span><input autoFocus value={summary} maxLength={500} onChange={(e) => setSummary(e.target.value)} required /></label>
-        <div className="settings-grid two">
+        <div className="field-grid">
           <label className="field"><span>Due date</span><input type="date" value={date} onChange={(e) => setDate(e.target.value)} /></label>
           <label className="field"><span>Time (optional)</span><input type="time" value={time} disabled={!date} onChange={(e) => setTime(e.target.value)} /></label>
         </div>
@@ -233,8 +233,8 @@ function TaskEditor({ task, list, onClose, onSave, onDelete }: { task: Task; lis
         <label className="field"><span>Notes</span><textarea rows={5} value={notes} maxLength={20000} onChange={(e) => setNotes(e.target.value)} /></label>
         <label className="check-row"><input type="checkbox" checked={completed} onChange={(e) => setCompleted(e.target.checked)} /><span>Done</span></label>
       </fieldset>
-      {task.recurring && <p className="dialog-hint">This task repeats; its repeat rule is kept as it is.</p>}
-      {list && <p className="dialog-hint">In {list.displayname}{list.owner ? `, shared by ${list.owner}` : ''}{readOnly ? ' (read-only)' : ''}.</p>}
+      {task.recurring && <p className="hint">This task repeats; its repeat rule is kept as it is.</p>}
+      {list && <p className="hint">In {list.displayname}{list.owner ? `, shared by ${list.owner}` : ''}{readOnly ? ' (read-only)' : ''}.</p>}
       {error && <p className="error" role="alert">{error}</p>}
     </Modal>
   );

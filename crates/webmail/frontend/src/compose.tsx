@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from 'react';
-import { CalendarClock, ChevronDown, Link2, Lock, Paperclip, Send, Sparkles, Trash2, Type, X } from 'lucide-react';
+import React, { useEffect, useImperativeHandle, useRef, useState } from 'react';
+import { CalendarClock, ChevronDown, Link2, Lock, Minus, Paperclip, PenSquare, Send, Sparkles, Trash2, Type, X } from 'lucide-react';
 import { FileListing, Linked, uploadAsLink } from './filelinks';
 import { Crypto } from './crypto/hook';
 import { Security, Technology, protect, technologies } from './crypto/compose';
@@ -8,6 +8,7 @@ import { EditorHandle, EditorPlugin, RichEditor, escapeHtml, textToHtml } from '
 import {
   Api, Attachment, ComposePrefs, Contact, Identity, MessageDetail, SendResult, addressList, addressParts, formatAddress, formatFullDate, formatSize, otherRecipients, splitAddress,
 } from './types';
+import { useBack } from './ui';
 
 /** Until the server's own limit is known. */
 const DEFAULT_MAX_BYTES = 10 * 1024 * 1024;
@@ -219,9 +220,20 @@ function laterChoices(): [string, Date][] {
   return [[`Tomorrow, ${fmt(tomorrow)}`, tomorrow], [`Monday, ${fmt(monday)}`, monday]];
 }
 
-export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onSent, crypto }: {
+/** For whoever wants to put another message in its place. */
+export type ComposeHandle = {
+  /** Save what is unsaved, if anything. `stuck`: not possible now, and why is in the window. */
+  putAway: () => Promise<'saved' | 'nothing' | 'stuck'>;
+};
+
+export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onSent, crypto, minimized, full, onMinimize, handle }: {
   api: Api; from: string; seed: ComposeSeed; prefs: ComposePrefs; identities: Identity[];
   onClose: (note?: string) => void; onSent: (result?: SendResult) => void;
+  /** Put aside: only a bar shows, and everything is kept. */
+  minimized: boolean; onMinimize: (minimized: boolean) => void;
+  /** It covers the screen (a phone), so Back puts it aside. */
+  full: boolean;
+  handle: React.Ref<ComposeHandle>;
   /** The user's keys, for signing and encrypting. */
   crypto?: Crypto;
 }) {
@@ -446,18 +458,26 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
     }
   }
 
-  async function saveDraft(closeAfter: boolean, quiet = false) {
-    if (busyRef.current || linking) return;
+  /** A save under way, for one who has to wait for it. */
+  const saving = useRef<Promise<boolean>>(Promise.resolve(true));
+
+  function saveDraft(closeAfter: boolean, quiet = false): Promise<boolean> {
+    if (busyRef.current || linking) return Promise.resolve(false);
     busyRef.current = 'draft';
     setBusy('draft');
     if (!quiet) setError('');
+    saving.current = storeDraft(closeAfter, quiet);
+    return saving.current;
+  }
+
+  async function storeDraft(closeAfter: boolean, quiet: boolean): Promise<boolean> {
     try {
       const saved = await api<{ folder: string; uid: number }>('/api/drafts', { method: 'POST', body: JSON.stringify(payload()) });
       dirty.current = false;
       onSent();
       if (closeAfter) {
         onClose('Draft saved');
-        return;
+        return true;
       }
       // Keep editing the saved copy; its attachments now live there.
       const draft = await api<MessageDetail>(`/api/folders/${encodeURIComponent(saved.folder)}/messages/${saved.uid}`);
@@ -467,8 +487,10 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
       setDraftFolder(saved.folder);
       setUploads([]);
       setSavedAt(new Date());
+      return true;
     } catch (err) {
       if (!quiet) setError((err as Error).message);
+      return false;
     } finally {
       setBusy(null);
     }
@@ -484,6 +506,32 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
     return () => window.clearInterval(id);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Leaving the page (a reload, another address) while something is unsaved.
+  useEffect(() => {
+    const unload = (event: BeforeUnloadEvent) => { if (dirty.current && hasContent()) event.preventDefault(); };
+    window.addEventListener('beforeunload', unload);
+    return () => window.removeEventListener('beforeunload', unload);
+  });
+
+  useBack(full && !minimized ? () => onMinimize(true) : undefined);
+  useImperativeHandle(handle, () => ({
+    putAway: async () => {
+      if (busyRef.current === 'draft') await saving.current;
+      if (busyRef.current || linking) {
+        setError(linking ? 'Wait until the file has been uploaded, or remove it.' : 'Wait until the message has been sent.');
+        return 'stuck';
+      }
+      if (!dirty.current || !hasContent()) return 'nothing';
+      return (await saveDraft(false)) ? 'saved' : 'stuck';
+    },
+  }));
+  const wasMinimized = useRef(minimized);
+  useEffect(() => {
+    if (wasMinimized.current && !minimized) (format === 'html' ? editorRef.current?.focus() : bodyRef.current?.focus());
+    wasMinimized.current = minimized;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [minimized]);
 
   function close() {
     // Closing mid-upload would lose the file (or leave it shared with no message).
@@ -544,8 +592,15 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
   const title = seed.source?.kind === 'reply' ? 'Reply' : seed.source?.kind === 'forward' ? 'Forward' : draftUid !== undefined && isDraft ? 'Draft' : 'New message';
   const mod = /Mac|iP(hone|ad)/.test(navigator.platform) ? '⌘' : 'Ctrl+';
 
-  return (
+  return <>
+    {minimized && (
+      <div className="compose-bar">
+        <button onClick={() => onMinimize(false)} title="Continue writing"><PenSquare size={16} /><span>{subject.trim() || title}</span></button>
+        <button className="icon" aria-label="Close (saves a draft)" title="Close (saves a draft)" onClick={close}><X size={16} /></button>
+      </div>
+    )}
     <div
+      hidden={minimized}
       className={`compose ${dragging ? 'dragging' : ''}`}
       role="dialog"
       aria-label={title}
@@ -565,7 +620,8 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
       onDrop={(e) => { setDragging(false); if (e.dataTransfer.files.length) { e.preventDefault(); addFiles(Array.from(e.dataTransfer.files)); } }}
     >
       <header>
-        <strong>{title}</strong>
+        <h2>{subject.trim() || title}</h2>
+        <button className="icon" aria-label="Minimize" title="Minimize" onClick={() => onMinimize(true)}><Minus size={16} /></button>
         <button className="icon" aria-label="Close (saves a draft)" title="Close (saves a draft)" onClick={close}><X size={16} /></button>
       </header>
       <div className="compose-fields">
@@ -642,13 +698,13 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
         </div>
       )}
       {dragging && <div className="drop-hint" aria-hidden="true"><Paperclip size={18} />Drop files to attach (images dropped in the text are placed inline)</div>}
-      {error && <p className="error compose-error">{error}</p>}
+      {error && <p className="error compose-error" role="alert">{error}</p>}
       <footer>
         <span className="send-group menu-anchor">
           <button className="primary" disabled={busy !== null || linking !== null} onClick={() => send()} title={`Send (${mod}Enter)`}><Send size={14} />{busy === 'send' ? 'Sending…' : 'Send'}</button>
           <button className="primary send-more" disabled={busy !== null} aria-label="Send later" title="Send later" aria-expanded={laterOpen} onClick={() => setLaterOpen(!laterOpen)}><ChevronDown size={14} /></button>
           {laterOpen && (
-            <div className="menu send-later" role="menu">
+            <div className="menu send-later" role="menu" aria-label="Send later">
               {laterChoices().map(([label, date]) => <button key={label} role="menuitem" onClick={() => send(date)}><CalendarClock size={14} />{label}</button>)}
               <form className="later-custom" onSubmit={(e) => { e.preventDefault(); const at = new Date(laterValue); if (at.getTime() > Date.now()) send(at); else setError('Pick a time in the future.'); }}>
                 <input type="datetime-local" aria-label="Send at" value={laterValue} min={localInput(new Date())} onChange={(e) => setLaterValue(e.target.value)} />
@@ -695,5 +751,5 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
         <button className="icon" aria-label="Discard" title="Discard" onClick={discard}><Trash2 size={16} /></button>
       </footer>
     </div>
-  );
+  </>;
 }
