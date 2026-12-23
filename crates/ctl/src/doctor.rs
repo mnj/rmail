@@ -7,6 +7,7 @@ use std::fmt::Write;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
+use rmail_common::checkup::guide::{self, Guide, State};
 use rmail_common::checkup::{self, Check, Fix, Local, Options, Outcome, Report};
 use rmail_common::config::StoragePaths;
 use rmail_common::dnscheck::{Dns, SystemDns};
@@ -91,7 +92,11 @@ async fn answer(dns: &impl Dns, args: DoctorArgs, config_path: &str) -> Result<(
         let json = serde_json::to_string_pretty(&report)?;
         format!("{}\n", printable_json(&json))
     } else {
-        render(&report)
+        let mut text = render(&report);
+        if domain.is_none() {
+            text.push_str(&next_step(&guide::evaluate(&local, &report)));
+        }
+        text
     };
     Ok((text, report.exit_code()))
 }
@@ -211,6 +216,7 @@ fn place(fix: &Fix) -> Option<String> {
         "settings" => "Settings",
         "certificates" => "Certificates",
         "system" => "System",
+        "setup" => "Set up",
         other => other,
     };
     let setting = fix
@@ -240,6 +246,50 @@ fn conclusion(report: &Report) -> String {
         summary.ok,
         summary.not_checked
     )
+}
+
+/// Where to go on with a server that is still being set up: the same steps as
+/// in the console, one at a time. Nothing once they are done, or on a server
+/// that nobody wants to be shown them for.
+fn next_step(guide: &Guide) -> String {
+    let next = guide
+        .next
+        .filter(|_| guide.offered)
+        .and_then(|next| guide.steps.iter().find(|step| step.step == next));
+    let Some(step) = next else {
+        return String::new();
+    };
+    let settled = |state| matches!(state, State::Done | State::Skipped);
+    let done = guide.steps.iter().filter(|it| settled(it.state)).count();
+    let mut out = format!(
+        "\nNEXT STEP: {} ({done} of {} done)\n",
+        step.title,
+        guide.steps.len()
+    );
+    out.push_str(&wrap(&format!("{} {}", step.why, step.without), 2));
+    if let Some(check) = &step.holding {
+        out.push_str(&wrap(&format!("{}: {}", check.title, check.detail), 2));
+        if let Some(fix) = &check.fix {
+            out.push_str(&wrap(&format!("What to do: {}", fix.text), 2));
+            for command in &fix.commands {
+                let _ = writeln!(out, "      {command}");
+            }
+        }
+    }
+    let later = guide
+        .steps
+        .iter()
+        .filter(|it| !settled(it.state) && it.step != step.step)
+        .map(|it| it.title)
+        .collect::<Vec<_>>();
+    if !later.is_empty() {
+        out.push_str(&wrap(&format!("After that: {}.", later.join("; ")), 2));
+    }
+    out.push_str(&wrap(
+        "The console does most of this for you, under \"Set up\". To see the next step here, run this again.",
+        2,
+    ));
+    out
 }
 
 /// `text` in lines of at most [`WIDTH`], each indented. A longer word, such
@@ -382,6 +432,46 @@ mod tests {
                 "{line}"
             );
         }
+    }
+
+    /// The next step comes last, where it is seen, until the guide is put
+    /// away, and never on a server that was in use before there was one.
+    #[tokio::test]
+    async fn a_new_server_is_told_the_next_step() {
+        let (dir, config) = server();
+        let db = dir.path().join("rmail.db");
+        let run = async |line: &[&str]| answer(&zone(), args(line), &config).await.unwrap().0;
+        assert!(!run(&[]).await.contains("NEXT STEP"));
+
+        guide::put_away(&db, false).unwrap();
+        let text = run(&[]).await;
+        let (_, next) = text.split_once("\nNEXT STEP: ").unwrap();
+        assert!(
+            next.starts_with("Protect your sign-in (0 of 10 done)"),
+            "{next}"
+        );
+        assert!(
+            next.contains("\n      sudo rmail_ctl setup-code\n"),
+            "{next}"
+        );
+        assert!(next.contains("After that: Name the server; "), "{next}");
+
+        guide::skip(&db, guide::Step::TwoFactor, true).unwrap();
+        let text = run(&["--no-network"]).await;
+        assert!(
+            text.contains("\nNEXT STEP: Name the server (1 of 10 done)"),
+            "{text}"
+        );
+        // What is read by programs, or about one domain, stays what it was.
+        assert!(
+            !run(&["--domain", "example.com"])
+                .await
+                .contains("NEXT STEP")
+        );
+        serde_json::from_str::<serde_json::Value>(&run(&["--json"]).await).unwrap();
+
+        guide::put_away(&db, true).unwrap();
+        assert!(!run(&[]).await.contains("NEXT STEP"));
     }
 
     #[tokio::test]
