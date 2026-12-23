@@ -694,6 +694,18 @@ const checks = {
     await archive();
     await page.focus('.toast-action'); await page.keyboard.press('Enter'); await page.waitForSelector('.toast >> text=Moved back');
     await until(page, back, subject);
+    // A message that was open is open again: the next key is for it, not for the one that took its place.
+    await openRow(page, subject); await page.keyboard.press('e'); await page.waitForSelector('.toast >> text=Archived: 1 message');
+    await until(page, (subject) => document.querySelector('.subject-line')?.textContent !== subject, subject);
+    await page.focus('.toast-action'); await page.keyboard.press('Enter'); await page.waitForSelector('.toast >> text=Moved back');
+    const again = (subject) => document.querySelector('.message-head') && document.activeElement.matches('.subject-line') && document.activeElement.textContent === subject && document.querySelector('.row.selected .subject')?.textContent === subject;
+    await until(page, again, subject);
+    await page.keyboard.press('e'); await page.waitForSelector('.toast >> text=Archived: 1 message'); await settle(page, 500);
+    expect(await count() === `${Number(before) - 1}` || !/^\d+$/.test(before), `e after Undo leaves ${await count()} of ${before}`);
+    expect((await ask(page, 'GET', '/api/folders/Archive/messages?limit=1')).messages[0].subject === subject, 'e after Undo is for another message');
+    await page.focus('.toast-action'); await page.keyboard.press('Enter'); await page.waitForSelector('.toast >> text=Moved back');
+    await until(page, again, subject);
+    await page.keyboard.press('Escape'); await settle(page);
     // With a mouse the list stays where it is, here far from that row.
     await archive();
     await page.evaluate(() => { document.querySelector('.message-list').scrollTop = 1500; }); await settle(page);

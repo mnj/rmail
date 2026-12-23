@@ -588,6 +588,9 @@ export function useMail({ api, offline, notices: { flash, fail, dismiss } }: { a
       flash(`Already in ${name}`);
       return;
     }
+    // Open while it goes: Undo opens it again.
+    const reading = openNow.current;
+    const at = reading?.folder === name && reading.uidvalidity === uidvalidity ? done.indexOf(reading.uid) : -1;
     focusNext.current = rowAfter(listNow.current.rows, refs, refs[refs.length - 1]);
     // Those not in `done` had left the folder before.
     removed(refs);
@@ -598,13 +601,13 @@ export function useMail({ api, offline, notices: { flash, fail, dismiss } }: { a
     const missed = refs.length - done.length;
     const text = !done.length ? `${missed === 1 ? 'That message is' : 'Those messages are'} no longer in this folder`
       : `${verb}: ${missed ? `${done.length} of ${messageCount(refs.length)}; the rest were no longer here` : messageCount(done.length)}`;
-    if (movedTo && done.length) flash(text, { label: 'Undo', run: (keyboard) => { undoMove(movedTo, name, keyboard); } }, 10);
+    if (movedTo && done.length) flash(text, { label: 'Undo', run: (keyboard) => { undoMove(movedTo, name, keyboard, movedTo.uids[at]); } }, 10);
     else flash(text);
     background(loadFolders());
   }
 
-  /** Move messages back to where a bulk action took them from. */
-  async function undoMove(from: NonNullable<BulkMoved['moved_to']>, to: string, keyboard: boolean) {
+  /** Move messages back to where a bulk action took them from. `read` is the one that was open then. */
+  async function undoMove(from: NonNullable<BulkMoved['moved_to']>, to: string, keyboard: boolean, read?: number) {
     dismiss();
     // Where the focus goes when the button is gone; it is left alone if the user has moved it since.
     let place: Element | null = null;
@@ -613,7 +616,7 @@ export function useMail({ api, offline, notices: { flash, fail, dismiss } }: { a
     try {
       back = await api<BulkMoved>(`${folderPath(from.folder)}/messages/bulk`, { method: 'POST', body: JSON.stringify({ action: 'move', uids: from.uids, uidvalidity: from.uidvalidity, target: to }) });
     } catch (err) {
-      fail(err, 'Could not undo', (again) => { undoMove(from, to, again); });
+      fail(err, 'Could not undo', (again) => { undoMove(from, to, again, read); });
       return;
     }
     removed(from.uids.map((uid) => ({ folder: from.folder, uidvalidity: from.uidvalidity, uid })));
@@ -622,8 +625,14 @@ export function useMail({ api, offline, notices: { flash, fail, dismiss } }: { a
     else flash(`Moved back: ${messageCount(back.done.length)}`);
     await refresh();
     // On with the row that came back. With a mouse the list stays as it is.
-    const [uid] = back.moved_to?.uids ?? [];
-    const row = keyboard && nav().route.view === 'mail' && listNow.current.rows.find((one) => one.uid === uid && one.folder === to);
+    const uids = back.moved_to?.uids ?? [];
+    const was = read === undefined ? -1 : back.done.indexOf(read);
+    const row = keyboard && nav().route.view === 'mail' && listNow.current.rows.find((one) => one.uid === uids[Math.max(was, 0)] && one.folder === to);
+    // The next key is meant for it, not for the message that took its place. Opening takes the focus along.
+    if (row && was >= 0) {
+      openRow(row, true);
+      return;
+    }
     // It is drawn a moment after it is known, on a busy machine a longer one.
     for (let frame = 0; row && frame < 60; frame += 1) {
       await new Promise(requestAnimationFrame);
@@ -632,6 +641,8 @@ export function useMail({ api, offline, notices: { flash, fail, dismiss } }: { a
       const target = rowElement(refKey(row))?.querySelector<HTMLElement>('.row-main');
       if (!target) continue;
       target.focus();
+      // The list is behind the message where there is no room for both.
+      if (document.activeElement !== target) takeFocus();
       return;
     }
   }
