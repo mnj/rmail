@@ -127,14 +127,30 @@ password), ActiveSync Sync and IMAP SELECT (0.12 s each) did not change: the las
 the folder.
 
 The upgrade to this schema (version 6) starts when an account is first opened. The account can be used
-as soon as it has its totals. The indexes are made after that in the background, one at a time; until
-one is there, the lists it is for are read as slowly as before. The tables are read in small steps
-before each write lock is taken, and an index that would hold the lock for too long is given up and
-tried again later. For this mailbox, while another program wrote and read all the time:
+as soon as it has its totals. The indexes are made after that in the background, one at a time. Until
+one is there, the queries it is for read the folder or the account once, which takes no longer than it
+did before the upgrade. With the first 0 to 5 of the indexes, in memory:
+
+| Milliseconds | Before | 0 | 1 | 2 | 3 | 4 | 5 |
+|---|---|---|---|---|---|---|---|
+| Webmail: open the inbox | 200 | 60 | 2 | 3 | 3 | 2 | 2 |
+| Webmail: scroll to the middle | 188 | 150 | 4 | 5 | 5 | 3 | 3 |
+| Webmail: refresh, nothing changed | 488 | 67 | 7 | 9 | 7 | 6 | 6 |
+| JMAP: Mailbox/get | 613 | 400 | 308 | 217 | 131 | 83 | 93 |
+| JMAP: Email/query, first page | 1,165 | 196 | 154 | 129 | 106 | 7 | 8 |
+| JMAP: Email/query, unread | 1,018 | 201 | 149 | 135 | 93 | 7 | 8 |
+| JMAP: Email/query, subject | 1,240 | 384 | 279 | 324 | 241 | 254 | 227 |
+| JMAP: Email/get, 50 for a list | 696 | 7 | 5 | 8 | 5 | 8 | 5 |
+| JMAP: Email/set, mark one read | 2,518 | 20 | 15 | 18 | 15 | 17 | 10 |
+| JMAP: Email/changes and get after it | 4,192 | 706 | 440 | 290 | 260 | 130 | 95 |
+
+The tables are read in small steps before each write lock is taken, and an index that would hold the
+lock for too long is given up and tried again later. For this mailbox, while another program wrote and
+read all the time:
 
 | | Usable after | All indexes after | Longest wait of the other |
 |---|---|---|---|
-| In memory | 0.2 to 0.3 s | 1.7 to 1.8 s | 0.13 s |
+| In memory | 0.2 to 0.3 s | 1.7 to 1.8 s | 0.13 to 0.18 s |
 | Hard disk, file not in memory | 1.1 to 1.7 s | 4.9 to 5.4 s | 0.5 to 1.1 s |
 | The same disk, overloaded by others | 4 to 35 s | 19 to 140 s | 7 to 74 s |
 

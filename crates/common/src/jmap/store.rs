@@ -1024,9 +1024,13 @@ pub fn scan(
              CROSS JOIN jmap_emails e ON e.email_id = m.email_id"
         )
     } else {
+        // The `+` keeps SQLite from looking for the email among the messages of
+        // the folder, all of them for every email. It prefers an index on the
+        // folder to one on emails alone, which is all that an account has for a
+        // while after an upgrade (see `state_indexes`).
         format!(
             "jmap_emails e WHERE EXISTS (SELECT 1 FROM messages m
-                 WHERE m.email_id = e.email_id AND m.folder_id IN ({wanted}))"
+                 WHERE m.email_id = e.email_id AND +m.folder_id IN ({wanted}))"
         )
     };
     let mut statement = conn.prepare(&format!(

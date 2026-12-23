@@ -6,6 +6,7 @@ use crate::imap_state::{self, flags_from_text, load_folder, state_db_path};
 use crate::jmap::store::{self, Candidate, Copy, EmailRow, MailboxRow, ReceivedOrder, Scan};
 use crate::maildir::message_path;
 use crate::sqlite_pool::work;
+use crate::state_indexes::tests::{Missing, STEPS, make_steps, missing_are};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 
@@ -356,8 +357,9 @@ impl Mailbox {
             assert_eq!(found, all);
         }
 
-        // What JMAP reads.
+        // What JMAP reads, with any of the indexes missing (see `state_indexes`).
         let conn = store::open(&root, D, L).unwrap();
+        make_steps(&conn, self.dice.roll(STEPS + 1));
         assert_eq!(store::mailboxes(&conn).unwrap(), counted_mailboxes(&conn));
         store::sync_account(&root, D, L).unwrap();
         assert_totals(&conn);
@@ -479,6 +481,7 @@ fn answers_equal_those_from_loading_everything() {
         .ok()
         .and_then(|rounds| rounds.parse().ok())
         .unwrap_or(6);
+    let _left = missing_are(Missing::Left);
     for seed in 0..rounds {
         let mut mailbox = Mailbox::new(seed);
         for _ in 0..6 {
@@ -620,6 +623,176 @@ fn the_work_does_not_grow_with_the_folder() {
     for ((name, small), (_, large)) in small.into_iter().zip(large) {
         assert!(large <= small + 20, "{name}: {small} steps, then {large}");
     }
+}
+
+/// While an upgraded account gets its indexes, one by one, a query may read all
+/// of the account, but not again and again: with ten times the messages it
+/// takes ten times the work at most.
+#[test]
+fn the_work_never_grows_faster_than_the_account() {
+    let _left = missing_are(Missing::Left);
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    // Two folders that share the account, and a small one.
+    let folder_of = |index: usize| match index % 50 {
+        0 => "Few",
+        other if other % 2 == 0 => "INBOX",
+        _ => "Archive",
+    };
+    let work = |local: &str, count: usize| {
+        imap_state::init_account(root, D, local).unwrap();
+        imap_state::create_folder(root, D, local, "Few").unwrap();
+        let append = |index: usize| {
+            imap_state::append_message_with_internal_date(
+                root,
+                D,
+                local,
+                folder_of(index),
+                format!(
+                    "Message-ID: <{index}@x>\r\nIn-Reply-To: <{}@x>\r\n\r\n",
+                    index / 5
+                )
+                .as_bytes(),
+                match index % 3 {
+                    0 => vec![],
+                    _ => vec!["\\Seen".to_string()],
+                },
+                Some((1_700_000_000 + (index / 3) as i64, 0)),
+            )
+            .unwrap()
+        };
+        for index in 0..count {
+            append(index);
+        }
+        store::sync_account(root, D, local).unwrap();
+        store::sync_account(root, D, local).unwrap();
+        let conn = store::open(root, D, local).unwrap();
+        let database = state_db_path(root, D, local);
+        let mailbox = |name: &str| {
+            let found = imap_state::find_folder(root, D, local, name).unwrap();
+            found.unwrap().mailbox_id
+        };
+        let mailboxes = [mailbox("INBOX"), mailbox("Few")];
+        let uids = newest_uids(root, D, local, "INBOX").unwrap().1;
+        let (_, some) = messages_by_uid(root, D, local, "INBOX", &uids[..5]).unwrap();
+        let ids = some.into_iter().map(|m| m.email_id).collect::<Vec<_>>();
+        let thread = store::emails(&conn, root, D, local, &ids[..1]).unwrap();
+        let thread = [thread[0].thread_id.clone()];
+        let mut found: Vec<(String, u64)> = Vec::new();
+        for steps in 0..=STEPS {
+            make_steps(&conn, steps);
+            let mut measure = |name: &str, run: &mut dyn FnMut()| {
+                let taken = work::least(&database, run);
+                found.push((format!("{name} after {steps} steps"), taken));
+            };
+            measure("summaries", &mut || {
+                imap_state::list_folder_summaries(root, D, local).unwrap();
+            });
+            measure("page", &mut || {
+                newest_messages(root, D, local, "INBOX", 10, 20).unwrap();
+            });
+            measure("uids", &mut || {
+                newest_uids(root, D, local, "INBOX").unwrap();
+            });
+            measure("message", &mut || {
+                message_by_uid(root, D, local, "INBOX", uids[0]).unwrap();
+            });
+            measure("mailboxes", &mut || {
+                store::mailboxes(&conn).unwrap();
+            });
+            measure("emails", &mut || {
+                let found = store::emails(&conn, root, D, local, &ids).unwrap();
+                assert_eq!(found.len(), ids.len());
+            });
+            measure("threads", &mut || {
+                assert_eq!(store::threads(&conn, &thread).unwrap().len(), 1);
+            });
+            measure("changes", &mut || {
+                store::changes(&conn, "Email", 0, None).unwrap().unwrap();
+            });
+            measure("prune", &mut || store::prune(&conn).unwrap());
+            for (at, id) in mailboxes.iter().enumerate() {
+                measure(&format!("count of mailbox {at}"), &mut || {
+                    store::count_in_mailbox(&conn, id).unwrap();
+                });
+            }
+            for (mailbox, unseen) in [
+                (None, false),
+                (Some(&mailboxes[0]), false),
+                (Some(&mailboxes[0]), true),
+                (Some(&mailboxes[1]), false),
+                (Some(&mailboxes[1]), true),
+            ] {
+                for order in [ReceivedOrder::NewestFirst, ReceivedOrder::OldestFirst] {
+                    let scan = Scan {
+                        mailbox: mailbox.map(String::as_str),
+                        unseen,
+                        reads: &|_| true,
+                        order,
+                        fields: true,
+                        copies: true,
+                    };
+                    let name = format!("scan of {:?} {unseen} {order:?}", scan.mailbox.is_some());
+                    measure(&name, &mut || {
+                        store::scan(&conn, &scan, |_| Ok(true)).unwrap();
+                    });
+                }
+            }
+            // Changes, with the triggers they set off.
+            let mut next = count + steps * 100;
+            measure("append and index", &mut || {
+                next += 1;
+                append(next);
+                store::sync_account(root, D, local).unwrap();
+            });
+            let last = || newest_uids(root, D, local, "INBOX").unwrap().1[0];
+            let mut flags = vec!["\\Seen".to_string()];
+            measure("set flags", &mut || {
+                flags.push(format!("k{}", flags.len()));
+                imap_state::set_uid_flags(root, D, local, "INBOX", last(), flags.clone()).unwrap();
+            });
+            measure("copy", &mut || {
+                imap_state::transfer_messages_by_uid(
+                    root,
+                    D,
+                    local,
+                    "INBOX",
+                    &[last()],
+                    "Few",
+                    false,
+                )
+                .unwrap();
+            });
+            measure("move and delete", &mut || {
+                let uid = last();
+                imap_state::transfer_messages_by_uid(
+                    root,
+                    D,
+                    local,
+                    "INBOX",
+                    &[uid],
+                    "Archive",
+                    true,
+                )
+                .unwrap();
+                let uid = newest_uids(root, D, local, "Archive").unwrap().1[0];
+                imap_state::delete_messages_by_uid(root, D, local, "Archive", &[uid]).unwrap();
+            });
+        }
+        found
+    };
+    let (small, large) = (work("small", 200), work("large", 2000));
+    let show = std::env::var_os("RMAIL_TEST_SHOW_WORK").is_some();
+    let mut too_much = Vec::new();
+    for ((name, small), (_, large)) in small.into_iter().zip(large) {
+        if show {
+            eprintln!("{name}: {small}, {large}");
+        }
+        if large > small * 14 + 500 {
+            too_much.push(format!("{name}: {small} steps, then {large}"));
+        }
+    }
+    assert!(too_much.is_empty(), "{}", too_much.join("\n"));
 }
 
 /// Only opening a folder in an IMAP session makes it.
