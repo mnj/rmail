@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
+use crate::cancel;
 use crate::imap_state;
 use crate::jmap::{address, mime};
 use crate::maildir::{mailbox_dir, message_path};
@@ -967,13 +968,15 @@ const SCAN_CACHE_KIB: i64 = 16_000;
 
 /// Show `visit` the emails of a scan until it returns `false`, ordered by the
 /// time received and then by ascending id. Everything it is shown is from one
-/// snapshot; see [`snapshot`] for what it must not do.
+/// snapshot; see [`snapshot`] for what it must not do. It ends with an error
+/// when the request it is for is given up (see [`cancel`]).
 pub fn scan(
     conn: &Connection,
     scan: &Scan<'_>,
     mut visit: impl FnMut(Candidate) -> Result<bool>,
 ) -> Result<()> {
     let _cache = LargeCache::new(conn, SCAN_CACHE_KIB)?;
+    let running = cancel::stoppable(conn)?;
     let _snapshot = snapshot(conn)?;
     let folders = conn
         .prepare_cached("SELECT id, mailbox_id, message_count, unseen_count FROM folders")?
@@ -1039,8 +1042,11 @@ pub fn scan(
     ))?;
     let mut copies =
         conn.prepare_cached("SELECT folder_id, flags FROM messages WHERE email_id = ?1")?;
+    // The first row can take long, when all of them have to be sorted.
+    running.check()?;
     let mut rows = statement.query([])?;
     while let Some(row) = rows.next()? {
+        running.check()?;
         let mut candidate = Candidate {
             email_id: row.get(0)?,
             thread_id: row.get(1)?,
@@ -1204,6 +1210,47 @@ mod tests {
              Date: Thu, 30 Oct 2014 14:12:00 +0000\r\n\r\nBody of {subject}\r\n"
         )
         .into_bytes()
+    }
+
+    /// A request that was given up does not go on reading the account.
+    #[test]
+    fn a_scan_stops_with_its_request() {
+        let (_dir, root) = account();
+        for id in ["1@x", "2@x", "3@x"] {
+            let data = message(id, "", "hello");
+            imap_state::append_message(&root, "example.test", "user", "INBOX", &data, vec![])
+                .unwrap();
+        }
+        sync_account(&root, "example.test", "user").unwrap();
+        let conn = open(&root, "example.test", "user").unwrap();
+        let scan_all = Scan {
+            mailbox: None,
+            unseen: false,
+            reads: &|_| true,
+            order: ReceivedOrder::NewestFirst,
+            fields: false,
+            copies: false,
+        };
+        let (waiting, request) = cancel::request();
+        let mut waiting = Some(waiting);
+        let mut shown = 0;
+        let result = request.run(|| {
+            scan(&conn, &scan_all, |_| {
+                shown += 1;
+                waiting.take();
+                Ok(true)
+            })
+        });
+        assert!(result.is_err());
+        assert_eq!(shown, 1);
+        // The lock is gone, and the next request is answered.
+        assert!(conn.is_autocommit());
+        scan(&conn, &scan_all, |_| {
+            shown += 1;
+            Ok(true)
+        })
+        .unwrap();
+        assert_eq!(shown, 4);
     }
 
     #[test]

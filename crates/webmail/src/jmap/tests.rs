@@ -1524,3 +1524,47 @@ async fn an_event_stream_nobody_reads_ends() {
     let ended = tokio::time::timeout(std::time::Duration::from_secs(120), served).await;
     let _ = ended.expect("noticed").unwrap();
 }
+
+/// A query whose client is gone, or was told that it took too long, would keep
+/// everybody from writing to the account until it is through.
+#[tokio::test]
+async fn a_query_ends_with_its_request() {
+    use rmail_common::jmap::store;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().to_path_buf();
+    imap_state::init_account(&root, "example.test", "user").unwrap();
+    for _ in 0..3 {
+        let data = b"Subject: x\r\n\r\n";
+        imap_state::append_message(&root, "example.test", "user", "INBOX", data, vec![]).unwrap();
+    }
+    store::sync_account(&root, "example.test", "user").unwrap();
+    let (started, mut running) = tokio::sync::mpsc::unbounded_channel();
+    let (given_up, wait) = std::sync::mpsc::channel::<()>();
+    let (ended, end) = tokio::sync::oneshot::channel();
+    let request = super::blocking(move || {
+        let conn = store::open(&root, "example.test", "user")?;
+        let everything = store::Scan {
+            mailbox: None,
+            unseen: false,
+            reads: &|_| true,
+            order: store::ReceivedOrder::NewestFirst,
+            fields: false,
+            copies: false,
+        };
+        let result = store::scan(&conn, &everything, |_| {
+            started.send(())?;
+            let _ = wait.recv();
+            Ok(true)
+        });
+        let _ = ended.send(result.is_err());
+        Ok(())
+    });
+    tokio::select! {
+        _ = request => panic!("the query cannot be through"),
+        _ = running.recv() => {}
+    }
+    // The request is dropped by now.
+    drop(given_up);
+    assert!(end.await.unwrap());
+    assert!(running.recv().await.is_none(), "a second email was shown");
+}
