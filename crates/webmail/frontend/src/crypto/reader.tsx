@@ -13,7 +13,7 @@ import { Crypto } from './hook';
 import * as keys from './keys';
 import { Shown, binaryToBytes, bytesToBinary, crlf, decodedBody, encryptedPayload, parseEntity, protectionOf, readEntity, splitSigned } from './mime';
 import * as pgp from './pgp';
-import { Verdict as Judged, judge } from './signer';
+import { Kept, Verdict as Judged, judge } from './signer';
 import * as smime from './smime';
 import { UnreadLines } from './unread';
 
@@ -58,20 +58,30 @@ async function fetchRaw(folder: string, uid: number): Promise<string> {
 }
 
 /** A signed part without the signature. */
-const unsigned = (kind: 'pgp' | 'smime', from: string) => judge({ kind, status: 'invalid', signer: null, emails: [], note: 'The signature could not be found.' }, from);
+const unsigned = (kind: 'pgp' | 'smime', from: string) => judge({ kind, status: 'invalid', signer: null, emails: [], note: 'The signature could not be found.' }, from, []);
+
+/** The OpenPGP keys that signatures are checked with, and what each key and certificate is kept for. One's own is for all its addresses. */
+async function signers(state: NonNullable<Crypto['state']>): Promise<{ armored: string[]; kept: Kept[] }> {
+  const armored = state.publicKeys.filter((k) => k.kind === 'pgp').map((k) => k.data);
+  const kept: Kept[] = [...state.publicKeys];
+  for (const own of state.keys.filter((k) => k.kind === 'pgp')) {
+    armored.push(await pgp.publicOf(own.data));
+    kept.push(...(await pgp.describe(own.data)).emails.map((address) => ({ id: own.id, kind: 'pgp' as const, address })));
+  }
+  return { armored, kept };
+}
 
 /** Open an entity: decrypt and check signatures, layer by layer. */
 async function open(entity: string, crypto: Crypto, from: string, depth = 0): Promise<Opened> {
   const state = crypto.state!;
   const kind = depth > 4 ? null : protectionOf(entity);
-  const pgpPublic = [...state.publicKeys.filter((k) => k.kind === 'pgp').map((k) => k.data)];
-  for (const own of state.keys.filter((k) => k.kind === 'pgp')) pgpPublic.push(await pgp.publicOf(own.data));
+  const { armored: pgpPublic, kept } = await signers(state);
   if (kind === 'pgp-signed') {
     const parts = splitSigned(entity);
     if (!parts) return { shown: await readEntity(entity), verdicts: [unsigned('pgp', from)] };
     const verdict = await pgp.verifyDetached(parts.signed, parts.signature, pgpPublic);
     const inner = await open(parts.signed, crypto, from, depth + 1);
-    return { shown: inner.shown, verdicts: [judge({ kind: 'pgp', ...verdict }, from), ...inner.verdicts] };
+    return { shown: inner.shown, verdicts: [judge({ kind: 'pgp', ...verdict }, from, kept), ...inner.verdicts] };
   }
   if (kind === 'smime-signed' || kind === 'smime-opaque') {
     let signatureDer: string;
@@ -86,17 +96,11 @@ async function open(entity: string, crypto: Crypto, from: string, depth = 0): Pr
     }
     const result = await smime.verify(signatureDer, content);
     const issued = result.status === 'valid' && result.issuer ? `The certificate says that “${brief(result.issuer, 100)}” issued it; that was not checked.` : '';
-    const verdict: Verdict = judge({ ...result, kind: 'smime', note: [result.reason && `${result.reason[0].toUpperCase()}${result.reason.slice(1)}.`, issued].filter(Boolean).join(' ') }, from);
+    const verdict: Verdict = judge({ ...result, reason: undefined, kind: 'smime', note: [result.reason && `${result.reason[0].toUpperCase()}${result.reason.slice(1)}.`, issued].filter(Boolean).join(' ') }, from, kept);
     // Offer to keep the certificate for encrypting to the sender, only on the
-    // user's word, and say so when it differs from the one they have.
+    // user's word; when they have another one, that has been said.
     const sender = verdict.sender?.toLowerCase();
-    if (sender && result.certificate) {
-      const stored = state.publicKeys.filter((k) => k.kind === 'smime' && k.address === sender);
-      if (!stored.some((k) => k.data.trim() === result.certificate!.trim())) {
-        verdict.certificate = { pem: result.certificate, address: sender };
-        if (stored.length) verdict.text += ` This certificate differs from the one you have for ${sender}.`;
-      }
-    }
+    if (sender && result.certificate && !kept.some((k) => k.kind === 'smime' && k.id === result.key && k.address === sender)) verdict.certificate = { pem: result.certificate, address: sender };
     const inner = await open(result.content, crypto, from, depth + 1);
     return { shown: inner.shown, verdicts: [verdict, ...inner.verdicts] };
   }
@@ -110,7 +114,7 @@ async function open(entity: string, crypto: Crypto, from: string, depth = 0): Pr
     if (!(await keys.ensureUnlocked(own, crypto.ask))) throw new Error('cancelled');
     const result = await pgp.decrypt(armored, [keys.openedPgp(own.id)!], pgpPublic);
     const inner = await open(crlf(result.data), crypto, from, depth + 1);
-    return { shown: inner.shown, verdicts: [...(result.verdict ? [judge({ kind: 'pgp', ...result.verdict }, from)] : []), ...inner.verdicts] };
+    return { shown: inner.shown, verdicts: [...(result.verdict ? [judge({ kind: 'pgp', ...result.verdict }, from, kept)] : []), ...inner.verdicts] };
   }
   if (kind === 'smime-encrypted') {
     const der = encryptedPayload(entity);
@@ -127,11 +131,11 @@ async function open(entity: string, crypto: Crypto, from: string, depth = 0): Pr
 /** An inline OpenPGP block in a plain-text body. */
 async function openInline(text: string, crypto: Crypto, from: string): Promise<Opened> {
   const state = crypto.state!;
-  const pgpPublic = state.publicKeys.filter((k) => k.kind === 'pgp').map((k) => k.data);
+  const { armored: pgpPublic, kept } = await signers(state);
   const signedBlock = blockOf(text, '-----BEGIN PGP SIGNED MESSAGE-----', '-----END PGP SIGNATURE-----');
   if (signedBlock) {
     const result = await pgp.verifyCleartext(signedBlock, pgpPublic);
-    return { shown: { text: result.text, html: null, attachments: [], unread: null }, verdicts: [judge({ kind: 'pgp', ...result.verdict }, from)] };
+    return { shown: { text: result.text, html: null, attachments: [], unread: null }, verdicts: [judge({ kind: 'pgp', ...result.verdict }, from, kept)] };
   }
   const block = blockOf(text, '-----BEGIN PGP MESSAGE-----', '-----END PGP MESSAGE-----');
   if (!block) throw new Error('The encrypted block is missing.');
@@ -142,13 +146,14 @@ async function openInline(text: string, crypto: Crypto, from: string): Promise<O
   if (!(await keys.ensureUnlocked(own, crypto.ask))) throw new Error('cancelled');
   const result = await pgp.decrypt(block, [keys.openedPgp(own.id)!], pgpPublic);
   const decoded = new TextDecoder().decode(binaryToBytes(result.data));
-  return { shown: { text: decoded, html: null, attachments: [], unread: null }, verdicts: result.verdict ? [judge({ kind: 'pgp', ...result.verdict }, from)] : [] };
+  return { shown: { text: decoded, html: null, attachments: [], unread: null }, verdicts: result.verdict ? [judge({ kind: 'pgp', ...result.verdict }, from, kept)] : [] };
 }
 
 function Badge({ verdict, crypto }: { verdict: Verdict; crypto: Crypto }) {
   const [kept, setKept] = useState(false);
   async function keep() {
     const info = await smime.describeCertificate(verdict.certificate!.pem);
+    if (!(await keys.confirmAddresses(info))) return;
     await keys.savePublicKey(crypto.api, { id: info.id, kind: 'smime', address: verdict.certificate!.address, label: info.label, data: info.pem });
     setKept(true);
     await crypto.reload();

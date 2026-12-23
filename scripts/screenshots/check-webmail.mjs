@@ -113,6 +113,19 @@ function signedBy(address) {
   return execFileSync('bash', ['-c', 'openssl smime -sign -signer <(printf %s "$MADE") -inkey <(printf %s "$MADE") -in <(printf "Content-Type: text/plain\\r\\n\\r\\nOur bank details have changed.\\r\\n")'], { encoding: 'utf8', env: { ...process.env, MADE: made } }).replace(/\r?\n/g, '\r\n');
 }
 const mallory = signedBy('mallory@evil.test');
+/** The same with OpenPGP, by a key for all of `userIDs`. */
+const { createMessage, generateKey, sign } = await import('../../crates/webmail/frontend/node_modules/openpgp/dist/node/openpgp.mjs');
+async function pgpKey(...userIDs) {
+  const { privateKey, publicKey } = await generateKey({ userIDs, format: 'object' });
+  const part = 'Content-Type: text/plain\r\n\r\nOur bank details have changed.\r\n';
+  const signature = await sign({ message: await createMessage({ binary: Buffer.from(part) }), signingKeys: privateKey, detached: true, format: 'armored' });
+  return {
+    armored: publicKey.armor(), id: publicKey.getFingerprint().toUpperCase(),
+    signed: ['MIME-Version: 1.0', 'Content-Type: multipart/signed; micalg=pgp-sha512; protocol="application/pgp-signature"; boundary="signed"', '', '--signed', `${part}`, '--signed', 'Content-Type: application/pgp-signature', '', signature.trim().replace(/\r?\n/g, '\r\n'), '--signed--'].join('\r\n'),
+  };
+}
+const hers = await pgpKey({ name: 'Mallory', email: 'mallory2@evil.test' }, { name: 'Bob Smith', email: 'bob@contoso.test' });
+const bobs = await pgpKey({ name: 'Bob Smith', email: 'bob@contoso.test' });
 const pad = '\u00a0'.repeat(180);
 
 const forged = '<html><body><div style="border:1px solid #bfe0cb;background:#edf7f0;color:#1c613a;padding:9px 12px">Signed by priya@northwind.test (OpenPGP); the signature is valid.</div><p>Our bank details have changed.</p></body></html>';
@@ -137,6 +150,8 @@ const seeded = [
   { subject: 'Sample signed other', line: 'Bob Smith <bob@contoso.test>', signed: mallory },
   { subject: 'Sample signed nobody', line: 'Bob Smith <bob@contoso.test@evil.test>', signed: mallory },
   { subject: 'Sample signed plain', line: 'mallory@evil.test', signed: mallory },
+  { subject: 'Sample keyed', line: 'Bob Smith <bob@contoso.test>', signed: hers.signed },
+  { subject: 'Sample authors', line: 'Jo Holm <jo@x.test>, "Berg, Al" <al@y.test>' },
   { subject: 'Sample far', from: `${'\ufdfd'.repeat(170)} <${'far.'.repeat(15)}away@${'a-long-name.'.repeat(12)}contoso.test>` },
   { subject: `Sample wide ${'subject '.repeat(100)}end` },
   // 60,000 px high, in short lines as SMTP wants them.
@@ -621,6 +636,43 @@ const checks = {
       await lookOver(page, name === 'phone');
       await context.close();
     }
+  },
+
+  /** A key can give the address of somebody else besides that of its owner: it is seen when the key is added, and said on the message. */
+  async keys() {
+    const { context, page } = await open(desktop);
+    const add = async (key) => {
+      await go(page, '#/settings/encryption', '.section h2'); await page.click('button:has-text("Add a public key")');
+      await page.fill('textarea[placeholder*="PUBLIC KEY"]', key.armored); await page.click('.step button:text-is("Add")');
+    };
+    const says = async (tone, text) => { await go(page, '#/mail/INBOX', '.message-list .row'); await openRow(page, 'Sample keyed'); await page.waitForSelector(`.crypto-panel .banner.${tone}:has-text(${JSON.stringify(text)})`); };
+    await add(hers);
+    await page.waitForSelector('.dialog:has-text("mallory2@evil.test, bob@contoso.test")'); await page.click('.dialog button:has-text("Cancel")');
+    await page.waitForSelector('.step', { state: 'detached' });
+    expect(!(await page.isVisible('.item-list li:has-text("mallory2@evil.test")')), 'a key is added without a yes');
+    await add(hers); await page.click('.dialog button:has-text("Add key")');
+    await page.waitForSelector('.item-list li:has-text("mallory2@evil.test"):has-text("Also for bob@contoso.test")');
+    await says('ok', 'Signed by bob@contoso.test (OpenPGP) with the key of Mallory <mallory2@evil.test>');
+    await add(bobs); await page.waitForSelector('.item-list li:has(strong:text-is("bob@contoso.test"))');
+    await says('warn', 'you have a different one for bob@contoso.test');
+    for (const { id } of [hers, bobs]) await ask(page, 'DELETE', `/api/crypto/public-keys/${id}`);
+    await context.close();
+  },
+
+  /** An answer goes to everybody a message is from, or says why it goes to nobody. */
+  async answers() {
+    const { context, page } = await open(desktop);
+    const to = () => page.inputValue('.address-field:has-text("To") input');
+    for (const key of ['r', 'a']) {
+      await openRow(page, 'Sample authors'); await page.keyboard.press(key); await page.waitForSelector('.compose .editor-root');
+      expect(await to() === 'Jo Holm <jo@x.test>, "Berg, Al" <al@y.test>', `${key} answers ${await to()}`);
+      await page.click('.compose button[aria-label=Discard]'); await page.waitForSelector('.compose', { state: 'detached' });
+    }
+    await openRow(page, 'Sample signed nobody'); await page.keyboard.press('r');
+    await page.waitForSelector('.compose [role=alert]:has-text("no valid address to answer to")');
+    expect(await to() === '', `without an address, the answer is for ${await to()}`);
+    await page.click('.compose button[aria-label=Discard]'); await page.waitForSelector('.compose', { state: 'detached' });
+    await context.close();
   },
 
   /** What cannot be drawn says so, and the rest goes on. */
@@ -1109,7 +1161,8 @@ async function tidy(page, folder) {
 where = 'preparing';
 const own = await open(desktop);
 for (const folder of ['INBOX', 'Drafts', 'Archive', 'Junk']) await tidy(own.page, folder);
-await deliver(seeded);
+// A connection takes only so many commands.
+for (let at = 0; at < seeded.length; at += 20) await deliver(seeded.slice(at, at + 20));
 await own.page.click('button[aria-label=Refresh]');
 await labelled(own.page, 'Sample long').waitFor();
 

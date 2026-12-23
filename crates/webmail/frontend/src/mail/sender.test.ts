@@ -194,9 +194,21 @@ describe('notes about the sender', () => {
   test('an answer goes to the address that is shown', () => {
     expect(answerTo({ from: '"Doe, Jo" <jo@x.test>', reply_to: '' })).toEqual(['"Doe, Jo" <jo@x.test>']);
     expect(answerTo({ from: 'jo@x.test', reply_to: '"Team, A" <a@x.test>, b@x.test' })).toEqual(['"Team, A" <a@x.test>', 'b@x.test']);
-    expect(answerTo({ from: 'Bob <bob@contoso.test>, mallory@evil.test', reply_to: '' })).toEqual(['"Bob <bob@contoso.test>" <mallory@evil.test>']);
+    expect(answerTo({ from: 'Bob <bob@contoso.test>, mallory@evil.test', reply_to: '' })).toEqual(['Bob <bob@contoso.test>', 'mallory@evil.test']);
+    // Every author, each with a name of their own and none of another's.
+    expect(answerTo({ from: 'Jo Holm <jo@x.test>, Al Berg <al@y.test>', reply_to: '' })).toEqual(['Jo Holm <jo@x.test>', 'Al Berg <al@y.test>']);
+    expect(answerTo({ from: '"Holm, Jo" <jo@x.test>, "Berg, Al" <al@y.test>, JO@x.test, Bo <bo@@z.test>', reply_to: '' })).toEqual(['JO@x.test', '"Berg, Al" <al@y.test>']);
+    expect(answerTo({ from: 'Doe, Jo <jo@x.test>', reply_to: '' })).toEqual(['"Doe, Jo" <jo@x.test>']);
+    expect(answerTo({ from: '"bob＠contoso.test" <mallory@evil.test>', reply_to: '' })).toEqual(['mallory@evil.test']);
     expect(answerTo({ from: 'Jo <jo@x.test>', reply_to: 'nobody' })).toEqual(['Jo <jo@x.test>']);
     expect(answerTo({ from: 'Jo <jo@@x.test>', reply_to: '' })).toEqual([]);
+  });
+
+  test('all addresses that an answer goes to are named', () => {
+    const said = (from: string, reply_to: string) => notes(from, reply_to).map((note) => note.text).at(-1);
+    expect(said('Al <al@y.test>', 'Al <al@y.test>, Jo <jo@x.test>')).toBe('Replies go to al@y.test, jo@x.test.');
+    expect(said('Al <al@y.test>', 'Al <AL@y.test>')).toBeUndefined();
+    expect(said('Jo <jo@x.test>, Al <al@y.test>', '')).toBe('The sender line gives several addresses: jo@x.test, al@y.test.');
   });
 
   test('a check that fails says so, and only that', () => {

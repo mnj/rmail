@@ -1791,7 +1791,10 @@ under **Encryption** in webmail. Nothing needs enabling.
   encrypted message that are no header fields are listed above the message, up to 1000 characters.
 - A signature counts as the sender's (green) only when the address in the key or the certificate is
   the one shown above the message. A valid signature by anybody else says that the signer is not the
-  sender, and on a message without a valid sender address no signature counts.
+  sender, and on a message without a valid sender address no signature counts. When the address is
+  not the one the key is kept for, the note names the owner of the key, and it is a warning when
+  another key is kept for that address. All addresses of a key are listed when it is added and in
+  the settings; user IDs that the key has revoked are ignored.
 - Limits: S/MIME certificates are not checked against trusted certificate authorities (the reader
   names the issuer); S/MIME uses RSA keys and AES-CBC content encryption (no `authEnveloped-data`);
   encrypted mail cannot be searched on the server; keys are not looked up automatically (no WKD or

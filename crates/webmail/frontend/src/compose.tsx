@@ -40,6 +40,8 @@ export type ComposeSeed = {
   draft_uid?: number;
   draft_uidvalidity?: number;
   draft_folder?: string;
+  /** What to say about it at the start. */
+  note?: string;
 };
 
 /**
@@ -74,6 +76,7 @@ export async function replySeed(api: Api, message: MessageDetail, folder: string
   const original = message.html_body ? await sourceHtml(api, folder, message.uid, remote) : null;
   return {
     to: answers.join(', '),
+    note: answers.length ? undefined : 'The message has no valid address to answer to. Add a recipient.',
     cc: others.join(', '),
     subject: prefixed(message.subject, 'Re'),
     text: `\n\n${intro}\n${message.text_body.split('\n').map((line) => `> ${line}`).join('\n')}\n`,
@@ -292,7 +295,7 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
   const [draft, setDraft] = useState<{ uid?: number; uidvalidity?: number; folder?: string }>(typed?.draft ?? { uid: seed.draft_uid, uidvalidity: seed.draft_uidvalidity });
   const draftUid = draft.uid;
   const [busy, setBusy] = useState<'send' | 'draft' | null>(null);
-  const [error, setError] = useState('');
+  const [error, setError] = useState(seed.note ?? '');
   const [savedAt, setSavedAt] = useState<Date | null>(null);
   const [laterOpen, setLaterOpen] = useState(false);
   const [laterValue, setLaterValue] = useState(() => localInput(laterChoices()[0][1]));

@@ -3,6 +3,8 @@
 // AES-256-CBC content). Certificates are not checked against trusted roots
 // here; the reader shows who a certificate names and who issued it.
 
+import { isAddress } from '../mail/sender';
+
 type Forge = typeof import('node-forge');
 let loaded: Promise<Forge> | null = null;
 const load = () => (loaded ??= import('node-forge').then((m) => (m as unknown as { default: Forge }).default ?? (m as unknown as Forge)));
@@ -28,7 +30,7 @@ async function certInfo(cert: import('node-forge').pki.Certificate): Promise<Cer
   return {
     id: md.digest().toHex().toUpperCase(),
     label: cn || [...emails][0] || 'Certificate',
-    emails: [...emails],
+    emails: [...emails].filter(isAddress),
     issuer: attribute(cert.issuer, 'CN') || attribute(cert.issuer, 'O'),
     expires: Math.floor(cert.validity.notAfter.getTime() / 1000),
     pem: forge.pki.certificateToPem(cert),
@@ -92,7 +94,7 @@ export async function sign(inner: string, signer: Unlocked): Promise<string> {
   return forge.asn1.toDer(p7.toAsn1()).getBytes();
 }
 
-export type Verdict = { status: 'valid' | 'invalid'; signer: string | null; emails: string[]; issuer: string; certificate: string | null; reason?: string };
+export type Verdict = { status: 'valid' | 'invalid'; signer: string | null; emails: string[]; issuer: string; certificate: string | null; key?: string; reason?: string };
 
 const DIGESTS: Record<string, 'sha1' | 'sha256' | 'sha384' | 'sha512'> = {
   '1.3.14.3.2.26': 'sha1',
@@ -150,7 +152,7 @@ export async function verify(signatureDer: string, content: string | null): Prom
   if (!ok) return { ...fail('the signature does not match', cert), signer: described.label };
   const now = Date.now() / 1000;
   return {
-    status: 'valid', signer: described.label, emails: described.emails, issuer: described.issuer, certificate: described.pem, content: signed,
+    status: 'valid', signer: described.label, emails: described.emails, issuer: described.issuer, certificate: described.pem, key: described.id, content: signed,
     reason: now > described.expires ? 'the certificate has expired' : undefined,
   };
 }

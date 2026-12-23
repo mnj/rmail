@@ -194,12 +194,28 @@ export function senderContact(from: string): { name: string; email: string } {
   return { name: brief(name, 160), email: address ?? '' };
 }
 
-/** Whom an answer to a message goes to, each as `Name <address>`: where it asks for that, or else the sender. */
-export function answerTo(message: Pick<MessageDetail, 'from' | 'reply_to'>): string[] {
-  const proper = (lines: string[]) => lines.map(senderContact).filter((one) => one.email).map((one) => formatAddress(one.name === one.email ? '' : one.name, one.email));
-  const replies = proper(addressList(message.reply_to));
-  return replies.length ? replies : proper([message.from]);
+/** The people a line gives, each as `Name <address>`. No name has an address of somebody else in it. */
+function people(line: string): string[] {
+  if (!line.includes('@')) return [];
+  const { name, address } = splitSender(line);
+  // With one at sign there is no other; an endless line is only looked at for the one that is shown.
+  const more = line.length <= MAX_LINE && line.indexOf('@') !== line.lastIndexOf('@') ? addressesIn(line).filter(isAddress) : [];
+  const all = new Map([...more, ...(address ? [address] : [])].map((one) => [one.toLowerCase(), one]));
+  // A single one can have a comma in the name; of several each has the name in its own part.
+  const names = new Map(address ? [[address.toLowerCase(), name]] : []);
+  if (all.size > 1) for (const part of addressList(line)) { const one = splitSender(part); if (one.address) names.set(one.address.toLowerCase(), one.name); }
+  return [...all].map(([key, one]) => {
+    const its = names.get(key) ?? '';
+    return formatAddress(its === one || /[@\uff20\ufe6b]/.test(its) ? '' : brief(its, 160), one);
+  });
 }
+
+/** Whom an answer to a message goes to: where it asks for that, or else everybody it is from. */
+export function answerTo(message: Pick<MessageDetail, 'from' | 'reply_to'>): string[] {
+  const replies = repliesTo(message.reply_to);
+  return replies.length ? replies : people(message.from);
+}
+const repliesTo = (line: string) => addressList(line).flatMap(people);
 
 const isBlank = (char: string | undefined) => char === ' ' || char === GAP;
 const isLetter = (char: string) => /[\p{L}\p{N}]/u.test(char);
@@ -369,9 +385,10 @@ function examine(message: Pick<MessageDetail, 'from' | 'reply_to'>, known: Known
   const { address } = splitSender(message.from);
   const notes = [claim(message.from, known), address ? international(address) : hidden(message.from)].filter((note) => note !== null);
   // Also another mailbox of the same provider: that is where the answer goes.
-  const elsewhere = [...new Set(answerTo(message).map((one) => splitAddress(one).address))].filter((one) => one.toLowerCase() !== address?.toLowerCase());
+  const replies = [...new Set(repliesTo(message.reply_to).map((one) => splitAddress(one).address))];
+  const elsewhere = replies.some((one) => one.toLowerCase() !== address?.toLowerCase());
   // Usual for newsletters and lists; with a false name it is not.
-  if (elsewhere.length) notes.push({ suspicious: notes.some((note) => note.suspicious), text: `Replies go to ${listed(elsewhere)}.` });
+  if (elsewhere) notes.push({ suspicious: notes.some((note) => note.suspicious), text: `Replies go to ${listed(replies)}.` });
   return notes;
 }
 

@@ -1,7 +1,7 @@
 // Encryption settings: where the user's keys live, their own OpenPGP keys
 // and S/MIME certificates, and other people's public keys.
 
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Download, Plus, Trash2, Upload } from 'lucide-react';
 import { confirmed } from '../ask';
 import { Section } from '../settings/section';
@@ -39,6 +39,18 @@ function download(name: string, text: string, type: string) {
 }
 
 const short = (id: string) => id.length > 16 ? `${id.slice(0, 4)} … ${id.slice(-16).replace(/(.{4})/g, '$1 ').trim()}` : id;
+
+/** Every address in somebody's key besides the one it is kept for: mail from those counts as signed by them too. */
+function OtherAddresses({ entry }: { entry: keys.PublicKeyEntry }) {
+  const [others, setOthers] = useState<string[]>([]);
+  useEffect(() => {
+    let live = true;
+    (entry.kind === 'pgp' ? pgp.describe(entry.data) : smime.describeCertificate(entry.data))
+      .then(({ emails }) => { if (live) setOthers(emails.filter((one) => one !== entry.address)); }, () => undefined);
+    return () => { live = false; };
+  }, [entry]);
+  return others.length > 0 && <small>Also for {others.join(', ')}</small>;
+}
 
 export function EncryptionSettings({ crypto }: { crypto: Crypto }) {
   const { api, address, state, reload } = crypto;
@@ -82,10 +94,12 @@ export function EncryptionSettings({ crypto }: { crypto: Crypto }) {
     const data = file ? await readFile(file, false) : text;
     if (data.includes('-----BEGIN PGP')) {
       for (const key of await pgp.readPublicKeys(data)) {
+        if (!(await keys.confirmAddresses(key.info))) continue;
         await keys.savePublicKey(api, { id: key.info.fingerprint, kind: 'pgp', address: key.info.emails[0] ?? '', label: key.info.label, data: key.armored });
       }
     } else if (data.includes('-----BEGIN CERTIFICATE-----')) {
       const info = await smime.describeCertificate(data);
+      if (!(await keys.confirmAddresses(info))) return;
       await keys.savePublicKey(api, { id: info.id, kind: 'smime', address: info.emails[0] ?? '', label: info.label, data: info.pem });
     } else {
       throw new Error('Paste an OpenPGP public key block or a PEM certificate.');
@@ -173,7 +187,7 @@ export function EncryptionSettings({ crypto }: { crypto: Crypto }) {
           {state.publicKeys.map((key) => (
             <li key={key.id}>
               <span className="kind">{key.kind === 'pgp' ? 'OpenPGP' : 'S/MIME'}</span>
-              <span><strong>{key.address || key.label}</strong><small className="muted">{key.label} · {short(key.id)}</small></span>
+              <span><strong>{key.address || key.label}</strong><small className="muted">{key.label} · {short(key.id)}</small><OtherAddresses entry={key} /></span>
               <IconButton label={`Remove the key for ${key.address}`} onClick={() => run(() => keys.removePublicKey(api, key.id))}><Trash2 size={16} /></IconButton>
             </li>
           ))}

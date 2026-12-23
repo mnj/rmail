@@ -6,7 +6,8 @@
 // S2K, or a PKCS#12 password for S/MIME); unlocked keys stay in memory
 // until the tab is closed or reloaded.
 
-import { Api } from '../types';
+import { confirmed } from '../ask';
+import { Api, brief } from '../types';
 import * as pgp from './pgp';
 import * as smime from './smime';
 
@@ -83,6 +84,11 @@ export async function moveKeys(api: Api, owner: string, state: CryptoState, to: 
     // The server forgets its copies when storage becomes `browser`.
     await api('/api/crypto', { method: 'PUT', body: JSON.stringify({ storage: 'browser' }) });
   }
+}
+
+/** Before a key of somebody is kept that gives several addresses: the user sees all of them, as mail from each will count as signed. */
+export async function confirmAddresses({ label, emails }: { label: string; emails: string[] }): Promise<boolean> {
+  return emails.length < 2 || confirmed({ title: `Add the key of ${brief(label, 100)}?`, note: `It is for ${emails.length} addresses: ${emails.join(', ')}. Add it only if all of them are theirs.`, confirm: 'Add key' });
 }
 
 export async function savePublicKey(api: Api, entry: Omit<PublicKeyEntry, 'created'>): Promise<void> {
