@@ -7,7 +7,8 @@ import { chromium } from 'playwright';
 
 const webmail = process.env.WEBMAIL_URL ?? 'https://127.0.0.1:18081';
 const password = 'Demo-pass-123';
-const only = process.argv[2];
+/** Names of checks to run, or all: `node check-webmail.mjs history phone`. */
+const only = process.argv.slice(2);
 
 // Chromium that Playwright was not made for can crash on sandboxed frames in a process of their own.
 const browser = await chromium.launch(process.env.CHROMIUM_PATH ? { executablePath: process.env.CHROMIUM_PATH, args: ['--disable-features=IsolateSandboxedIframes'] } : {});
@@ -422,7 +423,7 @@ const checks = {
 };
 
 for (const [name, check] of Object.entries(checks)) {
-  if (only && !new RegExp(only).test(name)) continue;
+  if (only.length && !only.includes(name)) continue;
   const before = failures.length;
   where = name;
   try { await check(); } catch (error) { fail(error.message.split('\n').slice(0, 3).join(' ')); }
