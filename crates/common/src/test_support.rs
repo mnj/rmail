@@ -625,3 +625,16 @@ impl Zone {
         }
     }
 }
+
+/// The `checks` of a report without how much space is free, which others who
+/// write to the same disk change between two looks.
+#[must_use]
+pub fn but_free_space(mut checks: serde_json::Value) -> serde_json::Value {
+    let all = checks.as_array_mut().expect("a list of checks");
+    for check in all.iter_mut().filter(|it| it["id"] == "disk_space") {
+        let detail = check["detail"].as_str().expect("a text");
+        let detail = detail.replace(|it: char| it.is_ascii_digit() || it == '.', "");
+        check["detail"] = detail.into();
+    }
+    checks
+}

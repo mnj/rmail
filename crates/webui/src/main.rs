@@ -2135,16 +2135,7 @@ mod tests {
         assert!(doctor.checks.len() > 30);
         let get = || "GET /api/checkup HTTP/1.1\r\nHost: localhost\r\n\r\n".to_string();
         let first = json_body(&send_to_state(state.clone(), "t", get()).await);
-        // Others write to this disk between the two.
-        let but_free_space = |mut checks: serde_json::Value| {
-            let checks_of_disk = checks.as_array_mut().unwrap().iter_mut();
-            for check in checks_of_disk.filter(|it| it["id"] == "disk_space") {
-                let detail = check["detail"].as_str().unwrap();
-                let detail = detail.replace(|it: char| it.is_ascii_digit() || it == '.', "");
-                check["detail"] = detail.into();
-            }
-            checks
-        };
+        use rmail_common::test_support::but_free_space;
         assert_eq!(
             but_free_space(first["checks"].clone()),
             but_free_space(serde_json::to_value(&doctor.checks).unwrap())

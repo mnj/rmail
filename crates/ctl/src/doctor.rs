@@ -317,7 +317,7 @@ fn wrap(text: &str, indent: usize) -> String {
 mod tests {
     use super::*;
     use clap::Parser;
-    use rmail_common::test_support::Zone;
+    use rmail_common::test_support::{Zone, but_free_space};
 
     #[derive(Parser)]
     struct Arguments {
@@ -403,8 +403,8 @@ mod tests {
         let probes = checkup::probe(&zone(), &local, &Options::default()).await;
         let report = checkup::evaluate(&local, Some(&probes));
         assert_eq!(
-            printed["checks"],
-            serde_json::to_value(&report.checks).unwrap()
+            but_free_space(printed["checks"].clone()),
+            but_free_space(serde_json::to_value(&report.checks).unwrap())
         );
         assert_eq!(status, report.exit_code());
         assert_eq!(status, 2);
