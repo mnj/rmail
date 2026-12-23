@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { ArrowUpToLine, ChevronLeft, ChevronRight, RotateCcw, Trash2, X } from 'lucide-react';
 import { api, errorMessage, QueueItem, QueueOutcome, QueuePage, QueueSelection, QueueSummary, Spool } from '../api';
-import { Empty, ErrorBanner, formatDate, formatRelative, IconButton, invalidate, numberFmt, Panel, plural, SkeletonRows, useFeedback, useResource } from '../ui';
+import { AppLink, Empty, ErrorBanner, formatDate, formatRelative, IconButton, invalidate, numberFmt, Panel, plural, SkeletonRows, useFeedback, useResource } from '../ui';
+import { messagePath } from './Messages';
 
 const spools: { id: Spool; label: string; help: string }[] = [
   { id: 'queue', label: 'Queued', help: 'Waiting for the next delivery attempt' },
@@ -20,6 +21,16 @@ const BATCH = 1000;
 
 type Filter = { sender: string; recipient: string; domain: string };
 const noFilter: Filter = { sender: '', recipient: '', domain: '' };
+
+/** The messages a link to this page asks for. */
+function linked(): { spool: Spool; filter: Filter } {
+  const params = new URLSearchParams(window.location.search);
+  const recipient = params.get('recipient');
+  return {
+    spool: spools.find((item) => item.id === params.get('spool'))?.id ?? 'queue',
+    filter: recipient ? { ...noFilter, recipient } : noFilter,
+  };
+}
 
 function query(spool: Spool, filter: Filter, before?: string): string {
   const params = new URLSearchParams({ spool });
@@ -76,9 +87,10 @@ function Problem({ item }: { item: QueueItem }) {
 
 export function QueuePanel() {
   const { confirm, notify } = useFeedback();
-  const [spool, setSpool] = useState<Spool>('queue');
-  const [draft, setDraft] = useState<Filter>(noFilter);
-  const [filter, setFilter] = useState<Filter>(noFilter);
+  const [start] = useState(linked);
+  const [spool, setSpool] = useState<Spool>(start.spool);
+  const [draft, setDraft] = useState<Filter>(start.filter);
+  const [filter, setFilter] = useState<Filter>(start.filter);
   // The `before` of each page after the first, up to the one shown.
   const [cursors, setCursors] = useState<string[]>([]);
   const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
@@ -272,6 +284,7 @@ export function QueuePanel() {
                   <td className="cardTitle queueMessage" title={item.name}>
                     <strong>{title}</strong>
                     <small>{item.sender || 'Mail system'} → {item.recipient || 'unknown recipient'}</small>
+                    {item.control?.tracking_id && <AppLink className="linkButton" href={messagePath(item.control.tracking_id)} aria-label={`History of ${title} to ${item.recipient || 'unknown'}`}>History</AppLink>}
                   </td>
                   <td className="nowrap" data-label="Queued" title={item.queued_at ? formatDate(item.queued_at) : undefined}>{formatRelative(item.queued_at)}</td>
                   <td className="num" data-label="Attempts">{item.control?.attempts ?? 0}</td>

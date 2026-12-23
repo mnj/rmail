@@ -3247,4 +3247,130 @@ mod tests {
         .await;
         assert!(response.starts_with("HTTP/1.1 404"), "{response}");
     }
+
+    /// `{outcome, ...}` of the messages API for this query, or its refusal.
+    async fn messages(root: &Path, db: &Path, credentials: &str, query: &str) -> (u16, String) {
+        let response = send_request_with_db(
+            root.to_path_buf(),
+            format!("GET /api/messages{query} HTTP/1.1\r\nHost: localhost\r\n{credentials}\r\n"),
+            Some(db.to_string_lossy().into_owned()),
+        )
+        .await;
+        let (head, body) = response.split_once("\r\n\r\n").unwrap();
+        let status = head.split(' ').nth(1).unwrap().parse().unwrap();
+        (status, body.to_string())
+    }
+
+    #[tokio::test]
+    async fn messages_api_searches_and_tells_histories() {
+        use rmail_common::message_trace::{Facts, Outcome};
+        use rmail_common::tracking::{TrackingEvent, TrackingHub, record};
+
+        let td = tempdir().unwrap();
+        let root = td.path();
+        let db = root.join("rmail.db");
+        rmail_common::db::init_db(&db).unwrap();
+        // Nothing has been recorded: an answer, not an error.
+        let (status, body) = messages(root, &db, "", "").await;
+        assert_eq!(status, 200, "{body}");
+        let page: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(page["messages"], json!([]));
+        assert_eq!(page["kept"]["searchable_since_ms"], json!(null));
+        assert_eq!(page["kept"]["days"], json!(30));
+
+        drop(TrackingHub::start(root, "smtpd").unwrap());
+        let events = (0..3).map(|number| {
+            let facts = Facts {
+                sender: Some("ann@remote.test".to_string()),
+                ..Facts::of(format!("bob{number}@example.test"), Outcome::Delivered)
+            };
+            TrackingEvent::about(
+                "smtpd",
+                format!("message-{number}"),
+                "message",
+                "stored",
+                facts,
+            )
+        });
+        record(root, events.collect()).unwrap();
+
+        let (status, body) =
+            messages(root, &db, "", "?q=ann%40remote.test&role=sender&limit=2").await;
+        assert_eq!(status, 200, "{body}");
+        let page: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(page["messages"].as_array().unwrap().len(), 2);
+        let next = page["next"].as_str().unwrap();
+        let (_, body) = messages(
+            root,
+            &db,
+            "",
+            &format!("?q=remote.test&after={next}&limit=2"),
+        )
+        .await;
+        let page: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(page["messages"][0]["id"], "message-0");
+        assert_eq!(page["next"], json!(null));
+        for (query, count) in [
+            ("?q=remote.test&role=recipient", 0),
+            ("?q=bob1&outcome=delivered", 1),
+            ("?outcome=waiting", 0),
+            ("?q=%25", 0),
+            ("?to=5", 0),
+        ] {
+            let (status, body) = messages(root, &db, "", query).await;
+            assert_eq!(status, 200, "{query}: {body}");
+            let page: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(page["messages"].as_array().unwrap().len(), count, "{query}");
+        }
+        for query in [
+            "?role=boss",
+            "?outcome=lost",
+            "?from=yesterday",
+            "?after=x",
+            "?limit=-1",
+            "/show",
+        ] {
+            let (status, body) = messages(root, &db, "", query).await;
+            assert_eq!(status, 400, "{query}: {body}");
+        }
+
+        let (status, body) = messages(root, &db, "", "/show?id=message-1").await;
+        assert_eq!(status, 200, "{body}");
+        let history: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            history["message"]["recipients"][0]["address"],
+            "bob1@example.test"
+        );
+        assert_eq!(history["steps"].as_array().unwrap().len(), 1);
+        let (status, _) = messages(root, &db, "", "/show?id=message-9").await;
+        assert_eq!(status, 404);
+    }
+
+    #[tokio::test]
+    async fn messages_api_is_for_administrators_only() {
+        let td = tempdir().unwrap();
+        let root = td.path();
+        let db = root.join("rmail.db");
+        rmail_common::db::init_db(&db).unwrap();
+        rmail_common::db::add_mailbox(&db, "user@example.test", Some("plain:secret"), None, None)
+            .unwrap();
+        let basic = |who: &str| {
+            let encoded = base64::Engine::encode(&base64::prelude::BASE64_STANDARD, who);
+            format!("Authorization: Basic {encoded}\r\n")
+        };
+        for credentials in [
+            // Anonymous: a header that keeps `as_test_admin` from signing in.
+            "Authorization: \r\n".to_string(),
+            "Cookie: rmail_admin=made-up\r\n".to_string(),
+            basic("user@example.test:secret"),
+            basic("admin:secret"),
+        ] {
+            for query in ["", "?q=user%40example.test", "/show?id=message-1"] {
+                let (status, body) = messages(root, &db, &credentials, query).await;
+                assert_eq!(status, 401, "{credentials}{query}: {body}");
+            }
+        }
+        let (status, _) = messages(root, &db, &basic("admin:test"), "").await;
+        assert_eq!(status, 200);
+    }
 }

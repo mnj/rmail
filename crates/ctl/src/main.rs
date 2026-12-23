@@ -15,6 +15,7 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 mod doctor;
+mod messages;
 mod unit_paths;
 
 const RMAIL_SYSTEMD_UNITS: &[&str] = &[
@@ -318,6 +319,14 @@ enum Commands {
         mail_root: Option<String>,
         #[arg(long, default_value_t = 500)]
         limit: usize,
+    },
+    /// Find out what happened to a message
+    Messages {
+        #[command(subcommand)]
+        action: messages::Action,
+        /// Mail root (defaults to RMAIL_MAIL_ROOT or the configured one)
+        #[arg(long, global = true)]
+        mail_root: Option<String>,
     },
 }
 
@@ -822,7 +831,9 @@ impl Commands {
                     db_path: Some(path.clone()),
                 }));
             }
-            Commands::Watch { mail_root, .. } | Commands::Track { mail_root, .. } => {
+            Commands::Watch { mail_root, .. }
+            | Commands::Track { mail_root, .. }
+            | Commands::Messages { mail_root, .. } => {
                 return Ok(Some(Data {
                     mail_root: Some(mail_root_or_default(mail_root.clone())?),
                     db_path: None,
@@ -1144,6 +1155,9 @@ async fn run(command: Commands, import: Option<String>) -> Result<u8> {
                     terminal::printable_json(&serde_json::to_string(&event)?)
                 );
             }
+        }
+        Commands::Messages { action, mail_root } => {
+            messages::run(Path::new(&mail_root_or_default(mail_root)?), action)?;
         }
         Commands::SendDmarcReports { config } => {
             let cfg_path = config.unwrap_or_else(default_config_path);

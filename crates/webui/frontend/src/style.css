@@ -468,6 +468,41 @@ a.button { text-decoration: none; }
 .rawError code { display: block; margin-top: 4px; }
 .pager { display: flex; align-items: center; justify-content: flex-end; gap: 8px; padding: 12px 16px; border-top: 1px solid var(--border); }
 .pager .muted { margin-right: auto; font-size: 13px; }
+.messageFilter .searchBox { flex: 1 1 260px; }
+.messageFilter .searchBox input { flex: 1 1 auto; max-width: none; width: 100%; }
+.messageFilter .timeLabel { display: inline-flex; align-items: center; gap: 6px; color: var(--text-3); font-size: 13px; }
+.messageTable td { vertical-align: top; }
+.messageFrom { width: 30%; overflow-wrap: anywhere; }
+.messageFrom a { font-weight: 600; }
+.recipientList { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+.recipientList li { display: flex; align-items: flex-start; gap: 10px; }
+.recipientList .pill { flex: none; min-width: 78px; justify-content: center; }
+.recipientList span:not(.pill) { min-width: 0; overflow-wrap: anywhere; padding-top: 2px; }
+.recipientList small { display: block; margin-top: 2px; color: var(--muted); }
+.recipientList strong { display: block; margin-bottom: 2px; }
+.recipientList code, .timeline code { display: block; margin-top: 4px; width: fit-content; max-width: 100%; overflow-wrap: anywhere; white-space: normal; }
+.recipientList.current { padding: 14px 18px; gap: 14px; }
+.messageDetail { display: grid; gap: 14px; justify-items: stretch; }
+.messageDetail > .linkButton { justify-self: start; }
+.messageDetail:focus { outline: none; }
+.messageIds { margin: 0; padding: 12px 18px; border-top: 1px solid var(--border); display: grid; gap: 6px; font-size: 13px; }
+.messageIds > div { display: grid; grid-template-columns: 100px minmax(0, 1fr); gap: 10px; align-items: center; }
+.messageIds dt { color: var(--muted); }
+.messageIds dd { margin: 0; display: flex; align-items: center; gap: 8px; min-width: 0; }
+.messageIds code { overflow-wrap: anywhere; min-width: 0; }
+.timeline { list-style: none; margin: 0; padding: 14px 18px; }
+.timeline li { position: relative; display: grid; grid-template-columns: 170px minmax(0, 1fr); gap: 34px; padding-bottom: 16px; overflow-wrap: anywhere; }
+.timeline li::before { content: ""; position: absolute; left: 182px; top: 6px; width: 10px; height: 10px; border-radius: 50%; background: var(--control-border); z-index: 1; }
+.timeline li:not(:last-child)::after { content: ""; position: absolute; left: 186px; top: 12px; bottom: -8px; width: 2px; background: var(--border); }
+.timeline li.good::before { background: var(--ok); }
+.timeline li.warning::before { background: var(--warn); }
+.timeline li.bad::before { background: var(--danger); }
+.timeline time { color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; padding-top: 1px; }
+.timeline small { display: block; margin-top: 4px; color: var(--muted); }
+.technical { border-top: 1px solid var(--border); }
+.technical summary { padding: 12px 18px; cursor: pointer; color: var(--accent-text); font-weight: 600; font-size: 13px; }
+.technical .tableScroll { max-height: 480px; overflow: auto; }
+.technical td { padding: 6px 16px; font-size: 13px; vertical-align: top; }
 .metricList { padding: 6px 16px 14px; display: grid; gap: 2px; }
 .metric span small { display: block; margin-top: 2px; color: var(--muted); white-space: normal; overflow-wrap: anywhere; }
 .outboundTable { min-width: 720px; border-top: 1px solid var(--border); }
@@ -622,6 +657,12 @@ div.logView pre { margin: 0; padding: 6px 14px; white-space: pre-wrap; word-brea
   .queueFilter input { flex-basis: 130px; max-width: none; }
   .queueFilter .button { flex: 1 1 100%; }
   .selectionActions { margin-left: 0; }
+  .messageFilter > * { flex: 1 1 100%; }
+  .messageFilter .timeLabel input { flex: 1; }
+  .timeline li { grid-template-columns: minmax(0, 1fr); gap: 2px; padding-left: 22px; }
+  .timeline li::before { left: 0; }
+  .timeline li:not(:last-child)::after { left: 4px; }
+  .messageIds > div { grid-template-columns: minmax(0, 1fr); gap: 2px; }
   .logLine { grid-template-columns: 70px 1fr; }
   .logLine .logFields { grid-column: 1 / -1; }
   .endpointList > div { flex-direction: column; align-items: flex-start; gap: 2px; padding: 10px 0; }

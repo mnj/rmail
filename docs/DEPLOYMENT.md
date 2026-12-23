@@ -1333,6 +1333,38 @@ Durable history is bounded through the `global.tracking.*` settings: `retention_
 age and count limits, while `prune_interval_seconds` and `prune_batch_size` control incremental
 cleanup. Setting either retention limit to zero disables that individual limit.
 
+### What happened to a message
+
+The console's **Messages** page and `rmail_ctl messages` answer that from the same history:
+
+```bash
+sudo rmail_ctl messages search ann@example.org                       # sent or received
+sudo rmail_ctl messages search example.org --role recipient --outcome waiting
+sudo rmail_ctl messages search '<20261224.1@example.org>' --since 3d
+sudo rmail_ctl messages show message-19abc123                        # --events adds the SMTP dialogue
+```
+
+- Search for a whole address or how it starts, a domain, a Message-ID, a tracking ID or the name of a
+  queue file, and narrow the list by outcome and time. Letters are matched as they are: there are no
+  wildcards. Both commands take `--json`.
+- A history starts with where the message is now for each recipient, for example that the server for
+  `example.net` answered `451 4.7.1` and when the next try is. Below it are the steps, oldest first:
+  refusals and greylisting with the reply that was given, the reason for Junk (DMARC, the content
+  scanner, a filter rule or the classifier), folders chosen by filters, forwarding, each attempt to
+  send it, reports to the sender, and what administrators did in the queue. Copies, reports and
+  automatic replies link to the message they came from.
+- **What is kept**: envelope senders and recipients, Message-IDs, folder and server names, and what
+  the servers and filters answered. Subjects and message content are never recorded. It is removed
+  after the limits above.
+- Only administrators can see it, in the console after signing in and on the server as a user who
+  may read the mail root.
+- Services never wait for the history. If the disk cannot keep up, steps are left out of it, and mail
+  goes on.
+- After an update from a version without this page, older messages are not converted. They can still
+  be opened by their tracking ID, and the page says from when on searches are complete. Services of
+  both versions can run side by side; what an older one does is missing from the searches until it
+  is restarted.
+
 Outbound transport security:
 
 - rMail advertises and relays RFC 8689 `REQUIRETLS`; such messages are never sent over plaintext, and the next hop must advertise `REQUIRETLS`
@@ -1458,7 +1490,7 @@ probe paths at the reverse proxy or firewall because readiness details are inten
 operators.
 
 The admin console uses dedicated browser routes for its main operating areas: `/` (overview),
-`/accounts`, `/routing`, `/domains`, `/delivery`, `/organization`, `/settings`, `/certificates`,
+`/accounts`, `/routing`, `/domains`, `/delivery`, `/messages`, `/organization`, `/settings`, `/certificates`,
 `/observability`, and `/system`. These routes are served through the same single-page frontend, so a reverse proxy should pass unknown non-API paths to
 `rmail_web` rather than returning its own 404 page.
 
@@ -1488,6 +1520,9 @@ sudo rmail_queuectl delete --spool queue --pattern '1712*'
   not requeued: it would only fail again and send a second report.
 - `rmail_queuectl` exits with a non-zero status when a chosen message could not be changed or opened,
   when a named one had moved on, or when nothing was changed. No match for a filter is not an error.
+
+**History** at a message in the queue opens what happened to it so far (see
+[What happened to a message](#what-happened-to-a-message)).
 
 ### Settings and admin access
 

@@ -1,13 +1,14 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { Activity, FolderTree, Gauge, Globe, LockKeyhole, LogOut, Menu, Monitor, Moon, Network, Send, Server, SlidersHorizontal, Sun, Users, X } from 'lucide-react';
+import { Activity, FolderTree, Gauge, Globe, History, LockKeyhole, LogOut, Menu, Monitor, Moon, Network, Send, Server, SlidersHorizontal, Sun, Users, X } from 'lucide-react';
 import { api, ApiError, DnsChecks, errorMessage, failingRequired, onUnauthorized, QueueSummary, Service, Session, SettingsView, stoppedServices } from './api';
-import { confirmLeave, FeedbackProvider, Field, ignoreHeldEnter, useResource } from './ui';
+import { confirmLeave, FeedbackProvider, Field, ignoreHeldEnter, openPath, useResource } from './ui';
 import { OverviewPage } from './pages/Overview';
 import { AccountsPage } from './pages/Accounts';
 import { RoutingPage } from './pages/Routing';
 import { DomainsPage } from './pages/Domains';
 import { DeliveryPage } from './pages/Delivery';
+import { MessagesPage } from './pages/Messages';
 import { SettingsPage } from './pages/Settings';
 import { CertificatesPage } from './pages/Certificates';
 import { OrganizationPage } from './pages/Organization';
@@ -15,7 +16,7 @@ import { ObservabilityPage } from './pages/Observability';
 import { AdminCredentialsForm, SystemPage } from './pages/System';
 import './style.css';
 
-export type Page = 'overview' | 'accounts' | 'routing' | 'domains' | 'delivery' | 'organization' | 'settings' | 'certificates' | 'observability' | 'system';
+export type Page = 'overview' | 'accounts' | 'routing' | 'domains' | 'delivery' | 'messages' | 'organization' | 'settings' | 'certificates' | 'observability' | 'system';
 
 const pageMeta: Record<Page, { path: string; label: string; description: string; icon: React.ElementType }> = {
   overview: { path: '/', label: 'Overview', description: 'Health, storage and delivery at a glance.', icon: Gauge },
@@ -23,6 +24,7 @@ const pageMeta: Record<Page, { path: string; label: string; description: string;
   routing: { path: '/routing', label: 'Routing', description: 'Aliases, catchalls and outbound delivery routes.', icon: Network },
   domains: { path: '/domains', label: 'Domains & DNS', description: 'DKIM signing keys and the DNS records to publish for each domain.', icon: Globe },
   delivery: { path: '/delivery', label: 'Delivery', description: 'Inspect and recover the outbound queue.', icon: Send },
+  messages: { path: '/messages', label: 'Messages', description: 'Find out what happened to a message.', icon: History },
   organization: { path: '/organization', label: 'Organization', description: 'Choose, download and test the local or hosted models that suggest folders for new mail.', icon: FolderTree },
   settings: { path: '/settings', label: 'Settings', description: 'Listeners, TLS, authentication, limits and filtering. Stored in the database.', icon: SlidersHorizontal },
   certificates: { path: '/certificates', label: 'Certificates', description: 'Automatic certificates from Let\'s Encrypt or another ACME CA, renewed and reloaded without restarts.', icon: LockKeyhole },
@@ -32,7 +34,7 @@ const pageMeta: Record<Page, { path: string; label: string; description: string;
 
 const navGroups: { label: string; pages: Page[] }[] = [
   { label: 'Workspace', pages: ['overview'] },
-  { label: 'Mail', pages: ['accounts', 'routing', 'domains', 'delivery', 'organization'] },
+  { label: 'Mail', pages: ['accounts', 'routing', 'domains', 'delivery', 'messages', 'organization'] },
   { label: 'Server', pages: ['settings', 'certificates', 'observability', 'system'] },
 ];
 
@@ -204,7 +206,11 @@ function Console({ session, setSession }: { session: Session; setSession: (sessi
   /** `query` tells the page what to show first, and stays in its address. */
   const navigate = useCallback(async (next: Page, query?: Record<string, string>) => {
     setMobileNav(false);
-    if (next === pageRef.current) return;
+    if (next === pageRef.current) {
+      // Back to the start of a page that keeps its state in the address.
+      if (next === 'messages' && window.location.search) openPath(pageMeta[next].path);
+      return;
+    }
     if (!await confirmLeave()) return;
     window.history.pushState({}, '', pageMeta[next].path + (query ? `?${new URLSearchParams(query)}` : ''));
     setPage(next);
@@ -261,6 +267,7 @@ function Console({ session, setSession }: { session: Session; setSession: (sessi
         {page === 'routing' && <RoutingPage />}
         {page === 'domains' && <DomainsPage />}
         {page === 'delivery' && <DeliveryPage />}
+        {page === 'messages' && <MessagesPage />}
         {page === 'organization' && <OrganizationPage />}
         {page === 'settings' && <SettingsPage />}
         {page === 'certificates' && <CertificatesPage />}

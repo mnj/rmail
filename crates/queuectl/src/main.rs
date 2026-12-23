@@ -5,6 +5,7 @@ use clap::{Parser, Subcommand};
 use rmail_common::config::{Config, StoragePaths, default_config_path, default_mail_root};
 use rmail_common::db;
 use rmail_common::terminal::{printable, printable_json, printable_lines};
+use rmail_queue_manager::history;
 use rmail_queue_manager::spool::{self, Action, Entry, Filter, Outcome, Selection, Spool};
 use serde_json::json;
 use std::fs;
@@ -515,7 +516,7 @@ fn cmd_change(root: &Path, target: &Target, action: Action) -> Result<()> {
     let mut total = Outcome::default();
     let mut stopped = Ok(());
     for chunk in names.chunks(spool::MAX_ACTION) {
-        match spool::apply(root, spool, chunk, action) {
+        match history::apply(root, spool, chunk, action) {
             Ok(outcome) => {
                 total.affected += outcome.affected;
                 total.skipped.extend(outcome.skipped);

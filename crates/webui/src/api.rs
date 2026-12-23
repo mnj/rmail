@@ -31,6 +31,7 @@ pub(crate) mod checkup;
 mod discovery;
 pub(crate) mod dnscheck;
 mod feedback;
+mod messages;
 mod organization;
 mod queue;
 mod security;
@@ -112,6 +113,8 @@ pub(crate) fn router(state: Shared) -> Router {
         .route("/api/queue/summary", get(queue::summary))
         .route("/api/queue/names", get(queue::names))
         .route("/api/queue/action", post(queue::action))
+        .route("/api/messages", get(messages::search))
+        .route("/api/messages/show", get(messages::show))
         .route(
             "/api/accounts",
             get(accounts)
