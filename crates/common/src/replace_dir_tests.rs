@@ -1,12 +1,25 @@
 use super::*;
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::mpsc::Receiver;
 
 thread_local! {
+    /// Makes [`linger`] keep the locks that this thread hands it next until the
+    /// sender is dropped, however slow the disk is.
+    pub(crate) static RELEASE: Cell<Option<Receiver<()>>> = const { Cell::new(None) };
     /// Pretend that the file system cannot swap two directories.
     pub(crate) static NO_EXCHANGE: Cell<bool> = const { Cell::new(false) };
     /// How many more changes to the file system succeed.
     pub(crate) static STEPS_LEFT: Cell<usize> = const { Cell::new(usize::MAX) };
+}
+
+/// `pause`, or waiting for the sender of [`RELEASE`] when there is one.
+pub(super) fn until_released(pause: impl FnOnce() + Send) -> impl FnOnce() + Send {
+    let release = RELEASE.take();
+    move || match release {
+        Some(release) => drop(release.recv()),
+        None => pause(),
+    }
 }
 
 pub(super) fn fail_when_asked() -> io::Result<()> {

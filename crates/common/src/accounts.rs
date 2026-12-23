@@ -794,6 +794,8 @@ mod tests {
                 let begun = note(&conn, WHO).unwrap().unwrap();
                 set_aside(&root, WHO, &begun.kept_as, &begun.record).unwrap();
             }
+            let (locked, until) = std::sync::mpsc::channel();
+            crate::replace_dir::tests::RELEASE.set(Some(until));
             remove(&db, &root, WHO).unwrap();
             assert!(try_to_write(&session).is_err(), "{moved_before}");
             // The address can be used at once.
@@ -802,7 +804,10 @@ mod tests {
                 .unwrap();
             assert!(try_to_write(&session).is_err(), "{moved_before}");
             let mut waited = false;
-            settle(|| waited = true);
+            settle(|| {
+                drop(locked);
+                waited = true;
+            });
             assert!(waited);
             try_to_write(&session).unwrap();
         }

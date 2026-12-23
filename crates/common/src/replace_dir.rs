@@ -338,8 +338,11 @@ pub(crate) fn linger(held: Vec<rusqlite::Connection>) {
     }
     *now += count;
     drop(now);
+    let pause = || std::thread::sleep(LINGER);
+    #[cfg(test)]
+    let pause = tests::until_released(pause);
     std::thread::spawn(move || {
-        std::thread::sleep(LINGER);
+        pause();
         drop(held);
         *lingering() -= count;
         RELEASED.notify_all();
