@@ -311,7 +311,7 @@ fn prepare_put(
     let own = addresses(app, owner);
     let uid = uid_of(&calendar);
     let replaces_another = current.is_some_and(|object| object.uid != uid);
-    let (before, other) = if replaces_another {
+    let (mut before, other) = if replaces_another {
         let before = current
             .and_then(|object| text::parse(&object.data).ok())
             .filter(|calendar| involves(calendar, &own));
@@ -329,6 +329,10 @@ fn prepare_put(
     let involved = involves(&calendar, &own);
     if !involved && before.is_none() {
         return Ok((unchanged(ScheduleTag::None), Vec::new()));
+    }
+    // Another name for the same time zone is no change to tell anyone of.
+    if let Some(before) = &mut before {
+        crate::eas::zone::follow_names(before, &calendar);
     }
     let mut changed = itip::strip_force_send(&mut calendar);
     // Clients raise SEQUENCE when only a reminder changed, too.

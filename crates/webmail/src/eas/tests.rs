@@ -2167,6 +2167,72 @@ async fn a_removed_accounts_devices_go_with_it() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn another_name_for_the_zone_is_no_news_to_guests() {
+    use rmail_common::dav::store;
+    let td = tempfile::tempdir().unwrap();
+    let (state, mut received) = sending_phone(&td, |_| ()).await;
+    let conn = rmail_common::jmap::store::open(&state.mail_root, "example.test", "user").unwrap();
+    let default = store::default_calendar(&conn).unwrap();
+    store::put(
+        &conn,
+        &default,
+        "team.ics",
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VTIMEZONE\r\nTZID:Romance Standard Time\r\n\
+         BEGIN:STANDARD\r\nDTSTART:16010101T030000\r\nTZOFFSETFROM:+0200\r\nTZOFFSETTO:+0100\r\nRRULE:FREQ=YEARLY;BYDAY=-1SU;BYMONTH=10\r\nEND:STANDARD\r\n\
+         BEGIN:DAYLIGHT\r\nDTSTART:16010101T020000\r\nTZOFFSETFROM:+0100\r\nTZOFFSETTO:+0200\r\nRRULE:FREQ=YEARLY;BYDAY=-1SU;BYMONTH=3\r\nEND:DAYLIGHT\r\n\
+         END:VTIMEZONE\r\nBEGIN:VEVENT\r\nUID:team\r\nSEQUENCE:4\r\n\
+         DTSTART;TZID=Romance Standard Time:20260113T090000\r\nDTEND;TZID=Romance Standard Time:20260113T100000\r\n\
+         RRULE:FREQ=WEEKLY\r\nEXDATE;TZID=Romance Standard Time:20260120T090000\r\nSUMMARY:Team\r\n\
+         ORGANIZER:mailto:user@example.test\r\nATTENDEE;PARTSTAT=ACCEPTED:mailto:user@example.test\r\n\
+         ATTENDEE;PARTSTAT=ACCEPTED:mailto:bob@remote.test\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+        &|_| true,
+    )
+    .unwrap()
+    .unwrap();
+    let calendar = folder_ids(&state).await["8"].clone();
+    let (_, key) = exchange(&state, &calendar, "0", Vec::new()).await;
+    let (first, key) = exchange(&state, &calendar, &key, Vec::new()).await;
+    let mut data = first
+        .child("AirSync:Commands")
+        .and_then(|commands| commands.child("AirSync:Add"))
+        .and_then(|add| add.child("AirSync:ApplicationData"))
+        .unwrap()
+        .clone();
+    let change = |data: &Element| {
+        vec![item(
+            "AirSync:Change",
+            ("AirSync:ServerId", "team.ics"),
+            data.clone(),
+        )]
+    };
+    let get = || {
+        store::object(&conn, &default, "team.ics")
+            .unwrap()
+            .unwrap()
+            .data
+    };
+    data.push(Element::text("Calendar:Reminder", "30"));
+    let (_, key) = exchange(&state, &calendar, &key, change(&data)).await;
+    let now = get();
+    assert!(
+        now.contains("TRIGGER:-PT30M")
+            && now.contains("DTSTART;TZID=Europe/")
+            && now.contains("SEQUENCE:4\r\n"),
+        "{now}"
+    );
+    // The first that Bob hears of is the new title.
+    data.children.retain(|c| !c.is("Calendar:Subject"));
+    data.push(Element::text("Calendar:Subject", "Whole team"));
+    exchange(&state, &calendar, &key, change(&data)).await;
+    let (_, message) = received.recv().await.unwrap();
+    assert!(
+        message.contains("Subject: Invitation: Whole team"),
+        "{message}"
+    );
+    assert!(received.try_recv().is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_sent_message_without_a_copy_was_still_sent() {
     let td = tempfile::tempdir().unwrap();
     let (state, mut received) = sending_phone(&td, |root| {

@@ -4,6 +4,8 @@
 //! both directions go through `Rules`: the offsets and the two clock
 //! changes of a year.
 
+use std::collections::BTreeSet;
+
 use base64::Engine;
 use chrono::{DateTime, Datelike, Days, NaiveDate, NaiveDateTime, Offset, TimeZone, Timelike};
 use chrono_tz::Tz;
@@ -518,11 +520,10 @@ pub(super) fn named(tzid: &str) -> Option<Tz> {
     }
 }
 
-/// Name the IANA zone wherever a calendar uses a TZID of its own
-/// (Outlook's "W. Europe Standard Time"), found by what the VTIMEZONE says.
-/// The rest of rMail reads only IANA names. Zones that match none stay.
-pub(super) fn name_zones(calendar: &mut Component) {
-    let mut names: Vec<(String, &'static str)> = Vec::new();
+/// The zones `calendar` describes under names of its own, such as Outlook's,
+/// each with the IANA zone it means.
+fn own_names(calendar: &Component) -> Vec<(String, &'static str)> {
+    let mut names = Vec::new();
     for zone in calendar.components.iter().filter(|c| c.name == "VTIMEZONE") {
         let Some(tzid) = zone.property("TZID").map(|p| p.value.trim().to_string()) else {
             continue;
@@ -538,9 +539,38 @@ pub(super) fn name_zones(calendar: &mut Component) {
             names.push((tzid, tz.name()));
         }
     }
+    names
+}
+
+/// Name the IANA zone wherever a calendar uses a TZID of its own
+/// (Outlook's "W. Europe Standard Time"), found by what the VTIMEZONE says.
+/// The rest of rMail reads only IANA names. Zones that match none stay.
+pub(super) fn name_zones(calendar: &mut Component) {
+    let names = own_names(calendar);
+    rename(calendar, &names);
+}
+
+/// Name the zones of `before` as `after`, a later version of it, does where
+/// that has replaced a name by the IANA one (see [`name_zones`]), so that
+/// comparing the two shows only what changed.
+pub(crate) fn follow_names(before: &mut Component, after: &Component) {
+    let mut names = own_names(before);
     if names.is_empty() {
         return;
     }
+    let used: BTreeSet<&str> = after
+        .components
+        .iter()
+        .filter(|component| component.name != "VTIMEZONE")
+        .flat_map(|component| &component.properties)
+        .filter_map(|property| property.param("TZID"))
+        .map(str::trim)
+        .collect();
+    names.retain(|(own, name)| used.contains(name) && !used.contains(own.as_str()));
+    rename(before, &names);
+}
+
+fn rename(calendar: &mut Component, names: &[(String, &'static str)]) {
     for component in &mut calendar.components {
         if component.name == "VTIMEZONE" {
             continue;

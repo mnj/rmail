@@ -22,7 +22,7 @@ mod search;
 mod smart;
 mod state;
 pub(crate) mod wbxml;
-mod zone;
+pub(crate) mod zone;
 
 use std::sync::Arc;
 use std::time::Duration;
