@@ -515,11 +515,13 @@ fn cmd_change(root: &Path, target: &Target, action: Action) -> Result<()> {
     }
     let mut total = Outcome::default();
     let mut stopped = Ok(());
+    let mut events = Vec::new();
     for chunk in names.chunks(spool::MAX_ACTION) {
         match history::apply(root, spool, chunk, action) {
-            Ok(outcome) => {
-                total.affected += outcome.affected;
-                total.skipped.extend(outcome.skipped);
+            Ok(done) => {
+                total.affected += done.outcome.affected;
+                total.skipped.extend(done.outcome.skipped);
+                events.extend(done.events);
             }
             Err(error) => {
                 stopped = Err(error);
@@ -530,6 +532,11 @@ fn cmd_change(root: &Path, target: &Target, action: Action) -> Result<()> {
     println!("{done}: {}", total.affected);
     for skipped in &total.skipped {
         println!("skipped {}: {}", skipped.name, printable(&skipped.reason));
+    }
+    if let Err(error) = rmail_common::tracking::record(root, events) {
+        eprintln!(
+            "Warning: this was done, but the history of the messages does not say so: {error:#}"
+        );
     }
     stopped?;
     // Of messages picked by a filter, some being delivered meanwhile is normal.

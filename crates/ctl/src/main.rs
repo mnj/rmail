@@ -12,7 +12,7 @@ use rmail_common::{
 };
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 mod doctor;
 mod messages;
@@ -739,6 +739,11 @@ fn start(command: Commands) -> Result<u8> {
         .enable_all()
         .build()?
         .block_on(run(command, import));
+    if !rmail_common::tracking::finish_notes(Duration::from_secs(30)) {
+        eprintln!(
+            "Warning: the message history is locked, so it does not say what this did to scheduled messages"
+        );
+    }
     match result {
         Err(error) if switched && permission_denied(&error) => {
             Err(error.context(denied_hint(backup_file.as_deref())))

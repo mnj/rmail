@@ -8,6 +8,7 @@ use clap::Subcommand;
 use rmail_common::message_trace::{
     self, Coverage, Found, History, Level, Outcome, Recipient, Role, Search, Summary,
 };
+use rmail_common::shell::command;
 use rmail_common::terminal::{printable, printable_json};
 
 #[derive(Subcommand)]
@@ -196,7 +197,25 @@ fn list(found: &Found, coverage: &Coverage) -> String {
         }
     }
     if found.messages.is_empty() {
-        out += "No messages found.\n";
+        out += match found.next {
+            Some(_) => "None found among the latest messages.\n",
+            None => "No messages found.\n",
+        };
+    }
+    if !found.counted.is_empty() {
+        out += "Of senders that were refused again and again, the rest was only counted:\n";
+        for counted in &found.counted {
+            let address = match counted.address.as_str() {
+                "" => "many addresses",
+                address => address,
+            };
+            out += &format!(
+                "    {address}: {} more from {} to {}\n",
+                counted.attempts,
+                time(counted.from_ms),
+                time(counted.last_ms)
+            );
+        }
     }
     if found.too_many_addresses {
         out += "More addresses start like this; type more of the one you want.\n";
@@ -237,11 +256,15 @@ fn tell(history: &History, events: bool) -> Result<String> {
             out += "\nNow\n";
             for recipient in &message.recipients {
                 out += &format!("  {}\n", state(recipient));
-                if let Some(queued) = &recipient.queued {
-                    out += &format!(
-                        "    in the queue: rmail_queuectl show {}\n",
-                        printable(&queued.name)
-                    );
+                if let Some(queued) = &recipient.queued
+                    && let Some(command) = command("rmail_queuectl show {}", &[&queued.name])
+                {
+                    let place = match queued.spool {
+                        "failed" => "set aside after the last try",
+                        "inflight" => "being sent",
+                        _ => "in the queue",
+                    };
+                    out += &format!("    {place}: {command}\n");
                 }
             }
         }
@@ -263,8 +286,12 @@ fn tell(history: &History, events: bool) -> Result<String> {
             out += &format!("                       {}\n", printable(detail));
         }
         if let Some(due) = step.due_at {
+            let what = match step.level {
+                Level::Warning => "next try",
+                _ => "planned for",
+            };
             out += &format!(
-                "                       until {}\n",
+                "                       {what} {}\n",
                 time(due.saturating_mul(1000))
             );
         }
@@ -372,5 +399,59 @@ mod tests {
             assert!(text.contains("550 5.1.1 No"), "{text}");
             assert!(!text.contains(['\u{1b}', '\u{202e}']), "{text:?}");
         }
+    }
+
+    #[test]
+    fn a_message_is_said_to_be_where_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        drop(TrackingHub::start(root, "smtpd").unwrap());
+        for (id, spool) in [("one", "maildrop/queue"), ("two", "failed")] {
+            let spool = root.join("outbound").join(spool);
+            std::fs::create_dir_all(&spool).unwrap();
+            std::fs::write(spool.join(format!("{id}.eml")), "x").unwrap();
+            let facts = Facts {
+                queue_file: Some(format!("{id}.eml")),
+                due_at: Some(1_790_000_000),
+                ..Facts::of("bob@remote.test", Outcome::Waiting)
+            };
+            let event = TrackingEvent::about("outbound", id, "delivery", "retry_scheduled", facts);
+            record(root, vec![event]).unwrap();
+        }
+        let told = |id: &str| {
+            let history = message_trace::history(root, id).unwrap().unwrap();
+            tell(&history, false).unwrap()
+        };
+        let one = told("one");
+        assert!(
+            one.contains("in the queue: rmail_queuectl show one.eml"),
+            "{one}"
+        );
+        assert!(
+            one.contains("   next try 20") && !one.contains("until"),
+            "{one}"
+        );
+        let two = told("two");
+        assert!(
+            two.contains("set aside after the last try: rmail_queuectl show two.eml"),
+            "{two}"
+        );
+    }
+
+    #[test]
+    fn refusals_that_were_only_counted_are_mentioned() {
+        let found = Found {
+            counted: vec![message_trace::CountedRefusals {
+                address: "192.0.2.9".to_string(),
+                from_ms: 0,
+                last_ms: 1_000,
+                attempts: 650,
+            }],
+            next: Some("5.1".to_string()),
+            ..Default::default()
+        };
+        let listed = list(&found, &Coverage::default());
+        assert!(listed.contains("192.0.2.9: 650 more from "), "{listed}");
+        assert!(listed.contains("None found among the latest"), "{listed}");
     }
 }

@@ -1091,7 +1091,8 @@ impl Session {
                 recipient: Some(rcpt.to_string()),
                 ..Default::default()
             };
-            // The reason is the account's own text and stays out of here.
+            // The reply that gives the script's reason is a step of its own.
+            // When there is none, the reason is only in the report.
             self.record("rejected_by_filter", facts, None);
             report.refusals.push(Refusal {
                 rcpt: rcpt.to_string(),

@@ -1329,9 +1329,12 @@ SMTP phases and commands, reply codes, message IDs, and cumulative RX/TX bytes. 
 a streaming format for pipes and minimal terminals. AUTH payloads and message bodies are not
 recorded.
 
-Durable history is bounded through the `global.tracking.*` settings: `retention_days` and `max_events` set the
-age and count limits, while `prune_interval_seconds` and `prune_batch_size` control incremental
-cleanup. Setting either retention limit to zero disables that individual limit.
+Durable history is bounded through the `global.tracking.*` settings: `retention_days` and `max_events`
+set the age and count limits, and `max_refused_events` (200,000) is a separate count limit for mail
+that was refused or never finished, so that a flood of it does not shorten the history of the mail
+that arrived. Zero disables a limit. Every `prune_interval_seconds` one of the services removes what
+is over the limits, in short steps of at most `prune_batch_size` rows with pauses between them; the
+others do not wait for it longer than a step takes.
 
 ### What happened to a message
 
@@ -1358,12 +1361,17 @@ sudo rmail_ctl messages show message-19abc123                        # --events 
   after the limits above.
 - Only administrators can see it, in the console after signing in and on the server as a user who
   may read the mail root.
-- Services never wait for the history. If the disk cannot keep up, steps are left out of it, and mail
-  goes on.
+- An address that is refused again and again has its first 50 refusals of each hour recorded one by
+  one; the others are only counted, and the count is shown with the results. An IPv6 `/64` is one
+  address here. If a message from it is taken after all, that message has its history like any other.
+- Services never wait for the history, not even when they start. While the database is locked they
+  keep the steps in memory, up to 8,192 of them; only beyond that are steps left out, and mail goes on.
+  A `rmail_queuectl` command that cannot record what it did within 30 seconds says so.
 - After an update from a version without this page, older messages are not converted. They can still
   be opened by their tracking ID, and the page says from when on searches are complete. Services of
   both versions can run side by side; what an older one does is missing from the searches until it
-  is restarted.
+  is restarted. After going back to an older version for a while, searches are complete again only
+  from the next update on, and the page shows that time.
 
 Outbound transport security:
 

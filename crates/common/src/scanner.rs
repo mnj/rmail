@@ -216,10 +216,14 @@ async fn scan_rspamd(
     let parsed: RspamdResponse = resp.json().await?;
     let action = parsed.action.unwrap_or_else(|| "no action".to_string());
     let action_lc = action.to_ascii_lowercase();
-    let reason = Some(format!(
-        "rspamd action={} score={:?} required={:?}",
-        action, parsed.score, parsed.required_score
-    ));
+    let mut reason = format!("rspamd: {action}");
+    if let Some(score) = parsed.score {
+        reason += &format!(", score {score}");
+        if let Some(required) = parsed.required_score {
+            reason += &format!(" of {required}");
+        }
+    }
+    let reason = Some(reason);
 
     let headers = vec![
         ("X-Rspamd-Action".to_string(), action.clone()),
@@ -439,6 +443,11 @@ mod tests {
             .await
             .expect("scan");
         assert_eq!(verdict.action, ScanAction::Quarantine);
+        // Administrators read it.
+        assert_eq!(
+            verdict.reason.as_deref(),
+            Some("rspamd: add header, score 7.1 of 6")
+        );
         assert!(verdict.headers.iter().any(|(k, _)| k == "X-Rspamd-Action"));
         server.await.expect("server");
     }

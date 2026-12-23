@@ -63,6 +63,8 @@ struct Kept {
     /// Zero for no limit.
     days: u32,
     events: u64,
+    /// Of mail that was refused or never finished; in addition.
+    refused_events: u64,
 }
 
 pub(super) async fn search(State(state): State<Shared>, Query(params): Query<Listing>) -> Response {
@@ -80,6 +82,7 @@ pub(super) async fn search(State(state): State<Shared>, Query(params): Query<Lis
                     coverage: message_trace::coverage(&root)?,
                     days: limits.retention_days,
                     events: limits.max_events,
+                    refused_events: limits.max_refused_events,
                 },
             })
         })

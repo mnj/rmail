@@ -637,20 +637,11 @@ impl Session {
     }
 
     /// Abandon the transaction after a rejected message; the client must
-    /// start over with MAIL.
+    /// start over with MAIL. Until then, what is said still belongs to the
+    /// history of that message.
     fn abort_transaction(&mut self) {
-        self.tx.rcpts.clear();
-        self.tx.given_rcpts.clear();
-        self.tx.groups.clear();
-        self.tx.release_at = None;
-        self.tx.mt_priority = None;
-        self.tx.deliver_by = None;
-        self.tx.mail_from = None;
-        self.tx.active = false;
-        self.tx.bdat_buffer = Vec::new();
-        self.tx.bdat_started = false;
-        self.tx.pace = None;
-        self.tx.memory.release();
+        // All of it: whatever stays would be said of the next message.
+        self.tx = Transaction::default();
     }
 
     /// Whose share of the memory for large messages this session uses.

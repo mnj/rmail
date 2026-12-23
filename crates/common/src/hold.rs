@@ -1098,8 +1098,9 @@ impl Shared {
                         "id": held.id,
                         "user": held.user,
                     });
+                    tokio::task::spawn_blocking(move || claim.remove()).await??;
                     note_cancelled(&self.mail_root, &held, "held_removed");
-                    return tokio::task::spawn_blocking(move || claim.remove()).await?;
+                    return Ok(());
                 }
                 let refused = refused.map_or(&[][..], |refused| &refused.recipients);
                 let next = held.after(now, refused, Rest::of(&error));
@@ -1260,8 +1261,8 @@ pub fn stop_sending(mail_root: &Path, id: &str) -> Result<Option<bool>> {
     }
     let mut held = claim.held.clone();
     held.recipients.clear();
-    note_cancelled(mail_root, &held, "taken_back");
     claim.save(held)?;
+    note_cancelled(mail_root, &claim.held, "taken_back");
     finish_submission(mail_root, &claim.held);
     Ok(Some(true))
 }

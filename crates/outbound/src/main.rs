@@ -864,7 +864,8 @@ async fn process_claim(
         attempt: Some(control.attempts),
         ..Default::default()
     };
-    emit("attempting", Outcome::Waiting, None, None, attempt);
+    let note = format!("attempt {} for {fname}", control.attempts);
+    emit("attempting", Outcome::Waiting, Some(note), None, attempt);
     let outcome = match inspected {
         Ok(message) => {
             process_file(
@@ -884,7 +885,8 @@ async fn process_claim(
                 host: Some(handoff.remote_mta.clone()),
                 ..Default::default()
             };
-            emit("delivered", Outcome::Delivered, None, Some(250), facts);
+            let note = Some(fname.clone());
+            emit("delivered", Outcome::Delivered, note, Some(250), facts);
             // RFC 3461 §6.2.3: a DSN-capable next hop now owns success
             // reports. RFC 2852 asks for a relayed DSN when the deadline
             // stops being tracked or a trace was requested.
@@ -4378,7 +4380,7 @@ mod tests {
         )
         .unwrap();
 
-        let far = |outcome: Outcome| {
+        let far = |outcome: Outcome, state: &'static str| {
             let base = base.clone();
             async move {
                 // The hub writes a moment later.
@@ -4391,18 +4393,24 @@ mod tests {
                     };
                     let found = search(&base, &by).unwrap().messages;
                     if let Some(message) = found.first()
-                        && message.recipients[0].reason.is_some() == (outcome == Outcome::Waiting)
+                        && message.recipients[0].state == state
                     {
                         return message.recipients[0].clone();
                     }
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
-                panic!("never {outcome:?}");
+                panic!("never {state}");
             }
         };
         let hub = Arc::new(TrackingHub::start(&base, "outbound").unwrap());
         let mut before = queued;
-        for outcome in [Outcome::Waiting, Outcome::Delivered] {
+        for (outcome, state) in [
+            (
+                Outcome::Waiting,
+                "Waiting: the server for history.test did not take it yet",
+            ),
+            (Outcome::Delivered, "Taken by 127.0.0.1"),
+        ] {
             let eml = spool("maildrop/inflight").join(&name);
             let json = rmail_common::outbound::control_path_for_eml(&eml);
             std::fs::rename(rmail_common::outbound::control_path_for_eml(&before), &json).unwrap();
@@ -4420,20 +4428,16 @@ mod tests {
             ))
             .await;
             before = spool("maildrop/queue").join(&name);
-            let now = far(outcome).await;
+            let now = far(outcome, state).await;
             assert_eq!(now.outcome, outcome);
             if outcome == Outcome::Waiting {
-                assert_eq!(
-                    now.state,
-                    "Waiting: the server for history.test did not take it yet"
-                );
                 let reason = now.reason.unwrap();
                 assert!(reason.contains("451 4.7.1"), "{reason}");
                 assert!(now.due_at.unwrap() > Utc::now().timestamp());
                 assert_eq!(now.queued.unwrap().spool, "queue");
             } else {
-                assert_eq!(now.state, "Taken by 127.0.0.1");
                 assert!(now.queued.is_none());
+                assert_eq!(now.reason, None);
             }
         }
         server.await.unwrap();
@@ -4452,6 +4456,24 @@ mod tests {
             ]
         );
         assert!(told.steps[3].due_at.is_some());
+        // Those who watch the queue read more about it than the timeline has.
+        let notes: Vec<_> = told
+            .events
+            .iter()
+            .filter(|event| matches!(event.phase.as_str(), "attempting" | "delivered"))
+            .filter(|event| event.kind == "delivery")
+            .map(|event| event.detail.clone().unwrap())
+            .collect();
+        let file = name.to_string_lossy();
+        assert_eq!(
+            notes,
+            [
+                format!("attempt 1 for {file}"),
+                format!("attempt 2 for {file}"),
+                file.to_string()
+            ]
+        );
+        assert!(told.steps[4].detail.is_none() && told.steps[5].detail.is_none());
         // The commands and replies are there too.
         assert!(told.events.iter().any(|event| event.kind == "reply"));
     }

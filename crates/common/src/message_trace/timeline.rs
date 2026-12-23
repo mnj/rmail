@@ -8,10 +8,10 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 
 use super::{
-    Facts, Limit, Match, Outcome, SEARCH_TIME, SHOWN_RECIPIENTS, Search, Summary, bare_message_id,
-    explain_interrupt, server_name, summary,
+    Facts, Limit, Outcome, SEARCH_TIME, SHOWN_RECIPIENTS, Summary, Wanted, bare_message_id,
+    explain_interrupt, said, server_name, summary,
 };
-use crate::tracking::{self, EVENT_COLUMNS, TrackingEvent, event_from_row};
+use crate::tracking::{self, TrackingEvent, event_columns, event_from_row, is_current};
 
 /// Events shown for one message: the first ones and the last ones.
 const FIRST_EVENTS: usize = 1_000;
@@ -72,7 +72,7 @@ pub fn history(mail_root: &Path, id: &str) -> Result<Option<History>> {
     if id.is_empty() || id.len() > super::MAX_QUERY_BYTES || id.contains(char::is_control) {
         return Ok(None);
     }
-    let Some(connection) = tracking::open_existing(mail_root)? else {
+    let Some(connection) = tracking::open_to_read(mail_root)? else {
         return Ok(None);
     };
     let _limit = Limit::start(&connection, SEARCH_TIME);
@@ -80,18 +80,13 @@ pub fn history(mail_root: &Path, id: &str) -> Result<Option<History>> {
 }
 
 fn read(mail_root: &Path, connection: &Connection, id: &str) -> Result<Option<History>> {
-    let row = find_row(connection, id)?;
-    let search = Search::default();
-    let of = |row, recipients| {
-        summary(
-            mail_root,
-            connection,
-            row,
-            &[] as &[Match],
-            &search,
-            recipients,
-        )
+    // Without the tables for searches there are only events.
+    let row = if is_current(connection)? {
+        find_row(connection, id)?
+    } else {
+        None
     };
+    let of = |row, recipients| summary(mail_root, connection, row, &Wanted::all(recipients));
     let message = match row {
         Some(row) => of(row, SHOWN_RECIPIENTS)?,
         None => None,
@@ -197,10 +192,11 @@ fn events_of(connection: &Connection, id: &str) -> Result<(Vec<TrackingEvent>, u
         |row| row.get(0),
     )?;
     let count = usize::try_from(count).unwrap_or(0);
+    let columns = event_columns(connection)?;
     let read = |order: &str, limit: usize| -> Result<Vec<TrackingEvent>> {
         Ok(connection
             .prepare(&format!(
-                "SELECT {EVENT_COLUMNS} FROM events WHERE message_id = ?1 ORDER BY id {order} LIMIT ?2"
+                "SELECT {columns} FROM events WHERE message_id = ?1 ORDER BY id {order} LIMIT ?2"
             ))?
             .query_map(params![id, limit as i64], event_from_row)?
             .collect::<rusqlite::Result<_>>()?)
@@ -226,9 +222,10 @@ fn connection_events(
     else {
         return Ok(Vec::new());
     };
+    let columns = event_columns(connection)?;
     let mut before = connection
         .prepare(&format!(
-            "SELECT {EVENT_COLUMNS} FROM events WHERE connection_id = ?1 AND message_id IS NULL AND timestamp_ms <= ?2 ORDER BY id DESC LIMIT ?3"
+            "SELECT {columns} FROM events WHERE connection_id = ?1 AND message_id IS NULL AND timestamp_ms <= ?2 ORDER BY id DESC LIMIT ?3"
         ))?
         .query_map(
             params![first.connection_id, first.timestamp_ms, CONNECTION_EVENTS as i64],
@@ -267,7 +264,7 @@ fn step(event: &TrackingEvent, told: bool) -> Option<Step> {
     let folder = or(facts.folder.as_deref(), "the mailbox");
     let refused = facts.outcome == Some(Outcome::Refused);
     let refusal = if refused { Level::Bad } else { Level::Warning };
-    let mut detail = event.detail.clone();
+    let mut detail = said(event).map(str::to_string);
 
     let (level, text) = match (event.kind.as_str(), event.phase.as_str()) {
         ("message", "sender_refused") => (
@@ -417,21 +414,16 @@ fn step(event: &TrackingEvent, told: bool) -> Option<Step> {
             Level::Info,
             match facts
                 .attempt
-                .or_else(|| detail.take().as_deref().and_then(attempt_number))
+                .or_else(|| event.detail.as_deref().and_then(attempt_number))
             {
                 Some(number) if number > 1 => format!("Attempt {number} to send it{for_whom}"),
                 _ => format!("Started to send it{for_whom}"),
             },
         ),
-        ("delivery", "delivered") => {
-            if facts.recipient.is_none() {
-                detail = None;
-            }
-            (
-                Level::Good,
-                format!("{} took it{for_whom}", capital(&server)),
-            )
-        }
+        ("delivery", "delivered") => (
+            Level::Good,
+            format!("{} took it{for_whom}", capital(&server)),
+        ),
         ("delivery", "retry_scheduled") => (
             Level::Warning,
             format!("{} did not take it{for_whom} yet", capital(&server)),

@@ -15,10 +15,10 @@ mod timeline;
 
 pub use timeline::{History, Level, Related, Step, history};
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use rusqlite::types::Value;
@@ -32,6 +32,17 @@ use crate::tracking::{self, TrackingEvent, truncate};
 pub const MAX_PAGE: usize = 200;
 /// How long the database may work on one search.
 const SEARCH_TIME: Duration = Duration::from_secs(4);
+/// How long a search looks for more messages with the wanted outcome before
+/// it shows those it has.
+const LOOKING_TIME: Duration = Duration::from_secs(2);
+/// Messages looked at in one go when the queue has a say in the outcome.
+const CANDIDATES: usize = 500;
+/// A sender with fewer messages than this is looked through for an outcome.
+/// One with more is a large part of what its domain sends, and that has an
+/// index by outcome.
+const FEW_MESSAGES: usize = 2_000;
+/// Time spans with refusals that were only counted, shown with the results.
+const LISTED_COUNTS: usize = 10;
 /// Longest search text. A Message-ID is the longest thing to look for.
 const MAX_QUERY_BYTES: usize = 1_000;
 const MAX_ADDRESS_BYTES: usize = 320;
@@ -125,6 +136,11 @@ impl Outcome {
                 let names: Vec<_> = Self::ALL.iter().map(|outcome| outcome.as_str()).collect();
                 format!("unknown outcome {name:?}; use {}", names.join(", "))
             })
+    }
+
+    /// Whether this server took the message, whatever became of it then.
+    pub fn is_taken(self) -> bool {
+        !matches!(self, Self::Unfinished | Self::Refused | Self::Deferred)
     }
 
     /// What an SMTP reply that refuses something means for the message.
@@ -346,26 +362,25 @@ fn domain_of(key: &str) -> Option<&str> {
     key.rsplit_once('@').map(|(_, domain)| domain)
 }
 
-/// Prepare a tracking database for searches. No step reads or rewrites the
-/// events that are there: with millions of them the service would not start
-/// for minutes. Those stay findable by their tracking id.
+/// Prepare a tracking database for searches; part of its migration. Events
+/// from before stay findable by their tracking id.
 pub(crate) fn migrate(connection: &Connection) -> Result<()> {
-    let has_facts = || {
-        connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('events') WHERE name = 'facts')",
-            [],
-            |row| row.get::<_, bool>(0),
-        )
-    };
-    if !has_facts()?
-        && let Err(error) = connection.execute_batch("ALTER TABLE events ADD COLUMN facts TEXT;")
-        // Another service may have been quicker.
-        && !has_facts()?
-    {
-        return Err(error).context("adding events.facts");
+    let has_facts: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('events') WHERE name = 'facts')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_facts {
+        connection.execute_batch("ALTER TABLE events ADD COLUMN facts TEXT;")?;
     }
-    // Later columns of an index are there so that a search by outcome does
-    // not have to look at the row of each message of a busy domain.
+    // The outcome comes before the time in the indexes: few messages of a busy
+    // domain have a rare outcome, and going through the others for them takes
+    // a slow disk many seconds. For the same reason each recipient has the
+    // sender too.
+    //
+    // An earlier version leaves the facts NULL. When one receives mail again,
+    // after this version did, messages can be searched for only from after
+    // that, which the trigger notes on its behalf.
     connection.execute_batch(
         "CREATE TABLE IF NOT EXISTS messages(
              id INTEGER PRIMARY KEY,
@@ -394,29 +409,52 @@ pub(crate) fn migrate(connection: &Connection) -> Result<()> {
              host TEXT,
              queue_file TEXT,
              due_at INTEGER,
+             sender TEXT,
+             sender_domain TEXT,
              PRIMARY KEY(message, address)
          ) WITHOUT ROWID;
-         CREATE INDEX IF NOT EXISTS message_recipients_address ON message_recipients(address, at_ms, message, outcome);
-         CREATE INDEX IF NOT EXISTS message_recipients_domain ON message_recipients(domain, at_ms, message, outcome) WHERE domain IS NOT NULL;
+         CREATE INDEX IF NOT EXISTS message_recipients_address ON message_recipients(address, outcome, at_ms, message);
+         CREATE INDEX IF NOT EXISTS message_recipients_domain ON message_recipients(domain, outcome, at_ms, message) WHERE domain IS NOT NULL;
          CREATE INDEX IF NOT EXISTS message_recipients_outcome ON message_recipients(outcome, at_ms, message);
+         CREATE INDEX IF NOT EXISTS message_recipients_sender ON message_recipients(sender_domain, outcome, at_ms, message, sender) WHERE sender_domain IS NOT NULL;
          CREATE INDEX IF NOT EXISTS message_recipients_queue_file ON message_recipients(queue_file) WHERE queue_file IS NOT NULL;
          CREATE TABLE IF NOT EXISTS message_search(
              id INTEGER PRIMARY KEY CHECK(id = 1),
              since_ms INTEGER NOT NULL
-         );",
+         );
+         CREATE TRIGGER IF NOT EXISTS events_not_searchable AFTER INSERT ON events
+         WHEN NEW.facts IS NULL AND NEW.service = 'smtpd' BEGIN
+             UPDATE message_search SET since_ms = (strftime('%s', 'now') + 1) * 1000;
+         END;",
     )?;
     Ok(())
 }
 
-/// Note that messages are recorded for searches from now on, unless they
-/// already were. Only the service that receives mail does: until it runs in
-/// this version, new messages have no sender and recipients here.
-pub(crate) fn searchable_from_now(connection: &Connection) -> Result<()> {
-    connection.execute(
-        "INSERT INTO message_search(id, since_ms) VALUES(1, ?1) ON CONFLICT DO NOTHING",
-        [tracking::now_millis()],
-    )?;
+/// Note that messages are recorded for searches from `since_ms` on, unless
+/// they already were. Only the service that receives mail does: until it runs
+/// in this version, new messages have no sender and recipients here.
+pub(crate) fn searchable_from(connection: &Connection, since_ms: i64) -> Result<()> {
+    if searchable_since(connection)?.is_none() {
+        connection.execute(
+            "INSERT INTO message_search(id, since_ms) VALUES(1, ?1) ON CONFLICT DO NOTHING",
+            [since_ms],
+        )?;
+    }
     Ok(())
+}
+
+fn searchable_since(connection: &Connection) -> rusqlite::Result<Option<i64>> {
+    connection
+        .query_row("SELECT since_ms FROM message_search", [], |row| row.get(0))
+        .optional()
+}
+
+/// The detail of an event when it is what a server, a filter or a person
+/// said, and not a note for those who watch the queue.
+fn said(event: &TrackingEvent) -> Option<&str> {
+    let is_note =
+        event.kind == "delivery" && matches!(event.phase.as_str(), "attempting" | "delivered");
+    event.detail.as_deref().filter(|_| !is_note)
 }
 
 /// Bring the message `event` is about up to date.
@@ -426,7 +464,15 @@ pub(crate) fn apply(transaction: &Transaction<'_>, event: &TrackingEvent) -> rus
         return Ok(());
     };
     let sender = facts.sender.as_deref().map(address_key);
-    let (message, at_ms): (i64, i64) = transaction
+    // Usually the first step names the sender, but services write
+    // independently.
+    let had_no_sender = sender.is_some()
+        && transaction
+            .prepare_cached("SELECT sender IS NULL FROM messages WHERE tracking_id = ?1")?
+            .query_row([tracking_id], |row| row.get::<_, bool>(0))
+            .optional()?
+            .unwrap_or(false);
+    let (message, at_ms, known_sender): (i64, i64, Option<String>) = transaction
         .prepare_cached(
             "INSERT INTO messages(tracking_id, at_ms, last_ms, sender, sender_domain, header_id, parent)
              VALUES(?1, ?2, ?2, ?3, ?4, ?5, ?6)
@@ -436,7 +482,7 @@ pub(crate) fn apply(transaction: &Transaction<'_>, event: &TrackingEvent) -> rus
                  sender_domain = CASE WHEN sender IS NULL THEN excluded.sender_domain ELSE sender_domain END,
                  header_id = COALESCE(header_id, excluded.header_id),
                  parent = COALESCE(parent, excluded.parent)
-             RETURNING id, at_ms",
+             RETURNING id, at_ms, sender",
         )?
         .query_row(
             params![
@@ -447,23 +493,33 @@ pub(crate) fn apply(transaction: &Transaction<'_>, event: &TrackingEvent) -> rus
                 facts.header_id,
                 facts.parent
             ],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
+    if had_no_sender {
+        transaction
+            .prepare_cached(
+                "UPDATE message_recipients SET sender = ?2, sender_domain = ?3 WHERE message = ?1",
+            )?
+            .execute(params![
+                message,
+                known_sender,
+                known_sender.as_deref().and_then(domain_of)
+            ])?;
+    }
     let Some(outcome) = facts.outcome else {
         return Ok(());
     };
     // Those it was passed on to say why, each for itself.
-    let mut reason = event
-        .detail
-        .clone()
-        .filter(|_| outcome != Outcome::Forwarded);
+    let mut reason = said(event)
+        .filter(|_| outcome != Outcome::Forwarded)
+        .map(str::to_string);
     if let Some(reason) = reason.as_mut() {
         truncate(reason, MAX_REASON_BYTES);
     }
     // The services write independently, so an older step can come later.
     let mut set = transaction.prepare_cached(
-        "INSERT INTO message_recipients(message, address, domain, at_ms, changed_ms, outcome, reason, smtp_code, folder, host, queue_file, due_at)
-         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+        "INSERT INTO message_recipients(message, address, domain, at_ms, changed_ms, outcome, reason, smtp_code, folder, host, queue_file, due_at, sender, sender_domain)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
          ON CONFLICT(message, address) DO UPDATE SET
              changed_ms = excluded.changed_ms, outcome = excluded.outcome, reason = excluded.reason,
              smtp_code = excluded.smtp_code, folder = excluded.folder, host = excluded.host,
@@ -484,7 +540,9 @@ pub(crate) fn apply(transaction: &Transaction<'_>, event: &TrackingEvent) -> rus
             facts.folder,
             facts.host,
             facts.queue_file,
-            facts.due_at
+            facts.due_at,
+            known_sender,
+            known_sender.as_deref().and_then(domain_of)
         ])
     };
     if let Some(recipient) = &facts.recipient {
@@ -549,7 +607,7 @@ fn tracking_id_of(mail_root: &Path, header_id: &str, address: &str) -> Result<Op
     if header_id.is_empty() {
         return Ok(None);
     }
-    let Some(connection) = tracking::open_existing(mail_root)? else {
+    let Some(connection) = open(mail_root)? else {
         return Ok(None);
     };
     Ok(connection
@@ -562,30 +620,85 @@ fn tracking_id_of(mail_root: &Path, header_id: &str, address: &str) -> Result<Op
         .optional()?)
 }
 
-/// Remove up to `batch` messages none of whose events are left.
-pub(crate) fn prune(transaction: &Transaction<'_>, batch: i64) -> rusqlite::Result<usize> {
-    let oldest: Option<i64> = transaction
-        .query_row(
-            "SELECT timestamp_ms FROM events ORDER BY id LIMIT 1",
-            [],
-            |row| row.get(0),
-        )
-        .optional()?;
-    let ids: Vec<i64> = transaction
+/// The history, when it can be searched.
+fn open(mail_root: &Path) -> Result<Option<Connection>> {
+    let connection = tracking::open_to_read(mail_root)?;
+    Ok(match connection {
+        Some(connection) if tracking::is_current(&connection)? => Some(connection),
+        _ => None,
+    })
+}
+
+/// Whether the message with this tracking id was taken for anyone.
+pub(crate) fn was_taken(connection: &Connection, tracking_id: &str) -> rusqlite::Result<bool> {
+    let mut outcomes = connection.prepare_cached(
+        "SELECT outcome FROM messages JOIN message_recipients ON message = id WHERE tracking_id = ?1",
+    )?;
+    let mut rows = outcomes.query([tracking_id])?;
+    while let Some(row) = rows.next()? {
+        if Outcome::stored(&row.get::<_, String>(0)?).is_taken() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Up to `limit` messages none of whose events are left.
+pub(crate) fn without_events(connection: &Connection, limit: i64) -> rusqlite::Result<Vec<i64>> {
+    // By its time and not by its id: one event of a clock that was wrong
+    // would otherwise speak for all of them.
+    let oldest: Option<i64> =
+        connection.query_row("SELECT MIN(timestamp_ms) FROM events", [], |row| row.get(0))?;
+    connection
         .prepare_cached(
             "SELECT id FROM messages WHERE at_ms < ?1 AND last_ms < ?1 ORDER BY at_ms LIMIT ?2",
         )?
-        .query_map(params![oldest.unwrap_or(i64::MAX), batch], |row| row.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
-    for id in &ids {
-        transaction
-            .prepare_cached("DELETE FROM message_recipients WHERE message = ?1")?
-            .execute([id])?;
-        transaction
-            .prepare_cached("DELETE FROM messages WHERE id = ?1")?
-            .execute([id])?;
-    }
-    Ok(ids.len())
+        .query_map(params![oldest.unwrap_or(i64::MAX), limit], |row| row.get(0))?
+        .collect()
+}
+
+/// Read what removing the message will change.
+pub(crate) fn read_ahead(connection: &Connection, message: i64) -> rusqlite::Result<()> {
+    connection
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM messages AS other INDEXED BY sqlite_autoindex_messages_1 WHERE other.tracking_id = messages.tracking_id)
+                  + EXISTS(SELECT 1 FROM messages AS other INDEXED BY messages_sender WHERE other.sender = messages.sender AND other.at_ms = messages.at_ms)
+                  + EXISTS(SELECT 1 FROM messages AS other INDEXED BY messages_sender_domain WHERE other.sender_domain = messages.sender_domain AND other.at_ms = messages.at_ms)
+                  + EXISTS(SELECT 1 FROM messages AS other INDEXED BY messages_header_id WHERE other.header_id = messages.header_id AND other.at_ms = messages.at_ms)
+             FROM messages WHERE id = ?1",
+        )?
+        .query_row([message], |_| Ok(()))
+        .optional()?;
+    let mut recipients = connection.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM message_recipients AS other INDEXED BY message_recipients_address WHERE other.address = row.address AND other.outcome = row.outcome AND other.at_ms = row.at_ms AND other.message = row.message)
+              + EXISTS(SELECT 1 FROM message_recipients AS other INDEXED BY message_recipients_domain WHERE other.domain = row.domain AND other.outcome = row.outcome AND other.at_ms = row.at_ms AND other.message = row.message)
+              + EXISTS(SELECT 1 FROM message_recipients AS other INDEXED BY message_recipients_sender WHERE other.sender_domain = row.sender_domain AND other.outcome = row.outcome AND other.at_ms = row.at_ms AND other.message = row.message)
+              + EXISTS(SELECT 1 FROM message_recipients AS other INDEXED BY message_recipients_outcome WHERE other.outcome = row.outcome AND other.at_ms = row.at_ms AND other.message = row.message)
+              + EXISTS(SELECT 1 FROM message_recipients AS other INDEXED BY message_recipients_queue_file WHERE other.queue_file = row.queue_file)
+         FROM message_recipients AS row WHERE message = ?1",
+    )?;
+    let mut rows = recipients.query([message])?;
+    while rows.next()?.is_some() {}
+    Ok(())
+}
+
+pub(crate) fn remove(transaction: &Transaction<'_>, message: i64) -> rusqlite::Result<()> {
+    transaction
+        .prepare_cached("DELETE FROM message_recipients WHERE message = ?1")?
+        .execute([message])?;
+    transaction
+        .prepare_cached("DELETE FROM messages WHERE id = ?1")?
+        .execute([message])?;
+    Ok(())
+}
+
+/// Like [`remove`], by the tracking id.
+pub(crate) fn forget(transaction: &Transaction<'_>, tracking_id: &str) -> rusqlite::Result<()> {
+    let message = transaction
+        .prepare_cached("SELECT id FROM messages WHERE tracking_id = ?1")?
+        .query_row([tracking_id], |row| row.get(0))
+        .optional()?;
+    message.map_or(Ok(()), |message| remove(transaction, message))
 }
 
 /// Whose address a search is about.
@@ -633,6 +746,20 @@ pub struct Found {
     pub next: Option<String>,
     /// More addresses start with the text than were looked for.
     pub too_many_addresses: bool,
+    /// Refusals in the time asked for that no message stands for, latest
+    /// first: with the first page, when they can be what was looked for.
+    pub counted: Vec<CountedRefusals>,
+}
+
+/// Of an address that is refused all the time, only the first refusals are
+/// recorded one by one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CountedRefusals {
+    /// An IPv4 address or an IPv6 network; empty for many of them together.
+    pub address: String,
+    pub from_ms: i64,
+    pub last_ms: i64,
+    pub attempts: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -683,20 +810,17 @@ pub struct Coverage {
 }
 
 pub fn coverage(mail_root: &Path) -> Result<Coverage> {
-    let Some(connection) = tracking::open_existing(mail_root)? else {
+    let Some(connection) = tracking::open_to_read(mail_root)? else {
         return Ok(Coverage::default());
     };
     Ok(Coverage {
         oldest_ms: connection
-            .query_row(
-                "SELECT timestamp_ms FROM events ORDER BY id LIMIT 1",
-                [],
-                |row| row.get(0),
-            )
-            .optional()?,
-        searchable_since_ms: connection
-            .query_row("SELECT since_ms FROM message_search", [], |row| row.get(0))
-            .optional()?,
+            .query_row("SELECT MIN(timestamp_ms) FROM events", [], |row| row.get(0))?,
+        searchable_since_ms: if tracking::is_current(&connection)? {
+            searchable_since(&connection)?
+        } else {
+            None
+        },
     })
 }
 
@@ -748,6 +872,20 @@ enum Match {
     QueueFile(String),
 }
 
+impl Match {
+    /// Whether it is about some recipients and not the whole message.
+    fn is_recipient(&self) -> bool {
+        matches!(
+            self,
+            Self::Recipient(_) | Self::RecipientDomain(_) | Self::QueueFile(_)
+        )
+    }
+
+    fn is_address(&self) -> bool {
+        matches!(self, Self::Recipient(_) | Self::RecipientDomain(_))
+    }
+}
+
 /// Where a page ends: messages are listed by the time they arrived, and by
 /// their number when it is the same.
 type Position = (i64, i64);
@@ -768,11 +906,30 @@ pub fn search(mail_root: &Path, search: &Search) -> Result<Found> {
         bail!("the search text has characters that cannot be in an address or ID");
     }
     let after = search.after.as_deref().map(parse_position).transpose()?;
-    let Some(connection) = tracking::open_existing(mail_root)? else {
+    let Some(connection) = open(mail_root)? else {
         return Ok(Found::default());
     };
     let _limit = Limit::start(&connection, SEARCH_TIME);
     find(mail_root, &connection, text, search, after).map_err(explain_interrupt)
+}
+
+/// The outcomes that messages shown with `wanted` can have in the database:
+/// see [`Row::current`].
+fn stored_as(wanted: Outcome) -> &'static [Outcome] {
+    match wanted {
+        Outcome::Waiting => &[Outcome::Waiting],
+        Outcome::Delivered => &[Outcome::Delivered, Outcome::Waiting],
+        Outcome::Bounced => &[Outcome::Bounced, Outcome::Waiting],
+        Outcome::Unknown => &[Outcome::Unknown, Outcome::Waiting],
+        Outcome::Unfinished => &[Outcome::Unfinished],
+        Outcome::Junk => &[Outcome::Junk],
+        Outcome::Refused => &[Outcome::Refused],
+        Outcome::Deferred => &[Outcome::Deferred],
+        Outcome::Held => &[Outcome::Held],
+        Outcome::Discarded => &[Outcome::Discarded],
+        Outcome::Forwarded => &[Outcome::Forwarded],
+        Outcome::Cancelled => &[Outcome::Cancelled],
+    }
 }
 
 fn find(
@@ -780,38 +937,107 @@ fn find(
     connection: &Connection,
     text: &str,
     search: &Search,
-    after: Option<Position>,
+    mut after: Option<Position>,
 ) -> Result<Found> {
+    let started = Instant::now();
     let limit = search.limit.clamp(1, MAX_PAGE);
+    let first_page = after.is_none();
     let (matches, too_many_addresses) = matches_for(connection, text, search.role)?;
-    let mut positions = BTreeSet::<Position>::new();
-    for one in &matches {
-        positions.extend(positions_of(connection, one, search, after, limit + 1)?);
-    }
     let mut found = Found {
         too_many_addresses,
         ..Default::default()
     };
+    let outcomes: Vec<Option<Outcome>> = match search.outcome {
+        Some(wanted) => stored_as(wanted).iter().copied().map(Some).collect(),
+        None => vec![None],
+    };
+    let every = Outcome::ALL.map(Some);
+    let resolves = outcomes.contains(&Some(Outcome::Waiting));
+    let batch = if resolves {
+        CANDIDATES.max(limit + 1)
+    } else {
+        limit + 1
+    };
     let mut last = None;
-    for (at_ms, message) in positions.into_iter().rev() {
-        if found.messages.len() == limit {
-            found.next = last.map(|(at_ms, message)| format!("{at_ms}.{message}"));
+    'pages: loop {
+        // Whether the whole message matches or only some of its recipients.
+        let mut positions = BTreeMap::<Position, bool>::new();
+        for one in &matches {
+            let outcomes = match search.outcome {
+                // Their indexes go by outcome first.
+                None if one.is_address() => &every[..],
+                _ => &outcomes[..],
+            };
+            for outcome in outcomes {
+                for position in positions_of(connection, one, *outcome, search, after, batch)? {
+                    *positions.entry(position).or_default() |= !one.is_recipient();
+                }
+            }
+        }
+        let more = positions.len() >= batch;
+        for (position, whole) in positions.into_iter().rev().take(batch) {
+            let recipients = Wanted {
+                matches: &matches,
+                outcome: search.outcome,
+                whole,
+                listed: LISTED_RECIPIENTS,
+            };
+            // It may have been removed a moment ago, or the queue has
+            // something else to say.
+            if let Some(summary) = summary(mail_root, connection, position.1, &recipients)? {
+                if found.messages.len() == limit {
+                    found.next = last;
+                    break 'pages;
+                }
+                found.messages.push(summary);
+                last = Some(page_after(position));
+            }
+            after = Some(position);
+            if resolves && started.elapsed() >= LOOKING_TIME {
+                found.next = Some(page_after(position));
+                break 'pages;
+            }
+        }
+        if !more {
             break;
         }
-        last = Some((at_ms, message));
-        // It may have been removed a moment ago.
-        if let Some(summary) = summary(
-            mail_root,
-            connection,
-            message,
-            &matches,
-            search,
-            LISTED_RECIPIENTS,
-        )? {
-            found.messages.push(summary);
-        }
+    }
+    let may_be_counted = matches!(
+        search.outcome,
+        None | Some(Outcome::Refused | Outcome::Deferred | Outcome::Unfinished)
+    );
+    if first_page && may_be_counted && (text.is_empty() || found.messages.is_empty()) {
+        found.counted = counted(connection, search)?;
     }
     Ok(found)
+}
+
+fn page_after((at_ms, message): Position) -> String {
+    format!("{at_ms}.{message}")
+}
+
+fn counted(connection: &Connection, search: &Search) -> Result<Vec<CountedRefusals>> {
+    Ok(connection
+        .prepare_cached(
+            "SELECT address, from_ms, last_ms, attempts FROM counted_refusals
+             WHERE last_ms >= ?1 AND from_ms <= ?2 ORDER BY from_ms DESC, attempts DESC LIMIT ?3",
+        )?
+        .query_map(
+            params![
+                search.from_ms.unwrap_or(i64::MIN),
+                search.to_ms.unwrap_or(i64::MAX),
+                LISTED_COUNTS as i64
+            ],
+            |row| {
+                Ok(CountedRefusals {
+                    address: row.get(0)?,
+                    from_ms: row.get(1)?,
+                    last_ms: row.get(2)?,
+                    attempts: row.get::<_, i64>(3)?.max(0) as u64,
+                })
+            },
+        )?
+        .collect::<rusqlite::Result<_>>()?)
 }
 
 /// What the text can mean. True when it is the start of too many addresses.
@@ -899,17 +1125,19 @@ fn completions(
     Ok((found, false))
 }
 
-/// The latest `limit` messages of one kind of match, before `after`.
+/// The latest `limit` messages of one kind of match, before `after`, in which
+/// the database has `outcome` for a recipient.
 fn positions_of(
     connection: &Connection,
     one: &Match,
+    outcome: Option<Outcome>,
     search: &Search,
     after: Option<Position>,
     limit: usize,
 ) -> Result<Vec<Position>> {
     // The index is named because the planner has no statistics to choose by.
     let (table, index, column, value) = match one {
-        Match::Everything if search.outcome.is_some() => {
+        Match::Everything if outcome.is_some() => {
             ("message_recipients", "message_recipients_outcome", "", "")
         }
         Match::Everything => ("messages", "messages_at", "", ""),
@@ -951,24 +1179,49 @@ fn positions_of(
             value.as_str(),
         ),
     };
+    let latest = search.to_ms.unwrap_or(i64::MAX);
+    let from = Value::Integer(search.from_ms.unwrap_or(i64::MIN));
+    let to = Value::Integer(after.map_or(latest, |(at, _)| at.min(latest)));
+
+    // By outcome, senders are found through the index of their domains.
+    let of_domain = match one {
+        Match::SenderDomain(domain) if outcome.is_some() => Some((domain.as_str(), None)),
+        Match::Sender(sender) if outcome.is_some() => match domain_of(sender) {
+            Some(domain) if !has_few_messages(connection, sender, &from, &to)? => {
+                Some((domain, Some(sender)))
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+    let (table, index, column, value) = match of_domain {
+        Some((domain, _)) => (
+            "message_recipients",
+            "message_recipients_sender",
+            "sender_domain",
+            domain,
+        ),
+        None => (table, index, column, value),
+    };
+
     let id = if table == "messages" { "id" } else { "message" };
     let mut sql = format!(
         "SELECT DISTINCT at_ms, {id} FROM {table} INDEXED BY {index} WHERE at_ms >= ? AND at_ms <= ?"
     );
-    let latest = search.to_ms.unwrap_or(i64::MAX);
-    let mut values = vec![
-        Value::Integer(search.from_ms.unwrap_or(i64::MIN)),
-        Value::Integer(after.map_or(latest, |(at, _)| at.min(latest))),
-    ];
+    let mut values = vec![from, to];
     if !column.is_empty() {
         sql += &format!(" AND {column} = ?");
         values.push(Value::Text(value.to_string()));
+    }
+    if let Some((_, Some(sender))) = of_domain {
+        sql += " AND sender = ?";
+        values.push(Value::Text(sender.clone()));
     }
     if let Some((at, message)) = after {
         sql += &format!(" AND (at_ms < ? OR {id} < ?)");
         values.extend([Value::Integer(at), Value::Integer(message)]);
     }
-    if let Some(outcome) = search.outcome {
+    if let Some(outcome) = outcome {
         sql += if table == "messages" {
             " AND EXISTS(SELECT 1 FROM message_recipients WHERE message = messages.id AND outcome = ?)"
         } else {
@@ -986,13 +1239,61 @@ fn positions_of(
     Ok(positions)
 }
 
+fn has_few_messages(
+    connection: &Connection,
+    sender: &str,
+    from: &Value,
+    to: &Value,
+) -> Result<bool> {
+    let messages: i64 = connection
+        .prepare_cached(&format!(
+            "SELECT COUNT(*) FROM (SELECT 1 FROM messages INDEXED BY messages_sender
+             WHERE sender = ?1 AND at_ms >= ?2 AND at_ms <= ?3 LIMIT {FEW_MESSAGES})"
+        ))?
+        .query_row(params![sender, from, to], |row| row.get(0))?;
+    Ok(messages < FEW_MESSAGES as i64)
+}
+
+/// Which recipients of a message to show.
+struct Wanted<'a> {
+    matches: &'a [Match],
+    outcome: Option<Outcome>,
+    /// The message matches whoever its recipients are.
+    whole: bool,
+    listed: usize,
+}
+
+impl Wanted<'_> {
+    /// Every recipient of a message, up to `listed`.
+    fn all(listed: usize) -> Self {
+        Self {
+            matches: &[],
+            outcome: None,
+            whole: true,
+            listed,
+        }
+    }
+
+    /// Whether the search was about this recipient in particular.
+    fn names(&self, row: &Row) -> bool {
+        self.matches.iter().any(|one| match one {
+            Match::Recipient(address) => *address == row.address,
+            Match::RecipientDomain(domain) => {
+                domain_of(&row.address).is_some_and(|other| other == domain)
+            }
+            Match::QueueFile(name) => row.queue_file.as_ref() == Some(name),
+            _ => false,
+        })
+    }
+}
+
+/// The message as it is now; `None` when it is gone or none of its
+/// recipients has the wanted outcome.
 fn summary(
     mail_root: &Path,
     connection: &Connection,
     message: i64,
-    matches: &[Match],
-    search: &Search,
-    recipients: usize,
+    wanted: &Wanted<'_>,
 ) -> Result<Option<Summary>> {
     let Some(mut summary) = connection
         .prepare_cached(
@@ -1013,12 +1314,20 @@ fn summary(
     else {
         return Ok(None);
     };
+    // With more recipients than are read, those that can be shown first.
+    let stored = wanted.outcome.map_or(&[][..], stored_as);
     let mut rows = connection
         .prepare_cached(
             "SELECT address, outcome, changed_ms, reason, smtp_code, folder, host, queue_file, due_at
-             FROM message_recipients WHERE message = ?1 ORDER BY address LIMIT ?2",
+             FROM message_recipients WHERE message = ?1
+             ORDER BY outcome IN (?3, ?4) DESC, address LIMIT ?2",
         )?
-        .query_map(params![message, SHOWN_RECIPIENTS as i64], |row| {
+        .query_map(params![
+            message,
+            SHOWN_RECIPIENTS as i64,
+            stored.first().copied().map(Outcome::as_str),
+            stored.last().copied().map(Outcome::as_str)
+        ], |row| {
             Ok(Row {
                 address: row.get(0)?,
                 outcome: Outcome::stored(&row.get::<_, String>(1)?),
@@ -1039,25 +1348,39 @@ fn summary(
             .prepare_cached("SELECT COUNT(*) FROM message_recipients WHERE message = ?1")?
             .query_row([message], |row| row.get::<_, i64>(0))? as usize
     };
-    let about = |row: &Row| {
-        search.outcome.is_none_or(|outcome| outcome == row.outcome)
-            && matches.iter().any(|one| match one {
-                Match::Recipient(address) => *address == row.address,
-                Match::RecipientDomain(domain) => {
-                    domain_of(&row.address).is_some_and(|other| other == domain)
-                }
-                Match::QueueFile(name) => row.queue_file.as_ref() == Some(name),
-                _ => false,
-            })
+    summary.recipients = match wanted.outcome {
+        None => {
+            rows.sort_by_key(|row| !wanted.names(row));
+            rows.truncate(wanted.listed);
+            rows.into_iter().map(|row| row.current(mail_root)).collect()
+        }
+        // The label and the filter are the same thing: what is known now.
+        Some(outcome) => {
+            let mut recipients: Vec<_> = rows
+                .into_iter()
+                .map(|row| (wanted.names(&row), row.current(mail_root)))
+                .map(|(named, recipient)| {
+                    let fits = recipient.outcome == outcome;
+                    let rank = match (fits, named) {
+                        (true, true) => 0,
+                        (true, false) => 1,
+                        (false, _) => 2,
+                    };
+                    (rank, recipient)
+                })
+                .collect();
+            recipients.sort_by_key(|(rank, _)| *rank);
+            let worst = if wanted.whole { 1 } else { 0 };
+            if recipients.first().is_none_or(|(rank, _)| *rank > worst) {
+                return Ok(None);
+            }
+            recipients.truncate(wanted.listed);
+            recipients
+                .into_iter()
+                .map(|(_, recipient)| recipient)
+                .collect()
+        }
     };
-    rows.sort_by_key(|row| {
-        (
-            !about(row),
-            search.outcome.is_some_and(|outcome| outcome != row.outcome),
-        )
-    });
-    rows.truncate(recipients);
-    summary.recipients = rows.into_iter().map(|row| row.current(mail_root)).collect();
     Ok(Some(summary))
 }
 
@@ -1129,7 +1452,12 @@ impl Row {
                 }) => {
                     match found.spool {
                         "queue" | "inflight" => {}
-                        "sent" => self.outcome = Outcome::Delivered,
+                        "sent" => {
+                            self.outcome = Outcome::Delivered;
+                            // They are about the attempt before.
+                            self.reason = None;
+                            self.smtp_code = None;
+                        }
                         _ => self.outcome = Outcome::Bounced,
                     }
                     if let Some(control) = control {

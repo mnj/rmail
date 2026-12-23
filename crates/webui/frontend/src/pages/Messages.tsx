@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { ArrowLeft, ChevronRight, ChevronsLeft, Search, X } from 'lucide-react';
 import { ApiError } from '../api';
-import { findMessages, History, Kept, messageHistory, MessageSearch, MessageSummary, Outcome, Recipient, Role, Step } from '../api/messages';
+import { CountedRefusals, findMessages, History, Kept, messageHistory, MessageSearch, MessageSummary, Outcome, Recipient, Role, Step } from '../api/messages';
 import { AppLink, CopyButton, Empty, ErrorBanner, formatDate, formatRelative, numberFmt, openPath, Panel, plural, SkeletonRows, useResource } from '../ui';
 
 const outcomes: Record<Outcome, { label: string; tone: 'ok' | 'warn' | 'error' | '' }> = {
@@ -90,7 +90,8 @@ function Due({ recipient }: { recipient: Recipient }) {
 function KeptNote({ kept }: { kept: Kept }) {
   const limits = [
     kept.days ? `for ${plural(kept.days, 'day')}` : '',
-    kept.events ? `up to ${numberFmt.format(kept.events)} steps in all` : '',
+    kept.events ? `up to ${numberFmt.format(kept.events)} steps` : '',
+    kept.refused_events ? `and ${numberFmt.format(kept.refused_events)} more of refused mail` : '',
   ].filter(Boolean).join(', ');
   const gap = kept.oldest_ms !== null && (kept.searchable_since_ms === null || kept.oldest_ms < kept.searchable_since_ms);
   return (
@@ -109,9 +110,25 @@ function KeptNote({ kept }: { kept: Kept }) {
   );
 }
 
-function Results({ search }: { search: MessageSearch }) {
+/** An address that is refused all the time has only its first refusals in the list. */
+function CountedNote({ counted }: { counted: CountedRefusals[] }) {
+  if (counted.length === 0) return null;
+  return (
+    <div className="panelNote">
+      <p>Senders that were refused again and again have only the first refusals of each hour in the list. The others were counted:</p>
+      <ul>
+        {counted.map((one) => (
+          <li key={`${one.from_ms} ${one.address}`}><code>{one.address || 'many addresses'}</code>: {numberFmt.format(one.attempts)} more, {formatDate(seconds(one.from_ms))} to {new Date(one.last_ms).toLocaleTimeString()}</li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+/** `asked` counts the searches, so that the same one can be repeated. */
+function Results({ search, asked }: { search: MessageSearch; asked: number }) {
   const path = pathOf(search);
-  const found = useResource(async () => ({ path, page: await findMessages(search) }), [path]);
+  const found = useResource(async () => ({ path, page: await findMessages(search) }), [path, asked]);
   const page = found.data?.path === path ? found.data.page : null;
   const messages = page?.messages || [];
   const narrowed = path !== '/messages';
@@ -144,9 +161,10 @@ function Results({ search }: { search: MessageSearch }) {
         </table>
       </div>
       <div role="status">
-        {page && messages.length === 0 && <Empty>{search.after ? 'No older messages match.' : narrowed ? 'No messages match. Check the spelling, or look at a longer time.' : 'No messages have been recorded yet.'}</Empty>}
+        {page && messages.length === 0 && <Empty>{page.next ? 'None found so far. “Older” looks further back.' : search.after ? 'No older messages match.' : narrowed ? 'No messages match. Check the spelling, or look at a longer time.' : 'No messages have been recorded yet.'}</Empty>}
         {page?.too_many_addresses && <p className="panelNote">Many addresses start with “{search.q}”, and only some of them are shown. Type more of the one you mean.</p>}
       </div>
+      {page && <CountedNote counted={page.counted} />}
       {(search.after || page?.next) && (
         <nav className="pager" aria-label="Pages">
           <button type="button" className="button" disabled={!search.after} onClick={() => openPath(pathOf({ ...search, after: '' }))}><ChevronsLeft size={16} />Newest</button>
@@ -161,12 +179,14 @@ function Results({ search }: { search: MessageSearch }) {
 function SearchPanel({ search }: { search: MessageSearch }) {
   // What is typed; a choice from a list is searched for at once.
   const [draft, setDraft] = useState(search);
+  const [asked, setAsked] = useState(0);
   const path = pathOf(search);
   useEffect(() => setDraft(search), [path]); // eslint-disable-line react-hooks/exhaustive-deps
   const go = (next: MessageSearch) => {
     setDraft(next);
     const to = pathOf({ ...next, q: next.q.trim(), after: '' });
     if (to !== path) openPath(to);
+    else setAsked((count) => count + 1);
   };
   return (
     <Panel title="Find a message" subtitle="By an address or how it starts, a domain, a Message-ID or a tracking ID">
@@ -196,7 +216,7 @@ function SearchPanel({ search }: { search: MessageSearch }) {
         <button className="button primary"><Search size={16} />Search</button>
         {pathOf(draft) !== '/messages' && <button type="button" className="button" onClick={() => go(nothing)}><X size={16} />Clear</button>}
       </form>
-      <Results search={search} />
+      <Results search={search} asked={asked} />
     </Panel>
   );
 }

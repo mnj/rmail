@@ -4,9 +4,13 @@ use rusqlite::Connection;
 
 use super::*;
 use crate::outbound::{QueueOptions, queue_outbound_with_options};
-use crate::tracking::{TrackingHub, open_tracking_db, record, tracking_db_path};
+use crate::tracking::{TrackingHub, open_to_write, record, tracking_db_path};
 
 const NOW: i64 = 1_790_000_000_000;
+
+fn database(root: &Path) -> Connection {
+    open_to_write(&tracking_db_path(root), Duration::from_secs(5)).unwrap()
+}
 
 fn root() -> tempfile::TempDir {
     let root = tempfile::tempdir().unwrap();
@@ -77,6 +81,9 @@ fn a_message_is_found_by_whom_and_what_it_was() {
         ],
     )
     .unwrap();
+    let queue = spool_dir(root, "queue");
+    std::fs::create_dir_all(&queue).unwrap();
+    std::fs::write(queue.join("17.x.eml"), "x").unwrap();
     stored(root, "m2", NOW + 5, "other@example.net", "bob@example.com");
 
     for text in [
@@ -444,6 +451,164 @@ fn a_waiting_message_is_what_the_queue_says() {
     }
 }
 
+/// Give message `id` to `to` a place in the spool, or none.
+fn waiting(root: &Path, id: &str, at_ms: i64, to: &str, spool: Option<&str>) {
+    let name = format!("{id}.eml");
+    if let Some(spool) = spool {
+        let dir = spool_dir(root, spool);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(&name), "x").unwrap();
+    }
+    let facts = Facts {
+        queue_file: Some(name),
+        ..from("a@example.net", Facts::of(to, Outcome::Waiting))
+    };
+    record(root, vec![event(id, at_ms, "queued", "", facts)]).unwrap();
+}
+
+/// Every page of a search.
+fn pages(root: &Path, mut search: Search) -> Vec<Summary> {
+    let mut all = Vec::new();
+    loop {
+        let found = super::search(root, &search).unwrap();
+        assert!(found.messages.len() <= search.limit);
+        // A page says that there are more only when there are.
+        assert!(found.next.is_none() || found.messages.len() == search.limit);
+        all.extend(found.messages);
+        match found.next {
+            Some(next) => search.after = Some(next),
+            None => return all,
+        }
+    }
+}
+
+#[test]
+fn a_filter_finds_what_the_label_says() {
+    let root = root();
+    let root = root.path();
+    let spools = [
+        Some("queue"),
+        None,
+        Some("sent"),
+        Some("inflight"),
+        Some("dead"),
+        None,
+        Some("failed"),
+    ];
+    for number in 0..70 {
+        let id = format!("m{number:02}");
+        let spool = spools[number % spools.len()];
+        waiting(root, &id, NOW + number as i64 / 3, "b@example.com", spool);
+    }
+    stored(root, "s1", NOW + 7, "a@example.net", "b@example.com");
+    // Two recipients: one is known, nobody knows about the other.
+    waiting(root, "two", NOW + 8, "far@example.org", None);
+    let facts = Facts::of("b@example.com", Outcome::Delivered);
+    record(root, vec![event("two", NOW + 8, "stored", "", facts)]).unwrap();
+
+    for text in [
+        "",
+        "a@example.net",
+        "example.net",
+        "b@example.com",
+        "example.com",
+    ] {
+        let everything = pages(root, by(text));
+        let mut found = 0;
+        for outcome in Outcome::ALL {
+            let expected: Vec<_> = everything
+                .iter()
+                .filter(|message| {
+                    message.recipients.iter().any(|recipient| {
+                        recipient.outcome == outcome
+                            // A search for a recipient is about that one.
+                            && (!text.ends_with("example.com")
+                                || recipient.address == "b@example.com")
+                    })
+                })
+                .map(|message| message.id.clone())
+                .collect();
+            for limit in [1, 3, 50] {
+                let search = Search {
+                    outcome: Some(outcome),
+                    limit,
+                    ..by(text)
+                };
+                let page = pages(root, search);
+                for message in &page {
+                    assert_eq!(message.recipients[0].outcome, outcome);
+                }
+                let ids: Vec<_> = page.into_iter().map(|message| message.id).collect();
+                assert_eq!(ids, expected, "{text:?} {outcome:?} by {limit}");
+            }
+            found += expected.len();
+        }
+        assert!(found >= everything.len());
+        let unknown = everything
+            .iter()
+            .filter(|message| message.recipients[0].outcome == Outcome::Unknown);
+        assert!(unknown.count() >= 20, "{text}");
+    }
+}
+
+#[test]
+fn a_rare_outcome_of_a_busy_sender_is_found_from_either_end() {
+    let root = root();
+    let root = root.path();
+    let mut connection = database(root);
+    let transaction = connection.transaction().unwrap();
+    let busy = FEW_MESSAGES as i64 + 50;
+    for number in 0..busy + 100 {
+        let (sender, outcome) = match number {
+            7 => ("news@busy.example", Outcome::Bounced),
+            9 => ("other@busy.example", Outcome::Bounced),
+            _ if number < busy => ("news@busy.example", Outcome::Delivered),
+            _ => ("x@notbusy.example", Outcome::Bounced),
+        };
+        let facts = from(sender, Facts::of("b@example.com", outcome));
+        apply(
+            &transaction,
+            &event(&format!("m{number}"), NOW + number, "stored", "", facts),
+        )
+        .unwrap();
+    }
+    transaction.commit().unwrap();
+    for (text, expected) in [
+        ("news@busy.example", &["m7"][..]),
+        ("busy.example", &["m9", "m7"]),
+        ("@busy.example", &["m9", "m7"]),
+    ] {
+        let search = Search {
+            role: Role::Sender,
+            outcome: Some(Outcome::Bounced),
+            ..by(text)
+        };
+        assert_eq!(ids(root, &search), expected, "{text}");
+    }
+    // The sender is with each recipient, whichever was known first.
+    let transaction = connection.transaction().unwrap();
+    let late = |facts| event("late", NOW, "stored", "", facts);
+    apply(
+        &transaction,
+        &late(Facts::of("b@example.com", Outcome::Junk)),
+    )
+    .unwrap();
+    apply(
+        &transaction,
+        &late(from("S@busy.example", Facts::default())),
+    )
+    .unwrap();
+    transaction.commit().unwrap();
+    let sender: String = connection
+        .query_row(
+            "SELECT sender FROM message_recipients WHERE outcome = 'junk'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(sender, "s@busy.example");
+}
+
 #[test]
 fn messages_made_from_another_are_linked_both_ways() {
     let root = root();
@@ -599,13 +764,75 @@ fn an_old_history_is_kept_and_found_by_id() {
 }
 
 #[test]
+fn mail_received_by_an_earlier_version_again_is_not_passed_over_in_silence() {
+    let root = root();
+    let root = root.path();
+    let since = || coverage(root).unwrap().searchable_since_ms.unwrap();
+    let first = since();
+    stored(root, "m1", NOW, "a@example.net", "b@example.com");
+    // The outbound worker of an earlier version changes nothing about that.
+    let old = Connection::open(tracking_db_path(root)).unwrap();
+    old.execute(
+        "INSERT INTO events(timestamp_ms, service, connection_id, direction, kind, phase, bytes_in, bytes_out)
+         VALUES(?1, 'outbound', 'c', 'outbound', 'delivery', 'attempting', 0, 0)",
+        [NOW],
+    )
+    .unwrap();
+    assert_eq!(since(), first);
+    old_event(
+        &old,
+        "m2",
+        "command",
+        "mail",
+        "MAIL FROM:<x@example.net>",
+        None,
+    );
+    let later = since();
+    assert!(later > first && later > tracking::now_millis() - 60_000);
+    drop(TrackingHub::start(root, "smtpd").unwrap());
+    assert_eq!(since(), later);
+}
+
+#[test]
+fn reading_an_old_history_leaves_it_as_it_is() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let old = old_history(root);
+    old_event(
+        &old,
+        "old",
+        "command",
+        "mail",
+        "MAIL FROM:<a@example.net>",
+        None,
+    );
+    // Nor does it matter to readers that somebody writes.
+    old.execute_batch("BEGIN IMMEDIATE").unwrap();
+    assert!(ids(root, &by("a@example.net")).is_empty());
+    assert_eq!(coverage(root).unwrap().oldest_ms, Some(NOW));
+    let told = history(root, "old").unwrap().unwrap();
+    assert_eq!(told.events.len(), 1);
+    assert_eq!(told.steps.len(), 1);
+    assert_eq!(tracking::recent_events(root, 5, None).unwrap().len(), 1);
+    old.execute_batch("COMMIT").unwrap();
+    let tables: i64 = old
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(tables, 1);
+}
+
+#[test]
 fn services_that_start_together_migrate_once() {
     let root = tempfile::tempdir().unwrap();
     drop(old_history(root.path()));
     let path = tracking_db_path(root.path());
     std::thread::scope(|scope| {
         for _ in 0..8 {
-            scope.spawn(|| drop(open_tracking_db(&path).unwrap()));
+            scope.spawn(|| drop(open_to_write(&path, Duration::from_secs(5)).unwrap()));
         }
     });
     stored(root.path(), "m1", NOW, "a@example.net", "b@example.com");
@@ -626,20 +853,34 @@ fn messages_go_with_their_last_event() {
         vec![event("m1", NOW + 30, "retry_scheduled", "", retry)],
     )
     .unwrap();
-    let mut connection = open_tracking_db(&tracking_db_path(root)).unwrap();
+    let mut connection = database(root);
     connection
         .execute("DELETE FROM events WHERE timestamp_ms < ?1", [NOW + 20])
         .unwrap();
-    let mut prune = |batch| {
-        let transaction = connection.transaction().unwrap();
-        let removed = super::prune(&transaction, batch).unwrap();
-        transaction.commit().unwrap();
-        removed
-    };
-    assert_eq!(prune(1), 1);
-    assert_eq!(prune(1), 0);
+    // The clock was wrong for one message; it does not speak for the others.
+    connection
+        .execute(
+            "UPDATE events SET id = 0, timestamp_ms = ?1 WHERE message_id = 'm3'",
+            [NOW + 1_000_000_000],
+        )
+        .unwrap();
+    assert_eq!(without_events(&connection, 1).unwrap().len(), 1);
+    let gone = without_events(&connection, 10).unwrap();
+    assert_eq!(gone.len(), 2);
+    connection
+        .execute(
+            "UPDATE events SET timestamp_ms = ?1 WHERE message_id = 'm3'",
+            [NOW + 20],
+        )
+        .unwrap();
+    let gone = without_events(&connection, 10).unwrap();
+    assert_eq!(gone.len(), 1);
+    read_ahead(&connection, gone[0]).unwrap();
+    let transaction = connection.transaction().unwrap();
+    remove(&transaction, gone[0]).unwrap();
+    transaction.commit().unwrap();
+    assert!(without_events(&connection, 10).unwrap().is_empty());
     assert_eq!(ids(root, &by("")), ["m3", "m1"]);
-    let connection = open_tracking_db(&tracking_db_path(root)).unwrap();
     let left: i64 = connection
         .query_row("SELECT COUNT(*) FROM message_recipients", [], |row| {
             row.get(0)

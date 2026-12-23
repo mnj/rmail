@@ -27,9 +27,12 @@ export type MessageSummary = {
   recipients: Recipient[];
   recipient_count: number;
 };
-/** What is kept: zero for no limit. Messages from before `searchable_since_ms` are found by their ID only; null when none are recorded for searches yet. */
-export type Kept = { oldest_ms: number | null; searchable_since_ms: number | null; days: number; events: number };
-export type MessagePage = { messages: MessageSummary[]; next: string | null; too_many_addresses: boolean; kept: Kept };
+/** What is kept: zero for no limit. `refused_events` are in addition to `events`. Messages from before `searchable_since_ms` are found by their ID only; null when none are recorded for searches yet. */
+export type Kept = { oldest_ms: number | null; searchable_since_ms: number | null; days: number; events: number; refused_events: number };
+/** Refusals of one address (empty for many together) that no message stands for. */
+export type CountedRefusals = { address: string; from_ms: number; last_ms: number; attempts: number };
+/** With `next` but without messages, none were found so far: the search goes on there. */
+export type MessagePage = { messages: MessageSummary[]; next: string | null; too_many_addresses: boolean; counted: CountedRefusals[]; kept: Kept };
 
 export type Step = {
   at_ms: number;

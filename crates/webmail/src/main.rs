@@ -117,5 +117,9 @@ async fn run() -> Result<()> {
     if !shutdown.wait_for_sessions(Duration::from_secs(30)).await {
         webmail_log!("warn", "shutdown_drain_timed_out", { "active_requests": shutdown.active_sessions() });
     }
+    // Scheduled mail that was cancelled last belongs in the message history.
+    if !rmail_common::tracking::finish_notes(Duration::from_secs(10)) {
+        webmail_log!("warn", "history_not_written", {});
+    }
     Ok(())
 }

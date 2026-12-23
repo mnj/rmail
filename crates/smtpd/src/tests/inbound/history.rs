@@ -243,6 +243,42 @@ async fn junk_has_a_reason() {
 }
 
 #[tokio::test]
+async fn the_next_message_of_a_connection_does_not_inherit_the_reason() {
+    let fixture = Fixture::new();
+    rmail_common::db::add_mailbox(&fixture.db_path, "small@example.test", None, None, None)
+        .unwrap();
+    let fixture = fixture.quota("small@example.test", 1);
+    for (sender, domain) in [
+        ("first@trace.test", "bank.test"),
+        ("second@trace.test", "shop.test"),
+    ] {
+        let results = AuthenticationResults {
+            dmarc: Some("quarantine".to_string()),
+            dmarc_domain: Some(domain.to_string()),
+            ..Default::default()
+        };
+        fixture.results(sender, results);
+    }
+    // Junk, but then nobody can have it: one of the recipients has no room.
+    let both = ["small@example.test", "user@example.test"];
+    let mut commands = mail("first@trace.test", &both, PLAIN);
+    commands.extend(mail("second@trace.test", &["user@example.test"], PLAIN));
+    let replies = fixture.run(commands).await;
+    let refused = replies.iter().filter(|reply| reply.starts_with("452 "));
+    assert_eq!(refused.count(), 1, "{replies:?}");
+
+    let first = written(&fixture, "first@trace.test");
+    let user = recipient(&first[0], "user@example.test");
+    assert_eq!(user.outcome, Outcome::Deferred);
+    let second = written(&fixture, "second@trace.test");
+    let user = recipient(&second[0], "user@example.test");
+    assert_eq!(user.outcome, Outcome::Junk);
+    let reason = user.reason.as_deref().unwrap();
+    assert!(reason.contains("shop.test"), "{reason}");
+    assert!(!reason.contains("bank.test"), "{reason}");
+}
+
+#[tokio::test]
 async fn what_a_filter_does_is_told() {
     for (sender, script, outcome, step) in [
         (

@@ -1021,6 +1021,10 @@ async fn run() -> Result<()> {
     if !shutdown.wait_for_sessions(Duration::from_secs(30)).await {
         web_log!("warn", "shutdown_drain_timed_out", { "active_requests": shutdown.active_sessions() });
     }
+    // What administrators did last belongs in the history of the messages.
+    if !rmail_common::tracking::finish_notes(Duration::from_secs(10)) {
+        web_log!("warn", "history_not_written", {});
+    }
     Ok(())
 }
 
