@@ -34,6 +34,10 @@ screenshots of every page, and a quick start.
   says in plain words what is wrong, what could be better and how to fix it. It covers services and
   ports, the certificate, each domain's DNS, accounts and passwords, protection, backups, disk space,
   file permissions and the queue. It changes nothing; JSON and exit codes are there for monitoring.
+- **Setup guide**: the console takes a new installation to a safe server that sends and receives in
+  ten steps, from two-factor sign-in, the host name and the ports to DNS records and a test message.
+  A step is done when the setup check says so, however it was done; each can be skipped, and changes
+  of settings undone. `rmail_ctl doctor` names the next step for servers without a browser at hand.
 - **Deliverability checks**: whether outbound port 25 is open (over IPv4 and IPv6), whether the
   address the server sends from has forward-confirmed reverse DNS naming it, and whether that
   address is on Spamhaus, SpamCop, Barracuda or PSBL.
@@ -142,7 +146,7 @@ one. `scripts/dev-settings.sh` stores the settings of the local test instance (`
 
 Set the admin console password with `rmail_ctl admin-password`, or open the console on its loopback
 address (`https://localhost:8080`, with a self-signed certificate at first) and create the admin
-account in the browser with the code `rmail_ctl setup-code` prints.
+account in the browser with the code `rmail_ctl setup-code` prints. The setup guide opens after that.
 
 `rmail_ctl` and `rmail_queuectl` use `/etc/rmail/config.toml` when it exists, otherwise
 `config/example.toml` in the source tree; `RMAIL_CONFIG` or `--config` names another file. Run with

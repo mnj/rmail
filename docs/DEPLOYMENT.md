@@ -78,9 +78,11 @@ ssh -L 8080:127.0.0.1:8080 you@mail.example.com
 ```
 
 and browse to `https://localhost:8080` (with `https://`; it does not answer plain HTTP). The
-certificate is self-signed until step 6, so the browser warns once. The **Security and
-setup check** on the overview follows the rest of this guide: it says what is still missing and links
-to the page where each thing is done.
+certificate is self-signed until step 6, so the browser warns once.
+
+On a new server the console offers the **Set up** guide, which does the rest of this chapter with you,
+one step at a time. To do it by hand, read on; both can be mixed, as the guide looks at what the server
+has and not at who did it. See [The setup guide](#the-setup-guide).
 
 Keep the console on loopback. If you must expose it, put it on an address only you can reach with
 `global.listeners.admin`.
@@ -241,6 +243,8 @@ page. There should be no problems and no warnings left; advice is up to you. DNS
 until the old record's TTL runs out to show. Run it again after larger changes, or let your
 monitoring do so: see [Security and setup check](#security-and-setup-check).
 
+Until the setup guide is finished or put away, `doctor` ends with the next step and the commands for it.
+
 ## Running the command-line tools
 
 Run `rmail_ctl` and `rmail_queuectl` with `sudo`. They read `/etc/rmail/config.toml` (or the file
@@ -377,6 +381,42 @@ What the check cannot do from inside the server:
 
 The console remembers DNS answers for half an hour and shows when it looked. **Check again** looks
 everything up anew, at most every 15 seconds.
+
+## The setup guide
+
+**Set up** in the console (`/setup`) goes through what a new server needs:
+
+1. **Two-factor sign-in** for the administrator, with recovery codes.
+2. **The server's name**, its address records and reverse DNS, and whether outgoing port 25 is open.
+   Early, because a hosting provider can take days to change the last two.
+3. **Services and ports**, as one of three choices: mail apps and webmail (ports 25, 80, 443, 465 and
+   993), webmail only, or also apps that need the older ports 143, 587 and 995. The console's own
+   address is never changed, and a port that it or another program uses is left alone and named.
+4. **A certificate**, after a trial if you like. Needs port 80 from the step before.
+5. **The first domain**, with a mailbox and the addresses `postmaster` and `abuse`.
+6. **A DKIM key** for each domain, before the DNS records, so that these are entered only once.
+7. **The DNS records**, each to copy or all as a zone file, and whether each can be seen yet.
+8. **Spam and abuse**: rspamd, ClamAV, a blocklist or greylisting, acting on DMARC, and limits for
+   what an account sends.
+9. **Backups**, for which it shows the commands, as only root may turn on the timer.
+10. **A test message** out, and one back in, with links to what the Messages page knows of them.
+
+A step is done when the [setup check](#security-and-setup-check) has nothing against it, whether it was
+done in the guide, on another page or with `rmail_ctl`. So it can be left at any time, and two
+administrators can work on it at once: a change based on settings that somebody else has changed since is
+refused, and the step shown as it is now. Any step can be skipped; it stays marked as skipped and
+can be taken up again. The last change of settings in a step can be undone for as long as nobody has
+changed the same settings again. The database keeps only what cannot be seen from the server: which steps were
+skipped, that the guide was put away, and what the settings were before a change (table `setup_guide`).
+
+The guide is offered on the overview until it is finished or put away, and stays under **Set up**. A
+server that already had mailboxes, aliases or DKIM keys when it was updated does not have it on the
+overview.
+
+Opening the guide contacts nobody. Its buttons do, and say whom: the DNS server of the machine, the mail
+servers of gmail.com and outlook.com on port 25 and the blocklists (as in [Deliverability
+checks](#deliverability-checks)), the certificate authority, or the mail server the test message goes
+to. The console itself makes the deliverability checks every half hour once the server has a domain.
 
 ## Logs
 
@@ -1010,7 +1050,8 @@ On the **Settings** page, features an admin is likely to wonder about carry a *R
 ### Deliverability checks
 
 Three things outside the domain's own DNS decide whether mail from a new server is accepted, and
-the console checks them on the same schedule (results are on the **Delivery** page):
+the console checks them on the same schedule, once the server has a domain (results are on the
+**Delivery** page):
 
 - **Outbound port 25.** `rmail_web` connects to the MX hosts of gmail.com and outlook.com on
   port 25, over IPv4 and IPv6, says `EHLO` and `QUIT`, and sends nothing else. If none answers,
@@ -1533,7 +1574,7 @@ probe paths at the reverse proxy or firewall because readiness details are inten
 operators.
 
 The admin console uses dedicated browser routes for its main operating areas: `/` (overview),
-`/accounts`, `/routing`, `/domains`, `/delivery`, `/messages`, `/organization`, `/settings`, `/certificates`,
+`/setup`, `/accounts`, `/routing`, `/domains`, `/delivery`, `/messages`, `/organization`, `/settings`, `/certificates`,
 `/observability`, and `/system`. These routes are served through the same single-page frontend, so a reverse proxy should pass unknown non-API paths to
 `rmail_web` rather than returning its own 404 page.
 
