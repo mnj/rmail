@@ -598,7 +598,9 @@ Mail-protocol resource limits are the `security.*` settings:
   whichever is more. When it is used up, further large messages get `452 4.3.1` and the sender
   tries again later, while small ones still come in. One client (an account, or an IP address or
   IPv6 /64 that did not sign in) gets a quarter of the budget at most, and the last quarter is kept
-  for signed-in users. Processing a complete message takes a few times its size for a moment
+  for signed-in users. LMTP has a second budget of the same size to itself, without a limit per
+  client, so allow for both where a relay delivers over LMTP. Processing a complete message takes a
+  few times its size for a moment
 
   A client may pause for five minutes in all while it sends a message, and earns that time back at
   2 KiB per second; one that stays slower is disconnected with `421 4.4.2`
@@ -608,7 +610,7 @@ Mail-protocol resource limits are the `security.*` settings:
 - `imap_max_commands_per_minute` — per-session rolling IMAP command limit (default: `300`)
 
 - `smtp_max_concurrent_sessions` — process-wide concurrent SMTP sessions (default: `1000`)
-- `smtp_max_connections_per_minute` — accepted TCP connections per source IP in a rolling minute (default: `60`)
+- `smtp_max_connections_per_minute` — accepted TCP connections per source IP in a rolling minute (default: `60`). Webmail's own submissions and scheduled mail, which come from loopback, do not count. When other programs on the host have used up the rate, up to 128 more connections have two seconds each to sign in as webmail does. That is enough for a busy monitor, but not against a local program that keeps taking all of these places
 - `smtp_max_commands_per_minute` — per-session rolling command limit (default: `120`)
 - `smtp_max_recipients` — recipients per port-25 transaction (default: `100`)
 - `submission_max_recipients` — recipients per authenticated submission transaction (default: `50`)
@@ -730,7 +732,8 @@ addresses they wrote to. When an alias reached some of its members, the report s
 who they are or what went wrong. Who gets a report follows the rules for outbound mail:
 
 - a sender who signed in gets the message back, or only its headers with `RET=HDRS`;
-- any other sender gets the headers only (32 KiB at most), and no report of a mail loop;
+- any other sender gets the headers only (32 KiB at most), and no report when a mail loop is all
+  that went wrong;
 - a null sender, and one whose domain disowns the message (SPF `fail`, or a failed DMARC policy of
   quarantine or reject), gets no report, since it would go to a bystander. SPF `fail` does not count
   when the message passes DMARC and the envelope sender is in the `From` domain. For these senders,
@@ -1649,8 +1652,25 @@ then submits each one to the submission service as its sender, the same way webm
 needs the same loopback submission listener; without one, neither form of scheduling is offered. A
 recipient refused at release (an address that no longer exists, say) does not keep the message from
 the others: the sender gets a notice in their inbox with the message attached. Temporary refusals,
-such as a full mailbox, are tried again for two days first. The message is deleted only when
-everyone has it or the sender got it back.
+such as a full mailbox, and an unreachable submission service are tried again for two days first,
+not counting time the worker was not running. When the service got a message but its answer was
+lost, or the worker was killed before it heard, the message may have been sent, so it is sent again
+only twice, one and six hours later, before the sender is told. The message is deleted only when
+everyone has it or the sender got it back. If the notice cannot be stored, because the sender's own
+mailbox is full, say, it is tried again every hour.
+
+Webmail lists all of these under Compose settings, Scheduled messages, with the reason for a delay.
+A message can be taken back as a draft until it is handed over; one that may have been sent can
+only be stopped from being sent again. The worker hands over four messages at a time, one of each
+user, so a user with many due messages does not hold up the others; one that takes longer than 30
+seconds makes room for another, up to 32 of them. When it is stopped it finishes those first, for
+up to 80 seconds; `TimeoutStopSec=90s` in its unit allows for that. An entry that cannot be read is
+logged as `held_entry_damaged` and left in place.
+
+- The mail root needs a file system with `flock`. Without it no scheduled message is sent: each
+  attempt is logged as `held_release_failed`, and webmail says so once a message is 15 minutes late.
+- Versions before this one do not know how often a message may have been sent. After a downgrade
+  such messages are sent again as if they were new, so stop them in webmail first.
 
 A copy of each sent message (including Bcc) is saved to Sent; replies mark the original
 `\Answered` and forwards `$Forwarded`. Drafts are saved to Drafts and can be reopened and sent.

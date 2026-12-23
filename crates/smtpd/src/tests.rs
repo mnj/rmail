@@ -2548,6 +2548,7 @@ async fn auth_scram_sha256_plus_accepts_tls_exporter_binding_on_tls13() {
             SmtpService::Submission,
             None,
             Some(bindings),
+            None,
         )
         .await
     });
@@ -2798,6 +2799,44 @@ fn webmail_auth(mail_root: &std::path::Path, user: &str, wrong: bool) -> Vec<u8>
     format!("EHLO localhost\r\nAUTH X-RMAIL-WEBMAIL {token}\r\n").into_bytes()
 }
 
+/// Webmail and the scheduled mail of every account come from one address, so
+/// one deleted account must not lock the others out.
+#[tokio::test]
+async fn webmail_is_not_held_to_the_login_throttle() {
+    // An address no other test uses: the throttle is shared.
+    let peer = "127.0.0.77:40000";
+    let ip = "127.0.0.77".parse().unwrap();
+    let auth = |user: &'static str, wrong| {
+        run_session_from(
+            b"QUIT\r\n".to_vec(),
+            SmtpService::Submission,
+            peer,
+            move |root| webmail_auth(root, user, wrong),
+        )
+    };
+    for _ in 0..12 {
+        let (gone, _) = auth("gone@example.test", false).await;
+        assert!(gone.iter().any(|l| l.starts_with("550 5.1.1")), "{gone:?}");
+    }
+    assert!(crate::limits::auth_block_remaining(ip).is_none());
+
+    // Wrong secrets count, and are all that is locked out.
+    for _ in 0..5 {
+        auth("user@example.test", true).await;
+    }
+    assert!(crate::limits::auth_block_remaining(ip).is_some());
+    let (wrong, _) = auth("user@example.test", true).await;
+    assert!(
+        wrong.iter().any(|l| l.starts_with("454 4.7.1")),
+        "{wrong:?}"
+    );
+    let (right, _) = auth("user@example.test", false).await;
+    assert!(
+        right.iter().any(|l| l.starts_with("235 2.7.0")),
+        "{right:?}"
+    );
+}
+
 #[tokio::test]
 async fn local_webmail_submits_as_its_user_over_loopback_only() {
     let message = b"MAIL FROM:<user@example.test>\r\nRCPT TO:<postmaster@example.test>\r\nDATA\r\nFrom: user@example.test\r\nTo: postmaster@example.test\r\nSubject: hi\r\n\r\nhello\r\n.\r\nQUIT\r\n".to_vec();
@@ -2844,7 +2883,8 @@ async fn local_webmail_submits_as_its_user_over_loopback_only() {
     )
     .await;
     assert!(
-        wrong.iter().any(|l| l.starts_with("535 5.7.8")),
+        // Temporary: it says nothing about the account.
+        wrong.iter().any(|l| l.starts_with("454 4.7.0")),
         "{wrong:?}"
     );
 
@@ -2871,6 +2911,122 @@ async fn local_webmail_submits_as_its_user_over_loopback_only() {
     )
     .await;
     assert!(!mta.iter().any(|l| l.starts_with("235")), "{mta:?}");
+}
+
+/// What else runs on this host cannot use up the connections webmail and
+/// scheduled mail need, and gains nothing itself.
+#[tokio::test]
+async fn webmail_gets_through_when_loopback_is_over_its_connection_rate() {
+    use crate::listener::{ListenerContext, run_listener};
+    const LIMITED: &str = "421 4.7.0 Connection rate limit exceeded\r\n";
+
+    let (_td, mail_root, db_path) = setup_mailbox();
+    let context = ListenerContext {
+        mail_root: mail_root.to_string_lossy().to_string(),
+        tls: tokio::sync::watch::channel(None).1,
+        db_path: Some(db_path.to_string_lossy().to_string()),
+        enforce_dmarc: false,
+        security: Arc::new(SecurityConfig {
+            smtp_max_connections_per_minute: 2,
+            ..Default::default()
+        }),
+        session_limit: Arc::new(tokio::sync::Semaphore::new(100)),
+        service: SmtpService::Mta,
+        implicit_tls: false,
+        shutdown: rmail_common::runtime::GracefulShutdown::new(),
+    };
+    let mut addresses = Vec::new();
+    for service in [SmtpService::Submission, SmtpService::Mta] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        addresses.push(listener.local_addr().unwrap());
+        let context = context.serving(service, false);
+        tokio::spawn(run_listener("test".to_string(), listener, context));
+    }
+    // Everything the server says to `input`. The client addresses are ones no
+    // other test uses: the count is shared.
+    let session = |from: &'static str, server: std::net::SocketAddr, input: Vec<u8>| async move {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind(format!("{from}:0").parse().unwrap()).unwrap();
+        let mut stream = BufReader::new(socket.connect(server).await.unwrap());
+        let mut said = String::new();
+        stream.read_line(&mut said).await.unwrap();
+        if said.starts_with("220") {
+            stream.get_mut().write_all(&input).await.unwrap();
+        }
+        // A close with input left unread may end in a reset.
+        while stream.read_line(&mut said).await.is_ok_and(|read| read > 0) {}
+        said
+    };
+    let [submission, mta] = addresses[..] else {
+        unreachable!()
+    };
+    let webmail = |wrong| {
+        let mut input = webmail_auth(&mail_root, "user@example.test", wrong);
+        input.extend_from_slice(b"MAIL FROM:<user@example.test>\r\nQUIT\r\n");
+        input
+    };
+    let quit = || b"QUIT\r\n".to_vec();
+
+    // Its own connections are not counted, those of others are.
+    for _ in 0..5 {
+        let said = session("127.0.0.78", submission, webmail(false)).await;
+        assert!(said.contains("\r\n250 2.1.0"), "{said}");
+    }
+    for _ in 0..2 {
+        let said = session("127.0.0.78", mta, quit()).await;
+        assert!(said.contains("\r\n221 "), "{said}");
+    }
+    assert_eq!(session("127.0.0.78", mta, quit()).await, LIMITED);
+    assert_eq!(session("127.0.0.78", mta, webmail(false)).await, LIMITED);
+
+    // Beyond the limit it gets through, and nothing else does.
+    let said = session("127.0.0.78", submission, webmail(false)).await;
+    assert!(said.contains("\r\n250 2.1.0"), "{said}");
+    // Also next to connections that say nothing, which are soon closed.
+    let mut idle = tokio::task::JoinSet::new();
+    let (opened, mut all_opened) = tokio::sync::mpsc::channel::<()>(1);
+    for _ in 0..40 {
+        let opened = opened.clone();
+        idle.spawn(async move {
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            socket.bind("127.0.0.78:0".parse().unwrap()).unwrap();
+            let mut stream = BufReader::new(socket.connect(submission).await.unwrap());
+            let mut said = String::new();
+            stream.read_line(&mut said).await.unwrap();
+            drop(opened);
+            while stream.read_line(&mut said).await.unwrap() > 0 {}
+            said
+        });
+    }
+    drop(opened);
+    assert!(all_opened.recv().await.is_none());
+    let said = session("127.0.0.78", submission, webmail(false)).await;
+    assert!(said.contains("\r\n250 2.1.0"), "{said}");
+    let closed = tokio::time::timeout(std::time::Duration::from_secs(8), idle.join_all()).await;
+    for said in closed.expect("closed soon") {
+        assert!(
+            said.starts_with("220 ") && said.ends_with("421 4.4.2 Timeout\r\n"),
+            "{said}"
+        );
+    }
+
+    let said = session("127.0.0.78", submission, webmail(true)).await;
+    assert!(said.contains("\r\n454 4.7.0 "), "{said}");
+    assert!(!said.contains("\r\n530 ") && !said.contains("\r\n221 "));
+    for input in [
+        "MAIL FROM:<user@example.test>\r\n",
+        "AUTH PLAIN AHVzZXIAcHc=\r\n",
+        "STARTTLS\r\n",
+        "NOOP\r\n",
+    ] {
+        let said = session(
+            "127.0.0.78",
+            submission,
+            format!("EHLO x\r\n{input}").into_bytes(),
+        )
+        .await;
+        assert!(said.ends_with(LIMITED), "{input}: {said}");
+    }
 }
 
 fn files_in(path: std::path::PathBuf) -> usize {

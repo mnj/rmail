@@ -82,6 +82,15 @@ export function ComposeSettingsDialog({ api, prefs, identities, onClose, onSaved
     }
   }
 
+  async function stop(item: Scheduled) {
+    try {
+      await api(`/api/scheduled/${item.id}/stop`, { method: 'POST' });
+      setScheduled(await api<Scheduled[]>('/api/scheduled'));
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  }
+
   async function cancel(item: Scheduled) {
     try {
       const draftAt = await api<{ folder: string; uid: number }>(`/api/scheduled/${item.id}/cancel`, { method: 'POST' });
@@ -136,8 +145,9 @@ export function ComposeSettingsDialog({ api, prefs, identities, onClose, onSaved
         <ul className="scheduled-list">
           {scheduled.map((item) => (
             <li key={item.id}>
-              <span><strong>{item.subject || '(no subject)'}</strong><small>{formatFullDate(item.send_at)} · to {item.recipients.join(', ')}</small></span>
-              <button type="button" className="secondary small-button" onClick={() => cancel(item)} title="Stop sending and open it as a draft">Edit</button>
+              <span><strong>{item.subject || '(no subject)'}</strong><small>{formatFullDate(item.send_at)} · to {item.recipients.join(', ')}</small>{item.problem && <small className="scheduled-problem">{item.problem}</small>}</span>
+              {item.cancellable && <button type="button" className="secondary small-button" onClick={() => cancel(item)} title="Stop sending and open it as a draft">Edit</button>}
+              {item.stoppable && <button type="button" className="secondary small-button" onClick={() => stop(item)} title="Do not send it again">Stop</button>}
             </li>
           ))}
         </ul>

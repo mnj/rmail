@@ -474,7 +474,9 @@ async fn a_partly_reached_alias_is_reported_as_such() {
         "{report}"
     );
     assert!(
-        report.contains("<staff@example.test>: Delivered to some, but not all, of the people"),
+        report.contains(
+            "<staff@example.test>: Not delivered to everyone this address stands for\r\n"
+        ),
         "{report}"
     );
     assert!(report.contains("\r\nStatus: 5.0.0\r\n"), "{report}");
@@ -693,6 +695,155 @@ async fn loops_are_reported_to_signed_in_senders_only() {
     assert_eq!(reply, ACCEPTED);
     let report = inside.queued_for("user@example.test").remove(0);
     assert!(report.contains("Status: 5.4.6\r\n"), "{report}");
+}
+
+#[tokio::test]
+async fn a_loop_does_not_hide_that_somebody_else_missed_the_message() {
+    let fixture = Fixture::new()
+        .quota("user@example.test", 50)
+        .alias("a@example.test", &["b@them.test", "user@example.test"]);
+    let from = "x@sender.test";
+    let to = ["postmaster@example.test", "a@example.test"];
+    fixture.send(from, &to, MESSAGE).await;
+    let looped = returned(&fixture.queued_for("b@them.test").remove(0));
+    let told = fixture.queued_for(from).len();
+    assert_eq!(fixture.send(from, &to, &looped).await, ACCEPTED);
+    let reports = fixture.queued_for(from);
+    assert_eq!(reports.len(), told + 1);
+    let not_everyone = "<a@example.test>: Not delivered to everyone this address stands for\r\n";
+    for report in reports {
+        assert!(report.contains(not_everyone), "{report}");
+        assert!(!report.contains("loop"), "{report}");
+        assert!(!report.contains("storage limit"), "{report}");
+    }
+
+    // With nobody else to reach, it is worth another try.
+    let reply = fixture.send(from, &to[1..], &looped).await;
+    assert!(reply.starts_with("452 4.2.2 "), "{reply}");
+}
+
+/// An alias with a remote member the message comes back from, one whose
+/// script refuses it and one who takes it, next to an account without room
+/// that also redirects its mail.
+fn mixed(service: SmtpService) -> Fixture {
+    let fixture = Fixture {
+        service,
+        encrypted: service == SmtpService::Submission,
+        ..Fixture::new()
+    };
+    let db = &fixture.db_path;
+    let other = "other@example.test";
+    rmail_common::db::add_mailbox(db, other, Some("plain:password"), None, None).unwrap();
+    for (account, script) in [
+        (other, "require \"ereject\"; ereject \"Not here.\";"),
+        (
+            "postmaster@example.test",
+            "require \"copy\"; redirect :copy \"x@forward.test\";",
+        ),
+    ] {
+        rmail_common::db::put_sieve_script(db, account, "main", script).unwrap();
+        rmail_common::db::set_active_sieve_script(db, account, Some("main")).unwrap();
+    }
+    fixture
+        .quota("postmaster@example.test", 50)
+        .alias("nobody@example.test", &["b@them.test", other])
+        .alias(
+            "a@example.test",
+            &["b@them.test", other, "user@example.test"],
+        )
+}
+
+/// `message` as it comes back after it was forwarded for `address`.
+async fn come_back(address: &str, message: &str) -> String {
+    let fixture = Fixture::new().alias(address, &["b@them.test"]);
+    fixture.send("x@sender.test", &[address], message).await;
+    returned(&fixture.queued_for("b@them.test").remove(0))
+}
+
+#[tokio::test]
+async fn a_loop_a_refusal_and_a_delivery_behind_one_address() {
+    let from = "x@sender.test";
+    let to = ["a@example.test", "postmaster@example.test"];
+    let looped = come_back("a@example.test", MESSAGE).await;
+    let fixture = mixed(SmtpService::Mta);
+    let mut commands = mail(from, &to, &looped);
+    commands.extend_from_slice(b"NOOP\r\n");
+    let replies = fixture.run(commands).await;
+    let data = replies.iter().position(|r| r.starts_with("354")).unwrap();
+    assert_eq!(replies[data + 1], format!("{ACCEPTED}\r\n"));
+    assert_eq!(replies.len(), data + 4, "one reply: {replies:?}");
+    // The refusal cannot be told to a stranger, so that copy is kept.
+    assert_eq!(fixture.inbox().len(), 1);
+    assert_eq!(fixture.folder("other@example.test", "INBOX").len(), 1);
+    assert!(fixture.queued_for("b@them.test").is_empty());
+    // The redirect waited for the account's own copy, and goes out since
+    // nobody sends the message again.
+    assert_eq!(fixture.queued_for("x@forward.test").len(), 1);
+    let reports = fixture.queued_for(from);
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert!(reports[0].contains("rfc822; postmaster@example.test\r\n"));
+    assert!(!reports[0].contains("a@example.test>:"), "{}", reports[0]);
+}
+
+#[tokio::test]
+async fn a_signed_in_sender_hears_of_the_refusal_and_not_of_the_loop() {
+    let from = "user@example.test";
+    // Complete, or submission would add to it and it would be another.
+    let own = format!(
+        "Date: Mon, 7 Dec 2026 10:00:00 +0000\r\nMessage-ID: <1@example.test>\r\n{}",
+        MESSAGE.replace("a@sender.test", from)
+    );
+    for alias in ["a@example.test", "nobody@example.test"] {
+        let looped = come_back(alias, &own).await;
+        let fixture = mixed(SmtpService::Submission);
+        let mut to = vec![alias, "postmaster@example.test"];
+        if alias == "nobody@example.test" {
+            to.push(from);
+        }
+        assert_eq!(fixture.send(from, &to, &looped).await, ACCEPTED);
+        assert_eq!(fixture.inbox().len(), 1);
+        assert!(fixture.folder("other@example.test", "INBOX").is_empty());
+        assert!(fixture.queued_for("b@them.test").is_empty());
+        let reports = fixture.queued_for(from);
+        assert_eq!(reports.len(), 2, "{reports:?}");
+        let about = |text: &str| reports.iter().filter(|r| r.contains(text)).count();
+        assert_eq!(about(&format!("rfc822; {alias}\r\n")), 1);
+        assert_eq!(about("rfc822; postmaster@example.test\r\n"), 1);
+        assert_eq!(about("Not here."), 1);
+        assert_eq!(about("5.4.6"), 0);
+        assert_eq!(about("other@example.test"), 0);
+    }
+    // Nobody took it: the refusal is the answer.
+    let looped = come_back("nobody@example.test", &own).await;
+    let fixture = mixed(SmtpService::Submission);
+    let reply = fixture.send(from, &["nobody@example.test"], &looped).await;
+    assert_eq!(reply, "550 5.7.1 Not here.");
+    assert!(queued_messages(&fixture.td).is_empty());
+}
+
+#[tokio::test]
+async fn lmtp_answers_once_for_each_address() {
+    // An alias for more than one mailbox is refused at RCPT.
+    let fixture = mixed(SmtpService::Lmtp).alias("one@example.test", &["other@example.test"]);
+    let to = [
+        "a@example.test",
+        "one@example.test",
+        "postmaster@example.test",
+        "user@example.test",
+    ];
+    let replies = fixture.run(mail("x@sender.test", &to, MESSAGE)).await;
+    let data = replies.iter().position(|r| r.starts_with("354")).unwrap();
+    assert_eq!(
+        replies[data + 1..replies.len() - 1],
+        [
+            "550 5.7.1 Not here.\r\n",
+            "452 4.2.2 Mailbox storage limit exceeded <postmaster@example.test>\r\n",
+            "250 2.1.5 Delivered <user@example.test>\r\n",
+        ]
+    );
+    // Those that failed get it again, so the redirect waits for that.
+    assert_eq!(fixture.inbox().len(), 1);
+    assert!(queued_messages(&fixture.td).is_empty());
 }
 
 #[tokio::test]

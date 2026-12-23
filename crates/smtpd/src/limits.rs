@@ -2,10 +2,11 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use once_cell::sync::Lazy;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 static SUBMISSION_MESSAGES: Lazy<Mutex<HashMap<String, VecDeque<Instant>>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
@@ -184,6 +185,25 @@ pub(crate) fn accept_connection_from(ip: IpAddr, limit: usize) -> bool {
     }
     attempts.push_back(now);
     true
+}
+
+/// Take back the latest connection counted for `ip`: it was webmail's own.
+pub(crate) fn uncount_connection_from(ip: IpAddr) {
+    if let Some(attempts) = CONNECTION_ATTEMPTS.lock().unwrap().get_mut(&ip) {
+        attempts.pop_back();
+    }
+}
+
+/// Room for connections from this host that come when loopback has used up
+/// its rate. Webmail and scheduled mail share that address with whatever
+/// else runs here and must get through, so such a connection may do nothing
+/// but sign in the way they do, and holds its place until then. The places
+/// are for whoever comes first, so they are many and soon free again; a
+/// program that keeps taking all of them still shuts the others out.
+static WEBMAIL_ONLY: Lazy<Arc<Semaphore>> = Lazy::new(|| Arc::new(Semaphore::new(128)));
+
+pub(crate) fn webmail_only_connection() -> Option<OwnedSemaphorePermit> {
+    WEBMAIL_ONLY.clone().try_acquire_owned().ok()
 }
 
 #[cfg(test)]

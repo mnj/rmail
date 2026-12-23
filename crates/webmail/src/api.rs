@@ -3728,10 +3728,50 @@ pub(crate) mod tests {
         )
         .unwrap();
         let list = json(&call("GET", "/api/scheduled".into(), vec![]).await.body);
-        assert_eq!(list.as_array().unwrap().len(), 0);
+        assert_eq!(list[0]["cancellable"], false);
+        assert_eq!(list[0]["stoppable"], true);
         let late = call("POST", format!("/api/scheduled/{held_id}/cancel"), vec![]).await;
         assert_eq!(late.status, 409);
-        std::fs::write(&entry, waiting).unwrap();
+        // A notice that cannot be stored shows here instead.
+        let failed = r#""unreported":[{"address":"ann@b.test","reason":"550 gone"}]"#;
+        let unreported = waiting.replace("\"unreported\":[]", failed);
+        assert_ne!(unreported, waiting);
+        for (partly_sent, cancellable) in [("true", false), ("false", true)] {
+            let text = unreported.replace(
+                "\"partly_sent\":false",
+                &format!("\"partly_sent\":{partly_sent}"),
+            );
+            std::fs::write(&entry, text).unwrap();
+            let list = json(&call("GET", "/api/scheduled".into(), vec![]).await.body);
+            let problem = list[0]["problem"].as_str().unwrap();
+            assert!(
+                problem.starts_with("Not sent to ann@b.test: 550 gone. "),
+                "{problem}"
+            );
+            assert_eq!(list[0]["cancellable"], cancellable);
+        }
+        // A message there is no room to give back stays where it is.
+        imap_state::set_storage_quota(&root, d, l, Some(10)).unwrap();
+        let no_room = call("POST", format!("/api/scheduled/{held_id}/cancel"), vec![]).await;
+        assert_eq!(no_room.status, 500);
+        assert!(entry.exists());
+        imap_state::set_storage_quota(&root, d, l, None).unwrap();
+        std::fs::write(&entry, &waiting).unwrap();
+        // While the worker is at it, it cannot be taken back either.
+        let claim = rmail_common::hold::Claim::take(&root, &held_id).unwrap();
+        assert!(matches!(claim, rmail_common::hold::Taken::Claimed(_)));
+        for action in ["cancel", "stop"] {
+            let busy = call("POST", format!("/api/scheduled/{held_id}/{action}"), vec![]).await;
+            assert_eq!(busy.status, 409);
+            let reason = String::from_utf8(busy.body).unwrap();
+            assert!(reason.contains("being sent right now"), "{reason}");
+        }
+        let list = json(&call("GET", "/api/scheduled".into(), vec![]).await.body);
+        assert_eq!(list[0]["id"], *held_id, "it stays listed");
+        drop(claim);
+        // It was not sent at all, so there is nothing to stop.
+        let stop = call("POST", format!("/api/scheduled/{held_id}/stop"), vec![]).await;
+        assert_eq!(stop.status, 409);
         let draft = json(
             &call("POST", format!("/api/scheduled/{held_id}/cancel"), vec![])
                 .await
@@ -3756,6 +3796,40 @@ pub(crate) mod tests {
         );
         let again = call("POST", format!("/api/scheduled/{held_id}/cancel"), vec![]).await;
         assert_eq!(again.status, 404);
+
+        // One nobody tries to send says so, once it is clearly late.
+        for (late, told) in [(60, false), (3600, true)] {
+            let mut due: rmail_common::hold::Held = serde_json::from_str(&waiting).unwrap();
+            due.release_at = chrono::Utc::now().timestamp() - late;
+            let due = rmail_common::hold::hold(&root, due, b"Subject: Late\r\n\r\nx").unwrap();
+            let list = json(&call("GET", "/api/scheduled".into(), vec![]).await.body);
+            let problem = list[0]["problem"].as_str().unwrap_or_default();
+            assert_eq!(problem.contains("administrator"), told, "{problem}");
+            assert!(rmail_common::hold::cancel(&root, &due.id).unwrap());
+        }
+
+        // One that may have been sent is not sent again if they say so.
+        let mut unsure: rmail_common::hold::Held = serde_json::from_str(&waiting).unwrap();
+        unsure.unconfirmed = 1;
+        let unsure = rmail_common::hold::hold(&root, unsure, b"Subject: Later\r\n\r\nx").unwrap();
+        let list = json(&call("GET", "/api/scheduled".into(), vec![]).await.body);
+        let problem = list[0]["problem"].as_str().unwrap();
+        assert!(problem.starts_with("May have been sent"), "{problem}");
+        assert_eq!(list[0]["stoppable"], true);
+        let stop = format!("/api/scheduled/{}/stop", unsure.id);
+        let other = Some(format!(
+            "{SESSION_COOKIE}={}",
+            sign_session(&state, "other@example.test")
+        ));
+        let stranger = route(req("POST", &stop, b"", other), &state).await;
+        assert_eq!(stranger.status, 404);
+        assert_eq!(call("POST", stop.clone(), vec![]).await.status, 204);
+        assert_eq!(call("POST", stop, vec![]).await.status, 404);
+        assert!(
+            rmail_common::hold::get(&root, &unsure.id)
+                .unwrap()
+                .is_none()
+        );
 
         // The draft's HTML comes back cleaned for the editor.
         let source = json(

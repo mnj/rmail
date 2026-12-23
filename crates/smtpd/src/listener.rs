@@ -12,7 +12,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, watch};
 use tokio::time::timeout;
 
-use crate::limits::accept_connection_from;
+use crate::limits::{accept_connection_from, webmail_only_connection};
 use crate::session::process_stream_with_bindings;
 use crate::trace::{ConnectionTrace, emit_tracking};
 use crate::{STARTTLS_HANDSHAKE_TIMEOUT, SmtpService, tls};
@@ -82,7 +82,15 @@ pub(crate) async fn run_listener(
             smtp_log!("warn", "connection_rejected", { "connection_id": trace.id, "peer": peer.to_string(), "reason": "TLS context unavailable" });
             continue;
         }
-        if !accept_connection_from(peer.ip(), ctx.security.smtp_max_connections_per_minute) {
+        let within_rate =
+            accept_connection_from(peer.ip(), ctx.security.smtp_max_connections_per_minute);
+        let webmail_only = (!within_rate
+            && service == SmtpService::Submission
+            && !ctx.implicit_tls
+            && peer.ip().is_loopback())
+        .then(webmail_only_connection)
+        .flatten();
+        if !within_rate && webmail_only.is_none() {
             let _ = stream
                 .write_all(b"421 4.7.0 Connection rate limit exceeded\r\n")
                 .await;
@@ -138,6 +146,7 @@ pub(crate) async fn run_listener(
                 ctx.service,
                 Some(trace),
                 channel_bindings,
+                webmail_only,
             )
             .await
             {

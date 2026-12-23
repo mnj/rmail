@@ -75,9 +75,9 @@ impl DeliveryReport {
     /// The status of the address a client gave: that of its first target
     /// the message did not reach. A forward that leads back here is no
     /// failure when another target of the same address got the message, and
-    /// a refusal does not hide a failure.
+    /// does not hide that another failed; neither does a refusal.
     pub(super) fn group_status(&self, group: &RecipientGroup) -> &'static str {
-        let reached = group.targets.iter().any(|target| self.reached(target));
+        let only_looped = group.targets.iter().all(|target| self.looped(target));
         let mut statuses = group.targets.iter().map(|target| {
             self.status
                 .get(target)
@@ -88,16 +88,22 @@ impl DeliveryReport {
         statuses
             .find(|status| match *status {
                 DELIVERED | REFUSED => false,
-                MAIL_LOOP => !reached,
+                MAIL_LOOP => only_looped,
                 _ => true,
             })
             .unwrap_or(if refused { REFUSED } else { DELIVERED })
     }
 
+    fn looped(&self, target: &str) -> bool {
+        self.status.get(target) == Some(&MAIL_LOOP)
+    }
+
     /// The message reached some of the targets behind an address, not all.
+    /// Where it came back from, it has been before.
     fn partly_reached(&self, group: &RecipientGroup) -> bool {
-        group.targets.iter().any(|target| self.reached(target))
-            && self.group_status(group) != DELIVERED
+        let reached = |target: &String| self.reached(target) || self.looped(target);
+        group.targets.iter().any(reached)
+            && ![DELIVERED, MAIL_LOOP].contains(&self.group_status(group))
     }
 
     /// The reply when the message reached nobody: temporary while any target
@@ -1219,4 +1225,41 @@ fn srs_sender(db_path: &str, sender: &str, srs_domain: &str) -> anyhow::Result<O
         return Ok(Some(sender.to_string()));
     }
     rmail_common::srs::forward(sender, srs_domain, crate::srs_key()).map(Some)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Whatever the order of the targets behind an address.
+    #[test]
+    fn one_status_speaks_for_all_targets_of_an_address() {
+        for (statuses, expected, partly) in [
+            (&[DELIVERED, MAIL_LOOP][..], DELIVERED, false),
+            (&[MAIL_LOOP, MAIL_LOOP], MAIL_LOOP, false),
+            (&[MAIL_LOOP, REFUSED], REFUSED, true),
+            (&[MAIL_LOOP, REFUSED, DELIVERED], REFUSED, true),
+            (&[MAIL_LOOP, OVER_QUOTA], OVER_QUOTA, true),
+            (&[MAIL_LOOP, REFUSED, OVER_QUOTA], OVER_QUOTA, true),
+            (&[REFUSED, OVER_QUOTA], OVER_QUOTA, false),
+            (&[DELIVERED, TEMPORARY_FAILURE], TEMPORARY_FAILURE, true),
+        ] {
+            for start in 0..statuses.len() {
+                let targets: Vec<String> = (0..statuses.len()).map(|n| format!("t{n}@x")).collect();
+                let mut report = DeliveryReport::new(&targets);
+                for (n, target) in targets.iter().enumerate() {
+                    report
+                        .status
+                        .insert(target.clone(), statuses[(start + n) % statuses.len()]);
+                }
+                let group = RecipientGroup {
+                    given: "a@x".to_string(),
+                    targets,
+                    dsn: Default::default(),
+                };
+                assert_eq!(report.group_status(&group), expected, "{statuses:?}");
+                assert_eq!(report.partly_reached(&group), partly, "{statuses:?}");
+            }
+        }
+    }
 }

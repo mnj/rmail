@@ -90,15 +90,15 @@ fn records(ctx: &Ctx, account: &Account) -> Result<Vec<Record>, MethodError> {
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    // A held message the outbound worker released is no longer pending,
-    // even if it could not update the record.
+    // A held message the outbound worker released, or may have, is no
+    // longer pending, even if it could not update the record.
     let mut rows = rows;
     for record in &mut rows {
         if record.undo_status == "pending"
             && let Some(hold_id) = &record.hold_id
             && matches!(
                 rmail_common::hold::get(&ctx.app.mail_root, hold_id),
-                Ok(None)
+                Ok(held) if held.as_ref().is_none_or(|held| held.may_be_sent())
             )
         {
             record.undo_status = "final".to_string();
@@ -511,6 +511,17 @@ fn record_submission(ctx: &Ctx, account: &Account, record: &Record) -> Result<()
     Ok(())
 }
 
+/// Take back a message whose submission could not be recorded, so that the
+/// failure can be reported. False for mail that is sent, or being sent:
+/// hiding that would make a retrying client send it twice, so it is reported
+/// as created.
+fn withdraw(mail_root: &std::path::Path, record: &Record) -> bool {
+    record
+        .hold_id
+        .as_deref()
+        .is_some_and(|id| rmail_common::hold::take_back(mail_root, id).unwrap_or(false))
+}
+
 pub(crate) fn set(ctx: &mut Ctx, args: Map<String, Value>) -> MethodResult {
     let account = own_account(ctx, &args)?;
     let old_state = check_if_in_state(ctx, &account, &args)?;
@@ -536,13 +547,7 @@ pub(crate) fn set(ctx: &mut Ctx, args: Map<String, Value>) -> MethodResult {
                         "submission": record.id,
                         "error": format!("{error:?}"),
                     });
-                    // A held message has not gone anywhere yet: take it back
-                    // and report the failure. Mail already sent cannot be,
-                    // and hiding the send would make a retrying client send
-                    // it twice, so that is reported as created.
-                    if let Some(hold_id) = &record.hold_id
-                        && rmail_common::hold::cancel(&ctx.app.mail_root, hold_id).unwrap_or(false)
-                    {
+                    if withdraw(&ctx.app.mail_root, &record) {
                         not_created.insert(creation_id, super::server_fail(format!("{error:?}")));
                         continue;
                     }
@@ -608,8 +613,8 @@ pub(crate) fn set(ctx: &mut Ctx, args: Map<String, Value>) -> MethodResult {
             "UPDATE jmap_submissions SET undo_status = 'canceled' WHERE id = ?1",
             params![id],
         )?;
-        if !rmail_common::hold::cancel(&ctx.app.mail_root, hold_id).unwrap_or(false) {
-            // Released meanwhile: it was sent after all.
+        if !rmail_common::hold::take_back(&ctx.app.mail_root, hold_id).unwrap_or(false) {
+            // Released meanwhile, to some at least: it was sent after all.
             conn.execute(
                 "UPDATE jmap_submissions SET undo_status = 'final' WHERE id = ?1",
                 params![id],
@@ -691,4 +696,41 @@ pub(crate) fn set(ctx: &mut Ctx, args: Map<String, Value>) -> MethodResult {
         responses.push(("Email/set".to_string(), response));
     }
     Ok(responses)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rmail_common::hold;
+
+    #[test]
+    fn a_message_being_sent_is_not_withdrawn() {
+        let td = tempfile::tempdir().unwrap();
+        let held = hold::Held {
+            user: "user@example.test".to_string(),
+            recipients: vec!["to@x.test".to_string()],
+            ..Default::default()
+        };
+        let held = hold::hold(td.path(), held, b"Subject: x\r\n\r\nx\r\n").unwrap();
+        let mut record = Record {
+            id: "s1".to_string(),
+            identity_id: String::new(),
+            email_id: String::new(),
+            thread_id: String::new(),
+            envelope: Value::Null,
+            send_at: 0,
+            delivery_status: Value::Null,
+            undo_status: "pending".to_string(),
+            hold_id: Some(held.id.clone()),
+        };
+        let sending = hold::Claim::take(td.path(), &held.id).unwrap();
+        assert!(!withdraw(td.path(), &record));
+        assert!(hold::get(td.path(), &held.id).unwrap().is_some());
+        drop(sending);
+        assert!(withdraw(td.path(), &record));
+        assert!(hold::get(td.path(), &held.id).unwrap().is_none());
+        // Sent at once.
+        record.hold_id = None;
+        assert!(!withdraw(td.path(), &record));
+    }
 }

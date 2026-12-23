@@ -9,7 +9,10 @@
 //! come in.
 //!
 //! Strangers must not be able to use it all up: a client gets a quarter of
-//! the budget at most, and the last quarter is for signed-in users.
+//! the budget at most, and the last quarter is for signed-in users. The
+//! site's own relay delivers everybody's mail over a few connections, so it
+//! neither shares the budget nor is limited like one client: LMTP has a
+//! second budget of the same size, which costs nothing where it is not used.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv6Addr};
@@ -22,7 +25,7 @@ const MIN_BUDGET: usize = 256 * 1024 * 1024;
 /// grows by whole reads.
 const SLACK: usize = 1024 * 1024;
 
-static SHARED: OnceLock<Arc<Budget>> = OnceLock::new();
+static BUDGETS: OnceLock<Budgets> = OnceLock::new();
 
 /// Who a message is received from.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -31,7 +34,7 @@ pub(crate) enum Client {
     Peer(IpAddr),
     /// A signed-in user, from wherever they connect.
     User(String),
-    /// This site's own relay (LMTP), or a peer without an address.
+    /// This site's own relay (LMTP).
     Site,
 }
 
@@ -46,8 +49,32 @@ impl Client {
                 }
             },
             Some(ip) => Self::Peer(ip),
-            None => Self::Site,
+            None => Self::Peer(Ipv6Addr::UNSPECIFIED.into()),
         }
+    }
+}
+
+struct Budgets {
+    shared: Arc<Budget>,
+    /// For [`Client::Site`].
+    relay: Arc<Budget>,
+}
+
+impl Budgets {
+    fn new(max_message_bytes: usize) -> Self {
+        let bytes = budget_for(max_message_bytes);
+        Self {
+            shared: Budget::new(bytes),
+            relay: Budget::new(bytes),
+        }
+    }
+
+    fn reserve(&self, client: Client) -> Reservation {
+        let budget = match client {
+            Client::Site => &self.relay,
+            Client::User(_) | Client::Peer(_) => &self.shared,
+        };
+        Reservation::from(budget, client)
     }
 }
 
@@ -74,8 +101,8 @@ impl Budget {
         let share = self.total / 4;
         let mut used = self.used.lock().unwrap_or_else(PoisonError::into_inner);
         let limit = match client {
-            Client::User(_) => self.total,
-            Client::Peer(_) | Client::Site => self.total - share,
+            Client::User(_) | Client::Site => self.total,
+            Client::Peer(_) => self.total - share,
         };
         let held = used.clients.get(client).copied().unwrap_or(0) + bytes;
         if used.total + bytes > limit || (*client != Client::Site && held > share) {
@@ -104,9 +131,9 @@ fn budget_for(max_message_bytes: usize) -> usize {
     MIN_BUDGET.max(max_message_bytes.saturating_add(SLACK).saturating_mul(4))
 }
 
-/// Size the shared budget. Called once at startup.
+/// Size the budgets. Called once at startup.
 pub(crate) fn set_limit(max_message_bytes: usize) {
-    let _ = SHARED.set(Budget::new(budget_for(max_message_bytes)));
+    let _ = BUDGETS.set(Budgets::new(max_message_bytes));
 }
 
 /// The memory one message holds; given back when dropped.
@@ -119,12 +146,9 @@ pub(crate) struct Reservation {
 
 impl Reservation {
     pub(crate) fn new(client: Client) -> Self {
-        let budget = SHARED.get_or_init(|| {
-            Budget::new(budget_for(
-                rmail_common::message_size::DEFAULT_MAX_MESSAGE_BYTES,
-            ))
-        });
-        Self::from(budget, client)
+        BUDGETS
+            .get_or_init(|| Budgets::new(rmail_common::message_size::DEFAULT_MAX_MESSAGE_BYTES))
+            .reserve(client)
     }
 
     fn from(budget: &Arc<Budget>, client: Client) -> Self {
@@ -209,10 +233,10 @@ mod tests {
         // What is left does not cover a second one, but the allowance is
         // always there.
         assert!(second.extend(&mut two, &[1; ALLOWANCE]));
-        assert!(!second.extend(&mut two, &vec![0; MIB]));
+        assert!(!second.extend(&mut two, &vec![0; 2 * MIB]));
         assert_eq!(two.len(), ALLOWANCE);
         drop(first);
-        assert!(second.extend(&mut two, &vec![0; MIB]));
+        assert!(second.extend(&mut two, &vec![0; 2 * MIB]));
         drop(second);
         let used = budget.used.lock().unwrap();
         assert!(used.total == 0 && used.clients.is_empty());
@@ -245,6 +269,24 @@ mod tests {
         assert!(!Reservation::from(&budget, user()).extend(&mut Vec::new(), &vec![0; 2 * MIB]));
         drop((one, others));
         assert!(stranger.extend(&mut Vec::new(), &vec![0; 4 * MIB]));
+    }
+
+    /// However much strangers hold, the site's own relay can deliver large
+    /// messages side by side, more than one other client could.
+    #[test]
+    fn the_relay_has_a_budget_of_its_own() {
+        let budgets = Budgets::new(35 * MIB);
+        let hold = |client: Client| {
+            let mut reservation = budgets.reserve(client);
+            reservation.cover(35 * MIB).then_some(reservation)
+        };
+        let strangers: Vec<_> = (0..100).filter_map(|n| hold(peer(n))).collect();
+        assert!(hold(peer(200)).is_none());
+        let relayed: Vec<_> = (0..20).filter_map(|_| hold(Client::Site)).collect();
+        assert_eq!((strangers.len(), relayed.len()), (5, 7));
+        // Nor does the relay take anything from them.
+        drop(strangers);
+        assert!(hold(peer(200)).is_some());
     }
 
     #[test]
