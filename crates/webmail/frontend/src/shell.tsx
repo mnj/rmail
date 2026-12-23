@@ -7,6 +7,7 @@ import { useOffline } from './connection';
 import type { ContactSeed } from './contacts';
 import { useCrypto } from './crypto/hook';
 import { Answer } from './mail/reader';
+import { ownAddresses } from './mail/sender';
 import { useComposeKey } from './mail/shortcuts';
 import { useMail } from './mail/state';
 import { MailView } from './mail/view';
@@ -212,7 +213,7 @@ export function Shell({ api, address, canSend, files, onLogout }: { api: Api; ad
       <button className="skip primary" onClick={() => main.current?.focus()}>Skip to content</button>
       <Rail view={route.view} mail={mail.place} unread={inbox?.unread ?? 0} files={files} address={address} onSignOut={signOut} onCompose={write} />
       <main ref={main} tabIndex={-1}>
-        <MailView api={api} mail={mail} address={address} own={[address, ...(identities ?? []).map((one) => one.email)]} canSend={canSend} offline={offline} hidden={route.view !== 'mail'} composing={compose !== null && !minimized}
+        <MailView api={api} mail={mail} address={address} own={ownAddresses(address, identities, mail.folders)} canSend={canSend} offline={offline} hidden={route.view !== 'mail'} composing={compose !== null && !minimized}
           crypto={crypto} organize={organize} awayNote={vacationNote(vacation)} onAway={() => toSettings('away')} onAssistSettings={() => toSettings('organize')}
           onCompose={write} onAnswer={answer}
           onEditDraft={() => { if (mail.selected && !alreadyWriting(mail.selected.folder, mail.selected.uid)) startCompose(draftSeed(api, mail.selected, mail.selected.folder)); }}

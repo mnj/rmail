@@ -3,9 +3,10 @@ import React, { memo, useMemo, useRef } from 'react';
 import { AlertOctagon, AlertTriangle, Archive, FolderInput, Mail as MailIcon, MailOpen, Menu as MenuIcon, MoreHorizontal, Paperclip, PenSquare, Plane, RefreshCw, Search, Sparkles, Star, Trash2, X } from 'lucide-react';
 import { Group, Row, groupRows, recipients, refKey, rowDate } from '../maillist';
 import { formatRoute } from '../routes';
-import { Folder, can, hasFlag, methodLabel, splitAddress } from '../types';
+import { Folder, can, hasFlag, methodLabel } from '../types';
 import { Banner, IconButton, Menu, plainClick, useNarrower } from '../ui';
 import { LabelChips, MoveItems } from './parts';
+import { splitSender } from './sender';
 import { Mail, PAGE, allowed, folderLabel } from './state';
 
 /** What a row does; one object for all rows and for good, so that only rows that change are drawn again. */
@@ -16,7 +17,7 @@ const MessageRow = memo(function MessageRow({ m, query, meaning, folder, outgoin
 }) {
   // Writing dates takes longer than all the rest: only for rows that change, or when the day does.
   const date = useMemo(() => rowDate(m.internal_date), [m.internal_date, today]); // eslint-disable-line react-hooks/exhaustive-deps
-  const from = splitAddress(m.from);
+  const from = splitSender(m.from);
   const unread = !hasFlag(m.flags, '\\Seen');
   const starred = hasFlag(m.flags, '\\Flagged');
   return (

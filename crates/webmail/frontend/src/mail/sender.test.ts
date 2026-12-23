@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import { decodePunycode, mixesScripts, readable, related } from './domains';
-import { namesOthers, senderNotes, straight } from './sender';
+import { namesOthers, ownAddresses, senderNotes, splitSender, straight } from './sender';
 
 /** Alice, who also has an address at another domain, and two contacts. */
 const known = { own: ['alice@example.com', 'alice@firm.example'], contacts: ['Sam@partner.test', 'list@lists.example'] };
@@ -28,6 +28,12 @@ const cases: Record<'none' | 'blue' | 'red', [what: string, from: string, reply_
     ['a name with a product in it', 'Node.js <news@openjs.test>'],
     ['a comment that is a name', 'jo@x.test (Jo Doe)'],
     ['a contact by another domain of their organisation', '"sam@partner.test" <news@mail.partner.test>'],
+    ['the reader’s domain in a name without an address', '"Example.com Support" <help@desk.test>'],
+    ['somebody at a place', '"ceo at example.com" <x@evil.test>'],
+    ['an own address with its name in two parts', 'Smith, Jo <jo@example.com>'],
+    ['an own address with a comment', 'jo@example.com (Smith, Jo)'],
+    ['an own address that names itself twice', '"jo@example.com" <jo@example.com> (jo@example.com)'],
+    ['an own address in capitals', '<JO@EXAMPLE.COM>'],
     ['a time and a place', '"Lunch @ 12.30" <jo@x.test>'],
   ],
   blue: [
@@ -57,6 +63,11 @@ const cases: Record<'none' | 'blue' | 'red', [what: string, from: string, reply_
     ['somebody from the reader’s own domain for a contact', '"sam@partner.test" <crm@example.com>'],
     ['a contact for another', '"sam@partner.test via List" <list@lists.example>'],
     ['a name at a company', '"Sarah @ Monday.com" <sarah@mondaymail.test>'],
+    ['a longer domain that starts like the reader’s', '"bob@example.community" <x@other.test>'],
+    ['one that goes on after it', '"bob@example.com.other.test" <x@evil.test>'],
+    ['one that ends like it', '"bob@notexample.com" <x@evil.test>'],
+    ['a misspelled one', '"ceo@examp1e.com" <x@evil.test>'],
+    ['others in the name of an own address', '"bob@contoso.com" <crm@example.com>'],
     ['a shop under another ending', 'Amazon.com <shop@amazon.co.uk>'],
     ['replies to another domain', 'List <list@a.test>', 'team@b.test'],
     ['replies to another mailbox of the same domain', 'Alice Boss <alice.boss@freemail.test>', 'alice.b0ss@freemail.test'],
@@ -77,6 +88,24 @@ const cases: Record<'none' | 'blue' | 'red', [what: string, from: string, reply_
     ['the reader’s domain as the name', 'Firm.example <x@evil.test>'],
     ['the same as the sender’s mailbox', 'example.com <example.com@evil.test>'],
     ['the reader’s domain with a Cyrillic letter', '"ceo@exаmple.com" <x@evil.test>'],
+    ['two at signs', '"ceo@@example.com" <x@evil.test>'],
+    ['a space in the domain', '"ceo@example. com" <x@evil.test>'],
+    ['quotes around the mailbox', '"\'ceo\'@example.com" <x@evil.test>'],
+    ['braille blanks', '"ceo\u2800@\u2800example.com" <x@evil.test>'],
+    ['control characters', '"ceo@exam\u0001ple.com" <x@evil.test>'],
+    ['a zero-width space and a word after it', '"ceo@example.com\u200bvia PayPal" <x@evil.test>'],
+    ['a space between all letters', '"c e o @ e x a m p l e . c o m" <x@evil.test>'],
+    ['a dash after it', '"ceo@example.com-PayPal" <x@evil.test>'],
+    ['two addresses in brackets', 'CEO <ceo@example.com> <eve@evil.test>'],
+    ['the same the other way round', 'CEO <eve@evil.test> <ceo@example.com>'],
+    ['two addresses without', 'ceo@example.com, eve@evil.test'],
+    ['the same with names, the other way round', 'Eve <eve@evil.test>, CEO <ceo@example.com>'],
+    ['the domain alone in a comment', '"ceo" <eve@evil.test> (@example.com)'],
+    ['an address in the mailbox', '"ceo@example.com"@evil.test'],
+    ['the same without quotes', 'ceo@example.com@evil.test'],
+    ['pushed away by blanks', `ceo@example.com${' '.repeat(2400)} <eve@evil.test>`],
+    ['pushed away in front', `"${'\u00a0'.repeat(9000)}ceo@example.com" <eve@evil.test>`],
+    ['pushed away by what does not show', `ceo@example.com${'\u200b'.repeat(9000)} <eve@evil.test>`],
     ['another address as the name', '"accounts@example.com" <billing@pay-portal.test>'],
     ['in the name', '"Accounts (accounts@example.com)" <x@other.test>'],
     ['full-width at sign', '"ceo＠example.com" <x@evil.test>'],
@@ -118,6 +147,25 @@ describe('notes about the sender', () => {
     expect(notes('"The ceo (at) example (dot) com" <x@evil.test>')[0].text).toContain('“The ceo (at) example (dot) com”');
   });
 
+  test('what is shown is what is looked at', () => {
+    expect(splitSender(`ceo@example.com${' '.repeat(2400)} <eve@evil.test>`)).toEqual({ name: 'ceo@example.com', address: 'eve@evil.test' });
+    expect(splitSender('CEO <ceo@example.com> <eve@evil.test>')).toEqual({ name: 'CEO <ceo@example.com>', address: 'eve@evil.test' });
+    expect(splitSender('"ceo" <eve@evil.test> (@example.com)')).toEqual({ name: 'ceo (@example.com)', address: 'eve@evil.test' });
+    expect(splitSender('jo@x.test (Jo Doe)')).toEqual({ name: 'Jo Doe', address: 'jo@x.test' });
+    expect(splitSender('jo@x.test')).toEqual({ name: 'jo@x.test', address: 'jo@x.test' });
+    expect(notes('CEO <ceo@example.com> <eve@evil.test>')[0].text).toBe('The sender calls itself ceo@example.com, but the address is eve@evil.test.');
+    expect(notes('ceo@example.com, eve@evil.test')[0].text).toBe('The sender calls itself ceo@example.com, but the address is eve@evil.test.');
+    expect(notes('"ceo@example. com" <eve@evil.test>')[0].text).toBe('The sender calls itself “ceo@example. com”, but the address is eve@evil.test.');
+  });
+
+  test('the people of a mailbox shared with the reader are the reader’s own', () => {
+    const folder = { name: 'x', special_use: null, messages: 0, unread: 0 };
+    const own = ownAddresses('alice@example.com', [{ id: '1', name: '', email: 'alice@firm.example', text_signature: '', html_signature: '' }], [folder, { ...folder, owner: 'team@partner.test' }, { ...folder, owner: 'team@partner.test' }]);
+    expect(own).toEqual(['alice@example.com', 'alice@firm.example', 'team@partner.test']);
+    const red = (list: string[]) => senderNotes({ from: '"boss@partner.test" <x@evil.test>', reply_to: '' }, { own: list, contacts: [] }).map((note) => note.suspicious);
+    expect([red(own), red(ownAddresses('alice@example.com', null, [folder]))]).toEqual([[true], [false]]);
+  });
+
   test('without the address book, only the own domains are red', () => {
     const early = (from: string) => senderNotes({ from, reply_to: '' }, { ...known, contacts: [] }).map((note) => note.suspicious);
     expect(early('"sam@partner.test" <x@evil.test>')).toEqual([false]);
@@ -134,7 +182,7 @@ describe('notes about the sender', () => {
   test('a header nobody can read does not break it, and a long one does not hold it up', () => {
     for (const from of ['', '<>', '@', 'a@b@c <d', '"x', '()', ')', '\ud800@x.y']) expect(() => notes(from, '<<>>,;,')).not.toThrow();
     const started = performance.now();
-    for (const piece of ['a', 'a@', 'a.', '(', '<', ' ', '"', '[at]', '()', 'a@b.']) notes(`${piece.repeat(50000)} <x@y.test> (${piece.repeat(50000)})`);
+    for (const piece of ['a', '@', '<', '<@', '"\\', 'a@ example.', '@e x', 'a@', 'a.', '(', '<', ' ', '"', '[at]', '()', 'a@b.']) notes(`${piece.repeat(50000)} <x@y.test> (${piece.repeat(50000)})`);
     expect(performance.now() - started).toBeLessThan(5000);
   });
 });

@@ -60,7 +60,7 @@ export const mixesScripts = (domain: string) => domain.split('.').some((label) =
 });
 
 /** What one organisation has: `shop.example`, or `shop.co.uk`. Known by its form, not from a list. */
-function ownDomain(domain: string): string {
+export function ownDomain(domain: string): string {
   const labels = domain.split('.');
   const shared = labels.length > 2 && labels[labels.length - 1].length === 2 && /^(?:com?|org?|net?|gov|govt|gob|edu|ac|sch|mil|gv|go|gr|ltd|plc|me|nhs|police)$/.test(labels[labels.length - 2]);
   return labels.slice(shared ? -3 : -2).join('.');

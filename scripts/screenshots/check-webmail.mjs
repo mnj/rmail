@@ -96,7 +96,8 @@ async function deliver(messages) {
     await say('RCPT TO:<alice@example.com>', '250');
     await say('DATA', '354');
     await say([
-      `From: =?utf-8?B?${Buffer.from(name).toString('base64')}?= ${address}`, 'To: alice@example.com', `Subject: ${subject}`, ...(replyTo ? [`Reply-To: ${replyTo}`] : []),
+      // Long ones in pieces, as lines have an end.
+      `From: ${(name.match(/.{1,12}/gsu) ?? []).map((part) => `=?utf-8?B?${Buffer.from(part).toString('base64')}?=`).join('\r\n ')} ${address}`, 'To: alice@example.com', `Subject: ${subject}`, ...(replyTo ? [`Reply-To: ${replyTo}`] : []),
       `Date: ${new Date().toUTCString()}`, `Message-ID: <${crypto.randomUUID()}@checks.test>`, 'MIME-Version: 1.0', `Content-Type: text/${html ? 'html' : 'plain'}; charset=utf-8`, '', html ?? body, '.',
     ].join('\r\n'), '250');
   }
@@ -111,6 +112,8 @@ const seeded = [
   { subject: 'Sample claim', from: 'ceo＠example.com <someone@elsewhere.test>', replyTo: 'other@elsewhere.test' },
   { subject: 'Sample turned', from: '\u202emoc.elpmaxe@oec <someone@elsewhere.test>' },
   { subject: 'Sample via', from: 'ceo@example.com via PayPal <eve@evil.test>' },
+  { subject: 'Sample pushed', from: `ceo@example.com${' '.repeat(2400)} <eve@evil.test>` },
+  { subject: 'Sample twice', from: 'CEO <ceo@example.com> <eve@evil.test>' },
   { subject: 'Sample contact', from: 'marcus@contoso.test (Shared document) <share@elsewhere.test>' },
   { subject: 'Sample desk', from: 'customer@gmail.com <support@company.zendesk.com>' },
   { subject: 'Sample list', from: 'bob@contoso.test via Dev list <dev@lists.test>' },
@@ -483,6 +486,10 @@ const checks = {
       expect(await page.isVisible('.letter-head .banner:has-text("Replies go to other@elsewhere.test")'), 'a Reply-To at the same domain is not shown');
       await openRow(page, 'Sample via');
       expect(await page.isVisible('.letter-head .banner.danger:has-text("ceo@example.com")') && await page.isVisible('.letter-head .banner:has-text("eve@evil.test")'), '"via" in a false name hides the warning');
+      for (const subject of ['Sample pushed', 'Sample twice']) {
+        await openRow(page, subject);
+        expect(await page.isVisible('.letter-head .banner.danger:has-text("ceo@example.com"):has-text("eve@evil.test")') && await page.textContent('.head-address') === 'eve@evil.test', `${subject}: no warning, or another address`);
+      }
       await openRow(page, 'Sample contact');
       await page.waitForSelector('.letter-head .banner.danger:has-text("marcus@contoso.test")');
       await openRow(page, 'Sample desk');

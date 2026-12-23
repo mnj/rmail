@@ -29,7 +29,7 @@ export function ShortcutList({ canSend }: { canSend: boolean }) {
 
 export function MailView({ api, mail, address, own, canSend, offline, composing, hidden, crypto, organize, awayNote, onAway, onAssistSettings, onCompose, onAnswer, onEditDraft, onSaveContact }: {
   api: Api; mail: Mail; address: string; canSend: boolean; offline: boolean; composing: boolean; crypto: Crypto; organize: Organize | null;
-  /** All addresses of the user. */
+  /** The user's addresses and those of mailboxes shared with them. */
   own: string[];
   /** Another view is in front. Mail stays as it is behind it, scrolled where it was. */
   hidden: boolean;

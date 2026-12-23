@@ -10,12 +10,12 @@ import { ENCRYPTED, ProtectedMessage } from '../crypto/reader';
 import { BookingCard, InvitationCard } from '../invitation';
 import { MessageRef, OpenMessage, recipients } from '../maillist';
 import { RelatedPanel } from '../related';
-import { Api, Organize, addressList, can, formatFullDate, hasFlag, methodLabel, splitAddress } from '../types';
+import { Api, Organize, addressList, can, formatFullDate, hasFlag, methodLabel } from '../types';
 import { Banner, IconButton, Menu, useNarrower } from '../ui';
 import { MessageFrame, TextMessage } from './frame';
 import { useInsights } from './insights';
 import { Attachments, LabelChips, MoveItems } from './parts';
-import { namesOthers, senderNotes, straight } from './sender';
+import { namesOthers, senderNotes, splitSender, straight } from './sender';
 import { Mail, allowed } from './state';
 
 export type Answer = 'reply' | 'all' | 'forward';
@@ -23,7 +23,7 @@ export type Answer = 'reply' | 'all' | 'forward';
 /** Who, to whom and when; the rest of the header on request. */
 function Head({ message, address, onSaveContact }: { message: OpenMessage; address: string; onSaveContact: (seed: ContactSeed) => void }) {
   const [more, setMore] = useState(false);
-  const from = splitAddress(message.from);
+  const from = splitSender(message.from);
   const lines: [string, string[]][] = [
     ['From', [message.from]],
     ['Reply to', message.reply_to && message.reply_to !== message.from ? addressList(message.reply_to) : []],
@@ -169,7 +169,7 @@ export function Reader({ api, mail, address, own: addresses, canSend, crypto, or
                   {allowed(openFolder, 'mark_unread') && <button role="menuitem" onClick={() => { close(); mail.markUnread(openRef); }}><MailIcon size={16} />Mark unread</button>}
                   <div role="separator" />
                 </>}
-                {selected && <button role="menuitem" onClick={() => { close(); onSaveContact({ name: splitAddress(selected.from).name, email: splitAddress(selected.from).address }); }}><BookUser size={16} />Add sender to contacts</button>}
+                {selected && <button role="menuitem" onClick={() => { close(); onSaveContact({ name: splitSender(selected.from).name, email: splitSender(selected.from).address }); }}><BookUser size={16} />Add sender to contacts</button>}
                 <button role="menuitem" onClick={() => { close(); onSource(openRef); }}><Code2 size={16} />View source</button>
                 <a role="menuitem" href={`${folderPath(openRef.folder)}/messages/${openRef.uid}/raw?download=1`} download onClick={close}><Download size={16} />Download .eml</a>
               </>)}
