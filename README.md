@@ -54,8 +54,9 @@ screenshots of every page, and a quick start.
 - **Sign-in protection** for the console, webmail and mail apps: limits per address and per account
   that do not lock the account's owner out, connection limits, and client addresses from trusted
   reverse proxies.
-- **Webmail** with folders, search, sandboxed HTML rendering, blocked remote images and a mobile
-  layout. Calendar invitations show as a card with Accept, Maybe and Decline, which stores the event
+- **Webmail** with folders, search, sandboxed HTML rendering, blocked remote images, a light and a
+  dark theme, keyboard shortcuts and a layout for phones. Folders, messages, searches, calendar dates
+  and settings have addresses of their own, so Back, reload, bookmarks and new tabs work. Calendar invitations show as a card with Accept, Maybe and Decline, which stores the event
   and sends the reply as a calendar app would, or **Propose a new time** (iTIP `COUNTER`); the
   organizer gets a card showing the time now and the one proposed, to accept (which moves the event
   and updates every guest) or decline. Cancellations and unverified replies can be applied from the

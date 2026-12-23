@@ -1291,7 +1291,7 @@ not consume additional quota.
 
 ## Shared folders
 
-Users can share a folder with other accounts on the server. In webmail the share button next to a
+Users can share a folder with other accounts on the server. In webmail **Share…** in the menu of a
 folder offers "Can read" and "Can read and change" (mark, flag, add and delete messages, never
 move them out); mail apps that support IMAP ACL (RFC 4314) can grant any rights with SETACL. The
 recipient sees the folder under "Shared with me" in webmail and under `Other Users/<owner>/` in
@@ -1649,7 +1649,7 @@ Archive, delete, junk and move offer **Undo**, which moves the messages back; de
 permanent and asks first. Mail deleted from someone else's shared folder goes to the owner's Trash,
 and only the owner can bring it back. An Undo that could not reach the server offers **Try again**.
 Sending waits ten seconds for **Undo** unless the user has
-chosen another delay under **Compose settings**. When the server can't be reached, a bar says so
+chosen another delay under **Settings → Writing**. When the server can't be reached, a bar says so
 until it answers again.
 
 The web apps' own files are served compressed (Brotli or gzip, made by `bun run build` next to each
@@ -1657,6 +1657,10 @@ file in `dist`) and cached by browsers: files under `/assets/` for good, as thei
 their content, and the page itself after checking that it is current. API answers are never
 compressed. A reverse proxy should pass `Accept-Encoding`, `ETag` and `If-None-Match` through and not
 compress `/api/` either.
+
+Webmail keeps its place (folder, message, search, calendar date, settings section) after the `#` of
+the address. Browsers do not send that part, so it is in no server's or proxy's log, and a reverse
+proxy needs no rule for it.
 
 **Tasks**: webmail's Tasks view lists the to-dos (`VTODO`) of the user's calendars and of
 calendars shared with them, grouped as overdue, today, upcoming, no date and done. Tasks are added,
@@ -1752,7 +1756,7 @@ message gets a link (`https://<webmail host>/f/<token>`) that anyone who has it 
 expires, after which the file is deleted. Downloads are always offered as a file to save, never
 shown in the browser. Limits: `file_links.max_file_mb` per file (512), `file_links.per_user_mb`
 shared at a time per user (2048), `file_links.days` a link works (30). Users see and delete their
-shared files, with download counts, in **Compose settings**. A reverse proxy must pass `/f/`
+shared files, with download counts, under **Settings → Scheduled and shared files**. A reverse proxy must pass `/f/`
 through and allow request bodies of at least 16 MB.
 
 ### OpenPGP and S/MIME
@@ -1873,7 +1877,7 @@ only twice, one and six hours later, before the sender is told. The message is d
 everyone has it or the sender got it back. If the notice cannot be stored, because the sender's own
 mailbox is full, say, it is tried again every hour.
 
-Webmail lists all of these under Compose settings, Scheduled messages, with the reason for a delay.
+Webmail lists all of these under Settings → Scheduled and shared files, with the reason for a delay.
 A message can be taken back as a draft until it is handed over; one that may have been sent can
 only be stopped from being sent again. The worker hands over four messages at a time, one of each
 user, so a user with many due messages does not hold up the others; one that takes longer than 30
@@ -1911,7 +1915,7 @@ without a restart:
 | `compose_ai.timeout_ms` | A request taking longer is dropped (default 8000). |
 | `compose_ai.requests_per_minute` | Per user; continuations and rewrites both count (default 30). |
 
-Then each user turns on **Writing suggestions** in webmail's compose settings, which names the
+Then each user turns on **Writing suggestions** in webmail under **Settings → Writing**, which names the
 service's host so they know where their draft goes.
 
 Choosing a model: ghost text is only useful if it appears within a second or so of a pause, so
@@ -2076,7 +2080,7 @@ respected.
   invitations to it reach the account (by email and from accounts here), clients see it in the
   account's `calendar-user-address-set`, and answers and events organized under it are sent from
   the alias. Aliases with several targets are groups and are not calendar addresses.
-- **Calendar** in webmail's sidebar shows the user's calendars and those shared with them by
+- **Calendar** in webmail shows the user's calendars and those shared with them by
   week, month or as an agenda, with each calendar's color and a switch to hide it. Events are
   created, edited and deleted in the same store CalDAV clients sync. Times are written in the
   browser's time zone (`DTSTART;TZID=...`), so a weekly meeting keeps its local time across
@@ -2118,16 +2122,16 @@ respected.
   domain's users know each other. Each user gets the book in their own store, so it shows in
   webmail contacts, in compose suggestions and in CardDAV apps; webmail brings every account's
   book in step every 30 minutes (and at once when the setting changes). Nobody can edit it.
-- **Contacts** in webmail's sidebar lists the user's address books and those shared with them,
+- **Contacts** in webmail lists the user's address books and those shared with them,
   with search, and adds, edits and deletes contacts in the same store CardDAV clients sync, so
   changes reach phones and the other way round. Webmail edits the name, email addresses, phone
   numbers, company, job title, postal addresses, birthday and note; every other line of a card
   (a photo, labels phones group with a field, a client's own fields) is kept as it was. Saves
   check the version the user saw, so a change made meanwhile on another device is not
-  overwritten. **Add to contacts** next to a message's sender opens that person's card, or a new
+  overwritten. **Add sender to contacts** in a message's More menu opens that person's card, or a new
   one filled in with their name and address. Address books shared read-only cannot be changed.
 - Users can share a calendar or address book with other accounts on the server, read-only or
-  with changes allowed. In webmail, **Calendar sharing** in the sidebar lists the user's
+  with changes allowed. In webmail, **Settings → Sharing** lists the user's
   calendars and address books with a share button on each, since Thunderbird and DAVx⁵ cannot
   share; Apple Calendar shares from its own calendar settings. The recipient's apps show the
   shared collection next to their own (it appears in their home as `<owner>~<name>`), marked
@@ -2259,7 +2263,7 @@ Hosted providers receive message text: the sender, subject and the first
 `classifier.max_input_bytes` of the body. A cloud embedder receives every message learned or
 classified, including the backfill when an account opts in. A cloud fallback receives only
 messages the vote is unsure about. So mail only goes to a provider whose name the user saw and
-agreed to in webmail's **Organize my mail** dialog:
+agreed to in webmail under **Settings → Organize**:
 
 - Consent is per account and per provider, and is stored in `classifier.sqlite`. Accounts that
   opted in before hosted providers were configured start without consent.
