@@ -627,3 +627,23 @@ async fn an_author_the_dmarc_check_cannot_see_is_refused() {
     let seen = "From: a@remote.test\r\nnot a field\r\nSubject: x\r\n\r\nb";
     assert_eq!(deliver(SmtpService::Mta, seen).await, (false, 1, 0));
 }
+
+/// All the copies or one in the inbox: a client that is told of a failure
+/// sends the message again, so none may be there then.
+#[tokio::test]
+async fn sieve_keeps_one_copy_when_not_all_fit() {
+    let script = "require \"fileinto\"; fileinto \"A\"; fileinto \"B\";";
+    let text = format!("Subject: x\r\n\r\n{}", "0123456789\r\n".repeat(1_000));
+    for (quota, stored) in [(40_000, [0, 1, 1]), (16_000, [1, 0, 0]), (8_000, [0, 0, 0])] {
+        let server = Server::new().script(ACCOUNT, script);
+        rmail_common::db::set_mailbox_quota(&server.db, ACCOUNT, Some(quota)).unwrap();
+        let mail = message("a@remote.test", &[ACCOUNT], &text);
+        let (responses, server) = server.session(&mail).await;
+        let taken = stored.iter().any(|count| *count > 0);
+        assert_eq!(accepted(&responses), usize::from(taken), "{responses:?}");
+        assert_eq!(
+            ["INBOX", "A", "B"].map(|folder| server.stored(ACCOUNT, folder)),
+            stored
+        );
+    }
+}

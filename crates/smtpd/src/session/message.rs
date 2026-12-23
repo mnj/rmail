@@ -248,15 +248,18 @@ impl Session {
         let report = self.deliver(&data, quarantine, &auth, &verified).await;
         // Feedback loop reports are recorded only once delivered, and not
         // when the scanner quarantined them.
-        if report.any_accepted() && !quarantine {
+        if report.accepted() && !quarantine {
             self.record_feedback(&data, &auth).await;
             self.record_dmarc_report(&data, &auth).await;
         }
-        if report.any_accepted() && self.service != SmtpService::Lmtp {
+        if report.accepted() && self.service != SmtpService::Lmtp {
             self.report_failures(&data, &auth, &report).await;
         }
         self.finish_message(reader, &report).await?;
         self.reset_transaction();
+        if report.cut_short() {
+            return Ok(Flow::Close);
+        }
         Ok(Flow::Continue)
     }
 
@@ -449,12 +452,12 @@ impl Session {
         if self.service != SmtpService::Lmtp && trace_headers::count(&data, "From") > 1 {
             return Err("554 5.6.0 Message has more than one From header field");
         }
-        data = trace_headers::strip_forged(data, crate::server_hostname());
-        // RFC 6409 section 8. The message is signed when it is queued, so
-        // what is added here is covered.
         if self.service != SmtpService::Lmtp && trace_headers::from_is_hidden(&data) {
             return Err("554 5.6.0 Message has a malformed line before its From header field");
         }
+        data = trace_headers::strip_forged(data, crate::server_hostname());
+        // RFC 6409 section 8. The message is signed when it is queued, so
+        // what is added here is covered.
         if self.submitting() {
             let mut added =
                 trace_headers::missing_origin_headers(&data, crate::server_hostname()).into_bytes();
@@ -744,7 +747,7 @@ impl Session {
                     .write_all(format!("{status} <{}>\r\n", group.given).as_bytes())
                     .await?;
             }
-        } else if report.any_accepted() {
+        } else if report.accepted() {
             let mut event =
                 self.trace
                     .event(self.peer, self.message_id.clone(), "message", "accepted");

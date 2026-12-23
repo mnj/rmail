@@ -66,7 +66,7 @@ static RUNS: Semaphore = Semaphore::const_new(MAX_CONCURRENT_RUNS);
 
 /// Of those, for one account: its script must not hold up others' mail.
 const MAX_ACCOUNT_RUNS: usize = 2;
-static ACCOUNT_RUNS: LazyLock<Turns> = LazyLock::new(|| Turns::new(MAX_ACCOUNT_RUNS));
+pub(crate) static ACCOUNT_RUNS: LazyLock<Turns> = LazyLock::new(|| Turns::new(MAX_ACCOUNT_RUNS));
 
 /// How long a message waits to be filtered. Clients give up after some
 /// minutes and send it again, to everyone; one that waited in vain is

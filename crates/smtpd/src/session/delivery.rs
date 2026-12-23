@@ -12,6 +12,7 @@ use anyhow::Result;
 use bytes::Bytes;
 use rmail_common::dav::imip::Verified;
 use rmail_common::mail_auth::{AuthenticationResults, AuthenticationScope};
+use rmail_common::part_delivered::{self, Fingerprint};
 use rmail_common::turns::Turns;
 use rmail_common::{db, imap_state, metrics, relay_form, trace_headers};
 
@@ -26,6 +27,7 @@ pub(super) const TEMPORARY_FAILURE: &str = "451 4.3.0 Temporary delivery failure
 pub(super) const OVER_QUOTA: &str = "452 4.2.2 Mailbox storage limit exceeded";
 /// The recipient's own script refused the message; [`Refusal`] has its words.
 pub(super) const REFUSED: &str = "550 5.7.1 The recipient refuses this message";
+const SHUTTING_DOWN: &str = "421 4.3.2 The server is shutting down, please try again";
 const MAIL_LOOP: &str = "554 5.4.6 Mail loop: this message was already forwarded for the recipient";
 
 /// What became of the message, per delivery target.
@@ -40,6 +42,13 @@ pub(super) struct DeliveryReport {
     filtering: Duration,
     /// Time spent waiting to write to mailboxes.
     waiting: Duration,
+    /// Set when the sender cannot be told about a failure: recipients that
+    /// have the message then go by this when the client sends it again.
+    fingerprint: Option<Fingerprint>,
+    /// Those that have it from an earlier time.
+    earlier: Vec<String>,
+    /// The reply that asks the client to send it again, though some have it.
+    again: Option<&'static str>,
 }
 
 impl DeliveryReport {
@@ -53,6 +62,9 @@ impl DeliveryReport {
             postponed: Vec::new(),
             filtering: Duration::ZERO,
             waiting: Duration::ZERO,
+            fingerprint: None,
+            earlier: Vec::new(),
+            again: None,
         }
     }
 
@@ -75,6 +87,33 @@ impl DeliveryReport {
 
     pub(super) fn any_accepted(&self) -> bool {
         self.status.values().any(|status| *status == DELIVERED)
+    }
+
+    /// The client is told that the message was accepted.
+    pub(super) fn accepted(&self) -> bool {
+        self.any_accepted() && self.again.is_none()
+    }
+
+    /// The server stopped before everyone could be served.
+    pub(super) fn cut_short(&self) -> bool {
+        self.status.values().any(|status| *status == SHUTTING_DOWN)
+    }
+
+    /// The reply that keeps the message with its client, when a recipient
+    /// that may be reached later would lose it because the sender cannot be
+    /// told. A full mailbox behind an alias that reached someone is no
+    /// reason: that can last.
+    fn try_again(&self, groups: &[RecipientGroup]) -> Option<&'static str> {
+        if self.fingerprint.is_none() || !self.any_accepted() {
+            return None;
+        }
+        let full = |group: &RecipientGroup| {
+            self.group_status(group) == OVER_QUOTA && !self.partly_reached(group)
+        };
+        [SHUTTING_DOWN, TEMPORARY_FAILURE]
+            .into_iter()
+            .find(|status| self.status.values().any(|found| found == status))
+            .or_else(|| groups.iter().any(full).then_some(OVER_QUOTA))
     }
 
     /// The status of the address a client gave: that of its first target
@@ -114,10 +153,12 @@ impl DeliveryReport {
     /// The reply when the message reached nobody: temporary while any target
     /// might still be reached.
     pub(super) fn refusal(&self) -> &'static str {
-        [OVER_QUOTA, TEMPORARY_FAILURE, REFUSED]
-            .into_iter()
-            .find(|status| self.status.values().any(|found| found == status))
-            .unwrap_or(MAIL_LOOP)
+        self.again.unwrap_or_else(|| {
+            [SHUTTING_DOWN, OVER_QUOTA, TEMPORARY_FAILURE, REFUSED]
+                .into_iter()
+                .find(|status| self.status.values().any(|found| found == status))
+                .unwrap_or(MAIL_LOOP)
+        })
     }
 }
 
@@ -155,7 +196,17 @@ impl Session {
         // Forwarded copies share one ARC-sealed rendition of the message.
         let mut arc_sealed: Option<Vec<u8>> = None;
         let mail_root = PathBuf::from(&self.mail_root);
+        self.find_earlier(data, auth, &mut report).await;
         for rcpt in &self.tx.rcpts {
+            if report.earlier.contains(rcpt) {
+                continue;
+            }
+            // Nobody else is served either: whoever is not told that way
+            // hears of a failure that is none.
+            if report.cut_short() {
+                report.failed(rcpt, SHUTTING_DOWN);
+                continue;
+            }
             let Some((local, domain)) = rcpt.split_once('@') else {
                 continue;
             };
@@ -221,7 +272,10 @@ impl Session {
         // The client is about to hear that the message was accepted, so it
         // does not come again and these are due. The sender is told about
         // the copy that failed.
-        if self.service != SmtpService::Lmtp && report.any_accepted() {
+        if self.service != SmtpService::Lmtp
+            && report.any_accepted()
+            && report.try_again(&self.tx.groups).is_none()
+        {
             for (rcpt, addresses) in std::mem::take(&mut report.postponed) {
                 self.sieve_redirect(&mail_root, &rcpt, &addresses, data)
                     .await;
@@ -232,7 +286,69 @@ impl Session {
         if report.any_accepted() {
             self.journal(&mail_root, data, &mut report).await;
         }
+        report.again = report.try_again(&self.tx.groups);
+        if report.again.is_some() {
+            self.remember_reached(&report).await;
+        }
         report
+    }
+
+    /// Recipients that have the message already, from when its client was
+    /// asked to send it again.
+    async fn find_earlier(
+        &self,
+        data: &Bytes,
+        auth: &AuthenticationResults,
+        report: &mut DeliveryReport,
+    ) {
+        // LMTP has a reply for each recipient.
+        if self.service == SmtpService::Lmtp || self.sender_can_be_told(auth) {
+            return;
+        }
+        let Some(db_path) = self.db_path.clone() else {
+            return;
+        };
+        let (data, rcpts) = (data.clone(), self.tx.rcpts.clone());
+        let mail_from = self.tx.mail_from.clone().unwrap_or_default();
+        let found = tokio::task::spawn_blocking(move || {
+            let message = part_delivered::fingerprint(&mail_from, &data);
+            let have = part_delivered::have(Path::new(&db_path), &message, &rcpts)?;
+            anyhow::Ok((message, have))
+        })
+        .await
+        .unwrap_or_else(|error| Err(error.into()));
+        match found {
+            Ok((message, have)) => {
+                for rcpt in &have {
+                    session_log!(self, "info", "delivered_earlier", { "message_id": self.message_id, "rcpt": rcpt });
+                    report.delivered(rcpt);
+                }
+                report.fingerprint = Some(message);
+                report.earlier = have;
+            }
+            Err(error) => {
+                session_log!(self, "error", "part_delivered_failed", { "message_id": self.message_id, "error": format!("{error:#}") });
+            }
+        }
+    }
+
+    /// The client will send the message again: note who has it. Should that
+    /// fail, they get it twice, which is better than someone not at all.
+    async fn remember_reached(&self, report: &DeliveryReport) {
+        let (Some(db_path), Some(message)) = (self.db_path.clone(), report.fingerprint) else {
+            return;
+        };
+        let mut reached = self.tx.rcpts.clone();
+        reached.retain(|rcpt| report.reached(rcpt));
+        session_log!(self, "warn", "message_wanted_again", { "message_id": self.message_id, "delivered": reached, "status": report.again });
+        let stored = tokio::task::spawn_blocking(move || {
+            part_delivered::remember(Path::new(&db_path), &message, &reached)
+        })
+        .await
+        .unwrap_or_else(|error| Err(error.into()));
+        if let Err(error) = stored {
+            session_log!(self, "error", "part_delivered_failed", { "message_id": self.message_id, "error": format!("{error:#}") });
+        }
     }
 
     /// `Return-Path` (RFC 5321 section 4.4) and `Authentication-Results`
@@ -411,6 +527,7 @@ impl Session {
         let mut receiving: Vec<String> = Vec::new();
         for rcpt in &self.tx.rcpts {
             if report.reached(rcpt)
+                && !report.earlier.contains(rcpt)
                 && self.local_mailbox(rcpt).await.is_some()
                 && let Some(domain) = domain_of(rcpt)
                 && !receiving.contains(&domain)
@@ -464,7 +581,7 @@ impl Session {
             let (of, sender, recipients) = (domain.clone(), sender.clone(), recipients.clone());
             // All of a domain's mail goes to this one account.
             let stored = self
-                .store_blocking(&archive, report, move || {
+                .store_blocking(&archive, report, false, move || {
                     let copy = rmail_common::journal::journal_copy(
                         &data,
                         direction,
@@ -673,6 +790,8 @@ impl Session {
                     .is_some()
                 {
                     report.failed(rcpt, OVER_QUOTA);
+                } else if error.is::<ShuttingDown>() {
+                    report.failed(rcpt, SHUTTING_DOWN);
                 }
                 metrics::inc_failed_deliveries();
                 session_log!(self, "error", "delivery_failed", { "message_id": self.message_id, "rcpt": rcpt, "folder": folder, "error": error.to_string() });
@@ -728,7 +847,16 @@ impl Session {
         };
         let started = Instant::now();
         let patience = filter::MAX_FILTERING.saturating_sub(report.filtering);
-        let outcome = filter.run(filed.clone(), patience).await;
+        let outcome = tokio::select! {
+            outcome = filter.run(filed.clone(), patience) => outcome,
+            () = self.shut_down(report) => {
+                report.failed(rcpt, SHUTTING_DOWN);
+                return Some(SieveOutcome {
+                    stored: false,
+                    kept: false,
+                });
+            }
+        };
         report.filtering += started.elapsed();
         let (actions, tracked) = match outcome {
             Ok(outcome) => (outcome.actions, outcome.tracked),
@@ -776,78 +904,46 @@ impl Session {
         // redirect or a reply, and `discard` does not make up for it.
         let own_copies = !folders.is_empty();
         let mut kept = false;
-        // The inbox before the folders that may fall back to it.
-        folders.sort_by_key(|(folder, ..)| !folder.eq_ignore_ascii_case("INBOX"));
-        let mut in_inbox = false;
-        for (folder, flags, special_use) in folders {
+        if own_copies {
             let started = Instant::now();
-            let mut target = folder.clone();
-            let mut result = if folder == "INBOX" {
-                self.sieve_store(
+            let filing = self
+                .sieve_file(
                     mail_root,
                     domain,
                     local,
                     quota_bytes,
-                    "INBOX",
                     filed,
-                    flags.clone(),
+                    folders,
                     report,
                 )
-                .await
-            } else {
-                self.sieve_file_into(
-                    mail_root,
-                    domain,
-                    local,
-                    quota_bytes,
-                    &folder,
-                    special_use.as_deref(),
-                    filed,
-                    flags.clone(),
-                    report,
-                )
-                .await
-            };
-            // A folder that cannot be used falls back to the inbox (RFC 5228
-            // section 4.1); a full or busy mailbox does not.
-            if let Err(error) = &result
-                && folder != "INBOX"
-                && !error.is::<imap_state::StorageQuotaExceeded>()
-                && !error.is::<StoreBusy>()
-            {
-                session_log!(self, "warn", "sieve_fileinto_failed", { "rcpt": rcpt, "folder": folder, "error": format!("{error:#}") });
-                // One copy there is enough.
-                if in_inbox {
-                    continue;
+                .await;
+            let copies = match filing {
+                Ok(filing) => {
+                    for (folder, error) in filing.unused {
+                        session_log!(self, "warn", "sieve_fileinto_failed", { "rcpt": rcpt, "folder": folder, "error": error });
+                    }
+                    filing
+                        .stored
+                        .into_iter()
+                        .map(|(folder, uid)| (folder, Ok(Some(uid))))
+                        .collect()
                 }
-                target = "INBOX".to_string();
-                result = self
-                    .sieve_store(
+                Err(error) => vec![("INBOX".to_string(), Err(error))],
+            };
+            for (folder, result) in copies {
+                kept |= self
+                    .finish_local(
                         mail_root,
-                        domain,
-                        local,
-                        quota_bytes,
-                        "INBOX",
-                        filed,
-                        flags,
+                        rcpt,
+                        &folder,
+                        result,
+                        filed.len(),
+                        started,
+                        dmarc,
                         report,
                     )
                     .await;
             }
-            let stored = self
-                .finish_local(
-                    mail_root,
-                    rcpt,
-                    &target,
-                    result,
-                    filed.len(),
-                    started,
-                    dmarc,
-                    report,
-                )
-                .await;
-            kept |= stored;
-            in_inbox |= stored && target.eq_ignore_ascii_case("INBOX");
         }
         if own_copies && !kept {
             if !redirects.is_empty() {
@@ -988,7 +1084,7 @@ impl Session {
             local.to_string(),
         );
         let (folder, data) = (folder.to_string(), data.clone());
-        self.store_blocking(&account, report, move || {
+        self.store_blocking(&account, report, true, move || {
             imap_state::set_storage_quota(&root, &domain, &local, quota_bytes)?;
             let (_uidvalidity, uid) =
                 imap_state::deliver_message_to(&root, &domain, &local, &folder, &data, flags)?;
@@ -997,43 +1093,87 @@ impl Session {
         .await
     }
 
-    /// `fileinto`: create the folder when it is missing, then store.
-    async fn sieve_file_into(
+    /// Store the copies a script asks for, creating the folders `fileinto`
+    /// names, all in one turn: other messages would come between the copies
+    /// and the last ones wait too long. When not all of them can be stored,
+    /// none is, but one in the inbox: the message is there for its reader,
+    /// and an error means that nothing was stored, so that the client can
+    /// send it again without repeating a copy.
+    async fn sieve_file(
         &self,
         mail_root: &Path,
         domain: &str,
         local: &str,
         quota_bytes: Option<u64>,
-        folder: &str,
-        special_use: Option<&str>,
         data: &Bytes,
-        flags: Vec<String>,
+        copies: Vec<Copy>,
         report: &mut DeliveryReport,
-    ) -> Result<Option<u64>> {
+    ) -> Result<Filing> {
         let account = format!("{local}@{domain}");
         let (root, domain, local) = (
             mail_root.to_path_buf(),
             domain.to_string(),
             local.to_string(),
         );
-        let (folder, data) = (folder.to_string(), data.clone());
-        let special_use = special_use.map(str::to_string);
-        self.store_blocking(&account, report, move || {
-            filter::ensure_folder(&root, &domain, &local, &folder, special_use.as_deref())?;
+        let data = data.clone();
+        self.store_blocking(&account, report, true, move || {
             imap_state::set_storage_quota(&root, &domain, &local, quota_bytes)?;
-            let (_uidvalidity, uid) =
-                imap_state::deliver_message_to(&root, &domain, &local, &folder, &data, flags)?;
-            Ok(Some(uid))
+            let inbox = copies
+                .iter()
+                .find(|(folder, ..)| folder.eq_ignore_ascii_case("INBOX"))
+                .or(copies.first())
+                .map(|(_, flags, _)| ("INBOX".to_string(), flags.clone()))
+                .unwrap_or_default();
+            let mut unused = Vec::new();
+            let mut folders: Vec<(String, Vec<String>)> = Vec::new();
+            for (folder, flags, special_use) in copies {
+                let copy = if folder.eq_ignore_ascii_case("INBOX") {
+                    inbox.clone()
+                } else {
+                    let special_use = special_use.as_deref();
+                    match filter::ensure_folder(&root, &domain, &local, &folder, special_use) {
+                        Ok(()) => (folder, flags),
+                        // RFC 5228 section 4.1.
+                        Err(error) => {
+                            unused.push((folder, format!("{error:#}")));
+                            inbox.clone()
+                        }
+                    }
+                };
+                // One copy in the inbox is enough.
+                if !folders.iter().any(|(folder, _)| *folder == copy.0) {
+                    folders.push(copy);
+                }
+            }
+            let store = |folders: Vec<(String, Vec<String>)>| {
+                let names: Vec<String> = folders.iter().map(|(name, _)| name.clone()).collect();
+                let uids = imap_state::deliver_copies(&root, &domain, &local, folders, &data)?;
+                anyhow::Ok(names.into_iter().zip(uids).collect::<Vec<_>>())
+            };
+            let only_inbox = folders.len() == 1 && folders[0].0 == inbox.0;
+            let names: Vec<String> = folders.iter().map(|(name, _)| name.clone()).collect();
+            let stored = match store(folders) {
+                Err(error) if !only_inbox => {
+                    let stored = store(vec![inbox])?;
+                    let folders = names.into_iter().filter(|name| *name != stored[0].0);
+                    unused.extend(folders.map(|name| (name, format!("{error:#}"))));
+                    stored
+                }
+                stored => stored?,
+            };
+            Ok(Filing { stored, unused })
         })
         .await
     }
 
     /// Run a write to `account`'s mailboxes on a blocking thread, when it is
-    /// the account's turn and one of [`MAX_CONCURRENT_STORES`] is free.
+    /// the account's turn and one of [`MAX_CONCURRENT_STORES`] is free. With
+    /// `until_shutdown` the wait ends when the server is to stop.
     async fn store_blocking<T: Send + 'static>(
         &self,
         account: &str,
         report: &mut DeliveryReport,
+        until_shutdown: bool,
         write: impl FnOnce() -> Result<T> + Send + 'static,
     ) -> Result<T> {
         let patience = MAX_STORE_WAIT.saturating_sub(report.waiting);
@@ -1045,7 +1185,12 @@ impl Session {
                 .await?;
             Some((turn, STORES.acquire().await.ok()?))
         };
-        let turn = tokio::time::timeout(patience, turn).await;
+        let turn = tokio::select! {
+            // A turn that is free is taken even then.
+            biased;
+            turn = tokio::time::timeout(patience, turn) => turn,
+            () = self.shut_down(report), if until_shutdown => return Err(ShuttingDown.into()),
+        };
         report.waiting += started.elapsed();
         let Ok(Some(turn)) = turn else {
             return Err(StoreBusy.into());
@@ -1057,6 +1202,25 @@ impl Session {
             write()
         })
         .await?
+    }
+
+    /// Returns when the server is to stop and the client can be told to come
+    /// back. Not when others have the message and its sender would hear that
+    /// it failed for good: that one waits on, for as long as the server does.
+    async fn shut_down(&self, report: &DeliveryReport) {
+        let mut shutdown = match &self.shutdown {
+            Some(shutdown)
+                if self.service == SmtpService::Lmtp
+                    || report.fingerprint.is_some()
+                    || !report.any_accepted() =>
+            {
+                shutdown.clone()
+            }
+            _ => return std::future::pending().await,
+        };
+        if shutdown.wait_for(|stop| *stop).await.is_err() {
+            std::future::pending().await
+        }
     }
 
     /// Send a vacation auto-reply at most once per sender and period.
@@ -1246,8 +1410,9 @@ pub(crate) static ACCOUNT_STORES: LazyLock<Turns> = LazyLock::new(|| Turns::new(
 
 /// How long a message may wait to be written to its recipients' mailboxes,
 /// all in all. Clients wait ten minutes for the reply (RFC 5321 section
-/// 4.5.3.2.6), some less, and then send the message again to everyone.
-const MAX_STORE_WAIT: Duration = Duration::from_secs(120);
+/// 4.5.3.2.6) and then send the message again to everyone. Filtering takes up
+/// to two of them; three are left for the scanner, DNS and the writes.
+const MAX_STORE_WAIT: Duration = Duration::from_secs(300);
 
 /// The account has too many messages waiting, or this one waited too long.
 /// The client is told to come back.
@@ -1261,6 +1426,30 @@ impl std::fmt::Display for StoreBusy {
 }
 
 impl std::error::Error for StoreBusy {}
+
+/// The server is to stop and the message still waited to be stored.
+#[derive(Debug)]
+struct ShuttingDown;
+
+impl std::fmt::Display for ShuttingDown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the server is shutting down")
+    }
+}
+
+impl std::error::Error for ShuttingDown {}
+
+/// A copy a script asks for: the folder, its flags, and the special use the
+/// folder gets when it is created.
+type Copy = (String, Vec<String>, Option<String>);
+
+/// Where a script's copies went.
+struct Filing {
+    /// Folders and UIDs.
+    stored: Vec<(String, u64)>,
+    /// Folders that could not be used, and why.
+    unused: Vec<(String, String)>,
+}
 
 /// True when `address` names the recipient itself. Recipients are already
 /// canonical (ASCII domain), so `address` is compared in that form too.

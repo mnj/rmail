@@ -2402,6 +2402,19 @@ pub fn deliver_message_to(
     )
 }
 
+/// Deliver a message to several folders of the account, each with its flags:
+/// to all of them, or on an error to none. Returns the UIDs in their order.
+pub fn deliver_copies(
+    maildir_root: &Path,
+    domain: &str,
+    localpart: &str,
+    copies: Vec<(String, Vec<String>)>,
+    data: &[u8],
+) -> Result<Vec<u64>> {
+    let stored = append_copies(maildir_root, domain, localpart, copies, data, None, true)?;
+    Ok(stored.into_iter().map(|(_, uid)| uid).collect())
+}
+
 /// Move mail that earlier versions set aside under
 /// `<mail root>/quarantine/<domain>/<user>/Maildir` into each account's Junk
 /// folder. Nothing ever read that tree, so the messages were invisible to
@@ -2478,35 +2491,73 @@ fn append_message_internal(
     internal_date: Option<(i64, i32)>,
     recent: bool,
 ) -> Result<(u64, u64)> {
-    let name = normalize_mailbox_name(mailbox)?;
+    let copies = vec![(mailbox.to_string(), flags)];
+    let stored = append_copies(
+        maildir_root,
+        domain,
+        localpart,
+        copies,
+        data,
+        internal_date,
+        recent,
+    )?;
+    Ok(stored[0])
+}
+
+/// Store `data` once for each mailbox and flags in `copies`, in one
+/// transaction. Returns UIDVALIDITY and UID of each.
+fn append_copies(
+    maildir_root: &Path,
+    domain: &str,
+    localpart: &str,
+    copies: Vec<(String, Vec<String>)>,
+    data: &[u8],
+    internal_date: Option<(i64, i32)>,
+    recent: bool,
+) -> Result<Vec<(u64, u64)>> {
+    let names = copies
+        .iter()
+        .map(|(mailbox, _)| normalize_mailbox_name(mailbox))
+        .collect::<Result<Vec<_>, _>>()?;
     {
         // Checked again when it is published; this only avoids writing a
         // message that has no place or does not fit.
         let conn = open_account(maildir_root, domain, localpart)?;
-        if folder_id(&conn, &name)?.is_none() {
-            anyhow::bail!("destination mailbox does not exist");
+        for name in &names {
+            if folder_id(&conn, name)?.is_none() {
+                anyhow::bail!("destination mailbox does not exist");
+            }
         }
-        enforce_storage_quota(&conn, data.len() as u64)?;
+        let size = (data.len() as u64).saturating_mul(names.len() as u64);
+        enforce_storage_quota(&conn, size)?;
     }
     // Written and synced without the write lock and without one of the
     // account's few connections, which a slow disk would otherwise keep from
     // every other session.
-    let path = append_staging_path(maildir_root, domain, localpart)?;
-    let staging_guard = FileMutationGuard::copied(path.clone());
-    let mut file = fs::File::create(&path)?;
-    file.write_all(data)?;
-    file.sync_all()?;
-    drop(file);
+    let mut staging_guards = Vec::with_capacity(names.len());
+    let mut batches = Vec::with_capacity(names.len());
+    for (name, (_, flags)) in names.into_iter().zip(copies) {
+        let path = append_staging_path(maildir_root, domain, localpart)?;
+        staging_guards.push(FileMutationGuard::copied(path.clone()));
+        let mut file = fs::File::create(&path)?;
+        file.write_all(data)?;
+        file.sync_all()?;
+        let staged = StagedAppend {
+            path,
+            flags,
+            internal_date,
+        };
+        batches.push((name, vec![staged]));
+    }
     hooks::at("append:synced");
-    let staged = vec![StagedAppend {
-        path,
-        flags,
-        internal_date,
-    }];
-    let (uidvalidity, uids) =
-        publish_staged(maildir_root, domain, localpart, &name, staged, recent)?;
-    staging_guard.commit();
-    Ok((uidvalidity, uids[0]))
+    let published = publish_staged(maildir_root, domain, localpart, batches, recent)?;
+    for guard in staging_guards {
+        guard.commit();
+    }
+    Ok(published
+        .into_iter()
+        .map(|(uidvalidity, uids)| (uidvalidity, uids[0]))
+        .collect())
 }
 
 /// Allocate a unique path for streaming an IMAP APPEND literal without holding
@@ -2568,43 +2619,56 @@ pub fn publish_staged_appends(
     staged: Vec<StagedAppend>,
 ) -> Result<(u64, Vec<u64>)> {
     let name = normalize_mailbox_name(mailbox)?;
-    publish_staged(maildir_root, domain, localpart, &name, staged, false)
+    let batches = vec![(name, staged)];
+    let mut published = publish_staged(maildir_root, domain, localpart, batches, false)?;
+    Ok(published.remove(0))
 }
 
+/// Publish each batch in its mailbox: all of them, or none.
 fn publish_staged(
     maildir_root: &Path,
     domain: &str,
     localpart: &str,
-    name: &str,
-    staged: Vec<StagedAppend>,
+    batches: Vec<(String, Vec<StagedAppend>)>,
     recent: bool,
-) -> Result<(u64, Vec<u64>)> {
+) -> Result<Vec<(u64, Vec<u64>)>> {
     // Before the account is opened, which would make a new one in place of
     // one that was removed meanwhile, staged files and all.
-    let metadata = validate_staged_appends(maildir_root, domain, localpart, &staged)?;
+    let metadata = batches
+        .iter()
+        .map(|(_, staged)| validate_staged_appends(maildir_root, domain, localpart, staged))
+        .collect::<Result<Vec<_>>>()?;
     let mut conn = open_account(maildir_root, domain, localpart)?;
     // Count and number what other programs delivered first. Not inside the
     // transaction: importing a large folder there would hold the write lock.
-    if folder_id(&conn, name)?.is_some() {
-        reconcile_folder(&conn, maildir_root, domain, localpart, name)?;
+    for (name, _) in &batches {
+        if folder_id(&conn, name)?.is_some() {
+            reconcile_folder(&conn, maildir_root, domain, localpart, name)?;
+        }
     }
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let (uidvalidity, uids, guards) = publish_staged_in_tx(
-        &tx,
-        maildir_root,
-        domain,
-        localpart,
-        name,
-        staged,
-        &metadata,
-        recent,
-    )?;
+    let mut published = Vec::with_capacity(batches.len());
+    let mut guards = Vec::new();
+    for ((name, staged), metadata) in batches.into_iter().zip(&metadata) {
+        let (uidvalidity, uids, placed) = publish_staged_in_tx(
+            &tx,
+            maildir_root,
+            domain,
+            localpart,
+            &name,
+            staged,
+            metadata,
+            recent,
+        )?;
+        published.push((uidvalidity, uids));
+        guards.extend(placed);
+    }
     tx.commit()?;
     hooks::at("append:committed");
     for guard in guards {
         guard.commit();
     }
-    Ok((uidvalidity, uids))
+    Ok(published)
 }
 
 fn validate_staged_appends(

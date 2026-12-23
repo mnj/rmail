@@ -2513,6 +2513,7 @@ async fn auth_scram_sha256_plus_accepts_tls_exporter_binding_on_tls13() {
             None,
             Some(bindings),
             None,
+            None,
         )
         .await
     });

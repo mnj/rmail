@@ -147,6 +147,7 @@ pub(crate) async fn run_listener(
                 Some(trace),
                 channel_bindings,
                 webmail_only,
+                Some(ctx.shutdown.subscribe()),
             )
             .await
             {

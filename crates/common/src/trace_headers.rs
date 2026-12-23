@@ -67,6 +67,11 @@ pub fn count(data: &[u8], name: &str) -> usize {
         .count()
 }
 
+/// The values of the header's `name` fields.
+pub(crate) fn values<'a>(data: &'a [u8], name: &'a str) -> impl Iterator<Item = &'a [u8]> {
+    fields(data).filter_map(move |field| value_of(field, name))
+}
+
 /// Whether a `From` header comes after a line that is no header field.
 /// Mail programs skip such a line, and `mail_auth` ends the header there: it
 /// would find no author, and no DMARC policy to apply.

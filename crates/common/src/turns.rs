@@ -58,6 +58,13 @@ impl Turns {
         turn.permit.is_some().then_some(turn)
     }
 
+    /// How many have a turn for the account or wait for one.
+    pub fn queue(&self, account: &str) -> usize {
+        self.lock()
+            .get(account)
+            .map_or(0, |turns| Arc::strong_count(turns) - 1)
+    }
+
     fn lock(&self) -> MutexGuard<'_, HashMap<String, Arc<Semaphore>>> {
         self.accounts.lock().unwrap_or_else(PoisonError::into_inner)
     }
