@@ -14,7 +14,7 @@ use std::net::IpAddr;
 use std::time::Duration;
 
 use futures_util::future::join_all;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::discovery::DnsRecord;
 
@@ -26,7 +26,7 @@ const DMARC_PARENT_LIMIT: usize = 3;
 
 /// The answer to one DNS question. "No such record" and "could not find out"
 /// are kept apart: only the first means the admin has something to publish.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Lookup<T> {
     Found(Vec<T>),
     Missing,
@@ -120,7 +120,7 @@ pub async fn dns_provider(dns: &impl Dns, domain: &str) -> Option<Provider> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Status {
     Ok,

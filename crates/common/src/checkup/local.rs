@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use serde::{Deserialize, Serialize};
 
 use crate::acme::cert::CertificateInfo;
 use crate::backup_state;
@@ -27,7 +28,7 @@ use crate::transport::RouteAction;
 use super::SHOWN;
 use super::access::{Entry, Found, MAX_HANDED_OVER, Patience, ServiceUser};
 use super::chain::Chain;
-use super::deadline::{Deadline, TOO_LONG, is_too_long, reason};
+use super::deadline::{Deadline, TOO_LONG, is_only_time, is_too_long, reason};
 use super::dismissed::Extent;
 use super::outbound::Observed;
 
@@ -293,6 +294,59 @@ impl Size {
     }
 }
 
+/// When something last happened, as far as was looked back for it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Last {
+    pub at: Option<i64>,
+    /// Where time was up before it was found: what came before this was not
+    /// looked at.
+    pub from: Option<i64>,
+    /// When the record begins, where that is later than would be looked at.
+    pub begins: Option<i64>,
+}
+
+/// When mail is known to have passed. A busy server may push that so far back
+/// in the record that there is no time to get there, and what is old is removed
+/// from it. That it did happen stays true.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Passed {
+    received: Option<i64>,
+    delivered: Option<i64>,
+}
+
+/// How much later mail has to have passed to be written down again.
+const PASSED_AGAIN: i64 = 3600;
+
+impl Passed {
+    const NAME: &str = "mail";
+
+    /// Without what a clock that was wrong made of it.
+    pub(super) fn load(mail_root: &Path, now: i64) -> Self {
+        let kept: Self = super::kept::load(mail_root, Self::NAME).unwrap_or_default();
+        let past = |at: Option<i64>| at.filter(|at| *at <= now);
+        Self {
+            received: past(kept.received),
+            delivered: past(kept.delivered),
+        }
+    }
+}
+
+/// What was found, or else what is known from before. Damage is not hidden by
+/// that, only that there was too little time.
+pub(super) fn or_earlier(found: Fact<Last>, earlier: Option<i64>) -> Fact<Last> {
+    match found {
+        Ok(last) => Ok(Last {
+            at: last.at.max(earlier),
+            ..last
+        }),
+        Err(error) if earlier.is_some() && is_only_time(&error) => Ok(Last {
+            at: earlier,
+            ..Last::default()
+        }),
+        Err(error) => Err(error),
+    }
+}
+
 /// Everything the rules need that is not asked over the network.
 #[derive(Clone)]
 pub struct Local {
@@ -338,8 +392,10 @@ pub struct Local {
     pub queue: Fact<Queue>,
     /// When a server on the internet last connected to port 25.
     pub inbound: Fact<Option<i64>>,
+    /// When a message from one was last taken there.
+    pub received: Fact<Last>,
     /// When another server last took a message from this one.
-    pub delivered: Fact<Option<i64>>,
+    pub delivered: Fact<Last>,
     /// What was noted about the setup guide.
     pub guide: Fact<super::guide::Noted>,
     pub outbound: Option<Observed>,
@@ -439,6 +495,8 @@ impl Local {
         }
         let settings = ask!(required(settings_are_there(&conn)));
         let dismissed = ask!(known(super::dismissed::list(&conn)));
+        // Little to read, and all of the guide hangs on it.
+        let guide = ask!(known(super::guide::noted(&conn)));
         let domains = ask!(required(domains(&conn, &config)));
         let starts = ask!(known(crate::settings::service_states(&conn)));
         let renewal = ask!(known(renewal(&conn)));
@@ -459,7 +517,6 @@ impl Local {
             &conn,
             now - DMARC_DAYS * DAY,
         )));
-        let guide = ask!(known(super::guide::noted(&conn)));
         let database = ask!(database(db, &mut conn, &of_database));
         drop(conn);
 
@@ -470,8 +527,9 @@ impl Local {
             services(&starts, &config, &written, now)
         });
         let queue = queue(mail_root, now, &deadline.part(QUEUE_TIME));
-        let history = history(mail_root, &config, now, &deadline.part(HISTORY_TIME));
-        let delivered = delivered(mail_root, now, &deadline.part(HISTORY_TIME));
+        let passed = Passed::load(mail_root, now);
+        let deadline_of_history = deadline.part(HISTORY_TIME);
+        let history = history(mail_root, &config, now, &passed, &deadline_of_history);
         let accounts = accounts.map(|mut accounts| {
             let mut sizes = memory.sizes.lock().unwrap_or_else(PoisonError::into_inner);
             accounts.measure(mail_root, &mut sizes, now, &deadline.part(QUOTAS_TIME));
@@ -502,14 +560,54 @@ impl Local {
             disks: disks(mail_root, db),
             files,
             queue: queue.map_err(|error| format!("{error:#}")),
+            received: or_earlier(
+                history.clone().map(|history| history.received),
+                passed.received,
+            ),
+            delivered: or_earlier(
+                history.clone().map(|history| history.delivered),
+                passed.delivered,
+            ),
             inbound: history.map(|history| history.inbound),
-            delivered,
             guide,
             outbound: Observed::load(mail_root),
             certificate: certificate(&config, now),
             user,
             config,
         })
+    }
+}
+
+impl Local {
+    /// Write down that mail passed, for when that can no longer be read. For
+    /// the console, which runs as the user this belongs to.
+    pub fn keep(&self) -> Result<()> {
+        let mail_root = Path::new(&self.config.global.mail_root);
+        let kept = Passed::load(mail_root, self.now);
+        let at = |last: &Fact<Last>| last.as_ref().ok().and_then(|last| last.at);
+        let found = Passed {
+            received: at(&self.received).max(kept.received),
+            delivered: at(&self.delivered).max(kept.delivered),
+        };
+        let news = |new: Option<i64>, old: Option<i64>| {
+            new.is_some_and(|new| old.is_none_or(|old| new - old >= PASSED_AGAIN))
+        };
+        if news(found.received, kept.received) || news(found.delivered, kept.delivered) {
+            super::kept::save(mail_root, Passed::NAME, &found)?;
+        }
+        Ok(())
+    }
+
+    /// The configuration of this server with other `settings`.
+    pub(super) fn config_with(
+        &self,
+        settings: &BTreeMap<String, serde_json::Value>,
+    ) -> Result<Config> {
+        let paths = StoragePaths {
+            mail_root: self.config.global.mail_root.clone(),
+            db_path: self.config.global.db_path.clone(),
+        };
+        config_from(&paths, settings)
     }
 }
 
@@ -1286,7 +1384,8 @@ fn ports(listeners: &[String]) -> Vec<u16> {
         .collect()
 }
 
-/// What the record of connections tells of the last [`INBOUND_DAYS`] days.
+/// What the record of connections tells of the last [`INBOUND_DAYS`] days, and
+/// for `delivered` of the last [`DELIVERED_DAYS`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct History {
     /// When a public address last connected to the SMTP service. Mail that
@@ -1302,6 +1401,11 @@ pub(super) struct History {
     /// When the record itself begins, if it does not go back that far: it may
     /// be new, or only so many entries are kept.
     pub(super) begins: Option<i64>,
+    /// When a message from a public address was last taken: a connection only
+    /// shows that the port is open.
+    pub(super) received: Last,
+    /// When another server last took a message.
+    pub(super) delivered: Last,
 }
 
 /// How much of the record is read at once. In between, the database can be
@@ -1315,6 +1419,7 @@ pub(super) fn history(
     mail_root: &Path,
     config: &Config,
     now: i64,
+    passed: &Passed,
     deadline: &Deadline,
 ) -> Fact<History> {
     let global = &config.global;
@@ -1329,6 +1434,8 @@ pub(super) fn history(
     let mut found = History::default();
     if !path.exists() {
         found.begins = Some(now);
+        found.received.begins = found.begins;
+        found.delivered.begins = found.begins;
         return Ok(found);
     }
     // A server that connects to its own public address, as this check does,
@@ -1340,6 +1447,11 @@ pub(super) fn history(
             .flat_map(|seen| seen.addresses),
     );
     let first = (now - INBOUND_DAYS * DAY) * 1000;
+    let earliest = (now - DELIVERED_DAYS * DAY) * 1000;
+    // Before what is known already there is nothing to look for.
+    let after = |start: i64, known: Option<i64>| start.max(known.unwrap_or(0) * 1000);
+    let received_after = after(first, passed.received);
+    let delivered_after = after(earliest, passed.delivered);
     // What is dated later is from when the clock was wrong, and tells nothing
     // of when it was. There may be many of those.
     let end = (now + 1) * 1000;
@@ -1347,40 +1459,62 @@ pub(super) fn history(
     // fall into one: days are taken together in pairs.
     let mut days = [0_u64; INBOUND_DAYS as usize + 2];
     let mut last = (end, i64::MIN);
+    // Which of the questions are answered: those about connections and limits,
+    // about mail that came, and about mail that went.
+    let answered = |found: &History, last: i64| {
+        (
+            last < first || (found.inbound.is_some() && !counting),
+            last <= received_after || found.received.at.is_some(),
+            last <= delivered_after || found.delivered.at.is_some(),
+        )
+    };
     // Whether that was all that is wanted.
     let mut read = || -> Result<bool> {
         let conn = open_existing(&path, deadline)?;
         let oldest = conn.query_row("SELECT MIN(timestamp_ms) FROM events", [], |row| {
             row.get::<_, Option<i64>>(0)
         })?;
-        found.begins = match oldest {
-            Some(at) => (at > first).then_some((at / 1000).min(now)),
+        let begins = |start: i64| match oldest {
+            Some(at) => (at > start).then_some((at / 1000).min(now)),
             None => Some(now),
         };
+        found.begins = begins(first);
+        found.received.begins = found.begins;
+        found.delivered.begins = begins(earliest);
         let mut statement = conn.prepare(
             "SELECT timestamp_ms, id, service IS 'smtpd' AND direction IS 'inbound',
                     service IS 'smtpd' AND kind IS 'message' AND phase IS 'accepted',
-                    peer_addr, local_addr
+                    peer_addr, local_addr,
+                    service IS 'outbound' AND kind IS 'delivery' AND phase IS 'delivered'
              FROM events WHERE timestamp_ms >= ?1 AND (timestamp_ms, id) < (?2, ?3)
              ORDER BY timestamp_ms DESC, id DESC LIMIT ?4",
         )?;
-        while found.inbound.is_none() || counting {
+        loop {
+            if answered(&found, last.0) == (true, true, true) {
+                return Ok(true);
+            }
             if deadline.is_over() {
                 return Ok(false);
             }
-            let mut rows = statement.query(rusqlite::params![first, last.0, last.1, PIECE])?;
+            let mut rows = statement.query(rusqlite::params![earliest, last.0, last.1, PIECE])?;
             let mut count = 0;
             while let Some(row) = rows.next()? {
                 count += 1;
                 last = (row.get(0)?, row.get(1)?);
                 let at = last.0 / 1000;
+                if found.delivered.at.is_none() && row.get(6)? {
+                    found.delivered.at = Some(at);
+                }
+                if last.0 < first {
+                    continue;
+                }
                 let address = |column| -> rusqlite::Result<Option<SocketAddr>> {
                     let text = row.get::<_, Option<String>>(column)?;
                     Ok(text.and_then(|text| text.parse().ok()))
                 };
                 let (inbound, accepted) = (row.get::<_, bool>(2)?, row.get::<_, bool>(3)?);
-                if inbound
-                    && found.inbound.is_none()
+                if ((inbound && found.inbound.is_none())
+                    || (accepted && found.received.at.is_none()))
                     && let (Some(peer), Some(local)) = (address(4)?, address(5)?)
                     && let ip = peer.ip().to_canonical()
                     && incoming.contains(&local.port())
@@ -1388,7 +1522,12 @@ pub(super) fn history(
                     && ip != local.ip().to_canonical()
                     && !own.contains(&ip)
                 {
-                    found.inbound = Some(at);
+                    if inbound {
+                        found.inbound = found.inbound.or(Some(at));
+                    }
+                    if accepted {
+                        found.received.at = Some(at);
+                    }
                 }
                 if accepted
                     && counting
@@ -1401,46 +1540,31 @@ pub(super) fn history(
                 }
             }
             if count < PIECE {
-                break;
+                return Ok(true);
             }
         }
-        Ok(true)
     };
     let all = read();
     let begun = last.0 != end;
-    match all {
-        Ok(true) => {}
+    let cut = match all {
+        Ok(true) => false,
         // Of what was read, it is true.
-        Ok(false) if begun => found.from = Some(last.0 / 1000),
-        Err(error) if begun && is_too_long(&error) => found.from = Some(last.0 / 1000),
+        Ok(false) if begun => true,
+        Err(error) if begun && is_too_long(&error) => true,
         Ok(false) => return Err(TOO_LONG.to_string()),
         Err(error) => return known(Err(error)),
+    };
+    if cut {
+        // Only for what was still looked for.
+        let from = |done: bool| (!done).then_some(last.0 / 1000);
+        let (week, received, delivered) = answered(&found, last.0);
+        found.from = from(week);
+        found.received.from = from(received);
+        found.delivered.from = from(delivered);
     }
     let pairs = days.windows(2).map(|pair| pair[0] + pair[1]);
     found.busiest_day = pairs.max().unwrap_or(0);
     Ok(found)
-}
-
-fn delivered(mail_root: &Path, now: i64, deadline: &Deadline) -> Fact<Option<i64>> {
-    let path = crate::tracking::tracking_db_path(mail_root);
-    if !path.exists() {
-        return Ok(None);
-    }
-    let find = || -> Result<Option<i64>> {
-        // Newest first, so that this ends early where mail does leave.
-        Ok(open_existing(&path, deadline)?
-            .query_row(
-                "SELECT timestamp_ms / 1000 FROM (
-                     SELECT timestamp_ms, service, kind, phase FROM events
-                     WHERE timestamp_ms >= ?1 ORDER BY timestamp_ms DESC LIMIT 200000)
-                 WHERE service = 'outbound' AND kind = 'delivery' AND phase = 'delivered'
-                 LIMIT 1",
-                [(now - DELIVERED_DAYS * DAY) * 1000],
-                |row| row.get(0),
-            )
-            .optional()?)
-    };
-    known(find())
 }
 
 // ---------------------------------------------------------------------------

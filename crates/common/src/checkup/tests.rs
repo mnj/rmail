@@ -16,7 +16,8 @@ use super::chain::Chain;
 use super::deadline::Deadline;
 use super::dismissed::Extent;
 use super::local::{
-    self, Accounts, Cut, Disk, Files, Looked, Queue, Quota, Refusal, Renewal, Service, Sizes,
+    self, Accounts, Cut, Disk, Files, Last, Looked, Passed, Queue, Quota, Refusal, Renewal,
+    Service, Sizes,
 };
 use super::outbound::{Finding, Observed};
 use super::probe::{self, Answer, Policy, Web, look_up_with};
@@ -135,6 +136,14 @@ pub(super) fn healthy() -> Local {
     SAMPLE.get_or_init(sample).clone()
 }
 
+/// Something that happened then, in a record that goes back far enough.
+fn seen(at: i64) -> Last {
+    Last {
+        at: Some(at),
+        ..Last::default()
+    }
+}
+
 fn sample() -> Local {
     let mut local = Server::set_up().gather();
     local.now = NOW;
@@ -241,7 +250,8 @@ fn sample() -> Local {
     local.queue = Ok(Queue::default());
     local.inbound = Ok(Some(NOW - 3600));
     local.history_begins = None;
-    local.delivered = Ok(Some(NOW - 3600));
+    local.received = Ok(seen(NOW - 3600));
+    local.delivered = Ok(seen(NOW - 3600));
     local.outbound = Some(Observed {
         at: NOW - 600,
         port25: Finding::Good(None),
@@ -383,6 +393,7 @@ async fn ids_do_not_change() {
             "domains",
             "host_name",
             "inbound_reachable",
+            "inbound_received",
             "listener_imap",
             "listener_smtp",
             "listener_submission",
@@ -543,13 +554,13 @@ async fn a_message_that_another_server_took_shows_that_mail_leaves() {
     use Outcome::*;
     let id = "outbound_delivered";
     assert_eq!(after(id, |_, _| ()).await, Some(Ok));
-    for nothing in [Result::Ok(None), Err("locked".to_string())] {
+    for nothing in [Result::Ok(Last::default()), Err("damaged".to_string())] {
         let found = after(id, |local, _| local.delivered = nothing).await;
         assert_eq!(found, Some(NotChecked));
     }
 
     let server = Server::set_up();
-    assert_eq!(server.gather().delivered, Result::Ok(None));
+    assert_eq!(server.gather().delivered.unwrap().at, None);
     let now = local::unix_now();
     let tracking = crate::tracking::tracking_db_path(&server.mail_root());
     std::fs::create_dir_all(tracking.parent().unwrap()).unwrap();
@@ -570,10 +581,10 @@ async fn a_message_that_another_server_took_shows_that_mail_leaves() {
     add("outbound", "delivered", now - 40 * DAY);
     add("outbound", "attempting", now - 5);
     add("smtpd", "delivered", now - 5);
-    assert_eq!(server.gather().delivered, Result::Ok(None));
+    assert_eq!(server.gather().delivered.unwrap().at, None);
     add("outbound", "delivered", now - 60);
     add("outbound", "deferred", now - 5);
-    assert_eq!(server.gather().delivered, Result::Ok(Some(now - 60)));
+    assert_eq!(server.gather().delivered, Result::Ok(seen(now - 60)));
 }
 
 #[tokio::test]
@@ -589,6 +600,49 @@ async fn whether_port_25_is_reachable_is_only_known_from_who_came_in() {
         after(id, |local, _| local.inbound = Err("locked".into())).await,
         Some(NotChecked)
     );
+}
+
+/// Somebody trying the port has not brought any mail.
+#[tokio::test]
+async fn only_a_message_shows_that_mail_comes_in() {
+    use Outcome::*;
+    let id = "inbound_received";
+    assert_eq!(after(id, |_, _| ()).await, Some(Ok));
+    for nothing in [Result::Ok(Last::default()), Err("damaged".to_string())] {
+        let found = after(id, |local, _| local.received = nothing).await;
+        assert_eq!(found, Some(NotChecked));
+    }
+
+    let server = Server::set_up();
+    server.set(&[("global.listeners.smtp", serde_json::json!(["[::]:25"]))]);
+    assert_eq!(server.gather().received.unwrap().at, None);
+    let tracking = crate::tracking::tracking_db_path(&server.mail_root());
+    std::fs::create_dir_all(tracking.parent().unwrap()).unwrap();
+    let conn = Connection::open(tracking).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE events (id INTEGER PRIMARY KEY, timestamp_ms INTEGER, service TEXT,
+             direction TEXT, kind TEXT, phase TEXT, peer_addr TEXT, local_addr TEXT)",
+    )
+    .unwrap();
+    let now = local::unix_now();
+    let add = |kind: &str, phase: &str, peer: &str, port: u16| {
+        conn.execute(
+            "INSERT INTO events (timestamp_ms, service, direction, kind, phase, peer_addr, local_addr)
+             VALUES (?1, 'smtpd', 'inbound', ?2, ?3, ?4, ?5)",
+            rusqlite::params![(now - 60) * 1000, kind, phase, peer, format!("192.168.1.2:{port}")],
+        )
+        .unwrap();
+    };
+    add("connection", "opened", "8.8.8.8:4000", 25);
+    add("message", "recipient_refused", "8.8.8.8:4000", 25);
+    // Handed in by somebody's mail app, or by webmail.
+    add("message", "accepted", "8.8.8.8:4000", 465);
+    add("message", "accepted", "127.0.0.1:4000", 25);
+    let local = server.gather();
+    assert_eq!(local.inbound, Result::Ok(Some(now - 60)));
+    assert_eq!(local.received.unwrap().at, None);
+    add("message", "accepted", "8.8.8.8:4000", 25);
+    assert_eq!(server.gather().received.unwrap().at, Some(now - 60));
 }
 
 #[tokio::test]
@@ -1461,10 +1515,7 @@ async fn backups_have_to_be_recent_and_elsewhere() {
         });
         let report = evaluate(&local, None);
         let check = report.checks.iter().find(|it| it.id == "backup").unwrap();
-        assert_eq!(
-            (check.result, check.dismissed),
-            (expected, expected == Advice)
-        );
+        assert_eq!((check.result, check.dismissed), (Advice, true));
         assert_eq!(result(&report, "backup_offsite"), Some(expected));
     }
     let none = |local: &mut Local, _: &mut Probes| {
@@ -2785,7 +2836,13 @@ fn a_long_history_is_read_as_far_as_there_is_time() {
     ))
     .unwrap();
     let look = |config: &_, deadline: &Deadline| {
-        local::history(&server.mail_root(), config, now, deadline)
+        local::history(
+            &server.mail_root(),
+            config,
+            now,
+            &Passed::default(),
+            deadline,
+        )
     };
     let two_days = 2 * DAY as u64;
     let all = look(&config, &Deadline::far()).unwrap();
@@ -2829,6 +2886,131 @@ fn a_long_history_is_read_as_far_as_there_is_time() {
     assert_eq!((found.busiest_day, found.from), (0, None));
 }
 
+/// Whether mail passed is looked for in the same record, and never said to be
+/// "no" where there was no time to look.
+#[test]
+fn mail_that_passed_is_found_as_far_as_there_is_time() {
+    let server = Server::set_up();
+    server.set(&[
+        ("global.listeners.smtp", serde_json::json!(["[::]:25"])),
+        (
+            "security.submission_max_messages_per_user_per_day",
+            serde_json::json!(500),
+        ),
+    ]);
+    let config = server.gather().config;
+    let path = crate::tracking::tracking_db_path(&server.mail_root());
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let conn = Connection::open(&path).unwrap();
+    // Somebody tries the port all the time. The last message came three days
+    // ago, and the last one left twenty days ago.
+    let now = local::unix_now();
+    let (came, left) = (now - 3 * DAY, now - 20 * DAY);
+    conn.execute_batch(&format!(
+        "CREATE TABLE events (id INTEGER PRIMARY KEY, timestamp_ms INTEGER, service TEXT,
+         direction TEXT, kind TEXT, phase TEXT, peer_addr TEXT, local_addr TEXT);
+         CREATE INDEX events_timestamp ON events(timestamp_ms, id);
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 60000)
+         INSERT INTO events (timestamp_ms, service, direction, kind, phase, peer_addr, local_addr)
+         SELECT ({now} - i * 40) * 1000, 'smtpd', 'inbound', 'connection', 'opened',
+                '8.8.8.8:4000', '192.168.1.2:25' FROM n;
+         INSERT INTO events (timestamp_ms, service, direction, kind, phase, peer_addr, local_addr)
+         VALUES ({came}000, 'smtpd', 'inbound', 'message', 'accepted',
+                 '8.8.8.8:4000', '192.168.1.2:25'),
+                ({left}000, 'outbound', 'outbound', 'delivery', 'delivered', NULL, NULL),
+                ({now}000 - 35 * 86400000, 'smtpd', NULL, 'connection', 'opened', NULL, NULL);"
+    ))
+    .unwrap();
+    let look = |passed: &Passed, deadline: &Deadline| {
+        local::history(&server.mail_root(), &config, now, passed, deadline)
+    };
+    let nothing = Passed::default();
+    let all = look(&nothing, &Deadline::far()).unwrap();
+    assert_eq!((all.received, all.delivered), (seen(came), seen(left)));
+    assert_eq!((all.inbound, all.from), (Some(now - 40), None));
+
+    let mut time = Duration::from_micros(200);
+    let mut some = 0;
+    loop {
+        if let Ok(part) = look(&nothing, &Deadline::of(time)) {
+            // That was answered at once, whatever became of the others.
+            assert_eq!((part.inbound, part.from), (Some(now - 40), None));
+            for (last, at) in [(&part.received, came), (&part.delivered, left)] {
+                match last.at {
+                    Some(found) => assert_eq!((found, last.from), (at, None)),
+                    None => assert!(last.from.unwrap() >= at, "{last:?}"),
+                }
+            }
+            if part.delivered.at.is_some() {
+                break;
+            }
+            some += 1;
+        }
+        time = time * 5 / 4;
+    }
+    assert!(some > 0);
+}
+
+/// Once seen, it is known after the record was cleaned up as well.
+#[test]
+fn mail_that_passed_is_remembered() {
+    let server = Server::set_up();
+    server.set(&[("global.listeners.smtp", serde_json::json!(["[::]:25"]))]);
+    let path = crate::tracking::tracking_db_path(&server.mail_root());
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE events (id INTEGER PRIMARY KEY, timestamp_ms INTEGER, service TEXT,
+         direction TEXT, kind TEXT, phase TEXT, peer_addr TEXT, local_addr TEXT)",
+    )
+    .unwrap();
+    let kept = server.mail_root().join("run/mail.json");
+    server.gather().keep().unwrap();
+    assert!(!kept.exists(), "nothing has passed yet");
+    let now = local::unix_now();
+    let came = |at: i64| {
+        conn.execute(
+            "INSERT INTO events (timestamp_ms, service, direction, kind, phase, peer_addr, local_addr)
+             VALUES (?1, 'smtpd', 'inbound', 'message', 'accepted', '8.8.8.8:4000', '192.168.1.2:25')",
+            [at * 1000],
+        )
+        .unwrap();
+    };
+    came(now - 2 * DAY);
+    let look = || server.gather().received;
+    server.gather().keep().unwrap();
+    conn.execute("DELETE FROM events", []).unwrap();
+    assert_eq!(look().unwrap().at, Some(now - 2 * DAY));
+    assert_eq!(server.gather().delivered.unwrap().at, None);
+    // No less so when there is no time at all to read it.
+    let passed = Passed::load(&server.mail_root(), now);
+    let none = Err(super::deadline::TOO_LONG.to_string());
+    let late = local::or_earlier(none.clone(), Some(now - 2 * DAY));
+    assert_eq!(late, Ok(seen(now - 2 * DAY)));
+    assert_eq!(local::or_earlier(none.clone(), None), none);
+    // An older one does not take its place.
+    came(now - 5 * DAY);
+    assert_eq!(look().unwrap().at, Some(now - 2 * DAY));
+
+    // It is not written for each message, and what is newer is believed.
+    came(now - 2 * DAY + 60);
+    server.gather().keep().unwrap();
+    assert_eq!(Passed::load(&server.mail_root(), now), passed);
+    assert_eq!(look().unwrap().at, Some(now - 2 * DAY + 60));
+    came(now - DAY);
+    server.gather().keep().unwrap();
+    assert_ne!(Passed::load(&server.mail_root(), now), passed);
+    // Nor is a clock that was wrong.
+    assert_eq!(
+        Passed::load(&server.mail_root(), now - 3 * DAY),
+        Passed::default()
+    );
+    // Damage is told of, whatever is known.
+    drop(conn);
+    std::fs::write(&path, "x".repeat(5000)).unwrap();
+    assert!(look().is_err());
+}
+
 /// What there was no time for is neither damaged nor in order: no check that
 /// goes by it says that all is well.
 #[tokio::test]
@@ -2862,6 +3044,7 @@ async fn no_part_that_was_cut_short_is_in_order() {
         files: _,
         queue: _,
         inbound: _,
+        received: _,
         delivered: _,
         guide: _,
         outbound: _,
@@ -2932,6 +3115,11 @@ async fn no_part_that_was_cut_short_is_in_order() {
             "history",
             |it, why| it.inbound = Err(why),
             &["inbound_reachable"],
+        ),
+        (
+            "received",
+            |it, why| it.received = Err(why),
+            &["inbound_received"],
         ),
         (
             "deliveries",
@@ -3173,6 +3361,12 @@ fn what_there_was_time_for_is_said() {
     local.accounts.as_mut().unwrap().not_measured = 2;
     local.queue.as_mut().unwrap().partly = Some(Cut::Time);
     local.queue.as_mut().unwrap().waiting = 7;
+    let part = |age: i64| Last {
+        from: Some(NOW - age),
+        ..Last::default()
+    };
+    local.received = Ok(part(3 * 3600));
+    local.delivered = Ok(part(10));
     let report = evaluate(&local, None);
     for (id, part) in [
         ("inbound_reachable", "in the last 3 hours. There was not"),
@@ -3181,6 +3375,11 @@ fn what_there_was_time_for_is_said() {
             "how full 2 of 3 mailboxes with a quota are",
         ),
         ("queue", "At least 7 messages are waiting"),
+        (
+            "inbound_received",
+            "arrived in the last 3 hours. There was not",
+        ),
+        ("outbound_delivered", "only enough time to read the end"),
     ] {
         assert_eq!(result(&report, id), Some(Outcome::NotChecked), "{id}");
         let text = detail(&report, id);

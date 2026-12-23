@@ -89,6 +89,8 @@ struct View {
     guide: Guide,
     hostname: String,
     looked_up_at: Option<i64>,
+    /// When others were last asked about port 25 and blocklists.
+    tested_at: Option<i64>,
     domains: Vec<Domain>,
     presets: Vec<Plan>,
 }
@@ -160,6 +162,7 @@ async fn view(state: &Shared) -> Answer {
         guide: guide::evaluate(&local, &report),
         hostname: report.hostname.clone(),
         looked_up_at: report.looked_up_at,
+        tested_at: local.outbound.as_ref().map(|seen| seen.at),
         domains: domains(&local, &probes, &mailboxes),
         presets: presets::plans(&local),
     })
@@ -288,6 +291,12 @@ fn refused(refused: Refused) -> Box<Response> {
             "The settings were changed in the meantime, perhaps by somebody else. Nothing was done; look at the step again.",
         ),
         Refused::Invalid(reason) => refuse(StatusCode::UNPROCESSABLE_ENTITY, reason),
+        Refused::Unusable(reason) => refuse(
+            StatusCode::CONFLICT,
+            format!(
+                "{reason} Nothing was changed. Under Settings you can change each value by itself."
+            ),
+        ),
     }
 }
 
@@ -325,31 +334,43 @@ async fn settings(
     body: Bytes,
 ) -> Response {
     let work = async {
-        let input: Settings = parse(&body)?;
-        guide::allowed(input.step, &input.changes)
-            .map_err(|error| refuse(StatusCode::UNPROCESSABLE_ENTITY, format!("{error:#}")))?;
-        let local = super::checkup::local(&state).await?;
-        // With one that does not answer, all mail would be put off.
-        for (key, name) in [
-            ("security.rspamd_enabled", "rspamd"),
-            ("security.clamav_enabled", "ClamAV"),
-        ] {
-            if input.changes.get(key) == Some(&Value::Bool(true))
-                && let Err(error) = reach(&local, name).await
-            {
-                return Err(refuse(
-                    StatusCode::CONFLICT,
-                    format!(
-                        "{name} does not answer ({error}), and while it does not, no mail is accepted. Install and start it first."
-                    ),
-                ));
-            }
+        let mut input: Settings = parse(&body)?;
+        let unfit = |why: String| refuse(StatusCode::UNPROCESSABLE_ENTITY, why);
+        guide::allowed(input.step, &input.changes).map_err(|error| unfit(format!("{error:#}")))?;
+        if let Some(Value::String(name)) = input.changes.get_mut("global.hostname") {
+            *name = guide::server_name(name).map_err(unfit)?;
         }
+        let local = super::checkup::local(&state).await?;
+        scanners_answer(&local, &input.changes).await?;
         let (step, revision) = (input.step, input.revision);
         change(&state, peer, step, input.changes, Vec::new(), revision).await?;
         view(&state).await
     };
     answer(work.await)
+}
+
+/// Refuse `changes` that turn on a scanner that does not answer: all mail
+/// would be put off.
+async fn scanners_answer(
+    local: &Local,
+    changes: &BTreeMap<String, Value>,
+) -> Result<(), Box<Response>> {
+    for (key, name) in [
+        ("security.rspamd_enabled", "rspamd"),
+        ("security.clamav_enabled", "ClamAV"),
+    ] {
+        if changes.get(key) == Some(&Value::Bool(true))
+            && let Err(error) = reach(local, name).await
+        {
+            return Err(refuse(
+                StatusCode::CONFLICT,
+                format!(
+                    "{name} does not answer ({error}), and while it does not, no mail is accepted. Install and start it first."
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -409,8 +430,17 @@ async fn undo(
 ) -> Response {
     let work = async {
         let input: Back = parse(&body)?;
-        let db = PathBuf::from(require_db(&state)?);
-        let was = blocking(move || guide::undo(&db, input.step))
+        super::checkup::forget_local(&state).await;
+        let (local, _, report) = current(&state).await?;
+        let steps = guide::evaluate(&local, &report).steps;
+        let undo = steps
+            .into_iter()
+            .find(|it| it.step == input.step)
+            .and_then(|step| step.undo)
+            .ok_or_else(|| refused(Refused::Outdated))?;
+        scanners_answer(&local, &undo.before).await?;
+        // Refuses when anything was changed since the look at the server.
+        let was = blocking(move || guide::undo(&local, input.step))
             .await
             .map_err(failed)?
             .map_err(refused)?;
@@ -468,16 +498,18 @@ async fn role_addresses(State(state): State<Shared>, body: Bytes) -> Response {
     let work = async {
         let input: Roles = parse(&body)?;
         let db = require_db(&state)?;
+        let domain = rmail_common::domain::canonicalize_domain(input.domain.trim())
+            .map_err(|_| refuse(StatusCode::BAD_REQUEST, "That is not a domain."))?;
         // The mailbox may have been made a moment ago.
         super::checkup::forget_local(&state).await;
         let local = super::checkup::local(&state).await?;
-        if !hosts(&local, &input.domain) {
+        if !hosts(&local, &domain) {
             return Err(refuse(
                 StatusCode::NOT_FOUND,
                 "that domain is not hosted here",
             ));
         }
-        blocking(move || rmail_common::db::add_role_addresses(&db, &input.domain, &input.mailbox))
+        blocking(move || rmail_common::db::add_role_addresses(&db, &domain, input.mailbox.trim()))
             .await
             .map_err(|error| refuse(StatusCode::BAD_REQUEST, format!("{error:#}")))?;
         view_again(&state).await
@@ -498,6 +530,39 @@ struct TestMessage {
     to: String,
 }
 
+enum Queued {
+    Message {
+        id: String,
+        signed: bool,
+    },
+    NoMailbox,
+    /// Although there is a key for it.
+    NotSigned(String),
+}
+
+/// Whether `message` gets a signature in the queue. An error when it should
+/// and cannot.
+fn signature(db: &str, message: &str, from: &str) -> anyhow::Result<bool> {
+    let signed = matches!(
+        rmail_common::mail_auth::sign_outbound(message.as_bytes(), Some(from))?,
+        std::borrow::Cow::Owned(_)
+    );
+    let domain = from.rsplit_once('@').map_or("", |(_, domain)| domain);
+    anyhow::ensure!(
+        signed || rmail_common::dkim::keys_for_domain(std::path::Path::new(db), domain)?.is_empty(),
+        "the console does not use the keys"
+    );
+    Ok(signed)
+}
+
+/// `text` as it can be quoted back to whoever typed it.
+fn shortened(text: &str) -> String {
+    rmail_common::terminal::printable(text)
+        .chars()
+        .take(80)
+        .collect()
+}
+
 /// Queue a message like any other. Only from a mailbox of this server, to an
 /// address that is not. What becomes of it is in the history of messages.
 async fn send_test(
@@ -508,21 +573,28 @@ async fn send_test(
     let work = async {
         let input: TestMessage = parse(&body)?;
         let address = |text: &str| {
-            rmail_common::domain::canonicalize_mailbox_address(text.trim())
+            let text = text.trim();
+            let address = rmail_common::domain::canonicalize_mailbox_address(text)
                 .ok()
-                // Neither of these belongs into a header as it is.
-                .filter(|it| {
-                    it.is_ascii()
-                        && !it.contains(|c: char| {
-                            c.is_ascii_control() || "<>,;:\"()[]\\ ".contains(c)
-                        })
-                })
+                // None of these belongs into a header as it is.
+                .filter(|it| !it.contains(|c: char| c.is_control() || "<>,;:\"()[]\\ ".contains(c)))
                 .ok_or_else(|| {
                     refuse(
                         StatusCode::BAD_REQUEST,
-                        "That is not an address a test message can be sent to or from.",
+                        format!("\"{}\" is not a mail address.", shortened(text)),
                     )
-                })
+                })?;
+            // Not every server takes those yet, so a failure would say
+            // nothing about this one.
+            if let Some(letter) = address.chars().find(|c| !c.is_ascii()) {
+                return Err(refuse(
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "The test message cannot use an address with \"{letter}\" before the @, as not every server takes those. Choose another address."
+                    ),
+                ));
+            }
+            Ok(address)
         };
         let (from, to) = (address(&input.from)?, address(&input.to)?);
         let db = require_db(&state)?;
@@ -541,9 +613,16 @@ async fn send_test(
         let root = state.mail_root.clone();
         let queued = blocking(move || {
             if !rmail_common::db::mailbox_exists(&db, &from)? {
-                return Ok(None);
+                return Ok(Queued::NoMailbox);
             }
             let message = guide::test_message(&host, &from, &to);
+            // It is signed on its way into the queue. That it can be is found
+            // out first, as a message without the signature that the guide
+            // speaks of would show something else than it seems to.
+            let signed = match signature(&db, &message, &from) {
+                Ok(signed) => signed,
+                Err(error) => return Ok(Queued::NotSigned(format!("{error:#}"))),
+            };
             let id = tracking::new_tracking_id("message");
             // From before it is in the queue: it can be sent before anything
             // else happens.
@@ -573,18 +652,29 @@ async fn send_test(
                 facts.queue_file = message_trace::queue_file(&path);
             }
             tracking::note(&root, event);
-            Ok(Some(id))
+            Ok(Queued::Message { id, signed })
         })
         .await
         .map_err(failed)?;
-        let Some(id) = queued else {
-            return Err(refuse(
+        match queued {
+            Queued::NoMailbox => Err(refuse(
                 StatusCode::BAD_REQUEST,
                 "There is no mailbox of that name to send from.",
-            ));
-        };
-        web_log!("info", "setup_guide_test_message", { "peer": peer.label(), "message_id": id });
-        Ok(Json(json!({ "id": id })).into_response())
+            )),
+            Queued::NotSigned(why) => {
+                web_log!("error", "setup_guide_test_message_not_signed", { "error": why });
+                Err(refuse(
+                    StatusCode::CONFLICT,
+                    format!(
+                        "Nothing was sent: the domain has a signing key, but signing with it failed ({why}). Replace the key under Domains & DNS."
+                    ),
+                ))
+            }
+            Queued::Message { id, signed } => {
+                web_log!("info", "setup_guide_test_message", { "peer": peer.label(), "message_id": id, "signed": signed });
+                Ok(Json(json!({ "id": id, "signed": signed })).into_response())
+            }
+        }
     };
     answer(work.await)
 }

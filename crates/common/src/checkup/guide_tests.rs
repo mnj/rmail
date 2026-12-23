@@ -49,7 +49,7 @@ async fn a_server_that_is_set_up_has_every_step_done() {
 #[tokio::test]
 async fn a_step_is_open_when_its_checks_say_so() {
     type Change = fn(&mut Local, &mut Probes);
-    let cases: [(Step, State, &str, Change); 27] = [
+    let cases: [(Step, State, &str, Change); 28] = [
         (Step::TwoFactor, State::Open, "admin_two_factor", |it, _| {
             it.admin_two_factor = Ok(false);
         }),
@@ -151,10 +151,13 @@ async fn a_step_is_open_when_its_checks_say_so() {
             it.backups.as_mut().unwrap().local = None;
         }),
         (Step::Test, State::Unknown, "outbound_delivered", |it, _| {
-            it.delivered = Ok(None);
+            it.delivered = Ok(last(None, None));
         }),
-        (Step::Test, State::Unknown, "inbound_reachable", |it, _| {
-            it.inbound = Ok(None);
+        (Step::Test, State::Unknown, "inbound_received", |it, _| {
+            it.received = Ok(last(None, None));
+        }),
+        (Step::Backup, State::Open, "backup", |it, _| {
+            it.backups.as_mut().unwrap().nightly = false;
         }),
     ];
     for (step, expected, check, change) in cases {
@@ -217,6 +220,190 @@ async fn ports_that_wait_for_the_certificate_do_not_hold_up_the_services() {
     assert_eq!(state(&guide, Step::Certificate), State::Open);
 }
 
+/// What cannot be read, or was not read to its end, never makes a step done
+/// that would not be, and never one that depends on it.
+#[tokio::test]
+async fn a_step_is_not_done_when_there_is_no_telling() {
+    type Change = fn(&mut Local, String);
+    // Cut short somewhere in the middle, where that is something else.
+    const PART: Option<i64> = Some(tests::NOW - 7200);
+    let facts: [(&str, &[Step], Change); 28] = [
+        ("settings", &[], |it, why| it.settings = Err(why)),
+        ("database", &[], |it, why| it.database = Err(why)),
+        ("dismissed", &[], |it, why| it.dismissed = Err(why)),
+        (
+            "domains",
+            &[Step::Domain, Step::Dkim, Step::Dns],
+            |it, why| it.domains = Err(why),
+        ),
+        ("services", &[Step::Services], |it, why| {
+            it.services = Err(why)
+        }),
+        ("renewal", &[], |it, why| it.renewal = Err(why)),
+        ("accounts", &[Step::Domain], |it, why| {
+            it.accounts = Err(why)
+        }),
+        ("two-factor", &[Step::TwoFactor], |it, why| {
+            it.admin_two_factor = Err(why)
+        }),
+        ("smarthost", &[Step::Name, Step::Dns], |it, why| {
+            it.smarthost = Err(why)
+        }),
+        ("refusals", &[], |it, why| it.refusals = Err(why)),
+        ("reports", &[], |it, why| it.dmarc_reports = Err(why)),
+        ("complaints", &[], |it, why| {
+            it.unrecorded_feedback = Err(why)
+        }),
+        ("backups", &[Step::Backup], |it, why| it.backups = Err(why)),
+        ("disks", &[], |it, why| it.disks = vec![Err(why)]),
+        ("files", &[], |it, why| it.files = Err(why)),
+        ("queue", &[], |it, why| it.queue = Err(why)),
+        ("inbound", &[], |it, why| it.inbound = Err(why)),
+        ("received", &[Step::Test], |it, why| it.received = Err(why)),
+        ("delivered", &[Step::Test], |it, why| {
+            it.delivered = Err(why)
+        }),
+        ("part of received", &[Step::Test], |it, _| {
+            (it.received, it.history_from) = (Ok(last(None, PART)), PART);
+        }),
+        ("part of delivered", &[Step::Test], |it, _| {
+            it.delivered = Ok(last(None, PART));
+        }),
+        ("part of the connections", &[], |it, _| {
+            (it.inbound, it.history_from) = (Ok(None), PART);
+        }),
+        ("part of the queue", &[], |it, _| {
+            it.queue.as_mut().unwrap().partly = Some(local::Cut::Time);
+        }),
+        ("part of the files", &[], |it, _| {
+            it.files.as_mut().unwrap().partly = Some(local::Cut::Time);
+        }),
+        ("part of the sizes", &[], |it, _| {
+            it.accounts.as_mut().unwrap().not_measured = 5;
+        }),
+        ("part of the database", &[], |it, _| {
+            it.database.as_mut().unwrap().left = 5;
+        }),
+        ("guide", &[], |it, why| it.guide = Err(why)),
+        ("certificate", &[Step::Certificate], |it, why| {
+            it.certificate.file = CertificateFile::Unreadable(why);
+        }),
+    ];
+    let (server, mut fresh) = fresh();
+    fresh.guide = server.gather().guide;
+    let of = |local: &Local| {
+        let probes = Probes::without_names(local, probe::Ports::default());
+        guide::evaluate(local, &evaluate(local, Some(&probes)))
+    };
+    let first = of(&fresh);
+    let reasons = ["damaged", deadline::TOO_LONG, deadline::LOCKED];
+    for ((fact, steps, change), why) in facts
+        .into_iter()
+        .flat_map(|it| reasons.map(|why| (it, why)))
+    {
+        let guide = after(|local, _| change(local, why.to_string())).await;
+        for step in Step::ALL {
+            let done = state(&guide, step) == State::Done;
+            let named = steps.contains(&step);
+            assert_eq!(
+                done, !named,
+                "{fact}, {why}: {:?}",
+                guide.steps[step as usize]
+            );
+        }
+
+        let mut local = fresh.clone();
+        change(&mut local, why.to_string());
+        let guide = of(&local);
+        assert!(guide.offered && !guide.finished, "{fact}, {why}");
+        for (before, after) in first.steps.iter().zip(&guide.steps) {
+            assert!(
+                after.state != State::Done || before.state == State::Done,
+                "{fact}, {why}: {after:?}"
+            );
+        }
+    }
+}
+
+fn last(at: Option<i64>, from: Option<i64>) -> local::Last {
+    local::Last {
+        at,
+        from,
+        begins: None,
+    }
+}
+
+/// Where there is never time for all of the record, what was once seen of it
+/// counts, and so does what is old: the step is about whether it can work.
+#[tokio::test]
+async fn a_message_that_passed_long_ago_keeps_the_step() {
+    let guide = after(|local, _| {
+        let long_ago = Some(local.now - 40 * 86_400);
+        local.received = Ok(last(long_ago, Some(local.now - 60)));
+        local.delivered = Ok(last(long_ago, Some(local.now - 60)));
+    })
+    .await;
+    let step = &guide.steps[Step::Test as usize];
+    assert_eq!(step.state, State::Done);
+    for check in &step.checks {
+        assert_eq!(check.result, Outcome::NotChecked, "{check:?}");
+        assert!(check.detail.contains("40 days ago"), "{check:?}");
+    }
+}
+
+/// The number that is suggested needs a day of history; the step does not.
+#[tokio::test]
+async fn limits_can_be_set_without_any_history() {
+    for unread in [true, false] {
+        let with = |limit: usize| {
+            move |local: &mut Local, _: &mut Probes| {
+                if unread {
+                    local.inbound = Err(deadline::TOO_LONG.into());
+                } else {
+                    local.history_from = Some(local.now - 60);
+                }
+                let security = &mut local.config.security;
+                security.submission_max_messages_per_domain_per_hour = 0;
+                security.submission_max_messages_per_user_per_day = limit;
+            }
+        };
+        let guide = after(with(0)).await;
+        assert_eq!(state(&guide, Step::Filter), State::Open);
+        assert_eq!(state(&after(with(500)).await, Step::Filter), State::Done);
+    }
+}
+
+/// Not read, it must not look put away: the console would ask others.
+#[tokio::test]
+async fn a_guide_whose_notes_cannot_be_read_is_still_offered() {
+    let guide = after(|local, _| {
+        local.guide = Err("interrupted".into());
+        local.admin_two_factor = Ok(false);
+    })
+    .await;
+    assert!(guide.offered && !guide.put_away);
+}
+
+/// Without a domain nothing is asked again by itself, and with one the
+/// console may have been off. What worked is not undone by that alone.
+#[tokio::test]
+async fn an_old_test_keeps_the_step_and_says_how_old_it_is() {
+    let guide = after(|local, _| local.outbound.as_mut().unwrap().at -= 5 * 86_400).await;
+    let step = &guide.steps[Step::Name as usize];
+    assert_eq!(step.state, State::Done);
+    let port = step.checks.iter().find(|it| it.id == "outbound_port25");
+    let port = port.unwrap();
+    assert_eq!(port.result, Outcome::NotChecked);
+    assert!(port.detail.contains("last tested 5 days ago"), "{port:?}");
+
+    let guide = after(|local, _| {
+        let seen = local.outbound.as_mut().unwrap();
+        (seen.at, seen.port25) = (seen.at - 5 * 86_400, Finding::Bad("Closed.".into()));
+    })
+    .await;
+    assert_eq!(state(&guide, Step::Name), State::Unknown);
+}
+
 #[tokio::test]
 async fn trouble_that_belongs_to_no_step_is_named_beside_them() {
     assert!(after(|_, _| ()).await.besides.is_empty());
@@ -277,6 +464,9 @@ fn a_server_that_is_in_use_only_has_it_available() {
         "INSERT INTO mailboxes (address) VALUES ('alice@example.com')",
         "INSERT INTO aliases (address, targets) VALUES ('info@example.com', '[]')",
         "INSERT INTO catchalls (domain, target) VALUES ('example.com', 'a@example.net')",
+        // It passes mail on for others, and keeps none.
+        "INSERT INTO transport_routes (domain, kind, host, port, updated_at) VALUES
+         ('example.com', 'relay', 'mx.example.net', 25, 1)",
     ] {
         let server = Server::new();
         crate::db::init_db(server.db()).unwrap();
@@ -341,7 +531,7 @@ fn two_administrators_do_not_overwrite_each_other() {
             .is_none()
     );
     assert_eq!(
-        guide::undo(&db, Step::Filter).unwrap(),
+        guide::undo(&server.gather(), Step::Filter).unwrap(),
         Err(Refused::Outdated)
     );
 }
@@ -357,11 +547,13 @@ fn a_change_can_be_undone_once() {
     assert_eq!(change(&enforce()), Ok(()));
     let undo = at_first(&server).steps[Step::Filter as usize].undo.clone();
     assert_eq!(undo.unwrap().before["global.enforce_dmarc"], Value::Null);
-    let undone = guide::undo(&db, Step::Filter).unwrap().unwrap();
+    let undone = guide::undo(&server.gather(), Step::Filter)
+        .unwrap()
+        .unwrap();
     assert_eq!(undone.dismissed, ["x"]);
     assert_eq!(server.gather().config.global.enforce_dmarc, None);
     assert_eq!(
-        guide::undo(&db, Step::Filter).unwrap(),
+        guide::undo(&server.gather(), Step::Filter).unwrap(),
         Err(Refused::Outdated)
     );
 
@@ -373,6 +565,123 @@ fn a_change_can_be_undone_once() {
             .undo
             .is_none()
     );
+}
+
+/// What was free then may be taken now, by the console above all.
+#[test]
+fn addresses_that_are_taken_by_now_are_not_given_back() {
+    let server = Server::set_up();
+    let db = server.db();
+    let seen = server.gather();
+    let changes = plan(&seen, Preset::Webmail).changes;
+    let seen = at_first(&server).revision;
+    guide::change(&db, Step::Services, &changes, &[], seen)
+        .unwrap()
+        .unwrap();
+    let undo = |change: fn(&mut Local)| {
+        let mut local = server.gather();
+        local.others_listening = Vec::new();
+        change(&mut local);
+        guide::undo(&local, Step::Services).unwrap()
+    };
+    // Webmail is here without being set, and the console moved in meanwhile.
+    server.set(&[("global.listeners.admin", json!(["127.0.0.1:8081"]))]);
+    let Err(Refused::Unusable(why)) = undo(|_| ()) else {
+        panic!("the console would be gone");
+    };
+    assert!(why.contains("127.0.0.1:8081") && why.contains("this console"));
+    server.set(&[("global.listeners.admin", Value::Null)]);
+
+    for (other, name) in [("0.0.0.0:143", "imapd"), ("[::]:143", "imapd")] {
+        let mut local = server.gather();
+        local.others_listening = vec![other.parse().unwrap()];
+        let Err(Refused::Unusable(why)) = guide::undo(&local, Step::Services).unwrap() else {
+            panic!("{other}");
+        };
+        assert!(why.contains(other) && why.contains(name), "{why}");
+    }
+    server.set(&[("global.listeners.pop3", json!(["0.0.0.0:143"]))]);
+    assert!(matches!(undo(|_| ()), Err(Refused::Unusable(_))));
+    server.set(&[("global.listeners.pop3", Value::Null)]);
+
+    // Somebody was faster than the look at the server.
+    let old = server.gather();
+    server.set(&[("security.greylist_enabled", json!(true))]);
+    assert_eq!(
+        guide::undo(&old, Step::Services).unwrap(),
+        Err(Refused::Outdated)
+    );
+    // Nothing of all that was changed, and now it goes through.
+    assert!(undo(|_| ()).is_ok());
+}
+
+#[test]
+fn the_name_of_the_server_is_taken_as_people_type_it() {
+    for (typed, name) in [
+        ("mail.example.com", "mail.example.com"),
+        (" Mail.Example.com. ", "mail.example.com"),
+        ("mail.b\u{fc}cher.example", "mail.xn--bcher-kva.example"),
+    ] {
+        assert_eq!(guide::server_name(typed).unwrap(), name);
+    }
+    for (typed, why) in [
+        ("", "Enter a name"),
+        (".", "Enter a name"),
+        ("203.0.113.10", "is an address"),
+        ("203.0.113.10:25", "is an address"),
+        ("2001:db8::1", "is an address"),
+        ("[2001:db8::1]", "is an address"),
+        ("https://mail.example.com", "without https://"),
+        ("mail.example.com/x", "without https://"),
+        ("mail.example.com:443", "without a port"),
+        ("me@example.com", "mail address"),
+        ("ma il.example.com", "space"),
+        ("mail_1.example.com", "underscore"),
+        ("mail..example.com", "dot too many"),
+        ("mail.example.com..", "dot too many"),
+        ("mail", "full name"),
+        ("-mail.example.com", "hyphen"),
+        ("mail.example.com;x", "Only letters"),
+    ] {
+        let refused = guide::server_name(typed).unwrap_err();
+        assert!(refused.contains(why), "{typed}: {refused}");
+        assert!(refused.ends_with('.'));
+    }
+    let long = guide::server_name(&format!("{}.example.com", "x".repeat(64)));
+    assert!(long.unwrap_err().contains("too long"));
+}
+
+/// The console is restarted by the guide itself, which is no reason to ask
+/// DNS the same again.
+#[tokio::test]
+async fn what_dns_said_is_known_after_a_restart() {
+    let server = Server::set_up();
+    let mut local = server.gather();
+    assert!(Probes::load_names(&local).is_none());
+    let probes = probed(&local, &zone(&local)).await;
+    probes.save_names(&server.mail_root()).unwrap();
+    local.now = probes.at + 3 * 3600;
+    let kept = Probes::load_names(&local).unwrap();
+    assert!(kept.names_apply(&local) && kept.asked);
+    let of = |probes: &Probes| {
+        let probes = probes.that_apply(&local, probe::Ports::default());
+        evaluate(&local, Some(&probes))
+    };
+    assert_eq!(of(&kept), of(&probes));
+    assert_eq!(of(&kept).looked_up_at, Some(probes.at));
+
+    // About another name of the server it says nothing, and about a domain
+    // whose records are others by now nothing either.
+    server.set(&[("global.hostname", json!("mx.example.com"))]);
+    let renamed = server.gather();
+    let kept = Probes::load_names(&renamed).unwrap();
+    assert!(kept.domains.is_empty());
+    let kept = kept.that_apply(&renamed, probe::Ports::default());
+    assert!(!kept.asked);
+
+    let file = server.mail_root().join("run/names.json");
+    std::fs::write(&file, "{\"at\":1,").unwrap();
+    assert!(Probes::load_names(&local).is_none());
 }
 
 /// Nothing in here opens the server to others, lets passwords through in the

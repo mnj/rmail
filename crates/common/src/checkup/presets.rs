@@ -7,11 +7,15 @@
 //! service would not start with it.
 
 use std::collections::BTreeMap;
+use std::net::{Ipv6Addr, SocketAddr};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::config::Global;
+
 use super::local::Local;
+use super::probe::listeners;
 use super::server::{configured, everywhere, is_local_only, listener_setting};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -163,6 +167,62 @@ fn taken(local: &Local, kind: &str, port: u16) -> Option<String> {
         .then(|| {
             format!("Port {port} stays as it is: another service of rMail is set to use it. Change that under Settings first.")
         })
+}
+
+/// Why a listener that `after` has and `before` does not would not start, or
+/// take the address of the console: `others` are the sockets of other programs.
+/// Whichever of two services comes first gets an address, and if it is not the
+/// console, nobody can sign in to put it right.
+pub(super) fn conflict(before: &Global, after: &Global, others: &[SocketAddr]) -> Option<String> {
+    let (was, is) = (listeners(before), listeners(after));
+    let new = is.iter().filter(|new| {
+        !was.iter()
+            .any(|old| (old.kind, old.address) == (new.kind, new.address))
+    });
+    for new in new {
+        let address = new.address;
+        let other = is
+            .iter()
+            .find(|it| it.kind != new.kind && overlap(it.address, address));
+        if let Some(other) = other {
+            let console = [new.kind, other.kind].contains(&"admin");
+            return Some(if console {
+                format!(
+                    "{address} was used by {} then, and this console is on it now. It would no longer be reached.",
+                    if new.kind == "admin" {
+                        other.service
+                    } else {
+                        new.service
+                    }
+                )
+            } else {
+                format!(
+                    "{address} would be used by two services of rMail at once, {} and {}.",
+                    new.service, other.service
+                )
+            });
+        }
+        if let Some(other) = others.iter().find(|it| {
+            // On most machines one for all of IPv6 takes IPv4 as well.
+            overlap(**it, address)
+                || (it.port() == address.port() && it.ip() == Ipv6Addr::UNSPECIFIED)
+        }) {
+            return Some(format!(
+                "Port {} is used by another program now, on {other}, and {} would not get it. To see which it is: sudo ss -ltnp 'sport = :{}'",
+                address.port(),
+                new.service,
+                address.port()
+            ));
+        }
+    }
+    None
+}
+
+/// Whether two sockets cannot both take connections on these.
+fn overlap(a: SocketAddr, b: SocketAddr) -> bool {
+    a.port() == b.port()
+        && a.is_ipv4() == b.is_ipv4()
+        && (a.ip() == b.ip() || a.ip().is_unspecified() || b.ip().is_unspecified())
 }
 
 /// What each preset would do to the server as it is now.

@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -54,7 +54,25 @@ struct Outside {
 
 struct Snapshot {
     names: Arc<Probes>,
-    outside: Arc<Outside>,
+    /// `None` when others were left alone, see [`Ask::others`].
+    outside: Option<Arc<Outside>>,
+}
+
+/// Whom to ask for a snapshot.
+#[derive(Clone, Copy)]
+struct Ask {
+    /// Also when the last answers are not old.
+    again: bool,
+    /// Others as well, and not only DNS about our own names. Without it, what
+    /// they said is shown if it is known.
+    others: bool,
+}
+
+/// Whether others may be asked without being told to. Without a domain there
+/// is no mail to look after yet, and the setup guide promises to ask others
+/// only when it is told to; the same goes when there is no telling.
+fn may_ask_others(local: &Local) -> bool {
+    matches!(&local.domains, Ok(domains) if !domains.is_empty())
 }
 
 fn now() -> i64 {
@@ -100,6 +118,10 @@ impl Outside {
 }
 
 impl Snapshot {
+    fn outbound(&self) -> Option<&Deliverability> {
+        self.outside.as_ref()?.outbound.as_ref()
+    }
+
     /// Required checks that got no answer, as the prefix their entry in
     /// `failures` would have.
     fn unchecked(&self) -> Vec<String> {
@@ -113,7 +135,7 @@ impl Snapshot {
                     .filter(|check| check.need == Need::Required && check.status == Status::Unknown)
                     .map(move |check| format!("{domain}: {} {} ", check.name, check.kind))
             })
-            .chain(self.outside.outbound.iter().flat_map(|outbound| {
+            .chain(self.outbound().into_iter().flat_map(|outbound| {
                 let port25 = [&outbound.port25.v4, &outbound.port25.v6]
                     .into_iter()
                     .any(|reach| matches!(reach, Reach::Unknown { .. }))
@@ -167,7 +189,7 @@ impl Snapshot {
 
     /// What stops mail leaving or being accepted, as `server: what state`.
     fn outbound_failures(&self) -> Vec<String> {
-        let Some(outbound) = &self.outside.outbound else {
+        let Some(outbound) = self.outbound() else {
             return Vec::new();
         };
         let mut failures = Vec::new();
@@ -204,13 +226,16 @@ struct Report<'a> {
     addresses: Vec<String>,
     domains: Vec<DomainReport<'a>>,
     outbound: Option<&'a Deliverability>,
+    /// Whether that is empty because nobody was asked, and not because of a
+    /// smarthost.
+    outbound_not_asked: bool,
 }
 
 fn report<'a>(local: &'a Local, snapshot: &'a Snapshot) -> Report<'a> {
-    let (names, outside) = (&snapshot.names, &snapshot.outside);
+    let (names, outside) = (&snapshot.names, snapshot.outside.as_deref());
     let reports = local.dmarc_reports.iter().flatten().collect::<Vec<_>>();
     Report {
-        checked_at: names.at.min(outside.checked_at),
+        checked_at: outside.map_or(names.at, |outside| outside.checked_at.min(names.at)),
         hostname: &names.host.name,
         addresses: match &names.host.addresses {
             Lookup::Found(addresses) => addresses.iter().map(ToString::to_string).collect(),
@@ -226,27 +251,34 @@ fn report<'a>(local: &'a Local, snapshot: &'a Snapshot) -> Report<'a> {
                     .iter()
                     .copied()
                     .find(|summary| &summary.domain == domain),
-                provider: outside.providers.get(domain).copied().flatten(),
+                provider: outside.and_then(|outside| *outside.providers.get(domain)?),
             })
             .collect(),
-        outbound: outside.outbound.as_ref(),
+        outbound: snapshot.outbound(),
+        outbound_not_asked: outside.is_none() && !relayed(local),
     }
 }
 
-/// The checks for `local`, made again when `again` is set or the kept ones
+/// The checks for `local`, made again as `ask` says, or when the kept ones
 /// are old or about something else.
-async fn snapshot_for(state: &Shared, local: &Local, again: bool) -> Snapshot {
-    let names = checkup::names(state, local, again).await;
+async fn snapshot_for(state: &Shared, local: &Local, ask: Ask) -> Snapshot {
+    let names = checkup::names(state, local, ask.again).await;
     let mut cache = state.dns_checks.0.lock().await;
-    let fresh = if again { AGAIN_AFTER } else { CHECK_INTERVAL };
+    let fresh = if ask.again {
+        AGAIN_AFTER
+    } else {
+        CHECK_INTERVAL
+    };
     if let Some((at, outside)) = cache.as_ref()
         && at.elapsed() < fresh
         && outside.applies(local, &names)
     {
-        return Snapshot {
-            names,
-            outside: outside.clone(),
-        };
+        let outside = Some(outside.clone());
+        return Snapshot { names, outside };
+    }
+    if !ask.others {
+        let outside = None;
+        return Snapshot { names, outside };
     }
     let outside = Arc::new(ask_others(&SystemDns, local, &names).await);
     *cache = Some((Instant::now(), outside.clone()));
@@ -258,29 +290,44 @@ async fn snapshot_for(state: &Shared, local: &Local, again: bool) -> Snapshot {
             web_log!("warn", "deliverability_not_noted", { "error": format!("{err:#}") });
         }
     }
-    Snapshot { names, outside }
+    Snapshot {
+        names,
+        outside: Some(outside),
+    }
 }
 
 /// Ask the others now, as the administrator wants to know.
 pub(super) async fn ask(state: &Shared, local: &Local) {
-    snapshot_for(state, local, true).await;
+    let ask = Ask {
+        again: true,
+        others: true,
+    };
+    snapshot_for(state, local, ask).await;
 }
 
-async fn respond(state: Shared, again: bool) -> Response {
+async fn respond(state: Shared, again: bool, told: bool) -> Response {
     let local = match checkup::local(&state).await {
         Ok(local) => local,
         Err(err) => return err.into_response(),
     };
-    let snapshot = snapshot_for(&state, &local, again).await;
+    let others = told || may_ask_others(&local);
+    let snapshot = snapshot_for(&state, &local, Ask { again, others }).await;
     Json(report(&local, &snapshot)).into_response()
 }
 
 async fn cached(State(state): State<Shared>) -> Response {
-    respond(state, false).await
+    respond(state, false, false).await
 }
 
-async fn recheck(State(state): State<Shared>) -> Response {
-    respond(state, true).await
+#[derive(serde::Deserialize)]
+struct Recheck {
+    /// Set by a button that says whom it asks.
+    #[serde(default)]
+    others: bool,
+}
+
+async fn recheck(State(state): State<Shared>, Query(input): Query<Recheck>) -> Response {
+    respond(state, true, input.others).await
 }
 
 /// What is known to be broken after a pass: what it found, plus what was
@@ -420,7 +467,7 @@ fn explain_test(
 /// The address a receiver would see mail from this server arrive from:
 /// IPv4 for preference, since that is how most mail travels.
 fn sending_address(snapshot: &Snapshot) -> Option<std::net::IpAddr> {
-    let outbound = snapshot.outside.outbound.as_ref()?;
+    let outbound = snapshot.outbound()?;
     let addresses = outbound.addresses.iter().map(|entry| entry.address);
     addresses
         .clone()
@@ -458,7 +505,11 @@ async fn test_message(State(state): State<Shared>, body: axum::body::Bytes) -> R
         Ok(db) => db,
         Err(err) => return err.into_response(),
     };
-    let snapshot = snapshot_for(&state, &local, false).await;
+    let ask = Ask {
+        again: false,
+        others: may_ask_others(&local),
+    };
+    let snapshot = snapshot_for(&state, &local, ask).await;
     let address = sending_address(&snapshot);
     let outcome = rmail_common::mail_auth::self_test(
         std::path::Path::new(&db),
@@ -487,11 +538,13 @@ pub(crate) fn spawn_check_task(state: Shared) {
         let mut reported = Vec::new();
         loop {
             match checkup::local(&state).await {
-                // Without a domain there is nothing to look after yet, and the
-                // setup guide promises to ask others only when told to.
-                Ok(local) if matches!(&local.domains, Ok(domains) if domains.is_empty()) => {}
+                Ok(local) if !may_ask_others(&local) => {}
                 Ok(local) => {
-                    let snapshot = snapshot_for(&state, &local, true).await;
+                    let ask = Ask {
+                        again: true,
+                        others: true,
+                    };
+                    let snapshot = snapshot_for(&state, &local, ask).await;
                     let failures =
                         known_failures(&reported, snapshot.failures(), &snapshot.unchecked());
                     if failures != reported {
@@ -554,7 +607,7 @@ mod tests {
         let outside = ask_others(zone, local, &names).await;
         Snapshot {
             names: Arc::new(names),
-            outside: Arc::new(outside),
+            outside: Some(Arc::new(outside)),
         }
     }
 
@@ -587,15 +640,43 @@ mod tests {
         // one thing left unchecked.
         assert!(snapshot.failures().is_empty());
         assert_eq!(snapshot.unchecked(), ["server: port 25 "]);
-        assert!(snapshot.outside.applies(&local, &snapshot.names));
+        assert!(
+            snapshot
+                .outside
+                .as_ref()
+                .unwrap()
+                .applies(&local, &snapshot.names)
+        );
 
         // With a smarthost nothing is probed, and the server's own address
         // is nobody's concern.
         local.smarthost = Ok(Some("relay.example.net".into()));
-        assert!(!snapshot.outside.applies(&local, &snapshot.names));
+        assert!(
+            !snapshot
+                .outside
+                .as_ref()
+                .unwrap()
+                .applies(&local, &snapshot.names)
+        );
         let snapshot = self::snapshot(&zone(&local), &local).await;
-        assert!(snapshot.outside.outbound.is_none());
-        assert!(snapshot.outside.applies(&local, &snapshot.names));
+        assert!(snapshot.outbound().is_none());
+        assert!(
+            snapshot
+                .outside
+                .as_ref()
+                .unwrap()
+                .applies(&local, &snapshot.names)
+        );
+    }
+
+    #[test]
+    fn others_are_left_alone_until_there_is_a_domain() {
+        let mut local = local();
+        assert!(may_ask_others(&local));
+        local.domains = Ok(Vec::new());
+        assert!(!may_ask_others(&local));
+        local.domains = Err("locked".into());
+        assert!(!may_ask_others(&local));
     }
 
     #[tokio::test]
@@ -669,15 +750,14 @@ mod tests {
         let snapshot = snapshot(&zone(&local), &local).await;
         let with = |outcome: Deliverability| Snapshot {
             names: snapshot.names.clone(),
-            outside: Arc::new(Outside {
+            outside: Some(Arc::new(Outside {
                 checked_at: 7,
                 hostname: HOST.to_string(),
                 outbound: Some(outcome),
                 providers: BTreeMap::new(),
-            }),
+            })),
         };
-        let note =
-            |snapshot: &Snapshot| Observed::new(7, snapshot.outside.outbound.as_ref().unwrap());
+        let note = |snapshot: &Snapshot| Observed::new(7, snapshot.outbound().unwrap());
         let worst = with(outbound(blocked(), Reach::Unavailable, true));
         assert_eq!(
             worst.failures(),

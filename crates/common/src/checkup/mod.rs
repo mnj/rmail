@@ -22,6 +22,7 @@ mod deadline;
 mod dismissed;
 mod domains;
 pub mod guide;
+mod kept;
 mod local;
 pub mod outbound;
 pub mod presets;
@@ -155,6 +156,9 @@ const NO_KEY: &str = "no_key";
 /// Nothing is wrong here as far as it can be seen: the answer is found out
 /// elsewhere, or comes by itself with another step.
 const ELSEWHERE: &str = "elsewhere";
+/// It was in order when somebody last looked, which is too long ago to say
+/// that it is.
+const EARLIER: &str = "earlier";
 
 /// Text that quotes DNS, certificates or file names can be of any length.
 const MAX_DETAIL_CHARS: usize = 900;

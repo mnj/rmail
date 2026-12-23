@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::local::{Local, unix_now};
-use super::{Check, ELSEWHERE, NO_KEY, Outcome, Report};
+use super::{Check, EARLIER, ELSEWHERE, NO_KEY, Outcome, Report};
 
 /// Made by the console when it starts, or when it is first written to.
 /// Databases of earlier versions have none, see [`start`].
@@ -229,8 +229,8 @@ impl Step {
                 title: "Send and receive a message",
                 why: "Only a real message shows that everything works together: one to an address at another provider, and an answer to it.",
                 without: "You learn of a firewall in the way only when mail is missing.",
-                gates: &[("outbound_delivered", Works), ("inbound_reachable", Works)],
-                better: &["queue"],
+                gates: &[("outbound_delivered", Works), ("inbound_received", Works)],
+                better: &["inbound_reachable", "queue"],
                 settings: &[],
             },
         }
@@ -295,9 +295,7 @@ pub struct Guide {
 /// What is stored about the guide.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Noted {
-    /// `None` when the console of a version with the guide has not started
-    /// on this database yet.
-    put_away: Option<bool>,
+    put_away: bool,
     skipped: BTreeSet<Step>,
     undo: BTreeMap<Step, Undo>,
     revision: u64,
@@ -327,7 +325,10 @@ fn judge(need: Need, check: &Check) -> State {
         Outcome::Ok => State::Done,
         Outcome::Advice if check.dismissed || need != Need::Settled => State::Done,
         Outcome::Problem | Outcome::Warning | Outcome::Advice => State::Open,
-        Outcome::NotChecked if need == Need::NoTrouble || check.extent.what == ELSEWHERE => {
+        // Time alone does not undo a step; the check says how long ago it was.
+        Outcome::NotChecked
+            if need == Need::NoTrouble || [ELSEWHERE, EARLIER].contains(&&*check.extent.what) =>
+        {
             State::Done
         }
         Outcome::NotChecked => State::Unknown,
@@ -339,21 +340,10 @@ fn is_named(report: &Report) -> bool {
     report.hostname.contains('.') && report.hostname.parse::<std::net::IpAddr>().is_err()
 }
 
-/// Whether there is anything on the server that somebody set up.
-fn in_use(local: &Local) -> bool {
-    // Not knowing, it is not a new one.
-    local
-        .domains
-        .as_ref()
-        .map_or(true, |domains| !domains.is_empty())
-        || local
-            .accounts
-            .as_ref()
-            .map_or(true, |accounts| !accounts.addresses.is_empty())
-}
-
 /// Where the server in `report` is on the way.
 pub fn evaluate(local: &Local, report: &Report) -> Guide {
+    // Not knowing, it was not put away: offering it once too often does no
+    // harm, and the console asks others only when it is not offered.
     let noted = local.guide.clone().unwrap_or_default();
     let of = |id: &str| {
         // By domain, and not by which is worst, so that nothing moves about.
@@ -366,10 +356,7 @@ pub fn evaluate(local: &Local, report: &Report) -> Guide {
         found.sort_by(|a, b| a.id.cmp(&b.id));
         found
     };
-    let has_domains = local
-        .domains
-        .as_ref()
-        .map_or(true, |domains| !domains.is_empty());
+    let no_domains = matches!(&local.domains, Ok(domains) if domains.is_empty());
     let steps = Step::ALL
         .into_iter()
         .map(|step| {
@@ -385,10 +372,13 @@ pub fn evaluate(local: &Local, report: &Report) -> Guide {
                 .collect::<Vec<_>>();
             let waiting_for = match step {
                 Step::Certificate if !is_named(report) => Some(Step::Name),
-                Step::Dkim | Step::Dns | Step::Test if !has_domains => Some(Step::Domain),
+                Step::Dkim | Step::Dns | Step::Test if no_domains => Some(Step::Domain),
                 _ => None,
             };
-            let state = if waiting_for.is_none() && states.iter().all(|it| *it == State::Done) {
+            // Without any check there is no telling, as when the domains
+            // could not be read.
+            let done = !states.is_empty() && states.iter().all(|it| *it == State::Done);
+            let state = if waiting_for.is_none() && done {
                 State::Done
             } else if noted.skipped.contains(&step) {
                 State::Skipped
@@ -419,7 +409,7 @@ pub fn evaluate(local: &Local, report: &Report) -> Guide {
         .collect::<Vec<_>>();
     let settled = |step: &StepState| matches!(step.state, State::Done | State::Skipped);
     let finished = steps.iter().all(settled);
-    let put_away = noted.put_away.unwrap_or_else(|| in_use(local));
+    let put_away = noted.put_away;
     let besides = report
         .checks
         .iter()
@@ -466,9 +456,10 @@ pub(super) fn noted(conn: &Connection) -> Result<Noted> {
         ..Noted::default()
     };
     if !has_table(conn)? {
+        // As it will be once the console has started, see [`start`].
+        noted.put_away = in_use(conn)?;
         return Ok(noted);
     }
-    noted.put_away = Some(false);
     let settings = crate::settings::load_all(conn)?;
     let mut statement = conn.prepare("SELECT key, value FROM setup_guide")?;
     let rows = statement.query_map([], |row| {
@@ -477,7 +468,7 @@ pub(super) fn noted(conn: &Connection) -> Result<Noted> {
     for row in rows {
         let (key, value) = row?;
         match key.split_once(':') {
-            None if key == PUT_AWAY => noted.put_away = Some(true),
+            None if key == PUT_AWAY => noted.put_away = true,
             Some(("skip", step)) => noted.skipped.extend(Step::of(step)),
             Some(("undo", step)) => {
                 // Once somebody has changed them again, there is no going
@@ -539,16 +530,23 @@ fn make_table(conn: &mut Connection) -> Result<()> {
         return Ok(());
     }
     tx.execute_batch(SCHEMA)?;
-    if has_mail(&tx)? {
+    if in_use(&tx)? {
         put(&tx, PUT_AWAY, "in use before there was a guide")?;
     }
     tx.commit()?;
     Ok(())
 }
 
-/// Whether the database has an address or a domain.
-fn has_mail(conn: &Connection) -> Result<bool> {
-    for table in ["mailboxes", "aliases", "catchalls", "dkim_keys"] {
+/// Whether there is anything in the database that somebody set up. A server
+/// that only passes mail on has routes and nothing else.
+fn in_use(conn: &Connection) -> Result<bool> {
+    for table in [
+        "mailboxes",
+        "aliases",
+        "catchalls",
+        "dkim_keys",
+        "transport_routes",
+    ] {
         let there: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
             [table],
@@ -598,6 +596,8 @@ pub enum Refused {
     Outdated,
     /// The settings do not allow it, for this reason.
     Invalid(String),
+    /// It would not work as the server is now, for this reason.
+    Unusable(String),
 }
 
 /// Change settings from `step`, if they still are at the `revision` that the
@@ -633,10 +633,16 @@ pub fn change(
 }
 
 /// Set the settings that `step` changed last to what they were before, unless
-/// somebody has changed them since.
-pub fn undo(db: &Path, step: Step) -> Result<std::result::Result<Undo, Refused>> {
-    let mut conn = open(db)?;
+/// somebody has changed any since the server was looked at in `local`, or the
+/// addresses from then are taken by now.
+pub fn undo(local: &Local, step: Step) -> Result<std::result::Result<Undo, Refused>> {
+    let global = &local.config.global;
+    let mut conn = open(Path::new(&global.db_path))?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let seen = local.guide.as_ref().map(|noted| noted.revision);
+    if seen != Ok(crate::settings::revision(&tx)?) {
+        return Ok(Err(Refused::Outdated));
+    }
     let stored: Option<String> = tx
         .query_row(
             "SELECT value FROM setup_guide WHERE key = ?1",
@@ -654,6 +660,10 @@ pub fn undo(db: &Path, step: Step) -> Result<std::result::Result<Undo, Refused>>
     };
     if let Err(error) = crate::settings::update_in(&tx, &undo.before) {
         return Ok(Err(Refused::Invalid(format!("{error:#}"))));
+    }
+    let after = local.config_with(&crate::settings::load_all(&tx)?)?;
+    if let Some(why) = super::presets::conflict(global, &after.global, &local.others_listening) {
+        return Ok(Err(Refused::Unusable(why)));
     }
     tx.execute("DELETE FROM setup_guide WHERE key = ?1", [undo_key(step)])?;
     tx.commit()?;
@@ -685,6 +695,64 @@ pub fn allowed(step: Step, changes: &BTreeMap<String, Value>) -> Result<()> {
         Some(key) => bail!("{key} cannot be changed from this step"),
         None => Ok(()),
     }
+}
+
+/// The name of the server that `text` stands for, or what is wrong with it, in
+/// words for somebody who has never named one.
+pub fn server_name(text: &str) -> std::result::Result<String, String> {
+    const EXAMPLE: &str = "such as mail.example.com";
+    let text = text.trim();
+    let name = text.strip_suffix('.').unwrap_or(text);
+    let address = name.trim_start_matches('[').trim_end_matches(']');
+    if name.is_empty() {
+        return Err(format!("Enter a name, {EXAMPLE}."));
+    }
+    if address.parse::<std::net::IpAddr>().is_ok()
+        || address.parse::<std::net::SocketAddr>().is_ok()
+    {
+        return Err(format!(
+            "This is an address. Others need a name that leads to it, {EXAMPLE}."
+        ));
+    }
+    if name.contains(['/', '\\', '?', '#']) {
+        return Err(format!(
+            "Enter only the name, {EXAMPLE}, without https:// or anything after it."
+        ));
+    }
+    if name.contains('@') {
+        return Err(format!(
+            "This is a mail address. Enter a name for the server, {EXAMPLE}."
+        ));
+    }
+    if name.contains(':') {
+        return Err("Enter only the name, without a port.".to_string());
+    }
+    if name.contains(char::is_whitespace) {
+        return Err("There is a space in the name.".to_string());
+    }
+    if name.contains('_') {
+        return Err(
+            "There is an underscore in the name. Only letters, digits and hyphens are allowed."
+                .to_string(),
+        );
+    }
+    if name.split('.').any(str::is_empty) {
+        return Err("There is a dot too many in the name.".to_string());
+    }
+    if !name.contains('.') {
+        return Err(format!(
+            "Enter the full name with your domain at its end, {EXAMPLE}."
+        ));
+    }
+    if name.len() > 253 || name.split('.').any(|part| part.len() > 63) {
+        return Err(
+            "The name is too long: 63 characters between two dots and 253 in all are allowed."
+                .to_string(),
+        );
+    }
+    crate::domain::canonicalize_domain(name).map_err(|_| {
+        "This cannot be the name of a server. Only letters, digits and hyphens are allowed, and no part begins or ends with a hyphen.".to_string()
+    })
 }
 
 /// The message of [`Step::Test`]. The addresses are those of accounts here and
