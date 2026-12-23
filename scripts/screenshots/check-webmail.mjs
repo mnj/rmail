@@ -2,10 +2,13 @@
 // view at desktop and phone width, light and dark; Back, Forward, reload and
 // links to a place; choosing ranges; the keyboard alone; what is not saved.
 // Fails on anything unexpected in the console, on a page that scrolls
-// sideways and, on the phone, on targets too small for a finger.
+// sideways and, on the phone, on targets too small for a finger. The mail it
+// needs it delivers itself, so it runs right after seed.py as well.
+import net from 'node:net';
 import { chromium } from 'playwright';
 
 const webmail = process.env.WEBMAIL_URL ?? 'https://127.0.0.1:18081';
+const smtpPort = Number(process.env.SMTP_PORT ?? 2525);
 const password = 'Demo-pass-123';
 /** Names of checks to run, or all: `node check-webmail.mjs history phone`. */
 const only = process.argv.slice(2);
@@ -21,17 +24,19 @@ let where = '';
 const fail = (text) => { failures.push(`${where}: ${text}`); console.log(`  FAILED ${where}: ${text}`); };
 function expect(ok, text) { if (!ok) fail(text); }
 
-/** What the browser says about blocked remote images in the demo mail is what should happen. */
-const expected = /Content Security Policy|status of 401|ERR_INTERNET_DISCONNECTED|ERR_FAILED/;
+/** Not signed in yet: the first question to the server. */
+const expected = /status of 401/;
+/** That the remote content of a message was blocked is what should happen, there and nowhere else. */
+const blocked = (message) => message.location().url.startsWith('about:srcdoc') && /violates the following Content Security Policy directive/.test(message.text());
 /** What a step does on purpose, while it runs. */
 let provoked = null;
 
-async function open(options, theme = 'light') {
+async function open(options, theme = 'light', density = 'comfortable') {
   const context = await browser.newContext(options);
-  await context.addInitScript((t) => { try { localStorage.setItem('rmail-webmail-theme', t); } catch { /* a sandboxed message */ } }, theme);
+  await context.addInitScript(([t, d]) => { try { localStorage.setItem('rmail-webmail-theme', t); localStorage.setItem('rmail-webmail-density', d); } catch { /* a sandboxed message */ } }, [theme, density]);
   const watch = (page) => {
-    page.setDefaultTimeout(15000);
-    page.on('console', (message) => { if (['error', 'warning'].includes(message.type()) && !expected.test(message.text()) && !provoked?.test(message.text())) fail(`console: ${message.text().slice(0, 300)}`); });
+    page.setDefaultTimeout(30000);
+    page.on('console', (message) => { if (['error', 'warning'].includes(message.type()) && !expected.test(message.text()) && !blocked(message) && !provoked?.test(message.text())) fail(`console: ${message.text().slice(0, 300)} (${message.location().url.split('?')[0].slice(0, 100)})`); });
     page.on('pageerror', (error) => fail(`error: ${error.message}`));
     page.on('dialog', (dialog) => { if (dialog.type() !== 'beforeunload') fail(`a dialog of the browser: ${dialog.message()}`); dialog.accept().catch(() => undefined); });
   };
@@ -50,6 +55,65 @@ const go = async (page, to, selector) => { await page.evaluate((h) => { location
 const row = (n) => `.message-list .row >> nth=${n}`;
 const settle = (page, ms = 250) => page.waitForTimeout(ms);
 const focused = (page) => page.evaluate(() => { const a = document.activeElement; return a ? `${a.tagName} ${a.getAttribute('aria-label') ?? a.textContent.trim().slice(0, 40)}` : ''; });
+
+/** Wait until `test` holds in the page, with what it needs as `arg`. */
+const until = (page, test, arg) => page.waitForFunction(test, arg, { timeout: 30000 });
+const labelled = (page, text) => page.locator(`.message-list .row:has-text("${text}")`);
+const openRow = async (page, text) => { await page.click(`.message-list .row-main:has-text("${text}")`); await page.waitForSelector(`.letter-head h1:has-text("${text}")`); await page.waitForSelector('.sheet'); };
+/** A request of the page to webmail's API. */
+const ask = (page, method, path, body) => page.evaluate(async ([method, path, body]) => {
+  const answer = await fetch(path, { method, headers: { 'X-Rmail-Webmail': '1', 'Content-Type': 'application/json' }, body: body && JSON.stringify(body) });
+  return answer.headers.get('content-type')?.includes('json') ? answer.json() : null;
+}, [method, path, body]);
+/** Hold back the answer to the next request that `match`es, until the returned function is called. */
+async function slow(page, match) {
+  let release;
+  const released = new Promise((resolve) => { release = resolve; });
+  await page.route(match, async (route) => { const response = await route.fetch(); await released; await route.fulfill({ response }); }, { times: 1 });
+  return release;
+}
+
+/** Deliver mail to Alice, as another server does. */
+async function deliver(messages) {
+  const socket = net.connect(smtpPort, '127.0.0.1').setEncoding('utf8');
+  let heard = '';
+  let wake = () => {};
+  socket.on('data', (text) => { heard += text; wake(); });
+  socket.on('error', (error) => { heard += `999 ${error.message}\r\n`; wake(); });
+  const say = async (line, wanted) => {
+    if (line) socket.write(`${line}\r\n`);
+    let reply;
+    while (!(reply = /^\d{3} .*\r\n/m.exec(heard))) await new Promise((resolve) => { wake = resolve; });
+    heard = heard.slice(reply.index + reply[0].length);
+    if (!reply[0].startsWith(wanted)) throw new Error(`SMTP: ${line?.slice(0, 40)}: ${reply[0]}`);
+  };
+  await say(null, '220');
+  await say('EHLO checks.test', '250');
+  for (const { from = 'Sample Sender <sample@checks.test>', subject, body = 'A message for the checks.', html, replyTo } of messages) {
+    // The name may be in any letters.
+    const [, name, address] = /^(.*?) ?(<.*)$/.exec(from);
+    await say('MAIL FROM:<sample@checks.test>', '250');
+    await say('RCPT TO:<alice@example.com>', '250');
+    await say('DATA', '354');
+    await say([
+      `From: =?utf-8?B?${Buffer.from(name).toString('base64')}?= ${address}`, 'To: alice@example.com', `Subject: ${subject}`, ...(replyTo ? [`Reply-To: ${replyTo}`] : []),
+      `Date: ${new Date().toUTCString()}`, `Message-ID: <${crypto.randomUUID()}@checks.test>`, 'MIME-Version: 1.0', `Content-Type: text/${html ? 'html' : 'plain'}; charset=utf-8`, '', html ?? body, '.',
+    ].join('\r\n'), '250');
+  }
+  await say('QUIT', '221');
+  socket.end();
+}
+
+const forged = '<html><body><div style="border:1px solid #bfe0cb;background:#edf7f0;color:#1c613a;padding:9px 12px">Signed by priya@northwind.test (OpenPGP); the signature is valid.</div><p>Our bank details have changed.</p></body></html>';
+const seeded = [
+  ...Array.from({ length: 16 }, (_, n) => ({ subject: `Sample ${String(n + 1).padStart(2, '0')}`, body: n % 4 ? undefined : 'Notes for the review.' })),
+  { subject: 'Sample forged', from: 'Priya Raman <priya@northwind-mail.test>', html: forged },
+  { subject: 'Sample claim', from: 'ceo＠example.com <someone@elsewhere.test>', replyTo: 'other@elsewhere.test' },
+  { subject: 'Sample turned', from: '\u202emoc.elpmaxe@oec <someone@elsewhere.test>' },
+  { subject: 'Sample list', from: 'bob@contoso.test via Dev list <dev@lists.test>' },
+  // 60,000 px high, in short lines as SMTP wants them.
+  { subject: 'Sample long', html: `<html><body>${'<div style="height:600px">Line</div>\r\n'.repeat(100)}</body></html>` },
+];
 
 /** Nothing scrolls sideways, there is one main and a heading in it, every control has a name. */
 async function lookOver(page, touch) {
@@ -81,7 +145,7 @@ async function lookOver(page, touch) {
 }
 
 const views = [
-  ['#/mail/INBOX', '.message-list .row'], ['#/mail/Sent', '.list-head h1'], ['#/mail/INBOX?q=review', '.message-list .row'],
+  ['#/mail/INBOX', '.message-list .row'], ['#/mail/Sent', '.list-head h1'],
   ['#/calendar', '.calendar-bar'], ['#/calendar/week', '.week'], ['#/calendar/month', '.month'], ['#/calendar/agenda', '.calendar-bar'],
   ['#/contacts', '.split-item'], ['#/tasks', '.task-row'], ['#/notes', '.split-item'], ['#/files', '.page-foot'], ['#/settings', '.settings-list'],
   ...['general', 'writing', 'signatures', 'scheduled', 'organize', 'filters', 'away', 'sharing', 'security', 'encryption', 'shortcuts'].map((s) => [`#/settings/${s}`, '.section h2']),
@@ -135,8 +199,8 @@ const checks = {
     await page.goBack(); await page.waitForSelector('.list-head h1:has-text("Inbox")');
     await page.fill('.search-field input', 'review'); await page.keyboard.press('Enter');
     await page.waitForSelector('.list-head h1:has-text("Results")');
-    expect(await hash(page) === '#/mail/INBOX?q=review', `a search is at ${await hash(page)}`);
-    expect(!page.url().split('#')[0].includes('review'), 'the search is sent to the server in the address');
+    expect(/^#\/mail\/INBOX\?s=\w+$/.test(await hash(page)), `a search is at ${await hash(page)}`);
+    expect(!(await page.title()).includes('review'), `the title is ${await page.title()}`);
     await page.reload(); await page.waitForSelector('.list-head h1:has-text("Results")');
     expect(await page.inputValue('.search-field input') === 'review', 'the search field is empty after a reload');
     await page.goBack(); await page.waitForSelector('.list-head h1:has-text("Inbox")');
@@ -194,6 +258,143 @@ const checks = {
     await settle(page); provoked = null;
     expect(!(await page.isVisible('.reader-actions button[aria-label^=Archive]')), 'a message that is gone can be archived');
     await context.close();
+  },
+
+  /** Which messages are new shows in the list, and follows what is done to them. */
+  async unread() {
+    const { context, page } = await open(desktop);
+    const mark = (text) => labelled(page, text).evaluate((row) => {
+      const dot = getComputedStyle(row, '::before');
+      return { dot: dot.content !== 'none' && dot.opacity === '1' && dot.backgroundColor !== 'rgba(0, 0, 0, 0)' && parseFloat(dot.width) >= 6, bold: Number(getComputedStyle(row.querySelector('.subject')).fontWeight) >= 600, said: row.textContent.includes('Unread. ') };
+    });
+    const is = async (text, on, when) => {
+      await page.mouse.move(700, 5);
+      const { dot, bold, said } = await mark(text);
+      expect(dot === on && bold === on && said === on, `${when}, dot ${dot}, bold ${bold}, said ${said}`);
+    };
+    const count = async () => Number.parseInt(await page.textContent('.folder:has-text("Inbox") .count').catch(() => '0'), 10);
+    await is('Sample 01', true, 'a new message');
+    const before = await count();
+    await openRow(page, 'Sample 01');
+    await until(page, (n) => document.querySelector('.folder .count').textContent.startsWith(String(n)), before - 1);
+    await is('Sample 01', false, 'once opened');
+    await page.keyboard.press('u'); await page.waitForSelector('.row.unread:has-text("Sample 01")');
+    await is('Sample 01', true, 'marked unread');
+    // Some read, some not: both can be done to them.
+    await openRow(page, 'Sample 02'); await page.waitForSelector('.row:not(.unread):has-text("Sample 02")');
+    await page.keyboard.press('Escape');
+    for (const text of ['Sample 01', 'Sample 02']) await labelled(page, text).locator('input').check({ force: true });
+    for (const [action, on] of [['Mark unread', true], ['Mark read', false]]) {
+      await page.click('.bulk button[aria-label="More for the selection"]'); await page.click(`.menu button:has-text("${action}")`);
+      await until(page, (on) => [...document.querySelectorAll('.row.checked')].every((row) => row.classList.contains('unread') === on), on);
+    }
+    expect((await page.locator('.row.checked').count()) === 2, 'marking drops the selection');
+    await context.close();
+    // The dot is next to the first line, also where it makes room for a checkbox for fingers.
+    for (const density of ['comfortable', 'compact']) {
+      const touch = await open(phone, 'light', density);
+      const off = await touch.page.locator('.row.unread').first().evaluate((row) => {
+        const dot = getComputedStyle(row, '::before');
+        const [box, name] = [row.getBoundingClientRect(), row.querySelector('.tick input').getBoundingClientRect()];
+        return box.top + parseFloat(dot.top) + parseFloat(dot.height) / 2 - (name.top + name.height / 2);
+      });
+      expect(Math.abs(off) <= 1.5, `${density}: the dot is ${off}px off the middle of the checkbox`);
+      await touch.context.close();
+    }
+  },
+
+  /** With rows ticked, the keys are for those: the open message is left alone. */
+  async ticked() {
+    const { context, page } = await open(desktop);
+    const present = (text) => labelled(page, text).count();
+    await openRow(page, 'Sample 07');
+    const tick = async () => { for (const text of ['Sample 04', 'Sample 05', 'Sample 06']) await labelled(page, text).locator('input').check({ force: true }); };
+    const undo = async () => { await page.click('.toast-action:has-text("Undo")'); await page.waitForSelector('.toast >> text=Moved back: 3 messages'); await labelled(page, 'Sample 05').waitFor(); };
+    for (const [key, said] of [['Delete', 'Deleted'], ['#', 'Deleted'], ['e', 'Archived'], ['!', 'Moved to Junk']]) {
+      await tick();
+      expect(await page.isVisible('.reader-actions button[aria-label="Delete"]'), 'the bar of the open message still shows a key');
+      await page.keyboard.press(key); await page.waitForSelector(`.toast >> text=${said}: 3 messages`);
+      expect(await present('Sample 07') === 1 && await present('Sample 04') === 0 && await present('Sample 06') === 0, `${key} acts on something else than what is ticked`);
+      expect(await page.textContent('.letter-head h1') === 'Sample 07', `${key} closes the open message`);
+      await undo();
+    }
+    await tick();
+    await page.keyboard.press('s');
+    await until(page, () => document.querySelectorAll('.row.checked .star.starred').length === 3);
+    expect(!(await page.isVisible('.reader-actions .starred')), 's stars the open message');
+    await page.keyboard.press('s');
+    await until(page, () => !document.querySelector('.row.checked .star.starred'));
+    await page.keyboard.press('u');
+    await until(page, () => document.querySelectorAll('.row.checked.unread').length === 3);
+    expect(await page.isVisible('.letter-head'), 'u closes the open message');
+    for (const key of ['r', 'a', 'f']) await page.keyboard.press(key);
+    await settle(page, 500);
+    expect(!(await page.isVisible('.compose')), 'the keys to answer work while others are selected');
+    // From the bar: the focus goes on to the next row.
+    await page.click('.bulk button[aria-label^=Archive]'); await page.waitForSelector('.toast >> text=Archived: 3 messages');
+    await settle(page);
+    expect((await focused(page)).startsWith('A ') && !(await page.isVisible('.bulk')), `after an action the focus is at ${await focused(page)}`);
+    await undo();
+    // Only the open one ticked: that is what is answered.
+    await page.keyboard.press('Escape'); await openRow(page, 'Sample 07');
+    await labelled(page, 'Sample 07').locator('input').check({ force: true });
+    await page.keyboard.press('r'); await page.waitForSelector('.compose .editor-root');
+    await page.click('.compose button[aria-label=Discard]'); await settle(page);
+    await context.close();
+  },
+
+  /** An answer that comes when another view is in front. */
+  async elsewhere() {
+    const { context, page } = await open(desktop);
+    await ask(page, 'POST', '/api/folders/INBOX/messages/bulk', await page.evaluate(async () => {
+      const { uidvalidity, messages } = await (await fetch('/api/folders/INBOX/messages?limit=100', { headers: { 'X-Rmail-Webmail': '1' } })).json();
+      return { action: 'mark_unread', uidvalidity, uids: messages.filter((m) => /^Sample (08|09|10)/.test(m.subject)).map((m) => m.uid) };
+    }));
+    await page.click('button[aria-label=Refresh]'); await page.waitForSelector('.row.unread:has-text("Sample 09")');
+    await openRow(page, 'Sample 09'); await page.waitForSelector('.row:not(.unread):has-text("Sample 09")');
+    const answer = await slow(page, '**/messages/bulk');
+    await page.keyboard.press('e');
+    await page.click('.rail a:has-text("Calendar")'); await page.waitForSelector('.calendar-bar');
+    answer(); await page.waitForSelector('.toast >> text=Archived: 1 message'); await settle(page, 600);
+    await page.click('.rail a:has-text("Mail")'); await page.waitForSelector('.message-list .row');
+    expect(!(await page.isVisible('.letter-head')), 'the next message was opened behind the calendar');
+    expect((await page.locator('.row.unread:has-text("Sample 08"), .row.unread:has-text("Sample 10")').count()) === 2, 'a message nobody saw is read');
+    // Back to where that message was: not an error.
+    await page.goBack(); await page.waitForSelector('.calendar-bar'); await page.goBack(); await settle(page, 500);
+    expect(!(await page.isVisible('.reader-error')) && await hash(page) === '#/mail/INBOX', `Back shows a message that was moved, at ${await hash(page)}`);
+    // A name from a link is not repeated.
+    provoked = /status of 404/;
+    await go(page, '#/mail/Your%20mailbox%20is%20full', '.toast');
+    expect(!(await page.textContent('.toast')).includes('full'), `the notice says: ${await page.textContent('.toast')}`);
+    await settle(page); provoked = null;
+    await context.close();
+  },
+
+  /** What a message's sender wrote cannot pass for what the app says. */
+  async trust() {
+    for (const theme of ['light', 'dark']) {
+      const { context, page } = await open(desktop, theme);
+      where = `trust ${theme}`;
+      await openRow(page, 'Sample forged'); await page.waitForSelector('.sheet iframe');
+      const look = await page.evaluate(() => {
+        const [head, sheet] = [document.querySelector('.letter-head'), document.querySelector('.sheet')];
+        const style = getComputedStyle(sheet);
+        return { above: head.getBoundingClientRect().bottom <= sheet.getBoundingClientRect().top, line: parseFloat(getComputedStyle(head).borderBottomWidth), edge: parseFloat(style.borderTopWidth) && parseFloat(style.borderLeftWidth), frames: head.querySelectorAll('iframe, .text-message').length };
+      });
+      expect(look.above && look.line > 0 && look.edge > 0 && !look.frames, `the message is not set apart: ${JSON.stringify(look)}`);
+      expect((await page.locator('.letter-head .banner').count()) === 0, 'a note about an ordinary sender');
+      await openRow(page, 'Sample claim');
+      expect(await page.isVisible('.letter-head .banner.danger:has-text("ceo@example.com")'), 'no warning about a false name');
+      expect(await page.isVisible('.letter-head .banner:has-text("Replies go to other@elsewhere.test")'), 'a Reply-To at the same domain is not shown');
+      await openRow(page, 'Sample turned'); await page.click('.head-more');
+      expect(await page.isVisible('.letter-head .banner.danger') && !(await page.textContent('.head-details')).includes('\u202e'), 'a name that turns the text after it around');
+      await openRow(page, 'Sample list');
+      expect(await page.isVisible('.letter-head .banner.info:has-text("bob@contoso.test")') && !(await page.isVisible('.letter-head .banner.danger')), 'a red warning about a mailing list');
+      await openRow(page, 'Sample long'); await page.waitForSelector('.sheet iframe'); await settle(page, 600);
+      const height = (await page.locator('.sheet iframe').boundingBox()).height;
+      expect(height > 400 && height <= 20000, `a message of 60,000 px gets a frame of ${height} px`);
+      await context.close();
+    }
   },
 
   async ranges() {
@@ -310,6 +511,20 @@ const checks = {
     await page.click('.save-bar button:has-text("Undo changes")');
     await go(page, '#/settings/signatures', '.section h2'); await settle(page, 600);
     expect(await page.isDisabled('.save-bar .primary'), 'signatures count as changed when they open');
+    // An event: Back, Escape and a click outside ask once there is something in it.
+    await go(page, '#/calendar/week', '.week');
+    await page.click('.calendar-bar button:has-text("New")'); await page.waitForSelector('.dialog');
+    await page.keyboard.press('Escape'); await settle(page);
+    expect(!(await page.isVisible('.dialog')), 'an empty event asks before it closes');
+    await page.click('.calendar-bar button:has-text("New")');
+    await page.fill('.dialog label:has-text("Title") input', 'Harbour');
+    for (const leave of [() => page.goBack(), () => page.keyboard.press('Escape'), () => page.mouse.click(5, 5)]) {
+      await leave(); await page.waitForSelector('.dialog:has-text("Discard your changes?")');
+      await page.click('.dialog.small button:has-text("Cancel")'); await settle(page);
+      expect(await page.inputValue('.dialog label:has-text("Title") input') === 'Harbour', 'Cancel loses the event');
+    }
+    await page.goBack(); await page.click('.dialog.small button:has-text("Discard")'); await settle(page);
+    expect(!(await page.isVisible('.dialog')) && await hash(page) === '#/calendar/week', 'Discard does not close the event');
     // A message being written: put aside, and into Drafts when another begins.
     await go(page, '#/mail/INBOX', '.message-list .row');
     await page.click('.folders .primary'); await page.waitForSelector('.compose .editor-root');
@@ -329,6 +544,92 @@ const checks = {
     await context.close();
   },
 
+  /** Text typed while a draft is saved, and the draft that is being written opened again. */
+  async drafts() {
+    const { context, page } = await open(desktop);
+    const inDrafts = async (subject) => (await ask(page, 'GET', '/api/folders/Drafts/messages?limit=100')).messages.filter((m) => m.subject === subject);
+    const write = async (subject, text) => {
+      await page.keyboard.press('c'); await page.waitForSelector('.compose .editor-root');
+      await page.fill('.compose label:has-text("Subject") input', subject);
+      await page.click('.compose .editor-root'); await page.keyboard.type(text);
+    };
+    const gone = async (subject) => { for (const { uid } of await inDrafts(subject)) await ask(page, 'POST', '/api/folders/Drafts/messages/bulk', { action: 'delete', uids: [uid] }); };
+    // Closed, with a slow answer: what is typed meanwhile is in the draft too.
+    for (const [subject, leave] of [
+      ['Sample slow close', () => page.click('.compose button[aria-label^=Close]')],
+      ['Sample slow save', () => page.keyboard.press('Control+s')],
+    ]) {
+      await write(subject, 'First.');
+      const answer = await slow(page, '**/api/drafts');
+      await leave(); await settle(page);
+      await page.click('.compose .editor-root'); await page.keyboard.press('Control+End'); await page.keyboard.type(' And more.');
+      answer();
+      if (subject.endsWith('save')) { await page.waitForSelector('.save-state >> text=/^Saved/'); await page.click('.compose button[aria-label^=Close]'); }
+      await page.waitForSelector('.compose', { state: 'detached' });
+      const kept = await inDrafts(subject);
+      expect(kept.length === 1 && kept[0].snippet.includes('First. And more.'), `${subject}: ${JSON.stringify(kept.map((m) => m.snippet))}`);
+      expect(await focused(page) !== 'BODY', 'closing the message leaves the focus nowhere');
+      await gone(subject);
+    }
+    // "Edit draft" for the one being written brings the window forward.
+    await write('Sample twice', 'First version.'); await page.keyboard.press('Control+s'); await page.waitForSelector('.save-state >> text=/^Saved/');
+    await page.click('.compose .editor-root'); await page.keyboard.press('Control+End'); await page.keyboard.type(' Newer text.');
+    await page.click('.compose button[title=Minimize]');
+    expect(await focused(page) === 'BUTTON Sample twice', `putting the message aside leaves the focus at ${await focused(page)}`);
+    await page.click('.folders a:has-text("Drafts")'); await openRow(page, 'Sample twice');
+    await page.click('.reader-actions button:has-text("Edit draft")'); await settle(page, 600);
+    expect((await page.textContent('.compose .editor-root')).includes('Newer text.'), 'Edit draft brings back the older text');
+    await page.click('.compose button[aria-label^=Close]'); await page.waitForSelector('.compose', { state: 'detached' });
+    const kept = await inDrafts('Sample twice');
+    expect(kept.length === 1 && kept[0].snippet.includes('Newer text.'), `there are ${kept.length} drafts`);
+    await gone('Sample twice');
+    // Notices keep off Send, and the focus comes back.
+    await go(page, '#/mail/INBOX', '.message-list .row');
+    for (const size of [desktop.viewport, laptop.viewport, { width: 900, height: 700 }, { width: 390, height: 844 }]) {
+      await page.setViewportSize(size);
+      await write('Sample notice', 'One.'); await page.keyboard.press('Control+s'); await page.waitForSelector('.save-state >> text=/^Saved/', { state: 'attached' });
+      await page.evaluate(() => { document.querySelector('.toast-region').insertAdjacentHTML('beforeend', '<div class="toast probe"><span>The message you were writing is in Drafts</span></div>'); });
+      const clear = await page.evaluate(() => { const [a, b] = ['.probe', '.send-group'].map((s) => document.querySelector(s).getBoundingClientRect()); return a.right <= b.left || a.left >= b.right || a.bottom <= b.top || a.top >= b.bottom; });
+      expect(clear, `at ${size.width} px a notice covers Send`);
+      await page.evaluate(() => { document.querySelector('.probe').remove(); });
+      await page.click('.compose button[aria-label=Discard]'); await page.waitForSelector('.compose', { state: 'detached' }); await settle(page);
+      expect(await focused(page) !== 'BODY', `at ${size.width} px discarding leaves the focus nowhere`);
+    }
+    await page.setViewportSize(desktop.viewport);
+    // From every view, by key and by the button in the rail.
+    for (const [to, selector] of [['#/calendar', '.calendar-bar'], ['#/contacts', '.split-item'], ['#/settings/general', '.section h2']]) {
+      await go(page, to, selector);
+      await page.click('.rail button:has-text("Write")'); await page.waitForSelector('.compose .editor-root'); await page.click('.compose button[aria-label=Discard]');
+      await page.waitForSelector('.compose', { state: 'detached' }); await settle(page);
+      expect(await focused(page) === 'BUTTON Write a new message', `after discarding, the focus is at ${await focused(page)}`);
+      await page.keyboard.press('c'); await page.waitForSelector('.compose .editor-root'); await page.click('.compose button[aria-label=Discard]');
+      await page.waitForSelector('.compose', { state: 'detached' });
+    }
+    await context.close();
+  },
+
+  /** 320 px, which is also a desktop at 400 %, and text set wide by the reader. */
+  async narrow() {
+    for (const options of [{ ...desktop, viewport: { width: 320, height: 640 } }, { ...phone, viewport: { width: 320, height: 640 } }, phone]) for (const wide of [false, true]) {
+      const { context, page } = await open(options);
+      if (wide) await page.addStyleTag({ content: '* { line-height: 1.5 !important; letter-spacing: .12em !important; word-spacing: .16em !important; }' });
+      const fits = async (what) => {
+        await settle(page);
+        const over = await page.evaluate(() => [...document.querySelectorAll('main button, main a, main input, main span, .compose button, .compose input')]
+          .filter((e) => e.getClientRects().length && !e.closest('.editor-toolbar, .sr-only') && (e.getBoundingClientRect().right > innerWidth + 1 || e.getBoundingClientRect().left < -1)).map((e) => e.getAttribute('aria-label') ?? (e.textContent.trim().slice(0, 30) || e.className)));
+        expect(!over.length, `${options.viewport.width} px${options.hasTouch ? ' touch' : ''}${wide ? ', wide text' : ''}, ${what}: cut off: ${over.join(', ')}`);
+      };
+      await fits('list');
+      await page.locator(`${row(1)} >> input`).check({ force: true }); await fits('selection'); await page.locator(`${row(1)} >> input`).uncheck({ force: true });
+      await openRow(page, 'Sample claim'); await fits('message');
+      await go(page, '#/tasks', '.task-row'); await fits('tasks');
+      await go(page, '#/mail/INBOX', '.message-list .row');
+      await page.click('.compose-float'); await page.waitForSelector('.compose .editor-root'); await fits('writing');
+      await page.click('.compose button[aria-label=Discard]');
+      await context.close();
+    }
+  },
+
   async phone() {
     const { context, page } = await open(phone);
     await page.click(`${row(1)} >> .row-main`); await page.waitForSelector('.message-head');
@@ -345,6 +646,18 @@ const checks = {
     await page.click('.compose-bar button >> nth=0');
     expect(await page.inputValue('.compose label:has-text("Subject") input') === 'Written on the train', 'the draft does not survive Back');
     await page.click('.compose button[aria-label=Discard]'); await settle(page);
+    // A draft opened again and saved is another message: Back puts it aside, and shows the folder.
+    const { uid } = await ask(page, 'POST', '/api/drafts', { to: [], cc: [], bcc: [], subject: 'Sample reopened', text: 'First.' });
+    await go(page, '#/mail/Drafts', '.message-list .row'); await openRow(page, 'Sample reopened');
+    await page.click('.reader-actions button:has-text("Edit draft")'); await page.waitForSelector('.compose');
+    await page.fill('.compose textarea, .compose label:has-text("Subject") input', 'Sample reopened again'); await page.keyboard.press('Control+s');
+    await page.waitForSelector('.save-state >> text=/^Saved/', { state: 'attached' }); await settle(page, 500);
+    await page.goBack(); await page.waitForSelector('.compose-bar'); await settle(page, 500);
+    expect(!(await hash(page)).includes(`-${uid}`) && !(await page.isVisible('.reader-error')), `Back from a saved draft is at ${await hash(page)}`);
+    await page.click('.compose-bar button[aria-label^=Close]'); await settle(page, 500);
+    await go(page, '#/mail/Drafts', '.message-list .row');
+    await ask(page, 'POST', '/api/folders/Drafts/messages/bulk', { action: 'delete', uids: (await ask(page, 'GET', '/api/folders/Drafts/messages?limit=100')).messages.filter((m) => /^Sample/.test(m.subject)).map((m) => m.uid) });
+    await go(page, '#/mail/INBOX', '.message-list .row');
     await page.click('.rail button'); await page.click('.menu a:has-text("Settings")');
     await page.click('.settings-list a:has-text("Security")'); await page.waitForSelector('.section h2');
     await page.goBack(); await settle(page);
@@ -405,22 +718,55 @@ const checks = {
     await page.fill('input[autocomplete=username]', 'alice@example.com'); await page.fill('input[type=password]', password);
     await page.click('button[type=submit]');
     await page.waitForSelector('.section h2:has-text("Filters")');
-    await page.click('.rail button:has-text("Account")'); await page.click('.menu button:has-text("Sign out")');
-    await page.waitForSelector('.login-panel');
+    // What was looked for and at is not in the history afterwards, nor for the next person.
+    await go(page, '#/mail/Archive', '.list-head h1:has-text("Archive")');
+    await go(page, '#/mail/INBOX', '.message-list .row');
+    await page.fill('.search-field input', 'private matter'); await page.keyboard.press('Enter'); await page.waitForSelector('.list-head h1:has-text("Results")');
+    await page.click('.rail a:has-text("Contacts")'); await page.click('.split-item >> nth=0'); await page.waitForSelector('.contact-details');
+    expect(/^#\/contacts\/\w+$/.test(await hash(page)), `a contact is at ${await hash(page)}`);
+    await page.reload(); await page.waitForSelector('.contact-details');
+    const signOut = async () => { await page.click('.rail button:has-text("Account")'); await page.click('.menu button:has-text("Sign out")'); await page.waitForSelector('.login-panel'); await settle(page, 400); };
+    await signOut();
+    const seen = [await hash(page)];
+    expect((await page.evaluate(() => JSON.stringify({ ...sessionStorage }))) === '{}', 'something is kept in the tab after signing out');
+    await page.fill('input[autocomplete=username]', 'bob@example.com'); await page.fill('input[type=password]', password);
+    await page.click('button[type=submit]'); await page.waitForSelector('.list-head h1:has-text("Inbox")');
+    for (let i = 0; i < 6; i++) {
+      await page.goBack().catch(() => undefined); await settle(page, 300);
+      if (!page.url().startsWith(webmail)) break;
+      seen.push(await hash(page));
+      expect(!(await page.locator('body').textContent()).includes('private matter'), 'Back shows the search of the person before');
+    }
+    expect(seen.every((one) => one === '#/mail/INBOX'), `Back after signing out goes to ${seen.join(', ')}`);
     await context.close();
   },
 
   async offline() {
     const { context, page } = await open(desktop);
+    provoked = /ERR_INTERNET_DISCONNECTED|ERR_FAILED/;
     await context.setOffline(true);
     await page.click('button[aria-label=Refresh]');
     await page.waitForSelector('.offline-bar');
     expect((await page.locator('.message-list .row').count()) > 10, 'the list is gone while offline');
     await context.setOffline(false);
     await page.waitForSelector('.offline-bar', { state: 'detached', timeout: 60000 });
+    provoked = null;
     await context.close();
   },
 };
+
+/** What was seeded, or left by a run that broke off, away again. */
+async function tidy(page, folder) {
+  const { uidvalidity, messages } = await ask(page, 'GET', `/api/folders/${folder}/messages?limit=200`);
+  const uids = messages.filter((m) => /^Sample /.test(m.subject)).map((m) => m.uid);
+  if (uids.length) await ask(page, 'POST', `/api/folders/${folder}/messages/bulk`, { action: 'delete', uids, uidvalidity });
+}
+where = 'preparing';
+const own = await open(desktop);
+for (const folder of ['INBOX', 'Drafts', 'Archive', 'Junk']) await tidy(own.page, folder);
+await deliver(seeded);
+await own.page.click('button[aria-label=Refresh]');
+await labelled(own.page, 'Sample long').waitFor();
 
 for (const [name, check] of Object.entries(checks)) {
   if (only.length && !only.includes(name)) continue;
@@ -429,5 +775,7 @@ for (const [name, check] of Object.entries(checks)) {
   try { await check(); } catch (error) { fail(error.message.split('\n').slice(0, 3).join(' ')); }
   console.log(`${name}: ${failures.length === before ? 'good' : `${failures.length - before} problems`}`);
 }
+where = 'tidying';
+for (const folder of ['INBOX', 'Drafts', 'Archive', 'Junk']) await tidy(own.page, folder);
 await browser.close();
 if (failures.length) process.exit(1);

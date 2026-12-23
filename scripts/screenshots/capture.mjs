@@ -516,13 +516,13 @@ if (process.env.DEMO_DIR) {
   await openMessage(page, 'OpenPGP hello');
   await page.click('.crypto-locked button:has-text("Decrypt")');
   await page.waitForSelector('.crypto-panel .banner.ok', { timeout: 20000 });
-  await page.frameLocator('.crypto-panel iframe').locator('text=Only you can read this.').waitFor();
+  await page.frameLocator('iframe[title="Decrypted message"]').locator('text=Only you can read this.').waitFor();
   await page.waitForTimeout(300);
   await shot(page, 'webmail-decrypted');
   await openMessage(page, 'S/MIME hello');
   await page.click('.crypto-locked button:has-text("Decrypt")');
   await page.waitForSelector('.crypto-panel .banner.ok', { timeout: 20000 });
-  await page.frameLocator('.crypto-panel iframe').locator('text=Sealed with S/MIME.').waitFor();
+  await page.frameLocator('iframe[title="Decrypted message"]').locator('text=Sealed with S/MIME.').waitFor();
   await folder(page, 'Sent');
   await openMessage(page, 'OpenPGP signed');
   await page.waitForSelector('.crypto-panel .banner.ok', { timeout: 20000 });
@@ -543,7 +543,7 @@ if (process.env.DEMO_DIR) {
   await unlock.locator('input[type=password]').fill(phrase);
   await unlock.locator('button:has-text("Unlock")').click();
   await page.waitForSelector('.crypto-panel .banner.ok', { timeout: 20000 });
-  await page.frameLocator('.crypto-panel iframe').locator('text=Sealed with S/MIME.').waitFor();
+  await page.frameLocator('iframe[title="Decrypted message"]').locator('text=Sealed with S/MIME.').waitFor();
   for (const [folder, subject, file] of [
     ['Sent', 'OpenPGP signed', 'pgp-signed.eml'], ['Sent', 'S/MIME signed', 'smime-signed.eml'],
     ['INBOX', 'OpenPGP hello', 'pgp-encrypted.eml'], ['INBOX', 'S/MIME hello', 'smime-encrypted.eml'],
