@@ -122,7 +122,7 @@ button.danger:hover:not(:disabled) { border-color: var(--danger-hover); backgrou
 .raw-source { min-height: 0; margin: 0; overflow: auto; padding: 14px; border-radius: var(--radius); background: var(--sunken); font: var(--type-small)/1.5 var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; }
 
 /* ---- Notices ------------------------------------------------------------- */
-.toast { position: fixed; left: 50%; bottom: 20px; z-index: 70; transform: translateX(-50%); display: flex; align-items: center; gap: var(--s3); width: max-content; max-width: min(560px, calc(100vw - 32px)); padding: 10px 16px; border-radius: var(--radius-large); background: var(--notice-bg); color: var(--notice-ink); box-shadow: var(--shadow-menu); font-size: var(--type-label); --focus: #c9bafa; }
+.toast { position: fixed; left: 50%; bottom: 20px; z-index: 70; transform: translateX(-50%); display: flex; align-items: center; gap: var(--s3); width: max-content; max-width: min(560px, calc(100vw - 32px)); padding: 10px 16px; border-radius: var(--radius-large); background: var(--notice-bg); color: var(--notice-ink); box-shadow: var(--shadow-menu); font-size: var(--type-label); --focus: var(--notice-action); }
 .toast.error { background: var(--notice-danger); }
 .toast-action { flex: none; padding: 2px 4px; border: 0; background: none; color: var(--notice-action); font-weight: var(--bold); }
 .toast.error .toast-action { color: inherit; text-decoration: underline; }

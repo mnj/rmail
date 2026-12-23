@@ -33,7 +33,8 @@ type Calendar = {
 type Listing = { calendars: Calendar[]; events: CalEvent[] };
 
 const HOUR_PX = 44;
-const palette = ['#6941c6', '#1570ef', '#079455', '#dc6803', '#d92d20', '#0e9384', '#c11574'];
+/** For calendars without a colour of their own; the first one has the app's. */
+const palette = ['var(--accent)', '#1570ef', '#079455', '#dc6803', '#d92d20', '#0e9384', '#c11574'];
 const zone = (() => { try { return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'; } catch { return 'UTC'; } })();
 
 const startOfDay = (date: Date) => new Date(date.getFullYear(), date.getMonth(), date.getDate());

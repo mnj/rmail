@@ -2,7 +2,7 @@
 // together to the contrast people need (WCAG 2.2: 4.5:1 for text, 3:1 for
 // the edges of controls, icons that say something and the focus ring).
 import { expect, test } from 'bun:test';
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 
 const css = readFileSync(new URL('./tokens.css', import.meta.url), 'utf8');
 
@@ -59,6 +59,17 @@ for (const [name, theme] of Object.entries({ light, dark: colours(':root[data-th
     expect(low).toEqual([]);
   });
 }
+
+test('the other files have no colours of their own', () => {
+  const src = new URL('../', import.meta.url);
+  const own = readdirSync(src, { recursive: true, encoding: 'utf8' })
+    // Calendars are told apart by fixed colours after the first.
+    .filter((name) => /\.(css|tsx)$/.test(name) && !/tokens\.css$|calendar\.tsx$/.test(name))
+    .flatMap((name) => (readFileSync(new URL(name, src), 'utf8').match(/(?<![\w&])#(?:[0-9a-f]{3}){1,2}\b|\b(?:rgba?|hsla?|oklch)\([^)]*\)/gi) ?? []).map((colour) => `${name}: ${colour}`))
+    .filter((colour) => !/#fff$/i.test(colour));
+  expect(own).toEqual([]);
+  // It reads every file, which a busy disk makes slow.
+}, 60_000);
 
 test('white on the colour of danger', () => {
   expect(contrast('#ffffff', light.danger)).toBeGreaterThanOrEqual(4.5);
