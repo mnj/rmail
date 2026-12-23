@@ -38,7 +38,7 @@
             </div>
           </div>
           <figure class="shot hero-shot">
-            <button type="button"><img src="assets/screenshots/admin-overview.webp" width="2880" height="1800" alt="Admin console overview: mailbox, message and delivery counters, problems that need attention and the setup checklist"></button>
+            <button type="button"><img src="assets/screenshots/admin-overview.webp" width="2880" height="1800" alt="Admin console overview: mailbox, message and delivery counters, and the security and setup check"></button>
           </figure>
         </div>
       </div>
@@ -128,9 +128,9 @@
           <ul>
             <li>Mailboxes, quotas, aliases and per-domain catchalls</li>
             <li>DKIM keys and the DNS records to publish for each domain, checked live</li>
-            <li>A setup checklist that says what is required, recommended or optional</li>
+            <li>A security and setup check that says what is wrong, what could be better and how to fix it, also as <code>rmail_ctl doctor</code></li>
             <li>Deliverability checks: outbound port 25, reverse DNS and blocklists</li>
-            <li>Recommendations from received DMARC reports and abuse complaints</li>
+            <li>Advice from received DMARC reports and abuse complaints</li>
             <li>Zone-file export and a one-click SPF, DKIM and DMARC test</li>
             <li>Listeners, TLS, SASL, rate limits and filtering</li>
             <li>Which services are running, daemon logs, Prometheus metrics and readiness checks</li>
@@ -278,7 +278,7 @@ db_path = "/opt/rmail/config/rmail.db"</pre>
         </article>
         <article class="feature">
           <h3>3. Start it and open the console</h3>
-          <p>The console listens on <code>127.0.0.1:8080</code>. Reach it through an SSH tunnel at <code>https://localhost:8080</code> (the certificate is self-signed at first, so the browser warns once), sign in, then follow the setup checklist.</p>
+          <p>The console listens on <code>127.0.0.1:8080</code>. Reach it through an SSH tunnel at <code>https://localhost:8080</code> (the certificate is self-signed at first, so the browser warns once), sign in, then follow the security and setup check.</p>
 <pre>sudo rmail_ctl admin-password
 sudo rmail_ctl service start
 # on your own computer

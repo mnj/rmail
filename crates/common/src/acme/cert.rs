@@ -23,7 +23,7 @@ pub struct CertificateInfo {
 
 impl CertificateInfo {
     pub fn lifetime_secs(&self) -> i64 {
-        (self.not_after - self.not_before).max(0)
+        self.not_after.saturating_sub(self.not_before).max(0)
     }
 
     /// Whether every name in `wanted` is on the certificate (case-insensitive,

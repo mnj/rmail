@@ -52,16 +52,6 @@ async function showPublishedZone(route) {
       blocklists: lists.map(([zone, name]) => ({ zone, name, status: 'clean', code: null, detail: null })),
     }],
   };
-  for (const step of report.server) {
-    if (['port25', 'reverse_dns', 'blocklists'].includes(step.id)) Object.assign(step, { state: 'done', detail: null });
-  }
-  // Two weeks of DMARC reports for the first domain, and the advice they lead to.
-  report.recommendations.push({
-    id: 'dmarc-tighten-example.com',
-    title: 'Tighten the DMARC policy of example.com',
-    detail: 'In the last 14 days, 26 DMARC reports from google.com, outlook.com, yahoo.com covered 1210 messages claiming to be from example.com, and all but 6 passed. Your own mail is authenticating, so it is safe to change p=none to p=quarantine in the _dmarc.example.com record: receivers will then junk forgeries instead of delivering them.',
-    page: 'domains',
-  });
   for (const domain of report.domains) {
     const second = domain.domain !== 'example.com';
     domain.provider = second ? null : 'cloudflare';
@@ -76,14 +66,32 @@ async function showPublishedZone(route) {
       }
       if (second && record.type === 'SRV') Object.assign(record, { status: 'missing', published: [] });
     }
-    for (const step of domain.steps) {
-      if (step.id === 'mta_sts') continue; // off in the demo's settings
-      if (step.id === 'dkim' && second) continue; // no signing key for this domain
-      Object.assign(step, { state: 'done', detail: null });
-      if (step.id === 'dmarc') step.detail = domain.records.find((record) => record.name.startsWith('_dmarc.')).detail;
-      if (step.id === 'clients' && second) Object.assign(step, { state: 'todo', detail: '5 of 9 records are missing or wrong.' });
+  }
+  await route.fulfill({ response, json: report });
+}
+
+// The setup check of the demo as it would be on a server that others can reach:
+// what depends on real DNS, certificates and port 25 is in order, and a few
+// pieces of advice are left, in the server's own words where it gives them.
+async function showSetUpServer(route) {
+  const response = await route.fetch();
+  const report = await response.json();
+  const left = ['admin_two_factor', 'backup_offsite', 'dmarc_enforcement'];
+  for (const check of report.checks) {
+    if (check.id === 'dmarc:example.com') {
+      Object.assign(check, {
+        result: 'advice',
+        detail: 'Forged mail can now be stopped. In the last 14 days, 26 reports from google.com, outlook.com and yahoo.com covered 1210 messages that claimed to be from example.com, and all but 6 passed.',
+        fix: { text: 'Publish the DMARC record with p=quarantine instead of p=none, so that receivers put forged mail in the junk folder.', page: 'domains' },
+      });
+    } else if (!(check.result === 'advice' && left.includes(check.id))) {
+      Object.assign(check, { result: 'ok', detail: '', fix: undefined });
     }
   }
+  const advice = report.checks.filter((check) => check.result === 'advice');
+  const ok = report.checks.filter((check) => check.result === 'ok');
+  report.checks = [...advice, ...ok];
+  report.summary = { problems: 0, warnings: 0, advice: advice.length, not_checked: 0, ok: ok.length, dismissed: 0 };
   await route.fulfill({ response, json: report });
 }
 
@@ -91,6 +99,7 @@ async function showPublishedZone(route) {
 {
   const ctx = await browser.newContext(desktop);
   await ctx.route('**/api/dns-checks', showPublishedZone);
+  await ctx.route('**/api/checkup', showSetUpServer);
   const page = await ctx.newPage();
   await page.goto(admin);
   await page.waitForSelector('input[type=password]');
@@ -110,8 +119,8 @@ async function showPublishedZone(route) {
   ]) {
     await page.goto(admin + path);
     await page.waitForSelector('.sidebar');
-    // The checks behind the checklist take a few seconds on a cold start.
-    if (path === '/') await page.waitForSelector('.checklist');
+    // The setup check takes a few seconds on a cold start.
+    if (path === '/') await page.waitForSelector('.findings');
     await page.waitForTimeout(1200);
     await shot(page, name);
   }

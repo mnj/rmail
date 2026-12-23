@@ -22,7 +22,6 @@ use std::sync::Arc;
 use std::time::Duration;
 #[cfg(test)]
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::{TcpStream, UnixStream};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
@@ -100,18 +99,8 @@ struct OverviewSummary {
     top_mailboxes: Vec<MailboxLoadSummary>,
     queue: QueueSummary,
     used_bytes: u64,
-    near_quota: Vec<QuotaPressure>,
-    /// Routes whose relay refuses the stored credentials.
-    refused_relays: Vec<RefusedRelay>,
-}
-
-#[derive(Serialize)]
-struct RefusedRelay {
-    /// The route's domain, or `*`.
-    domain: String,
-    host: String,
-    #[serde(flatten)]
-    failure: rmail_common::transport::AuthFailure,
+    /// How many mailboxes are nearly full; the setup check says which.
+    near_quota: usize,
 }
 
 #[derive(Clone, Default)]
@@ -201,12 +190,12 @@ async fn readiness_report(
         None
     };
     let clamav = if config.security.clamav_enabled {
-        Some(probe_clamav(&config.security.clamav_endpoint).await)
+        Some(rmail_common::checkup::reach_clamav(&config.security.clamav_endpoint).await)
     } else {
         None
     };
     let rspamd = if config.security.rspamd_enabled {
-        Some(probe_rspamd(&config.security.rspamd_url).await)
+        Some(rmail_common::checkup::reach_rspamd(&config.security.rspamd_url).await)
     } else {
         None
     };
@@ -292,31 +281,6 @@ fn probe_certificates(
     }
 }
 
-async fn probe_clamav(endpoint: &str) -> Result<()> {
-    timeout(Duration::from_secs(2), async {
-        if let Some(path) = endpoint.strip_prefix("unix:") {
-            UnixStream::connect(path).await?;
-        } else if let Some(address) = endpoint.strip_prefix("tcp:") {
-            TcpStream::connect(address).await?;
-        } else {
-            anyhow::bail!("unsupported ClamAV endpoint");
-        }
-        Ok(())
-    })
-    .await
-    .map_err(|_| anyhow::anyhow!("ClamAV probe timed out"))?
-}
-
-async fn probe_rspamd(url: &str) -> Result<()> {
-    timeout(
-        Duration::from_secs(2),
-        reqwest::Client::new().get(url).send(),
-    )
-    .await
-    .map_err(|_| anyhow::anyhow!("Rspamd probe timed out"))??;
-    Ok(())
-}
-
 #[derive(Serialize)]
 struct DomainSummary {
     domain: String,
@@ -332,16 +296,6 @@ struct MailboxLoadSummary {
     unseen: usize,
     folders: usize,
 }
-
-#[derive(Serialize)]
-struct QuotaPressure {
-    address: String,
-    used_bytes: u64,
-    quota_bytes: u64,
-}
-
-/// Share of its quota at which a mailbox is reported on the overview.
-const QUOTA_WARNING_PERCENT: u64 = 90;
 
 #[derive(Deserialize)]
 struct AccountRequest {
@@ -828,41 +782,18 @@ fn overview_summary_sync(
     });
     top_mailboxes.truncate(8);
 
-    let mut near_quota = accounts
+    let near_quota = accounts
         .iter()
-        .filter_map(|account| {
-            let quota = account.quota_bytes.filter(|quota| *quota > 0)?;
-            (account.used_bytes.saturating_mul(100) >= quota.saturating_mul(QUOTA_WARNING_PERCENT))
-                .then(|| QuotaPressure {
-                    address: account.address.clone(),
-                    used_bytes: account.used_bytes,
-                    quota_bytes: quota,
-                })
+        .filter(|account| {
+            account.quota_bytes.is_some_and(|quota| {
+                quota > 0
+                    && account.used_bytes.saturating_mul(100)
+                        >= quota.saturating_mul(rmail_common::checkup::QUOTA_WARNING_PERCENT)
+            })
         })
-        .collect::<Vec<_>>();
-    near_quota.sort_by(|a, b| {
-        (b.used_bytes as f64 / b.quota_bytes as f64)
-            .total_cmp(&(a.used_bytes as f64 / a.quota_bytes as f64))
-            .then_with(|| a.address.cmp(&b.address))
-    });
-
-    let refused_relays = routing
-        .routes
-        .iter()
-        .filter_map(|route| match (&route.action, &route.auth_failure) {
-            (rmail_common::transport::RouteAction::Relay { host, .. }, Some(failure)) => {
-                Some(RefusedRelay {
-                    domain: route.domain.clone(),
-                    host: host.clone(),
-                    failure: failure.clone(),
-                })
-            }
-            _ => None,
-        })
-        .collect();
+        .count();
 
     Ok(OverviewSummary {
-        refused_relays,
         used_bytes: accounts.iter().map(|account| account.used_bytes).sum(),
         near_quota,
         accounts: accounts.len(),
@@ -1324,7 +1255,11 @@ mod tests {
         let clamav_task = tokio::spawn(async move {
             let _ = clamav.accept().await.unwrap();
         });
-        assert!(probe_clamav(&format!("tcp:{clamav_address}")).await.is_ok());
+        assert!(
+            rmail_common::checkup::reach_clamav(&format!("tcp:{clamav_address}"))
+                .await
+                .is_ok()
+        );
         clamav_task.await.unwrap();
 
         let rspamd = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1339,7 +1274,7 @@ mod tests {
                 .unwrap();
         });
         assert!(
-            probe_rspamd(&format!("http://{rspamd_address}/checkv2"))
+            rmail_common::checkup::reach_rspamd(&format!("http://{rspamd_address}/checkv2"))
                 .await
                 .is_ok()
         );
@@ -1606,24 +1541,6 @@ mod tests {
         let queue = mail_root.join("outbound/maildrop/queue");
         fs::create_dir_all(&queue).expect("queue dir");
         fs::write(queue.join("msg.eml"), b"body").expect("queue message");
-        rmail_common::transport::set_route(
-            &db_path,
-            "*",
-            rmail_common::transport::RouteAction::Relay {
-                host: "relay.example.test".into(),
-                port: 587,
-                implicit_tls: false,
-                username: Some("rmail".into()),
-                password: Some("stale-secret".into()),
-            },
-        )
-        .expect("set route");
-        let route = rmail_common::transport::lookup(&db_path, "example.net")
-            .expect("look up route")
-            .expect("route");
-        rmail_common::transport::record_auth_failure(&db_path, &route, "535 5.7.8 rejected")
-            .expect("note refusal");
-
         let request = "GET /api/overview HTTP/1.1\r\nHost: localhost\r\n\r\n".to_string();
         let response = send_request_with_db(
             mail_root,
@@ -1641,14 +1558,7 @@ mod tests {
         let body: serde_json::Value =
             serde_json::from_str(response.split("\r\n\r\n").nth(1).unwrap()).unwrap();
         assert!(body["used_bytes"].as_u64().unwrap() > 0, "{response}");
-        let near_quota = body["near_quota"].as_array().unwrap();
-        assert_eq!(near_quota.len(), 1, "{response}");
-        assert_eq!(near_quota[0]["address"], "alice@example.test");
-        assert_eq!(near_quota[0]["quota_bytes"], 16);
-        assert_eq!(body["refused_relays"][0]["domain"], "*", "{response}");
-        assert_eq!(body["refused_relays"][0]["host"], "relay.example.test");
-        assert_eq!(body["refused_relays"][0]["error"], "535 5.7.8 rejected");
-        assert!(!response.contains("stale-secret"), "{response}");
+        assert_eq!(body["near_quota"], 1, "{response}");
         assert!(
             response.contains("\"domain\":\"example.test\""),
             "{response}"
@@ -2149,6 +2059,142 @@ mod tests {
         )
         .await;
         assert!(cross_origin.starts_with("HTTP/1.1 403"), "{cross_origin}");
+    }
+
+    /// A console for a server with one mailbox whose ports are all closed.
+    fn checkup_state(dir: &Path) -> Arc<api::AdminState> {
+        let (root, db, config) = (
+            dir.join("mail"),
+            dir.join("rmail.db"),
+            dir.join("config.toml"),
+        );
+        fs::create_dir(&root).unwrap();
+        fs::write(
+            &config,
+            format!("[global]\nmail_root = {root:?}\ndb_path = {db:?}\n"),
+        )
+        .unwrap();
+        rmail_common::db::init_db(&db).unwrap();
+        rmail_common::db::add_mailbox(&db, "alice@example.com", None, None, None).unwrap();
+        let closed = serde_json::json!(["127.0.0.1:1"]);
+        let changes = [
+            ("global.hostname", serde_json::json!("mail.example.com")),
+            ("global.listeners.smtp", closed.clone()),
+            ("global.listeners.imap", closed.clone()),
+            ("global.listeners.admin", closed.clone()),
+            ("global.listeners.webmail", closed),
+        ]
+        .map(|(key, value)| (key.to_string(), value))
+        .into();
+        let mut conn = rmail_common::settings::open(&db).unwrap();
+        rmail_common::settings::update(&mut conn, &changes).unwrap();
+        let mut state = api::AdminState::new(
+            root,
+            Some(db.to_string_lossy().into_owned()),
+            test_admin(),
+            ReadinessConfig::default(),
+        );
+        state.config_path = Some(config.to_string_lossy().into_owned());
+        Arc::new(state)
+    }
+
+    /// As `rmail_ctl doctor` would see it, with the same DNS. The console is
+    /// given the answers, so that no test asks a real name server.
+    async fn checkup_as_doctor(state: &api::AdminState) -> rmail_common::checkup::Report {
+        use rmail_common::checkup;
+        let local = checkup::Local::gather(state.config_path.as_ref().unwrap()).unwrap();
+        let zone = rmail_common::test_support::Zone::of("mail.example.com", "93.184.215.14");
+        let probes = checkup::probe(&zone, &local, &checkup::Options::default()).await;
+        let report = checkup::evaluate(&local, Some(&probes));
+        state.checkup.put(probes).await;
+        report
+    }
+
+    fn json_body(response: &str) -> serde_json::Value {
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_console_says_what_doctor_says() {
+        let td = tempdir().unwrap();
+        let state = checkup_state(td.path());
+        let doctor = checkup_as_doctor(&state).await;
+        assert!(doctor.checks.len() > 30);
+        let get = || "GET /api/checkup HTTP/1.1\r\nHost: localhost\r\n\r\n".to_string();
+        let first = json_body(&send_to_state(state.clone(), "t", get()).await);
+        assert_eq!(
+            first["checks"],
+            serde_json::to_value(&doctor.checks).unwrap()
+        );
+        assert_eq!(
+            first["summary"],
+            serde_json::to_value(doctor.summary).unwrap()
+        );
+
+        // Asked again at once, it does not look anything up again.
+        let again = post("/api/checkup", "", "");
+        let again = json_body(&send_to_state(state.clone(), "t", again).await);
+        assert_eq!(again["looked_up_at"], first["looked_up_at"]);
+    }
+
+    #[tokio::test]
+    async fn advice_is_dismissed_in_the_console_and_problems_are_not() {
+        let td = tempdir().unwrap();
+        let state = checkup_state(td.path());
+        checkup_as_doctor(&state).await;
+        let send = async |action: &str, id: &str| {
+            let body = serde_json::json!({ "id": id }).to_string();
+            let request = post(&format!("/api/checkup/{action}"), &body, "");
+            send_to_state(state.clone(), "t", request).await
+        };
+        let dismissed = |report: &serde_json::Value| {
+            let checks = report["checks"].as_array().unwrap();
+            let check = checks.iter().find(|it| it["id"] == "sending_limits");
+            check.unwrap()["dismissed"].as_bool().unwrap()
+        };
+        assert!(dismissed(&json_body(
+            &send("dismiss", "sending_limits").await
+        )));
+        let doctor = checkup_as_doctor(&state).await;
+        assert_eq!(doctor.summary.dismissed, 1);
+        assert!(!dismissed(&json_body(
+            &send("restore", "sending_limits").await
+        )));
+        for id in ["certificate", "nonsense", ""] {
+            let refused = send("dismiss", id).await;
+            assert!(refused.starts_with("HTTP/1.1 409"), "{refused}");
+        }
+        assert_eq!(checkup_as_doctor(&state).await.summary.dismissed, 0);
+    }
+
+    #[tokio::test]
+    async fn the_checkup_is_for_admins() {
+        let td = tempdir().unwrap();
+        let mut state = checkup_state(td.path());
+        Arc::get_mut(&mut state).unwrap().file_admin =
+            Some(("admin".into(), hash("correct horse battery")));
+        let basic = base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            "admin:correct horse battery",
+        );
+        for path in [
+            "/api/checkup",
+            "/api/checkup/dismiss",
+            "/api/checkup/restore",
+        ] {
+            let anonymous = send_to_state(state.clone(), "t", post(path, "{}", "")).await;
+            assert!(anonymous.starts_with("HTTP/1.1 401"), "{anonymous}");
+            // Neither lookups nor dismissals can be set off by another site.
+            let no_csrf = format!(
+                "POST {path} HTTP/1.1\r\nAuthorization: Basic {basic}\r\nContent-Length: 2\r\n\r\n{{}}"
+            );
+            let no_csrf = send_to_state(state.clone(), "t", no_csrf).await;
+            assert!(no_csrf.starts_with("HTTP/1.1 403"), "{no_csrf}");
+        }
+        let anonymous = "GET /api/checkup HTTP/1.1\r\n\r\n".to_string();
+        let anonymous = send_to_state(state.clone(), "t", anonymous).await;
+        assert!(anonymous.starts_with("HTTP/1.1 401"), "{anonymous}");
     }
 
     #[tokio::test]

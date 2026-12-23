@@ -350,7 +350,10 @@ pub struct DomainSummary {
 /// Per-domain totals of the authenticated reports whose period lies at or
 /// after `since`, sorted by domain.
 pub fn summary(db_path: &Path, since: i64) -> Result<Vec<DomainSummary>> {
-    let conn = crate::sqlite_pool::connection(db_path)?;
+    summary_in(&*crate::sqlite_pool::connection(db_path)?, since)
+}
+
+pub(crate) fn summary_in(conn: &rusqlite::Connection, since: i64) -> Result<Vec<DomainSummary>> {
     let mut statement = conn.prepare(
         "SELECT domain, reporter, begin_at, end_at, messages, passed, failing \
          FROM dmarc_received_reports WHERE authenticated = 1 AND begin_at >= ?1 \

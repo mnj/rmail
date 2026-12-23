@@ -1034,7 +1034,10 @@ pub fn is_local_domain<P: AsRef<Path>>(path: P, domain: &str) -> Result<bool> {
 
 /// Every domain with a mailbox, an alias with targets or a catchall, sorted.
 pub fn local_domains<P: AsRef<Path>>(path: P) -> Result<Vec<String>> {
-    let conn = Connection::open(path)?;
+    local_domains_in(&*Connection::open(path)?)
+}
+
+pub(crate) fn local_domains_in(conn: &rusqlite::Connection) -> Result<Vec<String>> {
     let mut stmt = conn.prepare(
         "SELECT lower(substr(address, instr(address, '@') + 1)) AS d FROM mailboxes WHERE instr(address, '@') > 0
          UNION SELECT lower(substr(address, instr(address, '@') + 1)) FROM aliases WHERE instr(address, '@') > 0 AND targets != '[]'

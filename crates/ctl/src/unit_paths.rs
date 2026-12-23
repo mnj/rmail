@@ -13,6 +13,7 @@
 //! a link or a setting leads to has to be approved by name.
 
 use anyhow::{Context, Result};
+use rmail_common::shell;
 use rmail_common::terminal::printable;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -260,8 +261,13 @@ impl Rules {
                     path.clone(),
                     format!(
                         "it leads to {real:?}, and a compromised service could have made it do \
-                         so; if it is your doing: sudo rmail_ctl service paths --allow {}",
-                        quoted(&real)
+                         so; {}",
+                        shell::path(&real).map_or_else(
+                            || "if it is your doing, give the directory another name".to_string(),
+                            |real| format!(
+                                "if it is your doing: sudo rmail_ctl service paths --allow {real}"
+                            )
+                        )
                     ),
                 )),
                 Err(why) => closed.push((path.clone(), format!("{real:?}: {why}"))),
@@ -280,18 +286,6 @@ struct Asked {
     found: Vec<PathBuf>,
     /// Those the administrator approved.
     allowed: BTreeSet<PathBuf>,
-}
-
-/// `path` as a word for a shell.
-fn quoted(path: &Path) -> String {
-    let text = path.display().to_string();
-    if text
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || "/._-".contains(c))
-    {
-        return text;
-    }
-    format!("'{}'", text.replace('\'', "'\\''"))
 }
 
 /// `path` as a word of `ReadWritePaths=`. The `-` lets the unit start while
@@ -736,12 +730,6 @@ mod tests {
                 "{text}"
             );
         }
-    }
-
-    #[test]
-    fn commands_to_copy_are_quoted() {
-        assert_eq!(quoted(Path::new("/srv/a-b_c.d")), "/srv/a-b_c.d");
-        assert_eq!(quoted(Path::new("/srv/$(x) 'y")), "'/srv/$(x) '\\''y'");
     }
 
     #[test]

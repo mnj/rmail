@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod doctor;
 mod unit_paths;
 
 const RMAIL_SYSTEMD_UNITS: &[&str] = &[
@@ -236,6 +237,21 @@ enum Commands {
         #[arg(long)]
         config: Option<String>,
     },
+    /// Check that this server is safe, reachable and backed up, and say what to
+    /// do about what is not
+    ///
+    /// Changes nothing and sends no mail. The admin console shows the same
+    /// list on its Overview.
+    ///
+    /// Exit status: 0 when all is well or there is only advice, 1 for
+    /// warnings, 2 for problems, 3 when the check could not be made.
+    Doctor {
+        #[command(flatten)]
+        args: doctor::DoctorArgs,
+        /// optional config path (defaults to RMAIL_CONFIG or /etc/rmail/config.toml)
+        #[arg(long)]
+        config: Option<String>,
+    },
     /// Show or change database-managed settings (the same ones the admin UI edits)
     Settings {
         #[command(subcommand)]
@@ -340,7 +356,7 @@ enum SettingsAction {
     List,
     /// Print one setting as JSON
     Get { key: String },
-    /// Store a setting. VALUE is JSON (e.g. 42, true, ["[::]:25"]) or plain text
+    /// Store a setting. VALUE is JSON (e.g. 42, true, ["0.0.0.0:25", "[::]:25"]) or plain text
     Set { key: String, value: String },
     /// Remove a stored setting so its default applies
     Unset { key: String },
@@ -650,20 +666,34 @@ fn offsite_target(
 const RESTART_WANTED: i32 = 75;
 
 fn main() -> std::process::ExitCode {
-    match start(Cli::parse().command) {
-        Ok(()) => std::process::ExitCode::SUCCESS,
+    // The statuses of the setup check mean something to monitoring, so a
+    // mistake in its arguments must not look like a finding.
+    let checking = std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "doctor");
+    let failure = if checking { doctor::COULD_NOT_RUN } else { 1 };
+    let cli = Cli::try_parse().unwrap_or_else(|error| {
+        if checking && error.use_stderr() {
+            let _ = error.print();
+            std::process::exit(i32::from(failure));
+        }
+        error.exit()
+    });
+    match start(cli.command) {
+        Ok(status) => status.into(),
         Err(error) => {
             // It may quote a server that refused something.
             eprintln!(
                 "Error: {}",
                 terminal::printable_lines(&format!("{error:?}"))
             );
-            std::process::ExitCode::FAILURE
+            failure.into()
         }
     }
 }
 
-fn start(command: Commands) -> Result<()> {
+/// Carry the command out and return the exit status.
+fn start(command: Commands) -> Result<u8> {
     if let Commands::Acme {
         action:
             AcmeAction::Issue {
@@ -674,7 +704,7 @@ fn start(command: Commands) -> Result<()> {
     } = &command
         && privileges::is_root()
     {
-        return issue_as_root();
+        return issue_as_root().map(|()| 0);
     }
     // A key to import may be one only root can read.
     let import = match &command {
@@ -818,6 +848,7 @@ impl Commands {
             | Commands::Dkim { config, .. }
             | Commands::Feedback { config, .. }
             | Commands::SendDmarcReports { config }
+            | Commands::Doctor { config, .. }
             | Commands::Settings { config, .. }
             | Commands::SearchReindex { config, .. }
             | Commands::AdminPassword { config, .. }
@@ -835,8 +866,11 @@ fn mail_root_or_default(mail_root: Option<String>) -> Result<String> {
     mail_root.map_or_else(default_mail_root, Ok)
 }
 
-async fn run(command: Commands, import: Option<String>) -> Result<()> {
+async fn run(command: Commands, import: Option<String>) -> Result<u8> {
     match command {
+        Commands::Doctor { args, config } => {
+            return doctor::run(args, &config.unwrap_or_else(default_config_path)).await;
+        }
         Commands::Hash { password } => {
             let mut rng = OsRng;
             let salt = SaltString::generate(&mut rng);
@@ -1003,7 +1037,7 @@ async fn run(command: Commands, import: Option<String>) -> Result<()> {
                 )?
             {
                 println!("Nothing was deleted");
-                return Ok(());
+                return Ok(0);
             }
             let removed = rmail_common::accounts::remove(
                 Path::new(&cfg.global.db_path),
@@ -1030,7 +1064,7 @@ async fn run(command: Commands, import: Option<String>) -> Result<()> {
                 )?
             {
                 println!("Nothing was deleted");
-                return Ok(());
+                return Ok(0);
             }
             let removed = rmail_common::accounts::remove_domain(
                 Path::new(&cfg.global.db_path),
@@ -1414,6 +1448,21 @@ async fn run(command: Commands, import: Option<String>) -> Result<()> {
                     .collect(),
             };
             let size = |bytes: u64| format!("{:.1} MB", bytes as f64 / 1_000_000.0);
+            // For the setup check. The backup is what matters, so failing to
+            // note how it went does not fail it.
+            let note = |kind, place: &str, worked| {
+                let noted = rmail_common::backup_state::record(
+                    &sources.db,
+                    kind,
+                    place,
+                    worked,
+                    now_secs(),
+                );
+                if let Err(error) = noted {
+                    eprintln!("Could not note the outcome of the backup: {error:#}");
+                }
+            };
+            use rmail_common::backup_state::Kind;
             match action {
                 BackupAction::Create { file, account } => {
                     let out = std::path::Path::new(&file);
@@ -1424,13 +1473,20 @@ async fn run(command: Commands, import: Option<String>) -> Result<()> {
                         None => rmail_common::backup::create_full(&sources, out)?,
                     };
                     println!("{file}: {} files, {}", summary.files, size(summary.bytes));
+                    if account.is_none() {
+                        let dir = out.parent().filter(|dir| !dir.as_os_str().is_empty());
+                        let dir = dir.unwrap_or(Path::new(".")).display().to_string();
+                        note(Kind::Local, &dir, true);
+                    }
                 }
                 BackupAction::Rotate { dir, keep } => {
-                    let (out, summary) = rmail_common::backup::create_in_dir(
+                    let made = rmail_common::backup::create_in_dir(
                         &sources,
                         std::path::Path::new(&dir),
                         keep,
-                    )?;
+                    );
+                    note(Kind::Local, &dir, made.is_ok());
+                    let (out, summary) = made?;
                     println!(
                         "{}: {} files, {}",
                         out.display(),
@@ -1442,9 +1498,9 @@ async fn run(command: Commands, import: Option<String>) -> Result<()> {
                     if let Some(target) =
                         rmail_common::offsite::target(&cfg.backup_upload, &sources.mail_root)?
                     {
-                        let pruned = target
-                            .upload_and_prune(&out, cfg.backup_upload.keep)
-                            .await
+                        let uploaded = target.upload_and_prune(&out, cfg.backup_upload.keep).await;
+                        note(Kind::Offsite, &target.describe(), uploaded.is_ok());
+                        let pruned = uploaded
                             .with_context(|| format!("uploading to {}", target.describe()))?;
                         println!("uploaded to {}", target.describe());
                         for name in pruned {
@@ -1455,6 +1511,7 @@ async fn run(command: Commands, import: Option<String>) -> Result<()> {
                 BackupAction::Upload { file } => {
                     let target = offsite_target(&cfg, &sources)?;
                     let name = target.upload(std::path::Path::new(&file)).await?;
+                    note(Kind::Offsite, &target.describe(), true);
                     println!("uploaded {name} to {}", target.describe());
                 }
                 BackupAction::Remote => {
@@ -1632,7 +1689,7 @@ async fn run(command: Commands, import: Option<String>) -> Result<()> {
             run_acme(action, &cfg).await?;
         }
     }
-    Ok(())
+    Ok(0)
 }
 
 /// Accounts whose directory book a sync could not update; webmail's
@@ -2591,7 +2648,24 @@ fn run_settings(
 
 #[cfg(test)]
 mod tests {
-    use super::{ServiceCommandOptions, normalize_unit_name, selected_units, take_restart_request};
+    use super::{
+        Cli, ServiceCommandOptions, normalize_unit_name, selected_units, take_restart_request,
+    };
+
+    #[test]
+    fn the_setup_check_prints_commands_that_exist() {
+        for command in rmail_common::test_support::PRINTED_COMMANDS {
+            if command.starts_with("rmail_ctl ")
+                && let Err(error) = <Cli as clap::Parser>::try_parse_from(command.split(' '))
+            {
+                panic!("{command}: {error}");
+            }
+        }
+        assert!(normalize_unit_name("backup").is_err());
+        for service in rmail_common::settings::SERVICES {
+            normalize_unit_name(service).unwrap();
+        }
+    }
 
     #[test]
     fn normalizes_service_short_names() {

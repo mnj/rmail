@@ -253,9 +253,11 @@ pub fn removal_unfinished(db: &Path, address: &str) -> Result<bool> {
 /// new one's would be. Run in the transaction that makes it.
 pub(crate) fn refuse_unfinished(conn: &Connection, address: &str) -> Result<()> {
     if unfinished(conn, address)?.is_some() {
+        let finish =
+            crate::shell::command("; finish it with `rmail_ctl delete-mailbox {}`", &[address]);
         bail!(
-            "removing the earlier mailbox {address} is not finished; \
-             finish it with `rmail_ctl delete-mailbox {address}`"
+            "removing the earlier mailbox {address} is not finished{}",
+            finish.unwrap_or_default()
         );
     }
     Ok(())
@@ -924,6 +926,11 @@ mod tests {
             "account_removals",
             "what is left to do of a removal, deleted when it is done",
         ),
+        (
+            "dismissed_checks",
+            "the administrator's choices and what they were about; a domain's too",
+        ),
+        ("backup_state", "when the server's data was last copied"),
         ("settings", "the server's"),
         ("settings_changes", "the server's"),
         ("settings_meta", "the server's"),

@@ -207,50 +207,13 @@ async fn outlook(State(state): State<Shared>, headers: HeaderMap, body: Bytes) -
     ([(header::CONTENT_TYPE, "text/xml; charset=utf-8")], xml).into_response()
 }
 
-/// One hosted domain's suggested DNS records and the DKIM keys behind them.
-pub(super) struct DomainRecords {
-    pub domain: String,
-    pub records: Vec<discovery::DnsRecord>,
-    pub dkim: Vec<dkim::DkimKey>,
-}
-
-/// The records every hosted domain should publish, sorted by domain. A
-/// domain is hosted when it has mailboxes, aliases, a catchall or a DKIM key.
-pub(super) fn suggested_records(config: &Config, db: &str) -> anyhow::Result<Vec<DomainRecords>> {
-    let endpoints = ServiceEndpoints::from_global(&config.global);
-    let keys = dkim::list_keys(std::path::Path::new(db))?;
-    let mut domains = rmail_common::db::local_domains(db)?;
-    domains.extend(keys.iter().map(|key| key.domain.clone()));
-    domains.sort();
-    domains.dedup();
-    Ok(domains
-        .into_iter()
-        .map(|domain| {
-            let dkim = keys
-                .iter()
-                .filter(|key| key.domain == domain)
-                .cloned()
-                .collect::<Vec<_>>();
-            let mut records = discovery::dns_records(
-                &domain,
-                &endpoints,
-                config.security.mta_sts_mode,
-                config.security.mta_sts_max_age_secs,
-                &format!("postmaster@{domain}"),
-            );
-            records.extend(dkim.iter().map(|key| discovery::DnsRecord {
-                name: key.dns_name(),
-                kind: "TXT",
-                value: key.dns_record.clone(),
-                purpose: "DKIM public key that verifies this server's signatures",
-            }));
-            DomainRecords {
-                domain,
-                records,
-                dkim,
-            }
-        })
-        .collect())
+/// The records every hosted domain should publish, sorted by domain.
+pub(super) fn suggested_records(
+    config: &Config,
+    db: &str,
+) -> anyhow::Result<Vec<discovery::DomainRecords>> {
+    let conn = rmail_common::sqlite_pool::connection(std::path::Path::new(db))?;
+    discovery::suggested_records(config, &conn)
 }
 
 /// DNS records to publish, per hosted domain.

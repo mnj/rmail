@@ -12,6 +12,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
+use crate::terminal::{printable, printable_path};
+
 /// The account the package and the documented source install create.
 const SERVICE_USER: &str = "rmail";
 
@@ -36,7 +38,7 @@ pub fn become_data_owner(mail_root: Option<&Path>, db_path: Option<&Path>) -> Re
             if let Err(error) = path.try_exists()
                 && error.kind() == io::ErrorKind::PermissionDenied
             {
-                bail!("no access to {}: run this with sudo", path.display());
+                bail!("no access to {}: run this with sudo", printable_path(path));
             }
         }
         return Ok(false);
@@ -58,7 +60,7 @@ pub fn become_data_owner(mail_root: Option<&Path>, db_path: Option<&Path>) -> Re
         .map(|path| owner_of(&path).map(|uid| (path, uid)))
         .collect::<Result<Vec<_>>>()?;
     let service = Account::by_name(SERVICE_USER)?.map(|account| account.uid);
-    let uid = common_owner(&owned, service)?;
+    let uid = common_owner(&owned, service, |uid| advice(mail_root, db_path, uid))?;
     if uid == 0 {
         return Ok(false);
     }
@@ -90,58 +92,115 @@ pub fn can_read_or_create(path: &Path) -> bool {
 /// `path`, or the nearest directory above it that exists.
 fn existing(path: &Path) -> Result<PathBuf> {
     let path =
-        std::path::absolute(path).with_context(|| format!("resolving {}", path.display()))?;
+        std::path::absolute(path).with_context(|| format!("resolving {}", printable_path(path)))?;
     for candidate in path.ancestors() {
         if candidate
             .try_exists()
-            .with_context(|| format!("reading {}", candidate.display()))?
+            .with_context(|| format!("reading {}", printable_path(candidate)))?
         {
             return Ok(candidate.to_path_buf());
         }
     }
-    bail!("{} is not on this machine", path.display())
+    bail!("{} is not on this machine", printable_path(&path))
 }
 
 /// The user id `path` belongs to. A symbolic link on the way must belong to
 /// root or to that same user: otherwise whoever may change the link would be
 /// choosing the user root turns into.
 fn owner_of(path: &Path) -> Result<u32> {
-    let read = |error: io::Error| anyhow::anyhow!("reading {}: {error}", path.display());
+    let read = |error: io::Error| anyhow::anyhow!("reading {}: {error}", printable_path(path));
     let uid = std::fs::metadata(path).map_err(read)?.uid();
     for part in path.ancestors() {
         let link = std::fs::symlink_metadata(part).map_err(read)?;
         if link.is_symlink() && link.uid() != 0 && link.uid() != uid {
             bail!(
-                "{} is a link made by user id {} to data of user id {uid}; refusing to follow it as root",
-                part.display(),
-                link.uid()
+                "{} is a link made by {} to data of {}; refusing to follow it as root",
+                printable_path(part),
+                whose(link.uid()),
+                whose(uid)
             );
         }
     }
     Ok(uid)
 }
 
+/// How to give the data to user `uid`. A command may know only one of the two
+/// places; the other is then the one that the configuration has with it.
+fn advice(mail_root: Option<&Path>, db_path: Option<&Path>, uid: u32) -> String {
+    let set_up = crate::config::StoragePaths::read(&crate::config::default_config_path()).ok();
+    let set_up = set_up.filter(|paths| {
+        mail_root.is_none_or(|it| it == Path::new(&paths.mail_root))
+            && db_path.is_none_or(|it| it == Path::new(&paths.db_path))
+    });
+    let mail_root = mail_root.or(set_up.as_ref().map(|paths| Path::new(&paths.mail_root)));
+    let db_path = db_path.or(set_up.as_ref().map(|paths| Path::new(&paths.db_path)));
+    match (mail_root, db_path) {
+        (Some(mail_root), Some(db_path)) if mail_root.is_dir() && db_path.is_file() => {
+            crate::checkup::advise_owner(mail_root, db_path, uid)
+        }
+        (Some(_), Some(_)) => format!(
+            "Create the mail folder and the database first, as {}.",
+            whose(uid)
+        ),
+        _ => "Look at whose files these are before you change that.".to_string(),
+    }
+}
+
+/// User `uid` as an administrator knows them.
+fn whose(uid: u32) -> String {
+    match user(uid) {
+        _ if uid == 0 => "root".to_string(),
+        Some((name, _)) => format!("the account {} (user id {uid})", printable(&name)),
+        None => format!("user id {uid}"),
+    }
+}
+
 /// The one user id that owns everything in `owned`. `service` is the service
-/// user's id, on a machine that has that account.
-fn common_owner(owned: &[(PathBuf, u32)], service: Option<u32>) -> Result<u32> {
-    let fix = format!(
-        "give the data to the user the services run as: chown -R {SERVICE_USER}:{SERVICE_USER} <directory>"
-    );
+/// user's id, on a machine that has that account. `advise` says how to give
+/// the data to a user.
+fn common_owner(
+    owned: &[(PathBuf, u32)],
+    service: Option<u32>,
+    advise: impl Fn(u32) -> String,
+) -> Result<u32> {
     let Some((first, uid)) = owned.first() else {
         bail!("no data directory to take the owner of");
     };
+    let mut users = owned.iter().map(|(_, uid)| *uid).filter(|uid| *uid != 0);
+    // Data that is one user's but for what root made or copied is that user's.
+    let meant = users
+        .next()
+        .or(service)
+        .filter(|meant| users.all(|uid| uid == *meant));
+    let fix = || match meant {
+        Some(meant) => {
+            let mut wrong = owned
+                .iter()
+                .filter(|(_, uid)| *uid != meant)
+                .map(|(path, _)| printable_path(path))
+                .collect::<Vec<_>>();
+            wrong.dedup();
+            let wrong = wrong.join(" and ");
+            let advice = advise(meant);
+            format!("{wrong} should belong to {}. {advice}", whose(meant))
+        }
+        None => "all of it should belong to the user the services run as".to_string(),
+    };
     if let Some((path, other)) = owned.iter().find(|(_, other)| other != uid) {
         bail!(
-            "{} belongs to user id {uid} but {} to user id {other}; {fix}",
-            first.display(),
-            path.display()
+            "{} belongs to {} but {} to {}; {}",
+            printable_path(first),
+            whose(*uid),
+            printable_path(path),
+            whose(*other),
+            fix()
         );
     }
     if *uid == 0 && service.is_some() {
         bail!(
-            "{} belongs to root, so the services could not use what this command writes; \
-             create the data directories and {fix}",
-            first.display()
+            "{} belongs to root, so the services could not use what this command writes; {}",
+            printable_path(first),
+            fix()
         );
     }
     Ok(*uid)
@@ -150,6 +209,65 @@ fn common_owner(owned: &[(PathBuf, u32)], service: Option<u32>) -> Result<u32> {
 /// The user and group id of the user the services run as, where there is one.
 pub fn service_ids() -> Result<Option<(u32, u32)>> {
     Ok(Account::by_name(SERVICE_USER)?.map(|account| (account.uid, account.gid)))
+}
+
+/// The id of the user called `name`.
+pub(crate) fn uid_of(name: &str) -> Result<Option<u32>> {
+    Ok(Account::by_name(name)?.map(|account| account.uid))
+}
+
+/// The name of user `uid` and the groups it is in, its own first. `None` for
+/// an id without an account.
+pub(crate) fn user(uid: u32) -> Option<(String, Vec<u32>)> {
+    let account = Account::by_uid(uid).ok()??;
+    let mut groups: Vec<libc::gid_t> = vec![0; 64];
+    loop {
+        let mut count = groups.len() as libc::c_int;
+        // SAFETY: the name is a valid C string, and `count` says how many ids
+        // there is room for.
+        let found = unsafe {
+            libc::getgrouplist(
+                account.name.as_ptr(),
+                account.gid as _,
+                groups.as_mut_ptr() as _,
+                &mut count,
+            )
+        };
+        let count = usize::try_from(count).unwrap_or(0);
+        if found >= 0 {
+            groups.truncate(count);
+            break;
+        }
+        if count <= groups.len() {
+            return None;
+        }
+        groups.resize(count, 0);
+    }
+    Some((account.name.to_string_lossy().into_owned(), groups))
+}
+
+/// The C library answers from one buffer that every thread shares.
+fn names_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The name of group `gid`, or the number where it has none.
+pub(crate) fn group_name(gid: u32) -> String {
+    let _one_at_a_time = names_lock();
+    // SAFETY: getgrgid has no preconditions; the entry is read before another
+    // group lookup.
+    unsafe {
+        let entry = libc::getgrgid(gid);
+        if entry.is_null() {
+            gid.to_string()
+        } else {
+            CStr::from_ptr((*entry).gr_name)
+                .to_string_lossy()
+                .into_owned()
+        }
+    }
 }
 
 struct Account {
@@ -176,6 +294,7 @@ impl Account {
     /// # Safety
     /// `lookup` returns null or a valid passwd entry.
     unsafe fn from_passwd(lookup: impl FnOnce() -> *mut libc::passwd) -> Result<Option<Self>> {
+        let _one_at_a_time = names_lock();
         // SAFETY: errno is this thread's own. A null entry with errno unset
         // means there is no such account.
         unsafe {
@@ -254,35 +373,90 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn the_owner_is_the_one_all_the_data_belongs_to() {
-        let data = owned(&[("/opt/rmail/mail", 990), ("/opt/rmail/config", 990)]);
-        assert_eq!(common_owner(&data, Some(990)).unwrap(), 990);
-        // Another service user is fine as long as the data agrees.
-        assert_eq!(common_owner(&data, Some(5)).unwrap(), 990);
+    /// What `common_owner` says, with the user it would give the data to.
+    fn said(data: &[(PathBuf, u32)], service: Option<u32>) -> std::result::Result<u32, String> {
+        common_owner(data, service, |uid| format!("Give it to {uid}."))
+            .map_err(|error| error.to_string())
     }
 
     #[test]
-    fn a_database_root_created_is_refused_with_the_way_to_fix_it() {
+    fn the_owner_is_the_one_all_the_data_belongs_to() {
+        let data = owned(&[("/opt/rmail/mail", 990), ("/opt/rmail/config", 990)]);
+        assert_eq!(said(&data, Some(990)), Ok(990));
+        // Another service user is fine as long as the data agrees.
+        assert_eq!(said(&data, Some(5)), Ok(990));
+    }
+
+    #[test]
+    fn data_of_two_users_is_refused_with_what_is_wrong() {
         let data = owned(&[
             ("/opt/rmail/mail", 990),
             ("/opt/rmail/config", 990),
             ("/opt/rmail/config/rmail.db", 0),
         ]);
-        let error = common_owner(&data, Some(990)).unwrap_err().to_string();
-        assert!(
-            error.contains("/opt/rmail/config/rmail.db to user id 0"),
-            "{error}"
-        );
-        assert!(error.contains("chown -R rmail:rmail"), "{error}");
+        let error = said(&data, Some(990)).unwrap_err();
+        for part in [
+            "/opt/rmail/config/rmail.db to root; ".to_string(),
+            format!(
+                "; /opt/rmail/config/rmail.db should belong to {}. Give it to 990.",
+                whose(990)
+            ),
+        ] {
+            assert!(error.contains(&part), "{error}");
+        }
+
+        // A new disk on the mail folder, which is named and nothing else,
+        // whoever the user of the data is.
+        let data = owned(&[("/srv/mail", 0), ("/srv/db", 7), ("/srv/db/rmail.db", 7)]);
+        for service in [None, Some(990)] {
+            let error = said(&data, service).unwrap_err();
+            let end = format!("; /srv/mail should belong to {}. Give it to 7.", whose(7));
+            assert!(error.ends_with(&end), "{error}");
+        }
+
+        // Nobody can say whose it should be.
+        let data = owned(&[("/srv/mail", 8), ("/srv/db", 7)]);
+        let error = said(&data, Some(7)).unwrap_err();
+        assert!(!error.contains("Give it"), "{error}");
     }
 
     #[test]
     fn data_owned_by_root_is_refused_only_where_there_is_a_service_user() {
         let data = owned(&[("/opt/rmail/mail", 0)]);
-        assert!(common_owner(&data, Some(990)).is_err());
-        assert_eq!(common_owner(&data, None).unwrap(), 0);
-        assert!(common_owner(&[], None).is_err());
+        assert!(
+            said(&data, Some(990))
+                .unwrap_err()
+                .contains("Give it to 990.")
+        );
+        assert_eq!(said(&data, None), Ok(0));
+        assert!(said(&[], None).is_err());
+    }
+
+    /// A service can give a folder any name. In root's terminal it must not
+    /// look like something that was said by the tool.
+    #[test]
+    fn a_name_cannot_forge_a_line_of_its_own() {
+        let name = "/srv/a\nsudo chown -R mallory /etc\u{1b}[2J\u{202e}";
+        for data in [
+            owned(&[(name, 990), ("/srv/db", 0)]),
+            owned(&[("/srv/db", 990), (name, 0)]),
+            owned(&[(name, 0)]),
+            owned(&[(name, 7), ("/srv/db", 8)]),
+        ] {
+            let error = said(&data, Some(990)).unwrap_err();
+            assert!(error.contains("mallory"), "{error}");
+            assert_eq!(crate::terminal::printable(&error), error);
+        }
+        let error = existing(Path::new("/dev/null/a\nb")).unwrap_err();
+        let error = format!("{error:#}");
+        assert_eq!(crate::terminal::printable(&error), error);
+    }
+
+    #[test]
+    fn data_that_is_in_order_is_not_looked_through() {
+        let data = owned(&[("/srv/mail", 990), ("/srv/db", 990)]);
+        let uid = common_owner(&data, Some(990), |_| panic!("there is nothing to advise"));
+        assert_eq!(uid.unwrap(), 990);
     }
 
     #[test]
@@ -300,6 +474,19 @@ mod tests {
         let refused = become_data_owner(Some(dir.path()), Some(&db));
         std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert!(refused.unwrap_err().to_string().contains("with sudo"));
+    }
+
+    #[test]
+    fn a_user_is_in_its_own_group() {
+        // SAFETY: neither has preconditions.
+        let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        // The user of a container may have no account.
+        if let Some((name, groups)) = user(uid) {
+            assert!(!name.is_empty());
+            assert!(groups.contains(&gid) || !groups.is_empty());
+        }
+        assert_eq!(user(u32::MAX - 7), None);
+        assert_eq!(group_name(u32::MAX - 7), (u32::MAX - 7).to_string());
     }
 
     #[test]
