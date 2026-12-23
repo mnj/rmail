@@ -19,7 +19,12 @@
 //!   changed. It happens when the directory's own timestamp changed, once more
 //!   [`SETTLE`] later (another file can arrive within the resolution of that
 //!   timestamp), and every [`RELIST`] in any case, for a record that was
-//!   edited in place, which its directory does not show.
+//!   edited in place, which its directory does not show. Only the record is
+//!   compared: a message file replaced under the name it had keeps its place
+//!   until it is claimed, which reads it again. rMail writes a message once.
+//! - **A listing that fails changes nothing.** The messages known so far can
+//!   still be claimed, and the directory is listed again [`UNREADABLE_PAUSE`]
+//!   later.
 //! - **Listing takes at most a tenth of the time.** In a busy queue the
 //!   directory changes with every message. After a listing the index rests ten
 //!   times as long as it took, but no longer than [`MAX_PAUSE`]: with a
@@ -32,6 +37,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -51,6 +57,8 @@ const SETTLE: Duration = Duration::from_secs(3);
 const RELIST: Duration = Duration::from_secs(60);
 /// The longest pause between two listings of a queue that keeps changing.
 const MAX_PAUSE: Duration = Duration::from_secs(5);
+/// The pause after a listing that failed, perhaps for want of file handles.
+const UNREADABLE_PAUSE: Duration = Duration::from_secs(1);
 /// How often an idle worker looks at the queue.
 const POLL: Duration = Duration::from_secs(5);
 
@@ -82,6 +90,8 @@ struct Listing {
     generation: Option<u64>,
     at: Instant,
     took: Duration,
+    /// The directory could not be read, or not to its end.
+    failed: bool,
     /// An earlier listing, at least [`SETTLE`] before, saw the same generation.
     settled: bool,
 }
@@ -103,6 +113,9 @@ pub struct QueueIndex {
     /// Files opened so far, for tests.
     #[cfg(test)]
     pub(crate) opened: usize,
+    /// Listings fail after this many entries, for tests.
+    #[cfg(test)]
+    fail_after: Option<usize>,
 }
 
 impl QueueIndex {
@@ -119,6 +132,8 @@ impl QueueIndex {
             listings: 0,
             #[cfg(test)]
             opened: 0,
+            #[cfg(test)]
+            fail_after: None,
         }
     }
 
@@ -220,7 +235,8 @@ impl QueueIndex {
             return true;
         };
         let age = last.at.elapsed();
-        (age >= SETTLE && !last.settled)
+        last.failed
+            || (age >= SETTLE && !last.settled)
             || age >= RELIST
             || generation(&self.queue) != last.generation
     }
@@ -228,7 +244,11 @@ impl QueueIndex {
     fn pause_left(&self) -> Duration {
         self.last.as_ref().map_or(Duration::ZERO, |last| {
             let rested = last.at.elapsed().saturating_sub(last.took);
-            (last.took * 10).min(MAX_PAUSE).saturating_sub(rested)
+            let pause = match last.failed {
+                true => UNREADABLE_PAUSE,
+                false => (last.took * 10).min(MAX_PAUSE),
+            };
+            pause.saturating_sub(rested)
         })
     }
 
@@ -240,9 +260,52 @@ impl QueueIndex {
         let now = now_seconds();
         self.listings += 1;
         let listing = self.listings;
-        // A queue that cannot be read is empty, as it is before the first
-        // message; the next look tries again.
-        for entry in fs::read_dir(&self.queue).into_iter().flatten().flatten() {
+        let failed = self.list_entries(listing, now).is_err();
+        if !failed {
+            let gone = self
+                .known
+                .iter()
+                .filter(|(_, known)| known.listing != listing)
+                .map(|(name, _)| name.clone())
+                .collect::<Vec<_>>();
+            for name in gone {
+                self.forget(&name);
+            }
+        }
+        let settled = !failed
+            && self.last.as_ref().is_some_and(|last| {
+                !last.failed
+                    && last.generation == generation
+                    && (last.settled || at - last.at >= SETTLE)
+            });
+        self.last = Some(Listing {
+            generation,
+            at,
+            took: at.elapsed(),
+            failed,
+            settled,
+        });
+    }
+
+    /// Take in what is new or changed in the directory, and mark all that is
+    /// there as seen by this `listing`.
+    fn list_entries(&mut self, listing: u64, now: i64) -> io::Result<()> {
+        let entries = match fs::read_dir(&self.queue) {
+            Ok(entries) => entries,
+            // Before the first message there is no queue.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        #[cfg(test)]
+        let mut left = self.fail_after;
+        for entry in entries {
+            #[cfg(test)]
+            if let Some(left) = &mut left {
+                *left = left
+                    .checked_sub(1)
+                    .ok_or_else(|| io::Error::other("too many open files"))?;
+            }
+            let entry = entry?;
             let name = entry.file_name();
             if Path::new(&name).extension() != Some(OsStr::new("eml")) {
                 continue;
@@ -266,24 +329,7 @@ impl QueueIndex {
                 self.put(name, message, record, now);
             }
         }
-        let gone = self
-            .known
-            .iter()
-            .filter(|(_, known)| known.listing != listing)
-            .map(|(name, _)| name.clone())
-            .collect::<Vec<_>>();
-        for name in gone {
-            self.forget(&name);
-        }
-        let settled = self.last.as_ref().is_some_and(|last| {
-            last.generation == generation && (last.settled || at - last.at >= SETTLE)
-        });
-        self.last = Some(Listing {
-            generation,
-            at,
-            took: at.elapsed(),
-            settled,
-        });
+        Ok(())
     }
 
     /// Read a message's place in the queue from its files, or `None` when it
@@ -766,6 +812,39 @@ mod tests {
         fs::write(json, serde_json::to_vec(&control(0, 1, None)).unwrap()).unwrap();
         age(&mut index, RELIST);
         assert_eq!(name_of(&index.claim(1).unwrap().unwrap()), "b.eml");
+    }
+
+    /// The index stays as it was, and the directory is not taken as seen.
+    #[test]
+    fn a_listing_that_fails_changes_nothing_and_is_repeated() {
+        for fail_after in [0, 2] {
+            let queue = Queue::new();
+            let later = control(0, 5, Some(now_seconds() + 10_000));
+            queue.add("a.eml", "a.test", Some(&control(0, 1, None)));
+            queue.add("b.eml", "a.test", Some(&control(0, 2, None)));
+            queue.add("later.eml", "a.test", Some(&later));
+            let mut index = queue.index();
+            index.list();
+            queue.add("urgent.eml", "a.test", Some(&control(9, 3, None)));
+            age(&mut index, RELIST);
+            index.fail_after = Some(fail_after);
+            index.list();
+            consistent(&index);
+            for known in ["a.eml", "b.eml", "later.eml"] {
+                assert!(index.known.contains_key(OsStr::new(known)), "{known}");
+            }
+            // Neither at once, again and again, nor a minute later.
+            let wait = index.look_again();
+            assert!(wait > UNREADABLE_PAUSE / 2 && wait <= UNREADABLE_PAUSE);
+
+            index.fail_after = None;
+            age(&mut index, UNREADABLE_PAUSE);
+            for name in ["urgent.eml", "a.eml", "b.eml"] {
+                assert_eq!(name_of(&index.claim(9).unwrap().unwrap()), name);
+            }
+            assert!(index.claim(9).unwrap().is_none());
+            consistent(&index);
+        }
     }
 
     #[test]
