@@ -2,7 +2,10 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_ENGINE;
 use once_cell::sync::Lazy;
 use rand::RngCore;
-use std::{net::IpAddr, time::Duration};
+use std::{
+    net::{IpAddr, SocketAddr},
+    time::Duration,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SaslSecurity {
@@ -88,6 +91,8 @@ pub(crate) struct AuthPolicy {
     timeouts: SessionTimeouts,
     /// RFC 9738 MESSAGELIMIT; `None` when unlimited.
     message_limit: Option<usize>,
+    /// A certificate is configured, whether or not it could be loaded.
+    tls_configured: bool,
 }
 
 impl Default for AuthPolicy {
@@ -102,6 +107,7 @@ impl Default for AuthPolicy {
             max_commands_per_minute: 300,
             timeouts: SessionTimeouts::default(),
             message_limit: None,
+            tls_configured: false,
         }
     }
 }
@@ -136,6 +142,7 @@ impl AuthPolicy {
             max_commands_per_minute: 300,
             timeouts: SessionTimeouts::default(),
             message_limit: None,
+            tls_configured: false,
         })
     }
 
@@ -163,6 +170,18 @@ impl AuthPolicy {
         Ok(policy)
     }
 
+    pub(crate) fn requiring_tls(mut self, tls_configured: bool) -> Self {
+        self.tls_configured = tls_configured;
+        self
+    }
+
+    /// Whether a plaintext session may sign in at all, with SCRAM. With a
+    /// certificate configured but unusable, a client that wanted STARTTLS
+    /// finds none and would settle for plaintext, mail and all.
+    pub(crate) fn plaintext_sign_in(&self, starttls: bool, peer: Option<SocketAddr>) -> bool {
+        starttls || !self.tls_configured || peer.is_some_and(|peer| peer.ip().is_loopback())
+    }
+
     fn from_names_without_oauth(names: &[String]) -> anyhow::Result<Self> {
         if names.is_empty() {
             anyhow::bail!("security.imap_sasl_mechanisms must not be empty");
@@ -185,6 +204,7 @@ impl AuthPolicy {
             max_commands_per_minute: 300,
             timeouts: SessionTimeouts::default(),
             message_limit: None,
+            tls_configured: false,
         })
     }
 

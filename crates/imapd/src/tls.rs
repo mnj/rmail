@@ -64,14 +64,9 @@ pub fn reload_tls_context(
 mod tests {
     use super::*;
     use rmail_common::config::TlsMinimumVersion;
-    use std::io::Cursor;
-    use std::time::SystemTime;
     use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
     use tokio_rustls::TlsConnector;
-    use tokio_rustls::rustls::client::{ServerCertVerified, ServerCertVerifier};
-    use tokio_rustls::rustls::{
-        Certificate, ClientConfig, Error as TlsError, RootCertStore, ServerName,
-    };
+    use tokio_rustls::rustls::pki_types::ServerName;
 
     #[test]
     fn policy_rejects_unknown_and_version_incompatible_suites() {
@@ -121,31 +116,6 @@ mod tests {
         assert!(!Arc::ptr_eq(receiver.borrow().as_ref().unwrap(), &initial));
     }
 
-    struct PinnedCertificateAndOcsp {
-        certificate: Vec<u8>,
-        ocsp: Vec<u8>,
-    }
-
-    impl ServerCertVerifier for PinnedCertificateAndOcsp {
-        fn verify_server_cert(
-            &self,
-            end_entity: &Certificate,
-            _intermediates: &[Certificate],
-            _server_name: &ServerName,
-            _scts: &mut dyn Iterator<Item = &[u8]>,
-            ocsp_response: &[u8],
-            _now: SystemTime,
-        ) -> Result<ServerCertVerified, TlsError> {
-            if end_entity.0 == self.certificate && ocsp_response == self.ocsp {
-                Ok(ServerCertVerified::assertion())
-            } else {
-                Err(TlsError::General(
-                    "unexpected certificate or OCSP staple".to_string(),
-                ))
-            }
-        }
-    }
-
     #[tokio::test]
     async fn configured_ocsp_response_is_stapled_in_handshake() {
         let (cert_path, key_path) = rmail_common::test_support::localhost_cert();
@@ -158,18 +128,7 @@ mod tests {
             ..TlsPolicy::default()
         };
         let server = load_tls_context_with_policy(cert_path, key_path, &policy).unwrap();
-        let certificates =
-            rustls_pemfile::certs(&mut Cursor::new(std::fs::read(cert_path).unwrap())).unwrap();
-        let mut client_config = ClientConfig::builder()
-            .with_safe_defaults()
-            .with_root_certificates(RootCertStore::empty())
-            .with_no_client_auth();
-        client_config
-            .dangerous()
-            .set_certificate_verifier(Arc::new(PinnedCertificateAndOcsp {
-                certificate: certificates[0].clone(),
-                ocsp,
-            }));
+        let client_config = rmail_common::test_support::tls_client_config(&ocsp);
         let connector = TlsConnector::from(Arc::new(client_config));
         let (client_io, server_io) = duplex(16 * 1024);
         let server_task = tokio::spawn(async move {

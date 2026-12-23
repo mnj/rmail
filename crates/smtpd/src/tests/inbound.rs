@@ -241,7 +241,7 @@ async fn signed_in_users_are_not_held_to_their_own_dmarc_policy() {
 async fn only_port_25_enforces_dmarc() {
     use crate::listener::{ListenerContext, run_listener};
     use tokio_rustls::TlsConnector;
-    use tokio_rustls::rustls::ServerName;
+    use tokio_rustls::rustls::pki_types::ServerName;
 
     let from = "user@example.test";
     let fixture = Fixture::new();

@@ -2105,7 +2105,6 @@ async fn command_preflight_enforces_greeting_transaction_and_auth_order() {
 async fn starttls_rejects_pipelined_plaintext_without_losing_commands() {
     let (td, mail_root, db_path) = setup_mailbox();
     let server_config = tokio_rustls::rustls::ServerConfig::builder()
-        .with_safe_defaults()
         .with_no_client_auth()
         .with_cert_resolver(Arc::new(
             tokio_rustls::rustls::server::ResolvesServerCertUsingSni::new(),
@@ -2158,7 +2157,7 @@ async fn starttls_rejects_pipelined_plaintext_without_losing_commands() {
 #[tokio::test]
 async fn starttls_completes_real_handshake_and_requires_fresh_ehlo() {
     use tokio_rustls::TlsConnector;
-    use tokio_rustls::rustls::ServerName;
+    use tokio_rustls::rustls::pki_types::ServerName;
 
     let (_td, mail_root, db_path) = setup_mailbox();
     let (cert_path, key_path) = rmail_common::test_support::localhost_cert();
@@ -2360,53 +2359,17 @@ async fn auth_scram_sha256_verifies_a_real_client_proof() {
 /// Client configuration that trusts exactly the test certificate, and that
 /// certificate's DER bytes.
 fn pinned_tls_client_config() -> (tokio_rustls::rustls::ClientConfig, Vec<u8>) {
-    use std::io::Cursor;
-    use std::time::SystemTime;
-    use tokio_rustls::rustls::client::{ServerCertVerified, ServerCertVerifier};
-    use tokio_rustls::rustls::{
-        Certificate, ClientConfig, Error as TlsError, RootCertStore, ServerName,
-    };
-
-    struct PinnedCertificate(Vec<u8>);
-    impl ServerCertVerifier for PinnedCertificate {
-        fn verify_server_cert(
-            &self,
-            end_entity: &Certificate,
-            _intermediates: &[Certificate],
-            _server_name: &ServerName,
-            _scts: &mut dyn Iterator<Item = &[u8]>,
-            _ocsp_response: &[u8],
-            _now: SystemTime,
-        ) -> Result<ServerCertVerified, TlsError> {
-            if end_entity.0 == self.0 {
-                Ok(ServerCertVerified::assertion())
-            } else {
-                Err(TlsError::General(
-                    "TLS test received unexpected certificate".to_string(),
-                ))
-            }
-        }
-    }
-
-    let (cert_path, _) = rmail_common::test_support::localhost_cert();
-    let certificate_pem = std::fs::read(cert_path).expect("certificate");
-    let certificates =
-        rustls_pemfile::certs(&mut Cursor::new(certificate_pem)).expect("parse certificate");
-    let mut client_config = ClientConfig::builder()
-        .with_safe_defaults()
-        .with_root_certificates(RootCertStore::empty())
-        .with_no_client_auth();
-    client_config
-        .dangerous()
-        .set_certificate_verifier(Arc::new(PinnedCertificate(certificates[0].clone())));
-    (client_config, certificates[0].clone())
+    (
+        rmail_common::test_support::tls_client_config(&[]),
+        rmail_common::test_support::localhost_cert_der().to_vec(),
+    )
 }
 
 #[tokio::test]
 async fn auth_scram_sha256_plus_binds_to_the_tls_certificate_and_detects_downgrade() {
     use sha2::{Digest, Sha256};
     use tokio_rustls::TlsConnector;
-    use tokio_rustls::rustls::ServerName;
+    use tokio_rustls::rustls::pki_types::ServerName;
 
     let (_td, mail_root, db_path) = setup_mailbox();
     let (cert_path, key_path) = rmail_common::test_support::localhost_cert();
@@ -2519,7 +2482,7 @@ async fn auth_scram_sha256_plus_binds_to_the_tls_certificate_and_detects_downgra
 #[tokio::test]
 async fn auth_scram_sha256_plus_accepts_tls_exporter_binding_on_tls13() {
     use tokio_rustls::TlsConnector;
-    use tokio_rustls::rustls::{ProtocolVersion, ServerName};
+    use tokio_rustls::rustls::{ProtocolVersion, pki_types::ServerName};
 
     let (_td, mail_root, db_path) = setup_mailbox();
     let (cert_path, key_path) = rmail_common::test_support::localhost_cert();

@@ -1232,7 +1232,18 @@ TLS policy is configured once with the `global.tls.*` settings. `minimum_version
 `"1.2"` (the default, enabling TLS 1.2 and 1.3) or `"1.3"`. `cipher_suites` may be left empty for
 Rustls safe defaults or set to an allow-list of Rustls cipher-suite names. Unknown suites, a suite
 set incompatible with the selected protocol versions, partial cert/key configuration, and invalid
-replacement certificates fail validation.
+replacement certificates fail validation. The private key is a PEM file in PKCS#8, PKCS#1 (`RSA PRIVATE KEY`) or
+SEC1 (`EC PRIVATE KEY`) form, without a passphrase. Of several keys in the file, the one that belongs
+to the certificate is used, and a chain in the wrong order is put right.
+
+A certificate and key that cannot be used, for example because they do not belong together, never
+stop incoming mail. A running service keeps the pair it has. A service that starts logs
+`tls_unavailable` with the reason and the repair, and runs without TLS: port 25 takes mail but does
+not offer STARTTLS, ports 465, 993 and 995 close every connection, nobody can sign in over an
+unencrypted connection from another machine, and the admin console and webmail use the self-signed
+certificate. The files are looked at every 30 seconds, so a repaired pair is used within a minute
+and without a restart (a changed setting needs one). With automatic certificates on, a key that does
+not belong to the certificate also makes rMail request a new pair.
 
 Set `ocsp_response` to a DER-encoded OCSP response file to staple it on every TLS service. The file
 must be non-empty and no larger than 1 MiB; keep it with the certificate rather than under `/run`,

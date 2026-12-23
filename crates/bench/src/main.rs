@@ -1,7 +1,6 @@
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, Subcommand};
 use serde::Serialize;
-use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -9,9 +8,13 @@ use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
 use tokio::net::TcpStream;
-use tokio_rustls::rustls::client::{ServerCertVerified, ServerCertVerifier};
+use tokio_rustls::rustls::client::danger::{
+    HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
+};
+use tokio_rustls::rustls::crypto::{ring, verify_tls12_signature, verify_tls13_signature};
+use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName, UnixTime, pem::PemObject};
 use tokio_rustls::rustls::{
-    Certificate, ClientConfig, Error as TlsError, RootCertStore, ServerName,
+    ClientConfig, DigitallySignedStruct, Error as TlsError, RootCertStore, SignatureScheme,
 };
 
 #[derive(Parser)]
@@ -208,16 +211,16 @@ async fn imaps_connect(connection: &ImapConnection) -> Result<BufReader<TimedStr
     let pem = tokio::fs::read(certificate_path)
         .await
         .with_context(|| format!("reading certificate {}", certificate_path.display()))?;
-    let certificates =
-        rustls_pemfile::certs(&mut Cursor::new(pem)).context("parsing CA certificate")?;
+    let certificates = CertificateDer::pem_slice_iter(&pem)
+        .collect::<Result<Vec<_>, _>>()
+        .context("parsing CA certificate")?;
     if certificates.is_empty() {
         bail!("CA certificate file contains no certificates");
     }
     let mut config = ClientConfig::builder()
-        .with_safe_defaults()
         .with_root_certificates(if connection.ca_cert.is_some() {
             let mut roots = RootCertStore::empty();
-            let (added, _) = roots.add_parsable_certificates(&certificates);
+            let (added, _) = roots.add_parsable_certificates(certificates.iter().cloned());
             if added == 0 {
                 bail!("CA certificate file contains no usable certificates");
             }
@@ -235,7 +238,7 @@ async fn imaps_connect(connection: &ImapConnection) -> Result<BufReader<TimedStr
         .await
         .with_context(|| format!("connecting to {}", connection.address))?;
     tcp.set_nodelay(true)?;
-    let name = ServerName::try_from(connection.server_name.as_str())
+    let name = ServerName::try_from(connection.server_name.clone())
         .map_err(|_| anyhow!("invalid TLS server name"))?;
     let tls = tokio_rustls::TlsConnector::from(Arc::new(config))
         .connect(name, tcp)
@@ -265,25 +268,51 @@ async fn imaps_connect(connection: &ImapConnection) -> Result<BufReader<TimedStr
     Ok(reader)
 }
 
-struct PinnedCertificate(Vec<u8>);
+#[derive(Debug)]
+struct PinnedCertificate(CertificateDer<'static>);
 
 impl ServerCertVerifier for PinnedCertificate {
     fn verify_server_cert(
         &self,
-        end_entity: &Certificate,
-        _intermediates: &[Certificate],
-        _server_name: &ServerName,
-        _scts: &mut dyn Iterator<Item = &[u8]>,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
         _ocsp_response: &[u8],
-        _now: std::time::SystemTime,
+        _now: UnixTime,
     ) -> std::result::Result<ServerCertVerified, TlsError> {
-        if end_entity.0 == self.0 {
+        if *end_entity == self.0 {
             Ok(ServerCertVerified::assertion())
         } else {
             Err(TlsError::General(
                 "IMAPS peer certificate does not match --pinned-cert".to_string(),
             ))
         }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, TlsError> {
+        let algorithms = ring::default_provider().signature_verification_algorithms;
+        verify_tls12_signature(message, cert, dss, &algorithms)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, TlsError> {
+        let algorithms = ring::default_provider().signature_verification_algorithms;
+        verify_tls13_signature(message, cert, dss, &algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        ring::default_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
     }
 }
 

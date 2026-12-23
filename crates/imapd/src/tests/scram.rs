@@ -34,7 +34,6 @@ fn scram_account(dir: &tempfile::TempDir) -> (PathBuf, PathBuf) {
 /// handshake (the session is marked encrypted).
 fn fake_tls_context() -> Arc<crate::tls::TlsContext> {
     let server_config = tokio_rustls::rustls::ServerConfig::builder()
-        .with_safe_defaults()
         .with_no_client_auth()
         .with_cert_resolver(Arc::new(
             tokio_rustls::rustls::server::ResolvesServerCertUsingSni::new(),
@@ -196,23 +195,6 @@ async fn scram_unknown_users_get_a_stable_fake_challenge_and_fail_at_client_fina
     task.await.expect("join").expect("server");
 }
 
-#[derive(Debug)]
-struct AcceptAnyCertificate;
-
-impl tokio_rustls::rustls::client::ServerCertVerifier for AcceptAnyCertificate {
-    fn verify_server_cert(
-        &self,
-        _end_entity: &tokio_rustls::rustls::Certificate,
-        _intermediates: &[tokio_rustls::rustls::Certificate],
-        _server_name: &tokio_rustls::rustls::ServerName,
-        _scts: &mut dyn Iterator<Item = &[u8]>,
-        _ocsp_response: &[u8],
-        _now: std::time::SystemTime,
-    ) -> Result<tokio_rustls::rustls::client::ServerCertVerified, tokio_rustls::rustls::Error> {
-        Ok(tokio_rustls::rustls::client::ServerCertVerified::assertion())
-    }
-}
-
 #[tokio::test]
 async fn scram_plus_verifies_tls_exporter_binding_over_tls13() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -239,17 +221,11 @@ async fn scram_plus_verifies_tls_exporter_binding_over_tls13() {
         )
         .await
     });
-    let mut client_config = tokio_rustls::rustls::ClientConfig::builder()
-        .with_safe_defaults()
-        .with_root_certificates(tokio_rustls::rustls::RootCertStore::empty())
-        .with_no_client_auth();
-    client_config
-        .dangerous()
-        .set_certificate_verifier(Arc::new(AcceptAnyCertificate));
+    let client_config = rmail_common::test_support::tls_client_config(&[]);
     let connector = tokio_rustls::TlsConnector::from(Arc::new(client_config));
     let client = connector
         .connect(
-            tokio_rustls::rustls::ServerName::try_from("localhost").unwrap(),
+            tokio_rustls::rustls::pki_types::ServerName::try_from("localhost").unwrap(),
             client_io,
         )
         .await

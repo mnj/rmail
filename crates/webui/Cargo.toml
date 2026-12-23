@@ -16,10 +16,9 @@ qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 argon2 = "0.5"
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
-rustls-pemfile = "1.0"
 sha2 = "0.10"
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
-rmail_common = { path = "../common", features = ["insecure-plaintext-passwords"] }
+rmail_common = { path = "../common", features = ["insecure-plaintext-passwords", "test-support"] }
 tempfile = "3.5"

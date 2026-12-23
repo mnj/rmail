@@ -59,7 +59,7 @@ async fn run() -> Result<()> {
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("/usr/share/rmail/webmail"));
     let bind_addrs = cfg.global.webmail_listeners();
-    let tls = rmail_common::tls::web_tls_channel(&cfg.global)?;
+    let tls = rmail_common::tls::web_tls_channel(&cfg.global, "webmail")?;
     let secure_cookies = tls.1.borrow().is_some() || cfg.global.tls.web_http_only;
     let shutdown = GracefulShutdown::new();
     let state = Arc::new(api::AppState {

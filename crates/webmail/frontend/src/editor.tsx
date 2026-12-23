@@ -94,7 +94,8 @@ function sanitize(html: string): DocumentFragment {
     FORBID_TAGS: ['style', 'form', 'input', 'button', 'textarea', 'select', 'option', 'svg', 'math', 'iframe', 'object', 'embed', 'audio', 'video', 'meta', 'link', 'base', 'title'],
     FORBID_ATTR: ['id', 'name', 'contenteditable', 'srcset', 'background'],
   });
-  return document.importNode(fragment, true);
+  // Null when nothing could be parsed.
+  return fragment ? document.importNode(fragment, true) : document.createDocumentFragment();
 }
 
 function readAsDataUrl(blob: Blob): Promise<string> {

@@ -152,10 +152,45 @@ export type Shown = {
   attachments: { filename: string; mimeType: string; contentId: string | null; inline: boolean; content: Uint8Array }[];
 };
 
+const FIELD = /^(?:From |[!-9;-~]*[ \t]*:)/;
+const CONTENT_FIELD = /^(?:content-[a-z-]+|mime-version)[ \t]*:/i;
+
+/**
+ * `entity` without lines that are no header fields but stand between them.
+ * postal-mime takes such a line for the start of the body and would show the
+ * rest of the header, and HTML as its source. Only where a field about the
+ * content follows: otherwise the body may indeed start there.
+ */
+function withoutStrayHeaderLines(entity: string): string {
+  const lines = entity.split(/(?<=\n)/);
+  const boundaries = new Set<string>();
+  const out: string[] = [];
+  for (let at = 0; at < lines.length;) {
+    let end = at;
+    while (end < lines.length && !/^\r?\n?$/.test(lines[end])) end++;
+    const header = lines.slice(at, end);
+    let last = header.length - 1;
+    while (last >= 0 && !CONTENT_FIELD.test(header[last])) last--;
+    let stray = false;
+    header.forEach((line, index) => {
+      if (!/^[ \t]/.test(line)) stray = index < last && !FIELD.test(line);
+      if (!stray) out.push(line);
+    });
+    const boundary = param(parseEntity(header.join('')).headers.get('content-type'), 'boundary');
+    if (boundary) boundaries.add(`--${boundary}`);
+    // On to the header of the next part.
+    for (at = end; at < lines.length;) {
+      out.push(lines[at]);
+      if (boundaries.has(lines[at++].trimEnd())) break;
+    }
+  }
+  return out.join('');
+}
+
 /** A decrypted entity as the reader shows it. */
 export async function readEntity(entity: string): Promise<Shown> {
   const PostalMime = (await import('postal-mime')).default;
-  const parsed = await PostalMime.parse(binaryToBytes(entity));
+  const parsed = await PostalMime.parse(binaryToBytes(withoutStrayHeaderLines(entity)));
   return {
     text: parsed.text ?? '',
     html: parsed.html ?? null,

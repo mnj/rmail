@@ -1,20 +1,26 @@
 use crate::config::{Global, TlsMinimumVersion, TlsPolicy};
 use anyhow::Context;
-use rustls_pemfile::{certs, pkcs8_private_keys, rsa_private_keys};
-use std::{fs, fs::File, io::BufReader, sync::Arc};
+use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+use std::{fs, sync::Arc};
 use tokio_rustls::{
     TlsAcceptor,
-    rustls::{Certificate, PrivateKey, ServerConfig, SupportedCipherSuite},
+    rustls::{
+        ServerConfig, SupportedCipherSuite,
+        crypto::{CryptoProvider, ring},
+        sign::{CertifiedKey, SigningKey, SingleCertAndKey},
+    },
 };
+use x509_parser::prelude::{FromDer, SubjectPublicKeyInfo, X509Certificate};
 
 #[derive(Clone)]
 pub struct ServerTlsContext {
     pub acceptor: TlsAcceptor,
 }
 
+/// A certificate chain, its own certificate first, and the key to it.
 pub struct ServerTlsMaterial {
-    pub certificates: Vec<Certificate>,
-    pub private_key: PrivateKey,
+    pub certificates: Vec<CertificateDer<'static>>,
+    pub private_key: Arc<dyn SigningKey>,
     pub leaf_der: Vec<u8>,
     pub ocsp_response: Vec<u8>,
 }
@@ -24,28 +30,108 @@ const MAX_OCSP_RESPONSE_BYTES: u64 = 1024 * 1024;
 pub type ServerTlsSender = tokio::sync::watch::Sender<Option<Arc<ServerTlsContext>>>;
 pub type ServerTlsReceiver = tokio::sync::watch::Receiver<Option<Arc<ServerTlsContext>>>;
 
-pub fn web_tls_channel(global: &Global) -> anyhow::Result<(ServerTlsSender, ServerTlsReceiver)> {
+/// TLS for a web server. A configured certificate that cannot be loaded is
+/// replaced by the self-signed one: the consoles are where it is repaired and
+/// renewed, so they must come up.
+pub fn web_tls_channel(
+    global: &Global,
+    component: &'static str,
+) -> anyhow::Result<(ServerTlsSender, ServerTlsReceiver)> {
     let context = if global.tls.web_http_only {
         None
     } else {
-        match (&global.tls_cert, &global.tls_key) {
-            (None, None) => Some(self_signed_context(global)?),
-            (Some(cert), Some(key)) => Some(load_server_tls_context(cert, key, &global.tls)?),
-            _ => anyhow::bail!("TLS certificate and key must both be configured"),
+        let effect = "HTTPS uses a self-signed certificate, which browsers warn about";
+        let configured = load_configured(global, component, effect, |cert, key| {
+            load_server_tls_context(cert, key, &global.tls)
+        });
+        match configured {
+            Configured::Loaded(context) => Some(context),
+            Configured::Not => Some(self_signed_context(global, &global.tls)?),
+            Configured::Broken => {
+                // The cipher suites or the OCSP response may be what is wrong.
+                let policy = TlsPolicy {
+                    cipher_suites: Vec::new(),
+                    ocsp_response: None,
+                    ..global.tls.clone()
+                };
+                Some(self_signed_context(global, &policy)?)
+            }
         }
     };
     Ok(tokio::sync::watch::channel(context))
 }
 
+/// What became of the certificate and key in the settings when a service
+/// started.
+pub enum Configured<T> {
+    /// None are configured.
+    Not,
+    /// They are configured but cannot be used; the log says why.
+    Broken,
+    Loaded(T),
+}
+
+impl<T> Configured<T> {
+    pub fn is_configured(&self) -> bool {
+        !matches!(self, Self::Not)
+    }
+
+    pub fn loaded(self) -> Option<T> {
+        match self {
+            Self::Loaded(context) => Some(context),
+            Self::Not | Self::Broken => None,
+        }
+    }
+}
+
+/// Load the configured certificate and key with `load` when a service starts.
+///
+/// A pair that cannot be used must not keep the service from starting: mail
+/// would stop arriving. The service then runs without TLS, `effect` says what
+/// that means for it, and [`spawn_reloader`] takes the pair into use once it
+/// is repaired.
+pub fn load_configured<T>(
+    global: &Global,
+    component: &'static str,
+    effect: &str,
+    load: impl FnOnce(&str, &str) -> anyhow::Result<T>,
+) -> Configured<T> {
+    let loaded = match (&global.tls_cert, &global.tls_key) {
+        (None, None) => return Configured::Not,
+        (Some(cert), Some(key)) => load(cert, key),
+        _ => Err(anyhow::anyhow!(
+            "global.tls_cert and global.tls_key must be configured together"
+        )),
+    };
+    match loaded {
+        Ok(context) => Configured::Loaded(context),
+        Err(error) => {
+            crate::structured_log!("error", component, "tls_unavailable", {
+                "error": format!("{error:#}"),
+                "certificate": global.tls_cert,
+                "key": global.tls_key,
+                "effect": effect,
+                "repair": "put a certificate and the private key that belongs to it at these paths, or renew the certificate \
+                    in the console; the pair is taken into use within a minute, without a restart, but changed settings need one. These two commands print \
+                    the same for a matching pair: `openssl x509 -noout -pubkey -in CERTIFICATE` and `openssl pkey -pubout -in KEY`",
+            });
+            Configured::Broken
+        }
+    }
+}
+
 /// TLS for the web consoles when no certificate is configured: a self-signed
 /// one kept in `<mail_root>/tls` so browsers see the same certificate across
 /// restarts. Configure `global.tls_cert`/`tls_key` (or ACME) to replace it.
-fn self_signed_context(global: &Global) -> anyhow::Result<Arc<ServerTlsContext>> {
+fn self_signed_context(
+    global: &Global,
+    policy: &TlsPolicy,
+) -> anyhow::Result<Arc<ServerTlsContext>> {
     let dir = std::path::Path::new(&global.mail_root).join("tls");
     let cert = dir.join("selfsigned.pem");
     let key = dir.join("selfsigned.key");
     let (cert_path, key_path) = (cert.to_string_lossy(), key.to_string_lossy());
-    if let Ok(context) = load_server_tls_context(&cert_path, &key_path, &global.tls) {
+    if let Ok(context) = load_server_tls_context(&cert_path, &key_path, policy) {
         return Ok(context);
     }
     let mut names = vec![
@@ -60,13 +146,18 @@ fn self_signed_context(global: &Global) -> anyhow::Result<Arc<ServerTlsContext>>
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     std::fs::write(&cert, generated.cert.pem())
         .with_context(|| format!("writing {}", cert.display()))?;
-    write_private(&key, generated.key_pair.serialize_pem().as_bytes())
+    let key_pem = generated.key_pair.serialize_pem();
+    write_private(&key, key_pem.as_bytes())
         .with_context(|| format!("writing {}", key.display()))?;
     crate::structured_log!("warn", "tls", "self_signed_generated", {
         "certificate": cert_path,
-        "hint": "no global.tls_cert is configured; browsers will warn until a real certificate is installed",
+        "hint": "browsers will warn until a real certificate is installed (global.tls_cert)",
     });
-    load_server_tls_context(&cert_path, &key_path, &global.tls)
+    // Not from the files: the other web server may just be writing its own.
+    let ocsp = read_ocsp_response(policy.ocsp_response.as_deref())?;
+    let pem = generated.cert.pem();
+    let material = server_tls_material(pem.as_bytes(), key_pem.as_bytes(), ocsp)?;
+    server_tls_context(material, policy)
 }
 
 fn write_private(path: &std::path::Path, contents: &[u8]) -> std::io::Result<()> {
@@ -94,23 +185,53 @@ pub fn spawn_web_tls_reloader(
     let (Some(cert_path), Some(key_path)) = (cert_path, key_path) else {
         return;
     };
-    let Ok(mut trigger) = ReloadTrigger::new(&cert_path, &key_path, &policy) else {
+    let Ok(trigger) = ReloadTrigger::new(&cert_path, &key_path, &policy) else {
         crate::structured_log!("error", component, "tls_reload_handler_failed", {});
         return;
     };
+    // Until this works, a self-signed certificate is in use for want of it.
+    let loaded = reload_server_tls_context(&sender, &cert_path, &key_path, &policy).is_ok();
+    spawn_reloader(component, trigger, loaded, move || {
+        reload_server_tls_context(&sender, &cert_path, &key_path, &policy)
+    });
+}
+
+/// Reload a service's certificate whenever `trigger` says so. A pair that
+/// cannot be used leaves the one in use alone. With none in use (`loaded` is
+/// false), it is also tried again at every check: what was wrong may not show
+/// on the files, such as their permissions.
+pub fn spawn_reloader(
+    component: &'static str,
+    mut trigger: ReloadTrigger,
+    loaded: bool,
+    mut reload: impl FnMut() -> anyhow::Result<()> + Send + 'static,
+) -> tokio::task::JoinHandle<()> {
+    trigger.retry = !loaded;
     tokio::spawn(async move {
+        let mut last_error = None;
         loop {
             let reason = trigger.next().await;
-            match reload_server_tls_context(&sender, &cert_path, &key_path, &policy) {
+            match reload() {
                 Ok(()) => {
-                    crate::structured_log!("info", component, "tls_reloaded", { "reason": reason })
+                    trigger.retry = false;
+                    crate::structured_log!("info", component, "tls_reloaded", { "reason": reason });
                 }
                 Err(error) => {
-                    crate::structured_log!("error", component, "tls_reload_failed", { "reason": reason, "error": format!("{error:#}"), "action": "keeping current TLS bundle" })
+                    let error = Some(format!("{error:#}"));
+                    // Startup has reported the first failure of a retry.
+                    if reason != "retry" || (last_error.is_some() && last_error != error) {
+                        let action = if trigger.retry {
+                            "still without the configured certificate"
+                        } else {
+                            "keeping current TLS bundle"
+                        };
+                        crate::structured_log!("error", component, "tls_reload_failed", { "reason": reason, "error": error, "action": action });
+                    }
+                    last_error = error;
                 }
             }
         }
-    });
+    })
 }
 
 /// How often certificate files are checked for changes.
@@ -139,6 +260,8 @@ pub struct ReloadTrigger {
     files: Vec<std::path::PathBuf>,
     seen: Vec<FileFingerprint>,
     poll: tokio::time::Interval,
+    /// Trigger at every check, not only when something changed.
+    retry: bool,
 }
 
 impl ReloadTrigger {
@@ -161,6 +284,7 @@ impl ReloadTrigger {
             files,
             seen,
             poll,
+            retry: false,
         })
     }
 
@@ -168,7 +292,8 @@ impl ReloadTrigger {
         self.files.iter().map(|path| fingerprint(path)).collect()
     }
 
-    /// Wait for the next reason to reload: `"signal"` or `"files_changed"`.
+    /// Wait for the next reason to reload: `"signal"`, `"files_changed"` or
+    /// `"retry"`.
     pub async fn next(&mut self) -> &'static str {
         loop {
             #[cfg(unix)]
@@ -187,6 +312,9 @@ impl ReloadTrigger {
             }
             let mut current = self.current();
             if current == self.seen {
+                if self.retry {
+                    return "retry";
+                }
                 continue;
             }
             loop {
@@ -209,6 +337,13 @@ pub fn load_server_tls_context(
     policy: &TlsPolicy,
 ) -> anyhow::Result<Arc<ServerTlsContext>> {
     let material = load_server_tls_material(cert_path, key_path, policy.ocsp_response.as_deref())?;
+    server_tls_context(material, policy)
+}
+
+fn server_tls_context(
+    material: ServerTlsMaterial,
+    policy: &TlsPolicy,
+) -> anyhow::Result<Arc<ServerTlsContext>> {
     let config = build_server_config(material, policy)?;
     Ok(Arc::new(ServerTlsContext {
         acceptor: TlsAcceptor::from(Arc::new(config)),
@@ -220,46 +355,145 @@ pub fn load_server_tls_material(
     key_path: &str,
     ocsp_path: Option<&str>,
 ) -> anyhow::Result<ServerTlsMaterial> {
-    let mut cert_reader = BufReader::new(File::open(cert_path).context("opening cert file")?);
-    let certificates = certs(&mut cert_reader).context("reading certs")?;
+    let certificates = fs::read(cert_path).context("opening cert file")?;
+    let keys = fs::read(key_path).context("opening key file")?;
+    server_tls_material(&certificates, &keys, read_ocsp_response(ocsp_path)?)
+}
+
+fn read_ocsp_response(path: Option<&str>) -> anyhow::Result<Vec<u8>> {
+    let Some(path) = path else {
+        return Ok(Vec::new());
+    };
+    let metadata = fs::metadata(path).context("reading OCSP response metadata")?;
+    if metadata.len() == 0 {
+        anyhow::bail!("OCSP response file is empty");
+    }
+    if metadata.len() > MAX_OCSP_RESPONSE_BYTES {
+        anyhow::bail!("OCSP response exceeds 1 MiB safety limit");
+    }
+    fs::read(path).context("reading DER OCSP response")
+}
+
+#[derive(Debug)]
+struct KeyMismatch;
+
+impl std::fmt::Display for KeyMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the private key does not belong to the certificate")
+    }
+}
+
+impl std::error::Error for KeyMismatch {}
+
+/// Whether both files can be read but do not belong together.
+pub fn is_mismatched(cert_path: &std::path::Path, key_path: &std::path::Path) -> bool {
+    let (Ok(certificates), Ok(keys)) = (fs::read(cert_path), fs::read(key_path)) else {
+        return false;
+    };
+    server_tls_material(&certificates, &keys, Vec::new()).is_err_and(|e| e.is::<KeyMismatch>())
+}
+
+/// Find the certificate and the key that belong together. Files may hold
+/// several keys, and chains with the intermediate certificate first.
+fn server_tls_material(
+    cert_pem: &[u8],
+    key_pem: &[u8],
+    ocsp_response: Vec<u8>,
+) -> anyhow::Result<ServerTlsMaterial> {
+    let mut certificates = CertificateDer::pem_slice_iter(cert_pem)
+        .collect::<Result<Vec<_>, _>>()
+        .context("reading certs")?;
     if certificates.is_empty() {
         anyhow::bail!("no certificates found in cert file");
     }
-    let leaf_der = certificates[0].clone();
-    let certificates = certificates.into_iter().map(Certificate).collect();
-
-    let mut key_reader = BufReader::new(File::open(key_path).context("opening key file")?);
-    let mut keys = pkcs8_private_keys(&mut key_reader).context("reading pkcs8 keys")?;
+    let mut keys = PrivateKeyDer::pem_slice_iter(key_pem)
+        .collect::<Result<Vec<_>, _>>()
+        .context("reading the private key")?;
     if keys.is_empty() {
-        let mut key_reader =
-            BufReader::new(File::open(key_path).context("reopening key file for rsa")?);
-        keys = rsa_private_keys(&mut key_reader).context("reading rsa keys")?;
+        let encrypted = String::from_utf8_lossy(key_pem).contains("BEGIN ENCRYPTED PRIVATE KEY");
+        anyhow::bail!(if encrypted {
+            "the private key is protected by a passphrase; rMail needs it without one"
+        } else {
+            "no private keys found in key file"
+        });
     }
-    let private_key = keys
-        .into_iter()
-        .next()
-        .map(PrivateKey)
-        .context("no private keys found in key file")?;
-
-    let ocsp_response = match ocsp_path {
-        Some(path) => {
-            let metadata = fs::metadata(path).context("reading OCSP response metadata")?;
-            if metadata.len() == 0 {
-                anyhow::bail!("OCSP response file is empty");
-            }
-            if metadata.len() > MAX_OCSP_RESPONSE_BYTES {
-                anyhow::bail!("OCSP response exceeds 1 MiB safety limit");
-            }
-            fs::read(path).context("reading DER OCSP response")?
+    keys.sort_by_key(|key| match key {
+        PrivateKeyDer::Pkcs8(_) => 0,
+        PrivateKeyDer::Pkcs1(_) => 1,
+        _ => 2,
+    });
+    let mut usable = Vec::new();
+    let mut unusable = None;
+    for key in keys {
+        match ring::sign::any_supported_type(&key) {
+            Ok(key) => usable.push(key),
+            Err(error) => unusable = Some(error),
         }
-        None => Vec::new(),
+    }
+    if let (true, Some(error)) = (usable.is_empty(), unusable) {
+        return Err(error).context("loading the private key");
+    }
+    let pair = certificates.iter().enumerate().find_map(|(at, der)| {
+        let key = usable.iter().find(|key| belongs_to(key.as_ref(), der))?;
+        Some((at, key.clone()))
+    });
+    let private_key = match pair {
+        Some((0, key)) => key,
+        Some((at, key)) => {
+            certificates = issuing_order(certificates, at);
+            key
+        }
+        // A server only passes certificates on, so one that cannot be read
+        // is no reason to refuse it.
+        None if public_key(&certificates[0]).is_none() => usable.swap_remove(0),
+        None => return Err(KeyMismatch.into()),
     };
     Ok(ServerTlsMaterial {
+        leaf_der: certificates[0].to_vec(),
         certificates,
         private_key,
-        leaf_der,
         ocsp_response,
     })
+}
+
+/// The bits of a certificate's public key.
+fn public_key(der: &[u8]) -> Option<Vec<u8>> {
+    let (_, certificate) = X509Certificate::from_der(der).ok()?;
+    Some(certificate.public_key().subject_public_key.data.to_vec())
+}
+
+fn belongs_to(key: &dyn SigningKey, certificate: &[u8]) -> bool {
+    let Some(own) = key.public_key() else {
+        return false;
+    };
+    let Ok((_, own)) = SubjectPublicKeyInfo::from_der(own.as_ref()) else {
+        return false;
+    };
+    public_key(certificate).is_some_and(|theirs| theirs == *own.subject_public_key.data)
+}
+
+/// The certificate at `leaf` first, then whoever issued each one before.
+/// Certificates outside that chain keep their order at the end.
+fn issuing_order(
+    mut rest: Vec<CertificateDer<'static>>,
+    leaf: usize,
+) -> Vec<CertificateDer<'static>> {
+    let mut chain = vec![rest.remove(leaf)];
+    let issues = |issuer: &[u8], issued: &[u8]| match (
+        X509Certificate::from_der(issuer),
+        X509Certificate::from_der(issued),
+    ) {
+        (Ok((_, issuer)), Ok((_, issued))) => issuer.subject().as_raw() == issued.issuer().as_raw(),
+        _ => false,
+    };
+    while let Some(next) = rest
+        .iter()
+        .position(|candidate| issues(candidate, &chain[chain.len() - 1]))
+    {
+        chain.push(rest.remove(next));
+    }
+    chain.append(&mut rest);
+    chain
 }
 
 pub fn build_server_config(
@@ -273,19 +507,21 @@ pub fn build_server_config(
         ],
         TlsMinimumVersion::Tls13 => vec![&tokio_rustls::rustls::version::TLS13],
     };
-    ServerConfig::builder()
-        .with_cipher_suites(&cipher_suites(policy)?)
-        .with_safe_default_kx_groups()
+    let provider = CryptoProvider {
+        cipher_suites: cipher_suites(policy)?,
+        ..ring::default_provider()
+    };
+    // Not `with_single_cert`: it refuses certificates that rustls cannot read,
+    // such as X.509 v1 ones.
+    let mut certified = CertifiedKey::new(material.certificates, material.private_key);
+    if !material.ocsp_response.is_empty() {
+        certified.ocsp = Some(material.ocsp_response);
+    }
+    Ok(ServerConfig::builder_with_provider(Arc::new(provider))
         .with_protocol_versions(&versions)
         .context("configuring TLS versions and cipher suites")?
         .with_no_client_auth()
-        .with_single_cert_with_ocsp_and_sct(
-            material.certificates,
-            material.private_key,
-            material.ocsp_response,
-            Vec::new(),
-        )
-        .context("creating server TLS config")
+        .with_cert_resolver(Arc::new(SingleCertAndKey::from(certified))))
 }
 
 pub fn reload_server_tls_context(
@@ -300,13 +536,13 @@ pub fn reload_server_tls_context(
 
 fn cipher_suites(policy: &TlsPolicy) -> anyhow::Result<Vec<SupportedCipherSuite>> {
     if policy.cipher_suites.is_empty() {
-        return Ok(tokio_rustls::rustls::DEFAULT_CIPHER_SUITES.to_vec());
+        return Ok(ring::DEFAULT_CIPHER_SUITES.to_vec());
     }
     policy
         .cipher_suites
         .iter()
         .map(|name| {
-            tokio_rustls::rustls::ALL_CIPHER_SUITES
+            ring::ALL_CIPHER_SUITES
                 .iter()
                 .copied()
                 .find(|suite| format!("{:?}", suite.suite()) == *name)
@@ -318,6 +554,8 @@ fn cipher_suites(policy: &TlsPolicy) -> anyhow::Result<Vec<SupportedCipherSuite>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use rcgen::{CertificateParams, KeyPair};
 
     fn global(mail_root: &std::path::Path, extra: &str) -> Global {
         let text = format!(
@@ -331,7 +569,7 @@ mod tests {
     fn web_tls_falls_back_to_a_persistent_self_signed_certificate() {
         let temp = tempfile::tempdir().unwrap();
         let config = global(temp.path(), "");
-        let (_, receiver) = web_tls_channel(&config).unwrap();
+        let (_, receiver) = web_tls_channel(&config, "test").unwrap();
         assert!(receiver.borrow().is_some());
         let cert = temp.path().join("tls/selfsigned.pem");
         let first = fs::read_to_string(&cert).unwrap();
@@ -346,7 +584,7 @@ mod tests {
             assert_eq!(mode & 0o777, 0o600);
         }
         // The same certificate is reused on the next start.
-        web_tls_channel(&config).unwrap();
+        web_tls_channel(&config, "test").unwrap();
         assert_eq!(fs::read_to_string(&cert).unwrap(), first);
     }
 
@@ -354,7 +592,7 @@ mod tests {
     fn web_tls_stays_off_for_proxied_http_only_setups() {
         let temp = tempfile::tempdir().unwrap();
         let config = global(temp.path(), "[tls]\nweb_http_only = true\n");
-        let (_, receiver) = web_tls_channel(&config).unwrap();
+        let (_, receiver) = web_tls_channel(&config, "test").unwrap();
         assert!(receiver.borrow().is_none());
         assert!(!temp.path().join("tls").exists());
     }
@@ -395,16 +633,186 @@ mod tests {
         assert!(cipher_suites(&policy).is_err());
     }
 
+    fn pem(label: &str, der: &[u8]) -> String {
+        let body = STANDARD.encode(der);
+        format!("-----BEGIN {label}-----\n{body}\n-----END {label}-----\n")
+    }
+
+    /// The SEC1 form of a P-256 key, as `openssl ecparam -genkey` writes it.
+    fn sec1(key: &KeyPair) -> String {
+        let der = key.serialize_der();
+        let inner = [0x04, 0x6d, 0x30, 0x6b];
+        let at = der.windows(4).position(|bytes| bytes == inner).unwrap();
+        let parameters = pem("EC PARAMETERS", &[6, 8, 42, 134, 72, 206, 61, 3, 1, 7]);
+        parameters + &pem("EC PRIVATE KEY", &der[at + 2..at + 2 + 0x6d])
+    }
+
+    fn material(certificates: &str, keys: &str) -> anyhow::Result<ServerTlsMaterial> {
+        server_tls_material(certificates.as_bytes(), keys.as_bytes(), Vec::new())
+    }
+
+    /// A root, an intermediate and a server certificate, with the last one's key.
+    fn chain() -> ([rcgen::Certificate; 3], KeyPair) {
+        let named = |name: &str, ca: bool| {
+            let mut params = CertificateParams::new(vec![name.to_string()]).unwrap();
+            params.distinguished_name = rcgen::DistinguishedName::new();
+            params
+                .distinguished_name
+                .push(rcgen::DnType::CommonName, name);
+            if ca {
+                params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+            }
+            params
+        };
+        let keys = [(); 3].map(|()| KeyPair::generate().unwrap());
+        let root = named("root.test", true).self_signed(&keys[0]).unwrap();
+        let issuing = named("issuing.test", true)
+            .signed_by(&keys[1], &root, &keys[0])
+            .unwrap();
+        let server = named("mail.test", false)
+            .signed_by(&keys[2], &issuing, &keys[1])
+            .unwrap();
+        let [_, _, key] = keys;
+        ([root, issuing, server], key)
+    }
+
+    #[test]
+    fn the_key_that_belongs_to_the_certificate_is_found_in_every_pem_form() {
+        let [ours, other] = [(); 2].map(|()| KeyPair::generate().unwrap());
+        let certificate = CertificateParams::new(vec!["mail.test".into()])
+            .unwrap()
+            .self_signed(&ours)
+            .unwrap();
+        for keys in [
+            ours.serialize_pem(),
+            sec1(&ours),
+            // The first key in the file, or the preferred form, may be another's.
+            sec1(&other) + &ours.serialize_pem(),
+            other.serialize_pem() + &sec1(&ours),
+            other.serialize_pem() + &ours.serialize_pem(),
+        ] {
+            let found = material(&certificate.pem(), &keys).unwrap();
+            assert!(belongs_to(found.private_key.as_ref(), certificate.der()));
+        }
+        let mismatch = material(&certificate.pem(), &(other.serialize_pem() + &sec1(&other)));
+        assert_eq!(
+            mismatch.err().unwrap().to_string(),
+            "the private key does not belong to the certificate"
+        );
+    }
+
+    #[test]
+    fn a_chain_in_the_wrong_order_is_put_right() {
+        let ([root, issuing, server], key) = chain();
+        let right = [server.der(), issuing.der(), root.der()];
+        for file in [
+            [&server, &issuing, &root],
+            [&issuing, &server, &root],
+            [&root, &issuing, &server],
+        ] {
+            let certificates = file.map(|one| one.pem()).concat();
+            let found = material(&certificates, &key.serialize_pem()).unwrap();
+            assert_eq!(found.certificates.iter().collect::<Vec<_>>(), right);
+            assert_eq!(found.leaf_der, server.der().to_vec());
+        }
+        // One that starts right is served as it is, whatever follows.
+        let certificates = [&server, &root, &issuing].map(|one| one.pem()).concat();
+        let found = material(&certificates, &key.serialize_pem()).unwrap();
+        assert_eq!(found.certificates[1], *root.der());
+    }
+
+    #[test]
+    fn certificates_that_cannot_be_read_are_served_anyway() {
+        // Stands for X.509 v1, which rcgen does not write: rustls refuses to
+        // read a critical extension it does not know, just like the version.
+        let key = KeyPair::generate().unwrap();
+        let mut params = CertificateParams::new(vec!["localhost".into()]).unwrap();
+        let mut extension =
+            rcgen::CustomExtension::from_oid_content(&[1, 3, 6, 1, 4, 1, 99999, 1], vec![5, 0]);
+        extension.set_criticality(true);
+        params.custom_extensions.push(extension);
+        let certificate = params.self_signed(&key).unwrap();
+        assert!(
+            tokio_rustls::rustls::server::ParsedCertificate::try_from(certificate.der()).is_err(),
+            "rustls reads it, so this proves nothing"
+        );
+        for certificate in [certificate.pem(), pem("CERTIFICATE", &[0x30, 0])] {
+            let material = material(&certificate, &key.serialize_pem()).unwrap();
+            build_server_config(material, &TlsPolicy::default()).unwrap();
+        }
+    }
+
+    #[test]
+    fn keys_that_cannot_be_used_say_why() {
+        let certificate = fs::read_to_string(crate::test_support::localhost_cert().0).unwrap();
+        for (keys, reason) in [
+            (String::new(), "no private keys found"),
+            (pem("ENCRYPTED PRIVATE KEY", &[0x30, 0]), "passphrase"),
+            (pem("PRIVATE KEY", &[0x30, 0]), "loading the private key"),
+        ] {
+            let error = material(&certificate, &keys).err().unwrap();
+            assert!(error.to_string().contains(reason), "{error:#}");
+        }
+    }
+
+    #[test]
+    fn a_broken_pair_does_not_keep_a_web_server_from_starting() {
+        let temp = tempfile::tempdir().unwrap();
+        let key = temp.path().join("other.key");
+        fs::write(&key, KeyPair::generate().unwrap().serialize_pem()).unwrap();
+        let (cert, own_key) = crate::test_support::localhost_cert();
+        let mut config = global(temp.path(), "");
+        config.tls_cert = Some(cert.to_string());
+        config.tls_key = Some(key.to_string_lossy().into_owned());
+        let (_, receiver) = web_tls_channel(&config, "test").unwrap();
+        assert!(receiver.borrow().is_some(), "never plain HTTP instead");
+        assert!(temp.path().join("tls/selfsigned.pem").exists());
+
+        // Nor does a wrong policy; its minimum version still holds.
+        config.tls_key = Some(own_key.to_string());
+        config.tls.cipher_suites = vec!["TLS_FAKE_SUITE".into()];
+        config.tls.ocsp_response = Some("/missing/ocsp.der".into());
+        assert!(web_tls_channel(&config, "test").is_ok());
+
+        config.tls_key = None;
+        let effect = "";
+        let half = load_configured(&config, "test", effect, |_, _| Ok(()));
+        assert!(matches!(half, Configured::Broken) && half.is_configured());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_broken_pair_is_tried_again_until_it_works() {
+        let trigger = ReloadTrigger::new("/missing/c", "/missing/k", &TlsPolicy::default());
+        let (tried, mut attempts) = tokio::sync::mpsc::unbounded_channel();
+        let mut left = 3;
+        let task = spawn_reloader("test", trigger.unwrap(), false, move || {
+            left -= 1;
+            tried.send(left).unwrap();
+            anyhow::ensure!(left == 0, "still broken");
+            Ok(())
+        });
+        // Nothing about the files changes, as after a `chmod`.
+        for expected in [2, 1, 0] {
+            assert_eq!(attempts.recv().await, Some(expected));
+        }
+        let more = tokio::time::timeout(TLS_FILE_POLL * 5, attempts.recv()).await;
+        assert!(
+            more.is_err(),
+            "a pair in use is only reloaded when it changes"
+        );
+        task.abort();
+    }
+
     #[test]
     fn ocsp_response_is_required_to_be_nonempty_and_bounded() {
         let temp = tempfile::tempdir().unwrap();
         let empty = temp.path().join("empty.der");
-        File::create(&empty).unwrap();
+        fs::File::create(&empty).unwrap();
         let (cert_path, key_path) = crate::test_support::localhost_cert();
         assert!(load_server_tls_material(cert_path, key_path, empty.to_str()).is_err());
 
         let oversized = temp.path().join("oversized.der");
-        File::create(&oversized)
+        fs::File::create(&oversized)
             .unwrap()
             .set_len(MAX_OCSP_RESPONSE_BYTES + 1)
             .unwrap();

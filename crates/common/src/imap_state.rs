@@ -2979,7 +2979,7 @@ mod tests {
                 .query_row(
                     "SELECT reconcile_count FROM folders WHERE name = 'INBOX'",
                     [],
-                    |row| row.get::<_, u64>(0),
+                    |row| row.get::<_, i64>(0),
                 )
                 .unwrap()
         };

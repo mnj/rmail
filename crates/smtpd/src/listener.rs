@@ -163,17 +163,13 @@ pub(crate) fn spawn_tls_reloader(
     key_path: String,
     policy: rmail_common::config::TlsPolicy,
 ) -> Result<tokio::task::JoinHandle<()>> {
-    let mut trigger = rmail_common::tls::ReloadTrigger::new(&cert_path, &key_path, &policy)
+    let trigger = rmail_common::tls::ReloadTrigger::new(&cert_path, &key_path, &policy)
         .context("installing SMTP TLS reload handler")?;
-    Ok(tokio::spawn(async move {
-        loop {
-            let reason = trigger.next().await;
-            match tls::reload_tls_context(&sender, &cert_path, &key_path, &policy) {
-                Ok(()) => smtp_log!("info", "tls_reloaded", { "reason": reason }),
-                Err(error) => {
-                    smtp_log!("error", "tls_reload_failed", { "reason": reason, "error": error.to_string() })
-                }
-            }
-        }
-    }))
+    let loaded = sender.borrow().is_some();
+    Ok(rmail_common::tls::spawn_reloader(
+        "smtpd",
+        trigger,
+        loaded,
+        move || tls::reload_tls_context(&sender, &cert_path, &key_path, &policy),
+    ))
 }

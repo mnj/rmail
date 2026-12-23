@@ -83,7 +83,10 @@ fn build_pool(path: &Path) -> Result<SqlitePool> {
         // Every database here holds mail, credentials or metadata.
         crate::db::restrict_permissions_or_warn(&file);
         connection.busy_timeout(busy_timeout())?;
-        connection.pragma_update(None, "foreign_keys", "ON")?;
+        // Not `pragma_update`: it looks the name up first, which reads the
+        // file. With a damaged or locked database the pool would then retry
+        // until its timeout, instead of leaving the error to the first query.
+        connection.execute_batch("PRAGMA foreign_keys = ON")?;
         Ok(())
     });
     Pool::builder()
@@ -170,10 +173,39 @@ mod tests {
                 .unwrap();
         }
         let connection = connection(&path).unwrap();
-        let count: u64 = connection
+        let count: i64 = connection
             .query_row("SELECT COUNT(*) FROM values_", [], |row| row.get(0))
             .unwrap();
         assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn a_damaged_database_fails_at_the_first_query_not_after_a_wait() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("damaged.sqlite");
+        std::fs::write(&path, "not a database, however long this is").unwrap();
+        // An error while connecting would be retried for the whole timeout.
+        let error = connection(&path)
+            .expect("connecting reads nothing")
+            .query_row("SELECT COUNT(*) FROM sqlite_master", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap_err();
+        assert_eq!(
+            error.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::NotADatabase)
+        );
+    }
+
+    #[test]
+    fn the_bundled_sqlite_has_the_wal_reset_fix() {
+        // Fixed in 3.51.3 (https://sqlite.org/wal.html#walresetbug). The main
+        // database, the search index, the tracker and the classifier use WAL.
+        assert!(
+            rusqlite::version_number() >= 3_051_003,
+            "{}",
+            rusqlite::version()
+        );
     }
 
     #[test]

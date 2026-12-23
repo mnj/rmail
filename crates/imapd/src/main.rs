@@ -84,7 +84,8 @@ async fn run() -> Result<()> {
     }
     let auth_policy = Arc::new(
         auth::AuthPolicy::from_security(&cfg.security)
-            .context("validating security.imap_sasl_mechanisms")?,
+            .context("validating security.imap_sasl_mechanisms")?
+            .requiring_tls(cfg.global.tls_cert.is_some() || cfg.global.tls_key.is_some()),
     );
     // Host names GENURLAUTH and URLFETCH accept in IMAP URLs (RFC 4467).
     rmail_common::urlauth::set_server_names(rmail_common::urlauth::server_names_from_config(&cfg));
@@ -105,15 +106,13 @@ async fn run() -> Result<()> {
     let mut listeners = JoinSet::new();
 
     // TLS context if certs present
-    let tls_context = match (&cfg.global.tls_cert, &cfg.global.tls_key) {
-        (Some(cert), Some(key)) => Some(
+    let effect = "nobody can sign in from the network: IMAP, POP3 and ManageSieve have no STARTTLS, IMAPS and POP3S take no connection";
+    let tls_context =
+        rmail_common::tls::load_configured(&cfg.global, "imapd", effect, |cert, key| {
             tls::load_tls_context_with_policy(cert, key, &cfg.global.tls)
-                .context("loading IMAP TLS certificate and policy")?,
-        ),
-        (None, None) => None,
-        _ => anyhow::bail!("global.tls_cert and global.tls_key must be configured together"),
-    };
-    let (tls_sender, tls_receiver) = tokio::sync::watch::channel(tls_context.clone());
+        });
+    let tls_configured = tls_context.is_configured();
+    let (tls_sender, tls_receiver) = tokio::sync::watch::channel(tls_context.loaded());
     #[cfg(unix)]
     let _tls_reload_task = if let (Some(cert), Some(key)) =
         (cfg.global.tls_cert.clone(), cfg.global.tls_key.clone())
@@ -164,7 +163,8 @@ async fn run() -> Result<()> {
     )?;
     // IMAPS (implicit TLS).
     let imaps = cfg.global.imaps_listeners();
-    if tls_context.is_some() {
+    // Without a usable certificate it refuses connections until it is repaired.
+    if tls_configured {
         listener_count += spawn_listeners(
             &mut listeners,
             imaps,
@@ -175,7 +175,7 @@ async fn run() -> Result<()> {
             },
         )?;
     } else if !imaps.is_empty() {
-        imap_log!("warn", "implicit_tls_listener_disabled", { "reason": "TLS certificate or key unavailable" });
+        imap_log!("warn", "implicit_tls_listener_disabled", { "reason": "no TLS certificate is configured" });
     }
 
     // POP3 (STLS) and POP3S (implicit TLS).
@@ -183,8 +183,8 @@ async fn run() -> Result<()> {
         (cfg.global.pop3_listeners(), false),
         (cfg.global.pop3s_listeners(), true),
     ] {
-        if implicit_tls && tls_context.is_none() && !addrs.is_empty() {
-            imap_log!("warn", "implicit_tls_listener_disabled", { "reason": "TLS certificate or key unavailable" });
+        if implicit_tls && !tls_configured && !addrs.is_empty() {
+            imap_log!("warn", "implicit_tls_listener_disabled", { "reason": "no TLS certificate is configured" });
             continue;
         }
         for addr in addrs {
