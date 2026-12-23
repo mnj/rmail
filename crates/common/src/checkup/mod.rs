@@ -16,6 +16,7 @@
 //! address on a blocklist) is taken from [`outbound::Observed`], which the
 //! console's scheduled deliverability test leaves behind.
 
+mod access;
 mod chain;
 mod dismissed;
 mod domains;

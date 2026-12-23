@@ -4,6 +4,7 @@
 //! the office, a second mail server. Whatever is suggested has to keep them,
 //! or following the advice stops mail that arrives today.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use mail_auth::common::parse::TxtRecordParser;
@@ -77,6 +78,97 @@ fn add(terms: &mut Vec<String>, term: &str) {
     if !terms.iter().any(|have| have.eq_ignore_ascii_case(term)) {
         terms.push(term.to_string());
     }
+}
+
+/// How many names receivers look up for one record before they give up.
+pub(super) const MAX_LOOKUPS: usize = 10;
+
+/// The terms of a record that count, with the record each leads to, up to the
+/// `all` after which nothing is read. A `redirect=` is only followed without
+/// one.
+fn lookups_in(record: &str) -> Vec<Option<String>> {
+    let mut found = Vec::new();
+    let mut redirect = None;
+    for term in record.split_whitespace().skip(1) {
+        if is_all(term).is_some() {
+            return found;
+        }
+        let target = |value: &str| Some(value.trim_end_matches('.').to_ascii_lowercase());
+        match mechanism(term) {
+            Some((_, mechanism)) => {
+                let (name, value) = mechanism.split_once(':').unwrap_or((mechanism, ""));
+                let name = name.split('/').next().unwrap_or(name).to_ascii_lowercase();
+                match name.as_str() {
+                    "include" => found.push(target(value)),
+                    "a" | "mx" | "ptr" | "exists" => found.push(None),
+                    _ => {}
+                }
+            }
+            None => {
+                if let Some((name, value)) = term.split_once('=')
+                    && name.eq_ignore_ascii_case("redirect")
+                {
+                    redirect = Some(target(value));
+                }
+            }
+        }
+    }
+    found.extend(redirect);
+    found
+}
+
+/// The names whose records decide how many lookups `record` takes. One with a
+/// macro in it is another for each message.
+pub(super) fn targets(record: &str) -> Vec<String> {
+    lookups_in(record)
+        .into_iter()
+        .flatten()
+        .filter(|name| !name.is_empty() && !name.contains('%'))
+        .collect()
+}
+
+/// Whether receivers give up on `record` because it, with the records in
+/// `included` that it leads to, takes more than [`MAX_LOOKUPS`]. One that
+/// could not be read counts as what it is at least, a single one.
+pub(super) fn takes_too_many(record: &str, included: &BTreeMap<String, String>) -> bool {
+    // Each round reads one record that was counted, so a circle of them ends.
+    let mut count = 0;
+    let mut left = vec![record];
+    while let Some(record) = left.pop() {
+        for target in lookups_in(record) {
+            count += 1;
+            if count > MAX_LOOKUPS {
+                return true;
+            }
+            left.extend(
+                target
+                    .and_then(|name| included.get(&name))
+                    .map(String::as_str),
+            );
+        }
+    }
+    false
+}
+
+/// The names that `record` leads to and that have no record in `included`.
+pub(super) fn unread(record: &str, included: &BTreeMap<String, String>) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut left = vec![record];
+    while let Some(record) = left.pop() {
+        for name in targets(record) {
+            if seen.insert(name.clone()) {
+                left.extend(included.get(&name).map(String::as_str));
+            }
+        }
+    }
+    seen.into_iter()
+        .filter(|name| !included.contains_key(name))
+        .collect()
+}
+
+/// `addresses` as they stand in a record.
+pub(super) fn terms(addresses: &[IpAddr]) -> String {
+    literally(addresses).join(" ")
 }
 
 /// Whether receivers cannot make sense of `record`, and so ignore all of it.

@@ -13,7 +13,7 @@ argon2 = "0.4"
 password-hash = "0.4"
 rand = "0.8"
 serde_json = "1.0"
-rusqlite = { version = "0.43", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled", "hooks"] }
 r2d2 = "0.8"
 # Without "is-valid", which reads the database each time a connection is borrowed.
 r2d2_sqlite = { version = "0.38", default-features = false }

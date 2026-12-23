@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::net::{IpAddr, SocketAddr};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::backup_state;
 use crate::config::{AcmeChallenge, ScannerFailureAction};
@@ -10,10 +10,11 @@ use crate::dnscheck::{Lookup, Status};
 use crate::heartbeat::State;
 use crate::proxy::Network;
 
+use super::access::{self, Need, Reach, Step};
 use super::chain::Chain;
 use super::domains::{covers, or_unread};
 use super::local::{
-    Access, CertificateFile, Disk, FAILED_DAYS, FEEDBACK_DAYS, INBOUND_DAYS, Local, UNUSED_DAYS,
+    CertificateFile, Disk, FAILED_DAYS, FEEDBACK_DAYS, Files, INBOUND_DAYS, Local, UNUSED_DAYS,
 };
 use super::outbound::Finding;
 use super::probe::{Answer, Listener, Probes, Speaks, listeners};
@@ -84,7 +85,7 @@ pub(super) fn is_recent(now: i64, then: i64) -> bool {
     now - then < DAY
 }
 
-fn quoted(text: &str) -> String {
+pub(super) fn quoted(text: &str) -> String {
     if !text.is_empty()
         && text
             .bytes()
@@ -96,18 +97,12 @@ fn quoted(text: &str) -> String {
     }
 }
 
-fn restart(services: &[&str]) -> String {
+pub(super) fn restart(services: &[&str]) -> String {
     let units = services
         .iter()
         .map(|service| format!(" --unit {service}"))
         .collect::<String>();
     format!("sudo rmail_ctl service restart{units}")
-}
-
-/// `steps` as one line that ends at the first that fails, for when the next
-/// would then shut out the services.
-fn in_order(steps: &[String]) -> String {
-    steps.join(" && ")
 }
 
 fn set(key: &str, value: &str) -> String {
@@ -121,6 +116,7 @@ fn data_readable(local: &Local) -> Check {
     let title = "The server's own data";
     let whole = [
         ("the settings", local.settings.as_ref().err()),
+        ("all of the database", local.database.as_ref().err()),
         ("the domains and signing keys", local.domains.as_ref().err()),
         ("the accounts and aliases", local.accounts.as_ref().err()),
         ("the routes", local.smarthost.as_ref().err()),
@@ -152,11 +148,17 @@ fn data_readable(local: &Local) -> Check {
         .chain(mailboxes)
         .collect::<Vec<_>>();
     if failed.is_empty() {
+        let partly = local.database.as_ref().ok().filter(|it| !it.is_empty());
         return Check::new(
             DATA_READABLE,
             title,
             Outcome::Ok,
-            "The database, the mail folders and the queue can be read.",
+            format!(
+                "What this check needs from the mail folders and the queue can be read, and a quick look through the main database found no damage{}. The messages, and the database that each mailbox has of its own, are not looked through.",
+                partly
+                    .map(|partly| format!("; large tables were only begun ({})", listed(partly)))
+                    .unwrap_or_default()
+            ),
         );
     }
     // One cause often has several effects; the same words are said once.
@@ -373,16 +375,18 @@ fn answering(local: &Local, probes: Option<&Probes>, port: &Port) -> Check {
             format!("{} is not running; see \"Services\".", listed(&services)),
         );
     }
-    let no_certificate = !matches!(local.certificate.file, CertificateFile::Installed(_));
-    if no_certificate
+    // Without a certificate they are not opened, and with one that cannot be
+    // used they end every connection.
+    if (!matches!(local.certificate.file, CertificateFile::Installed(_))
+        || local.certificate.key_error.is_some())
         && mine.iter().all(|(listener, answer)| {
             matches!(answer, Answer::Fine(_) | Answer::Unencrypted)
-                || (listener.speaks == Speaks::Tls && matches!(answer, Answer::Refused(_)))
+                || listener.speaks == Speaks::Tls
         })
     {
         return check(
             Outcome::NotChecked,
-            "Ports that are encrypted from the start open once there is a certificate; see \"Certificate\".".to_string(),
+            "Ports that are encrypted from the start only work with a certificate that can be used; see \"Certificate\" and its private key.".to_string(),
         );
     }
     let failed = failed.into_iter().map(|(_, text)| text).collect::<Vec<_>>();
@@ -449,6 +453,21 @@ fn listen(
         .setting(key)
         .command(format!("sudo ss -ltnp 'sport = :{port}'"));
     }
+    // Another service of rMail may still have the port from before its
+    // settings were changed. This one lets go of its own when it restarts.
+    let held = local
+        .still_listening
+        .iter()
+        .find(|address| address.port() == port);
+    let holders = local
+        .services
+        .iter()
+        .flatten()
+        .filter(|other| {
+            other.name != service && other.state == State::Running && !other.pending.is_empty()
+        })
+        .map(|other| other.name)
+        .collect::<Vec<_>>();
     let wants = |v4: bool| examples.is_empty() || examples.iter().any(|ip| ip.is_ipv4() == v4);
     // `[::]` is every IPv6 address, and with this setting off every IPv4 one
     // as well; then a second listener for those could not start.
@@ -479,10 +498,22 @@ fn listen(
             .collect::<Vec<_>>()
             .join(", ")
     );
-    Fix::new(text)
-        .setting(key)
-        .command(set(key, &value))
-        .command(restart(&[service]))
+    let fix = Fix::new(text).setting(key);
+    match held {
+        Some(address) if !holders.is_empty() => fix
+            .also(&format!(
+                " Another service of rMail may still take connections on {address}, as it did before its settings were changed, so {} restarted first.",
+                if holders.len() == 1 {
+                    format!("{} is", holders[0])
+                } else {
+                    format!("{} are", listed(&holders))
+                }
+            ))
+            .command(restart(&holders)),
+        _ => fix,
+    }
+    .command(set(key, &value))
+    .command(restart(&[service]))
 }
 
 /// The public addresses DNS gives for this server's name, one per family,
@@ -980,7 +1011,7 @@ fn new_certificate(local: &Local) -> Fix {
     if checked_over_http && !on_80 {
         // The authority connects to port 80 to see whose name it is.
         let open = listen(local, "http", "web", 80, &[], String::new());
-        if open.commands.len() == 1 {
+        if local.others_listening.iter().any(|it| it.port() == 80) {
             return Fix::new(format!(
                 "{text} It connects to port 80 to see that the name is yours, and there another program, probably a web server, answers. Have that pass on /.well-known/acme-challenge/ to the console, or choose the check over DNS on the certificates page. Then request one there."
             ))
@@ -1013,10 +1044,10 @@ pub(super) fn certificate(local: &Local) -> Check {
         CertificateFile::Unreadable(error) => {
             return check(
                 Outcome::Problem,
-                format!("The certificate cannot be read ({error}), so no encrypted connection can be made."),
+                format!("The certificate cannot be read ({error}). {UNUSABLE}"),
             )
             .fix(
-                Fix::new("Check the path, and that the rmail user can read the file.")
+                Fix::new(format!("Check the path, and that the user of the services can read the file. {NO_RESTART}"))
                     .setting("global.tls_cert"),
             );
         }
@@ -1131,23 +1162,48 @@ pub(super) fn certificate(local: &Local) -> Check {
     )
 }
 
-fn certificate_key(local: &Local) -> Vec<Check> {
+/// What a certificate and key that cannot be used mean.
+const UNUSABLE: &str = "Services that run keep the pair they have, but at their next start they come up without: mail still arrives on port 25, unencrypted, mail apps cannot connect, and webmail and the console show a certificate that browsers warn about.";
+/// The services look at the files themselves.
+const NO_RESTART: &str = "Once the files are in order they are taken into use within a minute, without a restart; only a changed setting needs one.";
+
+pub(super) fn certificate_key(local: &Local) -> Vec<Check> {
     let (id, title) = ("certificate_key", "The certificate's private key");
     if !matches!(local.certificate.file, CertificateFile::Installed(_)) {
         return Vec::new();
     }
     let path = local.certificate.key_path.display().to_string();
-    vec![if let Some(error) = &local.certificate.key_error {
+    vec![if local.certificate.key_mismatched {
+        let check = Check::new(
+            id,
+            title,
+            Outcome::Problem,
+            format!("The key {path} does not belong to the certificate. {UNUSABLE}"),
+        );
+        check.fix(if local.config.acme.enabled {
+            keep_names(
+                local,
+                Fix::new("The console requests a new pair by itself within the hour. To do it now:")
+                    .page("certificates"),
+            )
+            .command("sudo rmail_ctl acme issue")
+        } else {
+            Fix::new(format!(
+                "Put the key there that was made together with the certificate, or the certificate that goes with this key; certbot keeps the two as privkey.pem and fullchain.pem in one folder. {NO_RESTART}"
+            ))
+            .setting("global.tls_key")
+        })
+    } else if let Some(error) = &local.certificate.key_error {
         Check::new(
             id,
             title,
             Outcome::Problem,
-            format!("The services cannot use the certificate with its key {path}: {error}."),
+            format!("The certificate cannot be used with its key {path}: {error}. {UNUSABLE}"),
         )
         .fix(
-            Fix::new("Check that the key belongs to the certificate and that the rmail user can read it.")
+            Fix::new(format!("Check that the key is there, has no passphrase and can be read by the user of the services. {NO_RESTART}"))
                 .setting("global.tls_key")
-                .command(format!("sudo ls -l {}", quoted(&path))),
+                .command(format!("sudo ls -l -- {}", quoted(&path))),
         )
     } else if local.certificate.key_exposed {
         Check::new(
@@ -1156,7 +1212,7 @@ fn certificate_key(local: &Local) -> Vec<Check> {
             Outcome::Problem,
             format!("Every user and program on this machine can read {path}. Whoever has the key can pretend to be this server."),
         )
-        .fix(close_key(local, &path))
+        .fix(close_key(local))
     } else {
         Check::new(
             id,
@@ -1168,48 +1224,63 @@ fn certificate_key(local: &Local) -> Vec<Check> {
 }
 
 /// Take the key away from everybody but the services. They may be reading it
-/// as "everybody" themselves, so they are given access of their own first; at
-/// no point are they without.
-fn close_key(local: &Local, path: &str) -> Fix {
-    let path = quoted(path);
-    const ALSO: &str = "If others use this machine, get a new certificate with a new key as well.";
-    let text = format!("Take the access away. {ALSO}");
-    match &local.certificate.key_access {
-        Access::Owner => Fix::new(text).command(format!("sudo chmod u+r,o-rwx {path}")),
-        Access::Group => Fix::new(text).command(format!("sudo chmod g+r,o-rwx {path}")),
-        // A group made for sharing keys. Others read it that way, and so can
-        // the services. No other group is safe to put them in.
-        Access::Nothing { group: Some(group) }
-            if group.contains("ssl") || group.contains("cert") =>
-        {
-            Fix::new(format!(
-                "This puts the user of the services in the group {group}, which the file belongs to, and restarts them. Only then does it take the access of everybody else away. {ALSO}"
-            ))
-            // A member of a group that cannot read it is refused, whatever
-            // everybody else may do.
-            .command(in_order(&[
-                format!("sudo chmod g+r {path}"),
-                format!(
-                    "sudo usermod -aG {} {}",
-                    quoted(group),
-                    quoted(&local.user)
-                ),
-                restart(WITH_TLS),
-                format!("sudo chmod o-rwx {path}"),
-            ]))
+/// as "everybody" themselves, so they are given access of their own first.
+fn close_key(local: &Local) -> Fix {
+    const ALSO: &str = "Another program that uses the key, such as a web server, may also be reading it as \"everybody\"; it loses access as well, so give it a copy of its own first. If others use this machine, get a new certificate with a new key.";
+    let certificate = &local.certificate;
+    let path = certificate.key_path.as_path();
+    let needs = [Need { path, write: false }];
+    let mode = |change| Step::Mode(change, Reach::Itself, vec![path]);
+    let entry = certificate.key_files.entry(path);
+    let user = local.user.as_ref().ok();
+    let (text, steps) = match (entry, user) {
+        (Some(entry), Some(user)) if entry.uid == user.uid => {
+            ("Take the access away.".to_string(), vec![mode("u+r,o-rwx")])
         }
-        Access::Nothing { group } => Fix::new(format!(
-            "This gives the file to the group of the services first, and only then takes the access of everybody else away.{} {ALSO}",
-            group
-                .as_ref()
-                .map(|group| format!(" If other programs read it as members of the group {group}, give them a copy of their own."))
-                .unwrap_or_default()
-        ))
-        .command(in_order(&[
-            format!("sudo chmod g+r {path}"),
-            format!("sudo chgrp {} {path}", quoted(&local.group)),
-            format!("sudo chmod o-rwx {path}"),
-        ])),
+        (Some(entry), Some(user)) if user.groups.contains(&entry.gid) => {
+            ("Take the access away.".to_string(), vec![mode("g+r,o-rwx")])
+        }
+        (Some(entry), _) => {
+            let group = certificate.key_files.group(entry.gid);
+            if group.contains("ssl") || group.contains("cert") {
+                // A group made for sharing keys. Others read it that way, and
+                // so can the services. No other group is safe to put them in.
+                (
+                    format!(
+                        "This puts the user of the services in the group {group}, which the file belongs to, and restarts them. Only then does it take the access of everybody else away."
+                    ),
+                    vec![
+                        // A member of a group that cannot read it is refused,
+                        // whatever everybody else may do.
+                        mode("g+r"),
+                        Step::Join(entry.gid),
+                        Step::Restart(WITH_TLS),
+                        mode("o-rwx"),
+                    ],
+                )
+            } else {
+                let members = if entry.gid == 0 {
+                    String::new()
+                } else {
+                    format!(
+                        " If other programs read it as members of the group {group}, give them a copy of their own."
+                    )
+                };
+                (
+                    format!(
+                        "This gives the file to the group of the services first, and only then takes the access of everybody else away.{members}"
+                    ),
+                    vec![mode("g+r"), Step::Group(path), mode("o-rwx")],
+                )
+            }
+        }
+        (None, _) => (String::new(), vec![mode("o-rwx")]),
+    };
+    match access::command(&certificate.key_files, &local.user, &needs, &steps) {
+        Ok(command) => Fix::new(format!("{text} {ALSO}")).command(command),
+        Err(why) => Fix::new(format!(
+            "Take the access away from everybody but the user of the services. {why} So no command is given here: the services may be reading the key as \"everybody\" themselves, and without it they have no encryption after their next start. {ALSO}"
+        )),
     }
 }
 
@@ -1241,6 +1312,7 @@ fn certificate_in_use(local: &Local, probes: Option<&Probes>) -> Option<Check> {
             _ => {}
         }
     }
+    const LATE: &str = "New files are taken into use within a minute; check again then. If this stays, restart them; their log says what was wrong with the files (tls_unavailable or tls_reload_failed).";
     let stale = old.union(&plain).copied().collect::<Vec<_>>();
     Some(if !old.is_empty() {
         Check::new(
@@ -1252,11 +1324,7 @@ fn certificate_in_use(local: &Local, probes: Option<&Probes>) -> Option<Check> {
                 listed(&stale)
             ),
         )
-        .fix(
-            Fix::new("Restart them.")
-                .page("system")
-                .command(restart(&stale)),
-        )
+        .fix(Fix::new(LATE).page("system").command(restart(&stale)))
     } else if !plain.is_empty() {
         Check::new(
             id,
@@ -1264,7 +1332,7 @@ fn certificate_in_use(local: &Local, probes: Option<&Probes>) -> Option<Check> {
             Outcome::Warning,
             format!("{} does not offer encryption although there is a certificate, so mail travels in the open.", listed(&stale)),
         )
-        .fix(Fix::new("Restart them.").page("system").command(restart(&stale)))
+        .fix(Fix::new(LATE).page("system").command(restart(&stale)))
     } else if seen {
         Check::new(
             id,
@@ -1713,7 +1781,7 @@ fn passwords(local: &Local) -> Check {
         Ok(accounts) => accounts,
         Err(check) => return *check,
     };
-    let command = |account: &str| format!("sudo rmail_ctl set-password {}", quoted(account));
+    let command = |account: &str| format!("sudo rmail_ctl set-password -- {}", quoted(account));
     if let Some(first) = accounts.unusable.first() {
         return Check::new(
             id,
@@ -2077,7 +2145,7 @@ fn disks(local: &Local) -> Vec<Check> {
                     "Make room, or move the mail to a larger disk. This shows what takes the most.",
                 )
                 .command(format!(
-                    "sudo du -xh --max-depth=2 {} | sort -h | tail",
+                    "sudo du -xh --max-depth=2 -- {} | sort -h | tail",
                     quoted(&local.config.global.mail_root)
                 )),
             )
@@ -2086,7 +2154,7 @@ fn disks(local: &Local) -> Vec<Check> {
     checks
 }
 
-fn files(local: &Local) -> Check {
+pub(super) fn files(local: &Local) -> Check {
     let (id, title) = ("data_permissions", "Access to the stored data");
     let files = match or_unread(&local.files, id, title, "permissions of the data") {
         Ok(files) => files,
@@ -2100,22 +2168,6 @@ fn files(local: &Local) -> Check {
                 .collect::<Vec<_>>(),
         )
     };
-    // Where links lead, as neither command follows them.
-    let arguments = |paths: &[std::path::PathBuf]| {
-        paths
-            .iter()
-            .take(20)
-            .map(|path| path.canonicalize().unwrap_or_else(|_| path.clone()))
-            .map(|path| format!(" {}", quoted(&path.display().to_string())))
-            .collect::<String>()
-    };
-    let give = |paths: &[std::path::PathBuf]| {
-        format!(
-            "sudo chown -R -h {}{}",
-            quoted(&local.user),
-            arguments(paths)
-        )
-    };
     if !files.exposed.is_empty() {
         return Check::new(
             id,
@@ -2126,31 +2178,36 @@ fn files(local: &Local) -> Check {
                 shown(&files.exposed)
             ),
         )
-        .fix(
-            // The services may be reading some of it as "everyone else"
-            // themselves, so it becomes theirs first.
-            Fix::new("Make sure that all of it belongs to the user of the services, then take the access away from everyone else.")
-                .command(in_order(&[
-                    give(&files.exposed),
-                    format!("sudo chmod -R o-rwx{}", arguments(&files.exposed)),
-                ])),
-        );
+        .fix(hand_over(
+            local,
+            files,
+            &files.exposed,
+            true,
+            "Make sure that all of it belongs to the user of the services, then take the access away from everyone else.",
+        ));
     }
     if !files.foreign.is_empty() {
-        return Check::new(
-            id,
-            title,
-            Outcome::Warning,
-            format!(
-                "{} {} to another user than the rest of the mail, so the services may not be able to change {}. That happens when files are copied as root.",
+        let one = files.foreign.len() == 1;
+        let belong = if one { "belongs" } else { "belong" };
+        let detail = match &local.user {
+            Ok(user) => format!(
+                "{} {belong} to another user than {}, whom the services run as, so they may not be able to change {}. That happens when files are copied as root, or a new disk is put in place.",
                 shown(&files.foreign),
-                if files.foreign.len() == 1 { "belongs" } else { "belong" },
-                if files.foreign.len() == 1 { "it" } else { "them" },
+                user.name,
+                if one { "it" } else { "them" },
             ),
-        )
-        .fix(
-            Fix::new("Give them to the user that owns the mail folder.").command(give(&files.foreign)),
-        );
+            Err(_) => format!(
+                "{} {belong} to another user than the database, so the services may not be able to change all of it. That happens when files are copied as root, or a new disk is put in place.",
+                shown(&files.foreign),
+            ),
+        };
+        return Check::new(id, title, Outcome::Warning, detail).fix(hand_over(
+            local,
+            files,
+            &files.foreign,
+            false,
+            "Give what is named to the user of the services.",
+        ));
     }
     Check::new(
         id,
@@ -2158,6 +2215,49 @@ fn files(local: &Local) -> Check {
         Outcome::Ok,
         "The mail folders and the database belong to the server's user, and others cannot read them.",
     )
+}
+
+/// Give `paths` to the user of the services, all that is in them included, and
+/// `close` them to everyone else. Of the mail folder itself only the folder:
+/// what is in it is looked at one by one.
+fn hand_over(local: &Local, files: &Files, paths: &[PathBuf], close: bool, text: &str) -> Fix {
+    let global = &local.config.global;
+    let root = Path::new(&global.mail_root);
+    let db = Path::new(&global.db_path);
+    let some = paths.iter().take(20).map(PathBuf::as_path);
+    let (roots, inside) = some.partition::<Vec<_>, _>(|path| *path == root);
+    let mut steps = Vec::new();
+    let mut needs = Vec::new();
+    // The services may be reading some of it as "everyone else" themselves,
+    // or as its group: the permissions of an owner come before it gets one,
+    // and everyone else's are taken last.
+    for (reach, change, paths) in [
+        (Reach::Itself, "u+rwx", roots),
+        (Reach::Below, "u+rwX", inside),
+    ] {
+        if paths.is_empty() {
+            continue;
+        }
+        needs.extend(paths.iter().map(|path| Need { path, write: true }));
+        steps.push(Step::Mode(change, reach, paths.clone()));
+        steps.push(Step::Owner(reach, paths.clone()));
+        if close {
+            steps.push(Step::Mode("o-rwx", reach, paths));
+        }
+    }
+    // SQLite makes files beside the database.
+    if let Some(directory) = db.parent().filter(|_| paths.iter().any(|path| path == db)) {
+        needs.push(Need {
+            path: directory,
+            write: true,
+        });
+    }
+    match access::command(&files.found, &local.user, &needs, &steps) {
+        Ok(command) => Fix::new(text).command(command),
+        Err(why) => Fix::new(format!(
+            "All of it has to belong to the user the services run as, who also has to get through the folders on the way. {why} So no command is given here: the wrong one would keep the services from starting. The line \"User=\" in their units (rmail_smtpd.service and the others) says who it should be."
+        )),
+    }
 }
 
 fn queue(local: &Local) -> Check {

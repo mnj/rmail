@@ -1,12 +1,15 @@
 //! The checks made for each domain the server handles mail for.
 
+use std::collections::BTreeMap;
+
 use crate::discovery::MtaStsMode;
 use crate::dmarc_reports::DomainSummary;
 use crate::dnscheck::{Host, Lookup, RecordCheck, Status};
 
 use super::local::{DMARC_DAYS, Domain, Fact, Local};
 use super::probe::{DomainProbe, Policy, Probes};
-use super::{Check, Fix, Outcome, SKIPPED, listed, plural, server, spf as record};
+use super::spf::{self as record, MAX_LOOKUPS};
+use super::{Check, Fix, Outcome, SKIPPED, listed, plural, server};
 
 const MTA_STS: &str = "insisting on encryption (MTA-STS)";
 const TLS_RPT: &str = "reports about encryption (TLS-RPT)";
@@ -239,6 +242,9 @@ fn one_domain(
         host,
         of(|groups| &groups.mx),
         of(|groups| &groups.spf),
+        probe
+            .map(|probe| &probe.included)
+            .unwrap_or(&BTreeMap::new()),
     ));
     checks.push(if domain.dkim_keys == 0 {
         Check::new(
@@ -505,6 +511,7 @@ fn spf(
     host: Option<&Host>,
     mx: Result<&[&RecordCheck], &str>,
     found: Result<&[&RecordCheck], &str>,
+    included: &BTreeMap<String, String>,
 ) -> Check {
     let title = format!("{name}: servers that may send its mail (SPF)");
     let judged = judge(
@@ -521,12 +528,48 @@ fn spf(
     let (Ok([found]), Some(host)) = (found, host) else {
         return judged;
     };
+    let too_many = |record: &str| record::takes_too_many(record, included);
+    let host_addresses = host.public_addresses();
     let relay = local.smarthost.as_ref().ok().and_then(Option::as_ref);
     let for_anyone = |record: &String| {
         record
             .split_whitespace()
             .any(|term| matches!(term.to_ascii_lowercase().as_str(), "all" | "+all"))
     };
+    let own = if relay.is_some() {
+        Vec::new()
+    } else {
+        host_addresses
+    };
+    let fix = |text: String| Fix::new(text).page("domains");
+    if let [published] = found.published.as_slice()
+        && found.status != Status::Unknown
+        && !record::is_broken(published)
+        && too_many(published)
+    {
+        let covered = found.status.works() || own.is_empty();
+        return Check::new(
+            "spf",
+            &title,
+            judged.result.min(Outcome::Warning),
+            format!(
+                "The record takes more than {MAX_LOOKUPS} lookups, and receivers stop there: each include, a, mx, ptr, exists and redirect is one, and so is each of them in the records it includes. {}",
+                if covered {
+                    "Who is named after that point fails, and some receivers ignore the whole record."
+                } else {
+                    "They then ignore the record, or never get to who is named last, and this server is not named before that."
+                }
+            ),
+        )
+        .fix(fix(format!(
+            "Shorten the TXT record {name} that begins with v=spf1: take out every service that no longer sends for the domain, and \"a\" and \"mx\" where an address (ip4: or ip6:), which takes no lookup, says the same.{} The other mail of the domain stays at risk until {MAX_LOOKUPS} lookups are enough.",
+            if covered {
+                String::new()
+            } else {
+                format!(" Put {} right after v=spf1.", record::terms(&own))
+            }
+        )));
+    }
     // Mail leaves from the relay's addresses, so it does not matter whether
     // the record covers this server's. Whether it covers the relay's only its
     // operator can tell.
@@ -550,12 +593,6 @@ fn spf(
     if !matches!(judged.result, Outcome::Problem | Outcome::Warning) {
         return judged;
     }
-    let fix = |text: String| Fix::new(text).page("domains");
-    let own = if relay.is_some() {
-        Vec::new()
-    } else {
-        host.public_addresses()
-    };
     if found.status == Status::Missing {
         return judged.fix(if let Some(relay) = relay {
             // The usual record would name this server and shut out the relay.
@@ -591,21 +628,47 @@ fn spf(
         )));
     }
     let Some(merged) = record::merged(&found.published, &own) else {
-        return judged.fix(fix(
-            "Merge the records into one by hand that names everyone who is named now, and delete the others. Keep \"v=spf1\" once at the beginning and one \"all\" at the end.".to_string(),
-        ));
+        return judged.fix(fix(if found.published.len() > 1 {
+            "Merge the records into one by hand that names everyone who is named now, and delete the others. Keep \"v=spf1\" once at the beginning and one \"all\" at the end.".to_string()
+        } else {
+            // Too long, or with characters that no record has.
+            format!(
+                "Change the TXT record {name} that begins with v=spf1 by hand: put {} right after v=spf1, and take out what is no longer needed. It is very long or has characters that do not belong there, so no finished text is given here.",
+                record::terms(&own)
+            )
+        }));
     };
+    if too_many(&merged) {
+        // Only several: one that takes too many was dealt with above.
+        return judged.fix(fix(format!(
+            "Merge the TXT records of {name} that begin with v=spf1 into one by hand, and delete the others. Together they take more than {MAX_LOOKUPS} lookups (each include, a, mx, ptr, exists and redirect is one, and so is each of them in the records it includes), where receivers stop, so first leave out every service that no longer sends for the domain.{}",
+            if own.is_empty() {
+                String::new()
+            } else {
+                format!(" Put {} right after v=spf1.", record::terms(&own))
+            }
+        )));
+    }
     judged.fix(fix(if found.published.len() > 1 {
         format!(
-            "Delete all but one of the TXT records of {name} that begin with v=spf1, and change that one to the following, which names everyone that any of them names. Receivers look up ten names at most for one record (each include, a and mx is at least one), so leave out who no longer sends for the domain. The record: {merged}"
+            "Delete all but one of the TXT records of {name} that begin with v=spf1, and change that one to the following, which names everyone that any of them names. Leave out who no longer sends for the domain. The record: {merged}"
         )
     } else if found.published.iter().any(for_anyone) {
         format!(
             "Find out who else sends for the domain (a newsletter or invoicing service, a website, another server), and put what they ask for in front of \"~all\"; until then their mail is looked at more closely. Change the TXT record {name} that begins with v=spf1 to: {merged}"
         )
     } else {
+        let unread = record::unread(&merged, included);
+        let others = if unread.is_empty() {
+            "Everyone who may send now still may.".to_string()
+        } else {
+            format!(
+                "It includes {}, where no such record could be read; while that is so, receivers may ignore all of it, so correct that too or take it out.",
+                listed(&unread)
+            )
+        };
         format!(
-            "Add this server to the record. Everyone who may send now still may. Change the TXT record {name} that begins with v=spf1 to: {merged}"
+            "Add this server to the record. {others} Change the TXT record {name} that begins with v=spf1 to: {merged}"
         )
     }))
 }

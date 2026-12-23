@@ -4,11 +4,13 @@
 //! (the intermediates) along with its own. Browsers often make up for one
 //! that is missing; mail apps and other mail servers mostly do not.
 
-use std::io::Cursor;
-use std::time::{Duration, SystemTime};
+use std::sync::Arc;
+use std::time::Duration;
 
-use tokio_rustls::rustls::client::{ServerCertVerifier, WebPkiVerifier};
-use tokio_rustls::rustls::{Certificate, RootCertStore, ServerName};
+use rustls_pki_types::{CertificateDer, ServerName, UnixTime, pem::PemObject};
+use tokio_rustls::rustls::RootCertStore;
+use tokio_rustls::rustls::client::{WebPkiServerVerifier, danger::ServerCertVerifier};
+use tokio_rustls::rustls::crypto::ring;
 use x509_parser::extensions::ParsedExtension;
 use x509_parser::prelude::{FromDer, X509Certificate};
 
@@ -36,7 +38,7 @@ pub enum Chain {
 
 /// The certificates of the machine's trusted authorities. Empty when it keeps
 /// them elsewhere.
-pub(super) fn authorities() -> Vec<Vec<u8>> {
+pub(super) fn authorities() -> Vec<CertificateDer<'static>> {
     BUNDLES
         .iter()
         .find_map(|path| std::fs::read(path).ok())
@@ -44,38 +46,38 @@ pub(super) fn authorities() -> Vec<Vec<u8>> {
         .unwrap_or_default()
 }
 
-fn certificates(pem: &[u8]) -> Vec<Vec<u8>> {
-    rustls_pemfile::certs(&mut Cursor::new(pem)).unwrap_or_default()
+/// The certificates in a PEM file, as far as they can be read.
+pub(super) fn certificates(pem: &[u8]) -> Vec<CertificateDer<'static>> {
+    CertificateDer::pem_slice_iter(pem)
+        .map_while(Result::ok)
+        .collect()
 }
 
 /// Whether software that knows `authorities` accepts the chain for `name`.
-fn accepted(chain: &[Vec<u8>], authorities: &[Vec<u8>], name: &str, now: i64) -> bool {
+fn accepted(
+    chain: &[CertificateDer<'_>],
+    authorities: &[CertificateDer<'_>],
+    name: &str,
+    now: i64,
+) -> bool {
     let mut roots = RootCertStore::empty();
     for authority in authorities {
         // Some are of a kind this library does not know.
-        let _ = roots.add(&Certificate(authority.clone()));
+        let _ = roots.add(authority.clone().into_owned());
     }
     let name = name.replacen("*.", "any.", 1);
-    let (Ok(name), Some((own, between))) =
-        (ServerName::try_from(name.as_str()), chain.split_first())
-    else {
+    let (Ok(name), Some((own, between))) = (ServerName::try_from(name), chain.split_first()) else {
         return false;
     };
-    let between = between
-        .iter()
-        .map(|der| Certificate(der.clone()))
-        .collect::<Vec<_>>();
-    let now = SystemTime::UNIX_EPOCH + Duration::from_secs(now.max(0) as u64);
-    WebPkiVerifier::new(roots, None)
-        .verify_server_cert(
-            &Certificate(own.clone()),
-            &between,
-            &name,
-            &mut std::iter::empty(),
-            &[],
-            now,
-        )
-        .is_ok()
+    let now = UnixTime::since_unix_epoch(Duration::from_secs(now.max(0) as u64));
+    // Without any authority there is no such verifier.
+    WebPkiServerVerifier::builder_with_provider(Arc::new(roots), Arc::new(ring::default_provider()))
+        .build()
+        .is_ok_and(|verifier| {
+            verifier
+                .verify_server_cert(own, between, &name, &[], now)
+                .is_ok()
+        })
 }
 
 /// Whether the certificate says where its issuer's own can be downloaded.
@@ -93,10 +95,14 @@ fn names_issuer(certificate: &X509Certificate) -> bool {
     })
 }
 
-/// Judge the certificates in a PEM file, the server's own first.
-pub(super) fn judge(pem: &[u8], authorities: &[Vec<u8>], name: &str, now: i64) -> Chain {
-    let chain = certificates(pem);
-    if accepted(&chain, authorities, name, now) {
+/// Judge the certificates that a server sends, its own first.
+pub(super) fn judge(
+    chain: &[CertificateDer<'_>],
+    authorities: &[CertificateDer<'_>],
+    name: &str,
+    now: i64,
+) -> Chain {
+    if accepted(chain, authorities, name, now) {
         return Chain::Complete;
     }
     let parsed = chain
@@ -209,9 +215,16 @@ mod tests {
     #[test]
     fn a_chain_needs_every_certificate_up_to_an_authority() {
         let root = authority("Root", 2040, None);
-        let trusted = [root.certificate.der().to_vec()];
+        let trusted = [root.certificate.der().clone()];
         let between = authority("Between", 2035, Some(&root));
-        let judge = |parts: &[&str]| judge(parts.concat().as_bytes(), &trusted, NAME, NOW);
+        let judge = |parts: &[&str]| {
+            judge(
+                &certificates(parts.concat().as_bytes()),
+                &trusted,
+                NAME,
+                NOW,
+            )
+        };
         let own = server(&between, true);
         let between_pem = between.certificate.pem();
 
@@ -249,7 +262,8 @@ mod tests {
     fn an_authority_of_ones_own_is_left_alone() {
         let root = authority("Our own", 2040, None);
         let own = server(&root, false);
-        let judge = |parts: &[&str]| judge(parts.concat().as_bytes(), &[], NAME, NOW);
+        let judge =
+            |parts: &[&str]| judge(&certificates(parts.concat().as_bytes()), &[], NAME, NOW);
         assert_eq!(judge(&[&own]), Chain::Complete);
         assert_eq!(judge(&[&own, &root.certificate.pem()]), Chain::Complete);
         let alone = params(NAME, 2030)

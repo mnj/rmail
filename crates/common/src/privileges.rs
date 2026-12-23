@@ -152,6 +152,11 @@ pub fn service_ids() -> Result<Option<(u32, u32)>> {
     Ok(Account::by_name(SERVICE_USER)?.map(|account| (account.uid, account.gid)))
 }
 
+/// The id of the user called `name`.
+pub(crate) fn uid_of(name: &str) -> Result<Option<u32>> {
+    Ok(Account::by_name(name)?.map(|account| account.uid))
+}
+
 /// The name of user `uid` and the groups it is in, its own first. `None` for
 /// an id without an account.
 pub(crate) fn user(uid: u32) -> Option<(String, Vec<u32>)> {

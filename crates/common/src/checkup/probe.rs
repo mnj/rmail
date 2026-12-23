@@ -5,17 +5,17 @@
 //! server cannot hold up the rest. Nobody else is contacted: the ports are
 //! this machine's, and a policy is fetched only from a name that leads here.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::StreamExt;
 use futures_util::future::join_all;
+use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::time::{Instant, timeout, timeout_at};
-use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
 use tokio_rustls::TlsConnector;
 use tokio_rustls::rustls::client::danger::{
     HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
@@ -29,6 +29,7 @@ use crate::discovery::MtaStsMode;
 use crate::dnscheck::{self, Dns, Host, Lookup, RecordCheck};
 
 use super::local::{Fact, Local, unix_now};
+use super::spf;
 
 /// The whole round takes no longer than this.
 const DEADLINE: Duration = Duration::from_secs(25);
@@ -66,6 +67,8 @@ pub struct DomainProbe {
     pub records: Vec<RecordCheck>,
     /// `None` when it was not fetched.
     pub policy: Option<Policy>,
+    /// The SPF records that the domain's own ones refer to, by name.
+    pub included: BTreeMap<String, String>,
 }
 
 /// How a listener takes connections.
@@ -308,7 +311,62 @@ async fn look_up_domain(
             .await
             .unwrap_or_else(|_| Some(Policy::Unreachable("no answer in time".to_string())))
     };
-    (domain.name.clone(), DomainProbe { records, policy })
+    let published = records
+        .iter()
+        .filter(|record| record.kind == "TXT" && record.name == domain.name)
+        .flat_map(|record| record.published.iter().cloned())
+        .collect::<Vec<_>>();
+    let included = included(dns, &published, deadline).await;
+    (
+        domain.name.clone(),
+        DomainProbe {
+            records,
+            policy,
+            included,
+        },
+    )
+}
+
+/// Names in SPF records that are looked up for one domain. A record may lead
+/// to ten, and there may be a few records.
+const MAX_INCLUDED: usize = 40;
+
+/// The records that `published` refer to, and those that these refer to: how
+/// many there are decides whether receivers read a record to its end.
+pub(super) async fn included(
+    dns: &impl Dns,
+    published: &[String],
+    deadline: Instant,
+) -> BTreeMap<String, String> {
+    let mut found = BTreeMap::new();
+    let mut asked = BTreeSet::new();
+    let mut next = published.to_vec();
+    while !next.is_empty() {
+        let names = next
+            .iter()
+            .flat_map(|record| spf::targets(record))
+            .filter(|name| !asked.contains(name))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .take(MAX_INCLUDED - asked.len())
+            .collect::<Vec<_>>();
+        asked.extend(names.iter().cloned());
+        let answers = join_all(names.into_iter().map(|name| async move {
+            let answer = timeout_at(deadline, dns.txt(&name)).await;
+            let records = match answer {
+                Ok(Lookup::Found(records)) => dnscheck::versioned(&records, "v=spf1"),
+                _ => Vec::new(),
+            };
+            Some((name, records.into_iter().next()?))
+        }))
+        .await;
+        next.clear();
+        for (name, record) in answers.into_iter().flatten() {
+            next.push(record.clone());
+            found.insert(name, record);
+        }
+    }
+    found
 }
 
 pub(super) async fn look_up_with(

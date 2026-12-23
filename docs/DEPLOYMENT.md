@@ -295,10 +295,19 @@ something else or clearly more than it was (one undeliverable message then, a hu
 The commands are meant to be run as they are, in the order given, and keep what works today: a
 listener is added to those you have, and an SPF record names everyone it named before. Listeners are
 always given as `0.0.0.0` and `[::]` together, because `[::]` alone takes no IPv4 connections (unless
-`global.tcp_listener.ipv6_only` is off).
+`global.tcp_listener.ipv6_only` is off). Receivers stop reading an SPF record after ten lookups. For a
+record that takes more, alone or once merged from several, there is no finished text, because only you
+know which services can go.
 
-**The server's own data** is a problem when the database, the queue or the mail folders cannot be
-read. Right after an update, start the services once, which adds what the new version needs. At any
+Commands that change whose files are, or who may read them, are only given for the stored data and the
+certificate's key, and only when two things are certain: which user the services run as, going by the
+running services, their units and the `rmail` account, and that this user can still use every file after
+each step. Otherwise the check describes what is wrong and leaves the command to you.
+
+**The server's own data** is a problem when the database is damaged, or when it, the queue or the mail
+folders cannot be read. The beginning of every table of the main database is read each time, and all of
+it as far as that is quick (large tables are named when they were only begun). Messages, and the database
+that each mailbox has of its own, are not looked through. Right after an update, start the services once, which adds what the new version needs. At any
 other time the database or the disk is damaged: copy the files somewhere safe first, then restore the
 newest backup (see [Backup and restore](#backup-and-restore)).
 

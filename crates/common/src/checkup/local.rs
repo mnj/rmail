@@ -8,7 +8,8 @@ use std::net::{IpAddr, SocketAddr};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
@@ -22,6 +23,7 @@ use crate::feedback::Unrecorded;
 use crate::heartbeat;
 use crate::transport::RouteAction;
 
+use super::access::{Entry, Found, ServiceUser};
 use super::chain::Chain;
 use super::dismissed::Extent;
 use super::outbound::Observed;
@@ -100,21 +102,12 @@ pub struct Certificate {
     pub key_path: PathBuf,
     /// Anyone on the machine can read the key.
     pub key_exposed: bool,
-    pub key_access: Access,
+    /// The owners and permissions of the key and the way to it.
+    pub key_files: Found,
+    /// Key and certificate can be read, but do not belong together.
+    pub key_mismatched: bool,
     /// Whether others can follow it back to an authority they know.
     pub chain: Chain,
-}
-
-/// What lets the services read a file, besides that everybody may.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub enum Access {
-    /// They run as its owner, or as root.
-    #[default]
-    Owner,
-    /// Their user is in its group.
-    Group,
-    /// Nothing; it is `group`'s. `None` stands for root's own group.
-    Nothing { group: Option<String> },
 }
 
 #[derive(Debug, Clone, Default)]
@@ -186,8 +179,11 @@ pub struct Queue {
 pub struct Files {
     /// What other users of the machine can read.
     pub exposed: Vec<PathBuf>,
-    /// What belongs to another user than the mail root.
+    /// What belongs to another user than the services run as, or, where it is
+    /// not certain who that is, than the database.
     pub foreign: Vec<PathBuf>,
+    /// The owners and permissions of both, and of the way to them.
+    pub found: Found,
 }
 
 /// Everything the rules need that is not asked over the network.
@@ -201,13 +197,17 @@ pub struct Local {
     pub settings: Fact<()>,
     /// What each dismissed advice was about when it was dismissed.
     pub dismissed: Fact<BTreeMap<String, Extent>>,
-    /// The user and group the services run as, by whom the data belongs to.
-    pub user: String,
-    pub group: String,
+    /// The tables of the database that were only looked at in part, or what
+    /// is damaged.
+    pub database: Fact<Vec<String>>,
+    /// Who the services run as, or why that is not certain.
+    pub user: Fact<ServiceUser>,
     /// The machine speaks IPv6.
     pub ipv6: bool,
     /// Where other programs than rMail take connections on this machine.
     pub others_listening: Vec<SocketAddr>,
+    /// Where rMail still does, though its settings no longer say so.
+    pub still_listening: Vec<SocketAddr>,
     /// The most messages that mail apps handed in on one of the last days.
     pub busiest_day: u64,
     pub domains: Fact<Vec<Domain>>,
@@ -268,28 +268,31 @@ impl Local {
         let paths = StoragePaths::read(config_path)?;
         let db = Path::new(&paths.db_path);
         let mail_root = Path::new(&paths.mail_root);
-        let conn = open_existing(db)?;
+        let mut conn = open_existing(db)?;
         let settings = known(crate::settings::load_all(&conn)).map_err(anyhow::Error::msg)?;
         let config = config_from(&paths, &settings)?;
         let now = unix_now();
 
-        let owner = std::fs::metadata(mail_root).map_or(0, |meta| meta.uid());
-        let (user, groups) = crate::privileges::user(owner)
-            .filter(|(_, groups)| !groups.is_empty())
-            .unwrap_or_else(|| (owner.to_string(), vec![owner]));
-        let certificate = certificate(&config, now, owner, &groups);
-        let services = known(services(&conn, &config, now));
+        let running = crate::settings::SERVICES
+            .iter()
+            .map(|name| (*name, heartbeat::status(mail_root, name)))
+            .filter(|(_, status)| status.state == heartbeat::State::Running)
+            .map(|(name, status)| (name, status.pid))
+            .collect::<Vec<_>>();
+        let user = super::access::service_user(&running, mail_root, db);
+        let (still_listening, others_listening) =
+            not_configured(&config, &running, user.as_ref().ok());
         Ok(Self {
             now,
             settings: required(settings_are_there(&conn)),
+            database: database(db, &mut conn),
             dismissed: known(super::dismissed::list(&conn)),
-            user,
-            group: crate::privileges::group_name(groups[0]),
             ipv6: speaks_ipv6(),
-            others_listening: others_listening(&config),
+            others_listening,
+            still_listening,
             busiest_day: busiest_day(mail_root, &config, now),
             domains: required(domains(&conn, &config)),
-            services,
+            services: known(services(&conn, &config, now)),
             renewal: known(renewal(&conn)),
             accounts: required(accounts(&conn, mail_root, now)),
             admin_two_factor: known(
@@ -309,11 +312,12 @@ impl Local {
             )),
             backups: backups(&conn),
             disks: disks(mail_root, db),
-            files: files(mail_root, db).map_err(|e| format!("{e:#}")),
+            files: files(mail_root, db, user.as_ref().ok()).map_err(|e| format!("{e:#}")),
             queue: queue(mail_root, now).map_err(|error| format!("{error:#}")),
             inbound: inbound(mail_root, &config, now),
             outbound: Observed::load(mail_root),
-            certificate,
+            certificate: certificate(&config, now),
+            user,
             config,
         })
     }
@@ -322,6 +326,114 @@ impl Local {
 fn settings_are_there(conn: &Connection) -> Result<()> {
     conn.prepare("SELECT key, value FROM settings LIMIT 1")?;
     Ok(())
+}
+
+/// How long a table and all of them together may take to look through.
+const TABLE_TIME: Duration = Duration::from_millis(50);
+const TABLES_TIME: Duration = Duration::from_millis(400);
+/// How long a database that was found to be in order is taken to be.
+const DATABASE_FRESH: Duration = Duration::from_secs(600);
+
+/// Look through the database for damage, and say which tables that was too
+/// much for. The settings and accounts can be fine while mail is refused
+/// because a list next to them cannot be read.
+///
+/// The beginning of every table is always read. The rest is too much on a
+/// large server, and the console asks often, so that has a time limit and is
+/// not repeated for a while. Writers are not kept waiting: nothing is locked
+/// for longer than one table takes, and then only against being cleaned up.
+fn database(path: &Path, conn: &mut Connection) -> Fact<Vec<String>> {
+    type Seen = (PathBuf, u64, u64, Instant, Vec<String>);
+    static LAST: Mutex<Option<Seen>> = Mutex::new(None);
+    let tables = tables(conn).map_err(|error| format!("{error:#}"))?;
+    let (device, inode) = std::fs::metadata(path).map_or((0, 0), |meta| (meta.dev(), meta.ino()));
+    let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((of, on, number, at, partly)) = &*last
+        && (of.as_path(), *on, *number) == (path, device, inode)
+        && at.elapsed() < DATABASE_FRESH
+    {
+        return Ok(partly.clone());
+    }
+    let partly = look_through(conn, &tables, TABLE_TIME, TABLES_TIME)
+        .map_err(|error| format!("{error:#}"))?;
+    *last = Some((
+        path.to_path_buf(),
+        device,
+        inode,
+        Instant::now(),
+        partly.clone(),
+    ));
+    Ok(partly)
+}
+
+fn quoted_name(table: &str) -> String {
+    format!("\"{}\"", table.replace('"', "\"\""))
+}
+
+/// The tables of a database, the beginning of each of which can be read.
+pub(super) fn tables(conn: &Connection) -> Result<Vec<String>> {
+    let tables = conn
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND rootpage > 0")?
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<Vec<String>>>()?;
+    for table in &tables {
+        conn.query_row(
+            &format!("SELECT * FROM {} LIMIT 1", quoted_name(table)),
+            [],
+            |_| Ok(()),
+        )
+        .optional()
+        .with_context(|| format!("the table {table}"))?;
+    }
+    Ok(tables)
+}
+
+/// Have SQLite check each of `tables`, and give those that took longer than
+/// `each`, or that were not begun when `all` was over.
+pub(super) fn look_through(
+    conn: &mut Connection,
+    tables: &[String],
+    each: Duration,
+    all: Duration,
+) -> Result<Vec<String>> {
+    let begun = Instant::now();
+    let mut partly = Vec::new();
+    for table in tables {
+        let left = all.saturating_sub(begun.elapsed()).min(each);
+        if left.is_zero() {
+            partly.push(table.clone());
+            continue;
+        }
+        let from = Instant::now();
+        conn.progress_handler(1000, Some(move || from.elapsed() > left))?;
+        let found = conn
+            .prepare(&format!("PRAGMA quick_check({})", quoted_name(table)))
+            .and_then(|mut check| {
+                check
+                    .query_map([], |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            });
+        conn.progress_handler(0, None::<fn() -> bool>)?;
+        match found {
+            Ok(lines) => {
+                // A value that a rule of the table does not allow is not
+                // damage: the rule may be newer than the value.
+                let damage = lines.iter().find(|line| {
+                    *line != "ok" && !line.contains(" value in ") && !line.starts_with("CHECK ")
+                });
+                if let Some(line) = damage {
+                    anyhow::bail!("the table {table}: {line}");
+                }
+            }
+            Err(error)
+                if error.sqlite_error_code() == Some(rusqlite::ErrorCode::OperationInterrupted) =>
+            {
+                partly.push(table.clone());
+            }
+            Err(error) => return Err(error).with_context(|| format!("the table {table}")),
+        }
+    }
+    Ok(partly)
 }
 
 fn config_from(
@@ -538,8 +650,16 @@ fn own_addresses() -> Vec<IpAddr> {
     found
 }
 
-/// Sockets that take connections, going by a table such as `/proc/net/tcp`.
-pub(super) fn listening(table: &str) -> Vec<SocketAddr> {
+/// A socket that takes connections.
+pub(super) struct Listening {
+    pub address: SocketAddr,
+    /// The user of the program that made it.
+    pub uid: u32,
+    pub inode: u64,
+}
+
+/// Those in a table such as `/proc/net/tcp`.
+pub(super) fn listening(table: &str) -> Vec<Listening> {
     const LISTEN: &str = "0A";
     table
         .lines()
@@ -565,42 +685,63 @@ pub(super) fn listening(table: &str) -> Vec<SocketAddr> {
             } else {
                 IpAddr::from(<[u8; 16]>::try_from(words.as_slice()).ok()?)
             };
-            Some(SocketAddr::new(ip, u16::from_str_radix(port, 16).ok()?))
+            Some(Listening {
+                address: SocketAddr::new(ip, u16::from_str_radix(port, 16).ok()?),
+                uid: fields.nth(3)?.parse().ok()?,
+                inode: fields.nth(1)?.parse().ok()?,
+            })
         })
         .collect()
 }
 
-fn others_listening(config: &Config) -> Vec<SocketAddr> {
-    let ours = super::probe::listeners(&config.global)
+/// The sockets of the process `pid`, where it can be looked into.
+fn sockets(pid: u32) -> impl Iterator<Item = u64> {
+    std::fs::read_dir(format!("/proc/{pid}/fd"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|file| {
+            let target = std::fs::read_link(file.path()).ok()?;
+            let inode = target.to_str()?.strip_prefix("socket:[")?;
+            inode.strip_suffix(']')?.parse().ok()
+        })
+}
+
+/// Where connections are taken that the settings say nothing of: by rMail,
+/// whose services keep their ports until they are started again, and by
+/// others.
+fn not_configured(
+    config: &Config,
+    running: &[(&'static str, Option<u32>)],
+    user: Option<&ServiceUser>,
+) -> (Vec<SocketAddr>, Vec<SocketAddr>) {
+    let configured = super::probe::listeners(&config.global)
         .into_iter()
         .map(|listener| listener.address)
         .collect::<Vec<_>>();
-    ["/proc/net/tcp", "/proc/net/tcp6"]
+    let own = running
+        .iter()
+        .filter_map(|(name, pid)| pid.filter(|pid| super::access::is_service(*pid, name)))
+        .flat_map(sockets)
+        .collect::<BTreeSet<_>>();
+    let (still, others): (Vec<_>, Vec<_>) = ["/proc/net/tcp", "/proc/net/tcp6"]
         .into_iter()
         .filter_map(|table| std::fs::read_to_string(table).ok())
         .flat_map(|table| listening(&table))
-        .filter(|address| !ours.contains(address))
-        .collect()
+        .filter(|socket| !configured.contains(&socket.address))
+        // Nobody else has that user, unless it is root.
+        .partition(|socket| {
+            own.contains(&socket.inode)
+                || user.is_some_and(|user| user.uid != 0 && user.uid == socket.uid)
+        });
+    let addresses = |sockets: Vec<Listening>| sockets.iter().map(|it| it.address).collect();
+    (addresses(still), addresses(others))
 }
 
 // ---------------------------------------------------------------------------
 // Certificate
 
-/// What lets a process of user `uid` in `groups` read the file `meta` is of.
-pub(super) fn access(meta: &std::fs::Metadata, uid: u32, groups: &[u32]) -> Access {
-    if uid == 0 || meta.uid() == uid {
-        Access::Owner
-    } else if groups.contains(&meta.gid()) {
-        Access::Group
-    } else {
-        Access::Nothing {
-            group: (meta.gid() != 0).then(|| crate::privileges::group_name(meta.gid())),
-        }
-    }
-}
-
-/// `uid` and `groups` are those of the user the services run as.
-fn certificate(config: &Config, now: i64, uid: u32, groups: &[u32]) -> Certificate {
+fn certificate(config: &Config, now: i64) -> Certificate {
     let (path, key_path, _) = crate::acme::certificate_paths(config);
     let configured = config.global.tls_cert.is_some();
     let pem = match std::fs::read(&path) {
@@ -617,7 +758,24 @@ fn certificate(config: &Config, now: i64, uid: u32, groups: &[u32]) -> Certifica
             };
         }
     };
-    let file = match crate::acme::cert::inspect_pem(&pem) {
+    // As the services send them: they put their own first and leave the key
+    // that belongs to it, wherever the two are in the files.
+    let chain = crate::tls::load_server_tls_material(
+        &path.to_string_lossy(),
+        &key_path.to_string_lossy(),
+        None,
+    )
+    .map_or_else(
+        |_| super::chain::certificates(&pem),
+        |pair| pair.certificates,
+    );
+    let der = chain.first().map(|own| own.to_vec()).unwrap_or_default();
+    let read = if der.is_empty() {
+        crate::acme::cert::inspect_pem(&pem)
+    } else {
+        crate::acme::cert::inspect_der(&der)
+    };
+    let file = match read {
         Ok(info) => CertificateFile::Installed(info),
         Err(error) => CertificateFile::Unreadable(format!("{}: {error:#}", path.display())),
     };
@@ -635,17 +793,20 @@ fn certificate(config: &Config, now: i64, uid: u32, groups: &[u32]) -> Certifica
         CertificateFile::Installed(info) if !info.self_signed && info.not_after > now => {
             let host = config.global.server_hostname();
             let name = info.names.first().unwrap_or(&host);
-            super::chain::judge(&pem, &super::chain::authorities(), name, now)
+            super::chain::judge(&chain, &super::chain::authorities(), name, now)
         }
         _ => Chain::Complete,
     };
     Certificate {
         chain,
-        key_access: std::fs::metadata(&key_path)
-            .map(|meta| access(&meta, uid, groups))
-            .unwrap_or_default(),
+        key_mismatched: crate::tls::is_mismatched(&path, &key_path),
+        key_files: {
+            let mut found = Found::default();
+            found.add(&key_path);
+            found
+        },
         file,
-        der: crate::acme::cert::leaf_der(&pem).unwrap_or_default(),
+        der,
         key_error,
         key_exposed: others_can_read(&key_path),
         key_path,
@@ -1009,13 +1170,15 @@ fn is_domain_directory(name: &str) -> bool {
     name.contains('.') && !name.starts_with('.') && !name.starts_with('_')
 }
 
-fn files(mail_root: &Path, db: &Path) -> Result<Files> {
+fn files(mail_root: &Path, db: &Path, user: Option<&ServiceUser>) -> Result<Files> {
     let read = |path: &Path| {
         std::fs::read_dir(path).with_context(|| format!("reading {}", path.display()))
     };
-    let owner = std::fs::metadata(mail_root)
-        .with_context(|| format!("reading {}", mail_root.display()))?
-        .uid();
+    let owner = match user {
+        // Root's services can use what is anybody's.
+        Some(user) => Some(user.uid).filter(|uid| *uid != 0),
+        None => std::fs::metadata(db).ok().map(|meta| meta.uid()),
+    };
     let mut found = Files::default();
     let mut look = |path: PathBuf, private: bool| {
         // The link's own owner does not matter.
@@ -1025,7 +1188,7 @@ fn files(mail_root: &Path, db: &Path) -> Result<Files> {
         if private && others_can_read(&path) {
             found.exposed.push(path.clone());
         }
-        if meta.uid() != owner {
+        if owner.is_some_and(|owner| meta.uid() != owner) {
             found.foreign.push(path);
         }
     };
@@ -1034,8 +1197,15 @@ fn files(mail_root: &Path, db: &Path) -> Result<Files> {
         name.push(suffix);
         look(PathBuf::from(name), true);
     }
+    // New domains are made in there. It may be root's and open to a group.
+    let writable = |meta: &std::fs::Metadata| {
+        user.is_some_and(|user| Entry::of(mail_root, meta).lets(user.uid, &user.groups, 0o7))
+    };
+    if std::fs::metadata(mail_root).is_ok_and(|meta| !writable(&meta)) {
+        look(mail_root.to_path_buf(), false);
+    }
     let mut seen = 0;
-    for entry in read(mail_root)?.flatten().take(MAX_ENTRIES) {
+    'domains: for entry in read(mail_root)?.flatten().take(MAX_ENTRIES) {
         let path = entry.path();
         let name = entry.file_name();
         if is_foreign_by_nature(&name) {
@@ -1050,12 +1220,23 @@ fn files(mail_root: &Path, db: &Path) -> Result<Files> {
         for entry in std::fs::read_dir(&path).into_iter().flatten().flatten() {
             seen += 1;
             if seen > MAX_ENTRIES {
-                return Ok(found);
+                break 'domains;
             }
             if !is_foreign_by_nature(&entry.file_name()) {
                 look(entry.path(), domain && entry.path().is_dir());
             }
         }
+    }
+    // Where the database is in the mail folder, it was seen twice.
+    for paths in [&mut found.exposed, &mut found.foreign] {
+        let mut seen = BTreeSet::new();
+        paths.retain(|path| seen.insert(path.clone()));
+        for path in paths {
+            found.found.add(path);
+        }
+    }
+    if let Some(directory) = db.parent() {
+        found.found.add(directory);
     }
     Ok(found)
 }

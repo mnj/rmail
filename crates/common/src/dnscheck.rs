@@ -343,7 +343,7 @@ fn tags(record: &str) -> BTreeMap<String, String> {
 }
 
 /// The TXT records at a name that start with `version` (`v=spf1`, ...).
-fn versioned(records: &[String], version: &str) -> Vec<String> {
+pub(crate) fn versioned(records: &[String], version: &str) -> Vec<String> {
     records
         .iter()
         .filter(|record| {

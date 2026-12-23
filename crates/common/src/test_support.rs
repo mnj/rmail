@@ -345,6 +345,7 @@ pub async fn check_web_server_with_broken_pairs(binary: &str, listener: &str) {
         wait_for_tls(&daemon, &address).await;
         assert!(daemon.is_running(), "{broken}");
     }
+}
 
 /// DNS answers without a network: what [`Zone::publish`] was given, and
 /// nothing else.
@@ -528,7 +529,7 @@ pub const PRINTED_COMMANDS: &[&str] = &[
     "rmail_ctl service paths --allow DIRECTORY",
     "rmail_ctl service restart --unit UNIT",
     "rmail_ctl service start --unit UNIT",
-    "rmail_ctl set-password ACCOUNT",
+    "rmail_ctl set-password -- ACCOUNT",
     "rmail_ctl settings set KEY VALUE",
     "rmail_ctl setup-code",
     "rmail_queuectl list",

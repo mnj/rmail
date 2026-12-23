@@ -9,6 +9,7 @@ use rusqlite::Connection;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
+use super::access::{Found, ServiceUser};
 use super::chain::Chain;
 use super::dismissed::Extent;
 use super::local::{self, Accounts, Disk, Files, Queue, Refusal, Renewal, Service};
@@ -134,6 +135,8 @@ fn sample() -> Local {
     local.now = NOW;
     local.ipv6 = true;
     local.others_listening = Vec::new();
+    local.still_listening = Vec::new();
+    local.user = Ok(ServiceUser::made(990, "rmail", &[(990, "rmail")]));
     let global = &mut local.config.global;
     let everywhere = |port: u16| Some(vec![format!("0.0.0.0:{port}"), format!("[::]:{port}")]);
     global.listeners.smtp = everywhere(25);
@@ -194,7 +197,8 @@ fn sample() -> Local {
         key_error: None,
         key_path: "/etc/rmail/key.pem".into(),
         key_exposed: false,
-        key_access: local::Access::Owner,
+        key_files: Found::made(&[("/etc/rmail/key.pem", 990, 990, 0o600, false)]),
+        key_mismatched: false,
         chain: Chain::Complete,
     };
     local.renewal = Ok(Renewal {
@@ -262,11 +266,18 @@ pub(super) async fn probed(local: &Local, zone: &Zone) -> Probes {
     for domain in local.domains.as_ref().unwrap() {
         let records =
             crate::dnscheck::check_domain(zone, &domain.name, &probes.host, &domain.records).await;
+        let published = records
+            .iter()
+            .flat_map(|record| record.published.clone())
+            .filter(|record| record.starts_with("v=spf1"))
+            .collect::<Vec<_>>();
+        let soon = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
         probes.domains.insert(
             domain.name.clone(),
             probe::DomainProbe {
                 records,
                 policy: Some(Policy::Served(POLICY.to_string())),
+                included: probe::included(zone, &published, soon).await,
             },
         );
     }
@@ -649,6 +660,38 @@ async fn the_certificate_is_judged_by_name_date_and_origin() {
         Some(Problem)
     );
     assert_eq!(after(id, file(CertificateFile::None)).await, None);
+    let mut local = healthy();
+    local.certificate.key_error = Some("no match".into());
+    local.certificate.key_mismatched = true;
+    for (acme, says) in [(true, "acme issue"), (false, "without a restart")] {
+        local.config.acme.enabled = acme;
+        let report = evaluate(&local, None);
+        assert_eq!(result(&report, id), Some(Problem));
+        assert!(detail(&report, id).contains("does not belong"));
+        let check = report.checks.iter().find(|it| it.id == id).unwrap();
+        let fix = check.fix.as_ref().unwrap();
+        let text = format!("{} {}", fix.text, fix.commands.join(" "));
+        assert!(
+            text.contains(says) && !text.contains("service restart"),
+            "{text}"
+        );
+    }
+    // The ports that are encrypted from the start end every connection then,
+    // which is no other problem.
+    let unusable = |local: &mut Local, probes: &mut Probes| {
+        local.certificate.key_error = Some("no match".into());
+        for (listener, answer) in &mut probes.ports.listeners {
+            *answer = match listener.kind {
+                "smtps" | "imaps" => Answer::Wrong("it hung up".into()),
+                "smtp" => Answer::Unencrypted,
+                _ => Answer::Fine(Some(b"self-signed".to_vec())),
+            };
+        }
+    };
+    for id in ["listener_imap", "listener_submission"] {
+        assert_eq!(after(id, unusable).await, Some(NotChecked), "{id}");
+    }
+    assert_eq!(after("certificate_in_use", unusable).await, None);
 
     let id = "certificate_in_use";
     let shows = |answer: Answer| {
@@ -892,6 +935,117 @@ async fn a_domains_records_have_to_be_there_and_be_right() {
 }
 
 /// Many domains are only there to send from, or are read elsewhere.
+/// Receivers stop after ten lookups. A record with more is not right because
+/// this server is found in it, nor is one that would have more once it is
+/// merged from several.
+#[tokio::test]
+async fn an_spf_record_that_takes_too_many_lookups_is_not_right() {
+    let includes = |from: usize, count: usize| {
+        (from..from + count)
+            .map(|number| format!(" include:s{number}.example.net"))
+            .collect::<String>()
+    };
+    let services = |mut zone: Zone| {
+        for number in 0..30 {
+            let record = format!("v=spf1 ip4:192.0.2.{number} -all");
+            zone = zone.txt(&format!("s{number}.example.net"), &[&record]);
+        }
+        let five = format!("v=spf1{} -all", includes(0, 5));
+        zone.txt("five.example.net", &[&five])
+            .txt(
+                "circle.example.net",
+                &["v=spf1 include:circle.example.net -all"],
+            )
+            .txt("empty.example.net", &["nothing"])
+    };
+    let asked = async |records: &[String]| {
+        let local = healthy();
+        let records = records.iter().map(String::as_str).collect::<Vec<_>>();
+        let zone = services(zone(&local)).txt(DOMAIN, &records);
+        let verdict = zone.evaluate_spf(DOMAIN, IP.parse().unwrap(), &mut 0);
+        // One of the services that is named last.
+        let last = zone.evaluate_spf(DOMAIN, "192.0.2.9".parse().unwrap(), &mut 0);
+        let report = evaluate(&local, Some(&probed(&local, &zone).await));
+        let id = format!("spf:{DOMAIN}");
+        let check = report.checks.into_iter().find(|it| it.id == id).unwrap();
+        (check, verdict, last)
+    };
+    let promise = "Everyone who may send now still may";
+    let own = format!("ip4:{IP}");
+
+    let ten = format!("v=spf1{} -all", includes(0, 10));
+    let (check, ..) = asked(std::slice::from_ref(&ten)).await;
+    assert_eq!(check.result, Outcome::Problem);
+    let text = check.fix.unwrap().text;
+    assert!(text.contains(promise), "{text}");
+    let after = text.rsplit(" to: ").next().unwrap().to_string();
+    let (check, verdict, last) = asked(&[after]).await;
+    assert_eq!((check.result, verdict, last), (Outcome::Ok, "pass", "pass"));
+
+    for terms in [
+        includes(0, 11),
+        format!("{} a", includes(0, 10)),
+        // Ten or fewer in the record itself.
+        format!(" include:five.example.net{}", includes(5, 5)),
+        " mx a include:five.example.net a:x.example.net a:y.example.net redirect=s9.example.net"
+            .to_string(),
+        " include:circle.example.net".to_string(),
+    ] {
+        for end in ["", " -all"] {
+            if terms.contains("redirect") && !end.is_empty() {
+                // Then nobody follows it.
+                continue;
+            }
+            // The mx of the sample is this server, and found at once.
+            let covers = terms.contains(" mx");
+            let record = format!("v=spf1{terms}{end}");
+            let (check, verdict, _) = asked(std::slice::from_ref(&record)).await;
+            assert_eq!(verdict == "pass", covers, "{record}: {verdict}");
+            let text = check.fix.unwrap().text;
+            assert!(check.detail.contains("more than 10 lookups"), "{record}");
+            assert_eq!(check.result == Outcome::Problem, !covers, "{record}");
+            assert!(!text.contains(promise) && !text.contains(&terms), "{text}");
+            assert_eq!(text.contains(&own), !covers, "{text}");
+            // Half of what it says is not enough.
+            let half = record.replacen("v=spf1", &format!("v=spf1 {own}"), 1);
+            let (check, verdict, _) = asked(&[half]).await;
+            assert_eq!(verdict, "pass");
+            assert_eq!(check.result, Outcome::Warning, "{record}");
+            assert!(check.detail.contains("more than 10 lookups"));
+        }
+    }
+
+    // Two that are fine by themselves.
+    let halves = [0, 6].map(|from| format!("v=spf1{} -all", includes(from, 6)));
+    let (check, ..) = asked(&halves).await;
+    let text = check.fix.unwrap().text;
+    assert!(text.contains("more than 10 lookups"), "{text}");
+    assert!(!text.contains("include:s"), "{text}");
+    // The same services in both count once.
+    let same = [0, 2].map(|from| format!("v=spf1{} -all", includes(from, 6)));
+    let (check, ..) = asked(&same).await;
+    let text = check.fix.unwrap().text;
+    let merged = text.rsplit("The record: ").next().unwrap().to_string();
+    let (check, verdict, _) = asked(&[merged]).await;
+    assert_eq!((check.result, verdict), (Outcome::Ok, "pass"));
+
+    // A name without a record spoils all of it, and is spoken of.
+    let (check, ..) = asked(&["v=spf1 include:empty.example.net -all".to_string()]).await;
+    let text = check.fix.unwrap().text;
+    assert!(
+        !text.contains(promise) && text.contains("empty.example.net"),
+        "{text}"
+    );
+
+    // One long record is nothing to merge.
+    let long = (0..200)
+        .map(|it| format!(" ip4:198.51.100.{it}"))
+        .collect::<String>();
+    let (check, ..) = asked(&[format!("v=spf1{long} -all")]).await;
+    let text = check.fix.unwrap().text;
+    assert!(!text.contains("Merge") && text.contains(&own), "{text}");
+}
+
 #[tokio::test]
 async fn a_domain_that_only_sends_needs_nothing_to_receive() {
     let mut local = healthy();
@@ -1715,6 +1869,7 @@ async fn data_that_cannot_be_read_is_a_problem() {
     }
     let mut changes: Vec<fn(&mut Local)> = vec![
         |it| it.queue = Err("input/output error".into()),
+        |it| it.database = Err("input/output error".into()),
         |it| it.files = Err("input/output error".into()),
         |it| it.disks = vec![Err("input/output error".into())],
         |it| it.inbound = Err("input/output error".into()),
@@ -1735,6 +1890,112 @@ async fn data_that_cannot_be_read_is_a_problem() {
         assert_eq!(result(&report, id), Some(Outcome::Problem));
         assert!(detail(&report, id).contains("input/output error"));
     }
+}
+
+/// The pages of the database that the trees of `kind` (tables or indexes)
+/// begin on, by name.
+fn roots(server: &Server, kind: &str) -> (u32, Vec<(String, u32)>) {
+    let conn = Connection::open(server.db()).unwrap();
+    conn.pragma_update(None, "wal_checkpoint", "TRUNCATE")
+        .unwrap();
+    let size = conn
+        .query_row("PRAGMA page_size", [], |row| row.get(0))
+        .unwrap();
+    let roots = conn
+        .prepare("SELECT name, rootpage FROM sqlite_master WHERE type = ?1 AND rootpage > 1")
+        .unwrap()
+        .query_map([kind], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    (size, roots)
+}
+
+fn overwrite(db: &Path, page: u32, size: u32) {
+    use std::os::unix::fs::FileExt;
+    let file = std::fs::File::options().write(true).open(db).unwrap();
+    file.write_all_at(&vec![0xff; size as usize], u64::from((page - 1) * size))
+        .unwrap();
+}
+
+/// Damage to any table is found, also to one that no check reads.
+#[test]
+fn damage_anywhere_in_the_database_is_a_problem() {
+    let id = "data_readable";
+    let server = Server::set_up();
+    let trees = ["table", "index"].map(|kind| (kind, roots(&server, kind)));
+    let whole = std::fs::read(server.db()).unwrap();
+    let mut seen = BTreeSet::new();
+    for (kind, (size, roots)) in trees {
+        for (name, page) in roots {
+            // Another file each time, as after a backup was restored.
+            std::fs::remove_file(server.db()).unwrap();
+            std::fs::write(server.db(), &whole).unwrap();
+            overwrite(&server.db(), page, size);
+            match Local::gather(&server.config()) {
+                Ok(local) => {
+                    let report = evaluate(&local, None);
+                    assert_eq!(result(&report, id), Some(Outcome::Problem), "{name}");
+                    let text = detail(&report, id);
+                    assert!(kind == "index" || text.contains(&name), "{name}: {text}");
+                }
+                // Without its settings there is nothing to check.
+                Err(_) => assert!(name.contains("settings"), "{name}"),
+            }
+            seen.insert(name);
+        }
+    }
+    for table in ["sieve_scripts", "dav_shares", "greylist"] {
+        assert!(seen.contains(table), "{table}: {seen:?}");
+    }
+}
+
+/// A large database is not read to its end each time somebody looks at the
+/// console, and the report does not say that it was.
+#[test]
+fn looking_for_damage_has_a_time_limit() {
+    use std::time::{Duration, Instant};
+    let server = Server::set_up();
+    server.sql(
+        "CREATE TABLE large (number INTEGER PRIMARY KEY, text TEXT);
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 200000)
+         INSERT INTO large SELECT i, hex(zeroblob(50)) FROM n;",
+    );
+    let mut conn = Connection::open(server.db()).unwrap();
+    let tables = local::tables(&conn).unwrap();
+    assert!(tables.len() > 10);
+    let long = Duration::from_secs(600);
+    let mut look = |each, all| local::look_through(&mut conn, &tables, each, all).unwrap();
+    assert!(look(long, long).is_empty());
+    let started = Instant::now();
+    assert!(look(Duration::from_micros(1), long).contains(&"large".to_string()));
+    assert_eq!(look(long, Duration::ZERO), tables);
+    assert!(started.elapsed() < long);
+    // It works as before afterwards, for whatever else is asked.
+    let count = |conn: &Connection| -> i64 {
+        conn.query_row("SELECT SUM(number) FROM large", [], |row| row.get(0))
+            .unwrap()
+    };
+    assert_eq!(count(&conn), 20_000_100_000);
+
+    let mut local = healthy();
+    local.database = Ok(vec!["large".into()]);
+    let report = evaluate(&local, None);
+    assert_eq!(result(&report, "data_readable"), Some(Outcome::Ok));
+    assert!(detail(&report, "data_readable").contains("only begun (large)"));
+
+    // A value that a later version of a table no longer allows is no damage.
+    server.sql(
+        "CREATE TABLE strict_one (a INTEGER CHECK (a > 0));
+         PRAGMA ignore_check_constraints = ON;
+         INSERT INTO strict_one VALUES (-1);",
+    );
+    let one = ["strict_one".to_string()];
+    assert!(
+        local::look_through(&mut conn, &one, long, long)
+            .unwrap()
+            .is_empty()
+    );
 }
 
 /// The count of an account's own database, which its quota is held against.
@@ -2297,17 +2558,17 @@ fn the_ports_of_others_are_read_from_the_system() {
    4: 0100:19 0:0 0A
 ";
     let v6 = "head
-   0: 00000000000000000000000001000000:0019 00000000000000000000000000000000:0000 0A 0 0 0
-   1: 00000000000000000000000000000000:01BB 00000000000000000000000000000000:0000 0A 0 0 0
+   0: 00000000000000000000000001000000:0019 00000000000000000000000000000000:0000 0A 0:0 0:0 0 0 0 76 1
+   1: 00000000000000000000000000000000:01BB 00000000000000000000000000000000:0000 0A 0:0 0:0 0 990 0 77 1
 ";
     let read = |table| {
         local::listening(table)
             .iter()
-            .map(ToString::to_string)
+            .map(|it| format!("{} {} {}", it.address, it.uid, it.inode))
             .collect::<Vec<_>>()
     };
-    assert_eq!(read(table), ["0.0.0.0:25", "127.0.0.1:80"]);
-    assert_eq!(read(v6), ["[::1]:25", "[::]:443"]);
+    assert_eq!(read(table), ["0.0.0.0:25 0 1", "127.0.0.1:80 0 1"]);
+    assert_eq!(read(v6), ["[::1]:25 0 76", "[::]:443 990 77"]);
     assert!(read("").is_empty());
 }
 

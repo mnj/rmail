@@ -9,8 +9,9 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 use std::process::Command;
 
+use super::access::{Found, ServiceUser};
 use super::chain::Chain;
-use super::local::{Access, CertificateFile, Files, Local, access};
+use super::local::{CertificateFile, Files, Local};
 use super::probe::{Answer, Probes};
 use super::tests::*;
 use super::{Check, Fix, Outcome, Report, evaluate};
@@ -60,13 +61,13 @@ fn form(words: &[String]) -> String {
     match words.as_slice() {
         ["rmail_ctl", "settings", "set", _, _] => "rmail_ctl settings set KEY VALUE".into(),
         ["rmail_ctl", "dkim", "add", _, _] => "rmail_ctl dkim add DOMAIN SELECTOR".into(),
-        [
-            "rmail_ctl",
-            command @ ("add-mailbox" | "set-password"),
-            account,
-        ] => {
+        ["rmail_ctl", "add-mailbox", account] => {
+            assert!(account.contains('@') && !account.starts_with('-'));
+            "rmail_ctl add-mailbox ACCOUNT".into()
+        }
+        ["rmail_ctl", "set-password", "--", account] => {
             assert!(account.contains('@'));
-            format!("rmail_ctl {command} ACCOUNT")
+            "rmail_ctl set-password -- ACCOUNT".into()
         }
         [
             "rmail_ctl",
@@ -180,11 +181,9 @@ struct Machine {
     server: Server,
     local: Local,
     probes: Probes,
-    /// The user of the services, who is not root and in these groups; those
-    /// of a running service are the ones it was started with.
+    /// The user of the services, who is not root and in these groups.
     uid: u32,
     groups: Vec<u32>,
-    running_groups: Vec<u32>,
     /// The key of the certificate, where the scenario is about it.
     key: Option<std::path::PathBuf>,
     /// The settings the running services have read.
@@ -239,7 +238,6 @@ impl Machine {
             probes,
             uid: 4242,
             groups: Vec::new(),
-            running_groups: Vec::new(),
             key: None,
             running,
             printed: BTreeSet::new(),
@@ -289,7 +287,7 @@ impl Machine {
         let meta = std::fs::metadata(key).unwrap();
         let allowed = if meta.uid() == self.uid {
             meta.mode() & 0o400
-        } else if self.running_groups.contains(&meta.gid()) {
+        } else if self.groups.contains(&meta.gid()) {
             meta.mode() & 0o040
         } else {
             meta.mode() & 0o004
@@ -332,7 +330,8 @@ impl Machine {
                 crate::dkim::add_key(&self.server.db(), domain, selector, algorithm, None).unwrap();
                 self.local.domains = self.server.gather().domains;
             }
-            ["rmail_ctl", "add-mailbox" | "set-password", account] => {
+            ["rmail_ctl", "add-mailbox", account]
+            | ["rmail_ctl", "set-password", "--", account] => {
                 assert!(
                     crate::domain::canonicalize_domain(account.rsplit_once('@').unwrap().1).is_ok()
                 );
@@ -351,9 +350,7 @@ impl Machine {
                 backups.offsite = done;
             }
             ["usermod", "-aG", group, user] => {
-                assert_eq!(*user, self.local.user);
-                let gid = self.groups_by_name()[*group];
-                self.groups.push(gid);
+                panic!("{user} is put in {group}, which access.rs has a test for");
             }
             ["rmail_ctl", "setup-code" | "backup", ..]
             | ["rmail_queuectl", ..]
@@ -361,13 +358,6 @@ impl Machine {
             | ["ss" | "nc" | "du" | "ls" | "timedatectl" | "resolvectl", ..] => {}
             other => panic!("{other:?} is not known here"),
         }
-    }
-
-    fn groups_by_name(&self) -> BTreeMap<String, u32> {
-        my_groups()
-            .into_iter()
-            .map(|gid| (crate::privileges::group_name(gid), gid))
-            .collect()
     }
 
     /// The service reads its settings and the certificate, and has its ports.
@@ -383,7 +373,14 @@ impl Machine {
                 .filter(|listener| listener.kind == kind)
                 .map(|listener| listener.address.to_string())
                 .collect::<Vec<_>>();
-            for taken in &self.local.others_listening {
+            // Another service that has yet to be restarted is as bad.
+            let held = self.local.still_listening.iter().filter(|_| {
+                let services = self.local.services.as_ref().unwrap();
+                services
+                    .iter()
+                    .any(|it| it.name != name && !it.pending.is_empty())
+            });
+            for taken in self.local.others_listening.iter().chain(held) {
                 assert!(
                     !addresses.contains(&taken.to_string()),
                     "{name} ends, as {taken} is taken"
@@ -412,7 +409,8 @@ impl Machine {
         service.pending = Vec::new();
         service.outdated = false;
         self.running.insert(service.name, config);
-        self.running_groups = self.groups.clone();
+        // It holds the ports it was told to, and no others.
+        self.local.still_listening.clear();
     }
 
     /// What the authority asks for before it issues a certificate, and that
@@ -456,10 +454,11 @@ fn my_groups() -> Vec<u32> {
     crate::privileges::user(uid).map_or_else(Vec::new, |(_, groups)| groups)
 }
 
-fn me() -> String {
+fn me() -> ServiceUser {
     // SAFETY: getuid cannot fail.
     let uid = unsafe { libc::getuid() };
-    crate::privileges::user(uid).map_or_else(|| uid.to_string(), |(name, _)| name)
+    let name = crate::privileges::user(uid).map_or_else(|| uid.to_string(), |(name, _)| name);
+    ServiceUser::made(uid, &name, &[])
 }
 
 /// IPv6 can be off on the machine the tests run on.
@@ -580,6 +579,38 @@ async fn listeners_are_opened_for_everyone_and_closed_for_nobody() {
     machine.local.others_listening = vec!["0.0.0.0:25".parse().unwrap()];
     let fix = machine.follow("listener_smtp");
     assert_eq!(fix.commands, ["sudo ss -ltnp 'sport = :25'"]);
+
+    // One of rMail's own that was not restarted since its address was
+    // changed: nobody has to be found. Another service is restarted first.
+    for holds in ["smtpd", "webmail"] {
+        let mut machine = Machine::new(
+            &[(
+                "global.listeners.smtp",
+                serde_json::json!(["127.0.0.1:2525"]),
+            )],
+            &[IP],
+        )
+        .await;
+        machine.local.ipv6 = has_ipv6();
+        machine.local.inbound = Ok(None);
+        machine.local.still_listening = vec!["0.0.0.0:25".parse().unwrap()];
+        let services = machine.local.services.as_mut().unwrap();
+        let service = services.iter_mut().find(|it| it.name == holds).unwrap();
+        service.pending = vec!["global.listeners".into()];
+        let fix = machine.follow("listener_smtp");
+        if holds == "smtpd" {
+            // It has the port until the moment it takes it again.
+            assert_eq!(fix.commands.len(), 2, "{fix:?}");
+        } else {
+            assert_eq!(
+                fix.commands[0],
+                "sudo rmail_ctl service restart --unit webmail"
+            );
+            assert_eq!(fix.commands.len(), 3, "{fix:?}");
+        }
+        assert!(!fix.text.contains("Something else"), "{fix:?}");
+        assert_eq!(machine.check("listener_smtp").result, Outcome::Ok);
+    }
 }
 
 /// The key as somebody has it, and its group: `true` for one of the user of
@@ -604,12 +635,17 @@ async fn the_services_can_read_the_key_at_every_step() {
                 Some(group) => vec![group],
                 None => continue,
             };
-            machine.running_groups = machine.groups.clone();
-            machine.local.group = crate::privileges::group_name(machine.groups[0]);
+            let gid = machine.groups[0];
+            let name = crate::privileges::group_name(gid);
+            machine.local.user = Ok(ServiceUser::made(machine.uid, "rmail", &[(gid, &name)]));
             let certificate = &mut machine.local.certificate;
             certificate.key_path = key.clone();
             certificate.key_exposed = true;
-            certificate.key_access = access(&meta, machine.uid, &machine.groups);
+            certificate.key_files = Found::default();
+            certificate.key_files.add(&key);
+            certificate
+                .key_files
+                .open_above(&machine.server.dir.path().canonicalize().unwrap());
             machine.key = Some(key.clone());
             if in_group && mode & 0o040 == 0 {
                 // Then it could not be read to begin with.
@@ -625,28 +661,26 @@ async fn the_services_can_read_the_key_at_every_step() {
     // A group that is there for this, as Debian has it.
     let mut machine = Machine::new(&[], &[IP]).await;
     machine.local.certificate.key_exposed = true;
-    machine.local.certificate.key_access = Access::Nothing {
-        group: Some("ssl-cert".to_string()),
-    };
+    let of_group = |gid| Found::made(&[("/etc/rmail/key.pem", 0, gid, 0o644, false)]);
+    machine.local.certificate.key_files = of_group(42);
     let commands = machine.check("certificate_key").fix.unwrap().commands;
-    let user = &machine.local.user;
     // One line, because the last step without the others would be the end of
     // the services.
     assert_eq!(
         commands,
-        [format!(
-            "sudo chmod g+r /etc/rmail/key.pem && sudo usermod -aG ssl-cert {user} && \
+        [
+            "sudo chmod g+r /etc/rmail/key.pem && sudo usermod -aG ssl-cert rmail && \
              sudo rmail_ctl service restart --unit smtpd --unit imapd --unit web --unit webmail && \
              sudo chmod o-rwx /etc/rmail/key.pem"
-        )]
+        ]
     );
     // Being in any other group may let the services in on much more.
-    machine.local.certificate.key_access = Access::Nothing {
-        group: Some("staff".to_string()),
-    };
+    machine.local.certificate.key_files = of_group(50);
     let fix = machine.check("certificate_key").fix.unwrap();
     assert!(!fix.commands.iter().any(|it| it.contains("usermod")));
     assert!(fix.text.contains("staff"));
+    // Whoever else reads it as "everybody" is spoken of as well.
+    assert!(fix.text.contains("Another program that uses the key"));
 }
 
 #[tokio::test]
@@ -663,10 +697,19 @@ async fn data_is_closed_to_others_where_links_lead() {
     mode(&elsewhere.join("alice"), 0o755);
     let link = machine.server.mail_root().join("example.com");
     std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
-    machine.local.user = me();
+    machine.local.user = Ok(me());
+    machine.local.config.global.mail_root = machine.server.mail_root().display().to_string();
+    let found = |path: &Path| {
+        let mut found = Found::default();
+        found.add(path);
+        found.open_above(&machine.server.dir.path().canonicalize().unwrap());
+        found
+    };
+    let (inside, all) = (found(&link.join("alice")), found(&link));
 
     machine.local.files = Ok(Files {
         exposed: vec![link.join("alice")],
+        found: inside,
         ..Files::default()
     });
     machine.follow("data_permissions");
@@ -677,6 +720,7 @@ async fn data_is_closed_to_others_where_links_lead() {
 
     machine.local.files = Ok(Files {
         foreign: vec![link],
+        found: all,
         ..Files::default()
     });
     let fix = machine.follow("data_permissions");
@@ -920,29 +964,8 @@ async fn every_command_is_one_that_works() {
         machine.follow("listener_smtp");
         printed.append(&mut machine.printed);
     }
-    // The two tests above this one see to these.
-    for exposed in [
-        Access::Owner,
-        Access::Group,
-        Access::Nothing { group: None },
-    ] {
-        let mut machine = Machine::new(&[], &[IP]).await;
-        machine.local.certificate.key_exposed = true;
-        machine.local.certificate.key_access = exposed;
-        let fix = machine.check("certificate_key").fix.unwrap();
-        printed.extend(fix.commands);
-    }
-    printed.insert("sudo usermod -aG ssl-cert rmail".into());
-    let mut machine = Machine::new(&[], &[IP]).await;
-    machine.local.files = Ok(Files {
-        exposed: vec!["/opt/rmail/mail/example.com".into()],
-        ..Files::default()
-    });
-    printed.extend(machine.check("data_permissions").fix.unwrap().commands);
-    let CertificateFile::Installed(_) = &machine.local.certificate.file else {
-        panic!("the sample has a certificate");
-    };
-
+    // The commands that change whose files are have tests in access.rs, and
+    // are made nowhere else.
     let printed = printed
         .iter()
         .flat_map(|command| command.split(" && "))
@@ -951,6 +974,9 @@ async fn every_command_is_one_that_works() {
     // Nothing can be printed that was not followed: every command that the
     // rules begin somewhere is among them, and so is each setting.
     let rules = [include_str!("server.rs"), include_str!("domains.rs")].concat();
+    for command in ["chown", "chgrp", "chmod", "usermod"] {
+        assert!(!rules.contains(&format!("sudo {command}")), "{command}");
+    }
     let mut begun = 0;
     for start in ["\"sudo ", "\"nc ", "\"timedatectl", "\"resolvectl"] {
         for (at, _) in rules.match_indices(start) {
@@ -963,7 +989,7 @@ async fn every_command_is_one_that_works() {
             begun += 1;
         }
     }
-    assert!(begun > 40, "{begun}");
+    assert!(begun > 35, "{begun}");
     for (at, _) in rules
         .match_indices(" set(\"")
         .chain(rules.match_indices("(set(\""))
