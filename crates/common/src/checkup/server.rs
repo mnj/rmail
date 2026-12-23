@@ -19,12 +19,12 @@ use super::chain::Chain;
 use super::deadline::{Deadline, LOCKED, TOO_LONG, is_only_time};
 use super::domains::{covers, or_unread};
 use super::local::{
-    CertificateFile, Cut, Disk, FAILED_DAYS, FEEDBACK_DAYS, Fact, Files, INBOUND_DAYS, Local,
-    UNUSED_DAYS,
+    CertificateFile, Cut, DELIVERED_DAYS, Disk, FAILED_DAYS, FEEDBACK_DAYS, Fact, Files,
+    INBOUND_DAYS, Local, UNUSED_DAYS,
 };
 use super::outbound::Finding;
 use super::probe::{Answer, Listener, Probes, Speaks, listeners};
-use super::{Check, Fix, Outcome, SKIPPED, ago, between, days, listed, plural};
+use super::{Check, Fix, NOT_ASKED, Outcome, SKIPPED, ago, between, days, listed, plural};
 
 const DAY: i64 = 86_400;
 const MIB: u64 = 1024 * 1024;
@@ -48,6 +48,7 @@ pub(super) fn checks(local: &Local, probes: Option<&Probes>) -> Vec<Check> {
         services(local, probes),
         receiving(local, probes),
         inbound(local),
+        delivered(local),
         submission(local, probes),
         reading(local, probes),
     ];
@@ -123,7 +124,16 @@ fn data_readable(local: &Local) -> Check {
         ("the DMARC reports", local.dmarc_reports.as_ref().err()),
         ("the complaints", local.unrecorded_feedback.as_ref().err()),
         ("the dismissed advice", local.dismissed.as_ref().err()),
-        (HISTORY, local.inbound.as_ref().err()),
+        // One record tells both.
+        (
+            HISTORY,
+            local
+                .inbound
+                .as_ref()
+                .err()
+                .or(local.delivered.as_ref().err()),
+        ),
+        ("the notes of the setup guide", local.guide.as_ref().err()),
         ("the queue", local.queue.as_ref().err()),
         ("the mail folders", local.files.as_ref().err()),
     ];
@@ -413,7 +423,7 @@ struct Port {
     kinds: &'static [&'static str],
 }
 
-fn is_local_only(address: SocketAddr) -> bool {
+pub(super) fn is_local_only(address: SocketAddr) -> bool {
     address.ip().is_loopback()
 }
 
@@ -482,7 +492,8 @@ fn answering(local: &Local, probes: Option<&Probes>, port: &Port) -> Check {
         return check(
             Outcome::NotChecked,
             "Ports that are encrypted from the start only work with a certificate that can be used; see \"Certificate\" and its private key.".to_string(),
-        );
+        )
+        .what(super::ELSEWHERE);
     }
     let failed = failed.into_iter().map(|(_, text)| text).collect::<Vec<_>>();
     check(
@@ -497,7 +508,7 @@ fn answering(local: &Local, probes: Option<&Probes>, port: &Port) -> Check {
     )
 }
 
-fn configured(local: &Local, kinds: &[&str]) -> Vec<Listener> {
+pub(super) fn configured(local: &Local, kinds: &[&str]) -> Vec<Listener> {
     listeners(&local.config.global)
         .into_iter()
         .filter(|listener| kinds.contains(&listener.kind))
@@ -511,13 +522,14 @@ fn from_outside(listeners: &[Listener]) -> bool {
 }
 
 /// The setting that says where listeners of `kind` listen.
-fn listener_setting(kind: &str) -> &'static str {
+pub(super) fn listener_setting(kind: &str) -> &'static str {
     match kind {
         "smtp" => "global.listeners.smtp",
         "submission" => "global.listeners.submission",
         "smtps" => "global.listeners.smtps",
         "imap" => "global.listeners.imap",
         "imaps" => "global.listeners.imaps",
+        "pop3s" => "global.listeners.pop3s",
         "webmail" => "global.listeners.webmail",
         "http" => "global.listeners.http",
         other => unreachable!("no advice is given about {other}"),
@@ -564,27 +576,7 @@ fn listen(
         .map(|other| other.name)
         .collect::<Vec<_>>();
     let wants = |v4: bool| examples.is_empty() || examples.iter().any(|ip| ip.is_ipv4() == v4);
-    // `[::]` is every IPv6 address, and with this setting off every IPv4 one
-    // as well; then a second listener for those could not start.
-    let one_for_both = local.ipv6 && !local.config.global.tcp_listener.ipv6_only;
-    let mut addresses = Vec::new();
-    if one_for_both {
-        addresses.push(format!("[::]:{port}"));
-    } else {
-        if wants(true) {
-            addresses.push(format!("0.0.0.0:{port}"));
-        }
-        if wants(false) && local.ipv6 {
-            addresses.push(format!("[::]:{port}"));
-        }
-    }
-    for listener in configured(local, &[kind]) {
-        let address = listener.address;
-        let included = address.port() == port && (one_for_both || wants(address.is_ipv4()));
-        if !included {
-            addresses.push(address.to_string());
-        }
-    }
+    let addresses = everywhere(local, kind, port, wants);
     let value = format!(
         "[{}]",
         addresses
@@ -609,6 +601,38 @@ fn listen(
     }
     .command_if(set(key, &value))
     .command(restart(&[service]))
+}
+
+/// `port` of every address in the families that are wanted, and where else
+/// listeners of `kind` are now.
+pub(super) fn everywhere(
+    local: &Local,
+    kind: &str,
+    port: u16,
+    wants: impl Fn(bool) -> bool,
+) -> Vec<String> {
+    // `[::]` is every IPv6 address, and with this setting off every IPv4 one
+    // as well; then a second listener for those could not start.
+    let one_for_both = local.ipv6 && !local.config.global.tcp_listener.ipv6_only;
+    let mut addresses = Vec::new();
+    if one_for_both {
+        addresses.push(format!("[::]:{port}"));
+    } else {
+        if wants(true) {
+            addresses.push(format!("0.0.0.0:{port}"));
+        }
+        if wants(false) && local.ipv6 {
+            addresses.push(format!("[::]:{port}"));
+        }
+    }
+    for listener in configured(local, &[kind]) {
+        let address = listener.address;
+        let included = address.port() == port && (one_for_both || wants(address.is_ipv4()));
+        if !included {
+            addresses.push(address.to_string());
+        }
+    }
+    addresses
 }
 
 /// The public addresses DNS gives for this server's name, one per family,
@@ -797,6 +821,32 @@ fn inbound(local: &Local) -> Check {
                     .command_with("nc -w 10 {} 25", &[&host]),
             )
         }
+    }
+}
+
+/// Whether mail really leaves: another server took some.
+fn delivered(local: &Local) -> Check {
+    let (id, title) = ("outbound_delivered", "Mail to other servers");
+    match or_unread(&local.delivered, id, title, "record of deliveries") {
+        Err(check) => *check,
+        Ok(Some(at)) => Check::new(
+            id,
+            title,
+            Outcome::Ok,
+            format!("Another server took a message from this one {}.", ago(local.now, *at)),
+        ),
+        Ok(None) => Check::new(
+            id,
+            title,
+            Outcome::NotChecked,
+            format!(
+                "No other server has taken a message from this one in the last {DELIVERED_DAYS} days. That is normal while nobody writes to anyone outside."
+            ),
+        )
+        .fix(
+            Fix::new("Send a message to an address at another provider: in webmail, or from the last step of the setup guide, which also shows what the other server answers.")
+                .page("setup"),
+        ),
     }
 }
 
@@ -1615,6 +1665,9 @@ fn resolver(probes: Option<&Probes>) -> Check {
     let Some(probes) = probes else {
         return Check::new(id, title, Outcome::NotChecked, SKIPPED);
     };
+    if !probes.asked {
+        return Check::new(id, title, Outcome::NotChecked, NOT_ASKED);
+    }
     let records = || probes.domains.values().flat_map(|domain| &domain.records);
     let answered = !matches!(probes.host.addresses, Lookup::Failed(_))
         || records().any(|record| record.status != Status::Unknown);
@@ -1670,6 +1723,9 @@ fn host_name(local: &Local, probes: Option<&Probes>) -> Check {
     let Some(probes) = probes else {
         return Check::new(id, title, Outcome::NotChecked, SKIPPED);
     };
+    if !probes.asked {
+        return Check::new(id, title, Outcome::NotChecked, NOT_ASKED);
+    }
     match &probes.host.addresses {
         Lookup::Found(addresses)
             if addresses
@@ -1730,6 +1786,9 @@ fn reverse_dns(local: &Local, probes: Option<&Probes>) -> Check {
     let Some(probes) = probes else {
         return Check::new(id, title, Outcome::NotChecked, SKIPPED);
     };
+    if !probes.asked {
+        return Check::new(id, title, Outcome::NotChecked, NOT_ASKED);
+    }
     let of = |wanted: &[Status]| {
         probes
             .reverse

@@ -21,8 +21,10 @@ mod chain;
 mod deadline;
 mod dismissed;
 mod domains;
+pub mod guide;
 mod local;
 pub mod outbound;
+pub mod presets;
 mod probe;
 mod server;
 mod spf;
@@ -39,6 +41,8 @@ use crate::terminal::printable;
 
 #[cfg(test)]
 mod applied;
+#[cfg(test)]
+mod guide_tests;
 #[cfg(test)]
 mod tests;
 
@@ -140,6 +144,17 @@ pub struct Check {
 
 /// Why a check that needs the network has no result.
 const SKIPPED: &str = "This needs the network, which was left out of this run.";
+
+/// Why a check that needs DNS has no result while the ports were tried.
+const NOT_ASKED: &str = "DNS has not been asked yet.";
+
+// What some checks are about ([`Check::what`]), for [`guide`] to go by.
+
+/// There is no key to sign the domain's mail with, whatever DNS says.
+const NO_KEY: &str = "no_key";
+/// Nothing is wrong here as far as it can be seen: the answer is found out
+/// elsewhere, or comes by itself with another step.
+const ELSEWHERE: &str = "elsewhere";
 
 /// Text that quotes DNS, certificates or file names can be of any length.
 const MAX_DETAIL_CHARS: usize = 900;
@@ -314,7 +329,7 @@ pub fn evaluate(local: &Local, probes: Option<&Probes>) -> Report {
         version: env!("CARGO_PKG_VERSION"),
         hostname: local.config.global.server_hostname(),
         checked_at: local.now,
-        looked_up_at: probes.map(|probes| probes.at),
+        looked_up_at: probes.filter(|probes| probes.asked).map(|probes| probes.at),
         summary: summarize(&checks),
         checks,
     }

@@ -241,6 +241,7 @@ fn sample() -> Local {
     local.queue = Ok(Queue::default());
     local.inbound = Ok(Some(NOW - 3600));
     local.history_begins = None;
+    local.delivered = Ok(Some(NOW - 3600));
     local.outbound = Some(Observed {
         at: NOW - 600,
         port25: Finding::Good(None),
@@ -379,6 +380,7 @@ async fn ids_do_not_change() {
             "dmarc:example.com",
             "dmarc_enforcement",
             "dns_resolver",
+            "domains",
             "host_name",
             "inbound_reachable",
             "listener_imap",
@@ -388,6 +390,7 @@ async fn ids_do_not_change() {
             "message_size",
             "mta_sts:example.com",
             "mx:example.com",
+            "outbound_delivered",
             "outbound_port25",
             "password_storage",
             "plaintext_sign_in",
@@ -532,6 +535,45 @@ async fn ports_have_to_answer_and_be_open_to_others() {
         Some(Problem)
     );
     assert_eq!(after("listener_other", |_, _| ()).await, None);
+}
+
+/// Not finding a delivery is no finding: a small server may be quiet.
+#[tokio::test]
+async fn a_message_that_another_server_took_shows_that_mail_leaves() {
+    use Outcome::*;
+    let id = "outbound_delivered";
+    assert_eq!(after(id, |_, _| ()).await, Some(Ok));
+    for nothing in [Result::Ok(None), Err("locked".to_string())] {
+        let found = after(id, |local, _| local.delivered = nothing).await;
+        assert_eq!(found, Some(NotChecked));
+    }
+
+    let server = Server::set_up();
+    assert_eq!(server.gather().delivered, Result::Ok(None));
+    let now = local::unix_now();
+    let tracking = crate::tracking::tracking_db_path(&server.mail_root());
+    std::fs::create_dir_all(tracking.parent().unwrap()).unwrap();
+    let conn = Connection::open(tracking).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE events (id INTEGER PRIMARY KEY, timestamp_ms INTEGER, service TEXT,
+             direction TEXT, kind TEXT, phase TEXT, peer_addr TEXT, local_addr TEXT)",
+    )
+    .unwrap();
+    let add = |service: &str, phase: &str, at: i64| {
+        conn.execute(
+            "INSERT INTO events (timestamp_ms, service, direction, kind, phase)
+             VALUES (?1, ?2, 'outbound', 'delivery', ?3)",
+            rusqlite::params![at * 1000, service, phase],
+        )
+        .unwrap();
+    };
+    add("outbound", "delivered", now - 40 * DAY);
+    add("outbound", "attempting", now - 5);
+    add("smtpd", "delivered", now - 5);
+    assert_eq!(server.gather().delivered, Result::Ok(None));
+    add("outbound", "delivered", now - 60);
+    add("outbound", "deferred", now - 5);
+    assert_eq!(server.gather().delivered, Result::Ok(Some(now - 60)));
 }
 
 #[tokio::test]
@@ -2820,6 +2862,8 @@ async fn no_part_that_was_cut_short_is_in_order() {
         files: _,
         queue: _,
         inbound: _,
+        delivered: _,
+        guide: _,
         outbound: _,
     } = healthy();
     type Part = (
@@ -2889,6 +2933,12 @@ async fn no_part_that_was_cut_short_is_in_order() {
             |it, why| it.inbound = Err(why),
             &["inbound_reachable"],
         ),
+        (
+            "deliveries",
+            |it, why| it.delivered = Err(why),
+            &["outbound_delivered"],
+        ),
+        ("guide", |it, why| it.guide = Err(why), &[]),
     ];
     let probes = probed(&healthy(), &zone(&healthy())).await;
     let known = evaluate(&healthy(), Some(&probes));
@@ -3920,6 +3970,7 @@ async fn fixes_lead_to_settings_and_pages_that_exist() {
         "settings",
         "certificates",
         "system",
+        "setup",
     ];
     let source = [include_str!("server.rs"), include_str!("domains.rs")].concat();
     let quoted = |call: &str| {

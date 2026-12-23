@@ -71,6 +71,19 @@ pub struct DomainProbe {
     pub included: BTreeMap<String, String>,
 }
 
+impl DomainProbe {
+    /// Whether these are the records suggested for `domain` now.
+    fn is_about(&self, domain: &super::local::Domain) -> bool {
+        self.records
+            .iter()
+            .map(|record| (&record.name, record.kind, &record.value))
+            .eq(domain
+                .records
+                .iter()
+                .map(|record| (&record.name, record.kind, &record.value)))
+    }
+}
+
 /// How a listener takes connections.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Speaks {
@@ -108,6 +121,8 @@ pub enum Answer {
 pub struct Probes {
     /// Unix seconds.
     pub at: i64,
+    /// Whether DNS was asked about the server at all.
+    pub asked: bool,
     pub host: Host,
     /// By domain; one that was not asked about is not in here.
     pub domains: BTreeMap<String, DomainProbe>,
@@ -118,21 +133,51 @@ pub struct Probes {
 }
 
 impl Probes {
+    /// Only `ports`, as DNS has not been asked.
+    pub fn without_names(local: &Local, ports: Ports) -> Self {
+        Self {
+            at: unix_now(),
+            asked: false,
+            host: Host {
+                name: host_name(local),
+                addresses: Lookup::Failed(super::NOT_ASKED.to_string()),
+                seen_from: Vec::new(),
+            },
+            domains: BTreeMap::new(),
+            reverse: Vec::new(),
+            ports,
+        }
+    }
+
+    /// What of these answers is still about this server: a domain that was
+    /// added since, or a new name of the server, takes nothing from the rest.
+    pub fn that_apply(&self, local: &Local, ports: Ports) -> Self {
+        if self.host.name != host_name(local) {
+            return Self::without_names(local, ports);
+        }
+        let mut kept = self.clone();
+        kept.domains.retain(|name, probe| {
+            local
+                .domains
+                .iter()
+                .flatten()
+                .any(|domain| domain.name == *name && probe.is_about(domain))
+        });
+        if !matches!(local.smarthost, Ok(None)) {
+            kept.reverse.clear();
+        }
+        kept.ports = ports;
+        kept
+    }
+
     /// Whether what DNS said is about the names this server uses now.
     pub fn names_apply(&self, local: &Local) -> bool {
         let same_domains = local.domains.as_ref().is_ok_and(|domains| {
             domains.len() == self.domains.len()
                 && domains.iter().all(|domain| {
-                    self.domains.get(&domain.name).is_some_and(|probe| {
-                        probe
-                            .records
-                            .iter()
-                            .map(|record| (&record.name, record.kind, &record.value))
-                            .eq(domain
-                                .records
-                                .iter()
-                                .map(|record| (&record.name, record.kind, &record.value)))
-                    })
+                    self.domains
+                        .get(&domain.name)
+                        .is_some_and(|probe| probe.is_about(domain))
                 })
         });
         same_domains
@@ -303,7 +348,7 @@ async fn look_up_domain(
     let look = dnscheck::check_domain(dns, &domain.name, host, &domain.records);
     let records = timeout_at(deadline, look)
         .await
-        .unwrap_or_else(|_| dnscheck::unanswered(&domain.records));
+        .unwrap_or_else(|_| dnscheck::unanswered(&domain.records, "DNS gave no answer in time."));
     let policy = if local.config.security.mta_sts_mode == MtaStsMode::None {
         None
     } else {
@@ -421,6 +466,7 @@ pub(super) async fn look_up_with(
     let (domains, reverse) = tokio::join!(domains, reverse);
     Probes {
         at: unix_now(),
+        asked: true,
         host,
         domains,
         reverse,

@@ -878,8 +878,8 @@ pub async fn check_domain(
     .await
 }
 
-/// What to say about `records` when time ran out before they were looked up.
-pub fn unanswered(records: &[DnsRecord]) -> Vec<RecordCheck> {
+/// What to say about `records` that have no answer, and `why` they have none.
+pub fn unanswered(records: &[DnsRecord], why: &str) -> Vec<RecordCheck> {
     records
         .iter()
         .map(|record| RecordCheck {
@@ -889,7 +889,7 @@ pub fn unanswered(records: &[DnsRecord]) -> Vec<RecordCheck> {
             need: Role::of(record).need(),
             status: Status::Unknown,
             published: Vec::new(),
-            detail: Some("DNS gave no answer in time.".to_string()),
+            detail: Some(why.to_string()),
         })
         .collect()
 }

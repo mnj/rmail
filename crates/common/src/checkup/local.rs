@@ -41,6 +41,8 @@ pub(super) const FEEDBACK_DAYS: i64 = 30;
 pub(super) const UNUSED_DAYS: i64 = 180;
 /// How far back a connection from outside shows that port 25 is reachable.
 pub(super) const INBOUND_DAYS: i64 = 7;
+/// How far back a message that another server took shows that mail leaves.
+pub(super) const DELIVERED_DAYS: i64 = 30;
 /// Failed messages from before this are history.
 pub(super) const FAILED_DAYS: i64 = 7;
 /// Share of its quota at which a mailbox counts as nearly full.
@@ -336,6 +338,10 @@ pub struct Local {
     pub queue: Fact<Queue>,
     /// When a server on the internet last connected to port 25.
     pub inbound: Fact<Option<i64>>,
+    /// When another server last took a message from this one.
+    pub delivered: Fact<Option<i64>>,
+    /// What was noted about the setup guide.
+    pub guide: Fact<super::guide::Noted>,
     pub outbound: Option<Observed>,
 }
 
@@ -453,6 +459,7 @@ impl Local {
             &conn,
             now - DMARC_DAYS * DAY,
         )));
+        let guide = ask!(known(super::guide::noted(&conn)));
         let database = ask!(database(db, &mut conn, &of_database));
         drop(conn);
 
@@ -464,6 +471,7 @@ impl Local {
         });
         let queue = queue(mail_root, now, &deadline.part(QUEUE_TIME));
         let history = history(mail_root, &config, now, &deadline.part(HISTORY_TIME));
+        let delivered = delivered(mail_root, now, &deadline.part(HISTORY_TIME));
         let accounts = accounts.map(|mut accounts| {
             let mut sizes = memory.sizes.lock().unwrap_or_else(PoisonError::into_inner);
             accounts.measure(mail_root, &mut sizes, now, &deadline.part(QUOTAS_TIME));
@@ -495,6 +503,8 @@ impl Local {
             files,
             queue: queue.map_err(|error| format!("{error:#}")),
             inbound: history.map(|history| history.inbound),
+            delivered,
+            guide,
             outbound: Observed::load(mail_root),
             certificate: certificate(&config, now),
             user,
@@ -1409,6 +1419,28 @@ pub(super) fn history(
     let pairs = days.windows(2).map(|pair| pair[0] + pair[1]);
     found.busiest_day = pairs.max().unwrap_or(0);
     Ok(found)
+}
+
+fn delivered(mail_root: &Path, now: i64, deadline: &Deadline) -> Fact<Option<i64>> {
+    let path = crate::tracking::tracking_db_path(mail_root);
+    if !path.exists() {
+        return Ok(None);
+    }
+    let find = || -> Result<Option<i64>> {
+        // Newest first, so that this ends early where mail does leave.
+        Ok(open_existing(&path, deadline)?
+            .query_row(
+                "SELECT timestamp_ms / 1000 FROM (
+                     SELECT timestamp_ms, service, kind, phase FROM events
+                     WHERE timestamp_ms >= ?1 ORDER BY timestamp_ms DESC LIMIT 200000)
+                 WHERE service = 'outbound' AND kind = 'delivery' AND phase = 'delivered'
+                 LIMIT 1",
+                [(now - DELIVERED_DAYS * DAY) * 1000],
+                |row| row.get(0),
+            )
+            .optional()?)
+    };
+    known(find())
 }
 
 // ---------------------------------------------------------------------------
