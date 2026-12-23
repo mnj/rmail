@@ -197,9 +197,9 @@ pub fn spawn_web_tls_reloader(
 }
 
 /// Reload a service's certificate whenever `trigger` says so. A pair that
-/// cannot be used leaves the one in use alone. With none in use (`loaded` is
-/// false), it is also tried again at every check: what was wrong may not show
-/// on the files, such as their permissions.
+/// cannot be used leaves the one in use alone, and is tried again at every
+/// check, as it is when a service starts without one (`loaded` is false):
+/// what was wrong may not show on the files, such as their permissions.
 pub fn spawn_reloader(
     component: &'static str,
     mut trigger: ReloadTrigger,
@@ -209,21 +209,23 @@ pub fn spawn_reloader(
     trigger.retry = !loaded;
     tokio::spawn(async move {
         let mut last_error = None;
+        let mut loaded = loaded;
         loop {
             let reason = trigger.next().await;
             match reload() {
                 Ok(()) => {
                     trigger.retry = false;
+                    loaded = true;
                     crate::structured_log!("info", component, "tls_reloaded", { "reason": reason });
                 }
                 Err(error) => {
+                    trigger.retry = true;
                     let error = Some(format!("{error:#}"));
-                    // Startup has reported the first failure of a retry.
-                    if reason != "retry" || (last_error.is_some() && last_error != error) {
-                        let action = if trigger.retry {
-                            "still without the configured certificate"
-                        } else {
+                    if is_news(reason, &last_error, &error) {
+                        let action = if loaded {
                             "keeping current TLS bundle"
+                        } else {
+                            "still without the configured certificate"
                         };
                         crate::structured_log!("error", component, "tls_reload_failed", { "reason": reason, "error": error, "action": action });
                     }
@@ -232,6 +234,13 @@ pub fn spawn_reloader(
             }
         }
     })
+}
+
+/// Whether to log a failed reload: a retry only when it fails in another way
+/// than the attempt before. The first one after a start repeats what
+/// `tls_unavailable` has said.
+fn is_news(reason: &str, last: &Option<String>, error: &Option<String>) -> bool {
+    reason != "retry" || (last.is_some() && last != error)
 }
 
 /// How often certificate files are checked for changes.
@@ -374,23 +383,25 @@ fn read_ocsp_response(path: Option<&str>) -> anyhow::Result<Vec<u8>> {
     fs::read(path).context("reading DER OCSP response")
 }
 
+/// What is wrong with a key file that was read but has no key to the
+/// certificate in it.
 #[derive(Debug)]
-struct KeyMismatch;
+struct KeyDefect(&'static str);
 
-impl std::fmt::Display for KeyMismatch {
+impl std::fmt::Display for KeyDefect {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("the private key does not belong to the certificate")
+        f.write_str(self.0)
     }
 }
 
-impl std::error::Error for KeyMismatch {}
+impl std::error::Error for KeyDefect {}
 
-/// Whether both files can be read but do not belong together.
-pub fn is_mismatched(cert_path: &std::path::Path, key_path: &std::path::Path) -> bool {
-    let (Ok(certificates), Ok(keys)) = (fs::read(cert_path), fs::read(key_path)) else {
-        return false;
-    };
-    server_tls_material(&certificates, &keys, Vec::new()).is_err_and(|e| e.is::<KeyMismatch>())
+/// Why the key file has no key to this certificate, as opposed to files that
+/// cannot be read or understood. Only a new pair helps.
+pub fn key_defect(cert_path: &std::path::Path, key_path: &std::path::Path) -> Option<String> {
+    let (certificates, keys) = (fs::read(cert_path).ok()?, fs::read(key_path).ok()?);
+    let error = server_tls_material(&certificates, &keys, Vec::new()).err()?;
+    error.is::<KeyDefect>().then(|| error.to_string())
 }
 
 /// Find the certificate and the key that belong together. Files may hold
@@ -411,11 +422,12 @@ fn server_tls_material(
         .context("reading the private key")?;
     if keys.is_empty() {
         let encrypted = String::from_utf8_lossy(key_pem).contains("BEGIN ENCRYPTED PRIVATE KEY");
-        anyhow::bail!(if encrypted {
-            "the private key is protected by a passphrase; rMail needs it without one"
-        } else {
-            "no private keys found in key file"
-        });
+        if encrypted {
+            anyhow::bail!(
+                "the private key is protected by a passphrase; rMail needs it without one"
+            );
+        }
+        return Err(KeyDefect("no private keys found in key file").into());
     }
     keys.sort_by_key(|key| match key {
         PrivateKeyDer::Pkcs8(_) => 0,
@@ -446,7 +458,10 @@ fn server_tls_material(
         // A server only passes certificates on, so one that cannot be read
         // is no reason to refuse it.
         None if public_key(&certificates[0]).is_none() => usable.swap_remove(0),
-        None => return Err(KeyMismatch.into()),
+        None => {
+            let defect = KeyDefect("the private key does not belong to the certificate");
+            return Err(defect.into());
+        }
     };
     Ok(ServerTlsMaterial {
         leaf_der: certificates[0].to_vec(),
@@ -801,6 +816,41 @@ mod tests {
             "a pair in use is only reloaded when it changes"
         );
         task.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_reload_is_tried_again_although_no_file_changes() {
+        let temp = tempfile::tempdir().unwrap();
+        let cert = temp.path().join("cert.pem");
+        fs::write(&cert, "one").unwrap();
+        let (cert_path, policy) = (cert.to_str().unwrap(), TlsPolicy::default());
+        let trigger = ReloadTrigger::new(cert_path, cert_path, &policy).unwrap();
+        let (tried, mut attempts) = tokio::sync::mpsc::unbounded_channel();
+        let mut left = 3;
+        let task = spawn_reloader("test", trigger, true, move || {
+            left -= 1;
+            tried.send(left).unwrap();
+            anyhow::ensure!(left == 0, "not readable");
+            Ok(())
+        });
+        let wait = TLS_FILE_POLL * 5;
+        assert!(tokio::time::timeout(wait, attempts.recv()).await.is_err());
+        fs::write(&cert, "two, longer").unwrap();
+        for expected in [2, 1, 0] {
+            assert_eq!(attempts.recv().await, Some(expected));
+        }
+        assert!(tokio::time::timeout(wait, attempts.recv()).await.is_err());
+        task.abort();
+    }
+
+    #[test]
+    fn a_failure_that_repeats_is_logged_once() {
+        let (one, other) = (Some("one".to_string()), Some("other".to_string()));
+        assert!(is_news("files_changed", &None, &one));
+        assert!(!is_news("retry", &one, &one));
+        assert!(is_news("retry", &one, &other));
+        assert!(is_news("signal", &one, &one), "somebody asked");
+        assert!(!is_news("retry", &None, &one), "the start has logged it");
     }
 
     #[test]

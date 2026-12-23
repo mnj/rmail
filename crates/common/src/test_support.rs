@@ -132,65 +132,50 @@ impl Daemon {
     /// `global.listeners` and an address each), with a certificate and key that
     /// are broken in the way `broken` says (one of [`BROKEN_PAIRS`]).
     pub fn start(binary: &str, listeners: &[(&str, &str)], broken: &str) -> Self {
-        let root = tempfile::tempdir().expect("creating a mail root");
-        let path = |name: &str| root.path().join(name).to_string_lossy().into_owned();
-        let (cert, key) = (path("cert.pem"), path("key.pem"));
-        std::fs::copy(localhost_cert().0, &cert).expect("writing the certificate");
-        let written = match broken {
-            "another key" => Some(
-                rcgen::KeyPair::generate()
-                    .expect("generating a key")
-                    .serialize_pem(),
-            ),
-            "no key file" => None,
-            "an empty key file" => Some(String::new()),
-            "a key with a passphrase" => Some(
-                "-----BEGIN ENCRYPTED PRIVATE KEY-----\nMAA=\n-----END ENCRYPTED PRIVATE KEY-----\n"
-                    .to_string(),
-            ),
-            "a key that is no key" => {
-                Some("-----BEGIN PRIVATE KEY-----\nMAA=\n-----END PRIVATE KEY-----\n".to_string())
-            }
-            "an empty certificate file" => {
-                std::fs::write(&cert, "").expect("emptying the certificate");
-                Some(std::fs::read_to_string(localhost_cert().1).expect("reading the key"))
-            }
-            other => panic!("unknown way to break a pair: {other}"),
-        };
-        if let Some(pem) = written {
-            std::fs::write(&key, pem).expect("writing the key");
-        }
-        let (config, db) = (path("config.toml"), path("rmail.db"));
-        std::fs::write(
-            &config,
-            format!(
-                "[global]\nmail_root = {:?}\ndb_path = {db:?}\n",
-                path("mail")
-            ),
-        )
-        .expect("writing the configuration");
-        crate::db::init_db(&db).expect("creating the database");
-        crate::db::add_mailbox(&db, "alice@example.test", Some("plain:secret"), None, None)
-            .expect("creating a mailbox");
-        let mut changes = std::collections::BTreeMap::from([
-            ("global.hostname".to_string(), "mail.example.test".into()),
-            ("global.tls_cert".to_string(), cert.into()),
-            ("global.tls_key".to_string(), key.into()),
-        ]);
-        changes.extend(
-            listeners
-                .iter()
-                .map(|(name, address)| (format!("global.listeners.{name}"), vec![*address].into())),
-        );
-        let mut connection = crate::settings::open(&db).expect("opening the settings");
-        crate::settings::update(&mut connection, &changes).expect("storing the settings");
-        let process = std::process::Command::new(binary)
-            .env("RMAIL_CONFIG", config)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .expect("starting the daemon");
+        let root = prepare_root(listeners, broken);
+        let process = spawn_daemon(binary, root.path());
         Self { process, root }
+    }
+
+    /// Start `binary` and send it SIGHUP while it is still waiting to read
+    /// its configuration file, before it can have set anything up.
+    #[cfg(unix)]
+    pub fn start_with_early_hangup(binary: &str, listeners: &[(&str, &str)]) -> Self {
+        use std::io::Write;
+        let root = prepare_root(listeners, "another key");
+        let config = root.path().join("config.toml");
+        let text = std::fs::read(&config).expect("reading the configuration");
+        std::fs::remove_file(&config).expect("making room for a pipe");
+        let made = std::process::Command::new("mkfifo").arg(&config).status();
+        assert!(made.is_ok_and(|status| status.success()), "mkfifo");
+        let mut daemon = Self {
+            process: spawn_daemon(binary, root.path()),
+            root,
+        };
+        // Opens for writing only once the daemon has it open for reading.
+        let mut pipe = loop {
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).custom_flags(libc::O_NONBLOCK);
+            match options.open(&config) {
+                Ok(pipe) => break pipe,
+                Err(_) => assert!(daemon.is_running(), "ended before reading anything"),
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        daemon.hang_up();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(daemon.is_running(), "ended by SIGHUP");
+        // It may read the file again later.
+        std::fs::remove_file(&config).expect("removing the pipe");
+        std::fs::write(&config, &text).expect("writing the configuration");
+        pipe.write_all(&text).expect("sending the configuration");
+        daemon
+    }
+
+    /// A file below the mail root.
+    pub fn mail_path(&self, name: &str) -> std::path::PathBuf {
+        self.root.path().join("mail").join(name)
     }
 
     /// Put the right certificate and key in place, without telling anyone.
@@ -213,6 +198,71 @@ impl Daemon {
     pub fn is_running(&mut self) -> bool {
         matches!(self.process.try_wait(), Ok(None))
     }
+}
+
+fn spawn_daemon(binary: &str, root: &std::path::Path) -> std::process::Child {
+    std::process::Command::new(binary)
+        .env("RMAIL_CONFIG", root.join("config.toml"))
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("starting the daemon")
+}
+
+fn prepare_root(listeners: &[(&str, &str)], broken: &str) -> tempfile::TempDir {
+    let root = tempfile::tempdir().expect("creating a mail root");
+    let path = |name: &str| root.path().join(name).to_string_lossy().into_owned();
+    let (cert, key) = (path("cert.pem"), path("key.pem"));
+    std::fs::copy(localhost_cert().0, &cert).expect("writing the certificate");
+    let written = match broken {
+        "another key" => Some(
+            rcgen::KeyPair::generate()
+                .expect("generating a key")
+                .serialize_pem(),
+        ),
+        "no key file" => None,
+        "an empty key file" => Some(String::new()),
+        "a key with a passphrase" => Some(
+            "-----BEGIN ENCRYPTED PRIVATE KEY-----\nMAA=\n-----END ENCRYPTED PRIVATE KEY-----\n"
+                .to_string(),
+        ),
+        "a key that is no key" => {
+            Some("-----BEGIN PRIVATE KEY-----\nMAA=\n-----END PRIVATE KEY-----\n".to_string())
+        }
+        "an empty certificate file" => {
+            std::fs::write(&cert, "").expect("emptying the certificate");
+            Some(std::fs::read_to_string(localhost_cert().1).expect("reading the key"))
+        }
+        other => panic!("unknown way to break a pair: {other}"),
+    };
+    if let Some(pem) = written {
+        std::fs::write(&key, pem).expect("writing the key");
+    }
+    let (config, db) = (path("config.toml"), path("rmail.db"));
+    std::fs::write(
+        &config,
+        format!(
+            "[global]\nmail_root = {:?}\ndb_path = {db:?}\n",
+            path("mail")
+        ),
+    )
+    .expect("writing the configuration");
+    crate::db::init_db(&db).expect("creating the database");
+    crate::db::add_mailbox(&db, "alice@example.test", Some("plain:secret"), None, None)
+        .expect("creating a mailbox");
+    let mut changes = std::collections::BTreeMap::from([
+        ("global.hostname".to_string(), "mail.example.test".into()),
+        ("global.tls_cert".to_string(), cert.into()),
+        ("global.tls_key".to_string(), key.into()),
+    ]);
+    changes.extend(
+        listeners
+            .iter()
+            .map(|(name, address)| (format!("global.listeners.{name}"), vec![*address].into())),
+    );
+    let mut connection = crate::settings::open(&db).expect("opening the settings");
+    crate::settings::update(&mut connection, &changes).expect("storing the settings");
+    root
 }
 
 impl Drop for Daemon {

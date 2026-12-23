@@ -32,6 +32,8 @@ use rmail_common::local_submit as submit;
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    #[cfg(unix)]
+    rmail_common::runtime::survive_hangup()?;
     rmail_common::logfile::record_exit(run().await)
 }
 

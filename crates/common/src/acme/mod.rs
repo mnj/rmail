@@ -16,9 +16,9 @@ pub mod cert;
 mod dns;
 mod rfc2136;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -28,6 +28,7 @@ use instant_acme::{
     ExternalAccountKey, Identifier, LetsEncrypt, NewAccount, NewOrder, OrderStatus, RetryPolicy,
     ZeroSsl,
 };
+use rand::RngCore;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
@@ -207,11 +208,7 @@ pub fn own_certificate_directories(db_path: &Path) -> Result<Vec<PathBuf>> {
         .into_iter()
         .filter_map(|path| Path::new(path).parent().map(Path::to_path_buf))
         // Missing ones are not made just to find out.
-        .filter(|dir| {
-            dir.is_dir()
-                && write_temporary(&dir.join("probe"), b"", true)
-                    .is_ok_and(|probe| fs::remove_file(probe).is_ok())
-        })
+        .filter(|dir| dir.is_dir() && write_temporary(&dir.join("probe"), b"", true).is_ok())
         .collect();
     directories.dedup();
     Ok(directories)
@@ -435,6 +432,9 @@ pub struct RunOptions {
     pub echo: bool,
 }
 
+/// Said wherever a run has changed the TLS settings.
+pub const RESTART_NEEDED: &str = "smtpd, imapd, web and webmail do not use them before a restart: `sudo rmail_ctl service restart`, or Restart in the console. Until then they keep the certificate they have, or stay without TLS. Later renewals need no restart";
+
 #[derive(Debug, Clone, Serialize)]
 pub struct RunOutcome {
     pub names: Vec<String>,
@@ -443,7 +443,7 @@ pub struct RunOutcome {
     pub cert_path: Option<String>,
     pub key_path: Option<String>,
     /// The TLS settings were pointed at the managed certificate location;
-    /// services need one restart to start using TLS.
+    /// services need one restart to use it.
     pub settings_updated: bool,
 }
 
@@ -816,18 +816,25 @@ async fn issue(
             settings_updated: false,
         });
     }
-    install(
+    let notes = install(
         &install_cert,
         &install_key,
         &chain_pem,
         &private_key_pem,
         config,
     )?;
-    progress.step(format!(
-        "Installed {} and {}",
-        install_cert.display(),
-        install_key.display()
-    ));
+    progress.step(if install_cert == install_key {
+        format!("Installed {} (certificate and key)", install_cert.display())
+    } else {
+        format!(
+            "Installed {} and {}",
+            install_cert.display(),
+            install_key.display()
+        )
+    });
+    for note in notes {
+        progress.warn(note);
+    }
     let settings_updated =
         point_settings_at(config, &install_cert, &install_key, repoint, progress)?;
     Ok(RunOutcome {
@@ -978,8 +985,24 @@ fn current_certificate_id(cert_path: &Path) -> Option<CertificateIdentifier<'sta
 // ---------------------------------------------------------------------------
 // Installation
 
-/// Write `contents` next to `path`, fsync, and return the temporary path.
-fn write_temporary(path: &Path, contents: &[u8], private: bool) -> Result<PathBuf> {
+/// A file on its way to its place. What was not renamed goes when this does.
+#[derive(Debug)]
+struct Temporary(PathBuf);
+
+impl Temporary {
+    fn install(&self, path: &Path) -> Result<()> {
+        fs::rename(&self.0, path).with_context(|| format!("installing {}", path.display()))
+    }
+}
+
+impl Drop for Temporary {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// Write `contents` next to `path` and fsync.
+fn write_temporary(path: &Path, contents: &[u8], private: bool) -> Result<Temporary> {
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -1008,58 +1031,214 @@ fn write_temporary(path: &Path, contents: &[u8], private: bool) -> Result<PathBu
             ),
             _ => String::new(),
         };
-        anyhow!(
-            "writing {} (is the directory writable?): {error}{hint}",
+        anyhow::Error::new(error).context(format!(
+            "writing {} (is the directory writable?){hint}",
             temporary.display()
-        )
+        ))
     })?;
-    file.write_all(contents)?;
-    file.sync_all()?;
+    let temporary = Temporary(temporary);
+    file.write_all(contents)
+        .and_then(|()| file.sync_all())
+        .with_context(|| format!("writing {}", temporary.0.display()))?;
     Ok(temporary)
 }
 
+/// Where `path` leads. The file may not exist yet: then its directory does,
+/// or that of the file which a symbolic link names.
+fn resolve(path: &Path) -> PathBuf {
+    let in_directory = |path: &Path| {
+        let parent = path.parent().filter(|dir| !dir.as_os_str().is_empty());
+        let parent = fs::canonicalize(parent.unwrap_or(Path::new("."))).ok()?;
+        Some(parent.join(path.file_name()?))
+    };
+    let mut found = path.to_path_buf();
+    // As many links as Linux follows.
+    for _ in 0..40 {
+        if let Ok(path) = fs::canonicalize(&found) {
+            return path;
+        }
+        let Ok(target) = fs::read_link(&found) else {
+            break;
+        };
+        match in_directory(&found.with_file_name(target)) {
+            Some(next) => found = next,
+            None => break,
+        }
+    }
+    in_directory(&found).unwrap_or(found)
+}
+
+#[cfg(unix)]
+fn same_file(one: &Path, other: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let id = |path: &Path| fs::metadata(path).ok().map(|meta| (meta.dev(), meta.ino()));
+    id(one).is_some_and(|one| Some(one) == id(other))
+}
+
+#[cfg(not(unix))]
+fn same_file(_: &Path, _: &Path) -> bool {
+    false
+}
+
+/// The file itself when both TLS settings lead to one that holds certificate
+/// and key together. The second path is its other name if they are hard links,
+/// or the other file if both hold both, which `install_combined` may have made
+/// of hard links. Symbolic links are followed, so that they still lead there
+/// after a renewal.
+fn combined_file(cert_path: &Path, key_path: &Path) -> Option<(PathBuf, Option<PathBuf>)> {
+    let holds_both = |path: &Path| {
+        let labels = fs::read(path).map(|pem| pem_labels(&pem));
+        labels.is_ok_and(|labels| {
+            labels.iter().any(|label| label == "CERTIFICATE")
+                && labels.iter().any(|label| label.ends_with("PRIVATE KEY"))
+        })
+    };
+    let (cert, key) = (resolve(cert_path), resolve(key_path));
+    if cert == key {
+        Some((cert, None))
+    } else if same_file(&cert, &key) || (holds_both(&cert) && holds_both(&key)) {
+        Some((cert, Some(key)))
+    } else {
+        None
+    }
+}
+
+/// What the blocks of a PEM file say they are.
+fn pem_labels(pem: &[u8]) -> Vec<String> {
+    String::from_utf8_lossy(pem)
+        .lines()
+        .filter_map(|line| {
+            line.trim()
+                .strip_prefix("-----BEGIN ")?
+                .strip_suffix("-----")
+        })
+        .map(str::to_string)
+        .collect()
+}
+
+/// What is lost when a new certificate and key replace the combined file at
+/// `path`, for the log.
+fn lost_by_replacing(path: &Path) -> Vec<String> {
+    let mut lost = Vec::new();
+    let labels = pem_labels(&fs::read(path).unwrap_or_default());
+    let (keys, others): (Vec<_>, Vec<_>) = labels
+        .iter()
+        // The parameters of an EC key are in the key as well.
+        .filter(|label| !matches!(label.as_str(), "CERTIFICATE" | "EC PARAMETERS"))
+        .partition(|label| label.ends_with("PRIVATE KEY"));
+    let mut gone = others.into_iter().cloned().collect::<BTreeSet<_>>();
+    if keys.len() > 1 {
+        gone.insert("further private keys".into());
+    }
+    if !gone.is_empty() {
+        lost.push(format!(
+            "{} now holds only the new certificate chain and key; the old file also held: {}",
+            path.display(),
+            Vec::from_iter(gone).join(", ")
+        ));
+    }
+    #[cfg(unix)]
+    if let Ok(old) = fs::metadata(path) {
+        use std::os::unix::fs::MetadataExt;
+        let readers = match (old.mode() & 0o040 != 0, old.mode() & 0o004 != 0) {
+            (_, true) => "every user".to_string(),
+            (true, false) => format!("group {}", old.gid()),
+            (false, false) => return lost,
+        };
+        lost.push(format!(
+            "{} holds the private key and now has mode 0600; {readers} could read the old file",
+            path.display()
+        ));
+    }
+    lost
+}
+
+/// Refuse to install anything the TLS services would reject.
+fn check_installable(cert_path: &Path, key_path: &Path, config: &Config) -> Result<()> {
+    let material = crate::tls::load_server_tls_material(
+        &cert_path.to_string_lossy(),
+        &key_path.to_string_lossy(),
+        None,
+    )?;
+    crate::tls::build_server_config(material, &config.global.tls)
+        .context("the issued certificate does not satisfy the TLS policy")?;
+    Ok(())
+}
+
+fn sync_directories(paths: &[&Path]) {
+    for dir in paths.iter().filter_map(|path| path.parent()) {
+        if let Ok(dir) = fs::File::open(dir) {
+            let _ = dir.sync_all();
+        }
+    }
+}
+
+/// Replace a file that holds the certificate chain and the key. It gets the
+/// permissions of a key. Where `link` cannot give the new file the other name
+/// of the old one, as across mounts, a second complete file gets it, so that a
+/// program reading either finds both. The two names are not replaced in one
+/// step: in between, or if the second rename fails, one leads to the new pair
+/// and the other to the old one, each complete. Returns what to log.
+fn install_combined(
+    path: &Path,
+    second_name: Option<&Path>,
+    chain_pem: &str,
+    key_pem: &str,
+    config: &Config,
+    link: impl Fn(&Path, &Path) -> std::io::Result<()>,
+) -> Result<Vec<String>> {
+    let contents = format!("{}\n{key_pem}", chain_pem.trim_end());
+    let temporary = write_temporary(path, contents.as_bytes(), true)?;
+    check_installable(&temporary.0, &temporary.0, config)?;
+    let mut notes = lost_by_replacing(path);
+    if let Some(name) = second_name {
+        let mut second = write_temporary(name, contents.as_bytes(), true)?;
+        if same_file(path, name) {
+            let mut linked = second.0.clone().into_os_string();
+            linked.push(".link");
+            let linked = Temporary(linked.into());
+            match link(&temporary.0, &linked.0) {
+                Ok(()) => second = linked,
+                Err(error) => notes.push(format!(
+                    "{} and {} are now two files with certificate and key: linking them failed: {error}",
+                    path.display(),
+                    name.display()
+                )),
+            }
+        } else {
+            notes.extend(lost_by_replacing(name));
+        }
+        second.install(name)?;
+    }
+    temporary.install(path)?;
+    sync_directories(&[path, second_name.unwrap_or(path)]);
+    Ok(notes)
+}
+
+/// Returns what to log.
 fn install(
     cert_path: &Path,
     key_path: &Path,
     chain_pem: &str,
     key_pem: &str,
     config: &Config,
-) -> Result<()> {
+) -> Result<Vec<String>> {
+    if let Some((path, second_name)) = combined_file(cert_path, key_path) {
+        let second_name = second_name.as_deref();
+        let link = |from: &Path, to: &Path| fs::hard_link(from, to);
+        return install_combined(&path, second_name, chain_pem, key_pem, config, link);
+    }
     let cert_tmp = write_temporary(cert_path, chain_pem.as_bytes(), false)?;
-    let key_tmp = match write_temporary(key_path, key_pem.as_bytes(), true) {
-        Ok(path) => path,
-        Err(error) => {
-            let _ = fs::remove_file(&cert_tmp);
-            return Err(error);
-        }
-    };
-    let result = (|| -> Result<()> {
-        // Refuse to install anything the TLS services would reject.
-        let material = crate::tls::load_server_tls_material(
-            &cert_tmp.to_string_lossy(),
-            &key_tmp.to_string_lossy(),
-            None,
-        )?;
-        crate::tls::build_server_config(material, &config.global.tls)
-            .context("the issued certificate does not satisfy the TLS policy")?;
-        fs::rename(&key_tmp, key_path)
-            .with_context(|| format!("installing {}", key_path.display()))?;
-        fs::rename(&cert_tmp, cert_path)
-            .with_context(|| format!("installing {}", cert_path.display()))?;
-        for dir in [cert_path.parent(), key_path.parent()]
-            .into_iter()
-            .flatten()
-        {
-            if let Ok(dir) = fs::File::open(dir) {
-                let _ = dir.sync_all();
-            }
-        }
-        Ok(())
-    })();
-    let _ = fs::remove_file(&cert_tmp);
-    let _ = fs::remove_file(&key_tmp);
-    result
+    let key_tmp = write_temporary(key_path, key_pem.as_bytes(), true)?;
+    check_installable(&cert_tmp.0, &key_tmp.0, config)?;
+    key_tmp.install(key_path)?;
+    cert_tmp.install(cert_path)?;
+    sync_directories(&[cert_path, key_path]);
+    Ok(Vec::new())
 }
+
+/// More than a certificate chain and a key take.
+const PROBE_BYTES: usize = 32 * 1024;
 
 /// Where to install: the configured TLS paths when rMail can write there,
 /// otherwise the managed `<mail_root>/tls` (the services are sandboxed to the
@@ -1071,17 +1250,31 @@ fn choose_install_paths(
     progress: &mut Progress,
 ) -> Result<(PathBuf, PathBuf, bool)> {
     let probe = |cert: &Path, key: &Path| -> Result<()> {
-        for path in [cert, key] {
-            let temporary = write_temporary(path, b"", true)?;
-            let _ = fs::remove_file(temporary);
-        }
+        // Where a link leads is where the new file goes.
+        let (cert, key) = match combined_file(cert, key) {
+            Some((path, second_name)) => (path.clone(), second_name.unwrap_or(path)),
+            None => (cert.to_path_buf(), key.to_path_buf()),
+        };
+        // As much as will be written, both at once: a full disk must show
+        // before a certificate is issued. Random, as some file systems compress.
+        let mut contents = vec![0; PROBE_BYTES];
+        rand::thread_rng().fill_bytes(&mut contents);
+        let _cert = write_temporary(&cert, &contents, true)?;
+        let _key = write_temporary(&key, &contents, true)?;
         Ok(())
     };
     let (cert, key, repoint) = certificate_paths(config);
     let Err(error) = probe(&cert, &key) else {
         return Ok((cert, key, repoint));
     };
-    if repoint {
+    // A full disk is no reason to move the certificate for good.
+    let full = error.downcast_ref::<std::io::Error>().is_some_and(|error| {
+        matches!(
+            error.kind(),
+            ErrorKind::StorageFull | ErrorKind::QuotaExceeded
+        )
+    });
+    if repoint || full {
         return Err(error);
     }
     let dir = Path::new(&config.global.mail_root).join("tls");
@@ -1122,9 +1315,10 @@ fn point_settings_at(
         ),
     ]);
     crate::settings::update(&mut conn, &changes)?;
-    progress.step(
-        "Set global.tls_cert and global.tls_key to the new files. smtpd, imapd, web and webmail need one restart to start serving TLS; later renewals are picked up automatically",
-    );
+    progress.warn(format!(
+        "global.tls_cert and global.tls_key now name the new files. {RESTART_NEEDED}"
+    ));
+    acme_log!("warn", "acme_restart_needed", { "certificate": cert_path, "key": key_path, "reason": RESTART_NEEDED });
     Ok(true)
 }
 
@@ -1156,8 +1350,8 @@ pub fn renewal_check(config: &Config, status: &AcmeStatus) -> RenewalCheck {
         Ok(info) => info,
         Err(_) => return due(format!("no certificate at {}", cert_path.display())),
     };
-    if crate::tls::is_mismatched(&cert_path, &key_path) {
-        return due("the private key does not belong to the certificate".into());
+    if let Some(reason) = crate::tls::key_defect(&cert_path, &key_path) {
+        return due(reason);
     }
     if !info.covers(&names) {
         return due("the certificate does not cover every configured name".into());
@@ -1411,6 +1605,13 @@ mod tests {
         cfg.global.tls_key = Some(other.display().to_string());
         let check = renewal_check(&cfg, &status);
         assert!(check.due && check.reason.contains("belong"), "{check:?}");
+        // As renewals left a file that both settings name before.
+        cfg.global.tls_key = Some(cert_path.to_string());
+        let check = renewal_check(&cfg, &status);
+        assert!(
+            check.due && check.reason.contains("no private"),
+            "{check:?}"
+        );
         cfg.global.tls_key = Some(key_path.to_string());
 
         cfg.acme.domains = vec!["localhost.example".into()];
@@ -1452,6 +1653,159 @@ mod tests {
             let mode = fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_with_certificate_and_key_keeps_both() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+        let (cert, key) = crate::test_support::localhost_cert();
+        let (cert, key) = (fs::read_to_string(cert), fs::read_to_string(key));
+        let (cert, key) = (cert.unwrap(), key.unwrap());
+        let cfg = config("");
+        let works = |cert: &Path, key: &Path| {
+            let (cert, key) = (cert.to_str().unwrap(), key.to_str().unwrap());
+            crate::tls::load_server_tls_material(cert, key, None).is_ok()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("mail.pem");
+
+        // Not there yet, then replaced, under two spellings of its path.
+        fs::create_dir(dir.path().join("sub")).unwrap();
+        let spelled = dir.path().join("sub/../mail.pem");
+        for _ in 0..2 {
+            install(&file, &spelled, &cert, &key, &cfg).unwrap();
+            assert!(works(&file, &file));
+            assert_eq!(fs::metadata(&file).unwrap().mode() & 0o777, 0o600);
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+
+        // A symbolic link stays one, whichever setting names it.
+        let link = dir.path().join("sub/link.pem");
+        symlink(&file, &link).unwrap();
+        for (cert_path, key_path) in [(&file, &link), (&link, &file), (&link, &link)] {
+            fs::write(&file, "old").unwrap();
+            install(cert_path, key_path, &cert, &key, &cfg).unwrap();
+            assert!(works(cert_path, key_path));
+            assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+        }
+
+        // So do two names of one file.
+        let second = dir.path().join("sub/second.pem");
+        fs::hard_link(&file, &second).unwrap();
+        install(&file, &second, &cert, &key, &cfg).unwrap();
+        assert!(works(&second, &second));
+        let id = |path: &Path| fs::metadata(path).unwrap().ino();
+        assert_eq!(id(&file), id(&second));
+
+        // What cannot be used changes nothing and leaves nothing behind.
+        let before = id(&file);
+        assert!(install(&file, &second, &cert, "no key", &cfg).is_err());
+        assert!(install(&file, &file, "no certificate", &key, &cfg).is_err());
+        assert_eq!((id(&file), id(&second)), (before, before));
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+        assert_eq!(fs::read_dir(dir.path().join("sub")).unwrap().count(), 2);
+
+        // Two files with links between them are none of this.
+        let own = dir.path().join("own.key");
+        fs::write(&own, &key).unwrap();
+        assert!(combined_file(&file, &own).is_none());
+
+        // A link to a file that is not there yet stays a link, too.
+        fs::remove_file(&file).unwrap();
+        let chained = dir.path().join("chained.pem");
+        symlink("sub/link.pem", &chained).unwrap();
+        install(&chained, &file, &cert, &key, &cfg).unwrap();
+        assert!(works(&chained, &file));
+        for link in [&link, &chained] {
+            assert!(fs::symlink_metadata(link).unwrap().is_symlink());
+        }
+        // Unless its directory is missing, or it leads to itself.
+        for target in ["missing/mail.pem", "astray.pem"] {
+            let astray = dir.path().join("astray.pem");
+            let _ = fs::remove_file(&astray);
+            symlink(target, &astray).unwrap();
+            install(&astray, &astray, &cert, &key, &cfg).unwrap();
+            assert!(works(&astray, &astray));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn names_that_cannot_be_linked_become_two_complete_files() {
+        use std::os::unix::fs::MetadataExt;
+        let (cert, key) = crate::test_support::localhost_cert();
+        let (cert, key) = (fs::read_to_string(cert), fs::read_to_string(key));
+        let (cert, key) = (cert.unwrap(), key.unwrap());
+        let cfg = config("");
+        let dir = tempfile::tempdir().unwrap();
+        let (file, second) = (dir.path().join("a.pem"), dir.path().join("b.pem"));
+        fs::write(&file, "old").unwrap();
+        fs::hard_link(&file, &second).unwrap();
+        let no_link = |_: &Path, _: &Path| Err(ErrorKind::CrossesDevices.into());
+        let notes = install_combined(&file, Some(&second), &cert, &key, &cfg, no_link).unwrap();
+        assert!(notes.iter().any(|note| note.contains("two files")));
+
+        let both = |expected: &str| {
+            for path in [&file, &second] {
+                assert_eq!(fs::read_to_string(path).unwrap(), expected);
+                assert_eq!(fs::metadata(path).unwrap().mode() & 0o777, 0o600);
+            }
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+        };
+        let expected = format!("{}\n{key}", cert.trim_end());
+        both(&expected);
+        // The next renewal has two files before it, and writes both again.
+        for path in [&file, &second] {
+            fs::write(path, format!("{cert}{key}")).unwrap();
+        }
+        assert_eq!(
+            install(&file, &second, &cert, &key, &cfg).unwrap(),
+            Vec::<String>::new()
+        );
+        both(&expected);
+        assert!(!same_file(&file, &second));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_renewal_says_what_a_combined_file_loses() {
+        use std::os::unix::fs::PermissionsExt;
+        let (cert, key) = crate::test_support::localhost_cert();
+        let (cert, key) = (fs::read_to_string(cert), fs::read_to_string(key));
+        let (cert, key) = (cert.unwrap(), key.unwrap());
+        let cfg = config("");
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("mail.pem");
+        let replace = |old: &str, mode: u32| {
+            fs::write(&file, old).unwrap();
+            fs::set_permissions(&file, fs::Permissions::from_mode(mode)).unwrap();
+            install(&file, &file, &cert, &key, &cfg).unwrap().join("; ")
+        };
+        let params = "-----BEGIN DH PARAMETERS-----\nAA==\n-----END DH PARAMETERS-----\n";
+        let ec = "-----BEGIN EC PARAMETERS-----\nAA==\n-----END EC PARAMETERS-----\n";
+        assert_eq!(replace(&format!("{cert}{cert}{ec}{key}"), 0o600), "");
+        let said = replace(&format!("{cert}{key}{params}"), 0o600);
+        assert!(said.ends_with("also held: DH PARAMETERS"), "{said}");
+        let said = replace(&format!("{cert}{key}{key}"), 0o600);
+        assert!(said.ends_with("also held: further private keys"), "{said}");
+        let said = replace(&format!("{cert}{key}"), 0o640);
+        assert!(said.contains("mode 0600; group "), "{said}");
+        let said = replace(&format!("{cert}{key}"), 0o644);
+        assert!(said.contains("every user could read"), "{said}");
+    }
+
+    #[test]
+    fn a_temporary_file_goes_unless_it_was_installed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mail.pem");
+        drop(write_temporary(&path, b"old", true).unwrap());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+        let temporary = write_temporary(&path, b"new", true).unwrap();
+        temporary.install(&path).unwrap();
+        drop(temporary);
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[cfg(unix)]
@@ -1507,13 +1861,30 @@ mod tests {
         assert_eq!(cert, mail_root.join("tls/fullchain.pem"));
         assert_eq!(key, mail_root.join("tls/privkey.pem"));
         assert!(repoint);
-        assert!(
-            progress
-                .record
-                .log
-                .iter()
-                .any(|line| line.message.contains("not writable"))
-        );
+        let said = |progress: &Progress, text: &str| {
+            let mut log = progress.record.log.iter();
+            log.any(|line| line.message.contains(text))
+        };
+        assert!(said(&progress, "not writable"));
+
+        // Also where only a link to the file is in a writable directory.
+        let link = root.path().join("link.pem");
+        std::os::unix::fs::symlink(locked.path().join("both.pem"), &link).unwrap();
+        let link = Some(link.display().to_string());
+        fs::set_permissions(locked.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(locked.path().join("both.pem"), "old").unwrap();
+        fs::set_permissions(locked.path(), fs::Permissions::from_mode(0o500)).unwrap();
+        (readonly.global.tls_cert, readonly.global.tls_key) = (link.clone(), link);
+        let (linked, _, _) = choose_install_paths(&readonly, &mut progress).unwrap();
+        assert_eq!(linked, cert);
+
+        // Running services do not follow the settings: say so.
+        let db = root.path().join("rmail.db");
+        readonly.global.db_path = db.display().to_string();
+        assert!(point_settings_at(&readonly, &cert, &key, true, &mut progress).unwrap());
+        assert!(said(&progress, "Warning: ") && said(&progress, "service restart"));
+        let stored = crate::settings::load_all(&crate::settings::open(&db).unwrap()).unwrap();
+        assert_eq!(stored["global.tls_key"], key.display().to_string());
         fs::set_permissions(locked.path(), fs::Permissions::from_mode(0o700)).unwrap();
     }
 }

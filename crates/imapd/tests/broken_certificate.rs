@@ -36,3 +36,13 @@ async fn tls_returns_with_a_repaired_certificate() {
         assert!(daemon.is_running());
     }
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_reload_asked_for_during_the_start_does_not_end_the_service() {
+    let address = free_address();
+    let mut daemon =
+        Daemon::start_with_early_hangup(env!("CARGO_BIN_EXE_rmail_imapd"), &[("imap", &address)]);
+    connect(&address).await;
+    assert!(daemon.is_running());
+}

@@ -68,6 +68,8 @@ pub(crate) const MAX_SASL_RESPONSE_BYTES: usize = 64 * 1024;
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    #[cfg(unix)]
+    rmail_common::runtime::survive_hangup()?;
     rmail_common::logfile::record_exit(run().await)
 }
 
@@ -106,6 +108,16 @@ async fn run() -> Result<()> {
     let mut listeners = JoinSet::new();
 
     // TLS context if certs present
+    // The watch starts before the pair is loaded, so that it sees any change since.
+    #[cfg(unix)]
+    let tls_reload = match (cfg.global.tls_cert.clone(), cfg.global.tls_key.clone()) {
+        (Some(cert), Some(key)) => {
+            let trigger = rmail_common::tls::ReloadTrigger::new(&cert, &key, &cfg.global.tls)
+                .context("installing IMAP TLS reload handler")?;
+            Some((trigger, cert, key))
+        }
+        _ => None,
+    };
     let effect = "nobody can sign in from the network: IMAP, POP3 and ManageSieve have no STARTTLS, IMAPS and POP3S take no connection";
     let tls_context =
         rmail_common::tls::load_configured(&cfg.global, "imapd", effect, |cert, key| {
@@ -114,18 +126,10 @@ async fn run() -> Result<()> {
     let tls_configured = tls_context.is_configured();
     let (tls_sender, tls_receiver) = tokio::sync::watch::channel(tls_context.loaded());
     #[cfg(unix)]
-    let _tls_reload_task = if let (Some(cert), Some(key)) =
-        (cfg.global.tls_cert.clone(), cfg.global.tls_key.clone())
-    {
-        Some(listener::spawn_tls_reloader(
-            tls_sender,
-            cert,
-            key,
-            cfg.global.tls.clone(),
-        )?)
-    } else {
-        None
-    };
+    let _tls_reload_task = tls_reload.map(|(trigger, cert, key)| {
+        let policy = cfg.global.tls.clone();
+        listener::spawn_tls_reloader(tls_sender, trigger, cert, key, policy)
+    });
 
     let pop3_context = pop3::Pop3Context {
         mail_root: mail_root.clone(),

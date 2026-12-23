@@ -160,17 +160,13 @@ pub(crate) async fn run_listener(
 #[cfg(unix)]
 pub(crate) fn spawn_tls_reloader(
     sender: watch::Sender<Option<Arc<tls::TlsContext>>>,
+    trigger: rmail_common::tls::ReloadTrigger,
     cert_path: String,
     key_path: String,
     policy: rmail_common::config::TlsPolicy,
-) -> Result<tokio::task::JoinHandle<()>> {
-    let trigger = rmail_common::tls::ReloadTrigger::new(&cert_path, &key_path, &policy)
-        .context("installing SMTP TLS reload handler")?;
+) -> tokio::task::JoinHandle<()> {
     let loaded = sender.borrow().is_some();
-    Ok(rmail_common::tls::spawn_reloader(
-        "smtpd",
-        trigger,
-        loaded,
-        move || tls::reload_tls_context(&sender, &cert_path, &key_path, &policy),
-    ))
+    rmail_common::tls::spawn_reloader("smtpd", trigger, loaded, move || {
+        tls::reload_tls_context(&sender, &cert_path, &key_path, &policy)
+    })
 }

@@ -99,3 +99,13 @@ async fn mail_arrives_without_a_usable_certificate_and_tls_returns_with_one() {
         assert!(daemon.is_running());
     }
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_reload_asked_for_during_the_start_does_not_end_the_service() {
+    let address = free_address();
+    let mut daemon =
+        Daemon::start_with_early_hangup(env!("CARGO_BIN_EXE_rmail_smtpd"), &[("smtp", &address)]);
+    connect(&address).await;
+    assert!(daemon.is_running());
+}

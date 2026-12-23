@@ -1260,7 +1260,7 @@ not offer STARTTLS, ports 465, 993 and 995 close every connection, nobody can si
 unencrypted connection from another machine, and the admin console and webmail use the self-signed
 certificate. The files are looked at every 30 seconds, so a repaired pair is used within a minute
 and without a restart (a changed setting needs one). With automatic certificates on, a key that does
-not belong to the certificate also makes rMail request a new pair.
+not belong to the certificate, or a key file without one, also makes rMail request a new pair.
 
 Set `ocsp_response` to a DER-encoded OCSP response file to staple it on every TLS service. The file
 must be non-empty and no larger than 1 MiB; keep it with the certificate rather than under `/run`,
@@ -1279,7 +1279,8 @@ Each TLS daemon reloads its certificate when the certificate, key or OCSP file c
 (`systemctl reload rmail_smtpd rmail_imapd rmail_web rmail_webmail`). The replacement certificate,
 private key, version policy, and cipher policy are parsed and validated before the context used by
 new connections is swapped atomically. Existing TLS sessions continue uninterrupted; a failed reload
-keeps the previous context. Validation also requires a configured OCSP response to remain readable
+keeps the previous context and is repeated every 30 seconds until it succeeds, so repaired
+permissions are enough. Validation also requires a configured OCSP response to remain readable
 and structurally usable. An external ACME client therefore only needs to replace the files.
 
 ### Automatic certificates (ACME / Let's Encrypt)
@@ -1309,16 +1310,23 @@ it on the admin console's **Certificates** page, or with `rmail_ctl settings set
 
 The certificate is written with atomic renames to `global.tls_cert` / `global.tls_key`. When those are
 unset, it goes to `<mail_root>/tls/fullchain.pem` and `privkey.pem` (key mode 0600) and the settings
-are pointed there automatically. The services need one restart to start serving TLS: the Certificates
-page offers a **Restart** button once the settings change, and `rmail_ctl acme issue` asks interactively.
-Later renewals are picked up by the file watch above. The key is ECDSA P-256. OCSP stapling (`global.tls.ocsp_response`) cannot
+are pointed there automatically. Until one restart, the running services keep the certificate they
+have, or stay without TLS: the log and the result say so, the Certificates page offers a **Restart**
+button once the settings change, and `rmail_ctl acme issue` asks interactively. Later renewals are picked up by the file watch above. The key is ECDSA P-256. OCSP stapling (`global.tls.ocsp_response`) cannot
 be combined with ACME certificates.
+
+When both settings lead to one file, by the same path or through links, it keeps holding certificate
+chain and key. The new file has mode 0600 and nothing else in it: the log says when other contents,
+such as DH parameters, or read access for a group or everyone were lost. Symbolic links stay, also
+those to a file that does not exist yet. Hard links are renewed one name after the other, so for a
+moment one name leads to the new pair and the other to the old one. Where they cannot be linked again,
+for example across mounts, each name gets a complete file of its own.
 
 The services run sandboxed and can only write under their mail root, so certificates live in
 `<mail_root>/tls` by default. If `global.tls_cert`/`global.tls_key` point somewhere rMail cannot write
 (for example a leftover certbot path under `/etc/letsencrypt`), issuing installs into `<mail_root>/tls`
 instead and points both settings there; the old certificate keeps serving until the services are
-restarted once. To keep a custom directory, give it to the `rmail` user (`chown`) and run
+restarted once, and a service that could not use the old one has no TLS until then. To keep a custom directory, give it to the `rmail` user (`chown`) and run
 `sudo rmail_ctl service paths --allow <directory>`, which lets `rmail_web` write there. The directory is checked before the CA is
 asked for a certificate, so a failure never wastes an issuance.
 

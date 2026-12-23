@@ -16,6 +16,17 @@ fn level_rank(level: &str) -> u8 {
     }
 }
 
+/// Keep a SIGHUP, which asks for a reload, from ending a service that has not
+/// set up its reload yet, or has nothing to reload. Call this first in `main`:
+/// once tokio handles a signal, its default action never comes back.
+#[cfg(unix)]
+pub fn survive_hangup() -> Result<()> {
+    use tokio::signal::unix::{SignalKind, signal};
+    signal(SignalKind::hangup())
+        .map(drop)
+        .context("installing the SIGHUP handler")
+}
+
 /// Apply `global.log_level` (error, warn, info or debug; default info).
 pub fn set_log_level(level: Option<&str>) {
     LOG_THRESHOLD.store(level.map_or(2, level_rank), Ordering::Relaxed);
