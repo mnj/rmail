@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use rmail_common::config::{Config, StoragePaths, default_config_path, default_mail_root};
 use rmail_common::db;
-use rmail_common::terminal::{printable, printable_json};
+use rmail_common::terminal::{printable, printable_json, printable_lines};
 use rmail_queue_manager::spool::{self, Action, Entry, Filter, Outcome, Selection, Spool};
 use serde_json::json;
 use std::fs;
@@ -147,8 +147,18 @@ enum AliasAction {
     List {},
 }
 
-fn main() -> Result<()> {
-    let cli = Cli::parse();
+fn main() -> std::process::ExitCode {
+    match run(Cli::parse()) {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            // It may name files that somebody else has made.
+            eprintln!("Error: {}", printable_lines(&format!("{error:?}")));
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(cli: Cli) -> Result<()> {
     let root = PathBuf::from(cli.mail_root.map_or_else(default_mail_root, Ok)?);
     // Aliases are in the database, everything else is in the spool.
     let database = match &cli.command {

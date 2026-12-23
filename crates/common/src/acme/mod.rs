@@ -1027,11 +1027,19 @@ fn write_temporary(path: &Path, contents: &[u8], private: bool) -> Result<Tempor
         let hint = match error.raw_os_error() {
             // EROFS / EACCES: the systemd units only let the daemons write under the
             // mail root, so a certificate directory elsewhere (such as /etc/letsencrypt) is refused.
-            Some(30) | Some(13) => format!(
-                "; the rMail services may only write under their mail root. Unset global.tls_cert and global.tls_key to \
-                 keep certificates in <mail_root>/tls, or give {0} to the rmail user (chown) and run: sudo rmail_ctl service paths --allow {0}",
-                parent.display()
-            ),
+            Some(30) | Some(13) => {
+                let own = "; the rMail services may only write under their mail root. Unset global.tls_cert and \
+                     global.tls_key to keep certificates in <mail_root>/tls";
+                crate::shell::path(parent).map_or_else(
+                    || own.to_string(),
+                    |parent| {
+                        format!(
+                            "{own}, or give {parent} to the rmail user (chown) and run: \
+                             sudo rmail_ctl service paths --allow {parent}"
+                        )
+                    },
+                )
+            }
             _ => String::new(),
         };
         anyhow::Error::new(error).context(format!(

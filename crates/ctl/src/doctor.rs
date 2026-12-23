@@ -10,6 +10,7 @@ use anyhow::{Context, Result, bail};
 use rmail_common::checkup::{self, Check, Fix, Local, Options, Outcome, Report};
 use rmail_common::config::StoragePaths;
 use rmail_common::dnscheck::{Dns, SystemDns};
+use rmail_common::shell;
 use rmail_common::terminal::{printable, printable_json};
 
 /// The exit status when the check itself could not be made.
@@ -81,10 +82,7 @@ async fn answer(dns: &impl Dns, args: DoctorArgs, config_path: &str) -> Result<(
     let mut report = checkup::evaluate(&local, probes.as_ref());
     if let Some(id) = &args.dismiss {
         checkup::dismiss(Path::new(&db), report.dismissible(id)?)?;
-        return Ok((
-            format!("{id} is dismissed. To see it again: sudo rmail_ctl doctor --restore {id}\n"),
-            0,
-        ));
+        return Ok((format!("{} is dismissed.{}\n", printable(id), again(id)), 0));
     }
     if let Some(domain) = &domain {
         report = report.for_domain(domain);
@@ -96,6 +94,15 @@ async fn answer(dns: &impl Dns, args: DoctorArgs, config_path: &str) -> Result<(
         render(&report)
     };
     Ok((text, report.exit_code()))
+}
+
+/// How to have a dismissed check back.
+fn again(id: &str) -> String {
+    shell::command(
+        " To see it again: sudo rmail_ctl doctor --restore {}",
+        &[id],
+    )
+    .unwrap_or_default()
 }
 
 /// `domain` as it is stored, if this server handles its mail.
@@ -154,11 +161,7 @@ fn render(report: &Report) -> String {
         for check in checks {
             let _ = writeln!(out, "  - {}", check.title);
             if dismissed {
-                let _ = writeln!(
-                    out,
-                    "      To see it again: sudo rmail_ctl doctor --restore {}",
-                    check.id
-                );
+                let _ = writeln!(out, "     {}", again(&check.id));
             }
         }
     }

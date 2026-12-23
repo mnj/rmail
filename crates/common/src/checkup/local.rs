@@ -23,7 +23,7 @@ use crate::feedback::Unrecorded;
 use crate::heartbeat;
 use crate::transport::RouteAction;
 
-use super::access::{Entry, Found, Patience, ServiceUser};
+use super::access::{Entry, Found, MAX_HANDED_OVER, Patience, ServiceUser};
 use super::chain::Chain;
 use super::dismissed::Extent;
 use super::outbound::Observed;
@@ -1273,25 +1273,35 @@ pub(super) fn files(mail_root: &Path, db: &Path, user: Option<&ServiceUser>) -> 
     }
     // Where the database is in the mail folder, it was seen twice.
     for paths in [&mut found.exposed, &mut found.foreign, &mut found.closed] {
-        let mut seen = BTreeSet::new();
-        paths.retain(|path| seen.insert(path.clone()));
-        for path in paths {
-            found.found.add(path);
-        }
+        paths.sort();
+        paths.dedup();
     }
-    // A folder can be given with all that is in it when all of that is root's.
-    // The mail folder may hold more than that, and what is in it is then
-    // looked at one by one.
-    if found.closed.iter().any(|path| path == mail_root) {
-        found
-            .found
-            .look_through(mail_root, &mut Patience::default());
+    // Now for the commands, and only as far as there can be one: there may be
+    // thousands. A folder can be given with all that is in it when all of that
+    // is root's. The mail folder may hold more than that, and what is in it is
+    // then looked at one by one.
+    let mut patience = Patience::default();
+    let mut whole = BTreeSet::new();
+    if found.closed.iter().any(|path| path == mail_root) && found.found.settled(mail_root).is_ok() {
+        if found.found.look_through(mail_root, &mut patience) {
+            whole.insert(mail_root.to_path_buf());
+        }
         found.found.unsure.clear();
     }
-    let mut patience = Patience::default();
+    let mut room = MAX_HANDED_OVER + 1;
     for path in &found.foreign {
-        if found.found.settled(path).is_ok() {
-            found.found.look_through(path, &mut patience);
+        if found.links.contains_key(path)
+            || path.ancestors().skip(1).any(|above| whole.contains(above))
+        {
+            continue;
+        }
+        room = match room.checked_sub(1) {
+            Some(room) => room,
+            None => break,
+        };
+        found.found.add(path);
+        if found.found.settled(path).is_ok() && found.found.look_through(path, &mut patience) {
+            whole.insert(path.clone());
         }
     }
     Ok(found)

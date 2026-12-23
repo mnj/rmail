@@ -42,7 +42,9 @@ fn shell(line: &str) -> Option<Vec<String>> {
     .concat();
     let output = Command::new("sh")
         .arg("-euc")
-        .arg(format!("sudo() {{ \"$@\"; }}\n{shims}{line}"))
+        .arg(format!(
+            "sudo() {{ if [ \"$1\" = -u ]; then shift 2; fi; \"$@\"; }}\n{shims}{line}"
+        ))
         .output()
         .unwrap();
     assert!(output.status.success(), "{line}: {output:?}");
@@ -746,6 +748,18 @@ async fn a_folder_that_is_swapped_after_the_check_leads_nowhere() {
         };
         if planted_before {
             strike();
+        }
+        // Nothing below the test's folder may be root's, as whoever runs the
+        // tests may be.
+        if crate::privileges::is_root() {
+            let given = Command::new("chown")
+                .args(["-R", "-h", "4321"])
+                .arg(&top)
+                .output();
+            if !given.is_ok_and(|output| output.status.success()) {
+                eprintln!("left out: this root cannot give files to anybody");
+                return;
+            }
         }
 
         // All of it belongs to somebody else than the services, whose name is

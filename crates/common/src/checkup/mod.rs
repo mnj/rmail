@@ -33,6 +33,7 @@ pub use local::{Local, QUOTA_WARNING_PERCENT};
 pub use probe::{Options, Ports, Probes, look_up, probe, reach_clamav, reach_rspamd, try_ports};
 pub(crate) use server::advise_owner;
 
+use crate::shell;
 use crate::terminal::printable;
 
 #[cfg(test)]
@@ -97,6 +98,22 @@ impl Fix {
 
     fn command(mut self, command: impl Into<String>) -> Self {
         self.commands.push(command.into());
+        self
+    }
+
+    /// `form` with `values` in it, see [`shell::command`].
+    fn command_with(self, form: &str, values: &[&str]) -> Self {
+        self.command_if(shell::command(form, values))
+    }
+
+    /// A command, unless something in it cannot be written for a shell.
+    fn command_if(mut self, command: Option<String>) -> Self {
+        const NONE: &str = " A command is not given here: there is a character in it that a terminal could take for something else.";
+        match command {
+            Some(command) => self.commands.push(command),
+            None if self.text.ends_with(NONE) => {}
+            None => self.text.push_str(NONE),
+        }
         self
     }
 }
@@ -181,10 +198,10 @@ impl Check {
         self.detail = clip(&printable(&self.detail), MAX_DETAIL_CHARS);
         if let Some(fix) = &mut self.fix {
             fix.text = clip(&printable(&fix.text), MAX_FIX_CHARS);
-            // Not shortened, as half a command may do harm.
-            for command in &mut fix.commands {
-                *command = printable(command);
-            }
+            // Neither shortened nor changed, as another command than the one
+            // that was meant may do harm.
+            fix.commands
+                .retain(|command| printable(command) == *command);
         }
         self
     }

@@ -24,6 +24,11 @@ pub fn printable(text: &str) -> String {
         .collect()
 }
 
+/// The name of a file, which anybody may have chosen, as part of a text.
+pub fn printable_path(path: &std::path::Path) -> String {
+    printable(&path.display().to_string())
+}
+
 /// [`printable`] for text of several lines, such as an error report.
 pub fn printable_lines(text: &str) -> String {
     text.lines().map(printable).collect::<Vec<_>>().join("\n")

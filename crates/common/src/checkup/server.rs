@@ -9,6 +9,8 @@ use crate::config::{AcmeChallenge, ScannerFailureAction};
 use crate::dnscheck::{Lookup, Status};
 use crate::heartbeat::State;
 use crate::proxy::Network;
+use crate::shell;
+use crate::terminal::printable;
 
 use super::access::{self, Need, Reach, ServiceUser, Step};
 use super::chain::Chain;
@@ -86,18 +88,6 @@ pub(super) fn is_recent(now: i64, then: i64) -> bool {
     now - then < DAY
 }
 
-pub(super) fn quoted(text: &str) -> String {
-    if !text.is_empty()
-        && text
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"@._-/:+".contains(&b))
-    {
-        text.to_string()
-    } else {
-        format!("'{}'", text.replace('\'', "'\\''"))
-    }
-}
-
 pub(super) fn restart(services: &[&str]) -> String {
     let units = services
         .iter()
@@ -106,8 +96,8 @@ pub(super) fn restart(services: &[&str]) -> String {
     format!("sudo rmail_ctl service restart{units}")
 }
 
-fn set(key: &str, value: &str) -> String {
-    format!("sudo rmail_ctl settings set {key} {}", quoted(value))
+fn set(key: &str, value: &str) -> Option<String> {
+    shell::command("sudo rmail_ctl settings set {} {}", &[key, value])
 }
 
 /// Everything that is read from the server itself and could not be. What
@@ -513,7 +503,7 @@ fn listen(
             .command(restart(&holders)),
         _ => fix,
     }
-    .command(set(key, &value))
+    .command_if(set(key, &value))
     .command(restart(&[service]))
 }
 
@@ -677,7 +667,7 @@ fn inbound(local: &Local) -> Check {
             )
             .fix(
                 Fix::new("Send yourself a message from an account elsewhere, or run this on a computer in another network. \"220\" in the answer means it works; many home connections block the port on their side.")
-                    .command(format!("nc -w 10 {} 25", quoted(&host))),
+                    .command_with("nc -w 10 {} 25", &[&host]),
             )
         }
     }
@@ -829,8 +819,8 @@ fn service_write_access(local: &Local) -> Check {
     let names = blocked.iter().map(|(name, _)| *name).collect::<Vec<_>>();
     let allow = shown
         .iter()
-        .map(|folder| format!(" --allow {}", quoted(folder)))
-        .collect::<String>();
+        .map(|folder| shell::command(" --allow {}", &[folder]))
+        .collect::<Option<String>>();
     Check::new(
         id,
         title,
@@ -843,7 +833,7 @@ fn service_write_access(local: &Local) -> Check {
     )
     .fix(
         Fix::new("Give the services access to the folders, then restart them.")
-            .command(format!("sudo rmail_ctl service paths{allow}"))
+            .command_if(allow.map(|allow| format!("sudo rmail_ctl service paths{allow}")))
             .command(restart(&names)),
     )
 }
@@ -983,7 +973,7 @@ fn keep_names(local: &Local, mut fix: Fix) -> Fix {
             names.extend(others);
             fix = fix
                 .also(" The names are those of the present one; leave out any that no longer lead to this server.")
-                .command(set("acme.domains", &serde_json::json!(names).to_string()));
+                .command_if(set("acme.domains", &serde_json::json!(names).to_string()));
         }
     }
     fix
@@ -1023,7 +1013,7 @@ fn new_certificate(local: &Local) -> Fix {
     }
     fix = keep_names(local, fix);
     if !acme.enabled {
-        fix = fix.command(set("acme.enabled", "true"));
+        fix = fix.command_if(set("acme.enabled", "true"));
     }
     let fix = fix
         .command("sudo rmail_ctl acme issue --test")
@@ -1204,7 +1194,7 @@ pub(super) fn certificate_key(local: &Local) -> Vec<Check> {
         .fix(
             Fix::new(format!("Check that the key is there, has no passphrase and can be read by the user of the services. {NO_RESTART}"))
                 .setting("global.tls_key")
-                .command(format!("sudo ls -l -- {}", quoted(&path))),
+                .command_with("sudo ls -l -- {}", &[&path]),
         )
     } else if local.certificate.key_exposed {
         Check::new(
@@ -1232,11 +1222,15 @@ fn close_key(local: &Local) -> Fix {
     let path = certificate.key_path.as_path();
     let needs = [Need { path, write: false }];
     let mode = |change| Step::Mode(change, Reach::Itself, vec![path]);
+    let settled = certificate.key_files.settled(path).is_ok();
     let entry = certificate.key_files.entry(path);
     let user = local.user.as_ref().ok();
     let (text, steps) = match (entry, user) {
-        (Some(entry), Some(user)) if entry.uid == user.uid => {
+        (Some(entry), Some(user)) if entry.uid == user.uid && settled => {
             ("Take the access away.".to_string(), vec![mode("u+r,o-rwx")])
+        }
+        (Some(entry), Some(user)) if entry.uid == user.uid => {
+            (as_themselves(user), vec![Step::Own("u+r,o-rwx", path)])
         }
         (Some(entry), Some(user)) if user.groups.contains(&entry.gid) => {
             ("Take the access away.".to_string(), vec![mode("g+r,o-rwx")])
@@ -1532,7 +1526,7 @@ fn host_name(local: &Local, probes: Option<&Probes>) -> Check {
             .find(|name| name.contains('.'));
         match domain {
             Some(domain) => fix
-                .command(set("global.hostname", &format!("mail.{domain}")))
+                .command_if(set("global.hostname", &format!("mail.{domain}")))
                 .command(restart(&["smtpd", "outbound"])),
             None => fix,
         }
@@ -1782,7 +1776,7 @@ fn passwords(local: &Local) -> Check {
         Ok(accounts) => accounts,
         Err(check) => return *check,
     };
-    let command = |account: &str| format!("sudo rmail_ctl set-password -- {}", quoted(account));
+    let command = |account: &str| shell::command("sudo rmail_ctl set-password -- {}", &[account]);
     if let Some(first) = accounts.unusable.first() {
         return Check::new(
             id,
@@ -1796,7 +1790,7 @@ fn passwords(local: &Local) -> Check {
         .fix(
             Fix::new("Set a new password for each of them.")
                 .page("accounts")
-                .command(command(first)),
+                .command_if(command(first)),
         );
     }
     if let Some(first) = accounts.weak.first() {
@@ -1812,7 +1806,7 @@ fn passwords(local: &Local) -> Check {
         .fix(
             Fix::new("Set the passwords again, which stores them the current way. Taking the same one is fine; with another, their mail apps need it too.")
                 .page("accounts")
-                .command(command(first)),
+                .command_if(command(first)),
         );
     }
     Check::new(
@@ -2145,10 +2139,10 @@ fn disks(local: &Local) -> Vec<Check> {
                 Fix::new(
                     "Make room, or move the mail to a larger disk. This shows what takes the most.",
                 )
-                .command(format!(
+                .command_with(
                     "sudo du -xh --max-depth=2 -- {} | sort -h | tail",
-                    quoted(&local.config.global.mail_root)
-                )),
+                    &[&local.config.global.mail_root],
+                ),
             )
         });
     }
@@ -2228,79 +2222,122 @@ pub(super) fn files(local: &Local) -> Check {
     ))
 }
 
-/// More than this in one command is nothing to paste.
-const MAX_HANDED_OVER: usize = 100;
+fn as_themselves(user: &ServiceUser) -> String {
+    format!(
+        "The command is run as the account {}, which can change nothing but what belongs to it.",
+        user.name
+    )
+}
 
 /// Give what the services lack to them, and close to everyone else what they
 /// can read. What somebody else than root could have put there, or still can,
 /// is only spoken of: see [`access`].
 fn hand_over(mail_root: &Path, db: &Path, user: &Fact<ServiceUser>, files: &Files) -> Fix {
     let folders = [Some(mail_root), db.parent()];
+    let folders = folders.into_iter().flatten().collect::<BTreeSet<_>>();
     let found = &files.found;
     let real = |path: &Path| found.ways.get(path).map(|way| way.real.as_path());
     let mut give = BTreeSet::new();
+    let mut whole = BTreeSet::new();
     let mut close = BTreeSet::new();
-    let mut left = Vec::new();
-    for path in files.closed.iter().chain(&files.foreign) {
-        // What is behind a link in the mail folder may be anything, even where
-        // the link is root's: a copy made by root makes all links root's.
+    let mut own = BTreeSet::new();
+    // For which there is no command, and the first reason for that.
+    let (mut left, mut open) = (Vec::new(), BTreeSet::new());
+    let mut reason = None;
+
+    // What is behind a link in the mail folder may be anything, even where the
+    // link is root's: a copy made by root makes all links root's.
+    let lacking = files.closed.iter().chain(&files.foreign);
+    let lacking = lacking
+        .filter(|path| !files.links.contains_key(*path))
+        .map(PathBuf::as_path)
+        .collect::<BTreeSet<_>>();
+    // A folder comes before what is in it. There may be thousands, so this
+    // stops where it is too much for a command anyway.
+    let mut given = 0;
+    for path in &lacking {
+        if path.ancestors().skip(1).any(|above| whole.contains(above)) {
+            continue;
+        }
+        given += 1;
+        if given > access::MAX_HANDED_OVER {
+            break;
+        }
         match found.settled(path) {
-            _ if files.links.contains_key(path) => {}
-            Ok(_) => {
-                give.insert(path.as_path());
+            Ok(real) => {
+                if found.is_whole(real) {
+                    whole.insert(*path);
+                }
+                give.insert(*path);
             }
-            Err(why) => left.push((path, why)),
+            Err(why) => {
+                left.push(*path);
+                reason.get_or_insert(why);
+            }
         }
     }
+    if given > access::MAX_HANDED_OVER {
+        give.clear();
+        left = lacking.into_iter().collect();
+        reason.get_or_insert_with(|| "These are too many for one command.".to_string());
+    }
+
     for path in &files.exposed {
         if files.links.contains_key(path) {
             continue;
         }
-        // Nobody can read what is in a folder that is closed to them.
+        // Nobody can read what is in a folder that is closed to them. Of the
+        // two, one may be in the other.
         let folder = folders
             .iter()
-            .flatten()
-            .filter(|folder| {
-                real(path)
-                    .zip(real(folder))
-                    .is_some_and(|(a, b)| a.starts_with(b))
-            })
-            .min_by_key(|folder| real(folder).map(|it| it.components().count()));
-        match folder.map(|folder| found.settled(folder)) {
-            Some(Ok(_)) => {
-                close.insert(*folder.unwrap_or(&path.as_path()));
+            .rfind(|folder| path.starts_with(folder))
+            .and_then(|folder| real(folder))
+            .and_then(|inner| {
+                let around = |folder: &&&Path| real(folder).is_some_and(|it| inner.starts_with(it));
+                folders.iter().find(around)
+            });
+        let Some(folder) = folder else {
+            open.insert(path.as_path());
+            continue;
+        };
+        let theirs = found
+            .entry(folder)
+            .zip(user.as_ref().ok())
+            .is_some_and(|(entry, user)| entry.uid == user.uid && user.uid != 0);
+        match found.settled(folder) {
+            Ok(_) => {
+                close.insert(*folder);
             }
-            Some(Err(why)) => left.push((path, why)),
-            None => left.push((path, found.settled(path).err().unwrap_or_default())),
+            Err(_) if theirs => {
+                own.insert(*folder);
+            }
+            Err(why) => {
+                open.insert(*folder);
+                reason.get_or_insert(why);
+            }
         }
     }
 
     let mut text = Vec::new();
-    if !give.is_empty() || !close.is_empty() {
+    let mut fix = Fix::default();
+    if !give.is_empty() || !close.is_empty() || !own.is_empty() {
         // The services may be reading some of it as "everyone else"
         // themselves, so that is taken last.
         let mut steps = found.giving(&give);
-        let handed_over = steps
-            .iter()
-            .map(|step| match step {
-                Step::Owner(_, paths) => paths.len(),
-                _ => 0,
-            })
-            .sum::<usize>();
         if !close.is_empty() {
             let close = close.iter().copied().collect();
             steps.push(Step::Mode("o-rwx", Reach::Itself, close));
         }
+        steps.extend(own.iter().map(|path| Step::Own("o-rwx", path)));
         let needs = give
-            .union(&close)
+            .iter()
+            .chain(&close)
+            .chain(&own)
             .map(|path| Need { path, write: true })
             .collect::<Vec<_>>();
-        let command = if let Some(path) = found.unsure.first() {
-            Err(access::too_large(path))
-        } else if handed_over > MAX_HANDED_OVER {
-            Err("These are too many for one command.".to_string())
-        } else {
-            access::command(found, user, &needs, &steps)
+        let command = match found.unsure.first() {
+            Some(path) => Err(access::too_large(path)),
+            None => access::command(found, user, &needs, &steps),
         };
         match command {
             Ok(command) => {
@@ -2311,78 +2348,119 @@ fn hand_over(mail_root: &Path, db: &Path, user: &Fact<ServiceUser>, files: &File
                     let alone = give
                         .iter()
                         .filter(|path| {
-                            !folders.contains(&Some(**path))
+                            !folders.contains(*path)
+                                && !whole.contains(*path)
                                 && found.entry(path).is_some_and(|entry| entry.directory)
-                                && real(path).is_some_and(|real| !found.is_whole(real))
                         })
                         .map(|path| path.display().to_string())
                         .collect::<Vec<_>>();
                     if !alone.is_empty() {
                         text.push(format!(
-                            "Of {} only the folder itself is given, because others than root may have put something in there. Look at what is in there as well: the services need it to be theirs.",
+                            "Of {} only the folder itself is given, because others than root may have put something in there, or another disk is mounted in it. Look at what is in there as well: the services need it to be theirs.",
                             listed(&alone)
                         ));
                     }
                 }
-                if !close.is_empty() {
-                    let folders = close
-                        .iter()
-                        .map(|path| path.display().to_string())
-                        .collect::<Vec<_>>();
+                let folders = close
+                    .union(&own)
+                    .map(|path| path.display().to_string())
+                    .collect::<Vec<_>>();
+                if !folders.is_empty() {
                     text.push(format!(
                         "This keeps everyone else out of {}, and so away from all that is in there. Another program that uses something in there loses access as well.",
                         listed(&folders)
                     ));
                 }
-                return finish(text, &left, files).command(command);
+                if let Some(user) = user.as_ref().ok().filter(|_| !own.is_empty()) {
+                    text.push(as_themselves(user));
+                }
+                fix = fix.command(command);
             }
             Err(why) => text.push(format!(
                 "All of it has to belong to the user the services run as, who also has to get through the folders on the way. {why} So no command is given here: the wrong one would keep the services from starting. The line \"User=\" in their units (rmail_smtpd.service and the others) says who it should be."
             )),
         }
     }
-    finish(text, &left, files)
+    text.extend(about_links(files));
+    text.extend(by_hand(&left, &open, reason, user));
+    fix.text = text.join(" ");
+    fix
 }
 
 /// How to give the data to user `uid`, for a tool that will not touch it as it
-/// is.
+/// is. The commands are lines of their own, and nothing else can make one.
 pub(crate) fn advise_owner(mail_root: &Path, db: &Path, uid: u32) -> String {
     let user = ServiceUser::of(uid);
-    let files = super::local::files(mail_root, db, user.as_ref().ok());
-    match files {
+    match super::local::files(mail_root, db, user.as_ref().ok()) {
         Ok(mut files) => {
             files.exposed.clear();
             let fix = hand_over(mail_root, db, &user, &files);
+            let check = Check::new("", "", Outcome::Problem, "").fix(fix).cleaned();
+            let fix = check.fix.unwrap_or_default();
             [&[fix.text], &fix.commands[..]].concat().join("\n")
         }
-        Err(error) => format!("{error:#}"),
+        Err(error) => printable(&format!("{error:#}")),
     }
 }
 
-/// What to do about the paths no command is given for.
-fn finish(mut text: Vec<String>, left: &[(&PathBuf, String)], files: &Files) -> Fix {
+fn about_links(files: &Files) -> Option<String> {
     let links = files.links.values().collect::<BTreeSet<_>>();
-    if !links.is_empty() {
-        let links = links
-            .iter()
-            .map(|(link, target)| format!("{} leads to {}", link.display(), target.display()))
-            .collect::<Vec<_>>();
-        text.push(format!(
-            "There are links in the mail folder: {}. Find out who made them. If it was not an administrator, somebody may be trying to get at files that are not theirs: remove the link, and change nothing where it leads. For links no command is given.",
-            listed(&links)
+    let links = links
+        .iter()
+        .map(|(link, target)| format!("{} leads to {}", link.display(), target.display()))
+        .collect::<Vec<_>>();
+    (!links.is_empty()).then(|| format!(
+        "There are links in the mail folder: {}. Find out who made them. If it was not an administrator, somebody may be trying to get at files that are not theirs: remove the link, and change nothing where it leads. For links no command is given.",
+        listed(&links)
+    ))
+}
+
+/// The steps in words, for `left` to be given to the services and `open` to be
+/// closed to everyone else.
+fn by_hand(
+    left: &[&Path],
+    open: &BTreeSet<&Path>,
+    reason: Option<String>,
+    user: &Fact<ServiceUser>,
+) -> Option<String> {
+    let shown = |paths: &[&Path]| {
+        let paths = paths.iter().map(|path| path.display().to_string());
+        listed(&paths.collect::<Vec<_>>())
+    };
+    let mut all = left.to_vec();
+    all.extend(open.iter().filter(|path| !left.contains(path)));
+    let open = open.iter().copied().collect::<Vec<_>>();
+    if all.is_empty() {
+        return None;
+    }
+    let account = user.as_ref().map_or_else(
+        |_| "the account the services run as".to_string(),
+        |user| format!("the account {} (user id {})", user.name, user.uid),
+    );
+    let mut steps = vec![
+        "stop the services".to_string(),
+        "look there for links and for files that do not belong there, and find out who made them"
+            .to_string(),
+    ];
+    if !left.is_empty() {
+        steps.push(format!(
+            "give {} to {account}, with what is in there and belongs to somebody else",
+            shown(left)
         ));
     }
-    if let Some((_, why)) = left.first() {
-        let paths = left
-            .iter()
-            .map(|(path, _)| path.display().to_string())
-            .collect::<Vec<_>>();
-        text.push(format!(
-            "For {} no command is given. {why} Look at what it is and who put it there. If it is rMail's, it has to belong to the user the services run as and be closed to everyone else.",
-            listed(&paths)
+    if !open.is_empty() {
+        steps.push(format!(
+            "take the access to {} away from everyone else",
+            shown(&open)
         ));
     }
-    Fix::new(text.join(" "))
+    steps.push("start the services again".to_string());
+    Some(format!(
+        "For {} no command is given. {} Do it by hand, in this order: {}.",
+        shown(&all),
+        reason.unwrap_or_else(|| "It is not in the folders of rMail.".to_string()),
+        steps.join("; ")
+    ))
 }
 
 fn queue(local: &Local) -> Check {
@@ -2680,7 +2758,7 @@ fn sending_limits(local: &Local) -> Check {
             }
         ))
             .setting("security.submission_max_messages_per_user_per_day")
-            .command(set("security.submission_max_messages_per_user_per_day", &limit.to_string()))
+            .command_if(set("security.submission_max_messages_per_user_per_day", &limit.to_string()))
             .command(restart(&["smtpd"])),
     )
 }

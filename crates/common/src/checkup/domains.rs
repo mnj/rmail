@@ -29,9 +29,10 @@ fn first_mailbox(local: &Local) -> Fix {
     let fix = Fix::new("Create the first mailbox; its domain is set up with it.").page("accounts");
     let host = local.config.global.server_hostname();
     match host.split_once('.') {
-        Some((_, domain)) if domain.contains('.') => {
-            fix.command(format!("sudo rmail_ctl add-mailbox postmaster@{domain}"))
-        }
+        Some((_, domain)) if domain.contains('.') => fix.command_with(
+            "sudo rmail_ctl add-mailbox {}",
+            &[&format!("postmaster@{domain}")],
+        ),
         _ => fix,
     }
 }
@@ -256,7 +257,7 @@ fn one_domain(
         .fix(
             Fix::new("Create a signing key for the domain, then add the record it shows at your DNS provider. If DNS already has a key by that name, choose another name than \"rmail\": it belongs to a server that signs with it.")
                 .page("domains")
-                .command(format!("sudo rmail_ctl dkim add {name} rmail")),
+                .command_with("sudo rmail_ctl dkim add {} rmail", &[name]),
         )
     } else {
         dkim(name, of(|groups| &groups.dkim))

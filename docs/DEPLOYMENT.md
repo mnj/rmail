@@ -310,6 +310,15 @@ changes by others. It goes into a folder (`-R`) only when all that is in it was 
 after a copy that did not keep the owners. For everything else, the check names the path, and for a link
 in the mail folder also where it leads. Find out who made it before you change anything there.
 
+The package keeps the data in `/opt/rmail`, which belongs to `rmail`. So when a new disk on
+`/opt/rmail/mail` belongs to root, there is no command: stop the services, look on the disk for links and
+for files that do not belong there, give it to the account `rmail`, and start the services again. When
+others can read the mail, `rmail` itself can close the folder: the command is then run as that account
+(`sudo -u rmail`), which can change nothing but its own files.
+
+A name with a backslash, a control character or a dash at its start never gets into a command, as shells
+read those in different ways. The commands mean the same in `sh`, `bash`, `zsh` and `fish`.
+
 **The server's own data** is a problem when the database is damaged, or when it, the queue or the mail
 folders cannot be read. The beginning of every table of the main database is read each time, and all of
 it as far as that is quick (large tables are named when they were only begun). Messages, and the database

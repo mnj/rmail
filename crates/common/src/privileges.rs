@@ -12,6 +12,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
+use crate::terminal::{printable, printable_path};
+
 /// The account the package and the documented source install create.
 const SERVICE_USER: &str = "rmail";
 
@@ -36,7 +38,7 @@ pub fn become_data_owner(mail_root: Option<&Path>, db_path: Option<&Path>) -> Re
             if let Err(error) = path.try_exists()
                 && error.kind() == io::ErrorKind::PermissionDenied
             {
-                bail!("no access to {}: run this with sudo", path.display());
+                bail!("no access to {}: run this with sudo", printable_path(path));
             }
         }
         return Ok(false);
@@ -58,12 +60,7 @@ pub fn become_data_owner(mail_root: Option<&Path>, db_path: Option<&Path>) -> Re
         .map(|path| owner_of(&path).map(|uid| (path, uid)))
         .collect::<Result<Vec<_>>>()?;
     let service = Account::by_name(SERVICE_USER)?.map(|account| account.uid);
-    let uid = common_owner(&owned, service, |uid| match (mail_root, db_path) {
-        (Some(mail_root), Some(db_path)) if mail_root.is_dir() && db_path.is_file() => {
-            crate::checkup::advise_owner(mail_root, db_path, uid)
-        }
-        _ => "Create the mail folder and the database first, as that user.".to_string(),
-    })?;
+    let uid = common_owner(&owned, service, |uid| advice(mail_root, db_path, uid))?;
     if uid == 0 {
         return Ok(false);
     }
@@ -95,35 +92,67 @@ pub fn can_read_or_create(path: &Path) -> bool {
 /// `path`, or the nearest directory above it that exists.
 fn existing(path: &Path) -> Result<PathBuf> {
     let path =
-        std::path::absolute(path).with_context(|| format!("resolving {}", path.display()))?;
+        std::path::absolute(path).with_context(|| format!("resolving {}", printable_path(path)))?;
     for candidate in path.ancestors() {
         if candidate
             .try_exists()
-            .with_context(|| format!("reading {}", candidate.display()))?
+            .with_context(|| format!("reading {}", printable_path(candidate)))?
         {
             return Ok(candidate.to_path_buf());
         }
     }
-    bail!("{} is not on this machine", path.display())
+    bail!("{} is not on this machine", printable_path(&path))
 }
 
 /// The user id `path` belongs to. A symbolic link on the way must belong to
 /// root or to that same user: otherwise whoever may change the link would be
 /// choosing the user root turns into.
 fn owner_of(path: &Path) -> Result<u32> {
-    let read = |error: io::Error| anyhow::anyhow!("reading {}: {error}", path.display());
+    let read = |error: io::Error| anyhow::anyhow!("reading {}: {error}", printable_path(path));
     let uid = std::fs::metadata(path).map_err(read)?.uid();
     for part in path.ancestors() {
         let link = std::fs::symlink_metadata(part).map_err(read)?;
         if link.is_symlink() && link.uid() != 0 && link.uid() != uid {
             bail!(
-                "{} is a link made by user id {} to data of user id {uid}; refusing to follow it as root",
-                part.display(),
-                link.uid()
+                "{} is a link made by {} to data of {}; refusing to follow it as root",
+                printable_path(part),
+                whose(link.uid()),
+                whose(uid)
             );
         }
     }
     Ok(uid)
+}
+
+/// How to give the data to user `uid`. A command may know only one of the two
+/// places; the other is then the one that the configuration has with it.
+fn advice(mail_root: Option<&Path>, db_path: Option<&Path>, uid: u32) -> String {
+    let set_up = crate::config::StoragePaths::read(&crate::config::default_config_path()).ok();
+    let set_up = set_up.filter(|paths| {
+        mail_root.is_none_or(|it| it == Path::new(&paths.mail_root))
+            && db_path.is_none_or(|it| it == Path::new(&paths.db_path))
+    });
+    let mail_root = mail_root.or(set_up.as_ref().map(|paths| Path::new(&paths.mail_root)));
+    let db_path = db_path.or(set_up.as_ref().map(|paths| Path::new(&paths.db_path)));
+    match (mail_root, db_path) {
+        (Some(mail_root), Some(db_path)) if mail_root.is_dir() && db_path.is_file() => {
+            crate::checkup::advise_owner(mail_root, db_path, uid)
+        }
+        (Some(_), Some(_)) => format!(
+            "Create the mail folder and the database first, as {}.",
+            whose(uid)
+        ),
+        _ => "Look at whose files these are before you change that.".to_string(),
+    }
+}
+
+/// User `uid` as an administrator knows them.
+fn whose(uid: u32) -> String {
+    match user(uid) {
+        _ if uid == 0 => "root".to_string(),
+        Some((name, _)) => format!("the account {} (user id {uid})", printable(&name)),
+        None => format!("user id {uid}"),
+    }
 }
 
 /// The one user id that owns everything in `owned`. `service` is the service
@@ -148,27 +177,29 @@ fn common_owner(
             let mut wrong = owned
                 .iter()
                 .filter(|(_, uid)| *uid != meant)
-                .map(|(path, _)| path.display().to_string())
+                .map(|(path, _)| printable_path(path))
                 .collect::<Vec<_>>();
             wrong.dedup();
             let wrong = wrong.join(" and ");
             let advice = advise(meant);
-            format!("{wrong} should belong to user id {meant}. {advice}")
+            format!("{wrong} should belong to {}. {advice}", whose(meant))
         }
         None => "all of it should belong to the user the services run as".to_string(),
     };
     if let Some((path, other)) = owned.iter().find(|(_, other)| other != uid) {
         bail!(
-            "{} belongs to user id {uid} but {} to user id {other}; {}",
-            first.display(),
-            path.display(),
+            "{} belongs to {} but {} to {}; {}",
+            printable_path(first),
+            whose(*uid),
+            printable_path(path),
+            whose(*other),
             fix()
         );
     }
     if *uid == 0 && service.is_some() {
         bail!(
             "{} belongs to root, so the services could not use what this command writes; {}",
-            first.display(),
+            printable_path(first),
             fix()
         );
     }
@@ -365,10 +396,13 @@ mod tests {
         ]);
         let error = said(&data, Some(990)).unwrap_err();
         for part in [
-            "/opt/rmail/config/rmail.db to user id 0; ",
-            "; /opt/rmail/config/rmail.db should belong to user id 990. Give it to 990.",
+            "/opt/rmail/config/rmail.db to root; ".to_string(),
+            format!(
+                "; /opt/rmail/config/rmail.db should belong to {}. Give it to 990.",
+                whose(990)
+            ),
         ] {
-            assert!(error.contains(part), "{error}");
+            assert!(error.contains(&part), "{error}");
         }
 
         // A new disk on the mail folder, which is named and nothing else,
@@ -376,8 +410,8 @@ mod tests {
         let data = owned(&[("/srv/mail", 0), ("/srv/db", 7), ("/srv/db/rmail.db", 7)]);
         for service in [None, Some(990)] {
             let error = said(&data, service).unwrap_err();
-            let end = "; /srv/mail should belong to user id 7. Give it to 7.";
-            assert!(error.ends_with(end), "{error}");
+            let end = format!("; /srv/mail should belong to {}. Give it to 7.", whose(7));
+            assert!(error.ends_with(&end), "{error}");
         }
 
         // Nobody can say whose it should be.
@@ -396,6 +430,33 @@ mod tests {
         );
         assert_eq!(said(&data, None), Ok(0));
         assert!(said(&[], None).is_err());
+    }
+
+    /// A service can give a folder any name. In root's terminal it must not
+    /// look like something that was said by the tool.
+    #[test]
+    fn a_name_cannot_forge_a_line_of_its_own() {
+        let name = "/srv/a\nsudo chown -R mallory /etc\u{1b}[2J\u{202e}";
+        for data in [
+            owned(&[(name, 990), ("/srv/db", 0)]),
+            owned(&[("/srv/db", 990), (name, 0)]),
+            owned(&[(name, 0)]),
+            owned(&[(name, 7), ("/srv/db", 8)]),
+        ] {
+            let error = said(&data, Some(990)).unwrap_err();
+            assert!(error.contains("mallory"), "{error}");
+            assert_eq!(crate::terminal::printable(&error), error);
+        }
+        let error = existing(Path::new("/dev/null/a\nb")).unwrap_err();
+        let error = format!("{error:#}");
+        assert_eq!(crate::terminal::printable(&error), error);
+    }
+
+    #[test]
+    fn data_that_is_in_order_is_not_looked_through() {
+        let data = owned(&[("/srv/mail", 990), ("/srv/db", 990)]);
+        let uid = common_owner(&data, Some(990), |_| panic!("there is nothing to advise"));
+        assert_eq!(uid.unwrap(), 990);
     }
 
     #[test]

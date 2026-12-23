@@ -17,13 +17,14 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::{CString, OsString};
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use super::local::Fact;
-use super::server::{quoted, restart};
+use super::server::restart;
+use crate::shell;
 
 const READ: u32 = 0o4;
 const WRITE: u32 = 0o2;
@@ -373,6 +374,9 @@ fn has_acl(path: &Path) -> bool {
     length > 0
 }
 
+/// More paths than this in one command are nothing to paste.
+pub(super) const MAX_HANDED_OVER: usize = 100;
+
 /// How a path leads to what it names.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct Way {
@@ -449,20 +453,53 @@ fn follow(path: &Path) -> std::io::Result<Way> {
 pub(super) struct Patience {
     pub(super) entries: usize,
     pub(super) until: Instant,
+    /// Where something is mounted, if that can be found out.
+    mounts: Option<BTreeSet<PathBuf>>,
 }
 
 impl Default for Patience {
     fn default() -> Self {
         Self {
-            entries: 100_000,
+            entries: 250_000,
             until: Instant::now() + Duration::from_secs(2),
+            mounts: std::fs::read("/proc/self/mountinfo")
+                .ok()
+                .map(|text| mounts(&text)),
         }
     }
 }
 
+/// The places in `/proc/self/mountinfo`, where characters that would end the
+/// field are written as three octal digits.
+fn mounts(text: &[u8]) -> BTreeSet<PathBuf> {
+    text.split(|byte| *byte == b'\n')
+        .filter_map(|line| line.split(|byte| *byte == b' ').nth(4))
+        .map(|place| {
+            let mut path = Vec::with_capacity(place.len());
+            let mut left = place;
+            while let Some((first, rest)) = left.split_first() {
+                let digits = rest.get(..3).filter(|_| *first == b'\\');
+                let code = digits
+                    .and_then(|digits| std::str::from_utf8(digits).ok())
+                    .and_then(|digits| u8::from_str_radix(digits, 8).ok());
+                path.push(code.unwrap_or(*first));
+                left = if code.is_some() { &rest[3..] } else { rest };
+            }
+            PathBuf::from(OsString::from_vec(path))
+        })
+        .collect()
+}
+
 /// Whether all of `path` is `owner`'s, and nobody else can change any of it.
-/// `None` when that could not be found out.
+/// `None` when that could not be found out. Another disk in there, or another
+/// folder that is mounted in there, is somebody's own business, and a command
+/// would go into it.
 fn is_all_of(owner: u32, path: &Path, patience: &mut Patience) -> Option<bool> {
+    let inside = |mount: &PathBuf| mount != path && mount.starts_with(path);
+    if patience.mounts.as_ref()?.iter().any(inside) {
+        return Some(false);
+    }
+    let device = std::fs::symlink_metadata(path).ok()?.dev();
     let mut left = vec![path.to_path_buf()];
     while let Some(path) = left.pop() {
         patience.entries = patience.entries.checked_sub(1)?;
@@ -470,7 +507,7 @@ fn is_all_of(owner: u32, path: &Path, patience: &mut Patience) -> Option<bool> {
             return None;
         }
         let meta = std::fs::symlink_metadata(&path).ok()?;
-        if meta.uid() != owner {
+        if meta.uid() != owner || meta.dev() != device {
             return Some(false);
         }
         // The commands do not follow those they come upon.
@@ -541,23 +578,29 @@ impl Found {
     /// Find out whether the folder `path`, taken in before, is root's alone
     /// with all that is in it, as after a copy that did not keep the owners.
     /// Then nobody can have put anything in there for a command to find.
-    pub(super) fn look_through(&mut self, path: &Path, patience: &mut Patience) {
+    pub(super) fn look_through(&mut self, path: &Path, patience: &mut Patience) -> bool {
         let Some(way) = self.ways.get(path) else {
-            return;
+            return false;
         };
         let real = way.real.clone();
         let roots = self
             .entries
             .get(&real)
             .is_some_and(|entry| entry.directory && entry.uid == 0);
-        if !roots || self.is_whole(&real) {
-            return;
+        if !roots {
+            return false;
         }
-        match is_all_of(0, &real, patience) {
-            Some(true) => self.whole.insert(real),
-            Some(false) => false,
-            None => self.unsure.insert(real),
-        };
+        if !self.is_whole(&real) {
+            match is_all_of(0, &real, patience) {
+                Some(true) => self.whole.insert(real),
+                Some(false) => return false,
+                None => {
+                    self.unsure.insert(real);
+                    return false;
+                }
+            };
+        }
+        true
     }
 
     pub(super) fn is_whole(&self, real: &Path) -> bool {
@@ -607,6 +650,12 @@ impl Found {
                 way.real.display()
             ));
         }
+        if shell::path(&way.real).is_none() {
+            return Err(format!(
+                "There is a character in the name of {} that a terminal could take for something else.",
+                path.display()
+            ));
+        }
         if !entries.get(&way.real).ok_or_else(unseen)?.single {
             return Err(format!(
                 "{} is also in another place under another name, or no ordinary file.",
@@ -621,6 +670,11 @@ impl Found {
     /// comes before it, as whoever has the folder can put something else there.
     pub(super) fn giving<'a>(&self, paths: &BTreeSet<&'a Path>) -> Vec<Step<'a>> {
         let real = |path: &Path| self.ways.get(path).map(|way| way.real.as_path());
+        let whole = paths
+            .iter()
+            .filter_map(|path| real(path))
+            .filter(|place| self.whole.contains(*place))
+            .collect::<BTreeSet<_>>();
         let mut sorted = BTreeMap::<_, Vec<_>>::new();
         for path in paths {
             let Some(place) = real(path) else {
@@ -628,12 +682,7 @@ impl Found {
                 sorted.entry((usize::MAX, false)).or_default().push(*path);
                 continue;
             };
-            let within = |other: &&Path| {
-                other != path
-                    && real(other)
-                        .is_some_and(|it| self.whole.contains(it) && place.starts_with(it))
-            };
-            if !paths.iter().any(within) {
+            if !place.ancestors().skip(1).any(|above| whole.contains(above)) {
                 let key = (place.components().count(), self.whole.contains(place));
                 sorted.entry(key).or_default().push(*path);
             }
@@ -678,6 +727,10 @@ pub(super) enum Reach {
 #[derive(Debug, Clone)]
 pub(super) enum Step<'a> {
     Mode(&'static str, Reach, Vec<&'a Path>),
+    /// The same for one path, done by the user of the services, to whom it
+    /// belongs. As that account can change only what is its own, it does not
+    /// matter who controls the way.
+    Own(&'static str, &'a Path),
     /// Give them to the user of the services.
     Owner(Reach, Vec<&'a Path>),
     /// Give it to the own group of that user.
@@ -885,18 +938,20 @@ pub(super) fn command(
         paths
             .iter()
             .map(|path| {
-                let text = path
-                    .to_str()
-                    .ok_or_else(|| format!("{} is no text.", path.display()))?;
-                Ok(format!(" {}", quoted(text)))
+                let word = shell::path(path).ok_or_else(|| {
+                    format!(
+                        "There is a character in the name of {} that a terminal could take for something else.",
+                        path.display()
+                    )
+                })?;
+                Ok(format!(" {word}"))
             })
             .collect()
     };
     let named = |name: &str| {
-        if name.is_empty() || name.starts_with('-') {
-            return Err("A user or group has a name that no command takes.".to_string());
-        }
-        Ok(quoted(name))
+        shell::word(name)
+            .filter(|_| !name.is_empty())
+            .ok_or("A user or group has a name that no command takes.".to_string())
     };
     let recursive = |reach: Reach| match reach {
         Reach::Itself => "",
@@ -934,6 +989,21 @@ pub(super) fn command(
                 })?;
                 let paths = arguments(&paths)?;
                 format!("sudo chmod{} {change}{paths}", recursive(*reach))
+            }
+            Step::Own(change, path) => {
+                let unseen = || format!("{} could not be looked at.", path.display());
+                let real = &found.ways.get(*path).ok_or_else(unseen)?.real;
+                let entry = trial.entries.get_mut(real).ok_or_else(unseen)?;
+                // Without an account, the name is the number.
+                if entry.uid != user.uid || user.uid == 0 || user.name.parse::<u32>().is_ok() {
+                    return Err(format!(
+                        "{} is not an account's that could do it.",
+                        path.display()
+                    ));
+                }
+                entry.mode = changed(entry.mode, entry.directory, change);
+                let paths = arguments(std::slice::from_ref(real))?;
+                format!("sudo -u {} chmod {change}{paths}", named(&user.name)?)
             }
             Step::Owner(reach, paths) => {
                 let paths = trial.change(found, *reach, paths, |entry| entry.uid = user.uid)?;
@@ -1291,6 +1361,13 @@ mod tests {
                 .split(' ')
                 .map(|word| word.trim_matches('\''))
                 .collect::<Vec<_>>();
+            let as_user = words[0] == "-u";
+            if as_user {
+                assert_eq!(words[1], self.user.name);
+                assert_ne!(self.user.uid, 0);
+                words.drain(..2);
+                assert_eq!(words[0], "chmod");
+            }
             if words.starts_with(&["rmail_ctl", "service", "restart"]) {
                 self.running = self.user.groups.clone();
                 return true;
@@ -1312,7 +1389,10 @@ mod tests {
                     continue;
                 }
                 let real = self.lead(path).real;
-                if !self.files.contains_key(&real) {
+                let Some(entry) = self.files.get(&real) else {
+                    return false;
+                };
+                if as_user && entry.uid != self.user.uid {
                     return false;
                 }
                 given.push(real);
@@ -1480,7 +1560,9 @@ mod tests {
                                 let check = key_check(&world, Ok(user.clone()));
                                 if world.follow(&check, &[(Path::new(KEY), "r")]) {
                                     given += 1;
-                                    assert_eq!((folder_owner, folder_mode & 0o022), (0, 0));
+                                    let root = command_of(&check).starts_with("sudo chmod");
+                                    let only_roots = (folder_owner, folder_mode & 0o022) == (0, 0);
+                                    assert!(only_roots || (!root && owner == user.uid));
                                     let left = world.files[Path::new(KEY)].mode;
                                     assert_eq!(left & 0o007, 0);
                                 } else {
@@ -1781,6 +1863,131 @@ mod tests {
         }
     }
 
+    /// As the package has it: everything is in a folder of the services.
+    #[test]
+    fn in_a_folder_of_the_services_they_close_it_themselves() {
+        let user = users()[0].clone();
+        let mut world = mail(&user, (RMAIL, RMAIL, 0o755), (RMAIL, RMAIL, 0o755));
+        world.put("/srv", RMAIL, RMAIL, 0o755, true);
+        world.put(ALICE, RMAIL, RMAIL, 0o755, true);
+        let check = data_check(&world, Ok(user.clone())).unwrap();
+        assert_eq!(command_of(&check), "sudo -u rmail chmod o-rwx /srv/mail");
+        let text = &check.fix.as_ref().unwrap().text;
+        assert!(
+            text.contains("run as the account rmail, which can"),
+            "{text}"
+        );
+        assert!(world.follow(&check, &[(Path::new(ALICE), "rwx")]));
+        assert!(data_check(&world, Ok(user.clone())).is_none());
+
+        // A name that is no word, and a folder that somebody else has.
+        let found = world.found(&[Path::new(MAIL)]);
+        let own = [Step::Own("o-rwx", Path::new(MAIL))];
+        let user_named = |uid, name: &str| Ok(ServiceUser::made(uid, name, &[]));
+        assert!(command(&found, &user_named(RMAIL, "rmail"), &[], &own).is_ok());
+        for (uid, name) in [(RMAIL, "a\\"), (RMAIL, "990"), (OTHER, "x"), (0, "root")] {
+            assert!(
+                command(&found, &user_named(uid, name), &[], &own).is_err(),
+                "{name}"
+            );
+        }
+
+        // A new disk there is root's, and cannot be given by a command.
+        world.put(MAIL, 0, 0, 0o700, true);
+        let check = data_check(&world, Ok(user.clone())).unwrap();
+        assert_eq!(command_of(&check), "");
+        let text = check.fix.unwrap().text;
+        for part in [
+            "For /srv/mail no command is given. Others than root can change what is in /srv,",
+            "Do it by hand, in this order: stop the services; look there for links",
+            "give /srv/mail to the account rmail (user id 990)",
+            "; start the services again.",
+        ] {
+            assert!(text.contains(part), "{text}");
+        }
+    }
+
+    /// The shell of whoever copies the command must not read it in another way.
+    #[test]
+    fn a_name_that_a_shell_may_misread_gets_no_command() {
+        let user = users()[0].clone();
+        for name in ["a\\'; touch pwned; echo #", "a\nb", "a\u{1b}b", "a\\\\"] {
+            let domain = PathBuf::from(MAIL).join(name);
+            let mut world = mail(&user, (0, 0, 0o755), (RMAIL, RMAIL, 0o700));
+            world.put(domain.to_str().unwrap(), 0, 0, 0o755, true);
+            let mut local = healthy();
+            local.user = Ok(user.clone());
+            local.config.global.mail_root = MAIL.into();
+            local.config.global.db_path = DB.into();
+            local.files = Ok(Files {
+                closed: vec![MAIL.into()],
+                foreign: vec![domain.clone()],
+                found: world.found(&[Path::new(MAIL), &domain]),
+                ..Files::default()
+            });
+            let check = server::files(&local);
+            assert!(!command_of(&check).contains("/srv/mail/"), "{check:?}");
+            let text = &check.fix.as_ref().unwrap().text;
+            assert!(text.contains("take for something else"), "{text}");
+            assert!(world.follow(&check, &[(Path::new(MAIL), "rwx")]));
+
+            // The mail folder itself.
+            local.config.global.mail_root = domain.display().to_string();
+            local.files = Ok(Files {
+                closed: vec![domain.clone()],
+                found: world.found(&[&domain, Path::new(MAIL)]),
+                ..Files::default()
+            });
+            assert_eq!(command_of(&server::files(&local)), "");
+        }
+    }
+
+    #[test]
+    fn thousands_of_paths_get_no_command_and_take_no_time() {
+        let user = users()[0].clone();
+        let mut world = mail(&user, (0, 0, 0o755), (0, 0, 0o755));
+        world.files.get_mut(Path::new(DOMAIN)).unwrap().uid = OTHER;
+        let mut foreign = Vec::new();
+        for number in 0..20_000 {
+            foreign.push(PathBuf::from(format!("/srv/mail/{number}.example.com")));
+        }
+        foreign.sort();
+        for path in &foreign[..=MAX_HANDED_OVER] {
+            world.put(path.to_str().unwrap(), 0, 0, 0o755, true);
+        }
+        let mut looked_at = vec![Path::new(MAIL)];
+        looked_at.extend(foreign[..=MAX_HANDED_OVER].iter().map(PathBuf::as_path));
+        looked_at.sort();
+        let check = |many: usize| {
+            let mut local = healthy();
+            local.user = Ok(user.clone());
+            local.config.global.mail_root = MAIL.into();
+            local.config.global.db_path = DB.into();
+            local.files = Ok(Files {
+                closed: vec![MAIL.into()],
+                foreign: foreign[..many].to_vec(),
+                found: world.found(&looked_at),
+                ..Files::default()
+            });
+            server::files(&local)
+        };
+        let some = check(MAX_HANDED_OVER - 1);
+        assert_eq!(
+            command_of(&some).matches("example.com").count(),
+            2 * (MAX_HANDED_OVER - 1)
+        );
+        let start = Instant::now();
+        let many = check(foreign.len());
+        assert_eq!(command_of(&many), "");
+        let text = many.fix.unwrap().text;
+        assert!(
+            text.contains("19996 more no command is given. These are too many"),
+            "{text}"
+        );
+        // It took a minute for a quarter of them.
+        assert!(start.elapsed() < Duration::from_secs(20));
+    }
+
     /// Those that run go on without it for a while, but once the last has gone
     /// and SQLite's files with it, none starts.
     #[test]
@@ -1942,6 +2149,19 @@ mod tests {
         assert_eq!(all(me), Some(false));
         std::fs::remove_file(&second).unwrap();
         assert_eq!(all(me), Some(true));
+        // Something is mounted in there, or on the folder itself.
+        for (mount, whole) in [(&inside, false), (&root, true)] {
+            let mut patience = Patience {
+                mounts: Some([PathBuf::from("/"), mount.clone()].into()),
+                ..Patience::default()
+            };
+            assert_eq!(is_all_of(me, &root, &mut patience), Some(whole));
+        }
+        let mut patience = Patience {
+            mounts: None,
+            ..Patience::default()
+        };
+        assert_eq!(is_all_of(me, &root, &mut patience), None);
         // Giving up is not the same as finding nothing.
         for entries in [0, 1, 3] {
             let mut patience = Patience {
@@ -1966,6 +2186,17 @@ mod tests {
         // SAFETY: the path ends in NUL.
         assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
         assert_eq!(all(me), Some(false));
+    }
+
+    #[test]
+    fn mounts_are_read_with_any_name() {
+        let text = b"22 1 0:21 / / rw - ext4 /dev/a rw\n\
+            30 22 0:22 / /srv/big\\040disk\\134\\012x rw,nosuid shared:1 - ext4 /dev/b rw\n\
+            31 22 0:23 / /srv/\xff\\9 rw - tmpfs t rw\nshort\n";
+        let expected = [&b"/"[..], b"/srv/big disk\\\nx", b"/srv/\xff\\9"];
+        let expected = expected.map(|path| PathBuf::from(OsString::from_vec(path.to_vec())));
+        assert_eq!(mounts(text), expected.into());
+        assert!(Patience::default().mounts.unwrap().contains(Path::new("/")));
     }
 
     #[test]
