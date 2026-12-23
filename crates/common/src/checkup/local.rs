@@ -807,7 +807,7 @@ fn certificate(config: &Config, now: i64) -> Certificate {
         chain,
         key_defect: crate::tls::key_defect(&path, &key_path),
         key_files: {
-            let mut found = Found::default();
+            let mut found = Found::among(&[]);
             found.add(&key_path);
             // One file may be both.
             found.add(&path);
@@ -1188,7 +1188,12 @@ pub(super) fn files(mail_root: &Path, db: &Path, user: Option<&ServiceUser>) -> 
         Some(user) => Some(user.uid).filter(|uid| *uid != 0),
         None => std::fs::metadata(db).ok().map(|meta| meta.uid()),
     };
-    let mut found = Files::default();
+    let folders = [Some(mail_root), db.parent()];
+    let folders = folders.into_iter().flatten().collect::<Vec<_>>();
+    let mut found = Files {
+        found: Found::among(&folders),
+        ..Files::default()
+    };
     // Whether it can be gone into: what is behind a link to something that is
     // not the services' is not rMail's.
     let mut look = |path: &Path, private: bool, link: Option<&(PathBuf, PathBuf)>| {
@@ -1252,7 +1257,7 @@ pub(super) fn files(mail_root: &Path, db: &Path, user: Option<&ServiceUser>) -> 
     }
     // New domains are made in the one, and SQLite makes files beside the
     // database. The folders may be root's and open to a group.
-    for folder in [Some(mail_root), db.parent()].into_iter().flatten() {
+    for folder in folders {
         let Ok(meta) = std::fs::metadata(folder) else {
             continue;
         };
@@ -1292,6 +1297,7 @@ pub(super) fn files(mail_root: &Path, db: &Path, user: Option<&ServiceUser>) -> 
     for path in &found.foreign {
         if found.links.contains_key(path)
             || path.ancestors().skip(1).any(|above| whole.contains(above))
+            || matches!(found.found.mounted(path), Ok(Some(_)))
         {
             continue;
         }

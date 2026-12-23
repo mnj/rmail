@@ -310,11 +310,20 @@ changes by others. It goes into a folder (`-R`) only when all that is in it was 
 after a copy that did not keep the owners. For everything else, the check names the path, and for a link
 in the mail folder also where it leads. Find out who made it before you change anything there.
 
+The mail folder and the folder of the database can each be on a disk of their own. Anything else that is
+mounted in there, such as another disk or a folder or file bound to that place with `mount --bind`, is
+only named: it is also in another place, and may not be rMail's. Neither it nor anything in it gets a
+command, and no `-R` goes into a folder that has one. The same goes for a certificate key that is itself
+mounted as a file.
+
 The package keeps the data in `/opt/rmail`, which belongs to `rmail`. So when a new disk on
-`/opt/rmail/mail` belongs to root, there is no command: stop the services, look on the disk for links and
-for files that do not belong there, give it to the account `rmail`, and start the services again. When
-others can read the mail, `rmail` itself can close the folder: the command is then run as that account
-(`sudo -u rmail`), which can change nothing but its own files.
+`/opt/rmail/mail` belongs to root, there is no command. Stop the services with
+`sudo rmail_ctl service stop`, look on the disk for links and for files that do not belong there, give it
+to the account `rmail` (but nothing that is mounted in there), and start the services again with
+`sudo rmail_ctl service start`. This does not stop the timer of the nightly backup
+(`rmail_backup.timer`): a backup that runs in the meantime may fail, and can be made again afterwards.
+When others can read the mail, `rmail` itself can close the folder: the command is then run as that
+account (`sudo -u rmail`), which can change nothing but its own files.
 
 A name with a backslash, a control character or a dash at its start never gets into a command, as shells
 read those in different ways. The commands mean the same in `sh`, `bash`, `zsh` and `fish`.

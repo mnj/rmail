@@ -13,7 +13,9 @@
 //! something of the system's, or become one in the meantime. So a command only
 //! names what nobody but root can put something else in the place of
 //! ([`Found::settled`]), and only goes into folders that were found to be
-//! root's with all that is in them ([`Found::look_through`]).
+//! root's with all that is in them ([`Found::look_through`]). What is mounted
+//! in the mail folder is really in another place, which may be the system's,
+//! so nothing there is named either ([`Found::mounted`]).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::{CString, OsString};
@@ -398,6 +400,11 @@ pub struct Found {
     pub(super) whole: BTreeSet<PathBuf>,
     /// Directories of root's too large or too closed to look through.
     pub(super) unsure: BTreeSet<PathBuf>,
+    /// Where something is mounted, if that was found out.
+    pub(super) mounts: Option<BTreeSet<PathBuf>>,
+    /// The mail folder and that of the database, without links. They are
+    /// rMail's on a disk of their own as well.
+    pub(super) folders: BTreeSet<PathBuf>,
 }
 
 /// Links in a row that the kernel follows.
@@ -453,8 +460,6 @@ fn follow(path: &Path) -> std::io::Result<Way> {
 pub(super) struct Patience {
     pub(super) entries: usize,
     pub(super) until: Instant,
-    /// Where something is mounted, if that can be found out.
-    mounts: Option<BTreeSet<PathBuf>>,
 }
 
 impl Default for Patience {
@@ -462,9 +467,6 @@ impl Default for Patience {
         Self {
             entries: 250_000,
             until: Instant::now() + Duration::from_secs(2),
-            mounts: std::fs::read("/proc/self/mountinfo")
-                .ok()
-                .map(|text| mounts(&text)),
         }
     }
 }
@@ -494,9 +496,16 @@ fn mounts(text: &[u8]) -> BTreeSet<PathBuf> {
 /// `None` when that could not be found out. Another disk in there, or another
 /// folder that is mounted in there, is somebody's own business, and a command
 /// would go into it.
-fn is_all_of(owner: u32, path: &Path, patience: &mut Patience) -> Option<bool> {
+fn is_all_of(
+    owner: u32,
+    path: &Path,
+    mounts: Option<&BTreeSet<PathBuf>>,
+    patience: &mut Patience,
+) -> Option<bool> {
+    // Whether something may be mounted on `path` itself is not asked here, as
+    // it may on some: see `Found::mounted`.
     let inside = |mount: &PathBuf| mount != path && mount.starts_with(path);
-    if patience.mounts.as_ref()?.iter().any(inside) {
+    if mounts?.iter().any(inside) {
         return Some(false);
     }
     let device = std::fs::symlink_metadata(path).ok()?.dev();
@@ -530,6 +539,65 @@ fn is_all_of(owner: u32, path: &Path, patience: &mut Patience) -> Option<bool> {
 }
 
 impl Found {
+    /// Nothing yet but where something is mounted now, for files that are in
+    /// `folders` of rMail's or elsewhere.
+    pub(super) fn among(folders: &[&Path]) -> Self {
+        Self {
+            mounts: std::fs::read("/proc/self/mountinfo")
+                .ok()
+                .map(|text| mounts(&text)),
+            folders: folders
+                .iter()
+                .filter_map(|folder| Some(follow(folder).ok()?.real))
+                .collect(),
+            ..Self::default()
+        }
+    }
+
+    /// Where something is mounted that `path` is, or is in, other than one of
+    /// `folders` or what these are in. That may be another disk, or a folder or
+    /// file that also has its place elsewhere, so whoever changes it here may
+    /// be changing what is not rMail's.
+    pub(super) fn mounted(&self, path: &Path) -> Fact<Option<&Path>> {
+        // Of thousands not every one was taken in, but the folder was.
+        let real = path.ancestors().find_map(|above| {
+            let real = &self.ways.get(above)?.real;
+            // Joining nothing would add a slash.
+            Some(match path.strip_prefix(above) {
+                Ok(rest) if rest != Path::new("") => real.join(rest),
+                _ => real.clone(),
+            })
+        });
+        let real = real.unwrap_or_else(|| path.to_path_buf());
+        let folder = real
+            .ancestors()
+            .position(|above| self.folders.contains(above));
+        if folder == Some(0) {
+            return Ok(None);
+        }
+        let mounts = self.mounts.as_ref().ok_or_else(|| {
+            format!(
+                "It could not be found out whether something else is mounted at {}.",
+                path.display()
+            )
+        })?;
+        Ok(real
+            .ancestors()
+            .take(folder.unwrap_or(1))
+            .filter_map(|above| mounts.get(above))
+            .last()
+            .map(PathBuf::as_path))
+    }
+
+    /// Everywhere in `folders` that something else is mounted.
+    pub(super) fn mounts_inside(&self) -> impl Iterator<Item = &Path> {
+        let mounts = self.mounts.iter().flatten().map(PathBuf::as_path);
+        mounts.filter(|mount| {
+            !self.folders.contains(*mount)
+                && mount.ancestors().any(|above| self.folders.contains(above))
+        })
+    }
+
     /// Take in `path` and all on the way to it. What cannot be looked at is
     /// left out, and there is no command about it then.
     pub(super) fn add(&mut self, path: &Path) {
@@ -591,7 +659,12 @@ impl Found {
             return false;
         }
         if !self.is_whole(&real) {
-            match is_all_of(0, &real, patience) {
+            // A volume of its own need not be mounted to be one.
+            let device = |path: &Path| std::fs::symlink_metadata(path).ok().map(|it| it.dev());
+            if !self.folders.contains(&real) && real.parent().and_then(device) != device(&real) {
+                return false;
+            }
+            match is_all_of(0, &real, self.mounts.as_ref(), patience) {
                 Some(true) => self.whole.insert(real),
                 Some(false) => return false,
                 None => {
@@ -619,6 +692,18 @@ impl Found {
     /// the time a command is run, or why a command must not name it.
     pub(super) fn settled(&self, path: &Path) -> Fact<&Path> {
         self.settled_among(path, &self.entries)
+    }
+
+    /// An error if `path` is where something else is mounted, or in there.
+    /// Every step that names a path asks this.
+    fn unmounted(&self, path: &Path) -> Fact<()> {
+        match self.mounted(path)? {
+            None => Ok(()),
+            Some(mount) => Err(format!(
+                "Something else is mounted at {}, which may not be rMail's.",
+                mount.display()
+            )),
+        }
     }
 
     fn settled_among(&self, path: &Path, entries: &BTreeMap<PathBuf, Entry>) -> Fact<&Path> {
@@ -656,6 +741,7 @@ impl Found {
                 path.display()
             ));
         }
+        self.unmounted(path)?;
         if !entries.get(&way.real).ok_or_else(unseen)?.single {
             return Err(format!(
                 "{} is also in another place under another name, or no ordinary file.",
@@ -994,6 +1080,7 @@ pub(super) fn command(
                 let unseen = || format!("{} could not be looked at.", path.display());
                 let real = &found.ways.get(*path).ok_or_else(unseen)?.real;
                 let entry = trial.entries.get_mut(real).ok_or_else(unseen)?;
+                found.unmounted(path)?;
                 // Without an account, the name is the number.
                 if entry.uid != user.uid || user.uid == 0 || user.name.parse::<u32>().is_ok() {
                     return Err(format!(
@@ -1076,7 +1163,10 @@ impl Found {
     /// `files` with owner, group and permissions, in directories of root's
     /// that everybody can pass.
     pub(super) fn made(files: &[(&str, u32, u32, u32, bool)]) -> Self {
-        let mut found = Self::default();
+        let mut found = Self {
+            mounts: Some(BTreeSet::new()),
+            ..Self::default()
+        };
         let folder = Entry {
             uid: 0,
             gid: 0,
@@ -1177,6 +1267,8 @@ mod tests {
         links: BTreeMap<PathBuf, (PathBuf, u32)>,
         /// Files that are another one under a second name.
         twins: BTreeMap<PathBuf, PathBuf>,
+        /// Where something else is mounted.
+        mounts: BTreeSet<PathBuf>,
         user: ServiceUser,
         /// The groups of the services that run.
         running: Vec<u32>,
@@ -1188,6 +1280,7 @@ mod tests {
                 files: BTreeMap::new(),
                 links: BTreeMap::new(),
                 twins: BTreeMap::new(),
+                mounts: BTreeSet::new(),
                 user: user.clone(),
                 running: user.groups.clone(),
             };
@@ -1243,9 +1336,22 @@ mod tests {
                     .iter()
                     .map(|(gid, name)| (*gid, name.to_string()))
                     .collect(),
+                mounts: Some(self.mounts.clone()),
+                folders: self
+                    .files
+                    .keys()
+                    .filter(|path| path.ends_with("rmail.db"))
+                    .filter_map(|db| db.parent())
+                    .chain([Path::new(MAIL)])
+                    .map(Path::to_path_buf)
+                    .collect(),
                 ..Found::default()
             };
             for way in found.ways.values() {
+                let inside = |it: &PathBuf| *it != way.real && it.starts_with(&way.real);
+                if self.mounts.iter().any(inside) {
+                    continue;
+                }
                 let roots = |(path, entry): (&PathBuf, &Entry)| {
                     !path.starts_with(&way.real)
                         || (entry.uid == 0 && entry.mode & 0o022 == 0 && entry.single)
@@ -1899,11 +2005,143 @@ mod tests {
         let text = check.fix.unwrap().text;
         for part in [
             "For /srv/mail no command is given. Others than root can change what is in /srv,",
-            "Do it by hand, in this order: stop the services; look there for links",
-            "give /srv/mail to the account rmail (user id 990)",
-            "; start the services again.",
+            "in this order: stop the services (sudo rmail_ctl service stop); look there for links",
+            "give /srv/mail to the account rmail (user id 990), with what is in there and belongs to somebody else;",
+            "; start the services again (sudo rmail_ctl service start).",
+            "rmail_backup.timer",
         ] {
             assert!(text.contains(part), "{text}");
+        }
+
+        // Of all that is on it, the outermost says enough.
+        for path in ["/srv/mail/outbound", DOMAIN, ALICE, DB] {
+            world.files.get_mut(Path::new(path)).unwrap().uid = 0;
+        }
+        let check = data_check(&world, Ok(user.clone())).unwrap();
+        let text = check.fix.unwrap().text;
+        assert!(
+            text.contains("For /srv/mail no command is given."),
+            "{text}"
+        );
+        assert!(text.contains("give /srv/mail to the account"), "{text}");
+        assert!(!text.contains("/srv/mail/"), "{text}");
+
+        // Whoever does it by hand must not go into what is not rMail's.
+        world.mounts = [MAIL, DOMAIN, ALICE].map(PathBuf::from).into();
+        let check = data_check(&world, Ok(user)).unwrap();
+        assert!(!world.follow(&check, &[]));
+        let text = check.fix.unwrap().text;
+        for part in [
+            "Something else is mounted at /srv/mail/example.com: another disk",
+            "belongs to somebody else, but nothing that is mounted in there (/srv/mail/example.com);",
+        ] {
+            assert!(text.contains(part), "{text}");
+        }
+    }
+
+    /// It is another disk, or in another place as well, as after
+    /// `mount --bind` of a folder of the system.
+    #[test]
+    fn what_is_mounted_in_the_mail_folder_is_only_spoken_of() {
+        let user = users()[0].clone();
+        for (mount, uid) in [(DOMAIN, 0), (DOMAIN, OTHER), (ALICE, 0), (ALICE, RMAIL)] {
+            for (root, directory) in [(0, true), (0, false), (RMAIL, true)] {
+                let mut world = mail(&user, (root, root, 0o755), (0, 0, 0o755));
+                world.put(ALICE, 0, 0, 0o755, true);
+                world.files.retain(|path, _| !path.starts_with(mount));
+                world.put(mount, uid, uid, 0o755, directory);
+                world.mounts = ["/", MAIL, mount].map(PathBuf::from).into();
+                let check = data_check(&world, Ok(user.clone())).unwrap();
+                let command = command_of(&check);
+                assert!(!command.contains(mount), "{command}");
+                assert!(!command.contains("-R -h rmail /srv/mail "), "{command}");
+                let text = &check.fix.as_ref().unwrap().text;
+                let told = format!("Something else is mounted at {mount}: another disk");
+                assert_eq!(text.contains(&told), uid != RMAIL, "{text}");
+                world.follow(&check, &[]);
+            }
+        }
+    }
+
+    #[test]
+    fn no_step_names_a_mount_or_what_is_in_it() {
+        let user = users()[0].clone();
+        let mut world = mail(&user, (0, 0, 0o755), (0, 0, 0o755));
+        let (spaced, file) = ("/srv/mail/a b", "/srv/mail/example.com/file");
+        let within = "/srv/mail/a b/c";
+        for path in [spaced, within] {
+            world.put(path, 0, 0, 0o755, true);
+        }
+        world.put(file, 0, 0, 0o644, false);
+        let known = [MAIL, DOMAIN, spaced, within, file, DB].map(Path::new);
+        // For each step, whether there is no command because of a mount.
+        let refused = |world: &World, path: &str, uid: u32| {
+            let path = Path::new(path);
+            let mut found = world.found(&known);
+            found.entries.get_mut(path).unwrap().uid = uid;
+            let user = Ok(user.clone());
+            let steps = [
+                Step::Mode("u+rwX", Reach::Itself, vec![path]),
+                Step::Mode("u+rwX", Reach::Below, vec![path]),
+                Step::Owner(Reach::Itself, vec![path]),
+                Step::Owner(Reach::Below, vec![path]),
+                Step::Group(path),
+                Step::Own("o-rwx", path),
+            ];
+            steps.map(|step| match command(&found, &user, &[], &[step]) {
+                Ok(_) => false,
+                Err(why) => why.contains("is mounted at"),
+            })
+        };
+        for path in [spaced, within, file] {
+            assert_eq!(refused(&world, path, 0), [false; 6], "{path}");
+        }
+        // Where the mail folder is, and that itself.
+        world.mounts = ["/", "/srv", MAIL].map(PathBuf::from).into();
+        for path in [MAIL, DOMAIN, spaced, within, file, DB] {
+            assert_eq!(refused(&world, path, 0), [false; 6], "{path}");
+            assert_eq!(refused(&world, path, RMAIL), [false; 6], "{path}");
+        }
+        world.mounts.extend([spaced, file].map(PathBuf::from));
+        for path in [spaced, within, file] {
+            assert_eq!(refused(&world, path, 0), [true; 6], "{path}");
+            assert_eq!(refused(&world, path, RMAIL), [true; 6], "{path}");
+        }
+        assert_eq!(refused(&world, DB, 0), [false; 6]);
+
+        // The folder of the database may be such a place, and one further in.
+        world.put("/srv/mail/a b/c/rmail.db", 0, 0, 0o600, false);
+        world.mounts.insert(within.into());
+        let found = world.found(&known);
+        assert_eq!(found.mounted(Path::new(within)), Ok(None));
+        let mounted = |path: &str| found.mounted(Path::new(path)).unwrap().map(Path::to_owned);
+        assert_eq!(mounted("/srv/mail/a b/c/x"), None);
+        assert_eq!(mounted("/srv/mail/a b/d/x"), Some(spaced.into()));
+        assert_eq!(mounted("/srv/mail/a bc"), None);
+
+        // Not to know is no reason to think there is none.
+        let mut found = world.found(&known);
+        found.mounts = None;
+        assert!(found.settled(Path::new(MAIL)).is_ok());
+        let why = found.settled(Path::new(DOMAIN)).unwrap_err();
+        assert!(why.contains("could not be found out"), "{why}");
+    }
+
+    /// As containers are given one.
+    #[test]
+    fn a_key_that_is_mounted_gets_no_command() {
+        for owner in [0, RMAIL] {
+            for (mount, given) in [("/etc", true), ("/etc/keys", true), (KEY, false)] {
+                let mut world = World::new(&users()[0]);
+                world.put("/etc", 0, 0, 0o755, true);
+                world.put("/etc/keys", 0, 0, 0o755, true);
+                world.put(KEY, owner, owner, 0o644, false);
+                world.mounts = ["/", mount].map(PathBuf::from).into();
+                let check = key_check(&world, Ok(world.user.clone()));
+                assert_eq!(world.follow(&check, &[]), given, "{mount}");
+                let text = check.fix.unwrap().text;
+                assert_eq!(text.contains("is mounted at"), !given, "{text}");
+            }
         }
     }
 
@@ -1981,7 +2219,7 @@ mod tests {
         assert_eq!(command_of(&many), "");
         let text = many.fix.unwrap().text;
         assert!(
-            text.contains("19996 more no command is given. These are too many"),
+            text.contains("For /srv/mail no command is given. These are too many"),
             "{text}"
         );
         // It took a minute for a quarter of them.
@@ -2130,7 +2368,8 @@ mod tests {
             mode(path, wanted);
         }
         let me = std::fs::metadata(&root).unwrap().uid();
-        let all = |owner| is_all_of(owner, &root, &mut Patience::default());
+        let none = BTreeSet::new();
+        let all = |owner| is_all_of(owner, &root, Some(&none), &mut Patience::default());
         // Links are not followed, so it does not matter where they lead.
         symlink("/", inside.join("link")).unwrap();
         assert_eq!(all(me), Some(true));
@@ -2149,34 +2388,29 @@ mod tests {
         assert_eq!(all(me), Some(false));
         std::fs::remove_file(&second).unwrap();
         assert_eq!(all(me), Some(true));
-        // Something is mounted in there, or on the folder itself.
+        // Something is mounted in there, or on the folder itself, which only
+        // the mail folder is asked for with.
         for (mount, whole) in [(&inside, false), (&root, true)] {
-            let mut patience = Patience {
-                mounts: Some([PathBuf::from("/"), mount.clone()].into()),
-                ..Patience::default()
-            };
-            assert_eq!(is_all_of(me, &root, &mut patience), Some(whole));
+            let mounts = [PathBuf::from("/"), mount.clone()].into();
+            let all = is_all_of(me, &root, Some(&mounts), &mut Patience::default());
+            assert_eq!(all, Some(whole));
         }
-        let mut patience = Patience {
-            mounts: None,
-            ..Patience::default()
-        };
-        assert_eq!(is_all_of(me, &root, &mut patience), None);
+        assert_eq!(is_all_of(me, &root, None, &mut Patience::default()), None);
         // Giving up is not the same as finding nothing.
         for entries in [0, 1, 3] {
             let mut patience = Patience {
                 entries,
                 ..Patience::default()
             };
-            assert_eq!(is_all_of(me, &root, &mut patience), None);
+            assert_eq!(is_all_of(me, &root, Some(&none), &mut patience), None);
         }
         let mut late = Patience {
             until: Instant::now(),
             ..Patience::default()
         };
-        assert_eq!(is_all_of(me, &root, &mut late), None);
+        assert_eq!(is_all_of(me, &root, Some(&none), &mut late), None);
         assert_eq!(
-            is_all_of(me, &root.join("no"), &mut Patience::default()),
+            is_all_of(me, &root.join("no"), Some(&none), &mut Patience::default()),
             None
         );
         std::os::unix::net::UnixListener::bind(inside.join("s")).unwrap();
@@ -2196,7 +2430,7 @@ mod tests {
         let expected = [&b"/"[..], b"/srv/big disk\\\nx", b"/srv/\xff\\9"];
         let expected = expected.map(|path| PathBuf::from(OsString::from_vec(path.to_vec())));
         assert_eq!(mounts(text), expected.into());
-        assert!(Patience::default().mounts.unwrap().contains(Path::new("/")));
+        assert!(Found::among(&[]).mounts.unwrap().contains(Path::new("/")));
     }
 
     #[test]
@@ -2332,7 +2566,7 @@ mod tests {
         assert!(passed.contains(&PathBuf::from("/")));
         symlink("circle", root.join("circle")).unwrap();
         assert!(follow(&root.join("circle")).is_err());
-        let mut found = Found::default();
+        let mut found = Found::among(&[]);
         found.add(&root.join("nothing"));
         assert!(found.entry(&root.join("nothing")).is_none());
         found.add(&root.join("live/key"));
@@ -2347,7 +2581,7 @@ mod tests {
         let names = ["key.pem", "cert.pem", "other.pem"].map(|name| root.join(name));
         std::fs::write(&names[0], "both").unwrap();
         let settled = || {
-            let mut found = Found::default();
+            let mut found = Found::among(&[]);
             for name in &names[..2] {
                 found.add(name);
             }
