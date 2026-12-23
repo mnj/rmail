@@ -1,6 +1,9 @@
 use std::path::Path;
+use std::sync::LazyLock;
+use std::time::Duration;
 
 use anyhow::Result;
+use rmail_common::turns::Turns;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 const APPEND_STREAM_CHUNK_BYTES: usize = 64 * 1024;
@@ -370,16 +373,7 @@ pub(crate) async fn handle(
         .map(|item| item.path.clone())
         .collect::<Vec<_>>();
     let target = destination.target;
-    let append = tokio::task::spawn_blocking(move || {
-        rmail_common::imap_state::publish_staged_appends(
-            Path::new(&root),
-            &target.domain,
-            &target.local,
-            &target.mailbox,
-            permitted_flags(staged, target.rights),
-        )
-    })
-    .await?;
+    let append = publish(root, target, staged).await?;
     for path in cleanup_paths {
         let _ = tokio::fs::remove_file(path).await;
     }
@@ -417,6 +411,39 @@ pub(crate) async fn handle(
             Ok(failure())
         }
     }
+}
+
+/// Messages added to one account's mailboxes at once. They exclude each other
+/// anyway; more would take the account's few database connections from its
+/// other sessions, and fail when none is free for some seconds.
+static ACCOUNT_APPENDS: LazyLock<Turns> = LazyLock::new(|| Turns::new(1));
+/// How long, and with how many others, a session waits for that.
+const MAX_APPEND_WAIT: Duration = Duration::from_secs(60);
+const MAX_WAITING_APPENDS: usize = 100;
+
+/// Put staged messages in `target`. The inner error is for the client.
+async fn publish(
+    root: String,
+    target: crate::shared::Target,
+    staged: Vec<rmail_common::imap_state::StagedAppend>,
+) -> Result<Result<(u64, Vec<u64>)>> {
+    let account = format!("{}@{}", target.local, target.domain);
+    let turn = ACCOUNT_APPENDS.take(&account, MAX_APPEND_WAIT, MAX_WAITING_APPENDS);
+    let Some(turn) = turn.await else {
+        return Ok(Err(anyhow::anyhow!("too many messages are being added")));
+    };
+    let published = tokio::task::spawn_blocking(move || {
+        // Held by the write itself: it goes on when the session is dropped.
+        let _turn = turn;
+        rmail_common::imap_state::publish_staged_appends(
+            Path::new(&root),
+            &target.domain,
+            &target.local,
+            &target.mailbox,
+            permitted_flags(staged, target.rights),
+        )
+    });
+    Ok(published.await?)
 }
 
 async fn remove_staged_appends(staged: &[rmail_common::imap_state::StagedAppend]) {
@@ -684,16 +711,7 @@ async fn handle_catenate(
         .iter()
         .map(|item| item.path.clone())
         .collect::<Vec<_>>();
-    let append = tokio::task::spawn_blocking(move || {
-        rmail_common::imap_state::publish_staged_appends(
-            Path::new(&root),
-            &target.domain,
-            &target.local,
-            &target.mailbox,
-            permitted_flags(staged, target.rights),
-        )
-    })
-    .await?;
+    let append = publish(root, target, staged).await?;
     for path in cleanup_paths {
         let _ = tokio::fs::remove_file(path).await;
     }
@@ -1234,6 +1252,50 @@ mod tests {
         BufReader::new(Box::new(crate::transport::SwitchableStream::new(Box::new(
             reader,
         ))))
+    }
+
+    /// Messages for one account queue, however many there are, and take none
+    /// of its database connections while they do.
+    #[tokio::test]
+    async fn appends_to_one_account_take_turns() {
+        let td = tempfile::tempdir().unwrap();
+        let root = td.path().to_str().unwrap().to_string();
+        let (domain, local) = ("example.test", "turns");
+        rmail_common::imap_state::init_account(td.path(), domain, local).unwrap();
+        let add = || {
+            let path =
+                rmail_common::imap_state::append_staging_path(td.path(), domain, local).unwrap();
+            std::fs::write(&path, "Subject: x\r\n\r\nx").unwrap();
+            let target = crate::shared::Target {
+                domain: domain.to_string(),
+                local: local.to_string(),
+                mailbox: "INBOX".to_string(),
+                owner: None,
+                mailbox_id: None,
+                rights: rmail_common::acl::Rights::ALL,
+            };
+            let staged = vec![rmail_common::imap_state::StagedAppend {
+                path,
+                flags: Vec::new(),
+                internal_date: None,
+            }];
+            tokio::spawn(publish(root.clone(), target, staged))
+        };
+        let turn = ACCOUNT_APPENDS
+            .take("turns@example.test", MAX_APPEND_WAIT, 0)
+            .await
+            .unwrap();
+        let mut waiting: Vec<_> = (0..20).map(|_| add()).collect();
+        let first = tokio::time::timeout(Duration::from_secs(1), &mut waiting[0]).await;
+        assert!(first.is_err(), "it did not wait");
+        assert!(!waiting.iter().any(|session| session.is_finished()));
+        drop(turn);
+        for session in waiting {
+            session.await.unwrap().unwrap().unwrap();
+        }
+        let (_, stored) =
+            rmail_common::imap_state::load_folder(td.path(), domain, local, "INBOX").unwrap();
+        assert_eq!(stored.len(), 20);
     }
 
     #[test]

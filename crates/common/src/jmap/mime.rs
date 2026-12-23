@@ -132,31 +132,15 @@ impl BodyPart {
 
 /// Header fields of a header block, in order.
 pub fn parse_header_fields(head: &[u8]) -> Vec<Header> {
-    let text = String::from_utf8_lossy(head);
-    let mut headers: Vec<Header> = Vec::new();
-    for line in text.split_inclusive('\n') {
-        if line.starts_with([' ', '\t']) {
-            if let Some(last) = headers.last_mut() {
-                last.value.push_str(line);
-            }
-            continue;
-        }
-        if let Some((name, value)) = line.split_once(':') {
-            let name = name.trim_end();
-            if name.is_empty() || name.contains(' ') {
-                continue;
-            }
-            headers.push(Header {
-                name: name.to_string(),
-                value: value.to_string(),
-            });
-        }
-    }
-    for header in &mut headers {
-        let trimmed = header.value.trim_end_matches(['\r', '\n']).len();
-        header.value.truncate(trimmed);
-    }
-    headers
+    crate::mime_section::header_fields(head)
+        .filter(|field| !field.name.contains(&b' '))
+        .map(|field| Header {
+            name: String::from_utf8_lossy(field.name).into_owned(),
+            value: String::from_utf8_lossy(field.value)
+                .trim_end_matches(['\r', '\n'])
+                .to_string(),
+        })
+        .collect()
 }
 
 fn header<'a>(headers: &'a [Header], name: &str) -> Option<&'a str> {
@@ -203,12 +187,7 @@ fn parse_part(
     walk: &mut Walk,
 ) -> BodyPart {
     walk.parts = walk.parts.saturating_sub(1);
-    // A part without header fields starts with its empty line.
-    let headerless = bytes.strip_prefix(b"\r\n").or(bytes.strip_prefix(b"\n"));
-    let (head, body) = match headerless {
-        Some(body) => (&bytes[..0], body),
-        None => split_head(bytes),
-    };
+    let (head, body) = split_head(bytes);
     // The body is always the tail of `bytes`, which lies inside `base`; a
     // part without a blank line has an empty body that is not a slice of
     // `base` at all, so its position comes from `bytes`, never from it.

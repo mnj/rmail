@@ -4,6 +4,7 @@ use mail_auth::spf::verify::SpfParameters;
 use mail_auth::{AuthenticatedMessage, DkimResult, DmarcResult, MessageAuthenticator, SpfResult};
 use once_cell::sync::OnceCell;
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::net::IpAddr;
 
 static AUTHENTICATOR: OnceCell<MessageAuthenticator> = OnceCell::new();
@@ -183,21 +184,150 @@ pub async fn lookup_ip_addrs(name: &str) -> Result<Vec<IpAddr>> {
 }
 
 /// Return true when a message has at least one RFC 5322 From mailbox and all
-/// parsed From mailboxes are among the addresses the authenticated submitter
+/// that a reader may see are among the addresses the authenticated submitter
 /// may send as (their own and their aliases).
 pub fn submission_from_matches(data: &[u8], allowed: &[String]) -> bool {
-    let Some(message) = AuthenticatedMessage::parse(data) else {
-        return false;
+    let allowed: HashSet<String> = allowed
+        .iter()
+        .filter_map(|address| canonical(address))
+        .collect();
+    let Authors { all, .. } = Authors::of(AuthenticatedMessage::parse(data).as_ref(), data);
+    // A parser that cannot read the local part gives the domain alone. That
+    // is nobody else if another one read all of the address.
+    let nobody_else = |author: &str| {
+        author.starts_with('@')
+            && all
+                .iter()
+                .any(|other| !other.starts_with('@') && other.ends_with(author))
     };
-    !message.from.is_empty()
-        && message.from.iter().all(|from| {
-            crate::domain::canonicalize_mailbox_address(from).is_ok_and(|from| {
-                allowed.iter().any(|allowed| {
-                    crate::domain::canonicalize_mailbox_address(allowed)
-                        .is_ok_and(|allowed| allowed.eq_ignore_ascii_case(&from))
-                })
-            })
+    !all.is_empty()
+        && all.iter().all(|author| {
+            canonical(author).is_some_and(|author| allowed.contains(&author)) || nobody_else(author)
         })
+}
+
+/// Who a message says it is from.
+///
+/// Parsers differ on malformed headers: on where the header ends, on what is
+/// still the name `From`, and on what is an address. None of them decides
+/// alone, so that every author a reader may see is checked.
+#[derive(Debug, Default)]
+struct Authors {
+    /// The one this server's readers show.
+    shown: Option<String>,
+    /// Everyone found by any parser, `shown` first. The same address can be
+    /// there more than once.
+    all: Vec<String>,
+    /// There is a `From` with an `@` in it, which readers show as it is.
+    at_sign: bool,
+}
+
+impl Authors {
+    fn of(message: Option<&AuthenticatedMessage<'_>>, data: &[u8]) -> Self {
+        let mut all = Vec::new();
+        let mut at_sign = false;
+        for value in crate::trace_headers::from_values(data) {
+            let text = crate::mime::unfolded(&String::from_utf8_lossy(value));
+            all.extend(listed(&crate::mime_section::unfold(value)));
+            let decoded = crate::mime::decode_addresses(&text);
+            at_sign |= text.contains('@') || decoded.contains('@');
+            all.extend(listed(decoded.as_bytes()));
+            all.extend(
+                crate::jmap::address::parse(&text)
+                    .into_iter()
+                    .map(|address| address.email)
+                    .filter(|email| email.contains('@')),
+            );
+            // Some readers take what is in brackets at the end, quoted or not.
+            all.extend(bracketed(&text).and_then(plain_address));
+            all.extend(bracketed(&decoded).and_then(plain_address));
+            let field = [b"From:", value, b"\r\n\r\n"].concat();
+            all.extend(AuthenticatedMessage::parse(&field).map_or_else(Vec::new, |m| m.from));
+        }
+        let seen = message.map_or(&[][..], |message| &message.from);
+        all.extend(seen.iter().cloned());
+        for author in &mut all {
+            if let Some(plain) = plain_address(author) {
+                *author = plain;
+            }
+        }
+        let shown = crate::mime_section::header_bytes(data, "From").and_then(|value| {
+            let text = crate::mime::unfolded(&String::from_utf8_lossy(&value));
+            let decoded = crate::mime::decode_addresses(&text);
+            listed(&value)
+                .next()
+                .or_else(|| listed(decoded.as_bytes()).next())
+        });
+        let shown = shown.or_else(|| all.first().cloned());
+        if let Some(shown) = &shown {
+            all.insert(0, shown.clone());
+        }
+        Self {
+            shown,
+            all,
+            at_sign,
+        }
+    }
+
+    /// Their domains, each once, as DNS has them; no more than `max`.
+    fn domains(&self, max: usize) -> Vec<String> {
+        let mut domains: Vec<String> = Vec::new();
+        // Addresses with nothing between them are one to a parser, not to a
+        // person.
+        let parts = self.all.iter().flat_map(|author| {
+            let words = author.split_whitespace().map(Cow::from);
+            words.chain([Cow::from(author.replace(char::is_whitespace, ""))])
+        });
+        for author in parts {
+            let Some((_, domain)) = author.rsplit_once('@') else {
+                continue;
+            };
+            let domain = domain.replace(|c: char| c.is_control() || "<>\"".contains(c), "");
+            let domain = domain.trim_matches(|c: char| ".,:;()\\".contains(c));
+            let domain = crate::domain::canonicalize_domain(domain)
+                .unwrap_or_else(|_| domain.to_lowercase());
+            if !domain.is_empty() && !domains.contains(&domain) {
+                domains.push(domain);
+                if domains.len() == max {
+                    break;
+                }
+            }
+        }
+        domains
+    }
+}
+
+/// The addresses in an unfolded address list; words that are none are left
+/// out.
+fn listed(value: &[u8]) -> impl Iterator<Item = String> {
+    crate::address_list::parse(value)
+        .into_iter()
+        .filter_map(|entry| match entry {
+            crate::address_list::Entry::Mailbox(mailbox) if !mailbox.host.is_empty() => {
+                Some(mailbox.address())
+            }
+            _ => None,
+        })
+}
+
+fn bracketed(text: &str) -> Option<&str> {
+    Some(text.trim().strip_suffix('>')?.rsplit_once('<')?.1)
+}
+
+/// `address` in lower case and without quotes around its local part, if it
+/// is one.
+fn plain_address(address: &str) -> Option<String> {
+    let (local, domain) = address.rsplit_once('@')?;
+    let local = local
+        .strip_prefix('"')
+        .and_then(|local| local.strip_suffix('"'))
+        .unwrap_or(local);
+    Some(format!("{local}@{domain}").to_lowercase())
+}
+
+/// The one form of an address, to compare it with another.
+fn canonical(address: &str) -> Option<String> {
+    crate::domain::canonicalize_mailbox_address(&plain_address(address)?).ok()
 }
 
 /// Verify DKIM, ARC, SPF and DMARC using the system's asynchronous DNS resolver.
@@ -275,30 +405,20 @@ async fn analyze_with(
     // DMARC is about one author domain. A From field may name several, and
     // the reader sees all of them as the author, so each one is evaluated
     // and the message gets the strictest result (RFC 9989 section 11.5).
-    let mut domains: Vec<&str> = Vec::new();
-    for address in &message.from {
-        if let Some((_, domain)) = address.rsplit_once('@')
-            && !domains.contains(&domain)
-        {
-            domains.push(domain);
-        }
-    }
+    let authors = Authors::of(Some(&message), data);
+    let domains = authors.domains(MAX_AUTHOR_DOMAINS + 1);
     let mut strictest: Option<((&'static str, bool), mail_auth::DmarcOutput)> = None;
     // One domain (or none) is what the message itself is evaluated for.
     let evaluated = domains.len().clamp(1, MAX_AUTHOR_DOMAINS);
     for index in 0..evaluated {
-        let author = (domains.len() > 1)
-            .then(|| format!("From: <author@{}>\r\n\r\n", domains[index]).into_bytes());
-        let author = author
-            .as_deref()
-            .map(|header| {
-                AuthenticatedMessage::parse(header)
-                    .ok_or_else(|| anyhow!("message has an invalid From domain"))
-            })
-            .transpose()?;
+        let from = domains.get(index).map(|domain| format!("author@{domain}"));
+        let author = AuthenticatedMessage {
+            from: from.into_iter().collect(),
+            ..Default::default()
+        };
         let output = resolver
             .verify_dmarc(DmarcParameters {
-                message: author.as_ref().unwrap_or(&message),
+                message: &author,
                 dkim_output: &dkim_output,
                 dkim2_output: None,
                 rfc5321_mail_from_domain: envelope_domain,
@@ -325,8 +445,12 @@ async fn analyze_with(
     }
     let (mut result, dmarc_output) = strictest.unwrap_or_default();
     crate::metrics::observe_dns_duration(started.elapsed());
-    // Domains left out might have failed.
-    if domains.len() > evaluated && strictness(result) < strictness(("quarantine", false)) {
+    // Domains left out might have failed, and so might the one of an address
+    // that people can read and no parser can.
+    let unread = domains.is_empty() && authors.at_sign;
+    if (unread || domains.len() > evaluated)
+        && strictness(result) < strictness(("quarantine", false))
+    {
         result = ("quarantine", false);
     }
     let (disposition, dmarc_undecided) = result;
@@ -375,7 +499,7 @@ async fn analyze_with(
         spf,
         dmarc,
         arc,
-        header_from: message.from.first().cloned(),
+        header_from: authors.shown,
         dkim_signatures,
         dmarc_policy,
         dmarc_undecided,
@@ -1223,11 +1347,7 @@ pub struct FailureReport<'a> {
 /// original header section only, never the body.
 pub fn failure_report_message(report: &FailureReport<'_>) -> Vec<u8> {
     let request = report.request;
-    let header_end = report
-        .message
-        .windows(4)
-        .position(|window| window == b"\r\n\r\n")
-        .map_or(report.message.len(), |end| end + 2);
+    let header_end = crate::trace_headers::header_len(report.message);
     let headers = String::from_utf8_lossy(&report.message[..header_end]);
     let clean = |value: &str| value.replace(['\r', '\n'], " ");
     let alignment = match (request.dkim_aligned, request.spf_aligned) {
@@ -1305,6 +1425,23 @@ mod failure_report_tests {
         assert!(text.contains("Source-IP: 192.0.2.9\r\n"));
         assert!(text.contains("Subject: wire money\r\n"));
         assert!(!text.contains("secret body"));
+
+        for end in ["\n\r\n", "\n\n", "\r\n\n"] {
+            let data = format!("From: ceo@example.org{end}secret body\r\n\r\nmore");
+            let message = failure_report_message(&FailureReport {
+                request: &request,
+                reporting_mta: "mx.receiver.test",
+                recipient: "ruf@example.org",
+                source_ip: None,
+                original_mail_from: None,
+                arrival: chrono::Utc::now(),
+                dkim: None,
+                spf: None,
+                message: data.as_bytes(),
+            });
+            let text = String::from_utf8(message).unwrap();
+            assert!(!text.contains("secret body"), "{end:?}");
+        }
     }
 }
 
@@ -1445,6 +1582,72 @@ mod result_tests {
         assert!(!results.dmarc_undecided);
     }
 
+    /// The author a mail program shows is the one that is checked, wherever
+    /// the header has a line that is no field.
+    #[tokio::test]
+    async fn an_author_after_a_malformed_line_is_checked() {
+        let resolver = dns(|name| match name {
+            "sender.test" => (NOERROR, "v=spf1 ip4:192.0.2.1 -all"),
+            name => rejects(name),
+        })
+        .await;
+        let received = "Received: from a by b; Mon, 1 Jun 2026 10:00:00 +0000\r\n";
+        for before in [
+            "not a field\r\n",
+            "From a@sender.test\r\n",
+            ">From a@sender.test\r\n",
+            "Subject: a long\r\nsubject\r\n",
+            "To: b@us.test,\r\nc@us.test\r\n",
+            "DKIM-Signature: v=1; d=sender.test;\r\nb=Zm9v\r\n",
+            "   \r\n",
+        ] {
+            let message = format!("{received}{before}From: A <a@sender.test>\r\n\r\nbody\r\n");
+            for (mail_from, dmarc) in [("a@sender.test", "pass"), ("x@forger.example", "reject")] {
+                let results = analyze(&resolver, message.as_bytes(), mail_from).await;
+                assert_eq!(results.dmarc.as_deref(), Some(dmarc), "{before:?}");
+                assert_eq!(results.dmarc_from.as_deref(), Some("sender.test"));
+                assert_eq!(results.header_from.as_deref(), Some("a@sender.test"));
+            }
+        }
+        // Two parsers find two authors. Both are checked.
+        for (first, second) in [
+            ("a@sender.test", "x@forger.example"),
+            ("x@forger.example", "a@sender.test"),
+        ] {
+            for name in ["Fr om", "Fr\tom"] {
+                let message = format!(
+                    "{received}{name}: {first}\r\nnot a field\r\nFrom: {second}\r\n\r\nbody\r\n"
+                );
+                let results = analyze(&resolver, message.as_bytes(), "x@forger.example").await;
+                assert_eq!(results.dmarc.as_deref(), Some("reject"), "{message:?}");
+                assert_eq!(results.header_from.as_deref(), Some(second));
+            }
+        }
+        // An address that people can read and no parser can.
+        for (from, dmarc) in [
+            ("(a@sender.test", "quarantine"),
+            ("=?utf-8?q?=28a=40sender.test?=", "quarantine"),
+            ("=?utf-8?q?=22CEO_<a=40sender.test>?=", "reject"),
+            ("(=?utf-8?q?CEO_<a=40sender.test>?=", "reject"),
+            ("Someone", "none"),
+            ("", "none"),
+        ] {
+            let message = format!("{received}From: {from}\r\n\r\nbody\r\n");
+            let results = analyze(&resolver, message.as_bytes(), "x@forger.example").await;
+            assert_eq!(results.dmarc.as_deref(), Some(dmarc), "{from:?}");
+        }
+        // Text without a header, where nobody is named.
+        for text in [
+            "Hello,\r\nFrom: the team\r\n",
+            "Hello,\r\n\r\nFrom: a@sender.test\r\n",
+        ] {
+            let message = format!("{received}{text}");
+            let results = analyze(&resolver, message.as_bytes(), "x@forger.example").await;
+            assert_eq!(results.dmarc.as_deref(), Some("none"), "{text:?}");
+            assert_eq!(results.header_from, None);
+        }
+    }
+
     #[test]
     fn a_dmarc_pass_vouches_for_senders_in_the_from_domain() {
         let results = |spf: &str, dmarc: &str| AuthenticationResults {
@@ -1562,5 +1765,387 @@ mod result_tests {
             ),
             "Authentication-Results: mx.us.test;\r\n\tdkim=none;\r\n\tspf=none smtp.helo=mx.sender.test;\r\n\tdmarc=none\r\n"
         );
+    }
+}
+
+#[cfg(test)]
+mod author_tests {
+    use super::*;
+    use crate::jmap::{address, mime as jmap_mime};
+    use crate::mime_section::header_bytes;
+
+    fn authors(data: &[u8]) -> Authors {
+        Authors::of(AuthenticatedMessage::parse(data).as_ref(), data)
+    }
+
+    fn domains(addresses: impl IntoIterator<Item = String>) -> Vec<String> {
+        Authors {
+            all: addresses.into_iter().collect(),
+            ..Authors::default()
+        }
+        .domains(usize::MAX)
+    }
+
+    /// The address webmail takes from the text (`splitAddress` in types.ts).
+    /// Without one it shows the text as it is.
+    fn split_address(text: &str) -> Option<String> {
+        let text = text.trim();
+        let (name, address) = text.strip_suffix('>')?.rsplit_once('<')?;
+        let name = name.trim();
+        let quoted = || {
+            let (_, end) = crate::mime_section::quoted_string(name.as_bytes(), 0);
+            name.len() > 1 && name.starts_with('"') && name.ends_with('"') && end == name.len()
+        };
+        (!name.contains(['"', '<']) || quoted()).then(|| address.to_string())
+    }
+
+    /// The authors each of this server's readers shows.
+    fn readers(data: &[u8]) -> Vec<(&'static str, Vec<String>)> {
+        let webmail = crate::mime::parse_message(data).from;
+        let jmap: Vec<String> = jmap_mime::parse(data)
+            .headers
+            .iter()
+            .filter(|header| header.name.eq_ignore_ascii_case("from"))
+            .flat_map(|header| address::parse(&jmap_mime::unfold(&header.value)))
+            .map(|address| address.email)
+            .collect();
+        let imap = header_bytes(data, "From").unwrap_or_default();
+        vec![
+            ("webmail", split_address(&webmail).into_iter().collect()),
+            (
+                "brackets",
+                bracketed(&webmail)
+                    .map(str::to_string)
+                    .into_iter()
+                    .collect(),
+            ),
+            ("mail app", listed(webmail.as_bytes()).collect()),
+            ("jmap", jmap),
+            ("imap", listed(&imap).collect()),
+        ]
+    }
+
+    const NAMES: &[&str] = &[
+        "From",
+        "from",
+        "FROM ",
+        "From\t",
+        "From \t ",
+        "Fr om",
+        "F\trom",
+        "F r o m",
+        "\x0cFrom",
+        "\x0bFrom",
+        "From\x0b",
+        "From\x0c",
+        "From\0",
+        "\0From",
+        "Fr\0om",
+        "From\u{a0}",
+        "\u{a0}From",
+        "\u{2003}From",
+        "\rFrom",
+        "From\r",
+        "Fr\rom",
+        "From\r\n ",
+        "Fr\r\n om",
+        "From\n ",
+        "X-From",
+        ">From",
+    ];
+
+    const BEFORE: &[&str] = &[
+        "",
+        "To: b@us.test\r\n",
+        "not a field\r\n",
+        "not a field\n",
+        "not a field\r\n D <d@folded.test>,\r\n",
+        "not a field\r\r\n",
+        "\x0b\r\n",
+        ": nameless\r\n",
+        "Subject: a\r\nb\r\n",
+        "From: D <d@decoy.test>\r\n",
+        "Fr om: D <d@decoy.test>\r\n",
+        "Fr om: D <d@decoy.test>\r\nnot a field\r\n",
+        "Fr\tom: d@decoy.test\r\nnot a field\r\n",
+        "From:\r\n",
+        "From:\r\nnot a field\r\n",
+        "From: nobody\r\nnot a field\r\n",
+        "From: D <d@decoy.test>\r\nnot a field\r\n , A <a@after.test>\r\n",
+    ];
+
+    const VALUES: &[&str] = &[
+        "a@bank.test",
+        "A <a@bank.test>",
+        "<a@bank.test>",
+        "\r\n A <a@bank.test>",
+        "A\r\n\t<a@bank.test>",
+        "A <a@BANK.test>",
+        "A <a@bank.test.>",
+        "A < a @ bank . test >",
+        "a @ bank.test",
+        "A <a@bank.test",
+        "A a@bank.test>",
+        "a@bank.test (A)",
+        "(A) a@bank.test",
+        "(A <x@comment.test>) a@bank.test",
+        "a@bank.test (A <x@comment.test>)",
+        "a(comment)@bank.test",
+        "a@(comment)bank.test",
+        "a@bank(comment).test",
+        "\"A\" <a@bank.test>",
+        "\"A <x@quoted.test>\" <a@bank.test>",
+        "\"A, x@quoted.test\" <a@bank.test>",
+        "\"A \\\" <x@quoted.test>\" <a@bank.test>",
+        "\"A <a@bank.test>",
+        "(A <a@bank.test>",
+        "A (B <a@bank.test>",
+        "=?utf-8?q?=22CEO_<ceo=40bank.test>?=",
+        "=?utf-8?q?=22CEO_=3Cceo=40bank.test=3E?=",
+        "(=?utf-8?q?CEO_<ceo=40bank.test>?=",
+        "=?utf-8?q?=28CEO_=3Cceo=40bank.test=3E?=",
+        "ceo@bank.test:",
+        "ceo@bank.test<",
+        "(ceo@bank.test",
+        "(ceo@bank.test)",
+        "\"ceo@bank.test",
+        "=?utf-8?q?ceo=40bank.test=3A?=",
+        "=?utf-8?q?=28ceo=40bank.test?=",
+        "\"a b\"@bank.test",
+        "\"a@x.test\"@bank.test",
+        "\"a\\\"@x.test>\"@bank.test",
+        "A <\"a>b\"@bank.test>",
+        "x@first.test <a@bank.test>",
+        "A <a@bank.test> <x@second.test>",
+        "A <a@bank.test>, B <b@second.test>",
+        "B <b@second.test>, A <a@bank.test>",
+        "A <a@bank.test>; B <b@second.test>",
+        "a@bank.test b@second.test",
+        ", ,A <a@bank.test>",
+        "Team: a@bank.test, b@second.test;",
+        "Team: a@bank.test",
+        "Team:; a@bank.test",
+        "Team: B <b@second.test>;, Other: a@bank.test;",
+        "A: B: a@bank.test;",
+        "<@relay.test:a@bank.test>",
+        "<@relay.test,@hub.test:a@bank.test>",
+        "<mailto:a@bank.test>",
+        "a@x.test@bank.test",
+        "=?utf-8?q?A?= <a@bank.test>",
+        "=?utf-8?q?A_=3Cx=40word.test=3E?= <a@bank.test>",
+        "=?utf-8?q?A_=3Cx=40word.test=3E=2C?= <a@bank.test>",
+        "=?utf-8?q?x=40word.test=2C?= <a@bank.test>",
+        "=?utf-8?q?=22?= <x@word.test> =?utf-8?q?=22?= <a@bank.test>",
+        "\"=?utf-8?q?=22_=3Cx=40word.test=3E=2C?=\" <a@bank.test>",
+        "(=?utf-8?q?)_=3Cx=40word.test=3E=2C?=) a@bank.test",
+        "=?utf-8?q?A <x@raw.test>,?= <a@bank.test>",
+        "=?utf-8?q?a=40bank.test?=",
+        "=?utf-8?q?=3Ca=40bank.test=3E?=",
+        "<=?utf-8?q?a=40bank.test?=>",
+        "a@=?utf-8?q?bank.test?=",
+        "=?utf-8?b?QSA8YUBiYW5rLnRlc3Q+?=",
+        "=?utf-8?b?QSA8YUBiYW5rLnRlc3Q+?=, x@second.test",
+        "=?utf-8?q?A?= =?utf-8?q?_=3Ca=40bank.test=3E?=",
+        "=?utf-8?q?A_=3Ca=40bank.test=3E",
+        "A <a@b\u{e4}nk.test>",
+        "A <a@xn--bnk-qla.test>",
+        "A <a@mail_x.bank.test>",
+        "A\0 <a@bank.test>",
+        "A <a@ba\0nk.test>",
+        "A <a@bank.test\0>",
+        "A <a@bank.test\x0b>",
+        "A <a@[192.0.2.1]>",
+        "undisclosed-recipients:;",
+        "A",
+        "",
+    ];
+
+    /// Whatever the readers make of a header, whom they show was looked at.
+    /// Returns how many they show.
+    fn check(data: &[u8]) -> usize {
+        let text = String::from_utf8_lossy(data);
+        let authors = authors(data);
+        let checked = authors.domains(usize::MAX);
+        let readers = readers(data);
+        let mut shown = 0;
+        for (reader, found) in &readers {
+            for domain in domains(found.iter().cloned()) {
+                shown += 1;
+                assert!(
+                    checked.contains(&domain),
+                    "{reader} shows {domain}, checked {checked:?}: {text:?}"
+                );
+            }
+        }
+        let seen = AuthenticatedMessage::parse(data).unwrap().from;
+        for domain in domains(seen) {
+            assert!(checked.contains(&domain), "{domain}: {text:?}");
+        }
+        // What webmail shows as it is has an author, or is known to have none.
+        if crate::mime::parse_message(data).from.contains('@') {
+            assert!(authors.at_sign, "{text:?}");
+        }
+        // The one that is reported and trusted is the one shown.
+        if let Some(first) = readers[4].1.first() {
+            assert_eq!(authors.shown.as_ref(), Some(first), "{text:?}");
+        }
+        shown
+    }
+
+    #[test]
+    fn every_author_a_reader_shows_is_checked() {
+        let mut shown = 0;
+        for name in NAMES {
+            for before in BEFORE {
+                for value in VALUES {
+                    let text = format!(
+                        "Received: by us.test\r\n{before}{name}: {value}\r\nSubject: hi\r\n\r\nbody\r\n"
+                    );
+                    shown += check(text.as_bytes());
+                }
+            }
+        }
+        assert!(shown > 10_000, "{shown}");
+    }
+
+    /// The same for addresses put together from pieces, each as it is or in
+    /// an encoded word, alone or with its neighbours.
+    #[test]
+    fn every_author_made_of_pieces_is_checked() {
+        const PIECES: &[&str] = &[
+            "\"",
+            "\"",
+            "(",
+            ")",
+            "<",
+            ">",
+            "<ceo@bank.test>",
+            "ceo@bank.test",
+            "x@other.test",
+            "ceo",
+            "@",
+            "bank.test",
+            "A",
+            " ",
+            " ",
+            ",",
+            ":",
+            ";",
+            "\\",
+            "\r\n ",
+        ];
+        // Fixed, so that a failure comes back.
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut below = |limit: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 33) as usize % limit
+        };
+        let mut shown = 0;
+        for _ in 0..20_000 {
+            let mut value = String::new();
+            for _ in 0..1 + below(4) {
+                let run: String = (0..1 + below(4))
+                    .map(|_| PIECES[below(PIECES.len())])
+                    .collect();
+                match below(4) {
+                    0 | 1 => value.push_str(&run),
+                    // Encoded all through, or only as far as it has to be.
+                    way => {
+                        value.push_str("=?utf-8?q?");
+                        for byte in run.replace("\r\n ", "_").bytes() {
+                            match byte {
+                                b' ' => value.push('_'),
+                                b'a'..=b'z' | b'A' | b'.' | b'_' => value.push(byte.into()),
+                                b'<' | b'>' | b'(' | b')' | b'"' if way == 2 => {
+                                    value.push(byte.into());
+                                }
+                                _ => value.push_str(&format!("={byte:02X}")),
+                            }
+                        }
+                        value.push_str("?=");
+                    }
+                }
+                if below(2) == 0 {
+                    value.push(' ');
+                }
+            }
+            shown += check(format!("From: {value}\r\nSubject: hi\r\n\r\nbody\r\n").as_bytes());
+        }
+        assert!(shown > 10_000, "{shown}");
+    }
+
+    /// Nobody is made an author by what is only a name.
+    #[test]
+    fn names_and_comments_are_no_authors() {
+        for value in VALUES {
+            let data = format!("From: {value}\r\n\r\n");
+            for domain in authors(data.as_bytes()).domains(usize::MAX) {
+                assert!(
+                    !["word.test", "quoted.test", "comment.test"].contains(&domain.as_str())
+                        || value.contains("> =?")
+                        || value.contains("\\\""),
+                    "{domain}: {value:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_user_may_only_send_as_themselves_whichever_parser_looks() {
+        let allowed = ["me@us.test", "\"odd local\"@us.test"].map(str::to_string);
+        for (header, allows) in [
+            ("From: Me <me@us.test>", true),
+            ("From: ME@US.test", true),
+            ("Subject: a\r\nb\r\nFrom: me@us.test", true),
+            ("From: \"me\"@us.test", true),
+            ("From: me(a comment)@us.test", true),
+            ("From: \"odd local\"@us.test", true),
+            ("From: Me <\"odd local\"@us.test>", true),
+            ("From: \"other local\"@us.test", false),
+            ("From: \"x\"@other.test", false),
+            ("From: =?utf-8?q?x=40other.test=2C?= <me@us.test>", true),
+            (
+                "Fr om: me@us.test\r\nnot a field\r\nFrom: x@other.test",
+                false,
+            ),
+            (
+                "Fr om: x@other.test\r\nnot a field\r\nFrom: me@us.test",
+                false,
+            ),
+            ("Subject: a\r\nb\r\nFrom: x@other.test", false),
+            ("From: me@us.test, x@other.test", false),
+            ("From: =?utf-8?q?=3Cx=40other.test=3E?=", false),
+            ("From: Me", false),
+            ("Subject: a", false),
+        ] {
+            let data = format!("{header}\r\n\r\nbody\r\n");
+            assert_eq!(
+                submission_from_matches(data.as_bytes(), &allowed),
+                allows,
+                "{header:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn reading_authors_takes_time_in_proportion() {
+        for piece in [
+            "a@b,",
+            "=?",
+            "=?a?q?",
+            "=?a?q?b",
+            "\"",
+            "(",
+            "<",
+            "a@",
+            "=?a?q?=?= ",
+        ] {
+            let value = piece.repeat(500_000 / piece.len());
+            let started = std::time::Instant::now();
+            authors(format!("From: {value}?=\r\n\r\n").as_bytes());
+            assert!(started.elapsed().as_secs() < 20, "{piece:?}");
+        }
     }
 }

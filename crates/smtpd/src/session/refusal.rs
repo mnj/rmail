@@ -114,7 +114,16 @@ impl Session {
             report.failed(rcpt, TEMPORARY_FAILURE);
             let started = Instant::now();
             let result = self
-                .sieve_store(mail_root, domain, local, quota, "INBOX", stored, Vec::new())
+                .sieve_store(
+                    mail_root,
+                    domain,
+                    local,
+                    quota,
+                    "INBOX",
+                    stored,
+                    Vec::new(),
+                    report,
+                )
                 .await;
             self.finish_local(
                 mail_root,
@@ -138,24 +147,19 @@ impl Session {
         let Some(sender) = self.tx.mail_from.clone().filter(|from| !from.is_empty()) else {
             return false;
         };
-        let dsn = self
-            .recipient_dsn
-            .get(&refusal.rcpt)
-            .filter(|(generation, _)| *generation == self.generation)
-            .map(|(_, dsn)| dsn.clone())
-            .unwrap_or_default();
-        if dsn.notify.as_ref().is_some_and(|n| n.never || !n.failure) {
-            return false;
-        }
         // The address the sender knows; an alias does not give away where it
-        // leads.
-        let recipient = self
-            .tx
-            .groups
-            .iter()
-            .find(|group| group.targets.contains(&refusal.rcpt))
-            .map_or(refusal.rcpt.as_str(), |group| group.given.as_str());
-        let notification = report(&sender, recipient, refusal, &dsn, data);
+        // leads. Of several, the first that wants to hear of a failure.
+        let Some(group) = self.tx.groups.iter().find(|group| {
+            group.targets.contains(&refusal.rcpt)
+                && group
+                    .dsn
+                    .notify
+                    .as_ref()
+                    .is_none_or(|notify| notify.failure && !notify.never)
+        }) else {
+            return false;
+        };
+        let notification = report(&sender, &group.given, refusal, &group.dsn, data);
         let (root, to) = (mail_root.to_path_buf(), sender);
         // As for other reports, the message's protection and priority.
         let options = QueueOptions {

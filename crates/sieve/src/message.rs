@@ -5,6 +5,7 @@ use std::sync::OnceLock;
 
 use chrono::{DateTime, FixedOffset};
 use rmail_common::jmap::{address, mime};
+use rmail_common::mime_section;
 
 use crate::body::Body;
 use crate::date::header_date;
@@ -63,32 +64,29 @@ pub struct Message<'a> {
 impl<'a> Message<'a> {
     /// `envelope_from` is empty for the null sender.
     pub fn new(raw: &'a [u8], envelope_from: &str, envelope_to: &str) -> Self {
-        let (head, body) = match find_header_end(raw) {
-            Some((end, body_start)) => (&raw[..end], Some(&raw[body_start..])),
-            None => (raw, None),
-        };
+        let (head, body) = split_header(raw);
         let mut header_cut = head.len() > MAX_HEADER_BYTES;
         let head = &head[..head.len().min(MAX_HEADER_BYTES)];
         let mut headers: Vec<Field> = Vec::new();
-        for line in String::from_utf8_lossy(head).lines() {
-            if line.starts_with([' ', '\t']) {
-                if let Some(field) = headers.last_mut() {
-                    field.value.push(' ');
-                    field.value.push_str(line.trim());
-                }
-            } else if let Some((name, value)) = line.split_once(':') {
-                if headers.len() >= MAX_HEADER_FIELDS {
-                    header_cut = true;
-                    break;
-                }
-                headers.push(Field {
-                    name: name.trim().to_ascii_lowercase(),
-                    value: value.trim().to_string(),
-                    text: OnceLock::new(),
-                    addresses: OnceLock::new(),
-                    date: OnceLock::new(),
-                });
+        for field in mime_section::header_fields(head) {
+            if headers.len() >= MAX_HEADER_FIELDS {
+                header_cut = true;
+                break;
             }
+            let mut value = String::new();
+            for (index, line) in String::from_utf8_lossy(field.value).lines().enumerate() {
+                if index > 0 {
+                    value.push(' ');
+                }
+                value.push_str(line.trim());
+            }
+            headers.push(Field {
+                name: String::from_utf8_lossy(field.name).to_ascii_lowercase(),
+                value,
+                text: OnceLock::new(),
+                addresses: OnceLock::new(),
+                date: OnceLock::new(),
+            });
         }
         let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
         for (index, field) in headers.iter().enumerate() {
@@ -200,23 +198,14 @@ pub(crate) fn header_text(value: &str) -> String {
         .to_string()
 }
 
-/// Offsets of the end of the header block and the start of the body.
-pub(crate) fn find_header_end(raw: &[u8]) -> Option<(usize, usize)> {
-    if raw.starts_with(b"\r\n") {
-        return Some((0, 2));
+/// The header block, and the body when there is an empty line before it. The
+/// rule is the one the size limits on a header use, so that a message cannot
+/// pass those and still be too much for a script.
+pub(crate) fn split_header(raw: &[u8]) -> (&[u8], Option<&[u8]>) {
+    match mime_section::header_end(raw) {
+        Some(end) => (&raw[..end], Some(&raw[end..])),
+        None => (raw, None),
     }
-    if raw.starts_with(b"\n") {
-        return Some((0, 1));
-    }
-    (0..raw.len()).find_map(|i| {
-        if raw[i..].starts_with(b"\r\n\r\n") {
-            Some((i + 2, i + 4))
-        } else if raw[i..].starts_with(b"\n\n") {
-            Some((i + 1, i + 2))
-        } else {
-            None
-        }
-    })
 }
 
 /// The address of each mailbox in an address-list header value, the members

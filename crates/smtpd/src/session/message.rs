@@ -33,6 +33,17 @@ pub(super) enum Chunk<'a> {
     Burl(&'a str),
 }
 
+/// The header a message may have; the limits Gmail has. Sieve scripts read
+/// twice as much, which leaves room for what is added here: a header they
+/// cannot read would get past the filters of every account.
+const MAX_HEADER_BYTES: usize = 500 * 1024;
+const MAX_HEADER_FIELDS: usize = 5_000;
+
+fn header_too_large(data: &[u8]) -> bool {
+    trace_headers::header_len(data) > MAX_HEADER_BYTES
+        || trace_headers::fields(data).nth(MAX_HEADER_FIELDS).is_some()
+}
+
 impl Session {
     /// DATA, or one BDAT or BURL chunk. BDAT and BURL chunks may be mixed;
     /// the message is complete after the one marked LAST.
@@ -79,7 +90,15 @@ impl Session {
             },
         };
 
+        // As it came: what is added below is not the sender's doing.
+        let large_header =
+            matches!(&incoming, DataReadResult::Complete(data) if header_too_large(data));
         let mut data = match incoming {
+            DataReadResult::Complete(_) if large_header && self.service != SmtpService::Lmtp => {
+                return self
+                    .fail_message(reader, "552 5.3.4 Message header is too large")
+                    .await;
+            }
             DataReadResult::Complete(data) => match self.check_content(data) {
                 Ok(data) => data,
                 Err(status) => return self.fail_message(reader, status).await,
@@ -160,8 +179,8 @@ impl Session {
 
         // Over LMTP this site's relay took the message already, and refusing
         // it would only make the relay send a bounce.
-        let mut quarantine =
-            self.service == SmtpService::Lmtp && trace_headers::count(&data, "From") > 1;
+        let mut quarantine = self.service == SmtpService::Lmtp
+            && (large_header || trace_headers::from_count(&data) > 1);
         if self.security.scanners_enabled() {
             match self.scan(data.clone()).await {
                 Scan::Deliver(scanned) => data = scanned,
@@ -227,15 +246,18 @@ impl Session {
         let report = self.deliver(&data, quarantine, &auth, &verified).await;
         // Feedback loop reports are recorded only once delivered, and not
         // when the scanner quarantined them.
-        if report.any_accepted() && !quarantine {
+        if report.accepted() && !quarantine {
             self.record_feedback(&data, &auth).await;
             self.record_dmarc_report(&data, &auth).await;
         }
-        if report.any_accepted() && self.service != SmtpService::Lmtp {
+        if report.accepted() && self.service != SmtpService::Lmtp {
             self.report_failures(&data, &auth, &report).await;
         }
         self.finish_message(reader, &report).await?;
         self.reset_transaction();
+        if report.cut_short() {
+            return Ok(Flow::Close);
+        }
         Ok(Flow::Continue)
     }
 
@@ -425,7 +447,7 @@ impl Session {
         }
         // RFC 5322 section 3.6 allows one. With more, what a reader is shown
         // as the author need not be what was checked.
-        if self.service != SmtpService::Lmtp && trace_headers::count(&data, "From") > 1 {
+        if self.service != SmtpService::Lmtp && trace_headers::from_count(&data) > 1 {
             return Err("554 5.6.0 Message has more than one From header field");
         }
         data = trace_headers::strip_forged(data, crate::server_hostname());
@@ -720,7 +742,7 @@ impl Session {
                     .write_all(format!("{status} <{}>\r\n", group.given).as_bytes())
                     .await?;
             }
-        } else if report.any_accepted() {
+        } else if report.accepted() {
             let mut event =
                 self.trace
                     .event(self.peer, self.message_id.clone(), "message", "accepted");

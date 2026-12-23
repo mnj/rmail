@@ -1744,3 +1744,63 @@ fn a_rename_under_load_keeps_every_message() {
     );
     assert_eq!(after.highest_modseq, before.highest_modseq);
 }
+
+/// The account's connections are few: a message being written to a slow disk
+/// must not hold one, nor one that was removed meanwhile come back.
+#[test]
+fn a_message_is_synced_without_a_connection() {
+    let td = account();
+    let at_sync = Rc::new(Cell::new(None));
+    let (seen, path) = (at_sync.clone(), state_db_path(td.path(), D, L));
+    hooks::set(move |at| {
+        if at == "append:synced" {
+            seen.set(Some(crate::sqlite_pool::in_use(&path)));
+        }
+    });
+    deliver_message(td.path(), D, L, b"Subject: x\r\n\r\nx").unwrap();
+    assert_eq!(at_sync.get(), Some(0));
+
+    let root = td.path().to_path_buf();
+    hooks::set(move |at| {
+        if at == "append:synced" {
+            fs::rename(root.join(D).join(L), root.join("removed")).unwrap();
+        }
+    });
+    deliver_message(td.path(), D, L, b"Subject: x\r\n\r\nx").unwrap_err();
+    hooks::clear();
+    assert!(!td.path().join(D).join(L).exists());
+}
+
+/// Copies for several folders are all there, or none is and no file is left.
+#[test]
+fn copies_are_delivered_together() {
+    let td = account();
+    let deliver = || {
+        let copies = ["INBOX", "Other"].map(|folder| (folder.to_string(), Vec::new()));
+        let data = b"Subject: x\r\n\r\nx";
+        imap_state::deliver_copies(td.path(), D, L, copies.to_vec(), data)
+    };
+    let files = |dir: PathBuf| fs::read_dir(dir).unwrap().count();
+    let inbox = || files(dir(td.path(), "INBOX").join("new"));
+    imap_state::create_folder(td.path(), D, L, "Other").unwrap();
+    assert_eq!(deliver().unwrap().len(), 2);
+    assert_eq!(
+        (inbox(), files(dir(td.path(), "Other").join("new"))),
+        (1, 1)
+    );
+
+    // The second folder goes away after the first check.
+    let root = td.path().to_path_buf();
+    hooks::set(move |at| {
+        if at == "append:synced" {
+            imap_state::delete_folder(&root, D, L, "Other").unwrap();
+        }
+    });
+    deliver().unwrap_err();
+    hooks::clear();
+    assert_eq!(inbox(), 1);
+    assert_eq!(load_folder(td.path(), D, L, "INBOX").unwrap().1.len(), 1);
+    let staging = append_staging_path(td.path(), D, L).unwrap();
+    assert_eq!(files(staging.parent().unwrap().to_path_buf()), 0);
+    assert_consistent(td.path());
+}

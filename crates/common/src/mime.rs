@@ -403,24 +403,17 @@ fn default_filename(content_type: &str, index: usize) -> String {
     format!("attachment-{}.{extension}", index + 1)
 }
 
-/// Split at the first empty line (CRLF or LF).
+/// The header and the body, without the empty line between them and the line
+/// break before it.
 pub(crate) fn split_head(bytes: &[u8]) -> (&[u8], &[u8]) {
-    let crlf = find(bytes, b"\r\n\r\n").map(|i| (i, 4));
-    let lf = find(bytes, b"\n\n").map(|i| (i, 2));
-    match (crlf, lf) {
-        (Some(a), Some(b)) => {
-            let (i, n) = if a.0 <= b.0 { a } else { b };
-            (&bytes[..i], &bytes[i + n..])
-        }
-        (Some((i, n)), None) | (None, Some((i, n))) => (&bytes[..i], &bytes[i + n..]),
-        (None, None) => (bytes, &[]),
-    }
-}
-
-fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
+    let Some(end) = crate::mime_section::header_end(bytes) else {
+        return (bytes, &[]);
+    };
+    let without_break = |data| {
+        let data = <[u8]>::strip_suffix(data, b"\n").unwrap_or(data);
+        data.strip_suffix(b"\r").unwrap_or(data)
+    };
+    (without_break(without_break(&bytes[..end])), &bytes[end..])
 }
 
 fn collect_leaves<'a>(
@@ -487,34 +480,169 @@ pub(crate) fn split_multipart<'a>(body: &'a [u8], boundary: &[u8]) -> Vec<&'a [u
 }
 
 fn parse_headers(head: &[u8]) -> HashMap<String, String> {
-    let text = String::from_utf8_lossy(head);
     let mut out = HashMap::new();
-    let mut current_name: Option<String> = None;
-    let mut current_value = String::new();
-    for line in text.lines() {
-        if line.starts_with(' ') || line.starts_with('\t') {
-            if !current_value.is_empty() {
-                current_value.push(' ');
+    for field in crate::mime_section::header_fields(head) {
+        let name = String::from_utf8_lossy(field.name).to_ascii_lowercase();
+        out.entry(name).or_insert_with_key(|name| {
+            let value = unfolded(&String::from_utf8_lossy(field.value));
+            if ADDRESS_HEADERS.contains(&name.as_str()) {
+                decode_addresses(&value)
+            } else {
+                decode_rfc2047_words(&value)
             }
-            current_value.push_str(line.trim());
-            continue;
-        }
-        if let Some(name) = current_name.take() {
-            out.entry(name)
-                .or_insert_with(|| decode_rfc2047_words(current_value.trim()));
-            current_value.clear();
-        }
-        let Some((name, value)) = line.split_once(':') else {
-            continue;
-        };
-        current_name = Some(name.trim().to_ascii_lowercase());
-        current_value.push_str(value.trim());
-    }
-    if let Some(name) = current_name {
-        out.entry(name)
-            .or_insert_with(|| decode_rfc2047_words(current_value.trim()));
+        });
     }
     out
+}
+
+const ADDRESS_HEADERS: &[&str] = &["from", "sender", "reply-to", "to", "cc", "bcc"];
+
+/// A folded value on one line.
+pub(crate) fn unfolded(value: &str) -> String {
+    let mut lines = value.lines().map(str::trim).filter(|line| !line.is_empty());
+    let mut out = lines.next().unwrap_or_default().to_string();
+    for line in lines {
+        out.push(' ');
+        out.push_str(line);
+    }
+    out
+}
+
+/// Decode the encoded words of an unfolded address list. They stand for text
+/// (RFC 2047 section 5), so what they decode to is quoted where it could be
+/// read as an address or as the end of one. A header without any address is
+/// decoded as it is: some mailers encode the address as well.
+pub(crate) fn decode_addresses(value: &str) -> String {
+    use crate::address_list::{self, Entry};
+    if !value.contains("=?") {
+        return value.to_string();
+    }
+    let has_address = address_list::parse(value.as_bytes())
+        .iter()
+        .any(|entry| matches!(entry, Entry::Mailbox(mailbox) if !mailbox.host.is_empty()));
+    if !has_address {
+        return decode_rfc2047_words(value);
+    }
+    let bytes = value.as_bytes();
+    let mut out = String::with_capacity(value.len());
+    let mut words = EncodedWords::new(value);
+    let mut position = 0;
+    while position < bytes.len() {
+        let end = match bytes[position] {
+            b'"' => {
+                let end = crate::mime_section::quoted_string(bytes, position).1;
+                push_decoded(&mut out, &value[position..end], ['"', '\\', '"']);
+                end
+            }
+            b'(' => {
+                let end = crate::mime_section::skip_comment(bytes, position);
+                push_decoded(&mut out, &value[position..end], ['(', '\\', ')']);
+                end
+            }
+            b'<' => {
+                let end = address_list::angle_end(bytes, position);
+                out.push_str(&value[position..end]);
+                end
+            }
+            b'=' if let Some(end) = words.run_end(position) => {
+                let text = decode_rfc2047_words(&value[position..end]);
+                if text.contains(|c: char| "()<>[]:;@\\,\"".contains(c)) {
+                    out.push('"');
+                    push_escaped(&mut out, &text, ['"', '\\', '"']);
+                    out.push('"');
+                } else {
+                    out.push_str(&text);
+                }
+                end
+            }
+            _ => {
+                let end = bytes[position + 1..]
+                    .iter()
+                    .position(|byte| matches!(byte, b'"' | b'(' | b'<' | b'='))
+                    .map_or(bytes.len(), |length| position + 1 + length);
+                out.push_str(&value[position..end]);
+                end
+            }
+        };
+        position = end;
+    }
+    out
+}
+
+/// A quoted string or a comment with the words in it decoded, which some
+/// mailers put there. `special` are its first and last character and the
+/// backslash.
+fn push_decoded(out: &mut String, quoted: &str, special: [char; 3]) {
+    let inner = quoted
+        .strip_prefix(special[0])
+        .and_then(|inner| inner.strip_suffix(special[2]));
+    match inner {
+        Some(inner) if inner.contains("=?") => {
+            out.push(special[0]);
+            push_escaped(out, &decode_rfc2047_words(&unescaped(inner)), special);
+            out.push(special[2]);
+        }
+        _ => out.push_str(quoted),
+    }
+}
+
+fn unescaped(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        out.extend(if c == '\\' { chars.next() } else { Some(c) });
+    }
+    out
+}
+
+fn push_escaped(out: &mut String, text: &str, special: [char; 3]) {
+    for c in text.chars() {
+        if special.contains(&c) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+}
+
+/// Finds encoded words in one pass, however many of them never end.
+struct EncodedWords<'a> {
+    value: &'a str,
+    /// The first `?=` at or after the last place asked about.
+    next_end: Option<usize>,
+}
+
+impl<'a> EncodedWords<'a> {
+    fn new(value: &'a str) -> Self {
+        Self {
+            value,
+            next_end: value.find("?="),
+        }
+    }
+
+    /// The end of the encoded word at `start` and of those that follow it
+    /// after white space only.
+    fn run_end(&mut self, start: usize) -> Option<usize> {
+        let mut end = self.word_end(start)?;
+        loop {
+            let rest = &self.value[end..];
+            let next = end + rest.len() - rest.trim_start().len();
+            match self.word_end(next) {
+                Some(word) => end = word,
+                None => return Some(end),
+            }
+        }
+    }
+
+    fn word_end(&mut self, start: usize) -> Option<usize> {
+        let inner = self.value[start..].strip_prefix("=?")?;
+        let charset = inner.find('?')?;
+        let encoding = inner[charset + 1..].find('?')?;
+        let data = start + 2 + charset + 1 + encoding + 1;
+        if self.next_end.is_some_and(|end| end < data) {
+            self.next_end = self.value[data..].find("?=").map(|length| data + length);
+        }
+        self.next_end.map(|end| end + 2)
+    }
 }
 
 /// Parameters of a structured header (`type/sub; a=1; b="x;y"`), with names
@@ -1214,5 +1342,66 @@ Content-Transfer-Encoding: base64\r\n\r\nJVBERi0xLjQK\r\n\
             protection(&message("multipart/mixed; boundary=b", "")),
             None
         );
+    }
+
+    #[test]
+    fn the_header_ends_at_the_first_empty_line_however_it_is_written() {
+        for (data, head, body) in [
+            ("A: b\r\n\r\nc\r\n\r\nd", "A: b", "c\r\n\r\nd"),
+            ("A: b\n\nc\r\n\r\nd", "A: b", "c\r\n\r\nd"),
+            ("A: b\n\r\nc\r\n\r\nd", "A: b", "c\r\n\r\nd"),
+            ("A: b\r\n\nc\r\n\r\nd", "A: b", "c\r\n\r\nd"),
+            ("\r\nc", "", "c"),
+            ("\nc\n\nd", "", "c\n\nd"),
+            ("A: b\r\n", "A: b\r\n", ""),
+        ] {
+            let split = split_head(data.as_bytes());
+            assert_eq!(split, (head.as_bytes(), body.as_bytes()), "{data:?}");
+        }
+    }
+
+    #[test]
+    fn decoded_words_stay_text_in_an_address_list() {
+        for (value, decoded) in [
+            (
+                "=?utf-8?q?J=C3=B8rgen?= <j@x.test>",
+                "J\u{f8}rgen <j@x.test>",
+            ),
+            ("=?utf-8?q?Doe=2C_J?= <j@x.test>", "\"Doe, J\" <j@x.test>"),
+            (
+                "=?utf-8?q?A?= =?utf-8?q?=22B=22?= <j@x.test>",
+                "\"A\\\"B\\\"\" <j@x.test>",
+            ),
+            (
+                "\"=?utf-8?q?Doe=2C_J?=\" <j@x.test>",
+                "\"Doe, J\" <j@x.test>",
+            ),
+            (
+                "\"a \\\"b\\\" =?utf-8?q?c?=\" <j@x.test>",
+                "\"a \\\"b\\\" c\" <j@x.test>",
+            ),
+            ("j@x.test (=?utf-8?q?J=29?=)", "j@x.test (J\\))"),
+            ("=?utf-8?q?J_=3Cj=40x.test=3E?=", "J <j@x.test>"),
+            (
+                "a =?utf-8?q?never ends <j@x.test>",
+                "a =?utf-8?q?never ends <j@x.test>",
+            ),
+            ("J\u{f8}rgen =?u <j@x.test>", "J\u{f8}rgen =?u <j@x.test>"),
+        ] {
+            assert_eq!(decode_addresses(value), decoded, "{value}");
+        }
+    }
+
+    #[test]
+    fn what_continues_no_field_belongs_to_none() {
+        let data = b"To: a@x.test\r\nnot a field\r\n b@y.test,\r\nFrom: c@z.test\r\n\r\n";
+        let parsed = parse_message(data);
+        assert_eq!(
+            (parsed.to.as_str(), parsed.from.as_str()),
+            ("a@x.test", "c@z.test")
+        );
+        let fields = crate::jmap::mime::parse_header_fields(split_head(data).0);
+        assert_eq!(fields.len(), 2);
+        assert_eq!(fields[0].value, " a@x.test");
     }
 }

@@ -103,7 +103,7 @@ pub fn first_mailbox(value: &[u8]) -> Option<Mailbox> {
 }
 
 /// The offset after the `>` that closes the `<` at `position`.
-fn angle_end(value: &[u8], mut position: usize) -> usize {
+pub(crate) fn angle_end(value: &[u8], mut position: usize) -> usize {
     position += 1;
     while let Some(&byte) = value.get(position) {
         match byte {

@@ -29,7 +29,7 @@ use rmail_common::oauth::OAuthValidator;
 use rmail_common::outbound::{DELIVERBY_MIN_SECONDS, DeliverBy, DeliverByMode, DsnOptions};
 use rmail_common::tracking::new_tracking_id;
 use tokio::io::{AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::sync::OwnedSemaphorePermit;
+use tokio::sync::{OwnedSemaphorePermit, watch};
 use tokio::time::{timeout, timeout_at};
 
 use crate::data::Pace;
@@ -45,7 +45,11 @@ use crate::{
 };
 
 #[cfg(test)]
+pub(crate) use delivery::ACCOUNT_STORES;
+#[cfg(test)]
 pub(crate) use delivery::is_forwarded_recipient;
+#[cfg(test)]
+pub(crate) use filter::ACCOUNT_RUNS;
 #[cfg(test)]
 pub(crate) use message::test_results;
 
@@ -186,6 +190,8 @@ pub(super) struct Session {
     recipient_dsn: HashMap<String, (u64, DsnOptions)>,
     /// Alias/catchall targets, which receive ARC seals when relayed.
     forwarded_recipient: HashMap<String, u64>,
+    /// True once the server is to stop.
+    shutdown: Option<watch::Receiver<bool>>,
 }
 
 // session_encrypted indicates whether the stream is protected by TLS (SMTPS,
@@ -220,6 +226,7 @@ pub(crate) async fn process_stream(
         trace,
         None,
         None,
+        None,
     )
     .await
 }
@@ -242,6 +249,7 @@ pub(crate) async fn process_stream_with_bindings(
     trace: Option<ConnectionTrace>,
     channel_bindings: Option<ChannelBindings>,
     webmail_only: Option<OwnedSemaphorePermit>,
+    shutdown: Option<watch::Receiver<bool>>,
 ) -> Result<()> {
     let channel_bindings = match channel_bindings {
         Some(bindings) => bindings,
@@ -294,6 +302,7 @@ pub(crate) async fn process_stream_with_bindings(
         generation: 0,
         recipient_dsn: HashMap::new(),
         forwarded_recipient: HashMap::new(),
+        shutdown,
     };
     session_log!(session, "info", "session_started", { "service": service.as_str(), "encrypted": session_encrypted, "tls_configured": session.tls_ctx.is_some(), "dmarc_enforced": enforce_dmarc });
     if send_greeting {
@@ -369,6 +378,7 @@ pub(crate) async fn process_stream_with_bindings(
                             Some(session.trace),
                             Some(channel_bindings),
                             None,
+                            session.shutdown,
                         ))
                         .await
                     }

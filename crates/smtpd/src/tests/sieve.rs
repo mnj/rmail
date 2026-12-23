@@ -527,3 +527,124 @@ async fn sieve_files_by_special_use() {
     assert_eq!(named(&server, "\\Archive"), Some(archive.clone()));
     assert_eq!(server.stored(ACCOUNT, &archive), 1);
 }
+
+/// Two folders that cannot be used, or one and a `keep`, are one copy in the
+/// inbox.
+#[tokio::test]
+async fn sieve_falls_back_to_one_inbox_copy() {
+    for actions in [
+        "fileinto \"../../etc\"; fileinto \"a/../../b\";",
+        "keep; fileinto \"../../etc\";",
+        "fileinto \"../../etc\"; fileinto \"inbox\";",
+    ] {
+        let script = format!("require \"fileinto\"; {actions}");
+        let mail = message("a@remote.test", &[ACCOUNT], "Subject: x\r\n\r\nb");
+        let (responses, server) = Server::new().script(ACCOUNT, &script).session(&mail).await;
+        assert_eq!(accepted(&responses), 1, "{actions}: {responses:?}");
+        assert_eq!(server.stored(ACCOUNT, "INBOX"), 1, "{actions}");
+    }
+}
+
+/// A script does not run on a header it cannot read in full, so padding must
+/// not take a message past it.
+#[tokio::test]
+async fn sieve_is_not_avoided_with_a_padded_header() {
+    let script = "if header :is \"subject\" \"spam\" { discard; }";
+    let deliver = async |service, padding: String| {
+        let mail = message(
+            "a@remote.test",
+            &[ACCOUNT],
+            &format!("{padding}Subject: spam\r\n\r\nb"),
+        );
+        let mut server = Server::new().script(ACCOUNT, script);
+        server.service = service;
+        let (responses, server) = server.session(&mail).await;
+        let refused = responses.iter().any(|reply| reply.starts_with("552 5.3.4"));
+        assert_eq!(server.stored(ACCOUNT, "INBOX"), 0);
+        (refused, server.stored(ACCOUNT, "Junk"))
+    };
+    let long = format!("X: {}\r\n", "a".repeat(900));
+    for padding in ["X: y\r\n".repeat(5_000), long.repeat(600)] {
+        assert_eq!(deliver(SmtpService::Mta, padding.clone()).await, (true, 0));
+        // The relay has accepted it already, and would send a bounce.
+        assert_eq!(deliver(SmtpService::Lmtp, padding).await, (false, 1));
+    }
+    for padding in ["X: y\r\n".repeat(4_999), long.repeat(500)] {
+        for service in [SmtpService::Mta, SmtpService::Lmtp] {
+            assert_eq!(deliver(service, padding.clone()).await, (false, 0));
+        }
+    }
+}
+
+/// The size limits and the scripts have to agree on where the header ends:
+/// what one of them takes for the body must not be a header too long for the
+/// other.
+#[tokio::test]
+async fn sieve_reads_the_header_the_limits_were_checked_on() {
+    let script = "if header :is \"subject\" \"spam\" { discard; }";
+    let body = "x:\r\n".repeat(12_000);
+    for end in ["\n\r\n", "\r\n\n", "\n\n", "\r\n\r\n"] {
+        let data = format!("Subject: spam{end}{body}");
+        let mail = format!(
+            "MAIL FROM:<a@remote.test> BODY=BINARYMIME\r\nRCPT TO:<{ACCOUNT}>\r\nBDAT {} LAST\r\n{data}",
+            data.len()
+        );
+        for service in [SmtpService::Mta, SmtpService::Lmtp] {
+            let mut server = Server::new().script(ACCOUNT, script);
+            server.service = service;
+            let (responses, server) = server.session(&mail).await;
+            assert!(
+                responses.iter().rev().nth(1).unwrap().starts_with("250 "),
+                "{responses:?}"
+            );
+            for folder in ["INBOX", "Junk"] {
+                assert_eq!(server.stored(ACCOUNT, folder), 0, "{end:?} {folder}");
+            }
+        }
+    }
+}
+
+/// A line that is no header field is common enough, and no reason to refuse a
+/// message or to file it in Junk; the DMARC check copes with it.
+#[tokio::test]
+async fn a_malformed_line_before_the_author_is_no_reason_to_refuse() {
+    let from = "From: A <a@remote.test>\r\n";
+    for text in [
+        format!("From a@remote.test\r\n{from}\r\nb"),
+        format!(">From a@remote.test\r\n{from}\r\nb"),
+        format!("Subject: a long\r\nsubject\r\n{from}\r\nb"),
+        format!("To: a@example.test,\r\nb@example.test\r\n{from}\r\nb"),
+        format!("Received: from a by b;\r\nMon, 1 Jun 2026 at ten\r\n{from}\r\nb"),
+        format!("DKIM-Signature: v=1;\r\nb=Zm9v\r\n{from}\r\nb"),
+        format!("   \r\n{from}\r\nb"),
+        "Hello,\r\nFrom: the team\r\nwith regards".to_string(),
+    ] {
+        for service in [SmtpService::Mta, SmtpService::Lmtp] {
+            let mut server = Server::new();
+            server.service = service;
+            let mail = message("a@remote.test", &[ACCOUNT], &text);
+            let (responses, server) = server.session(&mail).await;
+            assert_eq!(server.stored(ACCOUNT, "INBOX"), 1, "{text:?} {responses:?}");
+        }
+    }
+}
+
+/// All the copies or one in the inbox: a client that is told of a failure
+/// sends the message again, so none may be there then.
+#[tokio::test]
+async fn sieve_keeps_one_copy_when_not_all_fit() {
+    let script = "require \"fileinto\"; fileinto \"A\"; fileinto \"B\";";
+    let text = format!("Subject: x\r\n\r\n{}", "0123456789\r\n".repeat(1_000));
+    for (quota, stored) in [(40_000, [0, 1, 1]), (16_000, [1, 0, 0]), (8_000, [0, 0, 0])] {
+        let server = Server::new().script(ACCOUNT, script);
+        rmail_common::db::set_mailbox_quota(&server.db, ACCOUNT, Some(quota)).unwrap();
+        let mail = message("a@remote.test", &[ACCOUNT], &text);
+        let (responses, server) = server.session(&mail).await;
+        let taken = stored.iter().any(|count| *count > 0);
+        assert_eq!(accepted(&responses), usize::from(taken), "{responses:?}");
+        assert_eq!(
+            ["INBOX", "A", "B"].map(|folder| server.stored(ACCOUNT, folder)),
+            stored
+        );
+    }
+}

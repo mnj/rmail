@@ -1,6 +1,7 @@
 //! Session-level tests driving `process_stream` over in-memory streams.
 mod inbound;
 mod sieve;
+mod storing;
 
 use super::{
     ConnectionTrace, ReplyTraceState, ReplyTrackingStream, SmtpService, TRACKING_TEST_EVENTS,
@@ -2511,6 +2512,7 @@ async fn auth_scram_sha256_plus_accepts_tls_exporter_binding_on_tls13() {
             SmtpService::Submission,
             None,
             Some(bindings),
+            None,
             None,
         )
         .await

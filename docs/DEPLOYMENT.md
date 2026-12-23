@@ -776,8 +776,12 @@ policy applies to mail from other servers on port 25, not to signed-in users or 
   deferred with `451 4.7.1` (or filed in Junk when not enforcing). If the policy itself cannot be
   looked up, the message is delivered;
 - a message has one `From` header; more are refused with `554 5.6.0` (also from signed-in clients;
-  over LMTP the message goes to Junk). If that header names authors in several domains, each
-  domain is evaluated and the strictest result counts.
+  over LMTP the message goes to Junk). Every author that a mail app may show is checked, also when
+  the header is malformed. If they are in several domains, each domain is evaluated and the
+  strictest result counts. A `From` with an address that cannot be read goes to Junk.
+
+A header of more than 500 KiB or 5,000 fields is refused with `552 5.3.4`, as Gmail does: filters
+could not read it in full. Over LMTP such a message goes to Junk.
 
 Mail stored in a mailbox starts with `Return-Path` (the envelope sender) and
 `Authentication-Results` (RFC 8601) under this server's host name. Incoming `Return-Path` headers
@@ -915,6 +919,19 @@ minutes; inactive database pools are evicted after fifteen minutes, and at most 
 database pools are retained. This bounds file descriptors and prevents concurrent IMAP, SMTP, and
 admin requests from creating a new connection for every command. A database that is replaced while
 the services run (one account restored from a backup) is noticed the next time it is used.
+Messages for one account are written one after the other, and 64 accounts at a time, so a burst to
+one of them does not hold up the rest. A message waits for its turn for up to five minutes, with at
+most a quarter of `smtp_max_concurrent_sessions` others for the same account; beyond that the
+client gets `451` and sends it again. When the server stops, messages that still wait get `421` at
+once. IMAP `APPEND` takes turns in the same way, for a minute.
+
+When a message reaches some of its recipients and not others, its sender gets a report about the
+rest. A bounce, or mail whose sender domain disowns it, has nobody to tell: if the failure may
+pass, the client gets `451` (or `452` for a full mailbox) and keeps the message
+(`message_wanted_again` in the log). Those that have it already do not get it again when the client
+comes back within a day of its last try (`delivered_earlier`). This needs a `Message-ID` and a
+`Date`, which nearly all mail has: without them the same message cannot be told from a new one, and
+goes to everyone again until it was accepted.
 Never copy a database over one that is in use: use `rmail_ctl backup restore`, which swaps it.
 
 Other programs may deliver into an account's Maildir (`tmp/`, then a rename into `new/`), move
@@ -1797,13 +1814,13 @@ enabling.
   - `envelope "to"` and `:detail` see the address the sender wrote. Mail for `user+detail` needs
     an alias or a catchall that leads to the account.
   - `fileinto` creates missing folders until the account has 1000; mail for further ones goes to
-    the inbox.
+    the inbox. So does a message whose copies cannot all be stored, for example for lack of
+    space: then the inbox gets one copy and the folders none.
   - A script answers a message once (`vacation`). Like failure reports, automatic replies are not
     sent to a sender whose domain disowns the message; this also goes for the vacation setting.
   - Limits: 1 MiB of script, 32 levels of nesting, 64 different actions with 4 redirects among
-    them, and a fixed amount of work for each message, stopped after 4 seconds in any case. A
-    message whose header is over 1 MiB or 10,000 fields is not filtered. Regular expressions are
-    not supported.
+    them, and a fixed amount of work for each message, stopped after 4 seconds in any case. Regular
+    expressions are not supported.
   - Two messages for the same account are filtered at a time, and 16 in all. One that waits
     longer than 10 seconds, or needs more than 2 minutes for all its recipients, is delivered to
     the inbox without its filter (`sieve_script_failed` in the log).

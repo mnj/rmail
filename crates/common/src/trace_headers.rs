@@ -24,15 +24,7 @@ fn line_at(data: &[u8], start: usize) -> &[u8] {
 /// Bytes in the header section, the empty line that ends it included. All of
 /// `data` when there is no empty line.
 pub fn header_len(data: &[u8]) -> usize {
-    let mut position = 0;
-    while position < data.len() {
-        let line = line_at(data, position);
-        position += line.len();
-        if matches!(line, b"\r\n" | b"\n") {
-            return position;
-        }
-    }
-    data.len()
+    crate::mime_section::header_end(data).unwrap_or(data.len())
 }
 
 /// The header fields, each with its continuation lines and line ends.
@@ -58,7 +50,7 @@ pub fn fields(data: &[u8]) -> impl Iterator<Item = &[u8]> {
 /// The value of `field` when it is a `name` header.
 fn value_of<'a>(field: &'a [u8], name: &str) -> Option<&'a [u8]> {
     let colon = field.iter().position(|byte| *byte == b':')?;
-    let found = field[..colon].trim_ascii_end();
+    let found = field[..colon].trim_ascii();
     found
         .eq_ignore_ascii_case(name.as_bytes())
         .then(|| &field[colon + 1..])
@@ -73,6 +65,29 @@ pub fn count(data: &[u8], name: &str) -> usize {
     fields(data)
         .filter(|field| value_of(field, name).is_some())
         .count()
+}
+
+/// The values of the header's `name` fields.
+pub(crate) fn values<'a>(data: &'a [u8], name: &'a str) -> impl Iterator<Item = &'a [u8]> {
+    fields(data).filter_map(move |field| value_of(field, name))
+}
+
+/// The values of the fields that `mail_auth` or this server's own readers
+/// take for `From`: the former overlooks white space anywhere in a name.
+pub(crate) fn from_values(data: &[u8]) -> impl Iterator<Item = &[u8]> {
+    fields(data).filter_map(|field| {
+        let colon = field.iter().position(|byte| *byte == b':')?;
+        let name = field[..colon]
+            .iter()
+            .filter(|byte| !byte.is_ascii_whitespace())
+            .map(u8::to_ascii_lowercase);
+        name.eq(*b"from").then(|| &field[colon + 1..])
+    })
+}
+
+/// How many `From` headers a reader may see.
+pub fn from_count(data: &[u8]) -> usize {
+    from_values(data).count()
 }
 
 /// How many servers say they relayed the message.
@@ -254,6 +269,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_from_header_is_counted_when_any_reader_takes_it_for_one() {
+        for (head, from) in [
+            ("From: a", 1),
+            ("FROM \t: a", 1),
+            ("Fr om: a", 1),
+            ("Fr om: a\r\nno field\r\nFrom: b", 2),
+            ("From: a\r\n From: b", 1),
+            ("X-From: a\r\nFrom-Us: b\r\n: c\r\nFrom", 0),
+        ] {
+            let data = format!("{head}\r\n\r\nFrom: in the body\r\n");
+            assert_eq!(from_count(data.as_bytes()), from, "{head:?}");
+        }
+    }
+
+    #[test]
     fn hops_are_counted_in_the_header_section_only() {
         let message = b"Received: from a\r\n by b\r\nreceived : from c\r\nX-Received: no\r\nSubject: hi\r\n\r\nReceived: in the body\r\n";
         assert_eq!(received_hops(message), 2);
@@ -267,6 +297,7 @@ mod tests {
         assert_eq!(header_len(b"\r\nbody"), 2);
         assert_eq!(header_len(b"A: b\n\nbody"), 6);
         assert_eq!(header_len(b"no end"), 6);
+        assert_eq!(header_len(b"A: b\n\r\nbody\r\n\r\n"), 7);
     }
 
     #[test]

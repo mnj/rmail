@@ -357,6 +357,7 @@ pub fn init_db<P: AsRef<Path>>(path: P) -> Result<()> {
     ensure_tlsrpt_policy_column(path)?;
     conn.execute_batch(crate::two_factor::SCHEMA)?;
     crate::sieve_duplicates::ensure_schema(&conn)?;
+    crate::part_delivered::ensure_schema(&conn)?;
     Ok(())
 }
 

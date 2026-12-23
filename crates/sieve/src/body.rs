@@ -200,10 +200,8 @@ fn parse(message: &[u8]) -> BodyPart {
 }
 
 fn split_message(message: &[u8]) -> (&[u8], &[u8]) {
-    match crate::message::find_header_end(message) {
-        Some((end, body)) => (&message[..end], &message[body..]),
-        None => (message, &[]),
-    }
+    let (head, body) = crate::message::split_header(message);
+    (head, body.unwrap_or_default())
 }
 
 /// The text of an HTML part as displayed: no tags, comments, scripts or
