@@ -117,6 +117,11 @@ pub(crate) async fn handle_password<S: AsyncRead + AsyncWrite + Unpin>(
 /// `AUTH X-RMAIL-WEBMAIL <base64(user NUL secret)>`: the secret must match
 /// the local webmail submission key and the user must be a mailbox. The
 /// caller has checked that the peer is loopback.
+///
+/// All users of webmail, and the scheduled mail of all accounts, share that
+/// address. So whoever knows the secret is neither held to the login
+/// throttle nor counted by it: it cannot be guessed, and an account that no
+/// longer exists says nothing about the others.
 pub(crate) async fn handle_webmail<S: AsyncRead + AsyncWrite + Unpin>(
     reader: &mut BufReader<S>,
     initial_response: Option<&str>,
@@ -139,6 +144,15 @@ pub(crate) async fn handle_webmail<S: AsyncRead + AsyncWrite + Unpin>(
         }
     };
     if !rmail_common::runtime::constant_time_eq(secret, key.as_bytes()) {
+        if let Some(remaining) =
+            peer.and_then(|peer| crate::limits::auth_block_remaining(peer.ip()))
+        {
+            let message = format!(
+                "454 4.7.1 Too many failed auth attempts; try again in {}s\r\n",
+                remaining.as_secs()
+            );
+            return failure(reader, message.as_bytes()).await;
+        }
         record_failure(peer);
         return failure(reader, b"535 5.7.8 Authentication credentials invalid\r\n").await;
     }
@@ -147,7 +161,6 @@ pub(crate) async fn handle_webmail<S: AsyncRead + AsyncWrite + Unpin>(
     let mailbox = match rmail_common::auth::lookup_mailbox(db_path, &normalized).await {
         Ok(Some(mailbox)) => mailbox,
         Ok(None) => {
-            record_failure(peer);
             return failure(reader, b"535 5.7.8 Authentication credentials invalid\r\n").await;
         }
         Err(error) => {

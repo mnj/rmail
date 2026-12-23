@@ -2798,6 +2798,44 @@ fn webmail_auth(mail_root: &std::path::Path, user: &str, wrong: bool) -> Vec<u8>
     format!("EHLO localhost\r\nAUTH X-RMAIL-WEBMAIL {token}\r\n").into_bytes()
 }
 
+/// Webmail and the scheduled mail of every account come from one address, so
+/// one deleted account must not lock the others out.
+#[tokio::test]
+async fn webmail_is_not_held_to_the_login_throttle() {
+    // An address no other test uses: the throttle is shared.
+    let peer = "127.0.0.77:40000";
+    let ip = "127.0.0.77".parse().unwrap();
+    let auth = |user: &'static str, wrong| {
+        run_session_from(
+            b"QUIT\r\n".to_vec(),
+            SmtpService::Submission,
+            peer,
+            move |root| webmail_auth(root, user, wrong),
+        )
+    };
+    for _ in 0..12 {
+        let (gone, _) = auth("gone@example.test", false).await;
+        assert!(gone.iter().any(|l| l.starts_with("535 5.7.8")), "{gone:?}");
+    }
+    assert!(crate::limits::auth_block_remaining(ip).is_none());
+
+    // Wrong secrets count, and are all that is locked out.
+    for _ in 0..5 {
+        auth("user@example.test", true).await;
+    }
+    assert!(crate::limits::auth_block_remaining(ip).is_some());
+    let (wrong, _) = auth("user@example.test", true).await;
+    assert!(
+        wrong.iter().any(|l| l.starts_with("454 4.7.1")),
+        "{wrong:?}"
+    );
+    let (right, _) = auth("user@example.test", false).await;
+    assert!(
+        right.iter().any(|l| l.starts_with("235 2.7.0")),
+        "{right:?}"
+    );
+}
+
 #[tokio::test]
 async fn local_webmail_submits_as_its_user_over_loopback_only() {
     let message = b"MAIL FROM:<user@example.test>\r\nRCPT TO:<postmaster@example.test>\r\nDATA\r\nFrom: user@example.test\r\nTo: postmaster@example.test\r\nSubject: hi\r\n\r\nhello\r\n.\r\nQUIT\r\n".to_vec();

@@ -767,13 +767,6 @@ impl Session {
                 )
                 .await;
             }
-            if let Some(remaining) = self.peer.and_then(|peer| auth_block_remaining(peer.ip())) {
-                let message = format!(
-                    "454 4.7.1 Too many failed auth attempts; try again in {}s\r\n",
-                    remaining.as_secs()
-                );
-                return reply(reader, message.as_bytes()).await;
-            }
             let outcome = authenticate::handle_webmail(
                 reader,
                 initial,
