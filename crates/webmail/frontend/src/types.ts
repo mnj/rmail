@@ -79,7 +79,39 @@ export type SendResult = { message_id: string; saved_copy: boolean; scheduled: S
 
 /** `Name <address>`, or the address alone. */
 export const formatAddress = (name: string, email: string) =>
-  name.trim() ? `${/[",;<>@]/.test(name) ? `"${name.replace(/"/g, '')}"` : name.trim()} <${email}>` : email;
+  name.trim() ? `${/[",;<>@\\]/.test(name) ? `"${name.trim().replace(/["\\]/g, '\\$&')}"` : name.trim()} <${email}>` : email;
+
+/**
+ * The parts of a recipient field between its separators, as they are written.
+ * One in a quoted name (`"Doe, Jo" <jo@x>`) separates nothing. Only quotes
+ * around a whole name count: with a stray one, as in `5" pipe`, two recipients
+ * must not become one, of which only the last would get the message.
+ */
+export function addressParts(value: string): string[] {
+  const parts: string[] = [];
+  const afterName = /\s*(?:[<,;]|$)/y;
+  let start = 0;
+  let blank = true;
+  for (let at = 0; at < value.length; at++) {
+    if (',;\n'.includes(value[at])) {
+      parts.push(value.slice(start, at));
+      start = at + 1;
+      blank = true;
+    } else if (blank && value[at] === '"') {
+      let end = at + 1;
+      while (end < value.length && value[end] !== '"') end += value[end] === '\\' ? 2 : 1;
+      afterName.lastIndex = end + 1;
+      if (end < value.length && afterName.test(value)) at = end;
+      blank = false;
+    } else if (value[at].trim()) {
+      blank = false;
+    }
+  }
+  return [...parts, value.slice(start)];
+}
+
+/** The addresses in a recipient field. */
+export const addressList = (value: string) => addressParts(value).map((part) => part.trim()).filter(Boolean);
 
 export type Api = <T>(url: string, options?: RequestInit) => Promise<T>;
 
@@ -115,9 +147,23 @@ export const hasFlag = (flags: string[], flag: string) => flags.some((f) => f.to
 
 /** "Jonas Berg <jonas@x>" -> { name: "Jonas Berg", address: "jonas@x" }. */
 export function splitAddress(value: string): { name: string; address: string } {
-  const match = /^\s*"?([^"<]*?)"?\s*<([^>]+)>\s*$/.exec(value);
-  if (match) return { name: match[1].trim() || match[2], address: match[2] };
-  return { name: value.trim(), address: value.trim() };
+  const text = value.trim();
+  const open = text.lastIndexOf('<');
+  const address = text.slice(open + 1, -1);
+  if (open >= 0 && text.endsWith('>') && address && !address.includes('>')) {
+    const name = text.slice(0, open).trim();
+    const quoted = /^"((?:\\.|[^"\\])*)"$/.exec(name);
+    const plain = quoted ? quoted[1].replace(/\\(.)/g, '$1') : name.replace(/^"/, '').replace(/"$/, '');
+    if (quoted || !/["<]/.test(plain)) return { name: plain.trim() || address, address };
+  }
+  return { name: text, address: text };
+}
+
+/** Whom reply-all adds to the one replied to: every other recipient but `self`. */
+export function otherRecipients(message: Pick<MessageDetail, 'from' | 'reply_to' | 'to' | 'cc'>, self: string): string[] {
+  const addressOf = (value: string) => splitAddress(value).address.toLowerCase();
+  const known = [self.toLowerCase(), addressOf(message.reply_to || message.from)];
+  return [...addressList(message.to), ...addressList(message.cc)].filter((one) => !known.includes(addressOf(one)));
 }
 
 export function formatSize(bytes: number): string {
