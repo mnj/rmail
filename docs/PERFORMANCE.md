@@ -43,6 +43,27 @@ benchmark focused on steady-state operations rather than mixing setup cost into 
 - Storage use is a running total kept by triggers. It is recounted when another program changed a
   folder, and before a message is refused.
 
+### Lists, counts and single messages
+
+An IMAP session numbers every message of a folder, so SELECT reads all of them. Webmail and JMAP ask
+for one page, one message or a count, and read only that (`crates/common/src/folder_view.rs`,
+`crates/common/src/jmap/store.rs`):
+
+- Each folder row holds its totals (messages, unread, deleted, bytes), kept by triggers like the
+  storage use and recounted at the same occasions.
+- A page is read from an index in the order of the list. Going to the middle walks over the index
+  entries before it, but reads no message there.
+- Email/query reads emails in the order of the result until the page is full, when the sort is by
+  `receivedAt` and no condition needs a message file or the rest of a thread. A small folder of a
+  large account is read as a whole and sorted instead. Every other query looks at all emails the
+  filter may match, but only at the columns it needs. Both decide with the same code. Such a scan
+  has a larger page cache (16 MB instead of 2): it looks emails up in random order.
+- Mailbox/get counts emails and threads, which takes a walk through the indexes of the whole
+  account. Clients ask for it after every change, and it still grows with the mailbox.
+
+Tests compare these answers with loading everything, on randomly built mailboxes, and check that the
+work of a request (`sqlite_pool::work`, in test builds only) does not grow with the folder.
+
 ### Why the account database does not use WAL
 
 A write-ahead log would let deliveries commit while a session reads a large folder, with one sync
@@ -60,6 +81,57 @@ per commit instead of several. The database keeps the rollback journal for now, 
 Backups (`VACUUM INTO`), file permissions and deleted accounts already handle a WAL database. With
 that directory sync added, the switch is worth measuring.
 
+## Webmail, JMAP and ActiveSync on a large mailbox
+
+```bash
+cargo build --release -p rmail_ctl -p rmail_webmail -p rmail_imapd
+python3 scripts/bench/mailbox.py --bin target/release --messages 100000
+```
+
+The script makes a throwaway mail root with one account of 200 folders and that many messages in
+the inbox, starts the two services on loopback ports and times the requests a mail app makes. Run it
+with the binaries of two revisions to compare them. `--search` also searches the inbox, after the
+index has been filled. `--root` keeps the mailbox for the next run; a newer revision upgrades it.
+
+Before and after pages, messages and counts were read from indexes, with 100,000 messages in the
+inbox and SQLite 3.54.1. The mailbox was in memory, on a busy machine: each time is the best median
+of five alternating runs. Rows are those SQLite returned to the program.
+
+| Request | Before | After | Rows |
+|---|---|---|---|
+| Webmail: open the inbox | 100 ms | 2 ms | 100,000 → 260 |
+| Webmail: scroll to the middle | 94 ms | 3 ms | 100,000 → 260 |
+| Webmail: scroll to the end | 99 ms | 5 ms | 100,000 → 260 |
+| Webmail: open a message | 94 ms | 1 ms | 100,000 → 210 |
+| Webmail: unread counts of all folders | 128 ms | 4 ms | 105,000 → 605 |
+| Webmail: refresh, nothing changed | 226 ms | 6 ms | 205,000 → 865 |
+| Webmail: mark a message read | 1 ms | 1 ms | 210 → 210 |
+| Webmail: move 100 and show the folder | 129 ms | 51 ms | 101,000 → 1,100 |
+| Webmail: search, rare word | 187 ms | 67 ms | 400,000 → 300,000 |
+| Webmail: search, common word | 241 ms | 126 ms | 443,000 → 343,000 |
+| JMAP: Mailbox/get | 384 ms | 85 ms | 105,000 → 222,000 |
+| JMAP: Email/query, first page | 723 ms | 6 ms | 104,000 → 656 |
+| JMAP: Email/query, with total | 727 ms | 15 ms | 104,000 → 658 |
+| JMAP: Email/query, middle | 777 ms | 42 ms | 104,000 → 51,000 |
+| JMAP: Email/query, anchor in the middle | 733 ms | 42 ms | 104,000 → 51,000 |
+| JMAP: Email/query, conversations | 735 ms | 80 ms | 104,000 → 101,000 |
+| JMAP: Email/query, subject | 699 ms | 221 ms | 104,000 → 101,000 |
+| JMAP: Email/get, 50 for a list | 490 ms | 5 ms | 104,000 → 457 |
+| JMAP: conversation view | 964 ms | 12 ms | 209,000 → 1,200 |
+| JMAP: Email/set, mark one read | 1,841 ms | 10 ms | 417,000 → 1,400 |
+| JMAP: Email/changes, Mailbox/get and Email/query after it | 2,964 ms | 110 ms | 726,000 → 224,000 |
+
+The rows were counted with SQLite 3.41. `rmail_webmail` needed at most 52 MiB instead of 414 up to
+the end of the JMAP requests. Email/changes with nothing new (3.5 ms, most of it checking the
+password), ActiveSync Sync and IMAP SELECT (0.12 s each) did not change: the last two still read
+the folder.
+
+The upgrade to this schema (version 6) runs when an account is first opened. For this mailbox it
+took 0.9 to 2 s in memory, and 3 to 25 s on a hard disk that others kept busy. Each index is made
+in its own transaction, so that others can write in between. They waited at most 0.33 s in memory
+and usually 1 to 6 s on that disk, once 14 s. A writer gives up after 5 s: a delivery is then
+refused for now, and the sending server tries again.
+
 ## Atomic queue publication
 
 ```bash
@@ -69,6 +141,30 @@ cargo bench -p rmail_common --bench queue_publication
 This measures complete message and control-sidecar publication into a fresh spool at 4 KiB, 1 MiB,
 and 16 MiB. Each iteration uses a separate temporary mail root, so old spool entries cannot make
 later samples cheaper or more expensive.
+
+## Finding the next queued message
+
+```bash
+cargo bench -p rmail_queue_manager --bench claim
+```
+
+This prints how long the outbound worker takes to claim from queues of 1,000, 10,000 and 50,000
+messages, half of them waiting for a retry: the first message after a start, the following ones, a
+claim while every destination is at its limit, and looking again after someone else changed the
+queue. The queue is on `TMPDIR`.
+
+Milliseconds per claim, before and with the index, on a file system in memory:
+
+| Messages | Every claim, before | First | Next | All at their limit | Looking again |
+|---|---|---|---|---|---|
+| 1,000 | 12 | 12 | 0.04 | 0.6 | 2 |
+| 10,000 | 118 | 118 | 0.04 | 0.6 | 21 |
+| 50,000 | 592 | 553 | 0.04 | 0.5 | 120 |
+
+The worker remembers what it read in the queue directory, sorted by delivery order and destination.
+The files stay the only truth: what is about to be claimed is read again under the spool lock, and
+the directory is listed again when it changed and once a minute. `crates/queue-manager/src/index.rs`
+explains why this survives crashes, several workers and files changed by hand.
 
 ## Smoke validation
 
