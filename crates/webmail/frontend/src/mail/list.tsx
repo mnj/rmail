@@ -148,7 +148,7 @@ export function List({ mail, offline, searchRef, canSearchMeaning, awayNote, onA
           const rows = (
             <ul role="list" aria-label={group.label || 'Messages'}>
               {group.rows.map((m) => (
-                <Guard key={refKey(m)} fallback={() => (
+                <Guard key={refKey(m)} of={m} fallback={() => (
                   <li data-ref={refKey(m)} className={`row ${mail.openIs(m) ? 'selected' : ''}`}><a className="row-main" href={formatRoute({ view: 'mail', folder: m.folder, query: list.query, meaning: list.meaning, message: { uid: m.uid, uidvalidity: m.uidvalidity } })}>This message could not be shown.</a></li>
                 )}>{() => <MessageRow m={m} query={list.query} meaning={list.meaning}
                   folder={current} outgoing={mail.outgoing} today={today} open={mail.openIs(m)} ticked={mail.checkedKeys.has(refKey(m))} actions={actions} />}</Guard>

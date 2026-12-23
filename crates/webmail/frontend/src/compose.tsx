@@ -41,6 +41,17 @@ export type ComposeSeed = {
   draft_folder?: string;
 };
 
+/**
+ * What was typed and chosen in a window that failed, to go on with in a new
+ * one. Also how it was to be protected: it must not go out open for that.
+ */
+export type Typed = {
+  to: string; cc: string; bcc: string; subject: string; format: Format; text: string; html: string;
+  identityId: string; security: Security; technology: Technology | null;
+  uploads: Upload[]; stored: Stored[]; links: Linked[];
+  draft: { uid?: number; uidvalidity?: number; folder?: string }; drafts: Set<string>;
+};
+
 const prefixed = (subject: string, prefix: 'Re' | 'Fwd') =>
   new RegExp(`^${prefix}:`, 'i').test(subject.trim()) ? subject.trim() : `${prefix}: ${subject.trim()}`;
 
@@ -227,11 +238,15 @@ export type ComposeHandle = {
   putAway: () => Promise<'saved' | 'nothing' | 'stuck'>;
   /** Whether that draft is the message being written, as it is or as it was saved before. */
   writes: (folder: string, uid: number) => boolean;
+  typed: () => Typed;
   focus: () => void;
 };
 
-export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onSent, crypto, minimized, full, onMinimize, handle }: {
-  api: Api; from: string; seed: ComposeSeed; prefs: ComposePrefs; identities: Identity[];
+export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onSent, crypto, minimized, full, onMinimize, handle, typed }: {
+  api: Api; from: string; seed: ComposeSeed;
+  /** What a window that failed had in it, in place of what the seed says. */
+  typed?: Typed;
+  prefs: ComposePrefs; identities: Identity[];
   onClose: (note?: string) => void;
   /** Sent, or saved; `replaced` is the draft that is gone with it. */
   onSent: (result?: SendResult, replaced?: number) => void;
@@ -244,35 +259,36 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
   crypto?: Crypto;
 }) {
   const kinds = crypto ? technologies(crypto) : [];
-  const [security, setSecurity] = useState<Security>('none');
-  const [technology, setTechnology] = useState<Technology | null>(null);
+  const [security, setSecurity] = useState<Security>(typed?.security ?? 'none');
+  const [technology, setTechnology] = useState<Technology | null>(typed?.technology ?? null);
   const tech: Technology | undefined = technology && kinds.includes(technology) ? technology : kinds[0];
   const defaultIdentity = identities.find((i) => i.email.toLowerCase() === from.toLowerCase()) || identities[0];
-  const [identityId, setIdentityId] = useState(defaultIdentity?.id || '');
+  const [identityId, setIdentityId] = useState(typed?.identityId ?? (defaultIdentity?.id || ''));
   const identity = identities.find((i) => i.id === identityId);
   const isDraft = seed.draft_uid !== undefined;
-  const [format, setFormat] = useState<Format>(seed.format || prefs.format);
-  const [to, setTo] = useState(seed.to || '');
-  const [cc, setCc] = useState(seed.cc || '');
-  const [bcc, setBcc] = useState(seed.bcc || '');
-  const [showCopies, setShowCopies] = useState(Boolean(seed.cc || seed.bcc));
-  const [subject, setSubject] = useState(seed.subject || '');
+  const [format, setFormat] = useState<Format>(typed?.format ?? (seed.format || prefs.format));
+  const [to, setTo] = useState(typed?.to ?? (seed.to || ''));
+  const [cc, setCc] = useState(typed?.cc ?? (seed.cc || ''));
+  const [bcc, setBcc] = useState(typed?.bcc ?? (seed.bcc || ''));
+  const [showCopies, setShowCopies] = useState(Boolean(cc || bcc));
+  const [subject, setSubject] = useState(typed?.subject ?? (seed.subject || ''));
   const [text, setText] = useState(() => {
+    if (typed) return typed.text;
     if (isDraft) return seed.text || '';
     // New text: the signature goes above a quote.
     return signatureText(defaultIdentity) + (seed.text || '');
   });
-  const initialHtml = useRef(isDraft ? seed.html || textToHtml(seed.text || '') : `<div><br></div>${signatureHtml(defaultIdentity)}${seed.html || ''}`);
-  const [uploads, setUploads] = useState<Upload[]>([]);
+  const initialHtml = useRef(typed ? typed.html : isDraft ? seed.html || textToHtml(seed.text || '') : `<div><br></div>${signatureHtml(defaultIdentity)}${seed.html || ''}`);
+  const [uploads, setUploads] = useState<Upload[]>(typed?.uploads ?? []);
   // Files too large to attach, sent as download links instead.
   const [linkSettings, setLinkSettings] = useState<FileListing | null>(null);
-  const [links, setLinks] = useState<Linked[]>([]);
+  const [links, setLinks] = useState<Linked[]>(typed?.links ?? []);
   const [offer, setOffer] = useState<File[] | null>(null);
   const [linking, setLinking] = useState<{ name: string; sent: number; size: number } | null>(null);
   useEffect(() => { api<FileListing>('/api/files').then(setLinkSettings).catch(() => setLinkSettings(null)); }, [api]);
-  const [stored, setStored] = useState<Stored[]>(seed.stored || []);
+  const [stored, setStored] = useState<Stored[]>(typed?.stored ?? (seed.stored || []));
   /** The draft this is saved as; `folder` once this window has saved it. */
-  const [draft, setDraft] = useState<{ uid?: number; uidvalidity?: number; folder?: string }>({ uid: seed.draft_uid, uidvalidity: seed.draft_uidvalidity });
+  const [draft, setDraft] = useState<{ uid?: number; uidvalidity?: number; folder?: string }>(typed?.draft ?? { uid: seed.draft_uid, uidvalidity: seed.draft_uidvalidity });
   const draftUid = draft.uid;
   const [busy, setBusy] = useState<'send' | 'draft' | null>(null);
   const [error, setError] = useState('');
@@ -284,11 +300,11 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
   const bodyRef = useRef<HTMLTextAreaElement>(null);
   const editorRef = useRef<EditorHandle>(null);
   /** Counts changes: what is typed while a save is under way is not in it. */
-  const revision = useRef(0);
+  const revision = useRef(typed ? 1 : 0);
   const savedRevision = useRef(0);
   const unsaved = () => revision.current !== savedRevision.current;
   /** Every draft this message has been, by folder and UID: the list may still show one that was replaced. */
-  const [drafts] = useState(() => new Set(seed.draft_uid !== undefined && seed.draft_folder ? [`${seed.draft_uid}/${seed.draft_folder}`] : []));
+  const [drafts] = useState(() => typed?.drafts ?? new Set(seed.draft_uid !== undefined && seed.draft_folder ? [`${seed.draft_uid}/${seed.draft_folder}`] : []));
   // AI writing suggestions: offered by the server and turned on by the user.
   const aiOn = Boolean(prefs.ai?.available && prefs.ai_suggestions);
   const subjectRef = useRef(subject);
@@ -536,6 +552,9 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
   });
 
   useBack(full && !minimized ? () => onMinimize(true) : undefined);
+  /** Also what the drawing that fails was about: the last letter is in it. */
+  const fields = useRef<Omit<Typed, 'html'>>(null!);
+  fields.current = { to, cc, bcc, subject, format, text, identityId, security, technology, uploads, stored, links, draft, drafts };
   useImperativeHandle(handle, () => ({
     putAway: async () => {
       if (busyRef.current === 'draft') await saving.current;
@@ -545,6 +564,12 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
       }
       if (!unsaved() || !latest.current.hasContent()) return 'nothing';
       return (await latest.current.save(true)) ? 'saved' : 'stuck';
+    },
+    typed: () => {
+      // The editor may be what failed: then its text as it began, or was last saved.
+      let html = initialHtml.current;
+      try { html = editorRef.current?.getHTML() ?? html; } catch { /* that */ }
+      return { ...fields.current, html };
     },
     writes: (folder, uid) => drafts.has(`${uid}/${folder}`),
     focus,

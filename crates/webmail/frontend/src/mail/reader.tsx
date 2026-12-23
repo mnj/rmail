@@ -197,12 +197,12 @@ export function Reader({ api, mail, address, own: addresses, canSend, crypto, or
                   ? <div className="reader-error" role="alert"><p>{open.error}</p><button className="secondary" onClick={mail.retryOpen}>Try again</button></div>
                   : <p className="muted part-loading" role="status">Loading…</p>}
               </header>
-            ) : <Guard fallback={(again) => (
+            ) : <Guard of={selected} fallback={(again) => (
               // The bar above still works: archive it, go on to the next, look at the source.
               <header className="letter-head">
                 <h1 className="subject-line" tabIndex={-1} ref={mail.headingRef}>{brief(selected.subject, 200) || '(no subject)'}</h1>
                 <NotShown what="This message">
-                  <button className="secondary" onClick={again}>Try again</button>
+                  <button className="secondary" onClick={() => { again(); mail.retryOpen(); }}>Try again</button>
                   {openRef && <button className="secondary" onClick={() => onSource(openRef)}>View source</button>}
                 </NotShown>
               </header>

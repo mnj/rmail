@@ -2,7 +2,7 @@
 // being written, and what the views share. Mail itself is in mail/.
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { folderPath, isShownElsewhere } from './api';
-import { ComposeHandle, ComposeSeed, ComposeWindow, draftSeed, forwardSeed, replySeed } from './compose';
+import { ComposeHandle, ComposeSeed, ComposeWindow, Typed, draftSeed, forwardSeed, replySeed } from './compose';
 import { useOffline } from './connection';
 import type { ContactSeed } from './contacts';
 import { useCrypto } from './crypto/hook';
@@ -82,6 +82,8 @@ export function Shell({ api, address, canSend, files, onLogout }: { api: Api; ad
   const [compose, setCompose] = useState<{ seed: ComposeSeed; id: number } | null>(null);
   const [minimized, setMinimized] = useState(false);
   const writing = useRef<ComposeHandle>(null);
+  /** What was typed in a window that then failed, and which one that was. */
+  const kept = useRef<{ id: number; typed: Typed } | null>(null);
   const composeCount = useRef(0);
   /** What had the focus before the window opened, to give it back. */
   const opener = useRef<Element | null>(null);
@@ -221,16 +223,17 @@ export function Shell({ api, address, canSend, files, onLogout }: { api: Api; ad
         {route.view !== 'mail' && <Part key={route.view} title={viewTitles[route.view]}>{page()}</Part>}
       </main>
       {compose && (
-        <Guard key={compose.id} fallback={(again) => (
+        <Guard key={compose.id} onFail={() => { if (writing.current) kept.current = { id: compose.id, typed: writing.current.typed() }; }} fallback={(again) => (
           <section className="compose" role="dialog" aria-label="Message">
             <NotShown what="This message"><button className="secondary" onClick={again}>Try again</button><button className="secondary" onClick={() => { setCompose(null); mail.mailWritten(); }}>Close</button></NotShown>
-            <p className="muted small">What was saved of it before is in Drafts.</p>
+            <p className="muted small">What you wrote is kept for “Try again”. If you close this, only what was saved before is in Drafts.</p>
           </section>
         )}>{() => <ComposeWindow
           handle={writing}
           api={api}
           from={address}
           seed={compose.seed}
+          typed={kept.current?.id === compose.id ? kept.current.typed : undefined}
           prefs={prefs ?? { format: 'html', language: '', undo_seconds: 10, ai_suggestions: false }}
           identities={identities ?? []}
           minimized={minimized}

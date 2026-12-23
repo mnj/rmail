@@ -573,6 +573,10 @@ const checks = {
       expect((await page.locator('.message-list .row').count()) > 10 && await page.isVisible('.reader-actions button:has-text("Reply")') === bar, 'more than the message is gone');
       await page.reload(); await page.waitForSelector('.reader [role=alert]:has-text("could not be shown")');
       await mend();
+      if (bar) {
+        // Asked for again, not only drawn again.
+        await page.click('.reader button:has-text("Try again")'); await page.waitForSelector('.letter-head h1:has-text("Sample 01")'); await page.waitForSelector('.sheet');
+      }
       await openRow(page, 'Sample 02');
       expect(!(await page.isVisible('.reader [role=alert]')), 'the next message is not shown');
     }
@@ -581,21 +585,40 @@ const checks = {
     await page.reload(); await page.waitForSelector('.message-list .row:has-text("could not be shown")');
     expect((await page.locator('.message-list .subject').count()) > 10, 'one row takes the others with it');
     await mend();
+    await page.click('button[aria-label=Refresh]'); await page.waitForSelector('.message-list .row:has-text("could not be shown")', { state: 'detached' });
     mend = await change('**/api/folders/INBOX/messages?*', ({ messages }) => { messages[0].flags = null; });
     await page.reload(); await page.waitForSelector('.message-list .row:has-text("could not be shown")');
     await page.click('.list-head input[type=checkbox]'); await page.waitForSelector('.mailbox [role=alert]:has-text("This list could not be shown")');
     expect(await page.isVisible('.folders a:has-text("Sent")'), 'the folders go with the list');
     await mend();
     await page.click('.mailbox button:has-text("Try again")'); await page.waitForSelector('.message-list .row');
-    // What is being written.
-    await ask(page, 'POST', '/api/drafts', { to: ['x@y.test'], subject: 'Sample draft', text: 'x' });
-    await go(page, '#/mail/Drafts', '.list-head h1:has-text("Drafts")'); await page.waitForSelector('.message-list .row');
-    mend = await change(detail, (m) => { m.subject = 5; });
-    await page.click('.message-list .row-main >> nth=0'); await page.click('.reader-actions button:has-text("Edit draft")');
+    // What is being written: it is there again, and how it was to be sent.
+    await go(page, '#/mail/INBOX', '.message-list .row');
+    await page.keyboard.press('c'); await page.waitForSelector('.compose .editor-root');
+    await page.fill('.address-field:has-text("To") input', '"Doe, Jo" <jo@x.test>, b@x.test');
+    await page.click('.compose button:has-text("Cc/Bcc")'); await page.fill('.address-field:has-text("Bcc") input', 'c@x.test');
+    await page.click('.compose .editor-root'); await page.keyboard.type('Hello from before.');
+    const security = page.locator('.compose select[aria-label="Sign or encrypt"]');
+    const protects = await security.count() > 0;
+    if (protects) await security.selectOption('encrypt');
+    const breakAt = (text) => page.evaluate((text) => { const { trim } = String.prototype; window.mend = () => { String.prototype.trim = trim; }; String.prototype.trim = function () { if (String(this) === text) throw new Error('On purpose'); return trim.call(this); }; }, text);
+    await breakAt('Sample break');
+    await page.locator('.compose-fields label:has-text("Subject") input').pressSequentially('Sample break');
     await page.waitForSelector('.compose [role=alert]:has-text("This message could not be shown")');
-    await page.click('.compose button:has-text("Close")');
-    expect(!(await page.isVisible('.compose')), 'what could not be shown cannot be closed');
-    await mend();
+    // Not while the reason is still there, and it is kept for the next time.
+    await page.click('.compose button:has-text("Try again")'); await page.waitForSelector('.compose [role=alert]:has-text("This message could not be shown")');
+    await page.evaluate(() => window.mend());
+    await page.click('.compose button:has-text("Try again")'); await page.waitForSelector('.compose .editor-root');
+    const again = {
+      to: await page.inputValue('.address-field:has-text("To") input'), bcc: await page.inputValue('.address-field:has-text("Bcc") input'),
+      subject: await page.inputValue('.compose-fields label:has-text("Subject") input'), text: (await page.textContent('.compose .editor-root')).includes('Hello from before.'), security: protects ? await security.inputValue() : 'encrypt',
+    };
+    expect(JSON.stringify(again) === JSON.stringify({ to: '"Doe, Jo" <jo@x.test>, b@x.test', bcc: 'c@x.test', subject: 'Sample break', text: true, security: 'encrypt' }), `after Try again, there is ${JSON.stringify(again)}`);
+    await breakAt('Sample breaks');
+    await page.locator('.compose-fields label:has-text("Subject") input').press('End'); await page.keyboard.type('s');
+    await page.waitForSelector('.compose [role=alert]:has-text("This message could not be shown")');
+    await page.evaluate(() => window.mend());
+    await page.click('.compose button:has-text("Close")'); await page.waitForSelector('.compose', { state: 'detached' });
     // Another view, and what is left when everything fails.
     mend = await change('**/api/tasks*', (json) => { for (const list of [json, ...Object.values(json)]) if (Array.isArray(list)) list.forEach((one) => { one.summary = {}; }); });
     await go(page, '#/tasks', 'main [role=alert]:has-text("Tasks could not be shown")');

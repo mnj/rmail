@@ -297,7 +297,7 @@ const Drawn = ({ draw }: { draw: () => React.ReactNode }) => draw();
  * without this React takes everything off the screen, also after a reload. It
  * is tried again when `of` changes: another message, a list that was loaded again.
  */
-export class Guard extends React.Component<{ of?: unknown; fallback: (again: () => void) => React.ReactNode; children: () => React.ReactNode }, { failed: boolean }> {
+export class Guard extends React.Component<{ of?: unknown; onFail?: () => void; fallback: (again: () => void) => React.ReactNode; children: () => React.ReactNode }, { failed: boolean }> {
   state = { failed: false };
 
   static getDerivedStateFromError() {
@@ -308,7 +308,12 @@ export class Guard extends React.Component<{ of?: unknown; fallback: (again: () 
     if (this.state.failed && before.of !== this.props.of) this.setState({ failed: false });
   }
 
+  /** What failed is still there while this is drawn the first time: `onFail` can take from it what must not be lost. */
+  private told = false;
+
   render() {
+    if (this.state.failed && !this.told) this.props.onFail?.();
+    this.told = this.state.failed;
     return this.state.failed ? this.props.fallback(() => this.setState({ failed: false })) : <Drawn draw={this.props.children} />;
   }
 }
