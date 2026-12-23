@@ -78,9 +78,9 @@ ssh -L 8080:127.0.0.1:8080 you@mail.example.com
 ```
 
 and browse to `https://localhost:8080` (with `https://`; it does not answer plain HTTP). The
-certificate is self-signed until step 6, so the browser warns once. The **Setup checklist** on the
-overview tracks the rest of this guide, looking up your DNS records and checking port 25 and the
-blocklists itself.
+certificate is self-signed until step 6, so the browser warns once. The **Security and
+setup check** on the overview follows the rest of this guide: it says what is still missing and links
+to the page where each thing is done.
 
 Keep the console on loopback. If you must expose it, put it on an address only you can reach with
 `global.listeners.admin`.
@@ -221,14 +221,25 @@ console's settings; see [Backup and restore](#backup-and-restore).
 
 - Sign in at `https://mail.example.com` and write to an address at another provider, then answer
   it from there.
-- The console's **Setup checklist** should have nothing required left. DNS changes can take until
-  the old record's TTL runs out to show.
 - **Domains & DNS → Test a message** checks the DKIM, SPF and DMARC of what you send.
 - `sudo rmail_ctl watch` shows SMTP connections as they happen, and `journalctl -u 'rmail_*' -p
   warning` what has gone wrong.
 
 Mail apps sign in with the full address: IMAP `mail.example.com` port 993, SMTP
 `mail.example.com` port 465, both with SSL/TLS.
+
+### 12. Check your setup
+
+```bash
+sudo rmail_ctl doctor
+```
+
+goes through the whole server (ports, certificate, DNS records, backups, accounts, file permissions,
+the queue) and lists what it finds with the worst first, each with what it means and how to fix it.
+The console's overview shows the same list as **Security and setup check**, with links to the right
+page. There should be no problems and no warnings left; advice is up to you. DNS changes can take
+until the old record's TTL runs out to show. Run it again after larger changes, or let your
+monitoring do so: see [Security and setup check](#security-and-setup-check).
 
 ## Running the command-line tools
 
@@ -252,6 +263,46 @@ sudo rmail_ctl service restart --unit smtpd --unit imapd   # some of them
 
 `start` and `restart` look again after a few seconds and fail, naming the service, when one has
 stopped again.
+
+## Security and setup check
+
+`sudo rmail_ctl doctor` and the console's overview run the same checks. They change nothing, send no
+mail and can run at any time. Every finding is one of these:
+
+| Result | Meaning | Exit code |
+| --- | --- | --- |
+| Problem | Something does not work, or is unsafe, now | 2 |
+| Warning | Part of it does not work, or it will go wrong | 1 |
+| Advice | Works as it is and could be better | 0 |
+| Not checked | There was no telling; the text says why. This does not mean that it is wrong | 0 |
+| OK | In order | 0 |
+
+The exit code is that of the worst finding, and 3 when the check could not run at all (no database,
+no permission, a wrong option).
+
+```bash
+sudo rmail_ctl doctor --domain example.com     # only this domain's DNS records and addresses
+sudo rmail_ctl doctor --no-network             # leave out DNS and connections
+sudo rmail_ctl doctor --json                   # for monitoring
+sudo rmail_ctl doctor --dismiss sending_limits # advice you do not want; --restore shows it again
+```
+
+In the JSON, `summary` counts the findings and `checks` lists them. A check's `id` (`backup`,
+`spf:example.com`) stays the same between versions. Only advice can be dismissed, on the command
+line or in the console, and it returns when it grows into a warning or a problem.
+
+What the check cannot do from inside the server:
+
+- **Whether port 25 can be reached from outside.** It says so when another mail server has connected
+  in the last week. Otherwise try it from a machine on another network, such as a computer at home
+  or a phone's hotspot (many of those block port 25 themselves, so a failure there proves little):
+  `nc -vz mail.example.com 25`, or send yourself a message from another provider.
+- **Whether port 25 works outwards, and blocklists.** Only others can tell. `rmail_ctl doctor` does
+  not ask them; it uses the result of the [deliverability checks](#deliverability-checks) that the
+  console makes every half hour, if that is less than a day old.
+
+The console remembers DNS answers for half an hour and shows when it looked. **Check again** looks
+everything up anew, at most every 15 seconds.
 
 ## Logs
 
@@ -652,7 +703,7 @@ the system trust store to use a relay with an internal certificate. MTA-STS and 
 relay.
 
 When a relay refuses the username or password, its mail stays in the queue instead of bouncing.
-The console lists the relay under **Needs attention** and marks the route on the **Routing** page,
+The console's setup check names the relay and marks the route on the **Routing** page,
 and `rmail_outbound` logs `relay_login_refused`. Correct the route and the waiting messages go out
 at their next retry, or at once with **Retry now** on the **Delivery** page.
 
@@ -831,15 +882,9 @@ looks every one of them up, with the server's own resolver. Each record is marke
 
 Records are judged by what they do rather than by their text, so an SPF record of your own that
 covers the server is fine. The checks run every 30 minutes and when you press **Check again**;
-broken required records (MX, SPF, DKIM, DMARC) appear under **Needs attention** on the overview and
-are logged by `rmail_web` as `dns_check_failed`. A change you just made can take until the record's
+broken required records (MX, SPF, DKIM, DMARC) appear in the overview's
+[setup check](#security-and-setup-check) and are logged by `rmail_web` as `dns_check_failed`. A change you just made can take until the record's
 TTL runs out to show, because the resolver in front of the server remembers the old answer.
-
-The overview's **Setup checklist** builds on the same checks: for the server, a trusted
-certificate, the deliverability checks below, and a feedback-loop address; for each
-domain, MX, SPF, DKIM and DMARC (required), then MTA-STS with TLS reports and the client
-auto-setup records (recommended). DANE, a smarthost and AI writing suggestions are listed as
-optional and never count against the server.
 
 ### Zone file, provider hints and the authentication test
 
@@ -857,7 +902,7 @@ Each domain on **Domains & DNS** has three helpers:
   server's sending address. It reports DKIM, SPF and DMARC with a sentence each. Nothing is sent,
   so it tests your DNS and keys, not a particular receiver's filtering.
 
-### Recommendations and received DMARC reports
+### Received DMARC reports
 
 The DMARC record suggested for each domain sends aggregate reports (`rua=`) to
 `postmaster@<domain>`. Large receivers mail one a day. They are delivered like any other message,
@@ -869,16 +914,15 @@ authenticated as, not the name it gives itself, and the console names those doma
 protocol proves a reporter is entitled to report on your domain, so judge the numbers by who sent
 them.
 
-**Domains & DNS** shows the last 14 days per domain, and the overview's **Recommendations** panel
-turns what the server has seen into suggestions:
+**Domains & DNS** shows the last 14 days per domain, and the
+[setup check](#security-and-setup-check) turns what the server has seen into advice:
 
 - **Tighten DMARC**: the domain is at `p=none`, the reports come from at least two senders, span
   about a week and at least 20 messages, and 98% or more passed. Change `p=none` to `p=quarantine`.
 - **Mail is failing DMARC**: fewer than 90% passed. The suggestion names the top failing sources,
   which are either servers of yours missing from SPF and DKIM, or forgeries.
-- **Turn on automatic certificates**: the certificate is self-signed or missing and ACME is off.
 - **Record the abuse reports you are receiving**: ARF reports arrived (and passed DMARC) while
-  `security.feedback_addresses` is empty. They were delivered but not recorded; the suggestion
+  `security.feedback_addresses` is empty. They were delivered but not recorded; the advice
   names the address they came to.
 
 On the **Settings** page, features an admin is likely to wonder about carry a *Recommended* or
@@ -902,8 +946,7 @@ the console checks them on the same schedule (results are on the **Delivery** pa
   Spamhaus refuses queries that arrive through large public resolvers; those show as "not
   checked" rather than as clean.
 
-A blocked port or a listing appears under **Needs attention** and in the log as
-`dns_check_failed`. With a default smarthost route (`*`), none of this is probed: receivers see
+A blocked port or a listing appears in the setup check and in the log as `dns_check_failed`. With a default smarthost route (`*`), none of this is probed: receivers see
 the smarthost's address, not the server's.
 
 Optional outbound-worker tuning in `/etc/default/rmail`:
@@ -1349,7 +1392,7 @@ Each service writes a small heartbeat file to `<mail_root>/run/heartbeat/` every
 as stopped once that is 90 seconds old. Age is measured on the monotonic clock, so setting the clock or
 suspending the machine raises no alarm; heartbeats written on another host that shares the mail root
 are compared by wall clock with five minutes of slack. The System page shows each service as running or
-stopped with the time it was last seen, and the overview lists stopped ones. `/readyz` fails for the
+stopped with the time it was last seen, and the overview's setup check lists stopped ones. `/readyz` fails for the
 services in `global.expected_services` (by default `smtpd`, `imapd`, `outbound` and `webmail`) that ran on
 this server and stopped. Take a service off that list if you stopped using it. The classifier is
 optional and never affects readiness unless you add it.

@@ -29,12 +29,15 @@ screenshots of every page, and a quick start.
   publish per domain (MX, SPF, DKIM, DMARC, SRV, `_mta-sts`, `_smtp._tls`); MTA-STS policy hosting,
   Thunderbird autoconfig and Outlook autodiscover. The console looks every record up and marks it
   OK, missing, different or broken (two SPF records, SPF that does not cover the server, a DKIM key
-  that is not the signing key, MX pointing elsewhere, a name behind Cloudflare's proxy), and turns
-  the result into a setup checklist per domain.
+  that is not the signing key, MX pointing elsewhere, a name behind Cloudflare's proxy).
+- **Security and setup check**: one list, on the console's overview and from `rmail_ctl doctor`, that
+  says in plain words what is wrong, what could be better and how to fix it. It covers services and
+  ports, the certificate, each domain's DNS, accounts and passwords, protection, backups, disk space,
+  file permissions and the queue. It changes nothing; JSON and exit codes are there for monitoring.
 - **Deliverability checks**: whether outbound port 25 is open (over IPv4 and IPv6), whether the
   address the server sends from has forward-confirmed reverse DNS naming it, and whether that
   address is on Spamhaus, SpamCop, Barracuda or PSBL.
-- **Recommendations** from what the server sees: tighten `p=none` once received DMARC reports show
+- **Advice** from what the server sees: tighten `p=none` once received DMARC reports show
   the domain's mail passing, turn on ACME when the certificate is self-signed, and set a
   feedback-loop address when abuse reports arrive without one. Settings are labelled Recommended or
   Optional with a plain explanation.
