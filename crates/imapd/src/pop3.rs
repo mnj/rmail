@@ -335,8 +335,11 @@ impl Session {
         match command {
             "CAPA" => {
                 let mut text = String::from(
-                    "+OK Capability list follows\r\nTOP\r\nUSER\r\nUIDL\r\nRESP-CODES\r\nPIPELINING\r\nEXPIRE NEVER\r\nIMPLEMENTATION rMail\r\n",
+                    "+OK Capability list follows\r\nTOP\r\nUIDL\r\nRESP-CODES\r\nPIPELINING\r\nEXPIRE NEVER\r\nIMPLEMENTATION rMail\r\n",
                 );
+                if self.password_login_allowed() {
+                    text.push_str("USER\r\n");
+                }
                 if self.mailbox.is_none() && self.password_login_allowed() {
                     text.push_str("SASL PLAIN\r\n");
                 }
@@ -352,6 +355,10 @@ impl Session {
             "STLS" => self.stls().await,
             "USER" | "PASS" | "AUTH" if self.mailbox.is_some() => {
                 self.err("Already authenticated").await
+            }
+            // Refused at USER already: after +OK a client sends the password.
+            "USER" | "PASS" if !self.password_login_allowed() => {
+                self.err("[AUTH] TLS required before authentication").await
             }
             "USER" => match args {
                 [name] => {
@@ -959,11 +966,15 @@ mod tests {
         )
         .await;
         assert!(!out.contains("SASL"), "{out}");
+        assert!(!out.contains("\r\nUSER\r\n"), "{out}");
         assert!(!out.contains("STLS\r\n.\r\n"), "{out}");
-        assert!(
-            out.contains("-ERR [AUTH] TLS required before authentication\r\n"),
-            "{out}"
-        );
+        // USER, PASS and AUTH: a client that waits for each reply stops at
+        // the first, before it has sent the password.
+        let refused = "-ERR [AUTH] TLS required before authentication\r\n";
+        assert_eq!(out.matches(refused).count(), 3, "{out}");
+        assert!(!out.contains("+OK Send PASS"), "{out}");
+        let local = run_session(&env, LOOPBACK, "CAPA\r\nQUIT\r\n").await;
+        assert!(local.contains("\r\nUSER\r\n"), "{local}");
         assert!(out.contains("-ERR TLS is not available\r\n"), "{out}");
     }
 
@@ -1143,15 +1154,14 @@ mod tests {
             }
         }
         assert!(
-            caps.contains("STLS\r\n") && !caps.contains("SASL"),
+            caps.contains("STLS\r\n") && !caps.contains("SASL") && !caps.contains("USER"),
             "{caps}"
         );
         plain
             .get_mut()
-            .write_all(b"USER user@example.test\r\nPASS password\r\n")
+            .write_all(b"USER user@example.test\r\n")
             .await
             .unwrap();
-        read_reply(&mut plain).await;
         assert!(
             read_reply(&mut plain)
                 .await
@@ -1171,9 +1181,14 @@ mod tests {
         let mut secure = BufReader::new(stream);
         secure
             .get_mut()
-            .write_all(format!("{login}STAT\r\nSTLS\r\nQUIT\r\n").as_bytes())
+            .write_all(format!("CAPA\r\n{login}STAT\r\nSTLS\r\nQUIT\r\n").as_bytes())
             .await
             .unwrap();
+        let mut caps = String::new();
+        while !caps.ends_with("\r\n.\r\n") {
+            caps.push_str(&read_reply(&mut secure).await);
+        }
+        assert!(caps.contains("\r\nUSER\r\n"), "{caps}");
         assert!(read_reply(&mut secure).await.starts_with("+OK Send PASS"));
         assert!(
             read_reply(&mut secure)

@@ -9,6 +9,7 @@
 // crates that are unmaintained or yanked.
 import { spawnSync } from "node:child_process";
 import { appendFileSync, readFileSync } from "node:fs";
+import { withinReach } from "./audit-versions.mjs";
 
 /** Advisories with a fix that rMail cannot take yet, and why. */
 const ACCEPTED = {
@@ -50,10 +51,8 @@ function auditRust() {
   const lock = Bun.TOML.parse(readFileSync(`${root}Cargo.lock`, "utf8"));
   // rMail's own crates can move to any version; the others (with a source)
   // take what is compatible with the version they have.
-  const allowed = ({ name, version }, patched) => {
-    const first = patched.flatMap((range) => range.match(/\d+(\.\d+)*[^\s,]*/) ?? []);
-    return first.some((one) => satisfies(one, `^${version}`)) || dependents(lock, name, version).every((one) => !one.source);
-  };
+  const allowed = ({ name, version }, patched) =>
+    withinReach(patched, version) || dependents(lock, name, version).every((one) => !one.source);
   const entry = (kind, { advisory, package: crate, versions }) => {
     const patched = kind === "vulnerable" ? versions.patched : [];
     const fixed = patched.join(" or ");

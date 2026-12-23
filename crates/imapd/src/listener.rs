@@ -175,17 +175,13 @@ pub(crate) fn accept_connection_from(ip: IpAddr, limit: usize) -> bool {
 #[cfg(unix)]
 pub(crate) fn spawn_tls_reloader(
     sender: watch::Sender<Option<Arc<tls::TlsContext>>>,
+    trigger: rmail_common::tls::ReloadTrigger,
     cert_path: String,
     key_path: String,
     policy: rmail_common::config::TlsPolicy,
-) -> Result<tokio::task::JoinHandle<()>> {
-    let trigger = rmail_common::tls::ReloadTrigger::new(&cert_path, &key_path, &policy)
-        .context("installing IMAP TLS reload handler")?;
+) -> tokio::task::JoinHandle<()> {
     let loaded = sender.borrow().is_some();
-    Ok(rmail_common::tls::spawn_reloader(
-        "imapd",
-        trigger,
-        loaded,
-        move || tls::reload_tls_context(&sender, &cert_path, &key_path, &policy),
-    ))
+    rmail_common::tls::spawn_reloader("imapd", trigger, loaded, move || {
+        tls::reload_tls_context(&sender, &cert_path, &key_path, &policy)
+    })
 }

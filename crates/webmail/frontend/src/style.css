@@ -719,6 +719,7 @@ time { white-space: nowrap; }
 .crypto-badge.invalid { color: var(--danger-text); border-color: var(--danger); }
 .crypto-badge.unknown_key { color: var(--warn-text); background: var(--warn-bg); }
 .crypto-badge span { color: var(--text); }
+.crypto-badge pre { max-height: 9em; overflow: auto; margin: 4px 0; }
 .crypto-locked { display: flex; align-items: center; gap: 12px; padding: 14px 16px; border: 1px solid var(--border); border-left: 3px solid var(--accent); border-radius: 10px; background: var(--surface-2); }
 .crypto-locked > div { flex: 1; min-width: 0; }
 .crypto-locked p { margin: 2px 0 0; }

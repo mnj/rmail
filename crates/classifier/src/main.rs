@@ -127,10 +127,16 @@ fn load_runtime(config: Config, previous: &Models) -> Runtime {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    #[cfg(unix)]
+    rmail_common::runtime::survive_hangup()?;
     rmail_common::logfile::record_exit(run().await)
 }
 
 async fn run() -> Result<()> {
+    // Before the settings are read, so that no request to read them again is
+    // missed while the models load.
+    let mut hangup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
+        .context("installing SIGHUP handler")?;
     let cfg_path =
         std::env::var("RMAIL_CONFIG").unwrap_or_else(|_| "config/example.toml".to_string());
     let config = Config::load(&cfg_path).with_context(|| format!("loading {cfg_path}"))?;
@@ -163,8 +169,6 @@ async fn run() -> Result<()> {
 
     // SIGHUP (systemctl reload) re-reads settings like the console's Reload.
     let hup_shared = shared.clone();
-    let mut hangup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
-        .context("installing SIGHUP handler")?;
     tokio::spawn(async move {
         while hangup.recv().await.is_some() {
             match hup_shared.reload().await {

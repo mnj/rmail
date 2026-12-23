@@ -2056,10 +2056,18 @@ async fn run_acme(action: AcmeAction, cfg: &Config) -> Result<()> {
             }
         }
         AcmeAction::Renew => match acme::renew_if_due(cfg, "cli").await? {
-            Some(outcome) => println!(
-                "Renewed; valid until {}",
-                acme::format_time(outcome.not_after)
-            ),
+            Some(outcome) => {
+                println!(
+                    "Renewed; valid until {}",
+                    acme::format_time(outcome.not_after)
+                );
+                if outcome.settings_updated {
+                    println!(
+                        "The TLS settings now name new files. {}",
+                        acme::RESTART_NEEDED
+                    );
+                }
+            }
             None if !cfg.acme.enabled => println!("Automatic certificates are off"),
             None => {
                 let db_path = cfg.global.db_path.as_str();
@@ -2335,16 +2343,16 @@ fn apply_restart_request(file: &str) -> Result<()> {
     confirm_running(&units)
 }
 
-/// A first certificate needs one restart of the TLS services; offer it
+/// A certificate in a new place needs one restart of the TLS services; offer it
 /// (or print the command when there is nobody to ask).
 fn restart_for_tls() -> Result<()> {
     use std::io::{IsTerminal, Write};
     let command = "sudo rmail_ctl service restart";
     if !std::io::stdin().is_terminal() {
-        println!("Restart the services once to enable TLS: {command}");
+        println!("Restart the services once to use the new certificate: {command}");
         return Ok(());
     }
-    print!("Restart the rMail services now to enable TLS? [y/N] ");
+    print!("Restart the rMail services now to use the new certificate? [y/N] ");
     std::io::stdout().flush()?;
     let mut answer = String::new();
     std::io::stdin().read_line(&mut answer)?;
