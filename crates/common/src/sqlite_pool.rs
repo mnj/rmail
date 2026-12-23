@@ -96,6 +96,8 @@ fn build_pool(path: &Path) -> Result<SqlitePool> {
         // file. With a damaged or locked database the pool would then retry
         // until its timeout, instead of leaving the error to the first query.
         connection.execute_batch("PRAGMA foreign_keys = ON")?;
+        #[cfg(any(test, feature = "count-query-work"))]
+        work::count(connection, &file);
         Ok(())
     });
     Pool::builder()
@@ -117,9 +119,80 @@ fn absolute_path(path: &Path) -> Result<PathBuf> {
         .join(path))
 }
 
+/// How much work queries do, for tests that check that it does not grow with
+/// the mailbox. Unlike the time it takes, that is the same on every machine.
+#[cfg(any(test, feature = "count-query-work"))]
+pub mod work {
+    use super::{Path, PathBuf, absolute_path};
+    use std::collections::HashMap;
+    use std::ffi::{c_int, c_void};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{LazyLock, Mutex};
+
+    static COUNTERS: LazyLock<Mutex<HashMap<PathBuf, &'static AtomicU64>>> =
+        LazyLock::new(Default::default);
+
+    fn counter(path: &Path) -> &'static AtomicU64 {
+        COUNTERS
+            .lock()
+            .unwrap()
+            .entry(path.to_path_buf())
+            .or_insert_with(|| Box::leak(Box::default()))
+    }
+
+    unsafe extern "C" fn step(counter: *mut c_void) -> c_int {
+        // SAFETY: `count` registers this with a counter that is never freed.
+        unsafe { &*counter.cast::<AtomicU64>() }.fetch_add(1, Ordering::Relaxed);
+        0
+    }
+
+    pub(super) fn count(connection: &rusqlite::Connection, path: &Path) {
+        let counter = std::ptr::from_ref(counter(path)).cast_mut().cast();
+        // SAFETY: the handle is valid while `connection` is borrowed.
+        unsafe {
+            rusqlite::ffi::sqlite3_progress_handler(connection.handle(), 1, Some(step), counter);
+        }
+    }
+
+    /// The loop steps queries on the database at `path` have taken so far:
+    /// SQLite reports at least one for each row it looks at.
+    pub fn steps(path: &Path) -> u64 {
+        counter(&absolute_path(path).unwrap()).load(Ordering::Relaxed)
+    }
+
+    /// The steps `run` takes at `path`: the least of three times. The first
+    /// also prepares its statements, and one may be when a folder is due to be
+    /// listed again (see `folder_sync`), which is not part of the request.
+    pub fn least(path: &Path, mut run: impl FnMut()) -> u64 {
+        let taken = (0..3).map(|_| {
+            let before = steps(path);
+            run();
+            steps(path) - before
+        });
+        taken.min().unwrap()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_work_of_a_query_is_counted() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("work.sqlite");
+        let conn = connection(&path).unwrap();
+        let run = |sql: &str| {
+            let before = work::steps(&path);
+            conn.execute_batch(sql).unwrap();
+            work::steps(&path) - before
+        };
+        run("CREATE TABLE t(id INTEGER PRIMARY KEY, value INTEGER);
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1000)
+             INSERT INTO t SELECT i, i FROM n;");
+        assert!(run("SELECT COUNT(*) FROM t WHERE value = 5") >= 1000);
+        assert!(run("SELECT value FROM t WHERE id = 5") < 20);
+    }
 
     #[test]
     fn reuses_a_pool_and_initializes_every_connection() {

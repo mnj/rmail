@@ -68,7 +68,7 @@ const RECHECK_MS: i64 = 60_000;
 const SLICE: Duration = Duration::from_millis(500);
 /// The pause between steps. SQLite's busy handler polls at most 100 ms apart,
 /// so a waiting delivery always gets a turn.
-const SLICE_GAP: Duration = Duration::from_millis(110);
+pub(crate) const SLICE_GAP: Duration = Duration::from_millis(110);
 
 /// What identifies a folder's state: while it is unchanged, so is everything
 /// a client can see in the folder.
@@ -445,6 +445,7 @@ fn scan_slice(tx: &Transaction<'_>, dir: &Path, name: &str, slice: Duration) -> 
     }
     if need == Need::Scan {
         repair_usage(tx)?;
+        crate::folder_view::repair_totals(tx, Some(row.id))?;
     }
     let (recheck_at, listed) = match need {
         Need::Scan => (now + SETTLE_MS, true),

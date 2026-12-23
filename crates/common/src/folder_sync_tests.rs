@@ -116,6 +116,7 @@ fn assert_consistent(root: &Path) {
         )
         .unwrap();
     assert_eq!(used, sum, "storage total");
+    crate::folder_view::tests::assert_totals(&conn);
 }
 
 /// Let every recheck fall due, until nothing is left to look for.
@@ -501,7 +502,9 @@ fn a_copy_is_refused_once_its_folder_is_replaced() {
                     "PRAGMA foreign_keys = OFF;
                      UPDATE messages SET folder_id = 999
                      WHERE folder_id = (SELECT id FROM folders WHERE name = 'Projects');
-                     UPDATE folders SET id = 999 WHERE name = 'Projects';",
+                     UPDATE folders SET id = 999, message_count = 1, unseen_count = 1,
+                                        total_size = 5
+                     WHERE name = 'Projects';",
                 )
                 .unwrap();
         }),
@@ -1398,24 +1401,95 @@ fn an_account_upgraded_by_a_newer_version_is_left_alone() {
     assert!(!kept);
 }
 
+fn make_version_5(root: &Path) {
+    let conn = db(root);
+    conn.execute_batch(
+        "DROP TRIGGER totals_message_inserted;
+         DROP TRIGGER totals_message_deleted;
+         DROP TRIGGER totals_message_changed;
+         DROP INDEX idx_messages_folder_date;
+         DROP INDEX idx_messages_unseen;
+         DROP INDEX idx_messages_email;
+         DROP INDEX idx_jmap_emails_received;
+         DROP INDEX idx_jmap_changes_destroyed;
+         CREATE INDEX idx_messages_email_id ON messages(email_id);
+         ALTER TABLE folders DROP COLUMN message_count;
+         ALTER TABLE folders DROP COLUMN unseen_count;
+         ALTER TABLE folders DROP COLUMN deleted_count;
+         ALTER TABLE folders DROP COLUMN deleted_size;
+         ALTER TABLE folders DROP COLUMN total_size;
+         UPDATE schema_version SET version = 5;",
+    )
+    .unwrap();
+    // Exactly the schema that version had.
+    assert_eq!(fingerprint(root), 13_382_849_443_677_565_102);
+}
+
+/// Version 5 had no totals in its folders, and no indexes for lists.
+#[test]
+fn an_account_from_schema_version_5_is_upgraded() {
+    let td = seeded();
+    let summaries = || imap_state::list_folder_summaries(td.path(), D, L).unwrap();
+    let before = summaries();
+    make_version_5(td.path());
+    assert_eq!(summaries(), before);
+    assert_eq!(schema(td.path()), schema(account().path()));
+    assert_consistent(td.path());
+
+    // The version before keeps working on it, and the totals with it.
+    let conn = db(td.path());
+    conn.execute_batch(
+        "INSERT INTO messages(folder_id, filename, subdir, uid, flags, size, internaldate,
+                              save_date, modseq, recent)
+             SELECT id, 'older', 'cur', uidnext, '[]', 7, 0, 0, highest_modseq + 1, 0
+             FROM folders WHERE name = 'INBOX';
+         UPDATE messages SET flags = '[\"\\\\Seen\"]' WHERE uid = 1;
+         DELETE FROM messages WHERE uid = 2;",
+    )
+    .unwrap();
+    crate::folder_view::tests::assert_totals(&conn);
+}
+
+/// The indexes are made one by one before the rest of that upgrade.
+#[test]
+fn an_upgrade_that_crashes_between_indexes_is_finished() {
+    let td = seeded();
+    make_version_5(td.path());
+    let before = schema(td.path());
+    assert_killed(spawn("crash", td.path(), "open/schema:index/1"), "");
+    let between = schema(td.path());
+    assert!(before.is_subset(&between) && between.len() == before.len() + 2);
+    let children = (0..6)
+        .map(|_| spawn("crash", td.path(), "open/never/0"))
+        .collect::<Vec<_>>();
+    children.into_iter().for_each(assert_finished);
+    assert_eq!(schema(td.path()), schema(account().path()));
+    assert_eq!(bodies(td.path(), "INBOX").len(), 3);
+    assert_consistent(td.path());
+}
+
+/// FNV-1a over the schema: stable across platforms and compiler versions.
+fn fingerprint(root: &Path) -> u64 {
+    schema(root)
+        .iter()
+        .flat_map(|line| line.bytes())
+        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+        })
+}
+
 /// Accounts are upgraded only when their schema version is old. A change to
 /// the schema without a new version would reach new accounts and no others.
 #[test]
 fn a_schema_change_needs_a_new_version() {
     let td = account();
-    // FNV-1a: stable across platforms and compiler versions.
-    let fingerprint = schema(td.path())
-        .iter()
-        .flat_map(|line| line.bytes())
-        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
-            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
-        });
+    let fingerprint = fingerprint(td.path());
     let version: i64 = db(td.path())
         .query_row("SELECT version FROM schema_version", [], |row| row.get(0))
         .unwrap();
     assert_eq!(
         (version, fingerprint),
-        (5, 13_382_849_443_677_565_102),
+        (6, 10_461_366_441_607_026_742),
         "the account schema changed: raise STATE_SCHEMA_VERSION in imap_state.rs, make sure the \
          migration handles accounts from the previous version, and update this fingerprint"
     );

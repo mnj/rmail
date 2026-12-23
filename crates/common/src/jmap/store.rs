@@ -82,7 +82,6 @@ pub(crate) fn ensure_schema(conn: &Connection) -> Result<()> {
             PRIMARY KEY(kind, object_id)
         );
         CREATE INDEX IF NOT EXISTS idx_jmap_changes_seq ON jmap_changes(kind, seq);
-        CREATE INDEX IF NOT EXISTS idx_messages_email_id ON messages(email_id);
         CREATE TABLE IF NOT EXISTS jmap_emails(
             email_id TEXT PRIMARY KEY,
             thread_id TEXT NOT NULL,

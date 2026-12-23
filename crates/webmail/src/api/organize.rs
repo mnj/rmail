@@ -10,8 +10,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use rmail_common::classifier_store::{self as store, Prefs};
-use rmail_common::imap_state;
 use rmail_common::settings::ClassifierModels;
+use rmail_common::{folder_view, imap_state};
 use serde::{Deserialize, Serialize};
 
 use super::{Session, Shared, blocking, internal_error};
@@ -175,7 +175,7 @@ async fn overview(app: State<Shared>, headers: HeaderMap) -> Response {
             ),
             None => Default::default(),
         };
-        let (inbox, _) = imap_state::load_folder(root, domain, local, "INBOX")?;
+        let inbox = folder_view::folder(root, domain, local, "INBOX")?;
         let pending = match &conn {
             Some(conn) if prefs.enabled => {
                 store::pending_suggestions(conn, inbox.uidvalidity)?.len()
@@ -454,7 +454,7 @@ fn clear_pending(
     local: &str,
     conn: &rmail_common::sqlite_pool::SqliteConnection,
 ) -> anyhow::Result<()> {
-    let (inbox, _) = imap_state::load_folder(root, domain, local, "INBOX")?;
+    let inbox = folder_view::folder(root, domain, local, "INBOX")?;
     for suggestion in store::pending_suggestions(conn, inbox.uidvalidity)? {
         store::set_keyword(
             root,
@@ -522,7 +522,7 @@ async fn accept_all(app: State<Shared>, headers: HeaderMap) -> Response {
         let Some(conn) = store::open_existing(root, domain, local)? else {
             return Ok(0usize);
         };
-        let (inbox, _) = imap_state::load_folder(root, domain, local, "INBOX")?;
+        let inbox = folder_view::folder(root, domain, local, "INBOX")?;
         let pending = store::pending_suggestions(&conn, inbox.uidvalidity)?;
         drop(conn);
         let mut moved = 0;
@@ -684,8 +684,8 @@ pub(crate) async fn ai_action(
             return Ok(Err((StatusCode::FORBIDDEN, format!("consent:{provider}"))));
         }
         let folder = super::stored_folder(root, domain, local, &folder)?;
-        let (_, messages) = imap_state::load_folder(root, domain, local, &folder)?;
-        let Some(message) = messages.into_iter().find(|message| message.uid == uid) else {
+        let (_, message) = folder_view::message_by_uid(root, domain, local, &folder, uid)?;
+        let Some(message) = message else {
             return Ok(Err((StatusCode::NOT_FOUND, "no such message".to_string())));
         };
         let parsed = rmail_common::mime::parse_message(&rmail_common::maildir::read_message_file(

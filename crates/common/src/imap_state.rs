@@ -1,4 +1,4 @@
-use crate::folder_sync::{OwnChange, has_recent, hooks, reconcile_folder};
+use crate::folder_sync::{OwnChange, SLICE_GAP, has_recent, hooks, reconcile_folder};
 pub use crate::maildir::account_maildir;
 use crate::maildir::{
     STANDARD_FOLDERS, ensure_maildir, mailbox_dir, message_path, normalize_mailbox_name,
@@ -134,7 +134,7 @@ pub fn init_account(maildir_root: &Path, domain: &str, localpart: &str) -> Resul
 /// account database, including the parts in `jmap::store`, `dav::store`,
 /// `urlauth` and `compose_store` (a test compares the schema with a
 /// fingerprint to catch a forgotten one).
-const STATE_SCHEMA_VERSION: i64 = 5;
+const STATE_SCHEMA_VERSION: i64 = 6;
 
 /// Open the account's database, creating or upgrading it when needed.
 ///
@@ -186,6 +186,7 @@ fn prepare_account(
     domain: &str,
     localpart: &str,
 ) -> Result<()> {
+    build_indexes(conn)?;
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     if schema_version(&tx)? < STATE_SCHEMA_VERSION {
         ensure_schema(&tx)?;
@@ -197,6 +198,23 @@ fn prepare_account(
     }
     ensure_standard_folders(&tx, maildir_root, domain, localpart)?;
     tx.commit()?;
+    Ok(())
+}
+
+/// Make the indexes that version 6 added one by one, before the upgrade from
+/// version 5: they are most of its work, and on a slow disk a delivery would
+/// not wait for all of them. One left behind by a crash does no harm.
+fn build_indexes(conn: &Connection) -> Result<()> {
+    for index in crate::folder_view::indexes() {
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        if schema_version(&tx)? != 5 {
+            return Ok(());
+        }
+        tx.execute(&index, [])?;
+        tx.commit()?;
+        hooks::at("schema:index");
+        std::thread::sleep(SLICE_GAP);
+    }
     Ok(())
 }
 
@@ -338,13 +356,22 @@ fn ensure_schema(conn: &Connection) -> Result<()> {
     add_column_if_missing(conn, "folders", "recheck_at", "INTEGER NOT NULL DEFAULT 0")?;
     add_column_if_missing(conn, "folders", "listed", "INTEGER NOT NULL DEFAULT 0")?;
     add_column_if_missing(conn, "folders", "layout", "INTEGER NOT NULL DEFAULT 0")?;
-    conn.execute_batch(
-        "CREATE INDEX IF NOT EXISTS idx_messages_recent
-             ON messages(folder_id, uid) WHERE recent != 0;",
-    )?;
     ensure_usage_total(conn)?;
     ensure_object_ids(conn)?;
+    crate::folder_view::ensure_schema(conn)?;
     crate::jmap::store::ensure_schema(conn)?;
+    for index in crate::folder_view::indexes() {
+        conn.execute_batch(&index)?;
+    }
+    // One on both columns took the place of the first. The second is made after
+    // every other index on the folder: SQLite takes the newest of those it
+    // thinks equally good, and only this one answers "are there any recent
+    // messages" without reading the whole folder.
+    conn.execute_batch(
+        "DROP INDEX IF EXISTS idx_messages_email_id;
+         DROP INDEX IF EXISTS idx_messages_recent;
+         CREATE INDEX idx_messages_recent ON messages(folder_id, uid) WHERE recent != 0;",
+    )?;
     crate::urlauth::ensure_schema(conn)?;
     crate::dav::store::ensure_schema(conn)?;
     crate::compose_store::ensure_schema(conn)?;
@@ -645,25 +672,16 @@ pub(crate) fn allocatable_uid(value: i64) -> Result<u64> {
     Ok(value as u64)
 }
 
+/// INBOX first, the others by name.
+pub(crate) const FOLDER_ORDER: &str =
+    "CASE WHEN name = 'INBOX' THEN 0 ELSE 1 END, name COLLATE NOCASE";
+
 pub fn list_folders(maildir_root: &Path, domain: &str, localpart: &str) -> Result<Vec<Folder>> {
     let conn = open_account(maildir_root, domain, localpart)?;
-    let mut stmt = conn.prepare(
-        "SELECT name, path, special_use, subscribed, uidvalidity, uidnext, highest_modseq, mailbox_id, layout
-         FROM folders ORDER BY CASE WHEN name = 'INBOX' THEN 0 ELSE 1 END, name COLLATE NOCASE",
-    )?;
-    let rows = stmt.query_map([], |row| {
-        Ok(Folder {
-            name: row.get(0)?,
-            path: row.get(1)?,
-            special_use: row.get(2)?,
-            subscribed: row.get::<_, i64>(3)? != 0,
-            uidvalidity: row.get::<_, i64>(4)? as u64,
-            uidnext: row.get::<_, i64>(5)? as u64,
-            highest_modseq: row.get::<_, i64>(6)? as u64,
-            mailbox_id: row.get(7)?,
-            layout: row.get::<_, i64>(8)? as u64,
-        })
-    })?;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {FOLDER_COLUMNS} FROM folders ORDER BY {FOLDER_ORDER}"
+    ))?;
+    let rows = stmt.query_map([], folder_from_row)?;
     rows.collect::<rusqlite::Result<Vec<_>>>()
         .map_err(Into::into)
 }
@@ -1126,6 +1144,26 @@ pub fn recent_count(
     Ok(count as usize)
 }
 
+/// Bring a folder up to date and read from it in one snapshot: a delivery
+/// between two reads would give a UIDNEXT or HIGHESTMODSEQ that does not cover
+/// the messages returned with it.
+pub(crate) fn with_folder<T>(
+    maildir_root: &Path,
+    domain: &str,
+    localpart: &str,
+    mailbox: &str,
+    read: impl FnOnce(&Connection, &Folder) -> Result<T>,
+) -> Result<(Folder, T)> {
+    let name = normalize_mailbox_name(mailbox)?;
+    let conn = open_account(maildir_root, domain, localpart)?;
+    ensure_folder(&conn, maildir_root, domain, localpart, &name)?;
+    reconcile_folder(&conn, maildir_root, domain, localpart, &name)?;
+    let tx = conn.unchecked_transaction()?;
+    let folder = get_folder(&tx, &name)?.context("missing folder after reconcile")?;
+    let found = read(&tx, &folder)?;
+    Ok((folder, found))
+}
+
 /// A folder and its messages, by ascending UID.
 pub fn load_folder(
     maildir_root: &Path,
@@ -1133,16 +1171,9 @@ pub fn load_folder(
     localpart: &str,
     mailbox: &str,
 ) -> Result<(Folder, Vec<Message>)> {
-    let name = normalize_mailbox_name(mailbox)?;
-    let conn = open_account(maildir_root, domain, localpart)?;
-    ensure_folder(&conn, maildir_root, domain, localpart, &name)?;
-    reconcile_folder(&conn, maildir_root, domain, localpart, &name)?;
-    // One snapshot: a delivery between the two reads would give a UIDNEXT or
-    // HIGHESTMODSEQ that does not cover the messages returned with it.
-    let tx = conn.unchecked_transaction()?;
-    let folder = get_folder(&tx, &name)?.context("missing folder after reconcile")?;
-    let messages = list_messages_for_folder(&tx, maildir_root, domain, localpart, &folder)?;
-    Ok((folder, messages))
+    with_folder(maildir_root, domain, localpart, mailbox, |tx, folder| {
+        list_messages_for_folder(tx, maildir_root, domain, localpart, folder)
+    })
 }
 
 pub fn set_uid_flags(
@@ -2195,28 +2226,22 @@ pub fn list_accounts(maildir_root: &Path) -> Result<Vec<(String, String, PathBuf
     Ok(out)
 }
 
+/// Every folder with its counts, in the order of [`list_folders`].
 pub fn list_folder_summaries(
     maildir_root: &Path,
     domain: &str,
     localpart: &str,
 ) -> Result<Vec<FolderSummary>> {
-    let mut summaries = Vec::new();
+    let conn = open_account(maildir_root, domain, localpart)?;
     for folder in list_folders(maildir_root, domain, localpart)? {
-        let (folder, messages) = load_folder(maildir_root, domain, localpart, &folder.name)?;
-        let unseen = messages
-            .iter()
-            .filter(|m| !m.flags.iter().any(|f| f.eq_ignore_ascii_case("\\Seen")))
-            .count();
-        summaries.push(FolderSummary {
-            folder,
-            messages: messages.len(),
-            unseen,
-            deleted: count_deleted(&messages),
-            deleted_size: deleted_size(&messages),
-            size: messages.iter().map(|message| message.size).sum(),
-        });
+        if let Err(error) = reconcile_folder(&conn, maildir_root, domain, localpart, &folder.name)
+            // Another session deleted or renamed it meanwhile.
+            && folder_id(&conn, &folder.name)?.is_some()
+        {
+            return Err(error);
+        }
     }
-    Ok(summaries)
+    crate::folder_view::summaries(&conn)
 }
 
 pub fn folder_summary(
@@ -2233,48 +2258,7 @@ pub fn folder_summary(
         return Ok(None);
     }
     reconcile_folder(&conn, maildir_root, domain, localpart, &name)?;
-    let Some(folder) = get_folder(&conn, &name)? else {
-        return Ok(None);
-    };
-    let messages = list_messages_for_folder(&conn, maildir_root, domain, localpart, &folder)?;
-    Ok(Some(FolderSummary {
-        unseen: messages
-            .iter()
-            .filter(|message| {
-                !message
-                    .flags
-                    .iter()
-                    .any(|flag| flag.eq_ignore_ascii_case("\\Seen"))
-            })
-            .count(),
-        deleted: count_deleted(&messages),
-        deleted_size: deleted_size(&messages),
-        size: messages.iter().map(|message| message.size).sum(),
-        messages: messages.len(),
-        folder,
-    }))
-}
-
-fn is_deleted(message: &Message) -> bool {
-    message
-        .flags
-        .iter()
-        .any(|flag| flag.eq_ignore_ascii_case("\\Deleted"))
-}
-
-fn count_deleted(messages: &[Message]) -> usize {
-    messages
-        .iter()
-        .filter(|message| is_deleted(message))
-        .count()
-}
-
-fn deleted_size(messages: &[Message]) -> u64 {
-    messages
-        .iter()
-        .filter(|message| is_deleted(message))
-        .map(|message| message.size)
-        .sum()
+    crate::folder_view::summary(&conn, &name)
 }
 
 pub fn list_message_metadata(
@@ -2892,24 +2876,29 @@ pub(crate) fn folder_id(conn: &Connection, name: &str) -> Result<Option<i64>> {
         .map_err(Into::into)
 }
 
+pub(crate) const FOLDER_COLUMNS: &str = "name, path, special_use, subscribed, uidvalidity, \
+     uidnext, highest_modseq, mailbox_id, layout";
+
+/// A folder from a row that starts with [`FOLDER_COLUMNS`].
+pub(crate) fn folder_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Folder> {
+    Ok(Folder {
+        name: row.get(0)?,
+        path: row.get(1)?,
+        special_use: row.get(2)?,
+        subscribed: row.get::<_, i64>(3)? != 0,
+        uidvalidity: row.get::<_, i64>(4)? as u64,
+        uidnext: row.get::<_, i64>(5)? as u64,
+        highest_modseq: row.get::<_, i64>(6)? as u64,
+        mailbox_id: row.get(7)?,
+        layout: row.get::<_, i64>(8)? as u64,
+    })
+}
+
 pub(crate) fn get_folder(conn: &Connection, name: &str) -> Result<Option<Folder>> {
     conn.query_row(
-        "SELECT name, path, special_use, subscribed, uidvalidity, uidnext, highest_modseq, mailbox_id, layout
-         FROM folders WHERE name = ?1",
+        &format!("SELECT {FOLDER_COLUMNS} FROM folders WHERE name = ?1"),
         params![name],
-        |row| {
-            Ok(Folder {
-                name: row.get(0)?,
-                path: row.get(1)?,
-                special_use: row.get(2)?,
-                subscribed: row.get::<_, i64>(3)? != 0,
-                uidvalidity: row.get::<_, i64>(4)? as u64,
-                uidnext: row.get::<_, i64>(5)? as u64,
-                highest_modseq: row.get::<_, i64>(6)? as u64,
-                mailbox_id: row.get(7)?,
-                layout: row.get::<_, i64>(8)? as u64,
-            })
-        },
+        folder_from_row,
     )
     .optional()
     .map_err(Into::into)
@@ -2962,47 +2951,31 @@ fn list_messages_for_folder(
 ) -> Result<Vec<Message>> {
     let dir = mailbox_dir(maildir_root, domain, localpart, &folder.name)?;
     let folder_id = folder_id(conn, &folder.name)?.context("missing folder")?;
-    let mut stmt = conn.prepare(LIST_MESSAGES_SQL)?;
-    let rows = stmt.query_map(params![folder_id], |row| {
-        let flags_text: String = row.get(3)?;
-        Ok((
-            row.get::<_, i64>(0)? as u64,
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
-            flags_text,
-            row.get::<_, i64>(4)? as u64,
-            row.get::<_, i64>(5)?,
-            row.get::<_, i32>(6)?,
-            row.get::<_, i64>(7)?,
-            row.get::<_, i64>(8)? as u64,
-            row.get::<_, String>(9)?,
-        ))
-    })?;
+    read_messages(conn, LIST_MESSAGES_SQL, params![folder_id], &dir)
+}
 
+/// The messages a query with the columns of [`LIST_MESSAGES_SQL`] finds in the
+/// folder stored in `dir`.
+pub(crate) fn read_messages(
+    conn: &Connection,
+    sql: &str,
+    params: impl rusqlite::Params,
+    dir: &Path,
+) -> Result<Vec<Message>> {
+    let mut statement = conn.prepare_cached(sql)?;
+    let mut rows = statement.query(params)?;
     let mut messages = Vec::new();
-    for row in rows {
-        let (
-            uid,
-            filename,
-            subdir,
-            flags_text,
-            size,
-            internaldate,
-            internaldate_tz,
-            save_date,
-            modseq,
-            email_id,
-        ) = row?;
+    while let Some(row) = rows.next()? {
         messages.push(Message {
-            uid,
-            path: message_path(&dir, &subdir, &filename)?,
-            flags: flags_from_text(&flags_text)?,
-            size,
-            internaldate,
-            internaldate_tz,
-            save_date,
-            modseq,
-            email_id,
+            uid: row.get::<_, i64>(0)? as u64,
+            path: message_path(dir, &row.get::<_, String>(2)?, &row.get::<_, String>(1)?)?,
+            flags: flags_from_text(&row.get::<_, String>(3)?)?,
+            size: row.get::<_, i64>(4)? as u64,
+            internaldate: row.get(5)?,
+            internaldate_tz: row.get(6)?,
+            save_date: row.get(7)?,
+            modseq: row.get::<_, i64>(8)? as u64,
+            email_id: row.get(9)?,
         });
     }
     Ok(messages)
@@ -3311,7 +3284,8 @@ mod tests {
             "DROP TRIGGER folders_assign_mailbox_id;
              DROP TRIGGER messages_assign_email_id;
              DROP INDEX idx_folders_mailbox_id;
-             DROP INDEX idx_messages_email_id;
+             DROP INDEX idx_messages_email;
+             DROP INDEX idx_messages_unseen;
              ALTER TABLE folders DROP COLUMN mailbox_id;
              ALTER TABLE messages DROP COLUMN email_id;
              UPDATE schema_version SET version = 1;",

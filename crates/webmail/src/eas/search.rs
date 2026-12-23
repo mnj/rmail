@@ -179,13 +179,15 @@ fn mailbox(
     let mut candidates: Vec<(usize, Message, Option<bool>)> = Vec::new();
     for (index, folder) in folders.iter().enumerate() {
         let (info, messages) = account.messages(&folder.name)?;
+        let uids = messages.iter().map(|message| message.uid);
+        let uids = uids.collect::<Vec<_>>();
         let hits = needle.as_deref().and_then(|needle| {
             crate::api::decoded_hits(
                 account.root(),
                 &account.user.domain,
                 &account.user.localpart,
                 &info,
-                &messages,
+                &uids,
                 needle,
             )
         });
