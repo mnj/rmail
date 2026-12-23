@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { addressList, addressParts, formatAddress, otherRecipients, splitAddress } from './types';
+import { addressList, addressParts, blockOf, brief, formatAddress, otherRecipients, splitAddress, trimLines } from './types';
 
 test('a separator in a quoted name does not end the address', () => {
   expect(addressList('"Doe, Jo" <jo@x.test>, al@x.test; "B; \\"C, D\\"" <b@x.test>,')).toEqual([
@@ -63,8 +63,24 @@ test('long and hostile fields are split in proportion to their length', () => {
 
 test('reply-all leaves out yourself and the sender, whatever their names', () => {
   const message = {
-    from: '"Berg, Al" <al@x.test>', reply_to: '',
     to: '"Doe, Jo" <me@us.test>, "Holm, Bo" <bo@x.test>', cc: 'C <c@x.test>, "Berg, Al" <AL@x.test>',
   };
-  expect(otherRecipients(message, 'Me@us.test')).toEqual(['"Holm, Bo" <bo@x.test>', 'C <c@x.test>']);
+  expect(otherRecipients(message, 'Me@us.test', ['"Berg, Al" <al@x.test>'])).toEqual(['"Holm, Bo" <bo@x.test>', 'C <c@x.test>']);
+});
+
+test('text of others is cut without cutting a letter, and marks do not pile up', () => {
+  expect(brief('Jo Doe', 6)).toBe('Jo Doe');
+  expect(brief('Jo Doe-Smith', 6)).toBe('Jo Doe…');
+  expect(brief('ab👩', 3)).toBe('ab…');
+  expect(brief(`e${'\u0301'.repeat(50)}`, 160)).toBe(`e${'\u0301'.repeat(4)}`);
+});
+
+test('blanks and blocks in a long text are found in one pass', () => {
+  expect(trimLines('a \t\n  b\n \nc ')).toBe('a\n  b\n\nc');
+  expect(blockOf('x BEGIN 1 END 2 END', 'BEGIN', 'END')).toBe('BEGIN 1 END');
+  expect(blockOf('END BEGIN', 'BEGIN', 'END')).toBe(null);
+  const started = performance.now();
+  trimLines(`${' '.repeat(1000000)}x`);
+  blockOf('BEGIN\n'.repeat(200000), 'BEGIN', 'END');
+  expect(performance.now() - started).toBeLessThan(2000);
 });

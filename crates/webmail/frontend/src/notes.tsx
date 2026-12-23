@@ -1,9 +1,13 @@
 // Notes: the account's Notes folder, the same notes iPhone and Mac Notes
 // sync over IMAP and phones get over ActiveSync. The first line is the title.
-import { useCallback, useEffect, useState } from 'react';
-import { AlertTriangle, ChevronLeft, Menu, Plus, Trash2 } from 'lucide-react';
-import { Api } from './types';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { ChevronLeft, Plus, Search, StickyNote, Trash2 } from 'lucide-react';
+import { confirmed, useUnsaved } from './ask';
 import { useOffline } from './connection';
+import { nav } from './navigation';
+import { formatRoute } from './routes';
+import { Api } from './types';
+import { plainClick, useBack } from './ui';
 
 type Note = { id: string; title: string; text: string; created: number; modified: number };
 
@@ -21,9 +25,10 @@ function preview(note: Note): string {
   return (lines[0] === note.title ? lines.slice(1) : lines).join(' ').slice(0, 120);
 }
 
-export function NotesView({ api, onShowFolders, flash }: { api: Api; onShowFolders: () => void; flash: (text: string) => void }) {
+export function NotesView({ api, id, flash }: { api: Api; /** The note in the address. */ id?: string; flash: (text: string) => void }) {
   const [notes, setNotes] = useState<Note[] | null>(null);
-  const [open, setOpen] = useState<string | 'new' | null>(null);
+  const [writing, setWriting] = useState(false);
+  const open = writing ? 'new' : id ?? null;
   const [draft, setDraft] = useState('');
   const [saved, setSaved] = useState('');
   const [busy, setBusy] = useState(false);
@@ -36,26 +41,50 @@ export function NotesView({ api, onShowFolders, flash }: { api: Api; onShowFolde
   const offline = useOffline();
   useEffect(() => { if (!offline) load(); }, [load, offline]);
 
-  const dirty = draft !== saved;
-  function select(id: string | 'new' | null) {
-    if (dirty && draft.trim() && !window.confirm('Discard the changes to this note?')) return;
-    const note = notes?.find((n) => n.id === id);
-    setOpen(id);
-    setDraft(note?.text ?? '');
-    setSaved(note?.text ?? '');
-    setError('');
+  const dirty = draft !== saved && Boolean(draft.trim() || saved);
+  useUnsaved(dirty, 'this note');
+  const put = (text: string) => { setDraft(text); setSaved(text); setError(''); };
+  const go = (note?: string, replace = false) => nav().go({ view: 'notes', ...(note ? { note } : {}) }, { replace });
+
+  // The text of the note in the address, once it is there. What is being
+  // typed is not replaced by a refresh.
+  const note = notes?.find((n) => n.id === id);
+  const shownId = useRef<string | null>(null);
+  useEffect(() => {
+    if (writing || shownId.current === (id ?? null)) return;
+    if (id && !note) return;
+    shownId.current = id ?? null;
+    put(note?.text ?? '');
+  }, [id, note, writing]);
+  useEffect(() => { setWriting(false); }, [id]);
+
+  /** Put a new note away; asks first when that loses something. */
+  const stopWriting = async () => {
+    if (dirty && !(await confirmed({ title: 'Discard this note?', note: 'It has not been saved.', confirm: 'Discard', danger: true }))) return false;
+    shownId.current = null;
+    put('');
+    setWriting(false);
+    return true;
+  };
+  useBack(writing ? stopWriting : undefined);
+  async function start() {
+    if (dirty && !(await confirmed({ title: 'Leave without saving?', note: 'Your changes to this note are not saved.', confirm: 'Leave', danger: true }))) return;
+    put('');
+    setWriting(true);
   }
 
   async function save() {
     if (busy || !dirty || !draft.trim()) return;
     setBusy(true);
     try {
-      const path = open && open !== 'new' ? `/api/notes/${encodeURIComponent(open)}` : '/api/notes';
-      const reply = await api<{ note: Note }>(path, { method: open && open !== 'new' ? 'PUT' : 'POST', body: JSON.stringify({ text: draft }) });
-      setOpen(reply.note.id);
-      setSaved(reply.note.text);
-      setDraft(reply.note.text);
+      const reply = await api<{ note: Note }>(open && open !== 'new' ? `/api/notes/${encodeURIComponent(open)}` : '/api/notes', { method: open && open !== 'new' ? 'PUT' : 'POST', body: JSON.stringify({ text: draft }) });
+      // Saving gives a note a new id.
+      shownId.current = reply.note.id;
+      put(reply.note.text);
       await load();
+      setWriting(false);
+      nav().settled();
+      go(reply.note.id, true);
     } catch (err) {
       setError((err as Error).message);
     } finally {
@@ -64,14 +93,13 @@ export function NotesView({ api, onShowFolders, flash }: { api: Api; onShowFolde
   }
 
   async function remove() {
-    if (!open || open === 'new') { setOpen(null); setDraft(''); setSaved(''); return; }
-    const note = notes?.find((n) => n.id === open);
-    if (!window.confirm(`Delete "${note?.title || 'this note'}"?`)) return;
+    if (!open || open === 'new') { await stopWriting(); return; }
+    if (!(await confirmed({ title: `Delete “${note?.title || 'this note'}”?`, confirm: 'Delete note', danger: true }))) return;
     try {
       await api(`/api/notes/${encodeURIComponent(open)}`, { method: 'DELETE' });
-      setOpen(null);
-      setDraft('');
-      setSaved('');
+      put('');
+      nav().settled();
+      go(undefined, true);
       flash('Note deleted.');
       await load();
     } catch (err) {
@@ -82,44 +110,45 @@ export function NotesView({ api, onShowFolders, flash }: { api: Api; onShowFolde
   const needle = query.trim().toLowerCase();
   const shown = (notes ?? []).filter((n) => !needle || n.text.toLowerCase().includes(needle));
 
+  const known = open === 'new' || Boolean(note);
+
   return (
-    <section className={`calendar-pane notes-pane ${open ? 'editing' : ''}`} aria-label="Notes">
-      <header className="calendar-bar">
-        <button className="icon mobile-only" aria-label="Folders" title="Folders" onClick={onShowFolders}><Menu size={18} /></button>
-        <h2>Notes</h2>
+    <section className="page" aria-label="Notes">
+      <header className="page-bar">
+        <h1>Notes</h1>
         {notes && <span className="muted small">{notes.length}</span>}
         <span className="spacer" />
-        <button className="primary small-button" onClick={() => select('new')}><Plus size={14} />New note</button>
+        <button className="primary" onClick={start}><Plus size={16} />New note</button>
       </header>
-      {error && <p className="error calendar-error" role="alert"><AlertTriangle size={14} /> {error}</p>}
-      <div className="notes-body">
-        <div className="notes-list">
-          <input className="notes-search" aria-label="Search notes" placeholder="Search notes" value={query} onChange={(e) => setQuery(e.target.value)} />
-          {notes === null && !error && <p className="muted tasks-empty">Loading…</p>}
-          {notes && shown.length === 0 && <p className="muted tasks-empty">{needle ? 'No notes match.' : 'No notes yet. Notes from iPhone and Mac Notes show here too.'}</p>}
-          <ul>
-            {shown.map((note) => (
-              <li key={note.id}>
-                <button type="button" className={`note-item ${open === note.id ? 'active' : ''}`} onClick={() => select(note.id)}>
-                  <strong>{note.title || '(untitled)'}</strong>
-                  <span className="muted small"><time>{when(note.modified)}</time> {preview(note)}</span>
-                </button>
+      {error && <p className="error page-error" role="alert">{error}</p>}
+      <div className={`split ${open ? 'detail' : ''}`}>
+        <div className="split-list">
+          <div className="split-tools"><label className="search-field"><Search size={16} /><input type="search" aria-label="Search notes" placeholder="Search notes" value={query} onChange={(e) => setQuery(e.target.value)} /></label></div>
+          {notes === null && !error && <p className="muted part-loading">Loading…</p>}
+          {notes && shown.length === 0 && <p className="muted" role="status">{needle ? 'No notes match.' : 'No notes yet. Notes from iPhone and Mac Notes show here too.'}</p>}
+          <ul role="list">
+            {shown.map((one) => (
+              <li key={one.id}>
+                <a className="split-item" href={formatRoute({ view: 'notes', note: one.id })} aria-current={open === one.id ? 'true' : undefined}
+                  onClick={(event) => { if (plainClick(event)) { event.preventDefault(); if (writing && one.id === id) stopWriting(); else go(one.id); } }}>
+                  <span><strong>{one.title || '(untitled)'}</strong><small><time>{when(one.modified)}</time> · {preview(one)}</small></span>
+                </a>
               </li>
             ))}
           </ul>
         </div>
-        <div className="note-editor">
-          {open ? <>
+        <div className="split-detail note-editor">
+          {known ? <>
             <div className="note-actions">
-              <button className="icon mobile-only" aria-label="Back to notes" title="Back" onClick={() => select(null)}><ChevronLeft size={18} /></button>
-              <span className="muted small">{open === 'new' ? 'New note' : dirty ? 'Changed' : 'Saved'}</span>
+              <button className="icon only-narrow" aria-label="Back to notes" title="Back" onClick={() => (writing ? stopWriting() : go(undefined, true))}><ChevronLeft size={20} /></button>
+              <span className="muted small" role="status">{open === 'new' ? 'New note' : dirty ? 'Not saved yet' : 'Saved'}</span>
               <span className="spacer" />
-              <button className="secondary small-button danger-quiet" onClick={remove}><Trash2 size={14} />{open === 'new' ? 'Discard' : 'Delete'}</button>
-              <button className="primary small-button" disabled={busy || !dirty || !draft.trim()} onClick={save}>{busy ? 'Saving…' : 'Save'}</button>
+              <button className="quiet danger-quiet" onClick={remove}><Trash2 size={16} />{open === 'new' ? 'Discard' : 'Delete'}</button>
+              <button className="primary" disabled={busy || !dirty || !draft.trim()} onClick={save}>{busy ? 'Saving…' : 'Save'}</button>
             </div>
-            <textarea aria-label="Note" autoFocus value={draft} maxLength={100000} placeholder="Title on the first line, then the note" onChange={(e) => setDraft(e.target.value)}
+            <textarea key={open} aria-label="Note" autoFocus={open === 'new'} value={draft} maxLength={100000} placeholder="Title on the first line, then the note" onChange={(e) => setDraft(e.target.value)}
               onKeyDown={(e) => { if ((e.metaKey || e.ctrlKey) && e.key === 's') { e.preventDefault(); save(); } }} />
-          </> : <div className="empty"><p>Select a note</p><small>Or start a new one.</small></div>}
+          </> : <div className="empty"><StickyNote size={28} strokeWidth={1.5} /><p>{id && notes ? 'This note is no longer there' : 'No note selected'}</p></div>}
         </div>
       </div>
     </section>

@@ -167,7 +167,14 @@ export const RichEditor = forwardRef<EditorHandle, Props>(function RichEditor(
     });
     editorRef.current = editor;
     editor.setHTML(initialHtml || '');
-    const changed = () => latest.current.onChange?.();
+    // Squire also reports the text it was given, a moment later. That is no change.
+    const given = editor.getHTML();
+    let untouched = true;
+    const changed = () => {
+      if (untouched && editor.getHTML() === given) return;
+      untouched = false;
+      latest.current.onChange?.();
+    };
     const onPath = () => setPath(editor.getPath());
     const onUndo = (event: Event) => setUndo((event as CustomEvent).detail);
     const onPasteImage = (event: Event) => {

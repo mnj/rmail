@@ -3,10 +3,14 @@
 // scheduling, so guests get invitations, updates and cancellations.
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, CalendarDays, ChevronLeft, ChevronRight, Clock, MapPin, Menu, Plus, RefreshCw, Repeat, Rss, Trash2, Users, X } from 'lucide-react';
-import { Api } from './types';
+import { AlertTriangle, CalendarDays, ChevronLeft, ChevronRight, Clock, MapPin, Plus, RefreshCw, Repeat, Rss, Trash2, Users, X } from 'lucide-react';
+import { confirmed, useAskToClose } from './ask';
 import { useOffline } from './connection';
-import { Modal } from './ui';
+import { nav } from './navigation';
+import { narrowScreen, useMedia } from './prefs';
+import type { CalendarMode } from './routes';
+import { Api } from './types';
+import { Choice, IconButton, Modal } from './ui';
 
 type Details = {
   summary: string; location: string; description: string;
@@ -27,10 +31,10 @@ type Calendar = {
   subscription?: { url: string; refreshed_at: number | null; error: string | null };
 };
 type Listing = { calendars: Calendar[]; events: CalEvent[] };
-type Mode = 'week' | 'month' | 'agenda';
 
 const HOUR_PX = 44;
-const palette = ['#6941c6', '#1570ef', '#079455', '#dc6803', '#d92d20', '#0e9384', '#c11574'];
+/** For calendars without a colour of their own; the first one has the app's. */
+const palette = ['var(--accent)', '#1570ef', '#079455', '#c11574', '#0e9384', '#a37200', '#475467'];
 const zone = (() => { try { return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'; } catch { return 'UTC'; } })();
 
 const startOfDay = (date: Date) => new Date(date.getFullYear(), date.getMonth(), date.getDate());
@@ -127,6 +131,9 @@ function EventEditor({ api, draft, calendars, onClose, onSaved }: { api: Api; dr
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const writable = calendars.filter((c) => c.writable);
+  const typed = JSON.stringify([summary, allDay, startDate, startTime, endDate, endTime, repeat, location, guests, description, calendar]);
+  const [untouched] = useState(typed);
+  const close = useAskToClose(typed !== untouched, 'this event', onClose);
 
   async function save(event: React.FormEvent) {
     event.preventDefault();
@@ -151,14 +158,14 @@ function EventEditor({ api, draft, calendars, onClose, onSaved }: { api: Api; dr
   }
 
   return (
-    <Modal title={draft.name ? 'Edit event' : 'New event'} className="event-editor" onClose={onClose} onSubmit={save} footer={<><button type="button" className="secondary" onClick={onClose}>Cancel</button><button className="primary" disabled={busy}>{busy ? 'Saving…' : 'Save'}</button></>}>
+    <Modal title={draft.name ? 'Edit event' : 'New event'} onClose={close} onSubmit={save} footer={<><button type="button" className="secondary" onClick={close}>Cancel</button><button className="primary" disabled={busy}>{busy ? 'Saving…' : 'Save'}</button></>}>
       <label className="field"><span>Title</span><input autoFocus value={summary} maxLength={500} placeholder="Meeting" onChange={(e) => setSummary(e.target.value)} /></label>
-      <label className="check-row tight"><input type="checkbox" checked={allDay} onChange={(e) => setAllDay(e.target.checked)} /><span>All day</span></label>
+      <label className="check-row"><input type="checkbox" checked={allDay} onChange={(e) => setAllDay(e.target.checked)} /><span>All day</span></label>
       <div className="event-times">
         <label className="field"><span>Starts</span><span className="event-time-row"><input type="date" value={startDate} onChange={(e) => { setStartDate(e.target.value); if (e.target.value > endDate) setEndDate(e.target.value); }} />{!allDay && <input type="time" aria-label="Start time" value={startTime} onChange={(e) => setStartTime(e.target.value)} />}</span></label>
         <label className="field"><span>Ends</span><span className="event-time-row"><input type="date" value={endDate} min={startDate} onChange={(e) => setEndDate(e.target.value)} />{!allDay && <input type="time" aria-label="End time" value={endTime} onChange={(e) => setEndTime(e.target.value)} />}</span></label>
       </div>
-      <div className="settings-grid two">
+      <div className="field-grid">
         <label className="field"><span>Repeat</span>
           <select value={repeat} onChange={(e) => setRepeat(e.target.value as Details['repeat'])}>
             <option value="none">Does not repeat</option><option value="daily">Every day</option><option value="weekly">Every week</option>
@@ -184,7 +191,7 @@ function EventEditor({ api, draft, calendars, onClose, onSaved }: { api: Api; dr
           </select>
         </label>
       )}
-      {guests.trim() && <p className="dialog-hint">Guests get an invitation by email (or straight in their calendar on this server), and an update or cancellation when you change or delete the event.</p>}
+      {guests.trim() && <p className="hint">Guests get an invitation by email (or straight in their calendar on this server), and an update or cancellation when you change or delete the event.</p>}
       <label className="field"><span>Notes</span><textarea rows={3} value={description} onChange={(e) => setDescription(e.target.value)} /></label>
       {error && <p className="error" role="alert">{error}</p>}
     </Modal>
@@ -214,7 +221,7 @@ function SubscribeDialog({ api, onClose, onDone }: { api: Api; onClose: () => vo
   }
   return (
     <Modal title="Subscribe to a calendar" small onClose={onClose} onSubmit={submit} footer={<><button type="button" className="secondary" onClick={onClose}>Cancel</button><button className="primary" disabled={busy || !url.trim()}>{busy ? 'Fetching…' : 'Subscribe'}</button></>}>
-      <p className="dialog-intro">Public holidays, a sports schedule, a team's published calendar: paste its webcal or https address. It is read-only, refreshed every few hours, and shows in your calendar apps too.</p>
+      <p className="intro">Public holidays, a sports schedule, a team's published calendar: paste its webcal or https address. It is read-only, refreshed every few hours, and shows in your calendar apps too.</p>
       <label className="field"><span>Address</span><input autoFocus type="url" inputMode="url" placeholder="webcal://…/calendar.ics" value={url} onChange={(e) => setUrl(e.target.value)} /></label>
       <label className="field"><span>Name (optional)</span><input maxLength={100} value={name} onChange={(e) => setName(e.target.value)} /></label>
       {error && <p className="error" role="alert">{error}</p>}
@@ -255,7 +262,7 @@ function EventPopup({ event, calendar, color, onClose, onEdit, onDelete }: {
             <ul>{guests.map((g) => <li key={g.address}><span>{g.name || g.address}</span><small className="muted">{statusWords[g.status] ?? g.status}</small></li>)}</ul>
           </div>
         )}
-        {event.my_status && <p className="dialog-hint">You are invited{event.organizer ? ` by ${event.organizer}` : ''}: {statusWords[event.my_status] ?? event.my_status}. Answer from the invitation in your mail.</p>}
+        {event.my_status && <p className="hint">You are invited{event.organizer ? ` by ${event.organizer}` : ''}: {statusWords[event.my_status] ?? event.my_status}. Answer from the invitation in your mail.</p>}
       </div>
       {d.description && <p className="event-description pre">{d.description}</p>}
     </Modal>
@@ -265,8 +272,8 @@ function EventPopup({ event, calendar, color, onClose, onEdit, onDelete }: {
 // ---------------------------------------------------------------------------
 // Views
 
-function WeekView({ days, events, calendars, onOpen, onCreate }: {
-  days: Date[]; events: CalEvent[]; calendars: Calendar[]; onOpen: (event: CalEvent) => void; onCreate: (start: Date, allDay: boolean) => void;
+function WeekView({ days, events, loaded, calendars, onOpen, onCreate }: {
+  days: Date[]; events: CalEvent[]; loaded: boolean; calendars: Calendar[]; onOpen: (event: CalEvent) => void; onCreate: (start: Date, allDay: boolean) => void;
 }) {
   const scroller = useRef<HTMLDivElement>(null);
   const today = startOfDay(new Date());
@@ -279,7 +286,7 @@ function WeekView({ days, events, calendars, onOpen, onCreate }: {
     const hour = days.some((day) => sameDay(day, today)) ? new Date().getHours() - 1 : Math.min(7, first);
     scroller.current.scrollTop = Math.max(0, hour) * HOUR_PX;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [weekKey]);
+  }, [weekKey, loaded]);
   const [now, setNow] = useState(new Date());
   useEffect(() => { const timer = window.setInterval(() => setNow(new Date()), 60_000); return () => window.clearInterval(timer); }, []);
   const allDay = (day: Date) => events.filter((e) => (e.details.all_day || e.end - e.start >= 86_400) && onDay(e, day));
@@ -320,7 +327,7 @@ function WeekView({ days, events, calendars, onOpen, onCreate }: {
                 const bottom = Math.min(24, (event.end - dayStart) / 3600) * HOUR_PX;
                 const { column, columns } = placed.get(event)!;
                 return (
-                  <button key={`${event.name}${event.start}`} className={`week-event ${event.cancelled ? 'cancelled' : ''} ${event.my_status === 'needs-action' ? 'pending' : ''}`}
+                  <button key={`${event.name}${event.start}`} className={`week-event ${bottom - top < 36 ? 'short' : ''} ${event.cancelled ? 'cancelled' : ''} ${event.my_status === 'needs-action' ? 'pending' : ''}`}
                     style={{ top, height: Math.max(20, bottom - top - 2), left: `${(column / columns) * 100}%`, width: `calc(${100 / columns}% - 3px)`, '--event': colorOf(calendars, event.calendar) } as React.CSSProperties}
                     onClick={() => onOpen(event)}>
                     <strong>{event.details.summary || '(no title)'}</strong>
@@ -336,19 +343,30 @@ function WeekView({ days, events, calendars, onOpen, onCreate }: {
   );
 }
 
-function MonthView({ month, events, calendars, onOpen, onCreate }: {
-  month: Date; events: CalEvent[]; calendars: Calendar[]; onOpen: (event: CalEvent) => void; onCreate: (start: Date, allDay: boolean) => void;
+function MonthView({ month, events, calendars, onOpen, onCreate, onDay: showDay }: {
+  onDay: (day: Date) => void; month: Date; events: CalEvent[]; calendars: Calendar[]; onOpen: (event: CalEvent) => void; onCreate: (start: Date, allDay: boolean) => void;
 }) {
   const first = startOfWeek(new Date(month.getFullYear(), month.getMonth(), 1));
   const days = Array.from({ length: 42 }, (_, i) => addDays(first, i));
   const today = startOfDay(new Date());
+  const narrow = useMedia('(max-width: 860px)');
   return (
     <div className="month">
       {days.slice(0, 7).map((day) => <div key={`h${day.getDay()}`} className="month-weekday">{day.toLocaleDateString(undefined, { weekday: 'short' })}</div>)}
       {days.map((day) => {
         const list = events.filter((e) => onDay(e, day));
+        const className = `month-day ${day.getMonth() !== month.getMonth() ? 'other' : ''} ${sameDay(day, today) ? 'today' : ''}`;
+        if (narrow) {
+          const events = list.length ? `${list.length} event${list.length === 1 ? '' : 's'}` : 'no events';
+          return (
+            <button key={day.toISOString()} className={className} aria-label={`${day.toLocaleDateString(undefined, { weekday: 'long', day: 'numeric', month: 'long' })}, ${events}`} onClick={() => showDay(day)}>
+              <span className="month-date">{day.getDate()}</span>
+              <span className="month-dots">{list.slice(0, 3).map((event) => <i key={`${event.name}${event.start}`} style={{ '--event': colorOf(calendars, event.calendar) } as React.CSSProperties} />)}</span>
+            </button>
+          );
+        }
         return (
-          <div key={day.toISOString()} className={`month-day ${day.getMonth() !== month.getMonth() ? 'other' : ''} ${sameDay(day, today) ? 'today' : ''}`}
+          <div key={day.toISOString()} className={className}
             onDoubleClick={(e) => { if (e.target === e.currentTarget) onCreate(new Date(day.getFullYear(), day.getMonth(), day.getDate(), 9), false); }}>
             <span className="month-date">{day.getDate()}</span>
             {list.slice(0, 3).map((event) => (
@@ -356,7 +374,7 @@ function MonthView({ month, events, calendars, onOpen, onCreate }: {
                 {!event.details.all_day && <small>{time(event.start)}</small>}{event.details.summary || '(no title)'}
               </button>
             ))}
-            {list.length > 3 && <small className="muted">{list.length - 3} more</small>}
+            {list.length > 3 && <button className="month-more" onClick={() => showDay(day)}>{list.length - 3} more</button>}
           </div>
         );
       })}
@@ -371,7 +389,7 @@ function AgendaView({ from, events, calendars, onOpen }: { from: Date; events: C
     <div className="agenda">
       {days.map(({ day, list }) => (
         <section key={day.toISOString()}>
-          <h3 className={sameDay(day, new Date()) ? 'today' : ''}>{day.toLocaleDateString(undefined, { weekday: 'long', day: 'numeric', month: 'long' })}</h3>
+          <h2 className={sameDay(day, new Date()) ? 'today' : ''}>{day.toLocaleDateString(undefined, { weekday: 'long', day: 'numeric', month: 'long' })}</h2>
           {list.map((event) => (
             <button key={`${event.name}${event.start}`} className={`agenda-event ${event.cancelled ? 'cancelled' : ''}`} onClick={() => onOpen(event)}>
               <span className="calendar-dot" style={{ background: colorOf(calendars, event.calendar) }} />
@@ -387,10 +405,13 @@ function AgendaView({ from, events, calendars, onOpen }: { from: Date; events: C
 
 // ---------------------------------------------------------------------------
 
-export function CalendarView({ api, onShowFolders, flash }: { api: Api; onShowFolders: () => void; flash: (text: string) => void }) {
-  const narrow = typeof window !== 'undefined' && window.matchMedia?.('(max-width: 860px)').matches;
-  const [mode, setMode] = useState<Mode>(narrow ? 'agenda' : 'week');
-  const [anchor, setAnchor] = useState(startOfDay(new Date()));
+export function CalendarView({ api, mode: asked, date, flash }: { api: Api; /** What the address says; without it, today. */ mode?: CalendarMode; date?: string; flash: (text: string) => void }) {
+  const [usual] = useState<CalendarMode>(narrowScreen() ? 'agenda' : 'week');
+  const mode = asked ?? usual;
+  const shown = date ?? dateValue(new Date());
+  const anchor = useMemo(() => parseLocal(shown, ''), [shown]);
+  const go = (next: CalendarMode, day: Date) => nav().go({ view: 'calendar', mode: next, ...(sameDay(day, new Date()) ? {} : { date: dateValue(day) }) });
+  const setAnchor = (day: Date) => go(mode, day);
   const [listing, setListing] = useState<Listing | null>(null);
   const [error, setError] = useState('');
   const [open, setOpen] = useState<CalEvent | null>(null);
@@ -404,11 +425,14 @@ export function CalendarView({ api, onShowFolders, flash }: { api: Api; onShowFo
     return { from: anchor, to: addDays(anchor, 31) };
   }, [mode, anchor]);
 
+  // The answer for a range that was left since is dropped.
+  const latest = useRef(range);
+  latest.current = range;
   const load = useCallback(() => {
     // A day either side, so all-day events (UTC dates) are found in any zone.
     const from = Math.floor(range.from.getTime() / 1000) - 86_400;
     const to = Math.floor(range.to.getTime() / 1000) + 86_400;
-    return api<Listing>(`/api/events?from=${from}&to=${to}`).then(setListing).catch((err) => setError((err as Error).message));
+    return api<Listing>(`/api/events?from=${from}&to=${to}`).then((next) => { if (latest.current === range) { setListing(next); setError(''); } }).catch((err) => { if (latest.current === range) setError((err as Error).message); });
   }, [api, range]);
   const offline = useOffline();
   useEffect(() => { if (!offline) load(); }, [load, offline]);
@@ -441,7 +465,7 @@ export function CalendarView({ api, onShowFolders, flash }: { api: Api; onShowFo
   async function remove(event: CalEvent) {
     const guests = event.attendee_details.some((a) => a.address !== event.organizer);
     const series = event.details.repeat !== 'none' ? ' and every other time it repeats' : '';
-    if (!window.confirm(`Delete "${event.details.summary || 'this event'}"${series}?${guests ? ' Guests are told it is cancelled.' : ''}`)) return;
+    if (!(await confirmed({ title: `Delete “${event.details.summary || 'this event'}”${series}?`, note: guests ? 'Guests are told it is cancelled.' : undefined, confirm: 'Delete event', danger: true }))) return;
     try {
       await api(`/api/events/${encodeURIComponent(event.calendar)}/${encodeURIComponent(event.name)}`, { method: 'DELETE', body: JSON.stringify({ etag: event.etag }) });
       setOpen(null);
@@ -463,7 +487,7 @@ export function CalendarView({ api, onShowFolders, flash }: { api: Api; onShowFo
   }
 
   async function unsubscribe(calendar: Calendar) {
-    if (!window.confirm(`Unsubscribe from ${calendar.displayname}? Its events disappear from your calendars.`)) return;
+    if (!(await confirmed({ title: `Unsubscribe from ${calendar.displayname}?`, note: 'Its events disappear from your calendars.', confirm: 'Unsubscribe', danger: true }))) return;
     try {
       await api(`/api/subscriptions/${encodeURIComponent(calendar.id)}`, { method: 'DELETE' });
       flash(`Unsubscribed from ${calendar.displayname}.`);
@@ -475,21 +499,18 @@ export function CalendarView({ api, onShowFolders, flash }: { api: Api; onShowFo
 
   const days = Array.from({ length: 7 }, (_, i) => addDays(range.from, i));
   return (
-    <section className="calendar-pane" aria-label="Calendar">
-      <header className="calendar-bar">
-        <button className="icon mobile-only" aria-label="Folders" title="Folders" onClick={onShowFolders}><Menu size={18} /></button>
-        <button className="secondary small-button" onClick={() => setAnchor(mode === 'month' ? new Date(new Date().getFullYear(), new Date().getMonth(), 1) : startOfDay(new Date()))}>Today</button>
-        <button className="icon" aria-label="Previous" title="Previous" onClick={() => move(-1)}><ChevronLeft size={18} /></button>
-        <button className="icon" aria-label="Next" title="Next" onClick={() => move(1)}><ChevronRight size={18} /></button>
-        <h2>{title}</h2>
+    <section className="page" aria-label="Calendar">
+      <header className="page-bar calendar-bar">
+        <button className="secondary" onClick={() => setAnchor(new Date())}>Today</button>
+        <IconButton label="Previous" onClick={() => move(-1)}><ChevronLeft size={18} /></IconButton>
+        <IconButton label="Next" onClick={() => move(1)}><ChevronRight size={18} /></IconButton>
+        <h1 aria-live="polite">{title}</h1>
         <span className="spacer" />
-        <div className="segmented" role="tablist" aria-label="View">
-          {(['week', 'month', 'agenda'] as Mode[]).map((m) => <button key={m} role="tab" aria-selected={mode === m} className={mode === m ? 'active' : ''} onClick={() => setMode(m)}>{m[0].toUpperCase() + m.slice(1)}</button>)}
-        </div>
-        {writable.length > 0 && <button className="primary small-button" onClick={newEvent}><Plus size={14} />New</button>}
+        <Choice label="View" value={mode} onChange={(next) => go(next, anchor)} options={[['week', 'Week'], ['month', 'Month'], ['agenda', 'Agenda']]} />
+        {(listing === null || writable.length > 0) && <button className="primary" disabled={listing === null} onClick={newEvent}><Plus size={16} />New event</button>}
       </header>
-      {listing && (
-        <div className="calendar-filters">
+      <div className="calendar-filters">
+        {listing && <>
           {calendars.map((c) => (
             <span key={c.id} className="calendar-filter">
               <label>
@@ -506,13 +527,14 @@ export function CalendarView({ api, onShowFolders, flash }: { api: Api; onShowFo
             </span>
           ))}
           <button type="button" className="link add-link" onClick={() => setSubscribing(true)}><Rss size={13} />Subscribe…</button>
-        </div>
-      )}
-      {error && <p className="error calendar-error" role="alert">{error}</p>}
+        </>}
+      </div>
+      {error && <p className="error page-error" role="alert">{error}</p>}
       <div className="calendar-body">
-        {listing === null ? <p className="muted agenda-empty"><CalendarDays size={16} /> Loading…</p>
-          : mode === 'week' ? <WeekView days={days} events={events} calendars={calendars} onOpen={setOpen} onCreate={create} />
-          : mode === 'month' ? <MonthView month={anchor} events={events} calendars={calendars} onOpen={setOpen} onCreate={create} />
+        {/* The days are there at once; what is on them follows. */}
+        {mode === 'week' ? <WeekView days={days} events={events} loaded={listing !== null} calendars={calendars} onOpen={setOpen} onCreate={create} />
+          : mode === 'month' ? <MonthView month={anchor} events={events} calendars={calendars} onOpen={setOpen} onCreate={create} onDay={(day) => go('agenda', day)} />
+          : listing === null ? <p className="muted agenda-empty part-loading"><CalendarDays size={16} /> Loading…</p>
           : <AgendaView from={anchor} events={events} calendars={calendars} onOpen={setOpen} />}
       </div>
       {open && <EventPopup event={open} calendar={calendars.find((c) => c.id === open.calendar)} color={colorOf(calendars, open.calendar)} onClose={() => setOpen(null)} onDelete={() => remove(open)}

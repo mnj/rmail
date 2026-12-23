@@ -2,7 +2,9 @@
 // loaded parts wait and fail. `Modal` takes the same props as the admin
 // console's (crates/webui/frontend/src/ui.tsx), and a few more.
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { AlertTriangle, X } from 'lucide-react';
+import { nav } from './navigation';
 
 export function IconButton({ label, onClick, children, disabled, active, className }: { label: string; onClick: () => void; children: React.ReactNode; disabled?: boolean; active?: boolean; className?: string }) {
   return <button type="button" className={`icon ${active ? 'active' : ''} ${className || ''}`} aria-label={label} title={label} disabled={disabled} onClick={onClick}>{children}</button>;
@@ -25,8 +27,11 @@ const overlays: object[] = [];
 
 export const overlayOpen = () => overlays.length > 0;
 
-/** Registers an overlay while mounted and handles keys for it while it is on top, wherever the focus is. */
-function useOverlay(onKey: (event: KeyboardEvent) => void) {
+/**
+ * Registers an overlay while mounted and handles keys for it while it is on
+ * top, wherever the focus is. The browser's Back calls `onBack`.
+ */
+function useOverlay(onKey: (event: KeyboardEvent) => void, onBack?: () => void) {
   const handler = useRef(onKey);
   handler.current = onKey;
   const [overlay] = useState(() => ({}));
@@ -41,7 +46,29 @@ function useOverlay(onKey: (event: KeyboardEvent) => void) {
       overlays.splice(overlays.indexOf(overlay), 1);
     };
   }, [overlay]);
+  useBack(onBack);
   return () => overlays[overlays.length - 1] === overlay;
+}
+
+/**
+ * While mounted (and `onBack` is given), the browser's Back calls that instead
+ * of leaving what is on screen. If it answers `false`, nothing was closed, and
+ * the next Back asks again.
+ */
+export function useBack(onBack: (() => unknown) | undefined) {
+  const back = useRef(onBack);
+  back.current = onBack;
+  const on = onBack !== undefined;
+  useLayoutEffect(() => {
+    if (!on) return;
+    let mounted = true;
+    let close = () => {};
+    const open = () => {
+      close = nav().open(async () => { if ((await back.current?.()) === false && mounted) open(); });
+    };
+    open();
+    return () => { mounted = false; close(); };
+  }, [on]);
 }
 
 /** The key is dealt with: neither the overlay below nor the mail shortcuts see it. */
@@ -101,7 +128,7 @@ export function Modal({ title, icon, label, children, footer, actions, onClose, 
         (event.shiftKey ? last : first).focus();
       }
     }
-  });
+  }, locked ? undefined : onClose);
 
   useEffect(() => {
     const dialog = ref.current;
@@ -142,7 +169,13 @@ export function Modal({ title, icon, label, children, footer, actions, onClose, 
  * A button that opens a menu. `children` gets a function that closes it; a
  * menu item that opens something else calls that first.
  */
-export function Menu({ label, icon, right, className, onOpen, children }: { label: string; icon: React.ReactNode; right?: boolean; className?: string; onOpen?: () => void; children: (close: () => void) => React.ReactNode }) {
+export function Menu({ label, icon, text, right, className, button = 'icon', onOpen, children }: {
+  label: string; icon: React.ReactNode; right?: boolean; className?: string; onOpen?: () => void; children: (close: () => void) => React.ReactNode;
+  /** Shown next to the icon. */
+  text?: string;
+  /** The button's class. */
+  button?: string;
+}) {
   const [open, setOpen] = useState(false);
   const anchor = useRef<HTMLSpanElement>(null);
   const close = () => {
@@ -151,7 +184,7 @@ export function Menu({ label, icon, right, className, onOpen, children }: { labe
   };
   return (
     <span className={`menu-anchor ${className ?? ''}`} ref={anchor}>
-      <button type="button" className="icon" aria-label={label} title={label} aria-haspopup="menu" aria-expanded={open} onClick={() => { if (open) close(); else { onOpen?.(); setOpen(true); } }}>{icon}</button>
+      <button type="button" className={button} aria-label={label} title={label} aria-haspopup="menu" aria-expanded={open} onClick={() => { if (open) close(); else { onOpen?.(); setOpen(true); } }}>{icon}{text && <span>{text}</span>}</button>
       {open && <MenuList right={right} label={label} anchor={anchor} onClose={close} onLeave={() => setOpen(false)}>{children(close)}</MenuList>}
     </span>
   );
@@ -171,19 +204,64 @@ function MenuList({ label, right, anchor, onClose, onLeave, children }: { label:
       case 'ArrowUp': go(at < 0 ? -1 : at - 1); break;
       case 'Home': go(0); break;
       case 'End': go(-1); break;
-      case 'Tab': onLeave(); break;
+      // On from the button, not from the end of the page, where the menu is.
+      case 'Tab': onClose(); break;
       default:
     }
+  }, onClose);
+  // At the end of the page and placed by hand: in a scrolling pane a menu would be cut off.
+  useLayoutEffect(() => {
+    const place = () => {
+      const menu = ref.current;
+      const button = anchor.current?.getBoundingClientRect();
+      if (!menu || !button) return;
+      const { width, height } = menu.getBoundingClientRect();
+      const margin = 8;
+      const left = right ? button.right - width : button.left;
+      const below = button.bottom + 4;
+      const fits = below + height <= window.innerHeight - margin || button.top - 4 - height < margin;
+      menu.style.left = `${Math.max(margin, Math.min(left, window.innerWidth - width - margin))}px`;
+      menu.style.top = `${Math.max(margin, fits ? Math.min(below, window.innerHeight - height - margin) : button.top - 4 - height)}px`;
+    };
+    place();
+    window.addEventListener('resize', place);
+    return () => window.removeEventListener('resize', place);
   });
   // Also when the items are replaced (a menu within the menu).
-  useEffect(() => { if (ref.current && !ref.current.contains(document.activeElement)) focusables(ref.current)[0]?.focus(); });
+  useEffect(() => { if (ref.current && !ref.current.contains(document.activeElement)) focusables(ref.current)[0]?.focus({ preventScroll: true }); });
   useEffect(() => {
-    const outside = (event: PointerEvent) => { if (!anchor.current?.contains(event.target as Node)) leave.current(); };
+    const outside = (event: PointerEvent) => {
+      const target = event.target as Node;
+      if (!anchor.current?.contains(target) && !ref.current?.contains(target)) leave.current();
+    };
+    // The button has moved away from its menu.
+    const scrolled = (event: Event) => { if (anchor.current && (event.target as Node).contains(anchor.current)) leave.current(); };
     document.addEventListener('pointerdown', outside);
-    return () => document.removeEventListener('pointerdown', outside);
+    document.addEventListener('scroll', scrolled, true);
+    return () => {
+      document.removeEventListener('pointerdown', outside);
+      document.removeEventListener('scroll', scrolled, true);
+    };
   }, [anchor]);
-  return <div ref={ref} className={`menu ${right ? 'right' : ''}`} role="menu" aria-label={label}>{children}</div>;
+  return createPortal(<div ref={ref} className="menu" role="menu" aria-label={label}>{children}</div>, document.body);
 }
+
+/** One line that says something about what is under it, with what can be done about it. */
+export function Banner({ tone = 'info', icon, actions, role, className, children }: { tone?: 'info' | 'warn' | 'danger' | 'ok'; icon: React.ReactNode; actions?: React.ReactNode; role?: 'status' | 'alert' | 'note'; className?: string; children: React.ReactNode }) {
+  return <div className={`banner ${tone} ${className ?? ''}`} role={role}>{icon}<div className="banner-text">{children}</div>{actions && <div className="banner-actions">{actions}</div>}</div>;
+}
+
+/** A choice of a few, all of them in sight. */
+export function Choice<T extends string>({ label, value, options, onChange }: { label: string; value: T; options: [T, string, React.ReactNode?][]; onChange: (value: T) => void }) {
+  return (
+    <div className="choice" role="group" aria-label={label}>
+      {options.map(([id, text, icon]) => <button key={id} type="button" aria-pressed={value === id} onClick={() => onChange(id)}>{icon}{text}</button>)}
+    </div>
+  );
+}
+
+/** Follow a link inside the app, unless it was asked to open elsewhere (another tab or window). */
+export const plainClick = (event: React.MouseEvent) => event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey;
 
 // ---------------------------------------------------------------------------
 // Parts loaded when first opened
@@ -202,22 +280,60 @@ export function lazyPart<Props>(load: () => Promise<React.ComponentType<Props>>)
 export function Part({ title, onClose, children }: { title: string; onClose?: () => void; children: React.ReactNode }) {
   const frame = (body: React.ReactNode) => (onClose
     ? <Modal title={title} small onClose={onClose}>{body}</Modal>
-    : <section className="calendar-pane pane-status" aria-label={title}>{body}</section>);
+    : <section className="page pane-status" aria-label={title}>{body}</section>);
   return (
-    <PartBoundary fallback={frame(<div className="part-failed" role="alert"><p><AlertTriangle size={16} /> {title} could not be loaded. Check your connection, or reload to get the latest version.</p><button type="button" className="secondary" onClick={() => window.location.reload()}>Reload</button></div>)}>
-      <React.Suspense fallback={frame(<p className="muted part-loading" role="status">Loading…</p>)}>{children}</React.Suspense>
-    </PartBoundary>
+    <Guard fallback={() => frame(<div className="part-failed" role="alert"><p><AlertTriangle size={16} /> {title} could not be shown. Check your connection, or reload to get the latest version.</p><button type="button" className="secondary" onClick={() => window.location.reload()}>Reload</button></div>)}>
+      {() => <React.Suspense fallback={frame(<p className="muted part-loading" role="status">Loading…</p>)}>{children}</React.Suspense>}
+    </Guard>
   );
 }
 
-class PartBoundary extends React.Component<{ fallback: React.ReactNode; children: React.ReactNode }, { failed: boolean }> {
+/** Draws inside the boundary: what fails in `draw` fails there. */
+const Drawn = ({ draw }: { draw: () => React.ReactNode }) => draw();
+
+/**
+ * Around what is made of other people's data. When it cannot be drawn,
+ * `fallback` takes its place and the rest of the page stays, with a way on;
+ * without this React takes everything off the screen, also after a reload. It
+ * is tried again when `of` changes: another message, a list that was loaded again.
+ */
+export class Guard extends React.Component<{ of?: unknown; onFail?: () => void; fallback: (again: () => void) => React.ReactNode; children: () => React.ReactNode }, { failed: boolean }> {
   state = { failed: false };
 
   static getDerivedStateFromError() {
     return { failed: true };
   }
 
-  render() {
-    return this.state.failed ? this.props.fallback : this.props.children;
+  componentDidUpdate(before: { of?: unknown }) {
+    if (this.state.failed && before.of !== this.props.of) this.setState({ failed: false });
   }
+
+  /** What failed is still there while this is drawn the first time: `onFail` can take from it what must not be lost. */
+  private told = false;
+
+  render() {
+    if (this.state.failed && !this.told) this.props.onFail?.();
+    this.told = this.state.failed;
+    return this.state.failed ? this.props.fallback(() => this.setState({ failed: false })) : <Drawn draw={this.props.children} />;
+  }
+}
+
+/** What stands where something could not be drawn, and what can be done instead. */
+export function NotShown({ what, children }: { what: string; children: React.ReactNode }) {
+  return <div className="part-failed" role="alert"><p><AlertTriangle size={16} /> {what} could not be shown.</p><div className="part-ways">{children}</div></div>;
+}
+
+/** Whether an element is narrower than `width`. */
+export function useNarrower(ref: React.RefObject<HTMLElement | null>, width: number): boolean {
+  const [narrower, setNarrower] = useState(false);
+  useLayoutEffect(() => {
+    const element = ref.current;
+    if (!element) return;
+    const look = () => setNarrower(element.clientWidth < width);
+    look();
+    const observer = new ResizeObserver(look);
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [ref, width]);
+  return narrower;
 }

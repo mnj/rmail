@@ -1,0 +1,75 @@
+/* Where things are: the rail with the apps, the pages next to it, sign-in. */
+.shell { flex: 1; min-height: 0; display: grid; grid-template-columns: 72px minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
+.shell > main { position: relative; min-width: 0; min-height: 0; display: grid; }
+.skip { position: fixed; top: 8px; left: 8px; z-index: 80; }
+.skip:not(:focus) { transform: translateY(-200%); }
+
+.rail { display: flex; flex-direction: column; align-items: stretch; gap: 2px; padding: 12px 6px; border-right: 1px solid var(--line); background: var(--canvas); overflow-y: auto; }
+.logo { display: grid; place-items: center; flex: none; width: 32px; height: 32px; border-radius: 8px; background: var(--accent); color: var(--on-accent); font-size: var(--type-label); font-weight: 700; letter-spacing: -.02em; }
+.rail .logo { margin: 0 auto 12px; }
+.rail a, .rail button { position: relative; display: grid; justify-items: center; gap: 3px; width: 100%; padding: 8px 2px 6px; border: 0; border-radius: var(--radius); background: none; color: var(--text-2); font-size: var(--type-caption); font-weight: 500; line-height: 1.2; text-decoration: none; transition: background-color var(--quick); }
+.rail a:hover, .rail button:hover { background: var(--hover); color: var(--text); }
+.rail a[aria-current] { background: var(--selected); color: var(--accent-ink); font-weight: var(--bold); }
+.rail .menu-anchor { display: grid; }
+/* Away while mail shows its own button for a new message, above the folders or over the list. Its place stays, so that the apps do not move. */
+.rail .rail-write { flex: none; margin-bottom: 6px; }
+@media (min-width: 1181px) { .shell:has(.mail:not([hidden])) .rail-write { visibility: hidden; } }
+@media (max-width: 1180px) { .shell:has(.mail:not([hidden])):not(:has(.compose:not([hidden]))) .rail-write { visibility: hidden; } }
+.rail-dot { position: absolute; top: 6px; left: calc(50% + 8px); width: 8px; height: 8px; border: 1px solid var(--canvas); border-radius: 50%; background: var(--mark); }
+
+/* A page: a bar with its title and what can be done, and the rest. */
+.page { display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--surface); }
+.page-bar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2); min-height: 53px; padding: 10px var(--s4); border-bottom: 1px solid var(--line); }
+.page-bar h1 { margin-right: var(--s1); font-size: var(--type-heading); white-space: nowrap; }
+.page-body { flex: 1; min-height: 0; overflow: auto; }
+.page-error { padding: var(--s2) var(--s4); }
+.pane-status { padding: var(--s5); }
+
+/* A list, and what is chosen from it. On a phone, one of the two. */
+.split { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(240px, 320px) minmax(0, 1fr); }
+.split-list { display: flex; flex-direction: column; min-width: 0; min-height: 0; border-right: 1px solid var(--line); }
+.split-list > ul { flex: 1; min-height: 0; overflow: auto; padding: 0 var(--s2) var(--s2); list-style: none; }
+.split-tools { display: flex; gap: var(--s2); padding: var(--s3); }
+.split-tools .search-field { flex: 1; }
+.split-list p { padding: var(--s2) var(--s4); }
+.split-item { display: flex; align-items: center; gap: 10px; min-height: 44px; padding: 7px 10px; border-radius: var(--radius); color: var(--text); text-decoration: none; }
+.split-item:hover { background: var(--hover); }
+.split-item[aria-current] { background: var(--selected); }
+.split-item > span:last-child { display: grid; min-width: 0; }
+.split-item strong { font-weight: 500; }
+.split-item strong, .split-item small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.split-item small { color: var(--text-3); font-size: var(--type-small); }
+.split-detail { min-width: 0; min-height: 0; overflow: auto; }
+
+/* ---- Sign-in ------------------------------------------------------------- */
+.login-shell { flex: 1 0 auto; display: grid; place-items: center; padding: var(--s4); background: var(--canvas); }
+.login-panel { display: grid; gap: 14px; width: min(360px, 100%); padding: 28px; border: 1px solid var(--line); border-radius: var(--radius-large); background: var(--surface); }
+.brand { display: flex; align-items: center; gap: 10px; margin-bottom: var(--s2); }
+.brand h1 { font-size: var(--type-heading); }
+.brand span { display: block; color: var(--text-3); font-size: var(--type-small); }
+.login-panel .primary, .login-panel .secondary { min-height: max(38px, var(--control)); }
+.login-panel .field input { min-height: max(38px, var(--control)); }
+.login-panel .link { justify-self: center; }
+.login-or { display: flex; align-items: center; gap: 10px; color: var(--text-3); font-size: var(--type-small); }
+.login-or::before, .login-or::after { content: ""; flex: 1; border-top: 1px solid var(--line); }
+
+/* ---- One pane at a time --------------------------------------------------- */
+@media (min-width: 861px) { .only-narrow { display: none !important; } }
+@media (max-width: 860px) {
+  .shell { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) auto; }
+  .shell > main { grid-row: 1; }
+  .rail { flex-direction: row; justify-content: space-around; gap: 0; padding: 4px 4px calc(4px + env(safe-area-inset-bottom)); border-width: 1px 0 0; border-style: solid; border-color: var(--line); background: var(--surface); overflow: visible; }
+  .rail > * { flex: 1 1 0; min-width: 0; }
+  .rail a, .rail button { min-height: 48px; align-content: center; }
+  /* What is being read has the screen to itself. */
+  .shell.reading { grid-template-rows: minmax(0, 1fr); }
+  .shell.reading .rail { display: none; }
+  .split { grid-template-columns: minmax(0, 1fr); }
+  .split-list { border-right: 0; }
+  .split.detail .split-list, .split:not(.detail) .split-detail { display: none; }
+  /* One bar is enough: the note or contact brings its own. */
+  .page:has(> .split.detail:not(.settings-split)) > .page-bar { display: none; }
+  .page-bar > .quiet:first-child { margin-left: -10px; }
+  .toast { bottom: calc(76px + env(safe-area-inset-bottom)); }
+}
+@media (forced-colors: active) { .rail a[aria-current], .split-item[aria-current] { outline: 2px solid Highlight; outline-offset: -2px; } }

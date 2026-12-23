@@ -2,10 +2,10 @@
 // account's Sieve script on the server, so they run on delivery whichever
 // app the mail is read in; a hand-written script is shown as text.
 
-import React, { useEffect, useState } from 'react';
-import { ArrowDown, ArrowUp, Filter, Plane, Plus, Trash2, X } from 'lucide-react';
-import { Api, ApiError, Folder, Label } from './types';
-import { Modal } from './ui';
+import { useEffect, useState } from 'react';
+import { ArrowDown, ArrowUp, Plus, Trash2, X } from 'lucide-react';
+import { SaveBar, Section, same, useSaving } from './settings/section';
+import { Api, Folder, Label } from './types';
 
 export type Vacation = { enabled: boolean; from: number | null; until: number | null; subject: string; text: string; contacts_only?: boolean };
 
@@ -52,34 +52,27 @@ export function vacationNote(vacation: Vacation | null): string | null {
   return vacation.until != null ? `Out-of-office replies are on until ${day(vacation.until - 1)}.` : 'Out-of-office replies are on.';
 }
 
-export function VacationDialog({ api, initial, onClose, onSaved }: { api: Api; initial: Vacation; onClose: () => void; onSaved: (vacation: Vacation) => void }) {
+export function AwaySettings({ api, initial, onSaved }: { api: Api; initial: Vacation; onSaved: (vacation: Vacation) => void }) {
   const [draft, setDraft] = useState(initial);
   const [from, setFrom] = useState(dateInput(initial.from));
   const [until, setUntil] = useState(dateInput(initial.until, true));
-  const [error, setError] = useState('');
-  const [busy, setBusy] = useState(false);
-
-  async function save(event: React.FormEvent) {
-    event.preventDefault();
-    setBusy(true);
-    setError('');
-    try {
-      const body = { ...draft, from: fromDateInput(from), until: fromDateInput(until, true) };
-      onSaved(await api<Vacation>('/api/vacation', { method: 'PUT', body: JSON.stringify(body) }));
-      onClose();
-    } catch (err) {
-      setError((err as Error).message);
-    } finally {
-      setBusy(false);
-    }
-  }
+  const [stored, setStored] = useState(initial);
+  const saving = useSaving();
+  const show = (vacation: Vacation) => { setDraft(vacation); setFrom(dateInput(vacation.from)); setUntil(dateInput(vacation.until, true)); };
+  const body = { ...draft, from: fromDateInput(from), until: fromDateInput(until, true) };
+  const save = () => saving.save(async () => {
+    const saved = await api<Vacation>('/api/vacation', { method: 'PUT', body: JSON.stringify(body) });
+    setStored(saved);
+    show(saved);
+    onSaved(saved);
+  });
+  const dirty = !same(draft, { ...stored, from: draft.from, until: draft.until }) || from !== dateInput(stored.from) || until !== dateInput(stored.until, true);
 
   return (
-    <Modal title="Out of office" onClose={onClose} onSubmit={save} footer={<><button type="button" className="secondary" onClick={onClose}>Cancel</button><button className="primary" disabled={busy}>{busy ? 'Saving…' : 'Save'}</button></>}>
-      <p className="dialog-intro">People who write to you get this reply once a week each. Mailing lists, automated mail and your own messages get none.</p>
-      <label className="check-row"><input type="checkbox" autoFocus checked={draft.enabled} onChange={(e) => setDraft({ ...draft, enabled: e.target.checked })} /><span>Send out-of-office replies</span></label>
-      <fieldset className="rules-fieldset" disabled={!draft.enabled}>
-        <div className="settings-grid two">
+    <Section title="Out of office" onSubmit={save} intro="People who write to you get this reply once a week each. Mailing lists, automated mail and your own messages get none.">
+      <label className="check-row"><input type="checkbox" checked={draft.enabled} onChange={(e) => setDraft({ ...draft, enabled: e.target.checked })} /><span>Send out-of-office replies</span></label>
+      <fieldset className="rules" disabled={!draft.enabled}>
+        <div className="field-grid">
           <label className="field"><span>From (optional)</span><input type="date" value={from} onChange={(e) => setFrom(e.target.value)} /></label>
           <label className="field"><span>Until, including (optional)</span><input type="date" value={until} min={from || undefined} onChange={(e) => setUntil(e.target.value)} /></label>
         </div>
@@ -87,8 +80,8 @@ export function VacationDialog({ api, initial, onClose, onSaved }: { api: Api; i
         <label className="field"><span>Reply</span><textarea rows={7} value={draft.text} maxLength={20000} placeholder="I'm away until Monday and will answer when I'm back." onChange={(e) => setDraft({ ...draft, text: e.target.value })} /></label>
         <label className="check-row"><input type="checkbox" checked={Boolean(draft.contacts_only)} onChange={(e) => setDraft({ ...draft, contacts_only: e.target.checked })} /><span>Only reply to people in my contacts</span></label>
       </fieldset>
-      {error && <p className="error">{error}</p>}
-    </Modal>
+      <SaveBar dirty={dirty} saving={saving} what="your out-of-office reply" onReset={() => show(stored)} />
+    </Section>
   );
 }
 
@@ -143,7 +136,7 @@ function RuleEditor({ rule, folders, labels, onChange, onDone, onDelete }: {
   const setAction = (index: number, action: Action) => onChange({ ...rule, actions: rule.actions.map((a, i) => (i === index ? action : a)) });
   const actionTypes = (Object.keys(actionNames) as Action['type'][]).filter((type) => type !== 'label' || labels.length > 0);
   return (
-    <div className="rule-editor">
+    <div className="rule-editor step">
       <label className="field"><span>Name</span><input value={rule.name} maxLength={100} placeholder="e.g. Newsletters" onChange={(e) => onChange({ ...rule, name: e.target.value })} /></label>
       <div className="rule-section">
         <span className="rule-heading">When
@@ -169,7 +162,7 @@ function RuleEditor({ rule, folders, labels, onChange, onDone, onDelete }: {
           </div>
         ))}
         <button type="button" className="link add-link" onClick={() => onChange({ ...rule, conditions: [...rule.conditions, { field: 'subject', op: 'contains', value: '' }] })}><Plus size={13} />Add condition</button>
-        {rule.conditions.length === 0 && <p className="dialog-hint">With no conditions, the rule applies to every message.</p>}
+        {rule.conditions.length === 0 && <p className="hint">With no conditions, the rule applies to every message.</p>}
       </div>
       <div className="rule-section">
         <span className="rule-heading">Then</span>
@@ -207,14 +200,14 @@ function RuleEditor({ rule, folders, labels, onChange, onDone, onDelete }: {
   );
 }
 
-export function FiltersDialog({ api, folders, labels, onClose }: { api: Api; folders: Folder[]; labels: Label[]; onClose: () => void }) {
+export function FilterSettings({ api, folders, labels }: { api: Api; folders: Folder[]; labels: Label[] }) {
   const [filters, setFilters] = useState<Filters | null>(null);
   const [rules, setRules] = useState<Rule[]>([]);
   const [editing, setEditing] = useState<number | null>(null);
   const [script, setScript] = useState('');
   const [replacing, setReplacing] = useState(false);
-  const [error, setError] = useState('');
-  const [busy, setBusy] = useState(false);
+  const saving = useSaving();
+  const { setError } = saving;
   const own = folders.filter((f) => !f.owner && f.name !== 'INBOX');
 
   const loaded = (next: Filters) => {
@@ -222,7 +215,7 @@ export function FiltersDialog({ api, folders, labels, onClose }: { api: Api; fol
     setRules(next.rules);
     setScript(next.script ?? '');
   };
-  useEffect(() => { api<Filters>('/api/filters').then(loaded).catch((err) => setError((err as Error).message)); }, [api]);
+  useEffect(() => { api<Filters>('/api/filters').then(loaded).catch((err) => setError((err as Error).message)); }, [api]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const update = (index: number, rule: Rule) => setRules(rules.map((r, i) => (i === index ? rule : r)));
   const move = (index: number, by: number) => {
@@ -233,85 +226,53 @@ export function FiltersDialog({ api, folders, labels, onClose }: { api: Api; fol
     setEditing(editing === index ? index + by : editing);
   };
 
-  async function saveRules() {
-    setBusy(true);
-    setError('');
-    try {
-      loaded(await api<Filters>('/api/filters', { method: 'PUT', body: JSON.stringify({ rules, replace_script: replacing }) }));
-      setEditing(null);
-      setReplacing(false);
-      onClose();
-    } catch (err) {
-      setError((err as Error).message);
-    } finally {
-      setBusy(false);
-    }
-  }
+  const saveRules = () => saving.save(async () => {
+    loaded(await api<Filters>('/api/filters', { method: 'PUT', body: JSON.stringify({ rules, replace_script: replacing }) }));
+    setEditing(null);
+    setReplacing(false);
+  });
+  const saveScript = () => saving.save(async () => {
+    loaded(await api<Filters>('/api/filters/script', { method: 'PUT', body: JSON.stringify({ script }) }));
+  });
+  const reset = () => { if (filters) loaded(filters); setEditing(null); setReplacing(false); };
 
-  async function saveScript() {
-    setBusy(true);
-    setError('');
-    try {
-      loaded(await api<Filters>('/api/filters/script', { method: 'PUT', body: JSON.stringify({ script }) }));
-      onClose();
-    } catch (err) {
-      setError(err instanceof ApiError ? err.message : (err as Error).message);
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  const showScript = filters?.mode === 'script' && !replacing;
-  return (
-    <Modal title="Filters" className="filters-dialog" onClose={onClose}>
-      {filters === null && !error && <p className="muted">Loading…</p>}
-      {showScript && <>
-        <p className="dialog-intro">Your filters are a Sieve script{filters.script_name ? <> named <strong>{filters.script_name}</strong></> : null}, probably set up in another mail app. Edit it here, or replace it with rules (the script is kept, switched off).</p>
+  if (!filters) return <Section title="Filters"><p className={saving.error ? 'error' : 'muted'} role="status">{saving.error || 'Loading…'}</p></Section>;
+  if (filters.mode === 'script' && !replacing) {
+    return (
+      <Section title="Filters" onSubmit={saveScript} intro={<>Your filters are a Sieve script{filters.script_name ? <> named <strong>{filters.script_name}</strong></> : null}, probably set up in another mail app. Edit it here, or replace it with rules (the script is kept, switched off).</>}>
         <textarea className="script-editor" aria-label="Sieve script" spellCheck={false} value={script} onChange={(e) => setScript(e.target.value)} />
-        {error && <p className="error">{error}</p>}
-        <footer>
-          <button type="button" className="secondary" onClick={() => { setReplacing(true); setRules([]); setError(''); }}>Replace with rules</button>
-          <span className="spacer" />
-          <button type="button" className="secondary" onClick={onClose}>Cancel</button>
-          <button type="button" className="primary" disabled={busy} onClick={saveScript}>{busy ? 'Saving…' : 'Save script'}</button>
-        </footer>
-      </>}
-      {filters && !showScript && <>
-        <p className="dialog-intro">Rules run on the server as mail arrives, top to bottom, so they work in every mail app.</p>
-        {replacing && <p className="dialog-hint">Saving replaces your Sieve script with these rules. The script is kept, switched off.</p>}
-        {rules.length === 0 && <p className="muted">No rules yet.</p>}
-        <ol className="rule-list">
-          {rules.map((rule, index) => (
-            <li key={index} className={rule.enabled ? '' : 'disabled'}>
-              {editing === index ? (
-                <RuleEditor rule={rule} folders={own} labels={labels} onChange={(r) => update(index, r)} onDone={() => setEditing(null)}
-                  onDelete={() => { setRules(rules.filter((_, i) => i !== index)); setEditing(null); }} />
-              ) : (
-                <div className="rule-summary">
-                  <input type="checkbox" aria-label={`Rule ${rule.name || index + 1} on`} checked={rule.enabled} onChange={(e) => update(index, { ...rule, enabled: e.target.checked })} />
-                  <button type="button" className="rule-text" onClick={() => setEditing(index)}>
-                    <strong>{rule.name || `Rule ${index + 1}`}</strong>
-                    <span className="muted small">{describe(rule, labels)}</span>
-                  </button>
-                  <button type="button" className="icon" aria-label="Move up" title="Move up" disabled={index === 0} onClick={() => move(index, -1)}><ArrowUp size={14} /></button>
-                  <button type="button" className="icon" aria-label="Move down" title="Move down" disabled={index === rules.length - 1} onClick={() => move(index, 1)}><ArrowDown size={14} /></button>
-                </div>
-              )}
-            </li>
-          ))}
-        </ol>
-        <div><button type="button" className="secondary small-button" onClick={() => { setRules([...rules, newRule()]); setEditing(rules.length); }}><Plus size={13} />New rule</button></div>
-        {error && <p className="error">{error}</p>}
-        <footer>
-          {replacing && <button type="button" className="secondary" onClick={() => { setReplacing(false); loaded(filters); }}>Back to the script</button>}
-          <span className="spacer" />
-          <button type="button" className="secondary" onClick={onClose}>Cancel</button>
-          <button type="button" className="primary" disabled={busy} onClick={saveRules}>{busy ? 'Saving…' : 'Save'}</button>
-        </footer>
-      </>}
-      {filters === null && error && <p className="error">{error}</p>}
-    </Modal>
+        <SaveBar dirty={script !== (filters.script ?? '')} saving={saving} what="your filters" label="Save script" onReset={reset}>
+          <button type="button" className="secondary" onClick={() => { setReplacing(true); setRules([]); saving.clear(); }}>Replace with rules</button>
+        </SaveBar>
+      </Section>
+    );
+  }
+  return (
+    <Section title="Filters" onSubmit={saveRules} intro="Rules run on the server as mail arrives, top to bottom, so they work in every mail app.">
+      {replacing && <p className="hint">Saving replaces your Sieve script with these rules. The script is kept, switched off.</p>}
+      {rules.length === 0 && <p className="muted">No rules yet.</p>}
+      <ol className="rule-list">
+        {rules.map((rule, index) => (
+          <li key={index} className={rule.enabled ? '' : 'disabled'}>
+            {editing === index ? (
+              <RuleEditor rule={rule} folders={own} labels={labels} onChange={(r) => update(index, r)} onDone={() => setEditing(null)}
+                onDelete={() => { setRules(rules.filter((_, i) => i !== index)); setEditing(null); }} />
+            ) : (
+              <div className="rule-summary">
+                <label className="tick"><input type="checkbox" aria-label={`Rule ${rule.name || index + 1} on`} checked={rule.enabled} onChange={(e) => update(index, { ...rule, enabled: e.target.checked })} /></label>
+                <button type="button" className="rule-text" onClick={() => setEditing(index)}>
+                  <strong>{rule.name || `Rule ${index + 1}`}</strong>
+                  <span className="muted small">{describe(rule, labels)}</span>
+                </button>
+                <button type="button" className="icon" aria-label="Move up" title="Move up" disabled={index === 0} onClick={() => move(index, -1)}><ArrowUp size={14} /></button>
+                <button type="button" className="icon" aria-label="Move down" title="Move down" disabled={index === rules.length - 1} onClick={() => move(index, 1)}><ArrowDown size={14} /></button>
+              </div>
+            )}
+          </li>
+        ))}
+      </ol>
+      <div><button type="button" className="secondary small-button" onClick={() => { setRules([...rules, newRule()]); setEditing(rules.length); }}><Plus size={14} />New rule</button></div>
+      <SaveBar dirty={replacing || !same(rules, filters.rules)} saving={saving} what="your filters" onReset={reset} />
+    </Section>
   );
 }
-
-export { Filter as FilterIcon, Plane as VacationIcon };

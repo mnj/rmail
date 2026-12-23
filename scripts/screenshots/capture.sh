@@ -116,6 +116,8 @@ openssl pkcs12 -export -inkey alice-smime.key -in alice-smime.pem -out alice.p12
 mkdir -p crypto
 (cd "${here}" && DEMO_DIR="${demo}" node capture.mjs "${out}")
 python3 "${here}/crypto_check.py" "${demo}"
+# Every view of webmail by mouse, keyboard and touch, with Back and Forward.
+(cd "${here}" && node check-webmail.mjs)
 # WebDAV as a file manager uses it: create, upload, list, fetch, move, delete.
 dav() { curl -sk -u "alice@example.com:Demo-pass-123" -o /dev/null -w '%{http_code}' "$@"; }
 base=https://127.0.0.1:18081/webdav

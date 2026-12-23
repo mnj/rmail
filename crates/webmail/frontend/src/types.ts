@@ -159,14 +159,35 @@ export function splitAddress(value: string): { name: string; address: string } {
   return { name: text, address: text };
 }
 
-/** Whom reply-all adds to the one replied to: every other recipient but `self`. */
-export function otherRecipients(message: Pick<MessageDetail, 'from' | 'reply_to' | 'to' | 'cc'>, self: string): string[] {
+/** The beginning of a text that somebody else wrote, for a place that has room for a line. Marks on marks would cover what is above. */
+export function brief(text: string, length: number): string {
+  const start = text.length > length ? `${text.slice(0, length).replace(/[\ud800-\udbff]$/, '')}…` : text;
+  return start.replace(/(\p{M}{4})\p{M}+/gu, '$1');
+}
+
+/** Without the blanks at the ends of lines, in one pass: a pattern for them starts over at every blank. */
+export const trimLines = (text: string) => text.split('\n').map((line) => {
+  let end = line.length;
+  while (end > 0 && (line[end - 1] === ' ' || line[end - 1] === '\t')) end -= 1;
+  return line.slice(0, end);
+}).join('\n');
+
+/** The first block from `begin` to `end` in a text. */
+export function blockOf(text: string, begin: string, end: string): string | null {
+  const from = text.indexOf(begin);
+  const to = from < 0 ? -1 : text.indexOf(end, from + begin.length);
+  return to < 0 ? null : text.slice(from, to + end.length);
+}
+
+/** Whom reply-all adds to those it `answers`: every other recipient but `self`. */
+export function otherRecipients(message: Pick<MessageDetail, 'to' | 'cc'>, self: string, answers: string[]): string[] {
   const addressOf = (value: string) => splitAddress(value).address.toLowerCase();
-  const known = [self.toLowerCase(), addressOf(message.reply_to || message.from)];
-  return [...addressList(message.to), ...addressList(message.cc)].filter((one) => !known.includes(addressOf(one)));
+  const known = new Set([self.toLowerCase(), ...answers.map(addressOf)]);
+  return [...addressList(message.to), ...addressList(message.cc)].filter((one) => !known.has(addressOf(one)));
 }
 
 export function formatSize(bytes: number): string {
+  if (bytes >= 1024 * 1024 * 1024) return `${(bytes / 1024 / 1024 / 1024).toFixed(1)} GB`;
   if (bytes >= 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
   if (bytes >= 1024) return `${Math.round(bytes / 1024)} KB`;
   return `${bytes} B`;
@@ -193,6 +214,12 @@ export function sortFolders(folders: Folder[]): Folder[] {
   const rank = (f: Folder) => (f.owner ? 8 : f.name === 'INBOX' ? 0 : f.special_use ? specialOrder[f.special_use] ?? 6 : 7);
   return [...folders].sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name));
 }
+
+/** The folders every account has (STANDARD_FOLDERS in rmail_common's maildir.rs), as they are known before the server has listed them all. */
+export const standardFolders: Folder[] = sortFolders([
+  { name: 'INBOX', special_use: null, messages: 0, unread: 0 },
+  ...Object.keys(specialOrder).map((use) => ({ name: use.slice(1), special_use: use, messages: 0, unread: 0 })),
+]);
 
 /** Deleting here is for good (the server goes by the name, also in folders shared by others). */
 export const isTrash = (f: Folder | undefined) => Boolean(f) && sharedFolderName(f!).toLowerCase() === 'trash';

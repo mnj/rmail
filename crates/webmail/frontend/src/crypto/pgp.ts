@@ -1,6 +1,7 @@
 // OpenPGP (RFC 9580) with OpenPGP.js, loaded only when needed. Private
 // keys are always stored locked with the user's passphrase.
 
+import { splitSender } from '../mail/sender';
 import { binaryToBytes, bytesToBinary } from './mime';
 
 type OpenPGP = typeof import('openpgp');
@@ -10,8 +11,10 @@ const openpgp = () => (loaded ??= import('openpgp'));
 export type PgpInfo = { fingerprint: string; label: string; emails: string[]; expires: number | null; created: number };
 
 async function info(key: import('openpgp').Key): Promise<PgpInfo> {
-  const ids = key.getUserIDs();
-  const emails = ids.map((id) => /<([^>]+)>/.exec(id)?.[1] ?? (id.includes('@') ? id.trim() : '')).filter(Boolean).map((e) => e.toLowerCase());
+  // Only what the key itself vouches for: not a user ID that it has revoked, or that somebody put into a copy of it.
+  const certified = new Set((await key.verifyAllUsers()).filter((one) => one.valid).map((one) => one.userID));
+  const ids = key.getUserIDs().filter((id) => certified.has(id));
+  const emails = [...new Set(ids.flatMap((id) => splitSender(id).address?.toLowerCase() ?? []))];
   let expires: number | null = null;
   try {
     const time = await key.getExpirationTime();
@@ -80,22 +83,25 @@ async function publicKeys(armored: string[]) {
   return out;
 }
 
-export type Verdict = { status: 'valid' | 'invalid' | 'unknown_key'; signer: string | null };
+/** `key` is the fingerprint of the signer's key and `emails` are the addresses in it; `reason` says why it does not count, when it is not for what was signed. */
+export type Verdict = { status: 'valid' | 'invalid' | 'unknown_key'; signer: string | null; key?: string; emails: string[]; note?: string; reason?: string };
 
 async function verdict(signatures: { keyID: { toHex(): string }; verified: Promise<unknown> }[], keys: import('openpgp').Key[]): Promise<Verdict> {
-  if (!signatures.length) return { status: 'invalid', signer: null };
+  if (!signatures.length) return { status: 'invalid', signer: null, emails: [] };
   const signature = signatures[0];
   const signerKey = keys.find((key) => key.getKeys().some((sub) => sub.getKeyID().equals(signature.keyID as never)));
+  const { fingerprint: key, label, emails, expires } = signerKey ? await info(signerKey) : { fingerprint: undefined, label: null, emails: [], expires: null };
   try {
     await signature.verified;
-    const label = signerKey ? (await info(signerKey)).label : null;
-    return { status: 'valid', signer: label };
+    const note = await signerKey?.isRevoked() ? 'The key has been revoked since.' : expires !== null && expires < Date.now() / 1000 ? 'The key has expired.' : undefined;
+    return { status: 'valid', signer: label, key, emails, note };
   } catch (err) {
     const message = (err as Error).message || '';
     if (!signerKey || /could not find signing key|missing key/i.test(message)) {
-      return { status: 'unknown_key', signer: `key ${signature.keyID.toHex().toUpperCase()}` };
+      return { status: 'unknown_key', signer: `key ${signature.keyID.toHex().toUpperCase()}`, emails: [] };
     }
-    return { status: 'invalid', signer: (await info(signerKey)).label };
+    const reason = /revoked/i.test(message) ? 'the key has been revoked' : /expired/i.test(message) ? 'the key had expired when this was signed' : undefined;
+    return { status: 'invalid', signer: label, emails: [], reason };
   }
 }
 

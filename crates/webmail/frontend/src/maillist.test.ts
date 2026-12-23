@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { Latest, MAX_PAGE, MailList, MessageRef, appendPage, emptyList, fetchShown, recipients, refKey, refreshList, removeRows, rowAfter, updateRows, withFlag } from './maillist';
+import { Latest, MAX_PAGE, MailList, MessageRef, appendPage, emptyList, fetchShown, groupRows, keyTargets, recipients, refKey, refreshList, removeRows, rowAfter, rowDate, tickRows, updateRows, withFlag } from './maillist';
 import type { Message, MessagePage } from './types';
 
 const inbox = { folder: 'INBOX', query: '', meaning: false };
@@ -191,4 +191,85 @@ test('recipients', () => {
   expect(recipients('A <a@x>, B <b@x>, C <c@x>, D <d@x>, E <e@x>')).toBe('A, B, C +2');
   expect(recipients('"A \\"Al\\" B" <a@x>')).toBe('A "Al" B');
   expect(recipients(' ')).toBe('(no recipient)');
+  // Whatever is in the header, the page does not wait for it.
+  const started = performance.now();
+  for (const piece of ['\\"', '"', '",', ' ', '<', ' <a@b>', ',']) recipients(`"${piece.repeat(200000)}`);
+  expect(performance.now() - started).toBeLessThan(4000);
+});
+
+describe('ticking', () => {
+  const rows = loaded([5, 4, 3, 2, 1], 5).rows;
+  const keys = (...wanted: number[]) => wanted.map((uid) => refKey(ref(uid)));
+
+  test('one row at a time without Shift', () => {
+    expect(tickRows(rows, [], keys(3)[0], true)).toEqual(keys(3));
+    expect(tickRows(rows, keys(3, 1), keys(3)[0], false)).toEqual(keys(1));
+    // Twice is still once.
+    expect(tickRows(rows, keys(3), keys(3)[0], true)).toEqual(keys(3));
+  });
+
+  test('with Shift everything in between, in either direction', () => {
+    expect(tickRows(rows, keys(4), keys(2)[0], true, keys(4)[0])).toEqual(keys(4, 3, 2));
+    expect(tickRows(rows, keys(2), keys(4)[0], true, keys(2)[0])).toEqual(keys(4, 3, 2));
+    expect(tickRows(rows, keys(5, 4, 3, 2), keys(4)[0], false, keys(2)[0])).toEqual(keys(5));
+  });
+
+  test('a row that has gone since cannot start a range, nor be ticked', () => {
+    expect(tickRows(rows, [], keys(2)[0], true, keys(9)[0])).toEqual(keys(2));
+    expect(tickRows(rows, keys(1), keys(9)[0], true, keys(2)[0])).toEqual(keys(1));
+    // The same UID in another folder is another message.
+    expect(tickRows(rows, [], keys(2)[0], true, refKey(ref(5, 'Archive')))).toEqual(keys(2));
+  });
+});
+
+describe('headings', () => {
+  // A Wednesday, just after midnight.
+  const now = new Date(2026, 11, 23, 0, 30);
+  const at = (...when: [number, number, number, number, number]) => new Date(...when).getTime() / 1000;
+  const rowsAt = (times: number[]) => times.map((internal_date, i) => ({ ...message(100 - i), ...ref(100 - i), internal_date }));
+
+  test('days of the last week, then months, in the order of the list', () => {
+    const groups = groupRows(rowsAt([
+      at(2026, 11, 23, 0, 10), at(2026, 11, 22, 23, 50), at(2026, 11, 22, 1, 0), at(2026, 11, 21, 12, 0), at(2026, 11, 17, 0, 0),
+      at(2026, 11, 16, 23, 59), at(2026, 10, 30, 9, 0), at(2025, 11, 23, 9, 0),
+    ]), now);
+    expect(groups.map((group) => group.rows.length)).toEqual([1, 2, 1, 1, 1, 1, 1]);
+    expect(groups.slice(0, 2).map((group) => group.label)).toEqual(['Today', 'Yesterday']);
+    expect(groups[4].label).toBe('Earlier this month');
+    expect(groups[6].label).toContain('2025');
+    expect(new Set(groups.map((group) => group.label)).size).toBe(7);
+  });
+
+  test('no message is lost or listed twice, whatever the dates', () => {
+    const rows = rowsAt([at(2027, 5, 1, 0, 0), at(2026, 11, 23, 0, 0), 0, at(2026, 11, 23, 0, 0), -1]);
+    expect(groupRows(rows, now).flatMap((group) => group.rows)).toEqual(rows);
+    expect(groupRows(rows, now)[0].label).toContain('2027');
+    expect(groupRows([], now)).toEqual([]);
+  });
+
+  test('a row says the time while its heading says the day', () => {
+    expect(rowDate(at(2026, 11, 17, 9, 5), now)).toMatch(/9[:.]05/);
+    expect(rowDate(at(2026, 11, 16, 9, 5), now)).not.toMatch(/[:]/);
+  });
+});
+
+
+test('the keys act on what is ticked, and without ticks on the open message', () => {
+  // Message 7 is open, 11 to 13 are ticked: Delete must not take 7.
+  expect(keyTargets([ref(11), ref(12), ref(13)], ref(7), true)).toEqual({ refs: [ref(11), ref(12), ref(13)], answers: false });
+  expect(keyTargets([], ref(7), true)).toEqual({ refs: [ref(7)], answers: true });
+  expect(keyTargets([ref(11)], null, false)).toEqual({ refs: [ref(11)], answers: false });
+  expect(keyTargets([], null, false)).toEqual({ refs: [], answers: false });
+});
+
+test('the keys to answer are for the open message, while no other is ticked', () => {
+  expect(keyTargets([ref(7)], ref(7), true).answers).toBe(true);
+  expect(keyTargets([ref(11)], ref(7), true).answers).toBe(false);
+  // The same number in another folder, or in one that was made anew, is another message.
+  expect(keyTargets([{ ...ref(7), folder: 'Archive' }], ref(7), true).answers).toBe(false);
+  expect(keyTargets([{ ...ref(7), uidvalidity: 2 }], ref(7), true).answers).toBe(false);
+});
+
+test('a message that is gone is not acted on', () => {
+  expect(keyTargets([], null, true).refs).toEqual([]);
 });
