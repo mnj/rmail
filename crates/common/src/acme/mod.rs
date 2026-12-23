@@ -494,7 +494,9 @@ pub async fn run(config: &Config, options: RunOptions) -> Result<RunOutcome> {
     } else {
         format!("Requesting a certificate for {}", names.join(", "))
     });
-    let result = issue(config, &db_path, &options, &mut progress).await;
+    let result = issue(config, &db_path, &options, &mut progress)
+        .await
+        .map_err(in_plain_words);
     progress.record.finished_at = Some(now());
     progress.record.ok = Some(result.is_ok());
     match &result {
@@ -547,6 +549,25 @@ pub async fn run(config: &Config, options: RunOptions) -> Result<RunOutcome> {
         }
     }
     result
+}
+
+/// An authority that is broken, or an address where there is none, answers
+/// with something else than the protocol's JSON. Where in it a parser gave up
+/// tells nobody anything.
+fn in_plain_words(error: anyhow::Error) -> anyhow::Error {
+    let garbled = error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<instant_acme::Error>(),
+            Some(instant_acme::Error::Json(_))
+        )
+    });
+    if !garbled {
+        return error;
+    }
+    acme_log!("warn", "acme_answer_not_understood", { "error": format!("{error:#}") });
+    anyhow::anyhow!(
+        "the certificate authority gave an answer that makes no sense. That is usually trouble on its side that passes; try again in an hour or so, and if it stays, check which authority is chosen in the settings"
+    )
 }
 
 pub fn format_time(timestamp: i64) -> String {
@@ -1527,6 +1548,17 @@ mod tests {
         assert!(RunLock::acquire(&path).await.unwrap().is_none());
         drop(run);
         assert!(!run_in_progress(&config));
+    }
+
+    #[test]
+    fn a_broken_authority_is_described_without_a_parser() {
+        let json = serde_json::from_str::<u8>("<html>").unwrap_err();
+        let error = anyhow::Error::from(instant_acme::Error::Json(json)).context("the account");
+        let plain = format!("{:#}", in_plain_words(error));
+        assert!(plain.contains("makes no sense"), "{plain}");
+        assert!(!plain.contains("line 1") && !plain.contains("JSON"));
+        let other = anyhow::Error::from(instant_acme::Error::Str("refused"));
+        assert!(format!("{:#}", in_plain_words(other)).contains("refused"));
     }
 
     #[test]
