@@ -572,7 +572,9 @@ fn a_change_can_be_undone_once() {
 fn addresses_that_are_taken_by_now_are_not_given_back() {
     let server = Server::set_up();
     let db = server.db();
-    let seen = server.gather();
+    let mut seen = server.gather();
+    // Whatever runs on this machine.
+    seen.others_listening = Vec::new();
     let changes = plan(&seen, Preset::Webmail).changes;
     let seen = at_first(&server).revision;
     guide::change(&db, Step::Services, &changes, &[], seen)

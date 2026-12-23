@@ -2508,9 +2508,20 @@ mod tests {
             rmail_common::settings::update(&mut conn, &[(key.to_string(), value)].into()).unwrap();
         };
         set("global.listeners.webmail", serde_json::Value::Null);
-        let revision = guide(&state).await["revision"].clone();
-        let choice = serde_json::json!({ "preset": "webmail", "revision": revision });
-        json_body(&ask_guide(&state, "preset", choice).await);
+        // As a preset does it, which leaves out ports that something on this
+        // machine has.
+        let revision = guide(&state).await["revision"].as_u64().unwrap();
+        let key = "global.listeners.webmail".to_string();
+        let changes = [(key, serde_json::json!(["0.0.0.0:443"]))].into();
+        rmail_common::checkup::guide::change(
+            std::path::Path::new(&db),
+            rmail_common::checkup::guide::Step::Services,
+            &changes,
+            &[],
+            revision,
+        )
+        .unwrap()
+        .unwrap();
         set(
             "global.listeners.admin",
             serde_json::json!(["127.0.0.1:8081"]),
