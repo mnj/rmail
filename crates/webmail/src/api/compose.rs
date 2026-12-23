@@ -221,11 +221,10 @@ fn outgoing(
             stored.uid,
         )?;
         let message = message.ok_or_else(|| anyhow::anyhow!("the original message is gone"))?;
-        let (meta, data) = rmail_common::mime::attachment_data(
-            &rmail_common::maildir::read_message_file(&message.path)?,
-            stored.index,
-        )
-        .ok_or_else(|| anyhow::anyhow!("the original attachment is gone"))?;
+        let (meta, data) =
+            rmail_common::signed::unseal(&rmail_common::maildir::read_message_file(&message.path)?)
+                .attachment(stored.index)
+                .ok_or_else(|| anyhow::anyhow!("the original attachment is gone"))?;
         attachments.push(OutgoingAttachment {
             filename: meta.filename,
             content_type: meta.content_type,
@@ -1017,9 +1016,10 @@ async fn compose_source(
             .find(|message| message.uid == uid)
             .ok_or_else(|| anyhow::anyhow!("no such message"))?;
         let bytes = rmail_common::maildir::read_message_file(&message.path)?;
-        let parsed = rmail_common::mime::parse_message(&bytes);
+        let content = rmail_common::signed::unseal(&bytes).message;
+        let parsed = rmail_common::mime::parse_message(&content);
         Ok(
-            rmail_common::mime::display_html(&bytes, &parsed).map(|html| {
+            rmail_common::mime::display_html(&content, &parsed).map(|html| {
                 compose_html::clean(
                     &html,
                     compose_html::Options {

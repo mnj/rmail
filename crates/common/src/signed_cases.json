@@ -1,0 +1,219 @@
+[
+ {
+  "name": "pgp: as it should be",
+  "message": "From: Bob <bob@example.com>\r\nTo: user@example.com\r\nSubject: Signed\r\nMIME-Version: 1.0\r\nContent-Type: multipart/signed; micalg=sha-256;\r\n protocol=\"application/pgp-signature\"; boundary=\"b1\"\r\n\r\n--b1\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nThe signed words.\r\n\r\n--b1\r\nContent-Type: application/pgp-signature; name=\"signature.asc\"\r\n\r\n-----BEGIN PGP SIGNATURE-----\r\n\r\nabc\r\n-----END PGP SIGNATURE-----\r\n\r\n--b1--\r\n",
+  "signed": "Content-Type: text/plain; charset=utf-8\r\n\r\nThe signed words.\r\n",
+  "beside": []
+ },
+ {
+  "name": "pgp: text before and after the parts",
+  "message": "From: Bob <bob@example.com>\r\nTo: user@example.com\r\nSubject: Signed\r\nMIME-Version: 1.0\r\nContent-Type: multipart/signed; micalg=sha-256;\r\n protocol=\"application/pgp-signature\"; boundary=\"b1\"\r\n\r\nAdded words.\r\n--b1\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nThe signed words.\r\n\r\n--b1\r\nContent-Type: application/pgp-signature; name=\"signature.asc\"\r\n\r\n-----BEGIN PGP SIGNATURE-----\r\n\r\nabc\r\n-----END PGP SIGNATURE-----\r\n\r\n--b1--\r\nAdded words.\r\n",
+  "signed": "Content-Type: text/plain; charset=utf-8\r\n\r\nThe signed words.\r\n",
+  "beside": []
+ },
+ {
+  "name": "pgp: a part after the signature",
+  "message": "From: Bob <bob@example.com>\r\nTo: user@example.com\r\nSubject: Signed\r\nMIME-Version: 1.0\r\nContent-Type: multipart/signed; micalg=sha-256;\r\n protocol=\"application/pgp-signature\"; boundary=\"b1\"\r\n\r\n--b1\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nThe signed words.\r\n\r\n--b1\r\nContent-Type: application/pgp-signature; name=\"signature.asc\"\r\n\r\n-----BEGIN PGP SIGNATURE-----\r\n\r\nabc\r\n-----END PGP SIGNATURE-----\r\n\r\n--b1\r\nContent-Type: text/html\r\n\r\n<p>Added words.</p>\r\n\r\n--b1--\r\n",
+  "signed": "Content-Type: text/plain; charset=utf-8\r\n\r\nThe signed words.\r\n",
+  "beside": [
+   "Added words."
+  ]
+ },
+ {
+  "name": "pgp: several parts after the signature",
+  "message": "From: Bob <bob@example.com>\r\nTo: user@example.com\r\nSubject: Signed\r\nMIME-Version: 1.0\r\nContent-Type: multipart/signed; micalg=sha-256;\r\n protocol=\"application/pgp-signature\"; boundary=\"b1\"\r\n\r\n--b1\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nThe signed words.\r\n\r\n--b1\r\nContent-Type: application/pgp-signature; name=\"signature.asc\"\r\n\r\n-----BEGIN PGP SIGNATURE-----\r\n\r\nabc\r\n-----END PGP SIGNATURE-----\r\n\r\n--b1\r\nContent-Type: text/plain\r\n\r\nAdded words.\r\n\r\n--b1\r\nContent-Type: text/html\r\n\r\n<p>Added words.</p>\r\n\r\n--b1--\r\n",
+  "signed": "Content-Type: text/plain; charset=utf-8\r\n\r\nThe signed words.\r\n",
+  "beside": [
+   "Added words.",
+   "Added words."
+  ]
+ },
+ {
+  "name": "pgp: a part before the signed one",
+  "message": "From: Bob <bob@example.com>\r\nTo: user@example.com\r\nSubject: Signed\r\nMIME-Version: 1.0\r\nContent-Type: multipart/signed; micalg=sha-256;\r\n protocol=\"application/pgp-signature\"; boundary=\"b1\"\r\n\r\n--b1\r\nContent-Type: text/plain\r\n\r\nAdded words.\r\n\r\n--b1\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nThe signed words.\r\n\r\n--b1\r\nContent-Type: application/pgp-signature; name=\"signature.asc\"\r\n\r\n-----BEGIN PGP SIGNATURE-----\r\n\r\nabc\r\n-----END PGP SIGNATURE-----\r\n\r\n--b1--\r\n",
+  "signed": null,
+  "beside": []
+ },
+ {
+  "name": "pgp: a part before the signature",
+  "message": "From: Bob <bob@example.com>\r\nTo: user@example.com\r\nSubject: Signed\r\nMIME-Version: 1.0\r\nContent-Type: multipart/signed; micalg=sha-256;\r\n protocol=\"application/pgp-signature\"; boundary=\"b1\"\r\n\r\n--b1\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nThe signed words.\r\n\r\n--b1\r\nContent-Type: text/html\r\n\r\n<p>Added words.</p>\r\n\r\n--b1\r\nContent-Type: application/pgp-signature; name=\"signature.asc\"\r\n\r\n-----BEGIN PGP SIGNATURE-----\r\n\r\nabc\r\n-----END PGP SIGNATURE-----\r\n\r\n--b1--\r\n",
+  "signed": null,
+  "beside": []
+ },
+ {
+  "name": "pgp: a signature of the other kind",
+  "message": "From: Bob <bob@example.com>\r\nTo: user@example.com\r\nSubject: Signed\r\nMIME-Version: 1.0\r\nContent-Type: multipart/signed; micalg=sha-256;\r\n protocol=\"application/pgp-signature\"; boundary=\"b1\"\r\n\r\n--b1\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nThe signed words.\r\n\r\n--b1\r\nContent-Type: application/pkcs7-signature; name=\"smime.p7s\"\r\nContent-Transfer-Encoding: base64\r\n\r\nMIIB\r\n\r\n--b1--\r\n",
+  "signed": null,
+  "beside": []
+ },
+ {
+  "name": "pgp: no signature",
+  "message": "From: Bob <bob@example.com>\r\nTo: user@example.com\r\nSubject: Signed\r\nMIME-Version: 1.0\r\nContent-Type: multipart/signed; micalg=sha-256;\r\n protocol=\"application/pgp-signature\"; boundary=\"b1\"\r\n\r\n--b1\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nThe signed words.\r\n\r\n--b1--\r\n",
+  "signed": null,
+  "beside": []
+ },
+ {
+  "name": "pgp: in a message that is not signed",
+  "message": "From: Bob <bob@example.com>\r\nTo: user@example.com\r\nSubject: Signed\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=list\r\n\r\n--list\r\nContent-Type: multipart/signed; micalg=sha-256;\r\n protocol=\"application/pgp-signature\"; boundary=b1\r\n\r\n--b1\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nThe signed words.\r\n\r\n--b1\r\nContent-Type: application/pgp-signature; name=\"signature.asc\"\r\n\r\n-----BEGIN PGP SIGNATURE-----\r\n\r\nabc\r\n-----END PGP SIGNATURE-----\r\n\r\n--b1--\r\n\r\n--list\r\nContent-Type: text/plain\r\n\r\nAdded words.\r\n\r\n--list--\r\n",
+  "signed": null,
+  "beside": []
+ },
+ {
+  "name": "smime: as it should be",
+  "message": "From: Bob <bob@example.com>\r\nTo: user@example.com\r\nSubject: Signed\r\nMIME-Version: 1.0\r\nContent-Type: multipart/signed; micalg=sha-256;\r\n protocol=\"application/pkcs7-signature\"; boundary=\"b1\"\r\n\r\n--b1\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nThe signed words.\r\n\r\n--b1\r\nContent-Type: application/pkcs7-signature; name=\"smime.p7s\"\r\nContent-Transfer-Encoding: base64\r\n\r\nMIIB\r\n\r\n--b1--\r\n",
+  "signed": "Content-Type: text/plain; charset=utf-8\r\n\r\nThe signed words.\r\n",
+  "beside": []
+ },
+ {
+  "name": "smime: text before and after the parts",
+  "message": "From: Bob <bob@example.com>\r\nTo: user@example.com\r\nSubject: Signed\r\nMIME-Version: 1.0\r\nContent-Type: multipart/signed; micalg=sha-256;\r\n protocol=\"application/pkcs7-signature\"; boundary=\"b1\"\r\n\r\nAdded words.\r\n--b1\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nThe signed words.\r\n\r\n--b1\r\nContent-Type: application/pkcs7-signature; name=\"smime.p7s\"\r\nContent-Transfer-Encoding: base64\r\n\r\nMIIB\r\n\r\n--b1--\r\nAdded words.\r\n",
+  "signed": "Content-Type: text/plain; charset=utf-8\r\n\r\nThe signed words.\r\n",
+  "beside": []
+ },
+ {
+  "name": "smime: a part after the signature",
+  "message": "From: Bob <bob@example.com>\r\nTo: user@example.com\r\nSubject: Signed\r\nMIME-Version: 1.0\r\nContent-Type: multipart/signed; micalg=sha-256;\r\n protocol=\"application/pkcs7-signature\"; boundary=\"b1\"\r\n\r\n--b1\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nThe signed words.\r\n\r\n--b1\r\nContent-Type: application/pkcs7-signature; name=\"smime.p7s\"\r\nContent-Transfer-Encoding: base64\r\n\r\nMIIB\r\n\r\n--b1\r\nContent-Type: text/html\r\n\r\n<p>Added words.</p>\r\n\r\n--b1--\r\n",
+  "signed": "Content-Type: text/plain; charset=utf-8\r\n\r\nThe signed words.\r\n",
+  "beside": [
+   "Added words."
+  ]
+ },
+ {
+  "name": "smime: several parts after the signature",
+  "message": "From: Bob <bob@example.com>\r\nTo: user@example.com\r\nSubject: Signed\r\nMIME-Version: 1.0\r\nContent-Type: multipart/signed; micalg=sha-256;\r\n protocol=\"application/pkcs7-signature\"; boundary=\"b1\"\r\n\r\n--b1\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nThe signed words.\r\n\r\n--b1\r\nContent-Type: application/pkcs7-signature; name=\"smime.p7s\"\r\nContent-Transfer-Encoding: base64\r\n\r\nMIIB\r\n\r\n--b1\r\nContent-Type: text/plain\r\n\r\nAdded words.\r\n\r\n--b1\r\nContent-Type: text/html\r\n\r\n<p>Added words.</p>\r\n\r\n--b1--\r\n",
+  "signed": "Content-Type: text/plain; charset=utf-8\r\n\r\nThe signed words.\r\n",
+  "beside": [
+   "Added words.",
+   "Added words."
+  ]
+ },
+ {
+  "name": "smime: a part before the signed one",
+  "message": "From: Bob <bob@example.com>\r\nTo: user@example.com\r\nSubject: Signed\r\nMIME-Version: 1.0\r\nContent-Type: multipart/signed; micalg=sha-256;\r\n protocol=\"application/pkcs7-signature\"; boundary=\"b1\"\r\n\r\n--b1\r\nContent-Type: text/plain\r\n\r\nAdded words.\r\n\r\n--b1\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nThe signed words.\r\n\r\n--b1\r\nContent-Type: application/pkcs7-signature; name=\"smime.p7s\"\r\nContent-Transfer-Encoding: base64\r\n\r\nMIIB\r\n\r\n--b1--\r\n",
+  "signed": null,
+  "beside": []
+ },
+ {
+  "name": "smime: a part before the signature",
+  "message": "From: Bob <bob@example.com>\r\nTo: user@example.com\r\nSubject: Signed\r\nMIME-Version: 1.0\r\nContent-Type: multipart/signed; micalg=sha-256;\r\n protocol=\"application/pkcs7-signature\"; boundary=\"b1\"\r\n\r\n--b1\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nThe signed words.\r\n\r\n--b1\r\nContent-Type: text/html\r\n\r\n<p>Added words.</p>\r\n\r\n--b1\r\nContent-Type: application/pkcs7-signature; name=\"smime.p7s\"\r\nContent-Transfer-Encoding: base64\r\n\r\nMIIB\r\n\r\n--b1--\r\n",
+  "signed": null,
+  "beside": []
+ },
+ {
+  "name": "smime: a signature of the other kind",
+  "message": "From: Bob <bob@example.com>\r\nTo: user@example.com\r\nSubject: Signed\r\nMIME-Version: 1.0\r\nContent-Type: multipart/signed; micalg=sha-256;\r\n protocol=\"application/pkcs7-signature\"; boundary=\"b1\"\r\n\r\n--b1\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nThe signed words.\r\n\r\n--b1\r\nContent-Type: application/pgp-signature; name=\"signature.asc\"\r\n\r\n-----BEGIN PGP SIGNATURE-----\r\n\r\nabc\r\n-----END PGP SIGNATURE-----\r\n\r\n--b1--\r\n",
+  "signed": null,
+  "beside": []
+ },
+ {
+  "name": "smime: no signature",
+  "message": "From: Bob <bob@example.com>\r\nTo: user@example.com\r\nSubject: Signed\r\nMIME-Version: 1.0\r\nContent-Type: multipart/signed; micalg=sha-256;\r\n protocol=\"application/pkcs7-signature\"; boundary=\"b1\"\r\n\r\n--b1\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nThe signed words.\r\n\r\n--b1--\r\n",
+  "signed": null,
+  "beside": []
+ },
+ {
+  "name": "smime: in a message that is not signed",
+  "message": "From: Bob <bob@example.com>\r\nTo: user@example.com\r\nSubject: Signed\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=list\r\n\r\n--list\r\nContent-Type: multipart/signed; micalg=sha-256;\r\n protocol=\"application/pkcs7-signature\"; boundary=b1\r\n\r\n--b1\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nThe signed words.\r\n\r\n--b1\r\nContent-Type: application/pkcs7-signature; name=\"smime.p7s\"\r\nContent-Transfer-Encoding: base64\r\n\r\nMIIB\r\n\r\n--b1--\r\n\r\n--list\r\nContent-Type: text/plain\r\n\r\nAdded words.\r\n\r\n--list--\r\n",
+  "signed": null,
+  "beside": []
+ },
+ {
+  "name": "several parts signed",
+  "message": "From: Bob <bob@example.com>\r\nTo: user@example.com\r\nSubject: Signed\r\nMIME-Version: 1.0\r\nContent-Type: multipart/signed; micalg=sha-256;\r\n protocol=\"application/pgp-signature\"; boundary=\"b1\"\r\n\r\n--b1\r\nContent-Type: multipart/mixed; boundary=\"b2\"\r\n\r\n--b2\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nThe signed words.\r\n\r\n--b2\r\nContent-Type: text/plain\r\n\r\nAdded words.\r\n\r\n--b2--\r\n\r\n--b1\r\nContent-Type: application/pgp-signature; name=\"signature.asc\"\r\n\r\n-----BEGIN PGP SIGNATURE-----\r\n\r\nabc\r\n-----END PGP SIGNATURE-----\r\n\r\n--b1--\r\n",
+  "signed": "Content-Type: multipart/mixed; boundary=\"b2\"\r\n\r\n--b2\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nThe signed words.\r\n\r\n--b2\r\nContent-Type: text/plain\r\n\r\nAdded words.\r\n\r\n--b2--\r\n",
+  "beside": []
+ },
+ {
+  "name": "one signature in another, with a part added to each",
+  "message": "From: Bob <bob@example.com>\r\nTo: user@example.com\r\nSubject: Signed\r\nMIME-Version: 1.0\r\nContent-Type: multipart/signed; micalg=sha-256;\r\n protocol=\"application/pkcs7-signature\"; boundary=\"b1\"\r\n\r\n--b1\r\nContent-Type: multipart/signed; micalg=sha-256;\r\n protocol=\"application/pgp-signature\"; boundary=b2\r\n\r\n--b2\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nThe signed words.\r\n\r\n--b2\r\nContent-Type: application/pgp-signature; name=\"signature.asc\"\r\n\r\n-----BEGIN PGP SIGNATURE-----\r\n\r\nabc\r\n-----END PGP SIGNATURE-----\r\n\r\n--b2\r\nContent-Type: text/plain\r\n\r\nAdded words.\r\n\r\n--b2--\r\n\r\n--b1\r\nContent-Type: application/pkcs7-signature; name=\"smime.p7s\"\r\nContent-Transfer-Encoding: base64\r\n\r\nMIIB\r\n\r\n--b1\r\nContent-Type: text/html\r\n\r\n<p>Added words.</p>\r\n\r\n--b1--\r\n",
+  "signed": "Content-Type: text/plain; charset=utf-8\r\n\r\nThe signed words.\r\n",
+  "beside": [
+   "Added words.",
+   "Added words."
+  ]
+ },
+ {
+  "name": "more signatures than are taken off",
+  "message": "From: Bob <bob@example.com>\r\nTo: user@example.com\r\nSubject: Signed\r\nMIME-Version: 1.0\r\nContent-Type: multipart/signed; micalg=sha-256;\r\n protocol=\"application/pgp-signature\"; boundary=n5\r\n\r\n--n5\r\nContent-Type: multipart/signed; micalg=sha-256;\r\n protocol=\"application/pgp-signature\"; boundary=n4\r\n\r\n--n4\r\nContent-Type: multipart/signed; micalg=sha-256;\r\n protocol=\"application/pgp-signature\"; boundary=n3\r\n\r\n--n3\r\nContent-Type: multipart/signed; micalg=sha-256;\r\n protocol=\"application/pgp-signature\"; boundary=n2\r\n\r\n--n2\r\nContent-Type: multipart/signed; micalg=sha-256;\r\n protocol=\"application/pgp-signature\"; boundary=n1\r\n\r\n--n1\r\nContent-Type: multipart/signed; micalg=sha-256;\r\n protocol=\"application/pgp-signature\"; boundary=n0\r\n\r\n--n0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nThe signed words.\r\n\r\n--n0\r\nContent-Type: application/pgp-signature; name=\"signature.asc\"\r\n\r\n-----BEGIN PGP SIGNATURE-----\r\n\r\nabc\r\n-----END PGP SIGNATURE-----\r\n\r\n--n0--\r\n\r\n--n1\r\nContent-Type: application/pgp-signature; name=\"signature.asc\"\r\n\r\n-----BEGIN PGP SIGNATURE-----\r\n\r\nabc\r\n-----END PGP SIGNATURE-----\r\n\r\n--n1--\r\n\r\n--n2\r\nContent-Type: application/pgp-signature; name=\"signature.asc\"\r\n\r\n-----BEGIN PGP SIGNATURE-----\r\n\r\nabc\r\n-----END PGP SIGNATURE-----\r\n\r\n--n2--\r\n\r\n--n3\r\nContent-Type: application/pgp-signature; name=\"signature.asc\"\r\n\r\n-----BEGIN PGP SIGNATURE-----\r\n\r\nabc\r\n-----END PGP SIGNATURE-----\r\n\r\n--n3--\r\n\r\n--n4\r\nContent-Type: application/pgp-signature; name=\"signature.asc\"\r\n\r\n-----BEGIN PGP SIGNATURE-----\r\n\r\nabc\r\n-----END PGP SIGNATURE-----\r\n\r\n--n4--\r\n\r\n--n5\r\nContent-Type: application/pgp-signature; name=\"signature.asc\"\r\n\r\n-----BEGIN PGP SIGNATURE-----\r\n\r\nabc\r\n-----END PGP SIGNATURE-----\r\n\r\n--n5--\r\n",
+  "signed": "Content-Type: multipart/signed; micalg=sha-256;\r\n protocol=\"application/pgp-signature\"; boundary=n1\r\n\r\n--n1\r\nContent-Type: multipart/signed; micalg=sha-256;\r\n protocol=\"application/pgp-signature\"; boundary=n0\r\n\r\n--n0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nThe signed words.\r\n\r\n--n0\r\nContent-Type: application/pgp-signature; name=\"signature.asc\"\r\n\r\n-----BEGIN PGP SIGNATURE-----\r\n\r\nabc\r\n-----END PGP SIGNATURE-----\r\n\r\n--n0--\r\n\r\n--n1\r\nContent-Type: application/pgp-signature; name=\"signature.asc\"\r\n\r\n-----BEGIN PGP SIGNATURE-----\r\n\r\nabc\r\n-----END PGP SIGNATURE-----\r\n\r\n--n1--\r\n",
+  "beside": []
+ },
+ {
+  "name": "no end delimiter",
+  "message": "From: Bob <bob@example.com>\r\nTo: user@example.com\r\nSubject: Signed\r\nMIME-Version: 1.0\r\nContent-Type: multipart/signed; micalg=sha-256;\r\n protocol=\"application/pgp-signature\"; boundary=\"b1\"\r\n\r\n--b1\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nThe signed words.\r\n\r\n--b1\r\nContent-Type: application/pgp-signature; name=\"signature.asc\"\r\n\r\n-----BEGIN PGP SIGNATURE-----\r\n\r\nabc\r\n-----END PGP SIGNATURE-----\r\n\r\n",
+  "signed": "Content-Type: text/plain; charset=utf-8\r\n\r\nThe signed words.\r\n",
+  "beside": []
+ },
+ {
+  "name": "line ends without a carriage return",
+  "message": "From: Bob <bob@example.com>\nTo: user@example.com\nSubject: Signed\nMIME-Version: 1.0\nContent-Type: multipart/signed; micalg=sha-256;\n protocol=\"application/pgp-signature\"; boundary=\"b1\"\n\n--b1\nContent-Type: text/plain; charset=utf-8\n\nThe signed words.\n\n--b1\nContent-Type: application/pgp-signature; name=\"signature.asc\"\n\n-----BEGIN PGP SIGNATURE-----\n\nabc\n-----END PGP SIGNATURE-----\n\n--b1--\n",
+  "signed": "Content-Type: text/plain; charset=utf-8\n\nThe signed words.\n",
+  "beside": []
+ },
+ {
+  "name": "a signed part without a header",
+  "message": "From: Bob <bob@example.com>\r\nTo: user@example.com\r\nSubject: Signed\r\nMIME-Version: 1.0\r\nContent-Type: multipart/signed; micalg=sha-256;\r\n protocol=\"application/pgp-signature\"; boundary=\"b1\"\r\n\r\n--b1\r\n\r\nThe signed words.\r\n\r\n--b1\r\nContent-Type: application/pgp-signature; name=\"signature.asc\"\r\n\r\n-----BEGIN PGP SIGNATURE-----\r\n\r\nabc\r\n-----END PGP SIGNATURE-----\r\n\r\n--b1--\r\n",
+  "signed": "\r\nThe signed words.\r\n",
+  "beside": []
+ },
+ {
+  "name": "a signed part with empty lines in front",
+  "message": "From: Bob <bob@example.com>\r\nTo: user@example.com\r\nSubject: Signed\r\nMIME-Version: 1.0\r\nContent-Type: multipart/signed; micalg=sha-256;\r\n protocol=\"application/pgp-signature\"; boundary=\"b1\"\r\n\r\n--b1\r\n\r\n\r\nThe signed words.\r\n\r\n\r\n--b1\r\nContent-Type: application/pgp-signature; name=\"signature.asc\"\r\n\r\n-----BEGIN PGP SIGNATURE-----\r\n\r\nabc\r\n-----END PGP SIGNATURE-----\r\n\r\n--b1--\r\n",
+  "signed": "\r\n\r\nThe signed words.\r\n\r\n",
+  "beside": []
+ },
+ {
+  "name": "white space after the delimiters",
+  "message": "From: Bob <bob@example.com>\r\nTo: user@example.com\r\nSubject: Signed\r\nMIME-Version: 1.0\r\nContent-Type: multipart/signed; micalg=sha-256;\r\n protocol=\"application/pgp-signature\"; boundary=\"b1\"\r\n\r\n--b1  \r\nContent-Type: text/plain; charset=utf-8\r\n\r\nThe signed words.\r\n\r\n--b1  \r\nContent-Type: application/pgp-signature; name=\"signature.asc\"\r\n\r\n-----BEGIN PGP SIGNATURE-----\r\n\r\nabc\r\n-----END PGP SIGNATURE-----\r\n\r\n--b1--\r\n",
+  "signed": "Content-Type: text/plain; charset=utf-8\r\n\r\nThe signed words.\r\n",
+  "beside": []
+ },
+ {
+  "name": "two types, of which the first counts",
+  "message": "From: Bob <bob@example.com>\r\nTo: user@example.com\r\nSubject: Signed\r\nMIME-Version: 1.0\r\nContent-Type: multipart/signed; micalg=sha-256;\r\n protocol=\"application/pgp-signature\"; boundary=b1\r\nContent-Type: multipart/signed; protocol=\"application/pgp-signature\"; boundary=other\r\n\r\n--b1\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nThe signed words.\r\n\r\n--b1\r\nContent-Type: application/pgp-signature; name=\"signature.asc\"\r\n\r\n-----BEGIN PGP SIGNATURE-----\r\n\r\nabc\r\n-----END PGP SIGNATURE-----\r\n\r\n--b1--\r\n--other\r\nContent-Type: text/plain\r\n\r\nAdded words.\r\n\r\n--other\r\nContent-Type: application/pgp-signature; name=\"signature.asc\"\r\n\r\n-----BEGIN PGP SIGNATURE-----\r\n\r\nabc\r\n-----END PGP SIGNATURE-----\r\n\r\n--other--\r\n",
+  "signed": "Content-Type: text/plain; charset=utf-8\r\n\r\nThe signed words.\r\n",
+  "beside": []
+ },
+ {
+  "name": "two boundaries, of which the last counts",
+  "message": "From: Bob <bob@example.com>\r\nTo: user@example.com\r\nSubject: Signed\r\nMIME-Version: 1.0\r\nContent-Type: multipart/signed; micalg=sha-256;\r\n protocol=\"application/pgp-signature\"; boundary=other; boundary=b1\r\n\r\n--other\r\nContent-Type: text/plain\r\n\r\nAdded words.\r\n\r\n--other\r\nContent-Type: application/pgp-signature; name=\"signature.asc\"\r\n\r\n-----BEGIN PGP SIGNATURE-----\r\n\r\nabc\r\n-----END PGP SIGNATURE-----\r\n\r\n--other--\r\n--b1\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nThe signed words.\r\n\r\n--b1\r\nContent-Type: application/pgp-signature; name=\"signature.asc\"\r\n\r\n-----BEGIN PGP SIGNATURE-----\r\n\r\nabc\r\n-----END PGP SIGNATURE-----\r\n\r\n--b1--\r\n",
+  "signed": "Content-Type: text/plain; charset=utf-8\r\n\r\nThe signed words.\r\n",
+  "beside": []
+ },
+ {
+  "name": "a boundary in the quotes of another parameter",
+  "message": "From: Bob <bob@example.com>\r\nTo: user@example.com\r\nSubject: Signed\r\nMIME-Version: 1.0\r\nContent-Type: multipart/signed; micalg=sha-256;\r\n protocol=\"application/pgp-signature\"; boundary=b1; x=\"; boundary=other\"\r\n\r\n--other\r\nContent-Type: text/plain\r\n\r\nAdded words.\r\n\r\n--other\r\nContent-Type: application/pgp-signature; name=\"signature.asc\"\r\n\r\n-----BEGIN PGP SIGNATURE-----\r\n\r\nabc\r\n-----END PGP SIGNATURE-----\r\n\r\n--other--\r\n--b1\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nThe signed words.\r\n\r\n--b1\r\nContent-Type: application/pgp-signature; name=\"signature.asc\"\r\n\r\n-----BEGIN PGP SIGNATURE-----\r\n\r\nabc\r\n-----END PGP SIGNATURE-----\r\n\r\n--b1--\r\n",
+  "signed": "Content-Type: text/plain; charset=utf-8\r\n\r\nThe signed words.\r\n",
+  "beside": []
+ },
+ {
+  "name": "a boundary with quotes in it",
+  "message": "From: Bob <bob@example.com>\r\nTo: user@example.com\r\nSubject: Signed\r\nMIME-Version: 1.0\r\nContent-Type: multipart/signed; micalg=sha-256;\r\n protocol=\"application/pgp-signature\"; boundary=\"b\\\"1\"\r\n\r\n--b\"1\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nThe signed words.\r\n\r\n--b\"1\r\nContent-Type: application/pgp-signature; name=\"signature.asc\"\r\n\r\n-----BEGIN PGP SIGNATURE-----\r\n\r\nabc\r\n-----END PGP SIGNATURE-----\r\n\r\n--b\"1--\r\n",
+  "signed": "Content-Type: text/plain; charset=utf-8\r\n\r\nThe signed words.\r\n",
+  "beside": []
+ },
+ {
+  "name": "a boundary over two lines",
+  "message": "From: Bob <bob@example.com>\r\nTo: user@example.com\r\nSubject: Signed\r\nMIME-Version: 1.0\r\nContent-Type: multipart/signed;\r\n\tprotocol=\"application/pgp-signature\";\r\n\tboundary=\"b1\"\r\n\r\n--b1\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nThe signed words.\r\n\r\n--b1\r\nContent-Type: application/pgp-signature; name=\"signature.asc\"\r\n\r\n-----BEGIN PGP SIGNATURE-----\r\n\r\nabc\r\n-----END PGP SIGNATURE-----\r\n\r\n--b1--\r\n",
+  "signed": "Content-Type: text/plain; charset=utf-8\r\n\r\nThe signed words.\r\n",
+  "beside": []
+ },
+ {
+  "name": "types in capitals",
+  "message": "From: Bob <bob@example.com>\r\nTo: user@example.com\r\nSubject: Signed\r\nMIME-Version: 1.0\r\nCONTENT-TYPE: Multipart/Signed; PROTOCOL=\"Application/PGP-Signature\"; BOUNDARY=b1\r\n\r\n--b1\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nThe signed words.\r\n\r\n--b1\r\nContent-Type: APPLICATION/PGP-SIGNATURE; name=\"signature.asc\"\r\n\r\n-----BEGIN PGP SIGNATURE-----\r\n\r\nabc\r\n-----END PGP SIGNATURE-----\r\n\r\n--b1--\r\n",
+  "signed": "Content-Type: text/plain; charset=utf-8\r\n\r\nThe signed words.\r\n",
+  "beside": []
+ },
+ {
+  "name": "a header with lines that are no fields",
+  "message": "From: Bob <bob@example.com>\r\nTo: user@example.com\r\nSubject: Signed\r\nMIME-Version: 1.0\r\nnot a field\r\nContent-Type: multipart/signed; micalg=sha-256;\r\n protocol=\"application/pgp-signature\"; boundary=b1\r\n\r\n--b1\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nThe signed words.\r\n\r\n--b1\r\nContent-Type: application/pgp-signature; name=\"signature.asc\"\r\n\r\n-----BEGIN PGP SIGNATURE-----\r\n\r\nabc\r\n-----END PGP SIGNATURE-----\r\n\r\n--b1--\r\n",
+  "signed": "Content-Type: text/plain; charset=utf-8\r\n\r\nThe signed words.\r\n",
+  "beside": []
+ },
+ {
+  "name": "a signed part that goes on with the header",
+  "message": "From: Bob <bob@example.com>\r\nTo: user@example.com\r\nSubject: Signed\r\nMIME-Version: 1.0\r\nContent-Type: multipart/signed; micalg=sha-256;\r\n protocol=\"application/pgp-signature\"; boundary=\"b1\"\r\n\r\n--b1\r\n and more\r\n\r\nThe signed words.\r\n\r\n--b1\r\nContent-Type: application/pgp-signature; name=\"signature.asc\"\r\n\r\n-----BEGIN PGP SIGNATURE-----\r\n\r\nabc\r\n-----END PGP SIGNATURE-----\r\n\r\n--b1--\r\n",
+  "signed": " and more\r\n\r\nThe signed words.\r\n",
+  "beside": []
+ }
+]

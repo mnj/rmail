@@ -72,6 +72,7 @@ pub mod search_index;
 pub mod settings;
 pub mod shell;
 pub mod sieve_duplicates;
+pub mod signed;
 pub mod sqlite_pool;
 pub mod srs;
 mod state_indexes;
