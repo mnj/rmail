@@ -75,7 +75,7 @@ async function showPublishedZone(route) {
 // what depends on real DNS, certificates and port 25 is in order, and a few
 // pieces of advice are left, in the server's own words where it gives them.
 async function showSetUpServer(route) {
-  const response = await route.fetch();
+  const response = await route.fetch({ timeout: 120000 });
   const report = await response.json();
   const left = ['admin_two_factor', 'backup_offsite', 'dmarc_enforcement'];
   for (const check of report.checks) {
@@ -121,7 +121,7 @@ async function showSetUpServer(route) {
     await page.goto(admin + path);
     await page.waitForSelector('.sidebar');
     // The setup check takes a few seconds on a cold start.
-    if (path === '/') await page.waitForSelector('.findings');
+    if (path === '/') await page.waitForSelector('.findings', { timeout: 120000 });
     await page.waitForTimeout(1200);
     await shot(page, name);
   }
