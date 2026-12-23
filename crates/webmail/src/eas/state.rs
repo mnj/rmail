@@ -242,7 +242,7 @@ pub fn save_sync(
 /// What became of the message a device calls by a ClientId.
 pub enum Claim {
     /// It is the caller's to send.
-    Send(Sending),
+    Send(Box<Sending>),
     /// Another request is sending it right now.
     Underway,
     Sent,
@@ -302,14 +302,14 @@ pub fn claim_message(
     Ok(match known {
         Some(true) => Claim::Sent,
         Some(false) => Claim::Underway,
-        None => Claim::Send(Sending {
+        None => Claim::Send(Box::new(Sending {
             conn,
             device: device.to_string(),
             client_id: client_id.to_string(),
             digest,
             claim,
             sent: false,
-        }),
+        })),
     })
 }
 

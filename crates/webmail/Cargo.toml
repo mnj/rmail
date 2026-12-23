@@ -22,7 +22,7 @@ tokio-util = { version = "0.7", features = ["io"] }
 tower-http = { version = "0.6", features = ["timeout"] }
 hmac = "0.12"
 roxmltree = "0.20"
-rusqlite = "0.29"
+rusqlite = "0.43"
 sha2 = "0.10"
 
 [dev-dependencies]

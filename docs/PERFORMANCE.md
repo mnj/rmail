@@ -49,16 +49,16 @@ A write-ahead log would let deliveries commit while a session reads a large fold
 per commit instead of several. The database keeps the rollback journal for now, because:
 
 - SQLite before 3.51.3 can corrupt a WAL database when two connections write or checkpoint at the
-  same instant ("the WAL-reset bug" in SQLite's WAL documentation). rMail bundles 3.41.2, and this
-  database, written by several processes, holds flags, UIDs, calendars and contacts that exist
-  nowhere else.
+  same instant ("the WAL-reset bug" in SQLite's WAL documentation). rMail bundles 3.54.1, which has
+  the fix; it bundled 3.41.2 when this was decided, and this database, written by several
+  processes, holds flags, UIDs, calendars and contacts that exist nowhere else.
 - A commit with a rollback journal creates and deletes a file, which on ext4 and XFS also makes the
   rename of the delivered message durable. A WAL commit does not; each delivery would first have to
   sync the Maildir directory itself.
 - WAL needs all processes on one machine, which rules out a mail root on a network file system.
 
-Backups (`VACUUM INTO`), file permissions and deleted accounts already handle a WAL database. After
-an upgrade of the bundled SQLite, with that directory sync added, the switch is worth measuring.
+Backups (`VACUUM INTO`), file permissions and deleted accounts already handle a WAL database. With
+that directory sync added, the switch is worth measuring.
 
 ## Atomic queue publication
 

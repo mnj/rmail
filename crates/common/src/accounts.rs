@@ -148,11 +148,7 @@ fn rows_json(
     secret: &[&str],
 ) -> Result<Vec<Value>> {
     let mut stmt = conn.prepare(&format!("SELECT * FROM {table} WHERE {filter}"))?;
-    let columns: Vec<String> = stmt
-        .column_names()
-        .into_iter()
-        .map(str::to_string)
-        .collect();
+    let columns: Vec<String> = stmt.column_names().map(str::to_string).collect();
     let mut rows = stmt.query(params![address])?;
     let mut out = Vec::new();
     while let Some(row) = rows.next()? {
