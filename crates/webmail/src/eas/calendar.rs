@@ -1409,8 +1409,8 @@ pub(super) fn store_event(
     uid: Option<String>,
     data: &Element,
 ) -> anyhow::Result<Option<(String, bool)>> {
-    let me = rmail_common::db::calendar_addresses(&account.state.db_path, &account.user.address)
-        .unwrap_or_else(|_| vec![account.user.address.clone()]);
+    let me = rmail_common::db::calendar_addresses(&account.state.db_path, &account.user.address);
+    let me = crate::busy::optional(me)?.unwrap_or_else(|| vec![account.user.address.clone()]);
     let previous = existing
         .and_then(|object| text::parse(&object.data).ok())
         .map(|mut calendar| {

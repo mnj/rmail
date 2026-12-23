@@ -11,10 +11,12 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use rmail_common::classifier_store::{self as store, Prefs};
 use rmail_common::settings::ClassifierModels;
+use rmail_common::sqlite_pool::is_busy;
 use rmail_common::{folder_view, imap_state};
 use serde::{Deserialize, Serialize};
 
 use super::{Session, Shared, blocking, internal_error};
+use crate::busy;
 
 const MAX_FOLDER_ENTRIES: usize = 500;
 
@@ -36,45 +38,50 @@ pub(crate) struct SuggestionView {
     pub method: String,
 }
 
-/// The account's labels; empty when it never opted in.
-pub(crate) fn labels(
-    mail_root: &std::path::Path,
-    domain: &str,
-    localpart: &str,
-) -> Vec<store::Label> {
-    match store::open_existing(mail_root, domain, localpart) {
-        Ok(Some(conn)) => store::labels(&conn).unwrap_or_default(),
-        _ => Vec::new(),
-    }
+/// What the classifier's store adds to messages that are shown.
+#[derive(Default)]
+pub(crate) struct Decoration {
+    /// The account's labels.
+    pub labels: Vec<store::Label>,
+    /// Pending suggestions by UID, when asked for with INBOX's UIDVALIDITY.
+    pub suggestions: BTreeMap<u64, SuggestionView>,
 }
 
-/// Pending suggestions for INBOX by UID; empty when the account never opted in.
-pub(crate) fn pending_for_inbox(
+/// Empty for an account that never opted in, and when the store cannot be
+/// read soon: messages are shown without it, rather than late or not at all.
+pub(crate) fn decoration(
     mail_root: &std::path::Path,
     domain: &str,
     localpart: &str,
-    uidvalidity: u64,
-) -> BTreeMap<u64, SuggestionView> {
-    let Ok(Some(conn)) = store::open_existing(mail_root, domain, localpart) else {
-        return BTreeMap::new();
-    };
-    if !store::prefs(&conn).is_ok_and(|prefs| prefs.enabled) {
-        return BTreeMap::new();
-    }
-    store::pending_suggestions(&conn, uidvalidity)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|s| {
-            (
-                s.uid,
-                SuggestionView {
-                    folder: s.folder,
-                    score: s.score,
-                    method: s.method,
-                },
-            )
+    inbox: Option<u64>,
+) -> Decoration {
+    let read = || -> anyhow::Result<Decoration> {
+        let Some(conn) = store::open_briefly(mail_root, domain, localpart)? else {
+            return Ok(Decoration::default());
+        };
+        let suggestions = match inbox {
+            Some(uidvalidity) if store::prefs(&conn)?.enabled => {
+                store::pending_suggestions(&conn, uidvalidity)?
+            }
+            _ => Vec::new(),
+        };
+        let view = |s: store::Suggestion| {
+            let view = SuggestionView {
+                folder: s.folder,
+                score: s.score,
+                method: s.method,
+            };
+            (s.uid, view)
+        };
+        Ok(Decoration {
+            labels: store::labels(&conn)?,
+            suggestions: suggestions.into_iter().map(view).collect(),
         })
-        .collect()
+    };
+    read().unwrap_or_else(|error| {
+        webmail_log!("warn", "labels_not_shown", { "error": format!("{error:#}") });
+        Decoration::default()
+    })
 }
 
 #[derive(Serialize)]
@@ -141,17 +148,17 @@ struct Overview {
     folders: Vec<FolderView>,
 }
 
-fn server_settings(db_path: &std::path::Path) -> (bool, ClassifierModels) {
-    let Ok(conn) = rmail_common::settings::open(db_path) else {
-        return (false, ClassifierModels::default());
-    };
-    let enabled = rmail_common::settings::get(&conn, "classifier.enabled")
-        .ok()
-        .flatten()
-        .and_then(|value| value.as_bool())
-        .unwrap_or(false);
-    let models = rmail_common::settings::classifier_models(&conn).unwrap_or_default();
-    (enabled, models)
+/// Whether the classifier runs, and its models.
+pub(crate) fn server_settings(
+    db_path: &std::path::Path,
+) -> anyhow::Result<(bool, ClassifierModels)> {
+    let enabled = setting(db_path, "classifier.enabled")?.and_then(|value| value.as_bool());
+    let models = rmail_common::settings::open(db_path)
+        .and_then(|conn| rmail_common::settings::classifier_models(&conn));
+    Ok((
+        enabled.unwrap_or(false),
+        busy::optional(models)?.unwrap_or_default(),
+    ))
 }
 
 async fn overview(app: State<Shared>, headers: HeaderMap) -> Response {
@@ -162,7 +169,7 @@ async fn overview(app: State<Shared>, headers: HeaderMap) -> Response {
     };
     let result = blocking(move || {
         let (root, domain, local) = (&state.mail_root, &session.domain, &session.localpart);
-        let (server_enabled, models) = server_settings(&state.db_path);
+        let (server_enabled, models) = server_settings(&state.db_path)?;
         let cloud_providers = models.cloud_providers();
         let conn = store::open_existing(root, domain, local)?;
         let (prefs, learned, outcomes, labels, label_counts) = match &conn {
@@ -330,7 +337,10 @@ async fn save(app: State<Shared>, headers: HeaderMap, body: Bytes) -> Response {
                 .map(|label| (label.name.clone(), label.description.clone()))
                 .collect();
             if let Err(error) = store::set_labels(&conn, &pairs, input.labels_seen.as_deref()) {
-                return Ok(Err(error.to_string()));
+                return match is_busy(&error) {
+                    true => Err(error),
+                    false => Ok(Err(error.to_string())),
+                };
             }
         }
         let known: Vec<String> = imap_state::list_folders(root, domain, local)?
@@ -350,7 +360,7 @@ async fn save(app: State<Shared>, headers: HeaderMap, body: Bytes) -> Response {
         // Consent names the providers the user saw, so a provider added
         // later needs a new agreement.
         let cloud_consent = match input.cloud_consent {
-            Some(true) => server_settings(&state.db_path)
+            Some(true) => server_settings(&state.db_path)?
                 .1
                 .cloud_providers()
                 .into_iter()
@@ -443,7 +453,7 @@ async fn create_folder(app: State<Shared>, headers: HeaderMap, body: Bytes) -> R
     match result {
         Ok(Ok(folder)) => Json(serde_json::json!({ "folder": folder })).into_response(),
         Ok(Err(message)) => (StatusCode::UNPROCESSABLE_ENTITY, message).into_response(),
-        Err(error) => (StatusCode::CONFLICT, error.to_string()).into_response(),
+        Err(error) => busy::or(error, |error| (StatusCode::CONFLICT, error.to_string())),
     }
 }
 
@@ -488,7 +498,7 @@ async fn accept(app: State<Shared>, headers: HeaderMap, Path(uid): Path<String>)
             .await;
     match result {
         Ok(folder) => Json(serde_json::json!({ "folder": folder })).into_response(),
-        Err(error) => (StatusCode::CONFLICT, error.to_string()).into_response(),
+        Err(error) => busy::or(error, |error| (StatusCode::CONFLICT, error.to_string())),
     }
 }
 
@@ -507,7 +517,7 @@ async fn dismiss(app: State<Shared>, headers: HeaderMap, Path(uid): Path<String>
     .await;
     match result {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(error) => (StatusCode::CONFLICT, error.to_string()).into_response(),
+        Err(error) => busy::or(error, |error| (StatusCode::CONFLICT, error.to_string())),
     }
 }
 
@@ -527,8 +537,15 @@ async fn accept_all(app: State<Shared>, headers: HeaderMap) -> Response {
         drop(conn);
         let mut moved = 0;
         for suggestion in pending {
-            if store::accept(root, domain, local, suggestion.uid).is_ok() {
-                moved += 1;
+            match store::accept(root, domain, local, suggestion.uid) {
+                Ok(_) => moved += 1,
+                // What was moved until here is reported; the rest is still
+                // there to be accepted.
+                Err(error) if is_busy(&error) => match moved {
+                    0 => return Err(error),
+                    _ => break,
+                },
+                Err(_) => {}
             }
         }
         Ok(moved)
@@ -559,11 +576,10 @@ struct LabelGuess {
     applied: bool,
 }
 
-fn setting(db_path: &std::path::Path, key: &str) -> Option<serde_json::Value> {
-    rmail_common::settings::open(db_path)
-        .and_then(|conn| rmail_common::settings::get(&conn, key))
-        .ok()
-        .flatten()
+fn setting(db_path: &std::path::Path, key: &str) -> anyhow::Result<Option<serde_json::Value>> {
+    let value = rmail_common::settings::open(db_path)
+        .and_then(|conn| rmail_common::settings::get(&conn, key));
+    Ok(busy::optional(value)?.flatten())
 }
 
 /// The text a model sees: sender, subject and the start of the body.
@@ -661,7 +677,7 @@ pub(crate) async fn ai_action(
     let prepared = blocking(move || {
         let state = shared;
         let (root, domain, local) = (&state.mail_root, &session.domain, &session.localpart);
-        let (server_enabled, models) = server_settings(&state.db_path);
+        let (server_enabled, models) = server_settings(&state.db_path)?;
         let available = if summary || extract {
             models.chat_writes_text
         } else {
@@ -691,7 +707,7 @@ pub(crate) async fn ai_action(
         let bytes = rmail_common::maildir::read_message_file(&message.path)?;
         let parsed =
             rmail_common::mime::parse_message(&rmail_common::signed::unseal(&bytes).message);
-        let max_input = setting(&state.db_path, "classifier.max_input_bytes")
+        let max_input = setting(&state.db_path, "classifier.max_input_bytes")?
             .and_then(|value| value.as_u64())
             .unwrap_or(2048) as usize;
         let day = message_day(&parsed, message.internaldate);
@@ -723,7 +739,7 @@ pub(crate) async fn ai_action(
                 })
                 .collect();
         }
-        let may_propose = setting(&state.db_path, "classifier.label_discovery")
+        let may_propose = setting(&state.db_path, "classifier.label_discovery")?
             .and_then(|value| value.as_bool())
             .unwrap_or(true);
         Ok(Ok((text, day, labels, message.flags, may_propose)))
@@ -778,6 +794,7 @@ pub(crate) async fn ai_action(
         .into_response();
     }
     let threshold = setting(&state.db_path, "classifier.label_confidence")
+        .unwrap_or_default()
         .and_then(|value| value.as_f64())
         .unwrap_or(70.0)
         / 100.0;
@@ -852,7 +869,9 @@ async fn add_label(app: State<Shared>, headers: HeaderMap, body: Bytes) -> Respo
     match result {
         Ok(Ok(Some(label))) => Json(label).into_response(),
         Ok(Ok(None)) => StatusCode::UNPROCESSABLE_ENTITY.into_response(),
-        Ok(Err(error)) => (StatusCode::UNPROCESSABLE_ENTITY, error.to_string()).into_response(),
+        Ok(Err(error)) => busy::or(error, |error| {
+            (StatusCode::UNPROCESSABLE_ENTITY, error.to_string())
+        }),
         Err(error) => internal_error(error),
     }
 }

@@ -4,7 +4,7 @@ use crate::maildir::{
     STANDARD_FOLDERS, ensure_maildir, mailbox_dir, message_path, normalize_mailbox_name,
     with_message_file,
 };
-use crate::sqlite_pool::{LargeCache, SqliteConnection};
+use crate::sqlite_pool::{LargeCache, SqliteConnection, is_busy, is_locked};
 use crate::state_indexes;
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
@@ -163,7 +163,7 @@ pub(crate) fn open_account(
     fs::create_dir_all(&root)?;
     let conn = loop {
         let conn = crate::sqlite_pool::connection(&root.join(STATE_DB_FILENAME))?;
-        if is_ready(&conn, &root) {
+        if is_ready(&conn, &root)? {
             break conn;
         }
         match prepare_account(&conn, maildir_root, domain, localpart) {
@@ -185,8 +185,10 @@ pub(crate) fn open_account(
 }
 
 /// Whether the schema is current and the standard folders exist. Reads only,
-/// so that opening an account never waits for a writer to finish.
-fn is_ready(conn: &Connection, root: &Path) -> bool {
+/// so that opening an account never waits for a writer to finish. When not
+/// even reading is possible, that is the answer: preparing the account would
+/// only wait a second time.
+fn is_ready(conn: &Connection, root: &Path) -> Result<bool> {
     let ready = || -> rusqlite::Result<bool> {
         let (version, folders): (i64, i64) = conn
             .prepare_cached(
@@ -197,13 +199,17 @@ fn is_ready(conn: &Connection, root: &Path) -> bool {
             .query_row([], |row| Ok((row.get(0)?, row.get(1)?)))?;
         Ok(version >= STATE_SCHEMA_VERSION && folders == STANDARD_FOLDERS.len() as i64)
     };
-    // An error here is a database without tables, or one that
-    // `prepare_account` will report on.
-    ready().unwrap_or(false)
+    let ready = match ready() {
+        Err(error) if is_locked(&error) => return Err(error.into()),
+        // Any other error is a database without tables, or one that
+        // `prepare_account` will report on.
+        ready => ready.unwrap_or(false),
+    };
+    Ok(ready
         && STANDARD_FOLDERS
             .iter()
             .filter(|(name, _)| *name != "INBOX")
-            .all(|(name, _)| root.join(format!(".{name}")).is_dir())
+            .all(|(name, _)| root.join(format!(".{name}")).is_dir()))
 }
 
 /// Create or upgrade the schema and the standard folders, in one transaction:
@@ -2289,7 +2295,7 @@ pub fn list_folder_summaries(
     for folder in list_folders(maildir_root, domain, localpart)? {
         if let Err(error) = reconcile_folder(&conn, maildir_root, domain, localpart, &folder.name)
             // Another session deleted or renamed it meanwhile.
-            && folder_id(&conn, &folder.name)?.is_some()
+            && (is_busy(&error) || folder_id(&conn, &folder.name)?.is_some())
         {
             return Err(error);
         }

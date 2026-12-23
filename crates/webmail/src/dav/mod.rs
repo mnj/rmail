@@ -511,7 +511,7 @@ async fn handle(
     .await;
     match outcome {
         Ok(Ok(response)) => response,
-        Ok(Err(error)) => jmap::internal_response(format!("{error:#}")),
+        Ok(Err(error)) => jmap::failure(error),
         Err(error) => jmap::internal_response(error),
     }
 }
@@ -542,7 +542,7 @@ fn dispatch(
         "POST" => schedule::post(dav, target, headers, body),
         _ => Ok(status(StatusCode::METHOD_NOT_ALLOWED)),
     };
-    result.unwrap_or_else(|error| jmap::internal_response(format!("{error:#}")))
+    result.unwrap_or_else(jmap::failure)
 }
 
 fn content_type(kind: Kind) -> &'static str {

@@ -33,6 +33,7 @@ use rmail_common::dav::text::{self, Component, Property};
 use serde::{Deserialize, Serialize};
 
 use super::{AppState, Session, Shared, blocking, internal_error};
+use crate::busy;
 use crate::dav::schedule::{self, Notify};
 use crate::jmap::User;
 
@@ -772,8 +773,8 @@ async fn list(app: State<Shared>, headers: HeaderMap, Query(range): Query<Range>
     }
     let result = blocking(move || {
         let places = places(&state, &session)?;
-        let me = rmail_common::db::calendar_addresses(&state.db_path, &session.address)
-            .unwrap_or_else(|_| vec![session.address.clone()]);
+        let me = rmail_common::db::calendar_addresses(&state.db_path, &session.address);
+        let me = busy::optional(me)?.unwrap_or_else(|| vec![session.address.clone()]);
         let mut events = Vec::new();
         for place in &places {
             events.extend(events_in(place, &me, range.from, range.to)?);
@@ -882,8 +883,9 @@ pub(crate) fn save_with(
         )));
     }
     let owner_addresses =
-        rmail_common::db::calendar_addresses(&state.db_path, &place.owner.address)
-            .unwrap_or_else(|_| vec![place.owner.address.clone()]);
+        rmail_common::db::calendar_addresses(&state.db_path, &place.owner.address);
+    let owner_addresses =
+        busy::optional(owner_addresses)?.unwrap_or_else(|| vec![place.owner.address.clone()]);
     let uid = uid.unwrap_or_else(uuid);
     let resource_types: std::collections::HashMap<String, &'static str> =
         rmail_common::resources::list(&state.db_path, None)?

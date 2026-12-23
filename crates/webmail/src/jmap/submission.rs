@@ -294,7 +294,7 @@ fn submit(ctx: &mut Ctx, account: &Account, object: &Map<String, Value>) -> Resu
             )
         })?;
     let identity = identities(ctx, account)
-        .map_err(|error| super::server_fail(format!("{error:?}")))?
+        .map_err(super::server_fail)?
         .into_iter()
         .find(|identity| identity.id == identity_id)
         .ok_or_else(|| {
@@ -308,7 +308,7 @@ fn submit(ctx: &mut Ctx, account: &Account, object: &Map<String, Value>) -> Resu
             set_error_properties("invalidProperties", "emailId is required", &["emailId"])
         })?;
     let row = visible_emails(ctx, account, std::slice::from_ref(&email_id))
-        .map_err(|error| super::server_fail(format!("{error:?}")))?
+        .map_err(super::server_fail)?
         .into_iter()
         .next()
         .ok_or_else(|| set_error("invalidEmail", "no such email"))?;
@@ -466,7 +466,7 @@ fn submit(ctx: &mut Ctx, account: &Account, object: &Map<String, Value>) -> Resu
         } else if error.downcast_ref::<crate::submit::Refused>().is_some() {
             set_error("forbiddenToSend", text)
         } else {
-            super::server_fail(text)
+            super::server_fail(error)
         });
     }
     let mut delivery_status = Map::new();
@@ -548,7 +548,7 @@ pub(crate) fn set(ctx: &mut Ctx, args: Map<String, Value>) -> MethodResult {
                         "error": format!("{error:?}"),
                     });
                     if withdraw(&ctx.app.mail_root, &record) {
-                        not_created.insert(creation_id, super::server_fail(format!("{error:?}")));
+                        not_created.insert(creation_id, super::server_fail(error));
                         continue;
                     }
                 }

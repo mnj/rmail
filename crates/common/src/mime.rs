@@ -1106,17 +1106,123 @@ pub fn snippet(input: &str) -> String {
     compact.chars().take(160).collect()
 }
 
+/// Text with the entities that turn up in mail replaced by what they stand
+/// for. Each is looked at once: what comes out is not an entity again.
 pub(crate) fn html_unescape(input: &str) -> String {
-    input
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&amp;", "&")
+    // Longer than any character needs, so that nobody makes this look far
+    // ahead: `&#x0010FFFF;` with room for some more zeros.
+    const LONGEST: usize = 16;
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find('&') {
+        out.push_str(&rest[..start]);
+        rest = &rest[start..];
+        let end = rest.bytes().take(LONGEST).position(|byte| byte == b';');
+        match end.and_then(|end| Some((entity(&rest[1..end])?, end))) {
+            Some((character, end)) => {
+                out.push(character);
+                rest = &rest[end + 1..];
+            }
+            None => {
+                out.push('&');
+                rest = &rest[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The character an entity stands for, given without `&` and `;`.
+fn entity(name: &str) -> Option<char> {
+    let code = match name {
+        "lt" => return Some('<'),
+        "gt" => return Some('>'),
+        "quot" => return Some('"'),
+        "amp" => return Some('&'),
+        _ => name.strip_prefix('#')?,
+    };
+    let (digits, radix) = match code.strip_prefix(['x', 'X']) {
+        Some(digits) => (digits, 16),
+        None => (code, 10),
+    };
+    // `from_str_radix` would also take a sign.
+    if digits.is_empty() || !digits.chars().all(|digit| digit.is_digit(radix)) {
+        return None;
+    }
+    // As browsers show them: what is no character is a replacement mark, and
+    // the numbers old programs took from Windows are what they meant there.
+    let code = u32::from_str_radix(digits, radix).unwrap_or(u32::MAX);
+    Some(match code {
+        0 => char::REPLACEMENT_CHARACTER,
+        0x80..=0x9f => encoding_rs::WINDOWS_1252
+            .decode_without_bom_handling(&[code as u8])
+            .0
+            .chars()
+            .next()
+            .filter(|character| !character.is_control())
+            .unwrap_or(char::REPLACEMENT_CHARACTER),
+        // Line breaks and tabs, and controls that mean nothing in a text.
+        1..=0x1f | 0x7f => ' ',
+        code => char::from_u32(code).unwrap_or(char::REPLACEMENT_CHARACTER),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn entities_in_text_are_characters() {
+        for (html, text) in [
+            (
+                "a &lt;b&gt; &quot;c&quot; &amp;amp; d",
+                "a <b> \"c\" &amp; d",
+            ),
+            (
+                "&#128737; &#x1F6E1; &#X1f6e1;",
+                "\u{1f6e1} \u{1f6e1} \u{1f6e1}",
+            ),
+            ("it&#39;s &#8211; caf&#233;", "it's \u{2013} caf\u{e9}"),
+            // Windows' numbers, and one it has no character for.
+            (
+                "&#147;quoted&#x94; &#129;",
+                "\u{201c}quoted\u{201d} \u{fffd}",
+            ),
+            ("a&#13;&#10;b&#9;c&#27;d", "a  b c d"),
+            // Not an entity after all, or an entity of what is no entity.
+            (
+                "&amp;#39; &#; &#x; &#+5; &#-5; &#12a; &unknown; & &",
+                "&#39; &#; &#x; &#+5; &#-5; &#12a; &unknown; & &",
+            ),
+            ("&#39 &é; &#é;", "&#39 &é; &#é;"),
+            // No characters: nothing, half of one, too far, far too far.
+            (
+                "&#0;&#xD800;&#x110000;&#9999999999999;",
+                "\u{fffd}\u{fffd}\u{fffd}\u{fffd}",
+            ),
+            (
+                "&#00000000000000000000000039;",
+                "&#00000000000000000000000039;",
+            ),
+        ] {
+            assert_eq!(html_unescape(html), text, "{html}");
+        }
+        assert_eq!(
+            strip_html("<p>&#128737; Safe &#60;b&#62;</p>"),
+            "\u{1f6e1} Safe <b>"
+        );
+    }
+
+    #[test]
+    fn many_half_entities_take_linear_time() {
+        let started = std::time::Instant::now();
+        for html in ["&", "&#", "&#1", "&#99999999999999999999", "&#1;"] {
+            let html = html.repeat(1_000_000);
+            assert!(html_unescape(&html).len() <= html.len());
+        }
+        assert!(started.elapsed().as_secs() < 20, "{:?}", started.elapsed());
+    }
 
     #[test]
     fn removing_html_blocks_takes_linear_time() {

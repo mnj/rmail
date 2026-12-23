@@ -12,11 +12,13 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
+use rmail_common::sqlite_pool::is_busy;
 use rmail_common::{auth, db, two_factor, websession};
 use serde::Deserialize;
 use serde_json::json;
 
 use super::{SESSION_TTL_SECS, Session, Shared, blocking, internal_error, session_cookie};
+use crate::busy;
 
 pub(crate) fn routes() -> Router<Shared> {
     Router::new()
@@ -70,7 +72,10 @@ async fn password_ok(state: &Shared, address: &str, password: &str) -> Result<()
     let locked =
         blocking(move || two_factor::reserve(&db_path, &lookup, two_factor::Check::Password))
             .await
-            .unwrap_or(Some(two_factor::LOCKOUT_SECONDS));
+            .or_else(|error| match is_busy(&error) {
+                true => Err(Box::new(busy::response())),
+                false => Ok(Some(two_factor::LOCKOUT_SECONDS)),
+            })?;
     if let Some(seconds) = locked {
         return Err(Box::new(refused(
             StatusCode::TOO_MANY_REQUESTS,
@@ -81,9 +86,9 @@ async fn password_ok(state: &Shared, address: &str, password: &str) -> Result<()
         )));
     }
     let (db_path, lookup) = (state.db_path.clone(), address.to_string());
-    let hash = blocking(move || db::get_mailbox(&db_path, &lookup))
-        .await
-        .ok()
+    let mailbox = blocking(move || db::get_mailbox(&db_path, &lookup)).await;
+    let hash = busy::optional(mailbox)
+        .map_err(|_| Box::new(busy::response()))?
         .flatten()
         .and_then(|mailbox| mailbox.password_hash);
     let ok = match hash {
@@ -287,7 +292,9 @@ async fn create_app_password(app: State<Shared>, headers: HeaderMap, body: Bytes
         Ok((made, password)) => {
             Json(json!({ "app_password": made, "password": password })).into_response()
         }
-        Err(error) => refused(StatusCode::BAD_REQUEST, &format!("{error:#}")),
+        Err(error) => busy::or(error, |error| {
+            refused(StatusCode::BAD_REQUEST, &format!("{error:#}"))
+        }),
     }
 }
 

@@ -6,6 +6,7 @@ mod acl;
 mod append;
 mod auth;
 mod autologout;
+mod busy;
 mod compat;
 mod context;
 mod extensions;

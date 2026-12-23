@@ -134,7 +134,7 @@ pub(crate) async fn event_source(
                 .collect(),
             access,
         ),
-        Err(error) => return super::internal_response(format!("{error:#}")),
+        Err(error) => return super::failure(error),
     };
     let stream = Stream {
         state,

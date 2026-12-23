@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ChevronLeft, Plus, Search, StickyNote, Trash2 } from 'lucide-react';
 import { confirmed, useUnsaved } from './ask';
-import { useOffline } from './connection';
+import { useBusyTurn, useOffline } from './connection';
 import { nav } from './navigation';
 import { formatRoute } from './routes';
 import { Api } from './types';
@@ -39,7 +39,8 @@ export function NotesView({ api, id, flash }: { api: Api; /** The note in the ad
     .then((data) => { setNotes(data.notes); setError(''); return data.notes; })
     .catch((err) => { setError((err as Error).message); return [] as Note[]; }), [api]);
   const offline = useOffline();
-  useEffect(() => { if (!offline) load(); }, [load, offline]);
+  const turn = useBusyTurn();
+  useEffect(() => { if (!offline) load(); }, [load, offline, turn]);
 
   const dirty = draft !== saved && Boolean(draft.trim() || saved);
   useUnsaved(dirty, 'this note');

@@ -603,13 +603,13 @@ async fn a_loaded_mailbox_is_current_only_in_the_same_state() {
         "DELETE FROM folders WHERE name = 'INBOX'",
     ] {
         let mut selected = load().await.expect("load");
-        assert!(crate::mailbox::is_current(&root, &selected).await);
+        assert!(crate::mailbox::is_current(&root, &selected).await.unwrap());
         selected.expunged.insert(1);
-        assert!(!crate::mailbox::is_current(&root, &selected).await);
+        assert!(!crate::mailbox::is_current(&root, &selected).await.unwrap());
         selected.expunged.clear();
         state_db(&session).execute(change, []).expect(change);
         assert!(
-            !crate::mailbox::is_current(&root, &selected).await,
+            !crate::mailbox::is_current(&root, &selected).await.unwrap(),
             "{change}"
         );
         rmail_common::imap_state::claim_recent_uids(

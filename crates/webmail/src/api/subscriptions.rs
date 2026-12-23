@@ -17,7 +17,10 @@ use rmail_common::imap_state;
 use serde::Deserialize;
 use serde_json::json;
 
+use rmail_common::sqlite_pool::is_busy;
+
 use super::{AppState, Session, Shared, blocking, internal_error};
+use crate::busy;
 
 /// How often the background task looks for subscriptions to refresh.
 const SWEEP_EVERY: Duration = Duration::from_secs(30 * 60);
@@ -40,7 +43,7 @@ fn open(
     rmail_common::jmap::store::open(&state.mail_root, &session.domain, &session.localpart)
 }
 
-/// Fetch a subscription's feed and store its events; the error, for the
+/// Fetch a subscription's feed and store its events; the inner error, for the
 /// user, when that failed (it is also recorded on the subscription).
 async fn refresh(
     state: Arc<AppState>,
@@ -48,19 +51,26 @@ async fn refresh(
     localpart: String,
     collection: Collection,
     url: String,
-) -> Result<(usize, usize), String> {
+) -> anyhow::Result<Result<(usize, usize), String>> {
     let fetched = match subscription::normalize_url(&url) {
         Ok(url) => subscription::fetch(&url)
             .await
             .map_err(|e| format!("{e:#}")),
         Err(error) => Err(format!("{error:#}")),
     };
-    let result = blocking(move || {
+    blocking(move || {
         let conn = rmail_common::jmap::store::open(&state.mail_root, &domain, &localpart)?;
-        let outcome = fetched.and_then(|feed| {
-            let objects = subscription::objects_of(&feed).map_err(|e| format!("{e:#}"))?;
-            subscription::apply(&conn, &collection, &objects).map_err(|e| format!("{e:#}"))
+        let applied = fetched.map(|feed| {
+            let objects = subscription::objects_of(&feed)?;
+            subscription::apply(&conn, &collection, &objects)
         });
+        let outcome = match applied {
+            Ok(Ok(counts)) => Ok(counts),
+            // The feed is fine, and nothing is wrong with the subscription.
+            Ok(Err(error)) if is_busy(&error) => return Err(error),
+            Ok(Err(error)) => Err(format!("{error:#}")),
+            Err(error) => Err(error),
+        };
         subscription::record(
             &conn,
             &collection,
@@ -68,11 +78,7 @@ async fn refresh(
         )?;
         Ok(outcome)
     })
-    .await;
-    match result {
-        Ok(outcome) => outcome,
-        Err(error) => Err(format!("{error:#}")),
-    }
+    .await
 }
 
 #[derive(Deserialize)]
@@ -125,7 +131,9 @@ async fn subscribe(app: State<Shared>, headers: HeaderMap, body: Bytes) -> Respo
     .await;
     match result {
         Ok(body) => Json(body).into_response(),
-        Err(error) => refused(StatusCode::BAD_REQUEST, &format!("{error:#}")),
+        Err(error) => busy::or(error, |error| {
+            refused(StatusCode::BAD_REQUEST, &format!("{error:#}"))
+        }),
     }
 }
 
@@ -169,10 +177,11 @@ async fn refresh_now(
     )
     .await
     {
-        Ok((stored, removed)) => {
+        Ok(Ok((stored, removed))) => {
             Json(json!({ "stored": stored, "removed": removed })).into_response()
         }
-        Err(error) => refused(
+        Err(error) => internal_error(error),
+        Ok(Err(error)) => refused(
             StatusCode::BAD_GATEWAY,
             &format!("The calendar could not be fetched: {error}"),
         ),
@@ -229,15 +238,15 @@ pub(crate) fn spawn_refresher(state: Arc<AppState>) {
             .unwrap_or_default();
             for (domain, localpart, found) in due {
                 let account = format!("{localpart}@{domain}");
-                if let Err(error) = refresh(
+                let refreshed = refresh(
                     state.clone(),
                     domain,
                     localpart,
                     found.collection,
                     found.url,
-                )
-                .await
-                {
+                );
+                let refreshed = refreshed.await.map_err(|error| format!("{error:#}"));
+                if let Err(error) = refreshed.flatten() {
                     webmail_log!("info", "subscription_refresh_failed", { "account": account, "error": error });
                 }
             }

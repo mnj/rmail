@@ -4,7 +4,7 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Flag, Plus, Repeat, Trash2 } from 'lucide-react';
 import { confirmed, useAskToClose } from './ask';
 import { Api } from './types';
-import { useOffline } from './connection';
+import { useBusyTurn, useOffline } from './connection';
 import { Modal } from './ui';
 
 type TaskList = { id: string; displayname: string; color: string | null; owner: string | null; writable: boolean };
@@ -66,7 +66,8 @@ export function TasksView({ api, flash }: { api: Api; flash: (text: string) => v
     .then((data) => { setLists(data.lists); setTasks(data.tasks); setError(''); })
     .catch((err) => setError((err as Error).message)), [api]);
   const offline = useOffline();
-  useEffect(() => { if (!offline) load(); }, [load, offline]);
+  const turn = useBusyTurn();
+  useEffect(() => { if (!offline) load(); }, [load, offline, turn]);
 
   const writable = lists.filter((l) => l.writable);
   const target = shown !== 'all' && writable.some((l) => l.id === shown) ? shown : writable[0]?.id;

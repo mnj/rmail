@@ -24,7 +24,7 @@ async function probe() {
   timer = undefined;
   try {
     const response = await fetch('/api/session', { credentials: 'same-origin', cache: 'no-store', signal: AbortSignal.timeout(15000) });
-    if (!isGatewayError(response.status)) {
+    if (!isGatewayError(response)) {
       reached();
       return;
     }
@@ -33,7 +33,32 @@ async function probe() {
   if (timer === undefined) timer = window.setTimeout(probe, retryDelay(++attempts));
 }
 
-export const isGatewayError = (status: number) => status >= 502 && status <= 504;
+/** The server is there, but something else is using the mailbox. A proxy does not say when to come back. */
+export const isBusy = (response: Response) => response.status === 503 && response.headers.has('Retry-After');
+export const isGatewayError = (response: Response) => response.status >= 502 && response.status <= 504 && !isBusy(response);
+
+let turn = 0;
+let busyTurns = 0;
+let lastTurn = 0;
+let nextTurn: number | undefined;
+const waiting = new Set<() => void>();
+
+/** Something could not be read because the mailbox was busy: have it asked for again, less often the longer that lasts. */
+export function busy() {
+  if (nextTurn !== undefined) return;
+  busyTurns = Date.now() - lastTurn > 60_000 ? 1 : busyTurns + 1;
+  nextTurn = window.setTimeout(() => {
+    nextTurn = undefined;
+    lastTurn = Date.now();
+    turn += 1;
+    waiting.forEach((listener) => listener());
+  }, retryDelay(busyTurns + 1));
+}
+
+/** Changes when what was busy is worth asking for again. */
+export function useBusyTurn(): number {
+  return useSyncExternalStore((listener) => { waiting.add(listener); return () => waiting.delete(listener); }, () => turn);
+}
 
 /** A request got an answer. */
 export function reached() {

@@ -40,6 +40,7 @@ use rmail_common::http::Peer;
 use rmail_common::two_factor;
 
 use crate::api::AppState;
+use crate::busy;
 use crate::jmap::{self, User};
 
 pub(crate) const PATH: &str = "/Microsoft-Server-ActiveSync";
@@ -63,11 +64,13 @@ pub(crate) fn routes(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
-fn enabled(state: &AppState) -> bool {
-    rmail_common::settings::open(&state.db_path)
-        .ok()
-        .and_then(|conn| rmail_common::settings::activesync(&conn).ok())
-        .is_some_and(|config| config.enabled)
+async fn enabled(state: &AppState) -> anyhow::Result<bool> {
+    let db_path = state.db_path.clone();
+    let config = jmap::blocking(move || {
+        let conn = rmail_common::settings::open(&db_path)?;
+        rmail_common::settings::activesync(&conn)
+    });
+    Ok(busy::optional(config.await)?.is_some_and(|config| config.enabled))
 }
 
 fn options() -> Response {
@@ -253,8 +256,10 @@ async fn handle(
     body: Body,
 ) -> Response {
     let state = app.0;
-    if !enabled(&state) {
-        return StatusCode::NOT_FOUND.into_response();
+    match enabled(&state).await {
+        Ok(true) => {}
+        Ok(false) => return StatusCode::NOT_FOUND.into_response(),
+        Err(error) => return jmap::failure(error),
     }
     if method == Method::OPTIONS {
         return options();
@@ -273,7 +278,7 @@ async fn handle(
     let access = match access {
         Ok(Ok(Some(access))) => access,
         Ok(Ok(None)) => return jmap::unauthorized(),
-        Ok(Err(error)) => return jmap::internal_response(format!("{error:#}")),
+        Ok(Err(error)) => return jmap::failure(error),
         Err(error) => return jmap::internal_response(error),
     };
     let Some(mut params) = params(uri.query().unwrap_or_default()) else {

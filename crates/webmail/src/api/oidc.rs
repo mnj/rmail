@@ -19,7 +19,10 @@ use serde::Deserialize;
 use serde_json::json;
 use sha2::Sha256;
 
-use super::{AppState, SESSION_COOKIE, SESSION_TTL_SECS, Shared, blocking, with_cookie};
+use super::{
+    AppState, SESSION_COOKIE, SESSION_TTL_SECS, Shared, blocking, internal_error, with_cookie,
+};
+use crate::busy;
 
 const FLOW_COOKIE: &str = "rmail_oidc";
 /// How long a sign-in at the provider may take.
@@ -32,11 +35,13 @@ pub(crate) fn routes() -> Router<Shared> {
         .route("/api/oidc/callback", get(callback))
 }
 
-fn settings(state: &AppState) -> rmail_common::config::OidcConfig {
-    rmail_common::settings::open(&state.db_path)
-        .ok()
-        .and_then(|conn| rmail_common::settings::oidc(&conn).ok())
-        .unwrap_or_default()
+async fn settings(state: &Shared) -> anyhow::Result<rmail_common::config::OidcConfig> {
+    let db_path = state.db_path.clone();
+    let config = blocking(move || {
+        let conn = rmail_common::settings::open(&db_path)?;
+        rmail_common::settings::oidc(&conn)
+    });
+    Ok(busy::optional(config.await)?.unwrap_or_default())
 }
 
 /// A key for flow cookies only, so they can never pass as sessions.
@@ -72,9 +77,10 @@ fn failed(state: &AppState, reason: &str) -> Response {
 
 /// Whether the sign-in page offers single sign-on, and its button.
 async fn offered(State(state): State<Shared>) -> Response {
-    let config = blocking(move || Ok(settings(&state)))
-        .await
-        .unwrap_or_default();
+    let config = match settings(&state).await {
+        Ok(config) => config,
+        Err(error) => return internal_error(error),
+    };
     Json(json!({
         "enabled": oidc::configured(&config),
         "label": config.button_label,
@@ -83,11 +89,8 @@ async fn offered(State(state): State<Shared>) -> Response {
 }
 
 async fn start(State(state): State<Shared>, headers: HeaderMap) -> Response {
-    let config = {
-        let state = state.clone();
-        blocking(move || Ok(settings(&state)))
-            .await
-            .unwrap_or_default()
+    let Ok(config) = settings(&state).await else {
+        return failed(&state, "busy");
     };
     if !oidc::configured(&config) {
         return StatusCode::NOT_FOUND.into_response();
@@ -172,11 +175,8 @@ async fn callback(
     if returned != flow_state {
         return failed(&state, "expired");
     }
-    let config = {
-        let state = state.clone();
-        blocking(move || Ok(settings(&state)))
-            .await
-            .unwrap_or_default()
+    let Ok(config) = settings(&state).await else {
+        return failed(&state, "busy");
     };
     if !oidc::configured(&config) {
         return failed(&state, "provider");
@@ -206,12 +206,13 @@ async fn callback(
         return failed(&state, "unverified");
     }
     let (db_path, address) = (state.db_path.clone(), identity.email.clone());
-    let mailbox = blocking(move || db::get_mailbox(&db_path, &address))
-        .await
-        .ok()
-        .flatten();
-    let Some((mailbox, credential)) =
-        mailbox.and_then(|m| Some((m.clone(), m.session_credential()?)))
+    let mailbox = blocking(move || db::get_mailbox(&db_path, &address)).await;
+    let Ok(mailbox) = busy::optional(mailbox) else {
+        return failed(&state, "busy");
+    };
+    let Some((mailbox, credential)) = mailbox
+        .flatten()
+        .and_then(|m| Some((m.clone(), m.session_credential()?)))
     else {
         webmail_log!("info", "oidc_no_mailbox", { "email": identity.email, "ip": peer.ip().map(|ip| ip.to_string()) });
         return failed(&state, "no_mailbox");

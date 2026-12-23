@@ -62,24 +62,102 @@ impl Drop for LargeCache<'_> {
     }
 }
 
+/// Every connection to a database is in use and none became free in time.
+#[derive(Debug)]
+pub struct Busy;
+
+impl std::fmt::Display for Busy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the database is busy")
+    }
+}
+
+impl std::error::Error for Busy {}
+
+/// Whether something failed only because a database was in use for longer than
+/// anyone waits for it. Nothing is known then about what was asked for: it is
+/// neither missing nor wrong, and the same request works a little later. Every
+/// service has its own answer for that, and must not give another one.
+pub fn is_busy(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.is::<Busy>()
+            || cause
+                .downcast_ref::<rusqlite::Error>()
+                .is_some_and(is_locked)
+    })
+}
+
+/// [`is_busy`] for an error that comes from SQLite itself.
+pub fn is_locked(error: &rusqlite::Error) -> bool {
+    matches!(
+        error.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+    )
+}
+
+/// How long to wait for a database with something that can be left out.
+const BRIEF_WAIT: Duration = Duration::from_millis(500);
+
+/// A connection for what is worth having but not worth waiting for: it fails
+/// soon when the database is busy (see [`is_busy`]).
+pub struct Brief(SqliteConnection);
+
+impl Brief {
+    pub fn new(connection: SqliteConnection) -> Result<Self> {
+        connection.busy_timeout(BRIEF_WAIT)?;
+        Ok(Self(connection))
+    }
+
+    pub fn open(path: &Path) -> Result<Self> {
+        Self::new(connection_within(path, BRIEF_WAIT)?)
+    }
+}
+
+impl std::ops::Deref for Brief {
+    type Target = rusqlite::Connection;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Drop for Brief {
+    fn drop(&mut self) {
+        // The next one to borrow the connection waits as usual.
+        let _ = self.0.busy_timeout(busy_timeout());
+    }
+}
+
 /// Borrow a SQLite connection from the bounded pool associated with `path`.
 ///
 /// Pools are evicted after inactivity and every connection gets consistent
 /// contention, integrity, and durability settings when it is created.
 pub fn connection(path: &Path) -> Result<SqliteConnection> {
+    connection_within(path, busy_timeout())
+}
+
+fn connection_within(path: &Path, wait: Duration) -> Result<SqliteConnection> {
     let started = Instant::now();
-    let result = connection_inner(path);
+    let result = connection_inner(path, wait);
     crate::metrics::observe_database_wait_duration(started.elapsed());
     result
 }
 
-fn connection_inner(path: &Path) -> Result<SqliteConnection> {
+fn connection_inner(path: &Path, wait: Duration) -> Result<SqliteConnection> {
     let path = absolute_path(path)?;
     loop {
         let pool = POOLS
             .try_get_with(path.clone(), || build_pool(&path))
             .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-        let connection = pool.get().context("waiting for a SQLite connection")?;
+        let connection = pool.get_timeout(wait).map_err(|error| {
+            // With as many as there may be, only a free one was missing.
+            // Otherwise the file could not be opened.
+            let error = match pool.state().connections >= MAX_CONNECTIONS_PER_DATABASE {
+                true => anyhow::Error::new(Busy),
+                false => error.into(),
+            };
+            error.context("waiting for a SQLite connection")
+        })?;
         if !file_replaced(&connection) {
             return Ok(connection);
         }
@@ -288,6 +366,137 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM values_", [], |row| row.get(0))
             .unwrap();
         assert_eq!(count, 0);
+    }
+
+    /// Have the next one to borrow a connection wait only a moment.
+    fn impatient(path: &Path) {
+        let connection = connection(path).unwrap();
+        connection.busy_timeout(Duration::from_millis(20)).unwrap();
+    }
+
+    fn locked(path: &Path, begin: &str) -> rusqlite::Connection {
+        let other = rusqlite::Connection::open(path).unwrap();
+        other.busy_timeout(Duration::from_secs(60)).unwrap();
+        other.execute_batch(begin).unwrap();
+        other
+    }
+
+    #[test]
+    fn a_lock_is_told_apart_from_other_errors() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("locked.sqlite");
+        let write = || -> Result<()> {
+            connection(&path)?
+                .execute_batch(
+                    "CREATE TABLE IF NOT EXISTS t(value INTEGER UNIQUE); INSERT INTO t VALUES (1)",
+                )
+                .context("adding a value")
+        };
+        write().unwrap();
+        let error = write().unwrap_err();
+        assert!(!is_busy(&error), "there already: {error:#}");
+        impatient(&path);
+        let other = locked(&path, "BEGIN IMMEDIATE");
+        let error = write().unwrap_err();
+        assert!(is_busy(&error), "{error:#}");
+        assert!(is_busy(&error.context("one more")));
+        drop(other);
+    }
+
+    #[test]
+    fn too_many_at_once_are_busy_and_a_file_that_cannot_be_opened_is_not() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("full.sqlite");
+        let all: Vec<_> = (0..MAX_CONNECTIONS_PER_DATABASE)
+            .map(|_| connection(&path).unwrap())
+            .collect();
+        let error = Brief::open(&path).err().unwrap();
+        assert!(is_busy(&error), "{error:#}");
+        drop(all);
+        assert!(Brief::open(&path).is_ok());
+        // A directory is not a database.
+        let error = Brief::open(temp.path()).err().unwrap();
+        assert!(!is_busy(&error), "{error:#}");
+    }
+
+    #[test]
+    fn only_a_brief_connection_waits_briefly() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("brief.sqlite");
+        let wait = |connection: &rusqlite::Connection| -> u128 {
+            connection
+                .query_row("PRAGMA busy_timeout", [], |row| row.get::<_, i64>(0))
+                .unwrap() as u128
+        };
+        let brief = Brief::open(&path).unwrap();
+        assert_eq!(wait(&brief), BRIEF_WAIT.as_millis());
+        drop(brief);
+        let same = connection(&path).unwrap();
+        assert_eq!(POOLS.get(&path).unwrap().state().connections, 1);
+        assert_eq!(wait(&same), busy_timeout().as_millis());
+    }
+
+    /// Everything that is opened for each request can be opened and read while
+    /// someone else writes. These would wait for the whole timeout, and fail.
+    #[test]
+    fn stores_that_are_ready_are_opened_without_a_write() {
+        use crate::{classifier_store, imap_state, resources, search_index, settings, two_factor};
+        const USER: &str = "user@example.test";
+        let temp = tempfile::tempdir().unwrap();
+        let (root, d, l) = (temp.path().join("mail"), "example.test", "user");
+        let db = temp.path().join("rmail.db");
+        crate::db::init_db(&db).unwrap();
+        crate::db::add_mailbox(&db, USER, Some("plain:secret"), None, None).unwrap();
+        let (_, password) = two_factor::create_app_password(&db, USER, "Phone").unwrap();
+        let read = || {
+            let account = imap_state::open_account(&root, d, l).unwrap();
+            crate::dav::store::collections(&account, crate::dav::store::Kind::Calendar).unwrap();
+            crate::jmap::store::open(&root, d, l).unwrap();
+            crate::compose_store::prefs(&root, d, l).unwrap();
+            imap_state::list_folder_summaries(&root, d, l).unwrap();
+            let store = classifier_store::open_existing(&root, d, l).unwrap();
+            classifier_store::prefs(&store.unwrap()).unwrap();
+            let store = classifier_store::open_briefly(&root, d, l).unwrap();
+            classifier_store::labels(&store.unwrap()).unwrap();
+            search_index::SearchIndex::open(&root, d, l).unwrap();
+            settings::load_all(&settings::open(&db).unwrap()).unwrap();
+            resources::list(&db, None).unwrap();
+            crate::acl::shared_with(&db, USER).unwrap();
+            crate::dav::share::shared_with(&db, USER).unwrap();
+            crate::transport::list_routes(&db).unwrap();
+            crate::db::get_mailbox(&db, USER).unwrap().unwrap();
+            assert!(two_factor::check_app_password(&db, USER, &password).unwrap());
+            assert!(!two_factor::check_app_password(&db, USER, "abcdefghijklmnop").unwrap());
+            two_factor::access_stamp(&db, USER).unwrap();
+        };
+        classifier_store::open_or_create(&root, d, l).unwrap();
+        read();
+        let writers = [
+            db.clone(),
+            imap_state::state_db_path(&root, d, l),
+            classifier_store::store_path(&root, d, l),
+            search_index::index_path(&root, d, l),
+        ]
+        .map(|path| locked(&path, "BEGIN IMMEDIATE"));
+        read();
+        drop(writers);
+    }
+
+    #[test]
+    fn an_account_that_cannot_be_read_is_busy() {
+        use crate::imap_state;
+        let temp = tempfile::tempdir().unwrap();
+        let (root, d, l) = (temp.path(), "example.test", "user");
+        imap_state::init_account(root, d, l).unwrap();
+        let path = imap_state::state_db_path(root, d, l);
+        impatient(&path);
+        let other = locked(&path, "BEGIN EXCLUSIVE");
+        let error = imap_state::open_account(root, d, l).err().unwrap();
+        assert!(is_busy(&error), "{error:#}");
+        let listed = imap_state::list_folder_summaries(root, d, l);
+        assert!(is_busy(&listed.unwrap_err()));
+        drop(other);
+        imap_state::open_account(root, d, l).unwrap();
     }
 
     #[test]

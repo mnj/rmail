@@ -1,6 +1,7 @@
 use std::path::Path;
 
 use rmail_common::acl::Rights;
+use rmail_common::sqlite_pool::is_busy;
 
 use crate::{
     mailbox, parser,
@@ -160,10 +161,13 @@ pub(crate) fn handle(
     // Remembered before DELETE so the grants on it can be dropped.
     let deleted_id = match operation {
         Operation::Delete => {
-            rmail_common::imap_state::find_folder(mail_root, domain, local, &target.mailbox)
-                .ok()
-                .flatten()
-                .map(|folder| folder.mailbox_id)
+            match rmail_common::imap_state::find_folder(mail_root, domain, local, &target.mailbox) {
+                Ok(folder) => folder.map(|folder| folder.mailbox_id),
+                Err(error) if is_busy(&error) => {
+                    return Outcome::response(storage_failure(tag, command, error, None));
+                }
+                Err(_) => None,
+            }
         }
         _ => None,
     };
@@ -263,9 +267,14 @@ fn check_rights(
     let missing = |target: &shared::Target| {
         target.is_shared() && (target.mailbox_id.is_none() || !target.visible())
     };
-    let may_create = |target: &shared::Target| {
-        shared::may_create(mail_root, db_path, address, target).unwrap_or(false)
-    };
+    let creation_refused =
+        |target: &shared::Target| match shared::may_create(mail_root, db_path, address, target) {
+            Ok(true) => None,
+            Err(error) if is_busy(&error) => {
+                Some(storage_failure(tag, operation.command(), error, None))
+            }
+            _ => refuse("NOPERM", "Permission denied"),
+        };
     let new_name = match operation {
         Operation::Create => Some(0),
         Operation::Rename => Some(1),
@@ -282,8 +291,11 @@ fn check_rights(
             if target.mailbox_id.is_some() && target.visible() {
                 return refuse("ALREADYEXISTS", "Mailbox already exists");
             }
-            if special_use || !may_create(target) {
+            if special_use {
                 return refuse("NOPERM", "Permission denied");
+            }
+            if let Some(refusal) = creation_refused(target) {
+                return Some(refusal);
             }
         }
     }
@@ -413,12 +425,11 @@ fn bad(tag: &str, text: impl Into<String>) -> Response {
     Response::new().status(StatusLine::tagged(tag, Status::Bad, text))
 }
 
-fn storage_failure(
-    tag: &str,
-    command: &str,
-    error: impl std::fmt::Display,
-    code: Option<&str>,
-) -> Response {
+fn storage_failure(tag: &str, command: &str, error: anyhow::Error, code: Option<&str>) -> Response {
+    let code = match is_busy(&error) {
+        true => Some("UNAVAILABLE"),
+        false => code,
+    };
     let mut line = StatusLine::tagged(tag, Status::No, format!("{command} failed: {error}"));
     if let Some(code) = code {
         line = line.with_code(code);

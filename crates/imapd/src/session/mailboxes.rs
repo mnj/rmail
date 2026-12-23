@@ -233,17 +233,16 @@ impl Session {
             mail_root: &self.mail_root,
             address,
         };
-        notifier
-            .poll(
-                reader,
-                account,
-                &mut self.selected,
-                &mut self.contexts,
-                options,
-                format,
-                false,
-            )
-            .await?;
+        let polled = notifier.poll(
+            reader,
+            account,
+            &mut self.selected,
+            &mut self.contexts,
+            options,
+            format,
+            false,
+        );
+        super::unless_busy(polled.await)?;
         if !notifier.is_active() {
             self.notify = None;
         }

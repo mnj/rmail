@@ -23,8 +23,8 @@ use serde::{Deserialize, Serialize};
 
 use super::{Session, Shared, blocking, internal_error};
 use crate::jmap::identity;
-use crate::message_body;
 use crate::outgoing::special_folder;
+use crate::{busy, message_body};
 
 const MAX_RECIPIENTS: usize = 100;
 /// Largest signature kept (it may hold a small inline logo).
@@ -363,7 +363,7 @@ async fn send(app: State<Shared>, headers: HeaderMap, body: Body) -> Response {
     };
     let (recipients, mail_from, wire, copy, source, draft, named, subject) = match prepared {
         Ok(prepared) => prepared,
-        Err(error) => return rejected(StatusCode::UNPROCESSABLE_ENTITY, format!("{error:#}")),
+        Err(error) => return not_composed(error),
     };
     if recipients.is_empty() {
         return rejected(
@@ -415,9 +415,7 @@ async fn send(app: State<Shared>, headers: HeaderMap, body: Body) -> Response {
                     stoppable: false,
                 })
             }
-            Err(error) => {
-                return rejected(StatusCode::UNPROCESSABLE_ENTITY, format!("{error:#}"));
-            }
+            Err(error) => return not_composed(error),
         }
     } else if let Err(error) = crate::submit::submit_as(
         address,
@@ -508,8 +506,15 @@ async fn entity(app: State<Shared>, headers: HeaderMap, body: Body) -> Response 
     .await;
     match result {
         Ok(value) => Json(value).into_response(),
-        Err(error) => rejected(StatusCode::UNPROCESSABLE_ENTITY, format!("{error:#}")),
+        Err(error) => not_composed(error),
     }
+}
+
+/// Why a message was not made from what the user wrote.
+fn not_composed(error: anyhow::Error) -> Response {
+    busy::or(error, |error| {
+        rejected(StatusCode::UNPROCESSABLE_ENTITY, format!("{error:#}"))
+    })
 }
 
 async fn save_draft(app: State<Shared>, headers: HeaderMap, body: Body) -> Response {
@@ -1036,7 +1041,7 @@ async fn compose_source(
     .await;
     match result {
         Ok(html) => Json(serde_json::json!({ "html": html })).into_response(),
-        Err(_) => StatusCode::NOT_FOUND.into_response(),
+        Err(error) => busy::or(error, |_| StatusCode::NOT_FOUND),
     }
 }
 

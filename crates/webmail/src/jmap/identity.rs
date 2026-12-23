@@ -13,6 +13,7 @@ use super::{
     Account, Ctx, MethodError, MethodResult, changes_response, check_if_in_state, current_state,
     ids_arg, new_id, project, properties_arg, set_error, set_error_properties,
 };
+use crate::busy;
 
 const PROPERTIES: &[&str] = &[
     "id",
@@ -170,21 +171,19 @@ pub(crate) fn changes(ctx: &mut Ctx, args: Map<String, Value>) -> MethodResult {
 
 /// Whether the user may send as `email`: their own address, or an alias
 /// that delivers to them.
-fn may_send_as(ctx: &Ctx, email: &str) -> bool {
+fn may_send_as(ctx: &Ctx, email: &str) -> anyhow::Result<bool> {
     let Ok(email) = rmail_common::domain::canonicalize_mailbox_address(email) else {
-        return false;
+        return Ok(false);
     };
     if email.eq_ignore_ascii_case(&ctx.user.address) {
-        return true;
+        return Ok(true);
     }
-    db::get_alias_targets(&ctx.app.db_path, &email)
-        .ok()
-        .flatten()
-        .is_some_and(|targets| {
-            targets
-                .iter()
-                .any(|target| target.eq_ignore_ascii_case(&ctx.user.address))
-        })
+    let targets = db::get_alias_targets(&ctx.app.db_path, &email);
+    Ok(busy::optional(targets)?.flatten().is_some_and(|targets| {
+        targets
+            .iter()
+            .any(|target| target.eq_ignore_ascii_case(&ctx.user.address))
+    }))
 }
 
 fn address_list(value: &Value, property: &str) -> Result<Option<String>, Value> {
@@ -262,7 +261,7 @@ pub(crate) fn set(ctx: &mut Ctx, args: Map<String, Value>) -> MethodResult {
             let email = object.get("email").and_then(Value::as_str).ok_or_else(|| {
                 set_error_properties("invalidProperties", "email is required", &["email"])
             })?;
-            if !may_send_as(ctx, email) {
+            if !may_send_as(ctx, email).map_err(super::server_fail)? {
                 return Err(set_error(
                     "forbiddenFrom",
                     "you may not send as this address",
@@ -276,9 +275,8 @@ pub(crate) fn set(ctx: &mut Ctx, args: Map<String, Value>) -> MethodResult {
                  VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 params![id, fields.0, email.to_ascii_lowercase(), fields.1, fields.2, fields.3, fields.4],
             )
-            .map_err(|error| super::server_fail(error.to_string()))?;
-            store::log_change(&conn, "Identity", &id, true, false)
-                .map_err(|error| super::server_fail(error.to_string()))?;
+            .map_err(super::server_fail)?;
+            store::log_change(&conn, "Identity", &id, true, false).map_err(super::server_fail)?;
             Ok(id)
         })();
         match outcome {
@@ -320,7 +318,7 @@ pub(crate) fn set(ctx: &mut Ctx, args: Map<String, Value>) -> MethodResult {
                     },
                 )
                 .optional()
-                .map_err(|error| super::server_fail(error.to_string()))?
+                .map_err(super::server_fail)?
                 .ok_or_else(|| set_error("notFound", "no such identity"))?;
             apply(&mut fields, patch, false)?;
             conn.execute(
@@ -328,9 +326,8 @@ pub(crate) fn set(ctx: &mut Ctx, args: Map<String, Value>) -> MethodResult {
                      text_signature = ?5, html_signature = ?6 WHERE id = ?1",
                 params![id, fields.0, fields.1, fields.2, fields.3, fields.4],
             )
-            .map_err(|error| super::server_fail(error.to_string()))?;
-            store::log_change(&conn, "Identity", &id, false, false)
-                .map_err(|error| super::server_fail(error.to_string()))?;
+            .map_err(super::server_fail)?;
+            store::log_change(&conn, "Identity", &id, false, false).map_err(super::server_fail)?;
             Ok(())
         })();
         match outcome {

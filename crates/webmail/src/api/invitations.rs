@@ -291,9 +291,12 @@ pub(crate) fn invitation(
     let you = itip::own_address(&calendar, own)
         .filter(|address| itip::role(&calendar, address) != Role::None)
         .map(str::to_string);
-    let copy = uid(&calendar)
-        .and_then(|uid| store::find_by_uid(conn, &uid).ok().flatten())
-        .and_then(|(_, object)| text::parse(&object.data).ok());
+    // Better no card than one that takes the event for a new one.
+    let copy = match uid(&calendar) {
+        Some(uid) => store::find_by_uid(conn, &uid).ok()?,
+        None => None,
+    };
+    let copy = copy.and_then(|(_, object)| text::parse(&object.data).ok());
     let mut actions = Vec::new();
     let mut your_status = None;
     let mut replier_card = None;
@@ -656,7 +659,7 @@ pub(crate) fn act(
             ) else {
                 return Ok(Err(Refused::NotAllowed));
             };
-            schedule::send(&app, &user, &me, vec![counter]);
+            schedule::send(&app, &user, &me, vec![counter])?;
             Ok(Ok(()))
         }
         (Method::Counter, "accept_counter") => {
@@ -712,7 +715,7 @@ pub(crate) fn act(
             ) else {
                 return Ok(Err(Refused::NotAllowed));
             };
-            schedule::send(&app, &user, &from, vec![decline]);
+            schedule::send(&app, &user, &from, vec![decline])?;
             Ok(Ok(()))
         }
         _ => Ok(Err(Refused::NotAllowed)),

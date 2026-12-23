@@ -11,6 +11,7 @@ use super::{
     Dav, MAX_RESOURCE_SIZE, Place, Target, collection_href, home_href, object_href, outbox_href,
     own_collection_href, principal_href, xml_response,
 };
+use crate::busy;
 use crate::jmap::User;
 
 /// What PROPFIND `allprop` reports (RFC 4918 9.1: the live properties of
@@ -177,7 +178,38 @@ fn http_date(timestamp: i64) -> String {
 /// The value of property `name` on `resource` as inner XML (`Some("")`
 /// for an empty element), or `None` when the resource has no such
 /// property.
-pub(crate) fn value(dav: &Dav, resource: &Resource<'_>, name: &Name) -> Option<String> {
+pub(crate) fn value(
+    dav: &Dav,
+    resource: &Resource<'_>,
+    name: &Name,
+) -> anyhow::Result<Option<String>> {
+    // Those looked up for it; an app must not take them for missing.
+    Ok(match (resource, name.0.as_str(), name.1.as_str()) {
+        (Resource::Principal, CALDAV, "calendar-user-address-set") => {
+            // Clients recognize the user in invitations to an alias by
+            // these, and answer as that address.
+            let mut set = super::schedule::addresses(&dav.app, &dav.user)?
+                .into_iter()
+                .map(|address| format!("mailto:{address}"))
+                .collect::<Vec<_>>();
+            set.push(principal_href(&dav.user));
+            Some(hrefs(&set))
+        }
+        (Resource::Principal, CALSERVER, "email-address-set") => Some(email_addresses(
+            &super::schedule::addresses(&dav.app, &dav.user)?,
+        )),
+        (Resource::Collection(place), CALDAV, "schedule-default-calendar-URL")
+            if place.collection.inbox =>
+        {
+            let default = busy::optional(store::default_calendar(&dav.conn))?;
+            default.map(|default| xml::href(&own_collection_href(&dav.user, &default)))
+        }
+        _ => known_value(dav, resource, name),
+    })
+}
+
+/// The properties that follow from what is known of `resource`.
+fn known_value(dav: &Dav, resource: &Resource<'_>, name: &Name) -> Option<String> {
     let (ns, local) = (name.0.as_str(), name.1.as_str());
     let principal = principal_href(&dav.user);
     // Properties every resource has.
@@ -201,25 +233,12 @@ pub(crate) fn value(dav: &Dav, resource: &Resource<'_>, name: &Name) -> Option<S
             (CARDDAV, "addressbook-home-set") => {
                 Some(xml::href(&home_href(&dav.user, Kind::AddressBook)))
             }
-            (CALDAV, "calendar-user-address-set") => {
-                // Clients recognize the user in invitations to an alias by
-                // these, and answer as that address.
-                let mut set = super::schedule::addresses(&dav.app, &dav.user)
-                    .into_iter()
-                    .map(|address| format!("mailto:{address}"))
-                    .collect::<Vec<_>>();
-                set.push(principal);
-                Some(hrefs(&set))
-            }
             (CALDAV, "calendar-user-type") => Some("INDIVIDUAL".to_string()),
             // Apple Calendar asks whose calendars the user may open as a
             // delegate. Shared ones are in the user's own home, so there is
             // no other account to add.
             (CALSERVER, "calendar-proxy-read-for" | "calendar-proxy-write-for")
             | (DAV, "group-membership") => Some(String::new()),
-            (CALSERVER, "email-address-set") => Some(email_addresses(&super::schedule::addresses(
-                &dav.app, &dav.user,
-            ))),
             (DAV, "supported-report-set") => Some(supported_reports(&[])),
             (CALDAV, "schedule-inbox-URL") => Some(xml::href(&format!(
                 "{}inbox/",
@@ -263,10 +282,6 @@ pub(crate) fn value(dav: &Dav, resource: &Resource<'_>, name: &Name) -> Option<S
             match (ns, local) {
                 (DAV, "resourcetype") if collection.inbox => {
                     Some("<d:collection/><c:schedule-inbox/>".to_string())
-                }
-                (CALDAV, "schedule-default-calendar-URL") if collection.inbox => {
-                    let default = store::default_calendar(&dav.conn).ok()?;
-                    Some(xml::href(&own_collection_href(&dav.user, &default)))
                 }
                 (CALDAV, "schedule-calendar-transp") if calendar && !collection.inbox => {
                     // A calendar shared with the user never counts for their
@@ -387,12 +402,16 @@ pub(crate) enum Wanted {
 }
 
 /// A response for `resource` with the wanted properties.
-pub(crate) fn describe(dav: &Dav, resource: &Resource<'_>, wanted: &Wanted) -> xml::Response {
+pub(crate) fn describe(
+    dav: &Dav,
+    resource: &Resource<'_>,
+    wanted: &Wanted,
+) -> anyhow::Result<xml::Response> {
     let mut response = xml::Response::new(&resource.href(dav));
     match wanted {
         Wanted::Props(names) => {
             for name in names {
-                match value(dav, resource, name) {
+                match value(dav, resource, name)? {
                     Some(inner) => response.add(200, xml::element(name, Some(&inner))),
                     None => response.add(404, xml::element(name, None)),
                 }
@@ -401,14 +420,14 @@ pub(crate) fn describe(dav: &Dav, resource: &Resource<'_>, wanted: &Wanted) -> x
         Wanted::All | Wanted::Names => {
             for (ns, local) in ALLPROP {
                 let name = xml::name(ns, local);
-                if let Some(inner) = value(dav, resource, &name) {
+                if let Some(inner) = value(dav, resource, &name)? {
                     let inner = matches!(wanted, Wanted::All).then_some(inner);
                     response.add(200, xml::element(&name, inner.as_deref()));
                 }
             }
         }
     }
-    response
+    Ok(response)
 }
 
 /// The `prop`/`allprop`/`propname` of a PROPFIND or REPORT body element.
@@ -453,24 +472,24 @@ pub(crate) fn propfind(
     let mut responses = Vec::new();
     match &target {
         Target::Root => {
-            responses.push(describe(dav, &Resource::Root, &wanted));
+            responses.push(describe(dav, &Resource::Root, &wanted)?);
             if depth == 1 {
-                responses.push(describe(dav, &Resource::Principals, &wanted));
-                responses.push(describe(dav, &Resource::Home(Kind::Calendar), &wanted));
-                responses.push(describe(dav, &Resource::Home(Kind::AddressBook), &wanted));
+                responses.push(describe(dav, &Resource::Principals, &wanted)?);
+                responses.push(describe(dav, &Resource::Home(Kind::Calendar), &wanted)?);
+                responses.push(describe(dav, &Resource::Home(Kind::AddressBook), &wanted)?);
             }
         }
         Target::Principals => {
-            responses.push(describe(dav, &Resource::Principals, &wanted));
+            responses.push(describe(dav, &Resource::Principals, &wanted)?);
             if depth == 1 {
-                responses.push(describe(dav, &Resource::Principal, &wanted));
+                responses.push(describe(dav, &Resource::Principal, &wanted)?);
             }
         }
-        Target::Principal => responses.push(describe(dav, &Resource::Principal, &wanted)),
-        Target::Sharer(user) => responses.push(describe(dav, &Resource::Sharer(user), &wanted)),
-        Target::Outbox => responses.push(describe(dav, &Resource::Outbox, &wanted)),
+        Target::Principal => responses.push(describe(dav, &Resource::Principal, &wanted)?),
+        Target::Sharer(user) => responses.push(describe(dav, &Resource::Sharer(user), &wanted)?),
+        Target::Outbox => responses.push(describe(dav, &Resource::Outbox, &wanted)?),
         Target::Home(kind) => {
-            responses.push(describe(dav, &Resource::Home(*kind), &wanted));
+            responses.push(describe(dav, &Resource::Home(*kind), &wanted)?);
             if depth == 1 {
                 let own = store::collections(&dav.conn, *kind)?
                     .into_iter()
@@ -478,25 +497,25 @@ pub(crate) fn propfind(
                 // Shared collections are members of the home too, so
                 // clients find them as they find the user's own.
                 for place in own.chain(dav.shared(Some(*kind), None)?) {
-                    responses.push(describe(dav, &Resource::Collection(&place), &wanted));
+                    responses.push(describe(dav, &Resource::Collection(&place), &wanted)?);
                 }
                 if *kind == Kind::Calendar {
                     let inbox = Place::own(store::inbox(&dav.conn)?);
-                    responses.push(describe(dav, &Resource::Collection(&inbox), &wanted));
-                    responses.push(describe(dav, &Resource::Outbox, &wanted));
+                    responses.push(describe(dav, &Resource::Collection(&inbox), &wanted)?);
+                    responses.push(describe(dav, &Resource::Outbox, &wanted)?);
                 }
             }
         }
         Target::Collection(place) => {
-            responses.push(describe(dav, &Resource::Collection(place), &wanted));
+            responses.push(describe(dav, &Resource::Collection(place), &wanted)?);
             if depth == 1 {
                 for object in store::objects(dav.conn_of(place), &place.collection)? {
-                    responses.push(describe(dav, &Resource::Object(place, &object), &wanted));
+                    responses.push(describe(dav, &Resource::Object(place, &object), &wanted)?);
                 }
             }
         }
         Target::Object(place, Some(object), _) => {
-            responses.push(describe(dav, &Resource::Object(place, object), &wanted));
+            responses.push(describe(dav, &Resource::Object(place, object), &wanted)?);
         }
         Target::Object(_, None, _) | Target::NewCollection(..) | Target::NotFound => {
             return Ok(super::status(StatusCode::NOT_FOUND));

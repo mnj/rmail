@@ -111,7 +111,7 @@ async fn report_changes(
     options: SyncOptions,
     notify: &mut Option<Notify<'_>>,
 ) -> Result<()> {
-    match notify {
+    let reported = match notify {
         Some(notify) => {
             notify
                 .notifier
@@ -127,7 +127,10 @@ async fn report_changes(
                 .await
         }
         None => sync_selected_mailbox(reader, mail_root, selected, contexts, options).await,
-    }
+    };
+    // Tried again at the next turn.
+    crate::unless_busy(reported)?;
+    Ok(())
 }
 
 enum ReadEvent {

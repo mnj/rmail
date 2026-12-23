@@ -12,6 +12,7 @@ use rmail_common::mime_section::{
     header_end_from, header_fields, locate_mime_part, parse_mime_tree, parsed_header,
     split_header_body,
 };
+use rmail_common::sqlite_pool::is_busy;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt, BufReader};
 
 const FETCH_STREAM_CHUNK_BYTES: usize = 64 * 1024;
@@ -259,9 +260,9 @@ pub(crate) async fn load_selected_mailbox(
 /// An idle session asks this every second, so it must not load the mailbox
 /// or take the write lock. Every error counts as a change: the full
 /// synchronization then meets it again and reports it.
-pub(crate) async fn is_current(mail_root: &str, selected: &SelectedMailbox) -> bool {
+pub(crate) async fn is_current(mail_root: &str, selected: &SelectedMailbox) -> Result<bool> {
     if !selected.expunged.is_empty() {
-        return false;
+        return Ok(false);
     }
     let root = mail_root.to_string();
     let domain = selected.domain.clone();
@@ -270,13 +271,19 @@ pub(crate) async fn is_current(mail_root: &str, selected: &SelectedMailbox) -> b
     let token = tokio::task::spawn_blocking(move || {
         rmail_common::folder_sync::current_token(Path::new(&root), &domain, &local, &mailbox)
     })
-    .await;
-    matches!(token, Ok(Ok(Some(token))) if !token.recent
+    .await?;
+    // Loading the mailbox would only wait for the same once more.
+    if let Err(error) = &token
+        && is_busy(error)
+    {
+        return token.map(|_| false);
+    }
+    Ok(matches!(token, Ok(Some(token)) if !token.recent
         && token.mailbox_id == selected.mailbox_id
         && token.uidvalidity == selected.uidvalidity
         && token.uidnext == selected.uidnext
         && token.highest_modseq == selected.highest_modseq
-        && token.layout == selected.layout)
+        && token.layout == selected.layout))
 }
 
 pub(crate) async fn refresh_selected_mailbox(

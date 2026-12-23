@@ -25,6 +25,8 @@ use hmac::{Hmac, Mac};
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 
+use crate::sqlite_pool::{Brief, is_locked};
+
 pub const STEP_SECONDS: i64 = 30;
 pub const RECOVERY_CODES: usize = 10;
 const SECRET_BYTES: usize = 20;
@@ -691,11 +693,24 @@ pub fn check_app_password(
         return Ok(false);
     }
     let account = account.key()?;
+    let digest = digest(&normalized);
     let conn = open(db)?;
-    Ok(conn.execute(
-        "UPDATE app_passwords SET last_used_at = ?3 WHERE account = ?1 AND digest = ?2",
-        params![account, digest(&normalized), now()],
-    )? == 1)
+    let known = conn
+        .prepare_cached("SELECT 1 FROM app_passwords WHERE account = ?1 AND digest = ?2")?
+        .exists(params![account, digest])?;
+    if known {
+        // A password is not wrong because its use cannot be noted right now.
+        let noted = Brief::new(conn)?.execute(
+            "UPDATE app_passwords SET last_used_at = ?3 WHERE account = ?1 AND digest = ?2",
+            params![account, digest, now()],
+        );
+        if let Err(error) = noted
+            && !is_locked(&error)
+        {
+            return Err(error.into());
+        }
+    }
+    Ok(known)
 }
 
 /// How a mail app's password for `account` fares, before any main-password

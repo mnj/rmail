@@ -937,7 +937,7 @@ impl Notifier {
             allow_expunge: in_idle || group.filter == Filter::Selected,
             ..options
         };
-        if mailbox::is_current(mail_root, current).await {
+        if mailbox::is_current(mail_root, current).await? {
             let updates = contexts.refresh(Some(current), options.imap4rev2).await?;
             if !updates.is_empty() {
                 write(reader, &updates).await?;

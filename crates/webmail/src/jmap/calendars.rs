@@ -365,7 +365,7 @@ fn apply_calendar(
     }
     for (setting, value) in writes {
         store::set_property(conn, collection, setting, value.as_deref())
-            .map_err(|error| set_error("serverFail", format!("{error:#}")))?;
+            .map_err(super::server_fail)?;
     }
     Ok(())
 }

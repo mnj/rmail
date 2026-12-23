@@ -351,7 +351,7 @@ fn apply_book(
             }
             _ => return Err(invalid("not a property that can be set")),
         };
-        result.map_err(|error| set_error("serverFail", format!("{error:#}")))?;
+        result.map_err(super::server_fail)?;
     }
     Ok(())
 }

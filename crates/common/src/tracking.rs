@@ -1,5 +1,6 @@
 use crate::config::TrackingConfig;
 use crate::message_trace::{self, Facts};
+use crate::sqlite_pool::{is_busy, is_locked};
 use anyhow::{Context, Result};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
@@ -655,22 +656,6 @@ impl Drop for Live {
             let _ = std::fs::remove_file(&bound.path);
         }
     }
-}
-
-/// Whether the database is only locked, so that it is worth another try.
-fn is_busy(error: &anyhow::Error) -> bool {
-    error.chain().any(|cause| {
-        cause
-            .downcast_ref::<rusqlite::Error>()
-            .is_some_and(is_locked)
-    })
-}
-
-fn is_locked(error: &rusqlite::Error) -> bool {
-    matches!(
-        error.sqlite_error_code(),
-        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
-    )
 }
 
 /// Events that are not written yet.

@@ -311,14 +311,16 @@ impl Session {
             // old message's sequence number must stay valid until its own
             // EXPUNGE below.
             let options = self.sync_options(false);
-            super::sync_selected_mailbox(
-                reader,
-                &self.mail_root,
-                &mut self.selected,
-                &mut self.contexts,
-                options,
-            )
-            .await?;
+            super::unless_busy(
+                super::sync_selected_mailbox(
+                    reader,
+                    &self.mail_root,
+                    &mut self.selected,
+                    &mut self.contexts,
+                    options,
+                )
+                .await,
+            )?;
         }
         let vanished = self.state.vanished_enabled();
         let mut response = String::new();

@@ -1,6 +1,6 @@
 // Requests to the webmail API, and what their failures mean.
 import { useCallback } from 'react';
-import { isGatewayError, reached, suspect, unreachable } from './connection';
+import { busy, isBusy, isGatewayError, reached, suspect, unreachable } from './connection';
 import { Api, ApiError } from './types';
 
 export function useApi(onUnauthorized: () => void, onSetupRequired?: () => void): Api {
@@ -14,8 +14,10 @@ export function useApi(onUnauthorized: () => void, onSetupRequired?: () => void)
       unreachable();
       throw new ApiError('The server can’t be reached.', 0);
     }
-    if (isGatewayError(res.status)) suspect();
+    if (isGatewayError(res)) suspect();
     else reached();
+    // What was to be changed is for the user to try again.
+    if (isBusy(res) && (options?.method ?? 'GET') === 'GET') busy();
     if (res.status === 401 && !url.startsWith('/api/login') && !url.startsWith('/api/session')) onUnauthorized();
     if (!res.ok) {
       const text = await res.text();
@@ -40,3 +42,5 @@ export const folderPath = (folder: string) => `/api/folders/${encodeURIComponent
 export const isAborted = (err: unknown) => err instanceof DOMException && err.name === 'AbortError';
 /** Failures shown elsewhere already: nothing went wrong, the offline bar is up, or the sign-in page is. */
 export const isShownElsewhere = (err: unknown) => isAborted(err) || (err instanceof ApiError && (err.status === 0 || err.status === 401));
+/** The server or a proxy could not answer now: that says nothing about what was asked. */
+export const isPassing = (err: unknown) => err instanceof ApiError && (err.status === 0 || (err.status >= 502 && err.status <= 504));
