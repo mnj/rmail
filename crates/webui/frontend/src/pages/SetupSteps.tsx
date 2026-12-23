@@ -140,7 +140,7 @@ function CertificateStep({ guide, settings, busy, act, reload, go }: StepProps) 
 
   useEffect(() => {
     if (!running) return;
-    const id = window.setInterval(() => { look(); setAsking(false); }, 2000);
+    const id = window.setInterval(() => { look().then(() => setAsking(false)); }, 2000);
     return () => {
       window.clearInterval(id);
       invalidate('settings');
