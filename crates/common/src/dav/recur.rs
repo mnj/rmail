@@ -23,6 +23,11 @@ pub struct Occurrence {
 /// The most occurrences produced for one object.
 pub const MAX_OCCURRENCES: u16 = 2000;
 
+/// The most occurrences gone through from the start of a series to the
+/// range asked for (270 years of a daily one). A date far off, which any
+/// invitation may name, would otherwise take many seconds to reach.
+const MAX_WALKED: usize = 100_000;
+
 fn zone(property: &Property) -> chrono_tz::Tz {
     property
         .param("TZID")
@@ -159,21 +164,15 @@ fn starts(component: &Component, start: &Property, from: i64, until: i64) -> Vec
             set = set.exdate(date);
         }
     }
-    let at = |seconds: i64| {
-        Utc.timestamp_opt(seconds, 0)
-            .single()
-            .unwrap_or_default()
-            .with_timezone(&tz)
-    };
     let mut found = Vec::new();
-    // Rules without a set start year still expand from DTSTART; `after`
-    // and `before` are exclusive.
-    let result = set
-        .after(at(from - 1))
-        .before(at(until))
-        .all(MAX_OCCURRENCES);
-    for date in result.dates {
-        found.push(date.timestamp());
+    for date in (&set.limit()).into_iter().take(MAX_WALKED) {
+        let at = date.timestamp();
+        if at >= until || found.len() == usize::from(MAX_OCCURRENCES) {
+            break;
+        }
+        if at >= from {
+            found.push(at);
+        }
     }
     found
 }
@@ -252,6 +251,22 @@ mod tests {
             .unwrap()
             .and_utc()
             .timestamp()
+    }
+
+    #[test]
+    fn dates_far_off_are_not_searched_for() {
+        let daily = calendar(
+            "BEGIN:VEVENT\r\nUID:d\r\nDTSTART:20260101T090000Z\r\nRRULE:FREQ=DAILY\r\nEND:VEVENT\r\n",
+        );
+        let at = |text: &str| instant(&Property::new("DTSTART", text)).unwrap();
+        for (day, found) in [("22260101T090000Z", 1), ("99990101T090000Z", 0)] {
+            let day = at(day);
+            assert_eq!(occurrences(&daily, day, day + 1).len(), found);
+        }
+        // Without a range the first ones are found.
+        let all = occurrences(&daily, i64::MIN / 4, i64::MAX / 4);
+        assert_eq!(all.len(), usize::from(MAX_OCCURRENCES));
+        assert_eq!(all[0].start, at("20260101T090000Z"));
     }
 
     #[test]
