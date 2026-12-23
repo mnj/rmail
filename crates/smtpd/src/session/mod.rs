@@ -11,6 +11,7 @@ mod delivery;
 mod etrn;
 mod feedback;
 mod filter;
+mod history;
 mod message;
 mod recipients;
 mod refusal;
@@ -122,6 +123,8 @@ struct Transaction {
     /// What the message being received holds of the shared memory budget,
     /// until it is delivered.
     memory: Reservation,
+    /// Why this server's own checks put the message in Junk.
+    junk_reason: Option<String>,
 }
 
 impl Default for Transaction {
@@ -145,6 +148,7 @@ impl Default for Transaction {
             bdat_started: false,
             pace: None,
             memory: Reservation::new(Client::Site),
+            junk_reason: None,
         }
     }
 }
@@ -453,6 +457,19 @@ impl Session {
             send(reader, b"421 4.7.0 Connection rate limit exceeded\r\n").await?;
             return Ok(Flow::Close);
         }
+        let step = self.envelope_step(&command);
+        let flow = self.run_command(reader, command).await?;
+        if let Some(step) = step {
+            self.record_envelope(step);
+        }
+        Ok(flow)
+    }
+
+    async fn run_command(
+        &mut self,
+        reader: &mut SmtpReader,
+        command: SmtpCommand<'_>,
+    ) -> Result<Flow> {
         if let Some(rejection) = self.policy_rejection(&command) {
             if let SmtpCommand::Bdat(args) = command
                 && !self.discard_refused_chunk(reader, args).await?
@@ -531,7 +548,8 @@ impl Session {
     /// Emit tracking and log events for a command.
     fn record_command(&mut self, command: &SmtpCommand<'_>, raw: &str) {
         let logged = protocol::logged_command(command, raw);
-        if matches!(command, SmtpCommand::Mail(_)) {
+        // A MAIL inside a transaction is refused and starts nothing.
+        if matches!(command, SmtpCommand::Mail(_)) && !self.tx.active {
             self.message_id = Some(new_tracking_id("message"));
             self.trace.set_message_id(self.message_id.clone());
         }
@@ -619,20 +637,11 @@ impl Session {
     }
 
     /// Abandon the transaction after a rejected message; the client must
-    /// start over with MAIL.
+    /// start over with MAIL. Until then, what is said still belongs to the
+    /// history of that message.
     fn abort_transaction(&mut self) {
-        self.tx.rcpts.clear();
-        self.tx.given_rcpts.clear();
-        self.tx.groups.clear();
-        self.tx.release_at = None;
-        self.tx.mt_priority = None;
-        self.tx.deliver_by = None;
-        self.tx.mail_from = None;
-        self.tx.active = false;
-        self.tx.bdat_buffer = Vec::new();
-        self.tx.bdat_started = false;
-        self.tx.pace = None;
-        self.tx.memory.release();
+        // All of it: whatever stays would be said of the next message.
+        self.tx = Transaction::default();
     }
 
     /// Whose share of the memory for large messages this session uses.
@@ -1205,6 +1214,7 @@ impl Session {
 
     /// Reject the message with `status` and abandon the transaction.
     async fn fail_message(&mut self, reader: &mut SmtpReader, status: &str) -> Result<Flow> {
+        self.record_refusal(status);
         self.complete_message(reader, status).await?;
         self.abort_transaction();
         Ok(Flow::Continue)

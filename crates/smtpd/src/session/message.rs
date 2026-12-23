@@ -5,6 +5,7 @@ use anyhow::Result;
 use bytes::Bytes;
 use rmail_common::config::ScannerFailureAction;
 use rmail_common::mail_auth::AuthenticationResults;
+use rmail_common::message_trace::{Facts, Outcome};
 use rmail_common::metrics;
 use rmail_common::scanner::{ScanAction, ScanEnvelope};
 use rmail_common::trace_headers;
@@ -19,7 +20,6 @@ use crate::data::{
 };
 use crate::limits::record_submission_message;
 use crate::protocol::{self, MailBody};
-use crate::trace::emit_tracking;
 use crate::{MAX_DATA_LINE_BYTES, SmtpService};
 
 const NO_MEMORY: &str = "452 4.3.1 Too many large messages are being received, try again later";
@@ -126,11 +126,9 @@ impl Session {
                 // The bytes after a non-canonical end-of-data sequence may be
                 // a smuggled transaction; never parse them as commands.
                 session_log!(self, "warn", "data_ambiguous_terminator", { "message_id": self.message_id });
-                self.complete_message(
-                    reader,
-                    "554 5.5.2 Bare CR or LF in end-of-data sequence; closing connection",
-                )
-                .await?;
+                let status = "554 5.5.2 Bare CR or LF in end-of-data sequence; closing connection";
+                self.record_refusal(status);
+                self.complete_message(reader, status).await?;
                 self.abort_transaction();
                 return Ok(Flow::Close);
             }
@@ -148,25 +146,16 @@ impl Session {
             return Ok(Flow::Close);
         }
 
-        let mut event = self.trace.event(
-            self.peer,
-            self.message_id.clone(),
-            "message",
-            "content_received",
-        );
-        event.detail = Some(format!("{} recipients", self.tx.rcpts.len()));
-        emit_tracking(event);
+        self.record_content(&data);
 
         if self.submitting()
             && self.security.submission_require_from_alignment
             && !(self.authenticated_user.is_some()
                 && rmail_common::mail_auth::submission_from_matches(&data, &self.sender_addresses))
         {
-            send(
-                reader,
-                b"553 5.7.1 From address not owned by authenticated user\r\n",
-            )
-            .await?;
+            let status = "553 5.7.1 From address not owned by authenticated user";
+            self.record_refusal(status);
+            send(reader, format!("{status}\r\n").as_bytes()).await?;
             self.abort_transaction();
             return Ok(Flow::Continue);
         }
@@ -181,12 +170,17 @@ impl Session {
         // it would only make the relay send a bounce.
         let mut quarantine = self.service == SmtpService::Lmtp
             && (large_header || trace_headers::from_count(&data) > 1);
+        if quarantine {
+            self.tx.junk_reason =
+                Some("The header is too large or names more than one author".to_string());
+        }
         if self.security.scanners_enabled() {
             match self.scan(data.clone()).await {
                 Scan::Deliver(scanned) => data = scanned,
-                Scan::Quarantine(scanned) => {
+                Scan::Quarantine(scanned, reason) => {
                     data = scanned;
                     quarantine = true;
+                    self.tx.junk_reason = Some(reason);
                 }
                 Scan::Reject(status) => return self.fail_message(reader, status).await,
                 Scan::Accept => {}
@@ -201,7 +195,10 @@ impl Session {
         }
         match self.dmarc_action(&auth) {
             DmarcAction::Deliver => {}
-            DmarcAction::Junk => quarantine = true,
+            DmarcAction::Junk => {
+                quarantine = true;
+                self.tx.junk_reason.get_or_insert(dmarc_reason(&auth));
+            }
             DmarcAction::Defer => {
                 session_log!(self, "info", "message_deferred_by_dmarc", { "message_id": self.message_id, "spf": auth.spf, "dkim": auth.dkim });
                 return self
@@ -492,13 +489,18 @@ impl Session {
                 )),
                 ScanAction::Quarantine => Scan::Quarantine(
                     rmail_common::scanner::prepend_scan_headers(data, &verdict.headers),
+                    verdict
+                        .reason
+                        .unwrap_or_else(|| "The content checks suspect it".to_string()),
                 ),
                 ScanAction::Defer => {
                     session_log!(self, "info", "message_deferred_by_scanner", { "message_id": self.message_id, "reason": verdict.reason });
+                    self.record("checks_refused", Default::default(), verdict.reason);
                     Scan::Reject("451 4.7.1 Greylisted, please try again later")
                 }
                 ScanAction::Reject => {
                     session_log!(self, "warn", "message_rejected_by_scanner", { "message_id": self.message_id, "reason": verdict.reason });
+                    self.record("checks_refused", Default::default(), verdict.reason);
                     Scan::Reject("554 5.7.1 Message rejected: malware detected")
                 }
             },
@@ -687,6 +689,7 @@ impl Session {
             user,
             recipients: self.tx.given_rcpts.clone(),
             release_at,
+            tracking_id: self.message_id.clone().unwrap_or_default(),
             ..Default::default()
         };
         let mail_root = std::path::PathBuf::from(&self.mail_root);
@@ -696,6 +699,12 @@ impl Session {
         match stored {
             Ok(Ok(held)) => {
                 session_log!(self, "info", "message_held", { "message_id": self.message_id, "hold_id": held.id, "release_at": release_at, "recipient_count": held.recipients.len() });
+                let facts = Facts {
+                    outcome: Some(Outcome::Held),
+                    due_at: Some(release_at),
+                    ..Default::default()
+                };
+                self.record("held", facts, None);
                 let status = format!(
                     "250 2.0.0 Message held until {}",
                     chrono::DateTime::from_timestamp(release_at, 0)
@@ -706,8 +715,9 @@ impl Session {
             }
             _ => {
                 session_log!(self, "error", "message_hold_failed", { "message_id": self.message_id });
-                self.complete_message(reader, "451 4.3.0 Could not hold the message")
-                    .await?;
+                let status = "451 4.3.0 Could not hold the message";
+                self.record_refusal(status);
+                self.complete_message(reader, status).await?;
             }
         }
         self.abort_transaction();
@@ -715,20 +725,11 @@ impl Session {
     }
 
     async fn finish_message(&self, reader: &mut SmtpReader, report: &DeliveryReport) -> Result<()> {
+        self.record_report(report);
         let partial = self.tx.rcpts.iter().any(|target| !report.reached(target));
         let writer = reader.get_mut();
         if self.service == SmtpService::Lmtp {
             if report.any_accepted() {
-                let mut event =
-                    self.trace
-                        .event(self.peer, self.message_id.clone(), "message", "accepted");
-                event.detail = Some(format!(
-                    "lmtp recipients={} partial_failures={}",
-                    self.tx.groups.len(),
-                    partial
-                ));
-                event.smtp_code = Some(250);
-                emit_tracking(event);
                 metrics::inc_lmtp_message_received(self.peer);
             }
             for group in &self.tx.groups {
@@ -743,16 +744,6 @@ impl Session {
                     .await?;
             }
         } else if report.accepted() {
-            let mut event =
-                self.trace
-                    .event(self.peer, self.message_id.clone(), "message", "accepted");
-            event.detail = Some(format!(
-                "accepted recipients={} partial_failures={}",
-                self.tx.rcpts.len(),
-                partial
-            ));
-            event.smtp_code = Some(250);
-            emit_tracking(event);
             metrics::inc_smtp_message_received(
                 self.peer,
                 self.implicit_tls,
@@ -789,6 +780,20 @@ enum Intake {
     Handled(Flow),
 }
 
+/// Why the sender's DMARC policy puts the message in Junk.
+fn dmarc_reason(auth: &AuthenticationResults) -> String {
+    let domain = auth
+        .dmarc_domain
+        .as_deref()
+        .unwrap_or("the sender's domain");
+    match auth.dmarc.as_deref() {
+        Some(policy) if !auth.dmarc_undecided => format!(
+            "Neither SPF nor DKIM shows that it comes from {domain}, whose DMARC policy asks for \"{policy}\""
+        ),
+        _ => format!("The DMARC policy of {domain} could not be checked, as DNS did not answer"),
+    }
+}
+
 enum DmarcAction {
     Deliver,
     /// The policy asks for quarantine, or for a refusal this server is not
@@ -802,8 +807,8 @@ enum DmarcAction {
 enum Scan {
     /// Clean; deliver (possibly with scanner headers added).
     Deliver(Bytes),
-    /// Deliver to the Junk folder.
-    Quarantine(Bytes),
+    /// Deliver to the Junk folder, and why.
+    Quarantine(Bytes, String),
     /// Scanner failed and policy says accept anyway.
     Accept,
     Reject(&'static str),

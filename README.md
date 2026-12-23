@@ -89,9 +89,11 @@ screenshots of every page, and a quick start.
   everyone else. Calendars and address books can be shared between accounts, read-only or
   read-write.
 - **Operations**: structured JSON logs (in the systemd journal, and in size-limited files the
-  console shows), live `rmail_ctl watch`, per-message tracking, built-in ACME certificates (Let's
-  Encrypt over HTTP or DNS, renewed and hot-reloaded), sandboxed systemd units, and `.deb` packages
-  for amd64 and arm64 published on every merge.
+  console shows), live `rmail_ctl watch`, the history of every message in plain words (the console's Messages page
+  and `rmail_ctl messages`: who it was for, where it went, why it was refused, filed in Junk or is
+  still waiting), built-in ACME certificates (Let's Encrypt over HTTP or DNS, renewed and
+  hot-reloaded), sandboxed systemd units, and `.deb` packages for amd64 and arm64 published on every
+  merge.
 
 ## Screenshots
 

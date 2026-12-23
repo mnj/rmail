@@ -31,6 +31,7 @@ pub struct Document {
     pub sender: String,
     pub list_id: String,
     pub subject: String,
+    pub message_id: String,
     /// What the models see: headers and the start of the body.
     pub text: String,
 }
@@ -51,6 +52,7 @@ pub fn document(raw: &[u8], max_bytes: usize) -> Document {
         sender: address(&parsed.from),
         list_id: list_id(&parsed.list_id),
         subject: parsed.subject,
+        message_id: parsed.message_id,
         text,
     }
 }
@@ -322,6 +324,7 @@ mod tests {
             sender: sender.into(),
             list_id: String::new(),
             subject: text.into(),
+            message_id: String::new(),
             text: text.into(),
         }
     }

@@ -9,6 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use rmail_common::outbound::QueueControl;
 
+pub mod history;
 mod index;
 pub mod spool;
 pub use index::QueueIndex;

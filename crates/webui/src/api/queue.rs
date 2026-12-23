@@ -1,5 +1,6 @@
 //! The outbound spools: listing, and actions on the messages an admin picked.
 
+use rmail_queue_manager::history;
 use rmail_queue_manager::spool::{self, Action, Filter, Spool};
 
 use super::*;
@@ -128,9 +129,14 @@ pub(super) async fn action(
     };
     let root = state.mail_root.clone();
     let requested = spool.clone();
-    let result =
-        blocking(move || spool::apply(&root, Spool::parse(&requested)?, &input.names, action))
-            .await;
+    let result = blocking(move || {
+        let done = history::apply(&root, Spool::parse(&requested)?, &input.names, action)?;
+        for event in done.events {
+            rmail_common::tracking::note(&root, event);
+        }
+        Ok(done.outcome)
+    })
+    .await;
     if let Ok(done) = &result {
         web_log!("info", "queue_changed", { "peer": peer.0.map(|a| a.to_string()), "action": input.action, "spool": spool, "affected": done.affected, "skipped": done.skipped.len() });
     }

@@ -956,6 +956,8 @@ mod tests {
         ("webmail/src/eas/state.rs", "account"),
         // Message tracking has a retention time of its own.
         ("common/src/tracking.rs", "tracking"),
+        ("common/src/tracking/retention.rs", "tracking"),
+        ("common/src/message_trace.rs", "tracking"),
     ];
 
     /// The tables that code outside tests creates, with the file.

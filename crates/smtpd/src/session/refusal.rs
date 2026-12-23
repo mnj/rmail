@@ -16,6 +16,7 @@ use rmail_common::tracking::new_tracking_id;
 use rmail_common::{relay_form, trace_headers};
 
 use super::delivery::{DeliveryReport, TEMPORARY_FAILURE};
+use super::history::record_linked;
 use super::{Session, session_log};
 use crate::dsn::dsn_header_value;
 
@@ -160,19 +161,22 @@ impl Session {
             return false;
         };
         let notification = report(&sender, &group.given, refusal, &group.dsn, data);
-        let (root, to) = (mail_root.to_path_buf(), sender);
+        let root = mail_root.to_path_buf();
         // As for other reports, the message's protection and priority.
         let options = QueueOptions {
             require_tls: self.tx.require_tls,
             mt_priority: self.tx.mt_priority,
             ..Default::default()
         };
+        let (options, link) = self.linked(options);
+        let to = sender.clone();
         let queued = tokio::task::spawn_blocking(move || {
             rmail_common::outbound::queue_bounce(&root, &to, notification.as_bytes(), options)
         })
         .await;
         match queued {
-            Ok(Ok(_)) => {
+            Ok(Ok(file)) => {
+                record_linked(link, &sender, &file, None);
                 session_log!(self, "info", "sieve_reject_reported", { "message_id": self.message_id, "rcpt": refusal.rcpt });
                 true
             }

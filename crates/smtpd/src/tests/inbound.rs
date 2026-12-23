@@ -6,6 +6,8 @@ use rmail_common::mail_auth::AuthenticationResults;
 use super::*;
 use crate::session::test_results;
 
+mod history;
+
 /// A session against the standard test mailboxes.
 struct Fixture {
     td: tempfile::TempDir,

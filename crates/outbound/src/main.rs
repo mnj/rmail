@@ -2,6 +2,7 @@ use anyhow::Context;
 use chrono::Utc;
 use once_cell::sync::Lazy;
 use rmail_common::config::OutboundConfig;
+use rmail_common::message_trace::{Facts, Link, Outcome};
 use rmail_common::tracking::{TrackingEvent, TrackingHub, new_tracking_id};
 use std::collections::HashMap;
 use std::io::SeekFrom;
@@ -383,7 +384,7 @@ async fn run() -> anyhow::Result<()> {
         &base,
         "outbound",
         tracking_config,
-    )?);
+    ));
 
     let recovered = tokio::task::spawn_blocking({
         let maildrop_dir = maildrop_dir.clone();
@@ -596,6 +597,7 @@ async fn run() -> anyhow::Result<()> {
             "error", "outbound", "tlsrpt_flush_failed", { "error": error.to_string() }
         );
     }
+    tracking.finish(Duration::from_secs(5));
     Ok(())
 }
 
@@ -803,19 +805,6 @@ async fn process_claim(
     control.attempts = control.attempts.saturating_add(1);
     let connection_id = new_tracking_id("outbound");
     let tracking_message_id = control.tracking_id.clone();
-    let emit = |kind: &str, phase: &str, detail: Option<String>, code: Option<u16>| {
-        let mut event = TrackingEvent::new("outbound", &connection_id, "outbound", kind, phase);
-        event.message_id = Some(tracking_message_id.clone());
-        event.detail = detail;
-        event.smtp_code = code;
-        tracking.emit(event);
-    };
-    emit(
-        "delivery",
-        "attempting",
-        Some(format!("attempt {} for {fname}", control.attempts)),
-        None,
-    );
     if let Err(error) = write_control(&inflight_json, &control).await {
         rmail_common::structured_log!(
             "error", "outbound", "attempt_persist_failed",
@@ -849,6 +838,35 @@ async fn process_claim(
     let null_sender = inspected
         .as_ref()
         .is_ok_and(|message| message.envelope_from.is_none());
+    let envelope = inspected.as_ref().ok().map(|message| Facts {
+        sender: Some(message.envelope_from.clone().unwrap_or_default()),
+        recipient: Some(message.envelope_to.clone()),
+        queue_file: Some(fname.clone()),
+        ..Default::default()
+    });
+    let emit = |phase: &str, outcome, detail: Option<String>, code: Option<u16>, facts: Facts| {
+        let mut event =
+            TrackingEvent::new("outbound", &connection_id, "outbound", "delivery", phase);
+        event.message_id = Some(tracking_message_id.clone());
+        event.detail = detail;
+        event.smtp_code = code;
+        event.facts = envelope.as_ref().map(|envelope| {
+            Box::new(Facts {
+                sender: envelope.sender.clone(),
+                recipient: envelope.recipient.clone(),
+                queue_file: envelope.queue_file.clone(),
+                outcome: Some(outcome),
+                ..facts
+            })
+        });
+        tracking.emit(event);
+    };
+    let attempt = Facts {
+        attempt: Some(control.attempts),
+        ..Default::default()
+    };
+    let note = format!("attempt {} for {fname}", control.attempts);
+    emit("attempting", Outcome::Waiting, Some(note), None, attempt);
     let outcome = match inspected {
         Ok(message) => {
             process_file(
@@ -864,7 +882,12 @@ async fn process_claim(
     };
     match outcome {
         Ok(handoff) => {
-            emit("delivery", "delivered", Some(fname.clone()), Some(250));
+            let facts = Facts {
+                host: Some(handoff.remote_mta.clone()),
+                ..Default::default()
+            };
+            let note = Some(fname.clone());
+            emit("delivered", Outcome::Delivered, note, Some(250), facts);
             // RFC 3461 §6.2.3: a DSN-capable next hop now owns success
             // reports. RFC 2852 asks for a relayed DSN when the deadline
             // stops being tracked or a trace was requested.
@@ -955,16 +978,6 @@ async fn process_claim(
                 }
             );
 
-            emit(
-                "delivery",
-                if terminal {
-                    "failed"
-                } else {
-                    "retry_scheduled"
-                },
-                Some(error_message.clone()),
-                control.last_smtp_code,
-            );
             let destination = if terminal {
                 control.next_try = None;
                 failed_dir.join(&fname)
@@ -986,6 +999,22 @@ async fn process_claim(
                 control.next_try = Some(next_try);
                 queue_dir.join(&fname)
             };
+            let (phase, outcome) = if terminal {
+                ("failed", Outcome::Bounced)
+            } else {
+                ("retry_scheduled", Outcome::Waiting)
+            };
+            let facts = Facts {
+                due_at: control.next_try,
+                ..Default::default()
+            };
+            emit(
+                phase,
+                outcome,
+                control.last_error.clone(),
+                control.last_smtp_code,
+                facts,
+            );
             let send_delay_notification = !terminal
                 && !control.delay_notification_sent
                 && policy
@@ -1529,10 +1558,21 @@ async fn queue_delivery_notification(
         // RFC 8689 section 5: a report is protected like its message, even
         // if it is lost because the way back does not support that.
         require_tls: message.require_tls,
+        tracking_id: Some(new_tracking_id("message")),
         ..Default::default()
     };
+    let link = Link::new(
+        "outbound",
+        &control.tracking_id,
+        options.tracking_id.as_deref().unwrap_or_default(),
+    );
     tokio::task::spawn_blocking(move || {
         rmail_common::outbound::queue_bounce(&mail_root, &original_sender, &notification, options)
+            .map(|file| {
+                for event in link.queued(&original_sender, &file, None) {
+                    rmail_common::tracking::note(&mail_root, event);
+                }
+            })
     })
     .await
     .context("joining delivery-notification queue operation")??;
@@ -4262,6 +4302,241 @@ mod tests {
                 .map(|path| std::fs::read_to_string(path).unwrap())
                 .collect()
         }
+    }
+
+    /// A message that came in over SMTP and was forwarded, as the submission
+    /// side leaves it, is followed until another server has it. It is claimed
+    /// each time through the worker's index of the queue, after the recipient's
+    /// server asked for it and after an administrator did.
+    #[tokio::test]
+    async fn the_history_shows_a_refusal_for_now_and_the_delivery_after_it() {
+        use rmail_common::message_trace::{Search, history, search};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        route_to_loopback("history.test", listener.local_addr().unwrap().port()).await;
+        let server = tokio::spawn(async move {
+            let later = "451 4.7.1 Greylisted, \u{1b}[2J come back";
+            for answer in [later, later, "250 2.1.5 OK"] {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(stream);
+                stream
+                    .get_mut()
+                    .write_all(b"220 mx.history.test\r\n")
+                    .await
+                    .unwrap();
+                let mut line = String::new();
+                while stream.read_line(&mut line).await.unwrap_or(0) > 0 {
+                    let reply = match line.split([' ', '\r']).next().unwrap() {
+                        "RCPT" => answer,
+                        "DATA" => "354 go on",
+                        "QUIT" => break,
+                        "." => "250 2.0.0 Taken",
+                        "EHLO" | "MAIL" | "RSET" => "250 OK",
+                        // The message itself.
+                        _ => "",
+                    };
+                    if !reply.is_empty() {
+                        let reply = format!("{reply}\r\n");
+                        stream.get_mut().write_all(reply.as_bytes()).await.unwrap();
+                    }
+                    line.clear();
+                }
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().to_path_buf();
+        let spool = |name: &str| base.join("outbound").join(name);
+        for name in ["maildrop/queue", "maildrop/inflight", "sent", "failed"] {
+            std::fs::create_dir_all(spool(name)).unwrap();
+        }
+        drop(TrackingHub::start(&base, "smtpd").unwrap());
+        let queued = rmail_common::outbound::queue_outbound_with_options(
+            &base,
+            "far@history.test",
+            b"Subject: hi\r\n\r\nbody\r\n",
+            Some("ann@example.test"),
+            rmail_common::outbound::QueueOptions {
+                tracking_id: Some("message-e2e".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let name = queued.file_name().unwrap().to_owned();
+        let accepted = Facts {
+            sender: Some("ann@example.test".to_string()),
+            targets: vec!["far@history.test".to_string()],
+            ..Facts::of("team@example.test", Outcome::Unfinished)
+        };
+        let forwarded = Facts {
+            via: Some("team@example.test".to_string()),
+            queue_file: Some(name.to_string_lossy().into_owned()),
+            ..Facts::of("far@history.test", Outcome::Waiting)
+        };
+        let step =
+            |phase, facts| TrackingEvent::about("smtpd", "message-e2e", "message", phase, facts);
+        rmail_common::tracking::record(
+            &base,
+            vec![
+                step("recipient_accepted", accepted),
+                step("queued", forwarded),
+            ],
+        )
+        .unwrap();
+
+        let far = |outcome: Outcome, state: &'static str| {
+            let base = base.clone();
+            async move {
+                // The hub writes a moment later.
+                for _ in 0..200 {
+                    let by = Search {
+                        text: "far@history.test".to_string(),
+                        outcome: Some(outcome),
+                        limit: 5,
+                        ..Default::default()
+                    };
+                    let found = search(&base, &by).unwrap().messages;
+                    if let Some(message) = found.first()
+                        && message.recipients[0].state == state
+                    {
+                        return message.recipients[0].clone();
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                panic!("never {state}");
+            }
+        };
+        let hub = Arc::new(TrackingHub::start(&base, "outbound").unwrap());
+        let maildrop = spool("maildrop");
+        let mut queue = rmail_queue_manager::QueueIndex::new(&maildrop);
+        for (attempt, outcome, state) in [
+            (
+                1,
+                Outcome::Waiting,
+                "Waiting: the server for history.test did not take it yet",
+            ),
+            (
+                2,
+                Outcome::Waiting,
+                "Waiting: the server for history.test did not take it in 2 attempts",
+            ),
+            (3, Outcome::Delivered, "Taken by 127.0.0.1"),
+        ] {
+            if attempt == 2 {
+                let node = rmail_common::etrn::Node::Domain("history.test".to_string());
+                assert_eq!(queue.start_queue_runs(&[node]).unwrap(), 1);
+            } else if attempt == 3 {
+                use rmail_queue_manager::spool::{Action, Spool};
+                let names = [name.to_string_lossy().into_owned()];
+                let done =
+                    rmail_queue_manager::history::apply(&base, Spool::Queue, &names, Action::Retry)
+                        .unwrap();
+                rmail_common::tracking::record(&base, done.events).unwrap();
+            }
+            let (eml, json) = loop {
+                let claimed;
+                (queue, claimed) = claim_one(&maildrop, queue, 1).await;
+                match claimed {
+                    Ok(claimed) => break claimed,
+                    Err(wait) => tokio::time::sleep(wait.min(Duration::from_millis(50))).await,
+                }
+            };
+            Box::pin(process_claim(
+                eml,
+                json,
+                base.clone(),
+                spool("maildrop/queue"),
+                spool("sent"),
+                spool("failed"),
+                ConnectionPool::new(1, 1),
+                hub.clone(),
+                OutboundConfig::default(),
+            ))
+            .await;
+            let now = far(outcome, state).await;
+            assert_eq!(now.outcome, outcome);
+            if outcome == Outcome::Waiting {
+                let reason = now.reason.unwrap();
+                assert!(reason.contains("451 4.7.1"), "{reason}");
+                assert!(now.due_at.unwrap() > Utc::now().timestamp());
+                assert_eq!(now.queued.unwrap().spool, "queue");
+            } else {
+                assert!(now.queued.is_none());
+                assert_eq!(now.reason, None);
+            }
+        }
+        server.await.unwrap();
+
+        let told = history(&base, "message-e2e").unwrap().unwrap();
+        let steps: Vec<_> = told.steps.iter().map(|step| step.text.as_str()).collect();
+        assert_eq!(
+            steps,
+            [
+                "Accepted team@example.test as a recipient, which stands for far@history.test",
+                "Put in the queue to be sent to far@history.test (through team@example.test)",
+                "Started to send it for far@history.test",
+                "The server for history.test did not take it for far@history.test yet",
+                "Attempt 2 to send it for far@history.test",
+                "The server for history.test did not take it for far@history.test yet",
+                "An administrator started another attempt for far@history.test",
+                "Started to send it for far@history.test",
+                "127.0.0.1 took it for far@history.test",
+            ]
+        );
+        assert!(told.steps[3].due_at.is_some());
+        // Those who watch the queue read more about it than the timeline has.
+        let notes: Vec<_> = told
+            .events
+            .iter()
+            .filter(|event| matches!(event.phase.as_str(), "attempting" | "delivered"))
+            .filter(|event| event.kind == "delivery")
+            .map(|event| event.detail.clone().unwrap())
+            .collect();
+        let file = name.to_string_lossy();
+        assert_eq!(
+            notes,
+            [
+                format!("attempt 1 for {file}"),
+                format!("attempt 2 for {file}"),
+                format!("attempt 1 for {file}"),
+                file.to_string()
+            ]
+        );
+        assert!(
+            [4, 7, 8]
+                .iter()
+                .all(|step| told.steps[*step].detail.is_none())
+        );
+        // The commands and replies are there too.
+        assert!(told.events.iter().any(|event| event.kind == "reply"));
+    }
+
+    /// A report about a failure and its cause lead to each other.
+    #[tokio::test]
+    async fn a_bounce_is_linked_to_its_message() {
+        const DAY: i64 = 24 * 3600;
+        route_to_loopback("bounce.test", closed_port().await).await;
+        let headers = "X-RMail-Envelope-From: sender@example.test\r\n\
+                       X-RMail-Envelope-To: user@bounce.test\r\n";
+        let claimed = Claimed::run(headers, &old_sidecar(40, 30 * DAY)).await;
+        assert_eq!(claimed.reports().len(), 1);
+        for _ in 0..200 {
+            let told = rmail_common::message_trace::history(&claimed.base, "message-test")
+                .unwrap()
+                .unwrap();
+            if let [related] = &told.related[..] {
+                assert_eq!(
+                    told.message.unwrap().recipients[0].outcome,
+                    Outcome::Bounced
+                );
+                assert_eq!(related.relation, "result");
+                assert_eq!(related.message.sender.as_deref(), Some(""));
+                assert_eq!(related.message.recipients[0].address, "sender@example.test");
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("the report was not recorded");
     }
 
     /// A sidecar as written before expiry went by age, `age` seconds ago.

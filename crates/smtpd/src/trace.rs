@@ -31,6 +31,8 @@ pub(crate) struct ConnectionTrace {
 #[derive(Default)]
 pub(crate) struct ReplyTraceState {
     pub(crate) message_id: Mutex<Option<String>>,
+    /// The last line this server sent, without secrets.
+    last_reply: Mutex<Option<String>>,
     pub(crate) bytes_in: AtomicU64,
     pub(crate) bytes_out: AtomicU64,
 }
@@ -65,6 +67,10 @@ impl ConnectionTrace {
         if let Ok(mut current) = self.state.message_id.lock() {
             *current = message_id;
         }
+    }
+
+    pub(crate) fn last_reply(&self) -> Option<String> {
+        self.state.last_reply.lock().ok()?.clone()
     }
 }
 
@@ -130,7 +136,11 @@ impl ReplyTrackingStream {
                     event.peer_addr = self.peer.map(|address| address.to_string());
                     event.local_addr = self.trace.local_addr.map(|address| address.to_string());
                     let line = String::from_utf8_lossy(&self.reply_line);
-                    event.detail = Some(crate::protocol::logged_reply(line.trim()).to_string());
+                    let line = crate::protocol::logged_reply(line.trim()).to_string();
+                    if let Ok(mut last) = self.trace.state.last_reply.lock() {
+                        *last = Some(line.clone());
+                    }
+                    event.detail = Some(line);
                     event.smtp_code = code;
                     if let Some(code) = code {
                         metrics::inc_smtp_response(metrics::SmtpDirection::Inbound, code);

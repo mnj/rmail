@@ -134,6 +134,27 @@ export function useUnsavedChanges(count: number) {
 }
 
 // ---------------------------------------------------------------------------
+// Links within the console
+
+/** Open a page of the console by its path, query included. */
+export function openPath(path: string) {
+  window.history.pushState({}, '', path);
+  window.dispatchEvent(new PopStateEvent('popstate'));
+  window.scrollTo({ top: 0 });
+}
+
+/** A link to a page of the console that does not load it anew. */
+export function AppLink({ href, children, ...props }: { href: string } & React.AnchorHTMLAttributes<HTMLAnchorElement>) {
+  const follow = (event: React.MouseEvent) => {
+    // Another tab or a download is the browser's business.
+    if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    openPath(href);
+  };
+  return <a {...props} href={href} onClick={follow}>{children}</a>;
+}
+
+// ---------------------------------------------------------------------------
 // Sorting
 
 export type Sort<K extends string> = { key: K; dir: 'asc' | 'desc' };

@@ -137,14 +137,11 @@ async fn run() -> Result<()> {
 
     let mail_root = cfg.global.mail_root.clone();
     rmail_common::logfile::open(std::path::Path::new(&mail_root), "smtpd")?;
-    let tracking = Arc::new(
-        TrackingHub::start_with_config(
-            std::path::Path::new(&mail_root),
-            "smtpd",
-            cfg.global.tracking,
-        )
-        .context("starting SMTP tracking hub")?,
-    );
+    let tracking = Arc::new(TrackingHub::start_with_config(
+        std::path::Path::new(&mail_root),
+        "smtpd",
+        cfg.global.tracking,
+    ));
     TRACKING_HUB
         .set(tracking)
         .map_err(|_| anyhow::anyhow!("SMTP tracking hub was already initialized"))?;
@@ -283,6 +280,9 @@ async fn run() -> Result<()> {
         if let Err(error) = rmail_common::greylist::flush(std::path::Path::new(&db_path)) {
             smtp_log!("error", "greylist_flush_failed", { "error": error.to_string() });
         }
+    }
+    if let Some(tracking) = TRACKING_HUB.get() {
+        tracking.finish(Duration::from_secs(5));
     }
     Ok(())
 }

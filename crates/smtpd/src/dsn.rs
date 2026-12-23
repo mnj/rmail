@@ -3,19 +3,21 @@
 
 use rmail_common::tracking::new_tracking_id;
 
-/// Queue a success DSN to the original sender when the recipient asked for one.
+/// Queue a success DSN to the original sender when the recipient asked for
+/// one. Returns its queue file.
 pub(crate) fn queue_local_success_notification(
     mail_root: &std::path::Path,
     original_sender: &str,
     final_recipient: &str,
     dsn: &rmail_common::outbound::DsnOptions,
-) -> anyhow::Result<()> {
+    options: rmail_common::outbound::QueueOptions,
+) -> anyhow::Result<Option<std::path::PathBuf>> {
     let requested = dsn
         .notify
         .as_ref()
         .is_some_and(|notify| notify.success && !notify.never);
     if !requested {
-        return Ok(());
+        return Ok(None);
     }
     let boundary = new_tracking_id("dsn");
     let date = chrono::Utc::now().to_rfc2822();
@@ -71,9 +73,9 @@ pub(crate) fn queue_local_success_notification(
         mail_root,
         original_sender,
         notification.as_bytes(),
-        Default::default(),
-    )?;
-    Ok(())
+        options,
+    )
+    .map(Some)
 }
 
 /// A recipient the message did not reach although it was accepted.
@@ -89,7 +91,8 @@ pub(crate) struct FailedRecipient {
 
 /// Queue one failure report about `failed` to the envelope sender, with the
 /// null reverse-path so it can never bounce itself. Recipients the sender
-/// wants no failure reports about are left out; false when none remain.
+/// wants no failure reports about are left out; `None` when none remain, or
+/// else the queue file.
 pub(crate) fn queue_failure_notification(
     mail_root: &std::path::Path,
     original_sender: &str,
@@ -97,7 +100,7 @@ pub(crate) fn queue_failure_notification(
     message: &[u8],
     headers_only: bool,
     options: rmail_common::outbound::QueueOptions,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<Option<std::path::PathBuf>> {
     let failed: Vec<&FailedRecipient> = failed
         .iter()
         .filter(|recipient| {
@@ -109,7 +112,7 @@ pub(crate) fn queue_failure_notification(
         })
         .collect();
     if failed.is_empty() {
-        return Ok(false);
+        return Ok(None);
     }
     let boundary = new_tracking_id("dsn");
     let date = chrono::Utc::now().to_rfc2822();
@@ -214,8 +217,8 @@ pub(crate) fn queue_failure_notification(
         notification.extend_from_slice(b"\r\n");
     }
     notification.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
-    rmail_common::outbound::queue_bounce(mail_root, original_sender, &notification, options)?;
-    Ok(true)
+    rmail_common::outbound::queue_bounce(mail_root, original_sender, &notification, options)
+        .map(Some)
 }
 
 pub(crate) fn dsn_header_value(value: &str) -> String {

@@ -161,6 +161,10 @@ pub struct TrackingConfig {
     /// Retain at most this many events; zero disables count pruning.
     #[serde(default = "default_tracking_max_events")]
     pub max_events: u64,
+    /// Retain at most this many events of mail that was not taken, which do
+    /// not count towards `max_events`; zero disables this limit.
+    #[serde(default = "default_tracking_max_refused_events")]
+    pub max_refused_events: u64,
     #[serde(default = "default_tracking_prune_interval_seconds")]
     pub prune_interval_seconds: u64,
     #[serde(default = "default_tracking_prune_batch_size")]
@@ -172,6 +176,7 @@ impl Default for TrackingConfig {
         Self {
             retention_days: default_tracking_retention_days(),
             max_events: default_tracking_max_events(),
+            max_refused_events: default_tracking_max_refused_events(),
             prune_interval_seconds: default_tracking_prune_interval_seconds(),
             prune_batch_size: default_tracking_prune_batch_size(),
         }
@@ -193,6 +198,9 @@ fn default_tracking_retention_days() -> u32 {
 }
 fn default_tracking_max_events() -> u64 {
     2_000_000
+}
+fn default_tracking_max_refused_events() -> u64 {
+    200_000
 }
 fn default_tracking_prune_interval_seconds() -> u64 {
     3_600

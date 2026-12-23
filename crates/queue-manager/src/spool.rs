@@ -502,6 +502,18 @@ fn scan(
 /// be acted on (most often because it was delivered meanwhile) is skipped
 /// and reported, and the others go ahead.
 pub fn apply(mail_root: &Path, spool: Spool, names: &[String], action: Action) -> Result<Outcome> {
+    apply_each(mail_root, spool, names, action, |_| {})
+}
+
+/// [`apply`], which calls `before` with each name right before it changes
+/// that message.
+pub(crate) fn apply_each(
+    mail_root: &Path,
+    spool: Spool,
+    names: &[String],
+    action: Action,
+    mut before: impl FnMut(&str),
+) -> Result<Outcome> {
     if spool == Spool::Inflight {
         bail!("messages that are being delivered cannot be changed");
     }
@@ -522,10 +534,11 @@ pub fn apply(mail_root: &Path, spool: Spool, names: &[String], action: Action) -
         bail!("sent messages can only be sent again one at a time");
     }
     if action == Action::Delete {
-        return delete(mail_root, spool, &names);
+        return delete(mail_root, spool, &names, before);
     }
     let mut outcome = Outcome::default();
     for name in names {
+        before(name);
         let changed = match action {
             Action::Promote { priority } => change_queued(mail_root, name, |control| {
                 control.priority = priority;
@@ -639,13 +652,19 @@ fn return_to_queue(mail_root: &Path, spool: Spool, name: &str) -> Result<bool> {
 /// after that has reached the disk: a message whose record is gone would be
 /// taken for a new one and delivered, while a record without a message does
 /// nothing and is swept up when the worker starts.
-fn delete(mail_root: &Path, spool: Spool, names: &BTreeSet<&String>) -> Result<Outcome> {
+fn delete(
+    mail_root: &Path,
+    spool: Spool,
+    names: &BTreeSet<&String>,
+    mut before: impl FnMut(&str),
+) -> Result<Outcome> {
     let dir = spool.dir(mail_root);
     let maildrop = maildrop(mail_root);
     let mut outcome = Outcome::default();
     let mut removed = Vec::new();
     for name in names {
         let eml = dir.join(name);
+        before(name);
         let result = lock_spool(&maildrop).and_then(|_lock| match fs::remove_file(&eml) {
             Ok(()) => Ok(true),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),

@@ -37,6 +37,8 @@ use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
 use crate::local_submit::{self, Refused, RefusedRecipient, Unconfirmed};
+use crate::message_trace::{self, Facts, Outcome};
+use crate::tracking::{self, TrackingEvent};
 
 /// The longest a message may be held (RFC 4865 max-future-release-interval).
 pub const MAX_HOLD_SECONDS: i64 = 30 * 24 * 60 * 60;
@@ -83,6 +85,10 @@ pub struct Held {
     /// Recipients given up on, which the sender could not be told yet.
     #[serde(default)]
     pub unreported: Vec<Failed>,
+    /// The message in the tracking history. [`hold`] starts one when it is
+    /// empty.
+    #[serde(default)]
+    pub tracking_id: String,
 }
 
 /// A recipient the message will not be sent to any more, and why.
@@ -337,6 +343,10 @@ pub fn hold(mail_root: &Path, mut held: Held, data: &[u8]) -> Result<Held> {
         anyhow::bail!("a held message needs content");
     }
     held.id = format!("H{:024x}", rand::random::<u128>() >> 32);
+    let submitted = !held.tracking_id.is_empty();
+    if !submitted {
+        held.tracking_id = tracking::new_tracking_id("message");
+    }
     std::fs::create_dir_all(held_dir(mail_root))?;
     let files = Files::of(mail_root, &held.id)?;
     let stored = write_atomic(&files.eml, data)
@@ -345,7 +355,81 @@ pub fn hold(mail_root: &Path, mut held: Held, data: &[u8]) -> Result<Held> {
         let _ = files.remove();
         return Err(error);
     }
+    // The submission service writes the history of what it takes itself.
+    if !submitted {
+        for recipient in &held.recipients {
+            let facts = Facts {
+                sender: Some(held.mail_from.clone()),
+                header_id: message_trace::header_id(data),
+                user: Some(held.user.clone()),
+                due_at: Some(held.release_at),
+                ..Facts::of(recipient, Outcome::Held)
+            };
+            note(mail_root, &held, "held", facts, None);
+        }
+    }
     Ok(held)
+}
+
+/// Add a step to the history of `held`.
+fn note(mail_root: &Path, held: &Held, phase: &str, facts: Facts, reason: Option<String>) {
+    // Held by an earlier version.
+    if held.tracking_id.is_empty() {
+        return;
+    }
+    let mut event = TrackingEvent::about("hold", &held.tracking_id, "message", phase, facts);
+    event.detail = reason;
+    tracking::note(mail_root, event);
+}
+
+/// Nobody who is still waiting for `held` gets it any more.
+fn note_cancelled(mail_root: &Path, held: &Held, phase: &str) {
+    let facts = Facts {
+        outcome: Some(Outcome::Cancelled),
+        ..Default::default()
+    };
+    note(mail_root, held, phase, facts, None);
+}
+
+/// What an attempt to send `before`, which is `after` now, came to.
+fn note_attempt(mail_root: &Path, before: &Held, after: &Held) {
+    let waiting = |address: &String| after.recipients.contains(address);
+    let failed = |address: &String| after.unreported.iter().any(|one| one.address == *address);
+    for one in after
+        .unreported
+        .iter()
+        .filter(|one| before.recipients.contains(&one.address))
+    {
+        let facts = Facts::of(&one.address, Outcome::Bounced);
+        note(
+            mail_root,
+            before,
+            "release_failed",
+            facts,
+            Some(one.reason.clone()),
+        );
+    }
+    for address in &after.recipients {
+        let facts = Facts {
+            due_at: Some(after.release_at),
+            ..Facts::of(address, Outcome::Held)
+        };
+        note(
+            mail_root,
+            before,
+            "release_delayed",
+            facts,
+            after.last_error.clone(),
+        );
+    }
+    for address in before
+        .recipients
+        .iter()
+        .filter(|address| !waiting(address) && !failed(address))
+    {
+        let facts = Facts::of(address, Outcome::Forwarded);
+        note(mail_root, before, "released", facts, None);
+    }
 }
 
 /// Write a file so that it has the old content or the new one, also after a
@@ -383,12 +467,16 @@ pub fn get(mail_root: &Path, id: &str) -> Result<Option<Held>> {
 /// [`take_back`].
 pub fn cancel(mail_root: &Path, id: &str) -> Result<bool> {
     let files = Files::of(mail_root, id)?;
+    let held = get(mail_root, id).ok().flatten();
     // A worker that is about to hand it over finds the entry gone and stops.
     let was_there = remove_if_there(&files.json)?;
     files.remove()?;
     // One that was writing the entry just then may have put it back before
     // the message went; after that it removes the entry itself.
     remove_if_there(&files.json)?;
+    if let Some(held) = held.filter(|_| was_there) {
+        note_cancelled(mail_root, &held, "held_removed");
+    }
     Ok(was_there)
 }
 
@@ -549,7 +637,9 @@ impl Claim {
 pub fn take_back(mail_root: &Path, id: &str) -> Result<bool> {
     match Claim::take(mail_root, id)? {
         Taken::Claimed(claim) if !claim.held.may_be_sent() => {
+            let held = claim.held.clone();
             claim.remove()?;
+            note_cancelled(mail_root, &held, "taken_back");
             Ok(true)
         }
         _ => Ok(false),
@@ -982,7 +1072,7 @@ impl Shared {
             let reason = "the message is missing on the server".to_string();
             let next = held.after(now, &[], Rest::Failed(reason));
             return self
-                .record(claim, move |claim| claim.save(next.clone()))
+                .record(claim, held, move |claim| claim.save(next.clone()))
                 .await;
         }
         let offer = match local_submit::offer(
@@ -1008,12 +1098,14 @@ impl Shared {
                         "id": held.id,
                         "user": held.user,
                     });
-                    return tokio::task::spawn_blocking(move || claim.remove()).await?;
+                    tokio::task::spawn_blocking(move || claim.remove()).await??;
+                    note_cancelled(&self.mail_root, &held, "held_removed");
+                    return Ok(());
                 }
                 let refused = refused.map_or(&[][..], |refused| &refused.recipients);
                 let next = held.after(now, refused, Rest::of(&error));
                 return self
-                    .record(claim, move |claim| claim.save(next.clone()))
+                    .record(claim, held, move |claim| claim.save(next.clone()))
                     .await;
             }
         };
@@ -1036,7 +1128,7 @@ impl Shared {
                     "user": held.user,
                     "recipients": held.recipients.len() - refused.len(),
                 });
-                self.record(claim, move |claim| claim.accept(&accepted))
+                self.record(claim, held, move |claim| claim.accept(&accepted))
                     .await
             }
             Err(error) if error.is::<Unconfirmed>() => {
@@ -1045,7 +1137,7 @@ impl Shared {
                     "user": held.user,
                     "error": format!("{error:#}"),
                 });
-                self.record(claim, |claim| {
+                self.record(claim, held, |claim| {
                     claim.tidy();
                     Ok(())
                 })
@@ -1053,7 +1145,7 @@ impl Shared {
             }
             Err(error) => {
                 let next = held.after((self.clock)(), &refused, Rest::of(&error));
-                self.record(claim, move |claim| claim.refuse(next.clone()))
+                self.record(claim, held, move |claim| claim.refuse(next.clone()))
                     .await
             }
         }
@@ -1065,6 +1157,7 @@ impl Shared {
     async fn record(
         self: &Arc<Self>,
         mut claim: Box<Claim>,
+        before: Held,
         outcome: impl Fn(&mut Claim) -> Result<()> + Send + Sync + 'static,
     ) -> Result<()> {
         let outcome = Arc::new(outcome);
@@ -1094,6 +1187,7 @@ impl Shared {
             tokio::time::sleep(PASS_INTERVAL).await;
         }
         let held = &claim.held;
+        note_attempt(&self.mail_root, &before, held);
         if !held.is_done() {
             crate::structured_log!("warn", "outbound", "held_message_retry", {
                 "id": held.id,
@@ -1168,6 +1262,7 @@ pub fn stop_sending(mail_root: &Path, id: &str) -> Result<Option<bool>> {
     let mut held = claim.held.clone();
     held.recipients.clear();
     claim.save(held)?;
+    note_cancelled(mail_root, &claim.held, "taken_back");
     finish_submission(mail_root, &claim.held);
     Ok(Some(true))
 }

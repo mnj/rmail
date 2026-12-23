@@ -100,7 +100,7 @@ export type Overview = {
 };
 /** A relay refuses the route's stored credentials; its mail waits in the queue. */
 export type RelayAuthFailure = { error: string; since: number };
-export type QueueControl = { attempts?: number; priority?: number; next_try?: number | null; last_error?: string | null };
+export type QueueControl = { attempts?: number; priority?: number; next_try?: number | null; last_error?: string | null; tracking_id?: string };
 /** One spooled message; `name` identifies it in an action, `problem` is the last error in plain words, `gives_up_at` when a waiting one is returned to its sender. */
 export type QueueItem = { name: string; sender: string | null; recipient: string | null; subject: string | null; size: number; queued_at: number | null; control: QueueControl | null; problem: string | null; gives_up_at: number | null };
 /** `total` ignores the filter; `next` goes into `before` for the page after this one. */

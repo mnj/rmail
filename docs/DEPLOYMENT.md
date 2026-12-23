@@ -1329,9 +1329,61 @@ SMTP phases and commands, reply codes, message IDs, and cumulative RX/TX bytes. 
 a streaming format for pipes and minimal terminals. AUTH payloads and message bodies are not
 recorded.
 
-Durable history is bounded through the `global.tracking.*` settings: `retention_days` and `max_events` set the
-age and count limits, while `prune_interval_seconds` and `prune_batch_size` control incremental
-cleanup. Setting either retention limit to zero disables that individual limit.
+Durable history is bounded through the `global.tracking.*` settings: `retention_days` and `max_events`
+set the age and count limits, and `max_refused_events` (200,000) is a separate count limit for mail
+that was refused or never finished, so that a flood of it does not shorten the history of the mail
+that arrived. Zero disables a limit. Every `prune_interval_seconds` one of the services removes what
+is over the limits, in short steps of at most `prune_batch_size` rows with pauses between them; the
+others do not wait for it longer than a step takes. Before it removes events because there are too
+many, it counts them, in steps as well, and does so again when the last count is more than a day old.
+An event dated more than a day ahead, from a time when the clock was wrong, is removed together with
+the ones that were recorded after it.
+
+### What happened to a message
+
+The console's **Messages** page and `rmail_ctl messages` answer that from the same history:
+
+```bash
+sudo rmail_ctl messages search ann@example.org                       # sent or received
+sudo rmail_ctl messages search example.org --role recipient --outcome waiting
+sudo rmail_ctl messages search '<20261224.1@example.org>' --since 3d
+sudo rmail_ctl messages show message-19abc123                        # --events adds the SMTP dialogue
+```
+
+- Search for a whole address or how it starts, a domain, a Message-ID, a tracking ID or the name of a
+  queue file, and narrow the list by outcome and time. Letters are matched as they are: there are no
+  wildcards. Both commands take `--json`.
+- A history starts with where the message is now for each recipient, for example that the server for
+  `example.net` answered `451 4.7.1` and when the next try is. Below it are the steps, oldest first:
+  refusals and greylisting with the reply that was given, the reason for Junk (DMARC, the content
+  scanner, a filter rule or the classifier), folders chosen by filters, forwarding, each attempt to
+  send it, reports to the sender, and what administrators did in the queue. Copies, reports and
+  automatic replies link to the message they came from.
+- **What is kept**: envelope senders and recipients, Message-IDs, folder and server names, and what
+  the servers and filters answered. Subjects and message content are never recorded. It is removed
+  after the limits above.
+- Only administrators can see it, in the console after signing in and on the server as a user who
+  may read the mail root.
+- An address that is refused again and again has its first 50 refusals of each hour recorded one by
+  one; the others are only counted, and the count is shown with the results. An IPv6 `/64` is one
+  address here. If a message from it is taken after all, that message has its history like any other.
+- Mail never waits for the history, and a mail service starts whatever is wrong with it. While the
+  database is locked, cannot be opened or has no room on the disk, `rmail_smtpd` and `rmail_outbound`
+  each keep up to 8,192 steps in memory and try again every few seconds; what is beyond that, or cannot
+  be written because the file is damaged, is left out. They log `history_unavailable` once, and again
+  after an hour if it is still so, and `history_available` when it is over.
+- A service that is stopped takes up to 5 seconds to write the steps that are waiting. If that is not
+  enough, it logs `history_not_written` with their number, and they are lost, as they are when it is
+  killed. A `rmail_queuectl` command that cannot record what it did within 30 seconds says so.
+- A damaged history is not repaired. To start a new one, stop the services, move the directory
+  `_tracking` in the mail root away and start them again.
+- A search that takes longer than a few seconds, for example while the disk is busy, shows what it
+  found so far; go on from there with **Older**, or with `--after` as the command prints it.
+- After an update from a version without this page, older messages are not converted. They can still
+  be opened by their tracking ID, and the page says from when on searches are complete. Services of
+  both versions can run side by side; what an older one does is missing from the searches until it
+  is restarted. After going back to an older version for a while, searches are complete again only
+  from the next update on, and the page shows that time.
 
 Outbound transport security:
 
@@ -1458,7 +1510,7 @@ probe paths at the reverse proxy or firewall because readiness details are inten
 operators.
 
 The admin console uses dedicated browser routes for its main operating areas: `/` (overview),
-`/accounts`, `/routing`, `/domains`, `/delivery`, `/organization`, `/settings`, `/certificates`,
+`/accounts`, `/routing`, `/domains`, `/delivery`, `/messages`, `/organization`, `/settings`, `/certificates`,
 `/observability`, and `/system`. These routes are served through the same single-page frontend, so a reverse proxy should pass unknown non-API paths to
 `rmail_web` rather than returning its own 404 page.
 
@@ -1488,6 +1540,9 @@ sudo rmail_queuectl delete --spool queue --pattern '1712*'
   not requeued: it would only fail again and send a second report.
 - `rmail_queuectl` exits with a non-zero status when a chosen message could not be changed or opened,
   when a named one had moved on, or when nothing was changed. No match for a filter is not an error.
+
+**History** at a message in the queue opens what happened to it so far (see
+[What happened to a message](#what-happened-to-a-message)).
 
 ### Settings and admin access
 
