@@ -24,15 +24,7 @@ fn line_at(data: &[u8], start: usize) -> &[u8] {
 /// Bytes in the header section, the empty line that ends it included. All of
 /// `data` when there is no empty line.
 pub fn header_len(data: &[u8]) -> usize {
-    let mut position = 0;
-    while position < data.len() {
-        let line = line_at(data, position);
-        position += line.len();
-        if matches!(line, b"\r\n" | b"\n") {
-            return position;
-        }
-    }
-    data.len()
+    crate::mime_section::header_end(data).unwrap_or(data.len())
 }
 
 /// The header fields, each with its continuation lines and line ends.
@@ -73,6 +65,17 @@ pub fn count(data: &[u8], name: &str) -> usize {
     fields(data)
         .filter(|field| value_of(field, name).is_some())
         .count()
+}
+
+/// Whether a `From` header comes after a line that is no header field.
+/// Mail programs skip such a line, and `mail_auth` ends the header there: it
+/// would find no author, and no DMARC policy to apply.
+pub fn from_is_hidden(data: &[u8]) -> bool {
+    let mut ended = false;
+    fields(data).any(|field| {
+        ended |= !line_at(field, 0).contains(&b':');
+        ended && value_of(field, "From").is_some()
+    })
 }
 
 /// How many servers say they relayed the message.
@@ -267,6 +270,7 @@ mod tests {
         assert_eq!(header_len(b"\r\nbody"), 2);
         assert_eq!(header_len(b"A: b\n\nbody"), 6);
         assert_eq!(header_len(b"no end"), 6);
+        assert_eq!(header_len(b"A: b\n\r\nbody\r\n\r\n"), 7);
     }
 
     #[test]
@@ -383,5 +387,24 @@ mod tests {
             return_path(Some("a@b.test\r\nX: y")),
             "Return-Path: <a@b.testX: y>\r\n"
         );
+    }
+
+    #[test]
+    fn a_from_header_after_another_line_is_hidden() {
+        for (hidden, data) in [
+            (
+                false,
+                "From: a@b\r\nnot a field\r\nTo: c@d\r\n\r\nFrom: e@f\r\n",
+            ),
+            (
+                false,
+                "Subject: x\r\n folded, no colon\r\nFrom: a@b\r\n\r\n",
+            ),
+            (true, "not a field\r\nFrom: a@b\r\n\r\n"),
+            (true, "not a field\r\n: folded\r\nfrom : a@b\r\n\r\n"),
+            (true, "From\r\n : a@b\r\n\r\n"),
+        ] {
+            assert_eq!(from_is_hidden(data.as_bytes()), hidden, "{data:?}");
+        }
     }
 }

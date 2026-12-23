@@ -1223,11 +1223,7 @@ pub struct FailureReport<'a> {
 /// original header section only, never the body.
 pub fn failure_report_message(report: &FailureReport<'_>) -> Vec<u8> {
     let request = report.request;
-    let header_end = report
-        .message
-        .windows(4)
-        .position(|window| window == b"\r\n\r\n")
-        .map_or(report.message.len(), |end| end + 2);
+    let header_end = crate::trace_headers::header_len(report.message);
     let headers = String::from_utf8_lossy(&report.message[..header_end]);
     let clean = |value: &str| value.replace(['\r', '\n'], " ");
     let alignment = match (request.dkim_aligned, request.spf_aligned) {
@@ -1305,6 +1301,23 @@ mod failure_report_tests {
         assert!(text.contains("Source-IP: 192.0.2.9\r\n"));
         assert!(text.contains("Subject: wire money\r\n"));
         assert!(!text.contains("secret body"));
+
+        for end in ["\n\r\n", "\n\n", "\r\n\n"] {
+            let data = format!("From: ceo@example.org{end}secret body\r\n\r\nmore");
+            let message = failure_report_message(&FailureReport {
+                request: &request,
+                reporting_mta: "mx.receiver.test",
+                recipient: "ruf@example.org",
+                source_ip: None,
+                original_mail_from: None,
+                arrival: chrono::Utc::now(),
+                dkim: None,
+                spf: None,
+                message: data.as_bytes(),
+            });
+            let text = String::from_utf8(message).unwrap();
+            assert!(!text.contains("secret body"), "{end:?}");
+        }
     }
 }
 

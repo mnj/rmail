@@ -403,24 +403,17 @@ fn default_filename(content_type: &str, index: usize) -> String {
     format!("attachment-{}.{extension}", index + 1)
 }
 
-/// Split at the first empty line (CRLF or LF).
+/// The header and the body, without the empty line between them and the line
+/// break before it.
 pub(crate) fn split_head(bytes: &[u8]) -> (&[u8], &[u8]) {
-    let crlf = find(bytes, b"\r\n\r\n").map(|i| (i, 4));
-    let lf = find(bytes, b"\n\n").map(|i| (i, 2));
-    match (crlf, lf) {
-        (Some(a), Some(b)) => {
-            let (i, n) = if a.0 <= b.0 { a } else { b };
-            (&bytes[..i], &bytes[i + n..])
-        }
-        (Some((i, n)), None) | (None, Some((i, n))) => (&bytes[..i], &bytes[i + n..]),
-        (None, None) => (bytes, &[]),
-    }
-}
-
-fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
+    let Some(end) = crate::mime_section::header_end(bytes) else {
+        return (bytes, &[]);
+    };
+    let without_break = |data| {
+        let data = <[u8]>::strip_suffix(data, b"\n").unwrap_or(data);
+        data.strip_suffix(b"\r").unwrap_or(data)
+    };
+    (without_break(without_break(&bytes[..end])), &bytes[end..])
 }
 
 fn collect_leaves<'a>(
@@ -1214,5 +1207,21 @@ Content-Transfer-Encoding: base64\r\n\r\nJVBERi0xLjQK\r\n\
             protection(&message("multipart/mixed; boundary=b", "")),
             None
         );
+    }
+
+    #[test]
+    fn the_header_ends_at_the_first_empty_line_however_it_is_written() {
+        for (data, head, body) in [
+            ("A: b\r\n\r\nc\r\n\r\nd", "A: b", "c\r\n\r\nd"),
+            ("A: b\n\nc\r\n\r\nd", "A: b", "c\r\n\r\nd"),
+            ("A: b\n\r\nc\r\n\r\nd", "A: b", "c\r\n\r\nd"),
+            ("A: b\r\n\nc\r\n\r\nd", "A: b", "c\r\n\r\nd"),
+            ("\r\nc", "", "c"),
+            ("\nc\n\nd", "", "c\n\nd"),
+            ("A: b\r\n", "A: b\r\n", ""),
+        ] {
+            let split = split_head(data.as_bytes());
+            assert_eq!(split, (head.as_bytes(), body.as_bytes()), "{data:?}");
+        }
     }
 }

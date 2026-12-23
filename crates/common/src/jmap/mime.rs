@@ -203,12 +203,7 @@ fn parse_part(
     walk: &mut Walk,
 ) -> BodyPart {
     walk.parts = walk.parts.saturating_sub(1);
-    // A part without header fields starts with its empty line.
-    let headerless = bytes.strip_prefix(b"\r\n").or(bytes.strip_prefix(b"\n"));
-    let (head, body) = match headerless {
-        Some(body) => (&bytes[..0], body),
-        None => split_head(bytes),
-    };
+    let (head, body) = split_head(bytes);
     // The body is always the tail of `bytes`, which lies inside `base`; a
     // part without a blank line has an empty body that is not a slice of
     // `base` at all, so its position comes from `bytes`, never from it.

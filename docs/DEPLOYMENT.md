@@ -776,7 +776,8 @@ policy applies to mail from other servers on port 25, not to signed-in users or 
   deferred with `451 4.7.1` (or filed in Junk when not enforcing). If the policy itself cannot be
   looked up, the message is delivered;
 - a message has one `From` header; more are refused with `554 5.6.0` (also from signed-in clients;
-  over LMTP the message goes to Junk). If that header names authors in several domains, each
+  over LMTP the message goes to Junk). So is one that comes after a line that is no header field,
+  where the check cannot see it but mail apps show it. If that header names authors in several domains, each
   domain is evaluated and the strictest result counts.
 
 A header of more than 500 KiB or 5,000 fields is refused with `552 5.3.4`, as Gmail does: filters

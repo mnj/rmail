@@ -575,3 +575,55 @@ async fn sieve_is_not_avoided_with_a_padded_header() {
         }
     }
 }
+
+/// The size limits and the scripts have to agree on where the header ends:
+/// what one of them takes for the body must not be a header too long for the
+/// other.
+#[tokio::test]
+async fn sieve_reads_the_header_the_limits_were_checked_on() {
+    let script = "if header :is \"subject\" \"spam\" { discard; }";
+    let body = "x:\r\n".repeat(12_000);
+    for end in ["\n\r\n", "\r\n\n", "\n\n", "\r\n\r\n"] {
+        let data = format!("Subject: spam{end}{body}");
+        let mail = format!(
+            "MAIL FROM:<a@remote.test> BODY=BINARYMIME\r\nRCPT TO:<{ACCOUNT}>\r\nBDAT {} LAST\r\n{data}",
+            data.len()
+        );
+        for service in [SmtpService::Mta, SmtpService::Lmtp] {
+            let mut server = Server::new().script(ACCOUNT, script);
+            server.service = service;
+            let (responses, server) = server.session(&mail).await;
+            assert!(
+                responses.iter().rev().nth(1).unwrap().starts_with("250 "),
+                "{responses:?}"
+            );
+            for folder in ["INBOX", "Junk"] {
+                assert_eq!(server.stored(ACCOUNT, folder), 0, "{end:?} {folder}");
+            }
+        }
+    }
+}
+
+/// The DMARC check ends the header at a line that is no field, while readers
+/// skip the line and show the author after it.
+#[tokio::test]
+async fn an_author_the_dmarc_check_cannot_see_is_refused() {
+    let deliver = async |service, text: &str| {
+        let mut server = Server::new();
+        server.service = service;
+        let mail = message("a@remote.test", &[ACCOUNT], text);
+        let (responses, server) = server.session(&mail).await;
+        let refused = responses.iter().any(|reply| reply.starts_with("554 5.6.0"));
+        (
+            refused,
+            server.stored(ACCOUNT, "INBOX"),
+            server.stored(ACCOUNT, "Junk"),
+        )
+    };
+    let hidden = "Subject: x\r\nnot a field\r\nFrom: ceo@bank.test\r\n\r\nb";
+    assert_eq!(deliver(SmtpService::Mta, hidden).await, (true, 0, 0));
+    // The relay has accepted it already, and would send a bounce.
+    assert_eq!(deliver(SmtpService::Lmtp, hidden).await, (false, 0, 1));
+    let seen = "From: a@remote.test\r\nnot a field\r\nSubject: x\r\n\r\nb";
+    assert_eq!(deliver(SmtpService::Mta, seen).await, (false, 1, 0));
+}
