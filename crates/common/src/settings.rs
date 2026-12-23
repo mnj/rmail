@@ -199,7 +199,7 @@ pub const GROUPS: &[SettingGroup] = &[
     SettingGroup {
         id: "tracking",
         label: "Message tracking",
-        description: "Retention of the durable protocol and delivery history.",
+        description: "How long the history behind the Messages page is kept. It has senders, recipients and what the servers said, never the content of a message.",
     },
 ];
 
@@ -1690,7 +1690,7 @@ pub const SETTINGS: &[SettingSpec] = &[
         "global.tracking.retention_days",
         "tracking",
         "Retention (days)",
-        "Zero disables age pruning.",
+        "Older events are removed. Zero keeps them however old they are.",
         int(0, 36_500),
         TRACKING,
     ),
@@ -1706,7 +1706,7 @@ pub const SETTINGS: &[SettingSpec] = &[
         "global.tracking.prune_interval_seconds",
         "tracking",
         "Prune interval (s)",
-        "",
+        "How often to look for events to remove.",
         int(1, 86_400 * 7),
         TRACKING,
     ),
@@ -1714,7 +1714,7 @@ pub const SETTINGS: &[SettingSpec] = &[
         "global.tracking.prune_batch_size",
         "tracking",
         "Prune batch size",
-        "",
+        "How many are removed in one step. Steps follow each other with short pauses until none are left, and new events are written in between.",
         int(1, 10_000_000),
         TRACKING,
     ),

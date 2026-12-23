@@ -49,6 +49,7 @@ pub mod logfile;
 pub mod mail_auth;
 pub mod maildir;
 pub mod message_size;
+pub mod message_trace;
 pub mod metrics;
 pub mod mime;
 pub mod mime_section;

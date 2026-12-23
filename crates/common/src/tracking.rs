@@ -1,15 +1,26 @@
 use crate::config::TrackingConfig;
+use crate::message_trace::{self, Facts};
 use anyhow::{Context, Result};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, SyncSender, TryRecvError};
+use std::sync::OnceLock;
+use std::sync::mpsc::{self, SyncSender};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const EVENT_QUEUE_CAPACITY: usize = 8_192;
 const MAX_EVENT_DETAIL_BYTES: usize = 2_048;
 const MAX_DATAGRAM_BYTES: usize = 16 * 1024;
+/// Events written in one transaction. A burst costs one commit instead of
+/// one for each event, and other writers never wait long.
+const MAX_BATCH: usize = 256;
+/// How often a batch is tried when the database is locked for longer than
+/// [`BUSY_TIMEOUT`]. More events wait in the queue meanwhile.
+const WRITE_ATTEMPTS: usize = 3;
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+/// The pause between two steps of removing old events.
+const PRUNE_PAUSE: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TrackingEvent {
@@ -26,6 +37,9 @@ pub struct TrackingEvent {
     pub smtp_code: Option<u16>,
     pub bytes_in: u64,
     pub bytes_out: u64,
+    /// Who and what the event is about, for the history of a message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub facts: Option<Box<Facts>>,
 }
 
 impl TrackingEvent {
@@ -50,21 +64,45 @@ impl TrackingEvent {
             smtp_code: None,
             bytes_in: 0,
             bytes_out: 0,
+            facts: None,
         }
+    }
+
+    /// An event in the history of the message `message_id`.
+    pub fn about(
+        service: impl Into<String>,
+        message_id: impl Into<String>,
+        kind: impl Into<String>,
+        phase: impl Into<String>,
+        facts: Facts,
+    ) -> Self {
+        let message_id = message_id.into();
+        let mut event = Self::new(service, message_id.clone(), "local", kind, phase);
+        event.message_id = Some(message_id);
+        event.facts = Some(Box::new(facts));
+        event
     }
 
     pub fn sanitize(mut self) -> Self {
         if let Some(detail) = self.detail.as_mut() {
             *detail = detail.replace(['\r', '\n', '\0'], " ");
-            if detail.len() > MAX_EVENT_DETAIL_BYTES {
-                let mut end = MAX_EVENT_DETAIL_BYTES;
-                while !detail.is_char_boundary(end) {
-                    end -= 1;
-                }
-                detail.truncate(end);
-            }
+            truncate(detail, MAX_EVENT_DETAIL_BYTES);
+        }
+        if let Some(facts) = self.facts.as_mut() {
+            facts.sanitize();
         }
         self
+    }
+}
+
+/// Cut `text` to at most `limit` bytes, between characters.
+pub(crate) fn truncate(text: &mut String, limit: usize) {
+    if text.len() > limit {
+        let mut end = limit;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
     }
 }
 
@@ -77,7 +115,7 @@ pub fn new_tracking_id(prefix: &str) -> String {
     )
 }
 
-fn now_millis() -> i64 {
+pub(crate) fn now_millis() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -253,6 +291,7 @@ impl TrackingHub {
             std::fs::create_dir_all(parent)?;
         }
         let _ = std::fs::remove_file(&socket_path);
+        let receives_mail = service == "smtpd";
 
         let (sender, receiver) = mpsc::sync_channel(EVENT_QUEUE_CAPACITY);
         let (ready_sender, ready_receiver) = mpsc::sync_channel(1);
@@ -261,6 +300,9 @@ impl TrackingHub {
             .spawn(move || {
                 let initialization = (|| -> Result<(Connection, UnixDatagram)> {
                     let connection = open_tracking_db(&db_path)?;
+                    if receives_mail {
+                        message_trace::searchable_from_now(&connection)?;
+                    }
                     let socket = UnixDatagram::bind(&socket_path).with_context(|| {
                         format!("binding event socket {}", socket_path.display())
                     })?;
@@ -307,50 +349,52 @@ fn run_event_loop(
 ) {
     let mut subscribers = HashSet::<PathBuf>::new();
     let mut subscribe_buffer = [0_u8; 4096];
-    if let Err(error) = prune_tracking_events(&connection, config, true) {
-        crate::structured_log!("warn", "tracking", "prune_failed", { "phase": "startup", "error": error.to_string() });
-    }
     let prune_interval = Duration::from_secs(config.prune_interval_seconds.max(60));
-    let mut next_prune = std::time::Instant::now() + prune_interval;
+    let mut next_prune = std::time::Instant::now();
     loop {
-        loop {
-            match socket.recv(&mut subscribe_buffer) {
-                Ok(length) => {
-                    if let Ok(path) = std::str::from_utf8(&subscribe_buffer[..length]) {
-                        let path = PathBuf::from(path);
-                        if valid_watcher_path(&path, watch_dir) {
-                            subscribers.insert(path.clone());
-                            let _ = socket.send_to(b"{\"subscribed\":true}", path);
-                        }
-                    }
+        while let Ok(length) = socket.recv(&mut subscribe_buffer) {
+            if let Ok(path) = std::str::from_utf8(&subscribe_buffer[..length]) {
+                let path = PathBuf::from(path);
+                if valid_watcher_path(&path, watch_dir) {
+                    subscribers.insert(path.clone());
+                    let _ = socket.send_to(b"{\"subscribed\":true}", path);
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
-                Err(_) => break,
             }
         }
 
-        let first = match receiver.recv_timeout(Duration::from_millis(100)) {
-            Ok(event) => Some(event),
-            Err(mpsc::RecvTimeoutError::Timeout) => None,
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
-        };
-        if let Some(event) = first {
-            persist_and_publish(&connection, &socket, &mut subscribers, &event);
-        }
-        loop {
-            match receiver.try_recv() {
-                Ok(event) => persist_and_publish(&connection, &socket, &mut subscribers, &event),
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => return,
+        match receiver.recv_timeout(Duration::from_millis(100)) {
+            Ok(first) => {
+                let batch = batch_from(first, &receiver);
+                if persist(&connection, &batch) {
+                    for event in &batch {
+                        publish(&socket, &mut subscribers, event);
+                    }
+                }
             }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
         if std::time::Instant::now() >= next_prune {
-            if let Err(error) = prune_tracking_events(&connection, config, false) {
-                crate::structured_log!("warn", "tracking", "prune_failed", { "phase": "periodic", "error": error.to_string() });
-            }
-            next_prune = std::time::Instant::now() + prune_interval;
+            // One step at a time: events that arrive meanwhile are written
+            // between two of them, and other services get their turn.
+            let more = prune_tracking_events(&connection, config).unwrap_or_else(|error| {
+                crate::structured_log!("warn", "tracking", "prune_failed", { "error": error.to_string() });
+                0
+            }) > 0;
+            next_prune =
+                std::time::Instant::now() + if more { PRUNE_PAUSE } else { prune_interval };
         }
     }
+}
+
+/// `first` and what else is waiting, as far as it fits in one transaction.
+fn batch_from(
+    first: TrackingEvent,
+    receiver: &mpsc::Receiver<TrackingEvent>,
+) -> Vec<TrackingEvent> {
+    let mut batch = vec![first];
+    batch.extend(receiver.try_iter().take(MAX_BATCH - 1));
+    batch
 }
 
 #[cfg(unix)]
@@ -362,10 +406,10 @@ fn valid_watcher_path(path: &Path, watch_dir: &Path) -> bool {
             .is_some_and(|name| name.starts_with("watch-") && name.ends_with(".sock"))
 }
 
-fn open_tracking_db(path: &Path) -> Result<Connection> {
+pub(crate) fn open_tracking_db(path: &Path) -> Result<Connection> {
     let connection = Connection::open(path)?;
     crate::db::restrict_permissions_or_warn(path);
-    connection.busy_timeout(Duration::from_secs(5))?;
+    connection.busy_timeout(BUSY_TIMEOUT)?;
     connection.execute_batch(
         "PRAGMA journal_mode=WAL;
          PRAGMA synchronous=NORMAL;
@@ -389,58 +433,89 @@ fn open_tracking_db(path: &Path) -> Result<Connection> {
          CREATE INDEX IF NOT EXISTS events_connection_id ON events(connection_id, id);
          CREATE INDEX IF NOT EXISTS events_timestamp ON events(timestamp_ms, id);",
     )?;
+    message_trace::migrate(&connection)?;
     Ok(connection)
 }
 
-fn prune_tracking_events(
-    connection: &Connection,
-    config: TrackingConfig,
-    startup: bool,
-) -> Result<usize> {
+/// The history, if this server has one. For readers and for events from
+/// outside the services: they do not create it.
+pub(crate) fn open_existing(mail_root: &Path) -> Result<Option<Connection>> {
+    let path = tracking_db_path(mail_root);
+    if !path
+        .try_exists()
+        .with_context(|| format!("opening {}", path.display()))?
+    {
+        return Ok(None);
+    }
+    open_tracking_db(&path).map(Some)
+}
+
+/// One step of removing what is too old or too much. Returns how many events
+/// and messages went; zero when nothing is left to remove.
+fn prune_tracking_events(connection: &Connection, config: TrackingConfig) -> Result<usize> {
     let batch = i64::from(config.prune_batch_size.max(1));
-    let passes = if startup { 100 } else { 1 };
+    let transaction = connection.unchecked_transaction()?;
     let mut removed = 0;
-    for _ in 0..passes {
-        let mut pass_removed = 0;
-        if config.retention_days != 0 {
-            let cutoff = now_millis().saturating_sub(
-                i64::from(config.retention_days).saturating_mul(24 * 60 * 60 * 1_000),
-            );
-            pass_removed += connection.execute(
-                "DELETE FROM events WHERE id IN (SELECT id FROM events WHERE timestamp_ms < ?1 ORDER BY id LIMIT ?2)",
-                params![cutoff, batch],
+    if config.retention_days != 0 {
+        let cutoff = now_millis()
+            .saturating_sub(i64::from(config.retention_days).saturating_mul(24 * 60 * 60 * 1_000));
+        removed += transaction.execute(
+            "DELETE FROM events WHERE id IN (SELECT id FROM events WHERE timestamp_ms < ?1 ORDER BY timestamp_ms, id LIMIT ?2)",
+            params![cutoff, batch],
+        )?;
+    }
+    if config.max_events != 0 {
+        // Events leave in the order they came, so the ids have no gaps worth
+        // mentioning, and counting millions of rows is not needed.
+        let count: i64 = transaction.query_row(
+            "SELECT COALESCE((SELECT MAX(id) FROM events) - (SELECT MIN(id) FROM events) + 1, 0)",
+            [],
+            |row| row.get(0),
+        )?;
+        let excess = count.saturating_sub(i64::try_from(config.max_events).unwrap_or(i64::MAX));
+        if excess > 0 {
+            removed += transaction.execute(
+                "DELETE FROM events WHERE id IN (SELECT id FROM events ORDER BY id LIMIT ?1)",
+                [excess.min(batch)],
             )?;
         }
-        if config.max_events != 0 {
-            let count: i64 =
-                connection.query_row("SELECT COUNT(*) FROM events", [], |row| row.get(0))?;
-            let excess = count.saturating_sub(i64::try_from(config.max_events).unwrap_or(i64::MAX));
-            if excess > 0 {
-                pass_removed += connection.execute(
-                    "DELETE FROM events WHERE id IN (SELECT id FROM events ORDER BY id LIMIT ?1)",
-                    [excess.min(batch)],
-                )?;
-            }
-        }
-        removed += pass_removed;
-        if pass_removed == 0 {
-            break;
-        }
     }
+    removed += message_trace::prune(&transaction, batch)?;
+    transaction.commit()?;
     Ok(removed)
 }
 
-#[cfg(unix)]
-fn persist_and_publish(
-    connection: &Connection,
-    socket: &std::os::unix::net::UnixDatagram,
-    subscribers: &mut HashSet<PathBuf>,
-    event: &TrackingEvent,
-) {
-    if let Err(error) = connection.execute(
-        "INSERT INTO events(timestamp_ms, service, connection_id, message_id, direction, kind, phase, peer_addr, local_addr, detail, smtp_code, bytes_in, bytes_out)
-         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-        params![
+/// Write `events` in one transaction. False when they are lost.
+fn persist(connection: &Connection, events: &[TrackingEvent]) -> bool {
+    let mut attempt = 1;
+    let error = loop {
+        match write_events(connection, events) {
+            Ok(()) => return true,
+            Err(error)
+                if attempt < WRITE_ATTEMPTS
+                    && error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) =>
+            {
+                attempt += 1;
+            }
+            Err(error) => break error,
+        }
+    };
+    for _ in events {
+        crate::metrics::inc_tracking_events_dropped();
+    }
+    crate::structured_log!("warn", "tracking", "event_dropped", { "events": events.len(), "error": error.to_string() });
+    false
+}
+
+fn write_events(connection: &Connection, events: &[TrackingEvent]) -> rusqlite::Result<()> {
+    let transaction =
+        rusqlite::Transaction::new_unchecked(connection, rusqlite::TransactionBehavior::Immediate)?;
+    let mut insert = transaction.prepare_cached(
+        "INSERT INTO events(timestamp_ms, service, connection_id, message_id, direction, kind, phase, peer_addr, local_addr, detail, smtp_code, bytes_in, bytes_out, facts)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+    )?;
+    for event in events {
+        insert.execute(params![
             event.timestamp_ms,
             event.service,
             event.connection_id,
@@ -454,10 +529,24 @@ fn persist_and_publish(
             event.smtp_code,
             event.bytes_in as i64,
             event.bytes_out as i64,
-        ],
-    ) {
-        crate::metrics::inc_tracking_events_dropped();
-        crate::structured_log!("warn", "tracking", "event_dropped", { "error": error.to_string() });
+            event
+                .facts
+                .as_ref()
+                .and_then(|facts| serde_json::to_string(facts).ok()),
+        ])?;
+        message_trace::apply(&transaction, event)?;
+    }
+    drop(insert);
+    transaction.commit()
+}
+
+#[cfg(unix)]
+fn publish(
+    socket: &std::os::unix::net::UnixDatagram,
+    subscribers: &mut HashSet<PathBuf>,
+    event: &TrackingEvent,
+) {
+    if subscribers.is_empty() {
         return;
     }
     let Ok(serialized) = serde_json::to_vec(event) else {
@@ -469,6 +558,92 @@ fn persist_and_publish(
     subscribers.retain(|subscriber| socket.send_to(&serialized, subscriber).is_ok());
 }
 
+/// Add events to the history of `mail_root` and wait until they are written:
+/// for the commands and pages of an administrator, never on the way of a
+/// message. Without a history there is nothing to add to.
+pub fn record(mail_root: &Path, events: Vec<TrackingEvent>) -> Result<()> {
+    if events.is_empty() {
+        return Ok(());
+    }
+    let Some(connection) = open_existing(mail_root)? else {
+        return Ok(());
+    };
+    connection.busy_timeout(Duration::from_secs(1))?;
+    let events: Vec<_> = events.into_iter().map(TrackingEvent::sanitize).collect();
+    write_events(&connection, &events).context("writing the message history")
+}
+
+/// Like [`TrackingHub::emit`] for code without a hub at hand. A thread of its
+/// own writes the event, so this never waits; when too many are waiting, the
+/// event is dropped and counted.
+pub fn note(mail_root: &Path, event: TrackingEvent) {
+    type Note = (PathBuf, TrackingEvent);
+    static NOTES: OnceLock<Option<SyncSender<Note>>> = OnceLock::new();
+    let sender = NOTES.get_or_init(|| {
+        let (sender, receiver) = mpsc::sync_channel::<Note>(EVENT_QUEUE_CAPACITY);
+        std::thread::Builder::new()
+            .name("rmail-notes".to_string())
+            .spawn(move || {
+                while let Ok(first) = receiver.recv() {
+                    let mut by_root = HashMap::<PathBuf, Vec<TrackingEvent>>::new();
+                    for (root, event) in
+                        std::iter::once(first).chain(receiver.try_iter().take(MAX_BATCH - 1))
+                    {
+                        by_root.entry(root).or_default().push(event);
+                    }
+                    for (root, events) in by_root {
+                        match open_existing(&root) {
+                            Ok(Some(connection)) => {
+                                persist(&connection, &events);
+                            }
+                            Ok(None) => {}
+                            Err(error) => {
+                                for _ in &events {
+                                    crate::metrics::inc_tracking_events_dropped();
+                                }
+                                crate::structured_log!("warn", "tracking", "event_dropped", { "events": events.len(), "error": format!("{error:#}") });
+                            }
+                        }
+                    }
+                }
+            })
+            .ok()
+            .map(|_| sender)
+    });
+    let accepted = sender.as_ref().is_some_and(|sender| {
+        sender
+            .try_send((mail_root.to_path_buf(), event.sanitize()))
+            .is_ok()
+    });
+    if !accepted {
+        crate::metrics::inc_tracking_events_dropped();
+    }
+}
+
+/// The columns [`event_from_row`] reads.
+pub(crate) const EVENT_COLUMNS: &str = "timestamp_ms, service, connection_id, message_id, direction, kind, phase, peer_addr, local_addr, detail, smtp_code, bytes_in, bytes_out, facts";
+
+pub(crate) fn event_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TrackingEvent> {
+    Ok(TrackingEvent {
+        timestamp_ms: row.get(0)?,
+        service: row.get(1)?,
+        connection_id: row.get(2)?,
+        message_id: row.get(3)?,
+        direction: row.get(4)?,
+        kind: row.get(5)?,
+        phase: row.get(6)?,
+        peer_addr: row.get(7)?,
+        local_addr: row.get(8)?,
+        detail: row.get(9)?,
+        smtp_code: row.get(10)?,
+        bytes_in: row.get::<_, i64>(11)?.max(0) as u64,
+        bytes_out: row.get::<_, i64>(12)?.max(0) as u64,
+        facts: row
+            .get::<_, Option<String>>(13)?
+            .and_then(|facts| serde_json::from_str(&facts).ok()),
+    })
+}
+
 pub fn recent_events(
     mail_root: &Path,
     limit: usize,
@@ -476,36 +651,15 @@ pub fn recent_events(
 ) -> Result<Vec<TrackingEvent>> {
     let connection = open_tracking_db(&tracking_db_path(mail_root))?;
     let limit = i64::try_from(limit.min(10_000)).unwrap_or(10_000);
-    let sql = if message_id.is_some() {
-        "SELECT timestamp_ms, service, connection_id, message_id, direction, kind, phase, peer_addr, local_addr, detail, smtp_code, bytes_in, bytes_out
-         FROM events WHERE message_id = ?1 ORDER BY id DESC LIMIT ?2"
+    let filter = if message_id.is_some() {
+        "WHERE message_id = ?1"
     } else {
-        "SELECT timestamp_ms, service, connection_id, message_id, direction, kind, phase, peer_addr, local_addr, detail, smtp_code, bytes_in, bytes_out
-         FROM events ORDER BY id DESC LIMIT ?2"
+        ""
     };
-    let mut statement = connection.prepare(sql)?;
-    let mapper = |row: &rusqlite::Row<'_>| {
-        Ok(TrackingEvent {
-            timestamp_ms: row.get(0)?,
-            service: row.get(1)?,
-            connection_id: row.get(2)?,
-            message_id: row.get(3)?,
-            direction: row.get(4)?,
-            kind: row.get(5)?,
-            phase: row.get(6)?,
-            peer_addr: row.get(7)?,
-            local_addr: row.get(8)?,
-            detail: row.get(9)?,
-            smtp_code: row.get(10)?,
-            bytes_in: row.get::<_, i64>(11)?.max(0) as u64,
-            bytes_out: row.get::<_, i64>(12)?.max(0) as u64,
-        })
-    };
-    let rows = if let Some(message_id) = message_id {
-        statement.query_map(params![message_id, limit], mapper)?
-    } else {
-        statement.query_map(params![rusqlite::types::Null, limit], mapper)?
-    };
+    let mut statement = connection.prepare(&format!(
+        "SELECT {EVENT_COLUMNS} FROM events {filter} ORDER BY id DESC LIMIT ?2"
+    ))?;
+    let rows = statement.query_map(params![message_id, limit], event_from_row)?;
     let mut events = rows.collect::<rusqlite::Result<Vec<_>>>()?;
     events.reverse();
     Ok(events)
@@ -651,10 +805,7 @@ mod tests {
             prune_interval_seconds: 60,
             prune_batch_size: 1,
         };
-        assert_eq!(
-            prune_tracking_events(&connection, age_config, false).unwrap(),
-            1
-        );
+        assert_eq!(prune_tracking_events(&connection, age_config).unwrap(), 1);
         assert_eq!(
             connection
                 .query_row("SELECT COUNT(*) FROM events", [], |row| row
@@ -662,10 +813,8 @@ mod tests {
                 .unwrap(),
             2
         );
-        assert_eq!(
-            prune_tracking_events(&connection, age_config, true).unwrap(),
-            1
-        );
+        assert_eq!(prune_tracking_events(&connection, age_config).unwrap(), 1);
+        assert_eq!(prune_tracking_events(&connection, age_config).unwrap(), 0);
 
         for _ in 0..5 {
             insert(now_millis());
@@ -676,10 +825,9 @@ mod tests {
             prune_interval_seconds: 60,
             prune_batch_size: 2,
         };
-        assert_eq!(
-            prune_tracking_events(&connection, count_config, true).unwrap(),
-            4
-        );
+        assert_eq!(prune_tracking_events(&connection, count_config).unwrap(), 2);
+        assert_eq!(prune_tracking_events(&connection, count_config).unwrap(), 2);
+        assert_eq!(prune_tracking_events(&connection, count_config).unwrap(), 0);
         assert_eq!(
             connection
                 .query_row("SELECT COUNT(*) FROM events", [], |row| row

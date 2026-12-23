@@ -12,15 +12,18 @@ use anyhow::Result;
 use bytes::Bytes;
 use rmail_common::dav::imip::Verified;
 use rmail_common::mail_auth::{AuthenticationResults, AuthenticationScope};
+use rmail_common::message_trace::{Facts, Outcome, queue_file};
 use rmail_common::part_delivered::{self, Fingerprint};
 use rmail_common::turns::Turns;
 use rmail_common::{db, imap_state, metrics, relay_form, trace_headers};
 
 use super::filter::{self, Filter};
+use super::history::record_linked;
 use super::refusal::Refusal;
 use super::{RecipientGroup, Session, session_log};
 use crate::SmtpService;
 use crate::dsn::{FailedRecipient, queue_failure_notification, queue_local_success_notification};
+use crate::trace::emit_tracking;
 
 const DELIVERED: &str = "250 2.1.5 Delivered";
 pub(super) const TEMPORARY_FAILURE: &str = "451 4.3.0 Temporary delivery failure";
@@ -87,6 +90,14 @@ impl DeliveryReport {
 
     pub(super) fn reached(&self, target: &str) -> bool {
         self.status.get(target) == Some(&DELIVERED)
+    }
+
+    /// The reply for a target the message did not reach.
+    pub(super) fn failure(&self, target: &str) -> Option<&'static str> {
+        self.status
+            .get(target)
+            .copied()
+            .filter(|status| *status != DELIVERED)
     }
 
     pub(super) fn any_accepted(&self) -> bool {
@@ -274,7 +285,12 @@ impl Session {
             } else {
                 data.to_vec()
             };
-            if self.queue_remote(&mail_root, rcpt, body, forwarded).await {
+            let via = forwarded.then(|| {
+                let leads_here = |group: &&RecipientGroup| group.targets.contains(rcpt);
+                let group = self.tx.groups.iter().find(leads_here);
+                group.map_or(rcpt.as_str(), |group| group.given.as_str())
+            });
+            if self.queue_remote(&mail_root, rcpt, body, via).await {
                 report.delivered(rcpt);
             }
         }
@@ -327,6 +343,7 @@ impl Session {
             Ok((message, have)) => {
                 for rcpt in &have {
                     session_log!(self, "info", "delivered_earlier", { "message_id": self.message_id, "rcpt": rcpt });
+                    self.record("had_it", Facts::of(rcpt, Outcome::Delivered), None);
                     report.delivered(rcpt);
                 }
                 report.fingerprint = message;
@@ -490,13 +507,18 @@ impl Session {
             mt_priority: self.tx.mt_priority,
             ..Default::default()
         };
-        let (mail_root, data) = (PathBuf::from(&self.mail_root), data.clone());
+        let (options, link) = self.linked(options);
+        let (mail_root, data, to) = (PathBuf::from(&self.mail_root), data.clone(), sender.clone());
         let queued = tokio::task::spawn_blocking(move || {
             queue_failure_notification(&mail_root, &sender, &failed, &data, headers_only, options)
         })
         .await;
         match queued {
-            Ok(Ok(reported)) => {
+            Ok(Ok(report)) => {
+                let reported = report.is_some();
+                if let Some(file) = report {
+                    record_linked(link, &to, &file, None);
+                }
                 session_log!(self, "warn", "delivery_failure_reported", { "message_id": self.message_id, "recipients": addresses, "reported": reported });
             }
             Ok(Err(error)) => {
@@ -617,6 +639,13 @@ impl Session {
                     imap_state::deliver_message(&root, &archive_domain, &local, &copy)
                 })
                 .await;
+            if stored.is_ok() {
+                let facts = Facts {
+                    via: Some(archive.clone()),
+                    ..Default::default()
+                };
+                self.record("journaled", facts, None);
+            }
             if let Err(error) = stored {
                 session_log!(self, "error", "journal_failed", { "message_id": self.message_id, "error": format!("{domain} to {archive}: {error:#}") });
             }
@@ -804,6 +833,7 @@ impl Session {
                 metrics::add_delivered_bytes(bytes as u64);
                 metrics::observe_delivery_latency_us(started.elapsed().as_micros() as u64);
                 session_log!(self, "info", "delivered", { "message_id": self.message_id, "rcpt": rcpt, "folder": folder, "uid": uid, "bytes": bytes, "dmarc": dmarc });
+                self.record_stored(rcpt, folder);
                 if let Err(error) = increment_delivery_counter(mail_root).await {
                     session_log!(self, "warn", "delivery_counter_failed", { "error": error.to_string() });
                 }
@@ -820,9 +850,35 @@ impl Session {
                 }
                 metrics::inc_failed_deliveries();
                 session_log!(self, "error", "delivery_failed", { "message_id": self.message_id, "rcpt": rcpt, "folder": folder, "error": error.to_string() });
+                // The outcome follows with the reply.
+                let facts = Facts {
+                    recipient: Some(rcpt.to_string()),
+                    folder: Some(folder.to_string()),
+                    ..Default::default()
+                };
+                self.record("store_failed", facts, Some(error.to_string()));
                 false
             }
         }
+    }
+
+    fn record_stored(&self, rcpt: &str, folder: &str) {
+        let junk = folder.eq_ignore_ascii_case("Junk");
+        let reason = match &self.tx.junk_reason {
+            Some(reason) if junk => Some(reason.clone()),
+            _ if folder.eq_ignore_ascii_case("INBOX") => None,
+            _ => Some("The recipient's filter rules chose this folder".to_string()),
+        };
+        let outcome = if junk {
+            Outcome::Junk
+        } else {
+            Outcome::Delivered
+        };
+        let facts = Facts {
+            folder: Some(folder.to_string()),
+            ..Facts::of(rcpt, outcome)
+        };
+        self.record("stored", facts, reason);
     }
 
     /// Run the recipient's active Sieve script and carry out its actions.
@@ -1019,6 +1075,11 @@ impl Session {
         if discarded {
             session_log!(self, "info", "sieve_discarded", { "message_id": self.message_id, "rcpt": rcpt });
         }
+        if !kept && sent > 0 {
+            self.record("passed_on", Facts::of(rcpt, Outcome::Forwarded), None);
+        } else if !kept && discarded {
+            self.record("discarded", Facts::of(rcpt, Outcome::Discarded), None);
+        }
         let stored = kept || discarded || sent > 0;
         if stored {
             report.delivered(rcpt);
@@ -1026,6 +1087,12 @@ impl Session {
         if let Some((reason, extended)) = refusal {
             session_log!(self, "info", "sieve_rejected", { "message_id": self.message_id, "rcpt": rcpt });
             report.failed(rcpt, REFUSED);
+            let facts = Facts {
+                recipient: Some(rcpt.to_string()),
+                ..Default::default()
+            };
+            // The reason is the account's own text and stays out of here.
+            self.record("rejected_by_filter", facts, None);
             report.refusals.push(Refusal {
                 rcpt: rcpt.to_string(),
                 reason,
@@ -1061,6 +1128,15 @@ impl Session {
         }
         if trace_headers::forwarded_before(data, rcpt, crate::srs_key()) {
             session_log!(self, "warn", "forwarding_loop", { "message_id": self.message_id, "rcpt": rcpt, "to": addresses });
+            for address in addresses {
+                let facts = Facts {
+                    recipient: Some(address.clone()),
+                    via: Some(rcpt.to_string()),
+                    ..Default::default()
+                };
+                let reason = "It was passed on for this account before and came back";
+                self.record("not_forwarded", facts, Some(reason.to_string()));
+            }
             return 0;
         }
         // Redirected mail is forwarded mail: ARC-seal it like an alias.
@@ -1077,7 +1153,7 @@ impl Session {
         for address in addresses {
             session_log!(self, "info", "sieve_redirect", { "message_id": self.message_id, "rcpt": rcpt, "to": address });
             if self
-                .queue_remote(mail_root, address, body.clone(), true)
+                .queue_remote(mail_root, address, body.clone(), Some(rcpt))
                 .await
             {
                 sent += 1;
@@ -1261,9 +1337,10 @@ impl Session {
         };
         let mail_from = self.tx.mail_from.clone().unwrap_or_default();
         let (root, account, data) = (mail_root.to_path_buf(), rcpt.to_string(), data.clone());
+        let (options, link) = self.linked(Default::default());
         // Off the async workers: the message is read once more, and both
         // its header and the script's addresses can be long.
-        let sent = tokio::task::spawn_blocking(move || -> Result<Option<String>> {
+        let sent = tokio::task::spawn_blocking(move || -> Result<Option<(String, PathBuf)>> {
             let message = rmail_sieve::Message::new(&data, &mail_from, &account);
             let Some(target) = vacation
                 .reply_target(&message)
@@ -1285,13 +1362,16 @@ impl Session {
             let reply = vacation.build_reply(&message, &account, &target, &now.to_rfc2822(), &id);
             // Auto-replies use the null reverse-path so they can never
             // bounce back.
-            rmail_common::outbound::queue_outbound(&root, &target, &reply, None)?;
-            Ok(Some(target))
+            let file = rmail_common::outbound::queue_outbound_with_options(
+                &root, &target, &reply, None, options,
+            )?;
+            Ok(Some((target, file)))
         })
         .await;
         match sent {
             Ok(Ok(None)) => {}
-            Ok(Ok(Some(target))) => {
+            Ok(Ok(Some((target, file)))) => {
+                record_linked(link, &target, &file, Some(rcpt));
                 session_log!(self, "info", "sieve_vacation_sent", { "rcpt": rcpt, "to": target });
             }
             Ok(Err(error)) => {
@@ -1310,11 +1390,16 @@ impl Session {
             return;
         };
         for group in &self.tx.groups {
-            if group.targets.iter().any(|target| target == rcpt)
-                && let Err(error) =
-                    queue_local_success_notification(mail_root, sender, rcpt, &group.dsn)
-            {
-                session_log!(self, "error", "dsn_queue_failed", { "message_id": self.message_id, "rcpt": rcpt, "error": error.to_string() });
+            if !group.targets.iter().any(|target| target == rcpt) {
+                continue;
+            }
+            let (options, link) = self.linked(Default::default());
+            match queue_local_success_notification(mail_root, sender, rcpt, &group.dsn, options) {
+                Ok(Some(file)) => record_linked(link, sender, &file, None),
+                Ok(None) => {}
+                Err(error) => {
+                    session_log!(self, "error", "dsn_queue_failed", { "message_id": self.message_id, "rcpt": rcpt, "error": error.to_string() });
+                }
             }
         }
     }
@@ -1344,12 +1429,14 @@ impl Session {
         Ok(sealed.into_owned())
     }
 
+    /// Queue the message for a recipient elsewhere. `via` is the address that
+    /// forwards it there.
     async fn queue_remote(
         &self,
         mail_root: &Path,
         rcpt: &str,
         body: Vec<u8>,
-        forwarded: bool,
+        via: Option<&str>,
     ) -> bool {
         let bytes = body.len();
         let options = rmail_common::outbound::QueueOptions {
@@ -1368,10 +1455,20 @@ impl Session {
         let mail_root = mail_root.to_path_buf();
         let recipient = rcpt.to_string();
         let sender = self.tx.mail_from.clone();
-        let srs_domain = forwarded
+        let srs_domain = via
+            .is_some()
             .then(|| self.security.srs_domain.trim().to_ascii_lowercase())
             .filter(|domain| !domain.is_empty());
         let db_path = self.db_path.clone();
+        // Made first: the message can be sent before this goes on.
+        let mut event = self.step(
+            "queued",
+            Facts {
+                via: via.map(str::to_string),
+                ..Facts::of(rcpt, Outcome::Waiting)
+            },
+            None,
+        );
         let queued = tokio::task::spawn_blocking(move || {
             let sender = match (sender, srs_domain, db_path) {
                 (Some(sender), Some(srs_domain), Some(db_path)) if !sender.is_empty() => {
@@ -1391,6 +1488,10 @@ impl Session {
         match queued {
             Ok(Ok(path)) => {
                 session_log!(self, "info", "queued_outbound", { "message_id": self.message_id, "rcpt": rcpt, "queue_file": path.file_name().map(|name| name.to_string_lossy().into_owned()), "bytes": bytes });
+                if let Some(facts) = event.facts.as_mut() {
+                    facts.queue_file = queue_file(&path);
+                }
+                emit_tracking(event);
                 true
             }
             Ok(Err(error)) => {

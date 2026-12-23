@@ -584,6 +584,12 @@ impl Account<'_> {
             suggestion.state = "moved".to_string();
             store::record_suggestion(conn, &suggestion)?;
             self.report.moved += 1;
+            rmail_common::message_trace::note_filed(
+                self.mail_root,
+                &doc.message_id,
+                &self.name(),
+                &decision.folder,
+            );
             classifier_log!("info", "message_moved", {
                 "account": self.name(), "uid": uid, "folder": decision.folder,
                 "score": decision.score, "method": decision.method
