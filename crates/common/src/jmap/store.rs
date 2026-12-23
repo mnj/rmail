@@ -976,8 +976,10 @@ pub fn scan(
     mut visit: impl FnMut(Candidate) -> Result<bool>,
 ) -> Result<()> {
     let _cache = LargeCache::new(conn, SCAN_CACHE_KIB)?;
-    let running = cancel::stoppable(conn)?;
+    // Dropped the other way round: were the request given up while the snapshot
+    // is closed, that would be what is stopped, and the snapshot stay open.
     let _snapshot = snapshot(conn)?;
+    let running = cancel::stoppable(conn)?;
     let folders = conn
         .prepare_cached("SELECT id, mailbox_id, message_count, unseen_count FROM folders")?
         .query_map([], |row| {
@@ -1251,6 +1253,49 @@ mod tests {
         })
         .unwrap();
         assert_eq!(shown, 4);
+    }
+
+    /// Given up at any moment, a request must not leave its snapshot open: the
+    /// connection goes on to other requests, and nobody could write meanwhile.
+    #[test]
+    fn a_scan_that_was_given_up_leaves_no_snapshot() {
+        let (_dir, root) = account();
+        for id in ["1@x", "2@x", "3@x"] {
+            let data = message(id, "", "hello");
+            imap_state::append_message(&root, "example.test", "user", "INBOX", &data, vec![])
+                .unwrap();
+        }
+        sync_account(&root, "example.test", "user").unwrap();
+        let conn = open(&root, "example.test", "user").unwrap();
+        let scan_all = Scan {
+            mailbox: None,
+            unseen: false,
+            reads: &|_| true,
+            order: ReceivedOrder::NewestFirst,
+            fields: false,
+            copies: false,
+        };
+        let began = std::time::Instant::now();
+        scan(&conn, &scan_all, |_| Ok(true)).unwrap();
+        let once = began.elapsed().max(std::time::Duration::from_micros(20));
+        let (give_up, given) = std::sync::mpsc::channel::<(cancel::Waiting, _)>();
+        let impatient = std::thread::spawn(move || {
+            for (waiting, until) in given {
+                while std::time::Instant::now() < until {
+                    std::hint::spin_loop();
+                }
+                drop(waiting);
+            }
+        });
+        for round in 0..5_000u32 {
+            let (waiting, request) = cancel::request();
+            let until = std::time::Instant::now() + once * (round % 500) / 400;
+            give_up.send((waiting, until)).unwrap();
+            let _ = request.run(|| scan(&conn, &scan_all, |_| Ok(true)));
+            assert!(conn.is_autocommit(), "round {round}");
+        }
+        drop(give_up);
+        impatient.join().unwrap();
     }
 
     #[test]
