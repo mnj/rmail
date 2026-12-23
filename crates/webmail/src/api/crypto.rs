@@ -25,6 +25,8 @@ use serde_json::json;
 use super::{Session, Shared, blocking, internal_error};
 
 const MAX_KEY_BYTES: usize = 256 * 1024;
+/// The addresses a public key is kept for, with commas between them.
+const MAX_ADDRESSES_BYTES: usize = 8 * 1024;
 const MAX_PRIVATE_KEYS: i64 = 20;
 const MAX_PUBLIC_KEYS: i64 = 2000;
 
@@ -240,8 +242,8 @@ fn check_key(input: &KeyInput, private: bool) -> Result<(), &'static str> {
         return Err("this is not a key of that kind");
     }
     if !private
-        && (input.address.len() > 320
-            || !input.address.contains('@')
+        && (input.address.len() > MAX_ADDRESSES_BYTES
+            || !input.address.split(',').all(|one| one.contains('@'))
             || input.address.contains(['\r', '\n', ' ']))
     {
         return Err("a public key needs the address it is for");
@@ -432,6 +434,24 @@ mod tests {
         assert_eq!(overview["storage"], "server");
         assert_eq!(overview["keys"][0]["id"], "ABCD");
         assert_eq!(overview["public_keys"][0]["address"], "ann@x.test");
+
+        // A certificate can be for several addresses, which are all kept.
+        let several = |address: &str| json!({"kind": "smime", "address": address, "data": "-----BEGIN CERTIFICATE-----\nx\n-----END CERTIFICATE-----"});
+        for refused in ["ann@x.test,", "ann@x.test,ann", "ann@x.test, a@y.test", ","] {
+            let (status, _) = call("PUT", "/api/crypto/public-keys/c1", several(refused)).await;
+            assert_eq!(status, 422, "{refused}");
+        }
+        let long = "ann@x.test,".repeat(1000) + "ann@x.test";
+        let (status, _) = call("PUT", "/api/crypto/public-keys/c1", several(&long)).await;
+        assert_eq!(status, 422);
+        let both = several("Ann@X.test,ann@home.test");
+        let (status, _) = call("PUT", "/api/crypto/public-keys/c1", both).await;
+        assert_eq!(status, 200);
+        let (_, overview) = call("GET", "/api/crypto", Value::Null).await;
+        assert_eq!(
+            overview["public_keys"][0]["address"],
+            "ann@x.test,ann@home.test"
+        );
 
         // Moving keys to the browser removes them here.
         assert_eq!(

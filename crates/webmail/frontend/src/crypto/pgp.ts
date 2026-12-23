@@ -34,6 +34,16 @@ export async function describe(armored: string): Promise<PgpInfo> {
   return info(await readKey({ armoredKey: armored }));
 }
 
+/** Why nothing can be encrypted to a key at the moment, if so. */
+export async function encryptionProblem(armored: string): Promise<string | null> {
+  const { readKey } = await openpgp();
+  const key = await readKey({ armoredKey: armored });
+  if (await key.isRevoked()) return 'has been revoked';
+  const { expires } = await info(key);
+  if (expires !== null && expires < Date.now() / 1000) return 'has expired';
+  return key.getEncryptionKey().then(() => null, () => 'cannot be used to encrypt');
+}
+
 /** A new key pair for the user, locked with `passphrase`. */
 export async function generate(name: string, email: string, passphrase: string) {
   const { generateKey } = await openpgp();
@@ -93,15 +103,16 @@ async function verdict(signatures: { keyID: { toHex(): string }; verified: Promi
   const { fingerprint: key, label, emails, expires } = signerKey ? await info(signerKey) : { fingerprint: undefined, label: null, emails: [], expires: null };
   try {
     await signature.verified;
-    const note = await signerKey?.isRevoked() ? 'The key has been revoked since.' : expires !== null && expires < Date.now() / 1000 ? 'The key has expired.' : undefined;
+    const note = await signerKey?.isRevoked() ? 'The key has been revoked since.' : expires !== null && expires < Date.now() / 1000 ? 'The key has expired; an updated one from its owner may help.' : undefined;
     return { status: 'valid', signer: label, key, emails, note };
   } catch (err) {
     const message = (err as Error).message || '';
     if (!signerKey || /could not find signing key|missing key/i.test(message)) {
       return { status: 'unknown_key', signer: `key ${signature.keyID.toHex().toUpperCase()}`, emails: [] };
     }
-    const reason = /revoked/i.test(message) ? 'the key has been revoked' : /expired/i.test(message) ? 'the key had expired when this was signed' : undefined;
-    return { status: 'invalid', signer: label, emails: [], reason };
+    const expired = /expired/i.test(message);
+    const reason = /revoked/i.test(message) ? 'the key has been revoked' : expired ? 'the key had expired when this was signed' : undefined;
+    return { status: 'invalid', signer: label, emails: [], reason, note: expired ? 'An updated one from its owner may help.' : undefined };
   }
 }
 

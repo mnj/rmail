@@ -6,14 +6,18 @@
 // S2K, or a PKCS#12 password for S/MIME); unlocked keys stay in memory
 // until the tab is closed or reloaded.
 
-import { confirmed } from '../ask';
-import { Api, brief } from '../types';
+import { isAddress } from '../mail/sender';
+import { Api } from '../types';
+import { KeyKind, Kept } from './kept';
 import * as pgp from './pgp';
 import * as smime from './smime';
 
-export type KeyKind = 'pgp' | 'smime';
 export type OwnKey = { id: string; kind: KeyKind; label: string; data: string; created: number };
-export type PublicKeyEntry = { id: string; kind: KeyKind; address: string; label: string; data: string; created: number };
+export type PublicKeyEntry = Kept & { label: string; data: string; created: number };
+/** As the server has it, with commas between the addresses. */
+type StoredEntry = Omit<PublicKeyEntry, 'addresses'> & { address: string };
+/** A comma can also be in the quotes of a single address. */
+const addressesOf = (stored: string) => { const all = stored.split(','); return all.every(isAddress) ? all : [stored]; };
 export type Storage = 'browser' | 'server';
 export type CryptoState = { storage: Storage; keys: OwnKey[]; publicKeys: PublicKeyEntry[] };
 
@@ -43,12 +47,12 @@ async function browserKeys(owner: string): Promise<OwnKey[]> {
 }
 
 export async function load(api: Api, owner: string): Promise<CryptoState> {
-  const remote = await api<{ storage: Storage | null; keys: OwnKey[]; public_keys: PublicKeyEntry[] }>('/api/crypto');
+  const remote = await api<{ storage: Storage | null; keys: OwnKey[]; public_keys: StoredEntry[] }>('/api/crypto');
   const storage = remote.storage ?? 'browser';
   return {
     storage,
     keys: storage === 'server' ? remote.keys : await browserKeys(owner).catch(() => []),
-    publicKeys: remote.public_keys,
+    publicKeys: remote.public_keys.map(({ address, ...entry }) => ({ ...entry, addresses: addressesOf(address) })),
   };
 }
 
@@ -86,13 +90,9 @@ export async function moveKeys(api: Api, owner: string, state: CryptoState, to: 
   }
 }
 
-/** Before a key of somebody is kept that gives several addresses: the user sees all of them, as mail from each will count as signed. */
-export async function confirmAddresses({ label, emails }: { label: string; emails: string[] }): Promise<boolean> {
-  return emails.length < 2 || confirmed({ title: `Add the key of ${brief(label, 100)}?`, note: `It is for ${emails.length} addresses: ${emails.join(', ')}. Add it only if all of them are theirs.`, confirm: 'Add key' });
-}
-
-export async function savePublicKey(api: Api, entry: Omit<PublicKeyEntry, 'created'>): Promise<void> {
-  await api(`/api/crypto/public-keys/${encodeURIComponent(entry.id)}`, { method: 'PUT', body: JSON.stringify(entry) });
+export async function savePublicKey(api: Api, { id, kind, addresses, label, data }: Omit<PublicKeyEntry, 'created'>): Promise<void> {
+  if (addresses[0].includes(',')) throw new Error('A key cannot be kept for an address with a comma in it.');
+  await api(`/api/crypto/public-keys/${encodeURIComponent(id)}`, { method: 'PUT', body: JSON.stringify({ kind, address: addresses.filter((one) => !one.includes(',')).join(','), label: label.slice(0, 200), data }) });
 }
 
 export async function removePublicKey(api: Api, id: string): Promise<void> {

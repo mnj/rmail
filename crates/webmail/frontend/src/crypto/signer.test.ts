@@ -5,7 +5,8 @@ import { From } from '../mail/from';
 import { NO_ADDRESS, answerTo, senderContact, senderNotes, splitSender } from '../mail/sender';
 import { splitAddress } from '../types';
 import * as pgp from './pgp';
-import { Checked, Kept, judge as judgeKept } from './signer';
+import { Kept } from './kept';
+import { Checked, judge as judgeKept } from './signer';
 
 /** With no key of anybody at hand. */
 const judge = (checked: Checked, from: string) => judgeKept(checked, from, []);
@@ -67,10 +68,12 @@ describe('a signature is the sender’s only with the address that is shown', ()
 
   test('a key that gives another’s address as well is said to be whose it is', () => {
     const mallory = { ...by('mallory2@evil.test', 'bob@contoso.test'), kind: 'pgp' as const, key: 'M', signer: 'Mallory <mallory2@evil.test>' };
-    const [hers, bobs]: Kept[] = [{ id: 'M', kind: 'pgp', address: 'mallory2@evil.test' }, { id: 'B', kind: 'pgp', address: 'bob@contoso.test' }];
+    const [hers, bobs]: Kept[] = [{ id: 'M', kind: 'pgp', addresses: ['mallory2@evil.test'] }, { id: 'B', kind: 'pgp', addresses: ['bob@contoso.test'] }];
     const from = 'Bob Smith <bob@contoso.test>';
     expect(judgeKept(mallory, from, [hers])).toMatchObject({ tone: 'ok', text: 'Signed by bob@contoso.test (OpenPGP) with the key of Mallory <mallory2@evil.test>; the signature is valid.' });
-    expect(judgeKept(mallory, from, [hers, bobs])).toMatchObject({ tone: 'warn', text: 'This may not be the sender: it is signed (OpenPGP) with the key of Mallory <mallory2@evil.test>, and you have a different one for bob@contoso.test.' });
+    expect(judgeKept(mallory, from, [hers, bobs])).toMatchObject({ tone: 'warn', text: 'This may not be the sender: it is signed (OpenPGP) with the key of Mallory <mallory2@evil.test>, and you have a different one for bob@contoso.test. If they may have renewed it, ask them another way before you remove the old one under Encryption.' });
+    // Kept for both, and Bob's own only for theirs.
+    expect(judgeKept(mallory, from, [{ ...hers, addresses: ['mallory2@evil.test', 'bob@contoso.test'] }])).toMatchObject({ tone: 'ok', text: expect.stringContaining('with the key of Mallory <mallory2@evil.test>;') });
     // Its name does not stand in for an address, and another kind of key is no other key.
     expect(judgeKept({ ...mallory, signer: 'bob@contoso.test <mallory2@evil.test>' }, from, [hers, { ...bobs, kind: 'smime' }]).text).toContain('with the key of mallory2@evil.test;');
     // A second address of one's own, and two keys for the same one.
@@ -81,7 +84,8 @@ describe('a signature is the sender’s only with the address that is shown', ()
     // A certificate comes with the message, so it need not be kept.
     const certificate = { ...by('mallory2@evil.test', 'bob@contoso.test'), key: 'X' };
     expect(judgeKept(certificate, from, []).text).toBe('Signed by bob@contoso.test (S/MIME) with the certificate of Bob Smith <mallory2@evil.test>; the signature is valid.');
-    expect(judgeKept(by('bob@contoso.test'), from, [{ ...bobs, kind: 'smime' }])).toEqual({ tone: 'warn', sender: 'bob@contoso.test', text: 'This may not be the sender: it is signed (S/MIME) with another certificate, and you have a different one for bob@contoso.test.' });
+    expect(judgeKept(by('bob@contoso.test'), from, [{ ...bobs, kind: 'smime' }])).toEqual({ tone: 'warn', sender: 'bob@contoso.test', text: 'This may not be the sender: it is signed (S/MIME) with another certificate, and you have a different one for bob@contoso.test. If they may have renewed it, ask them another way before you keep this one.' });
+    expect(judgeKept({ ...by('bob@contoso.test', 'bob@home.test'), key: 'X' }, 'Bob <bob@home.test>', [{ id: 'X', kind: 'smime', addresses: ['bob@contoso.test', 'bob@home.test'] }, { id: 'O', kind: 'smime', addresses: ['bob@home.test'] }]).tone).toBe('ok');
   });
 
   test('only addresses that a key vouches for count, and why it does not is said', async () => {
@@ -106,7 +110,7 @@ describe('a signature is the sender’s only with the address that is shown', ()
     expect(await check(signature, await key.revoke({ flag: openpgp.enums.reasonForRevocation.keyCompromised }))).toEqual({ tone: 'danger', text: 'The OpenPGP signature from Mallory <mallory2@evil.test> does not count: the key has been revoked.' });
     const day = 86_400_000;
     const old = await make({ date: new Date(Date.now() - 10 * day), keyExpirationTime: 5 * 86400 });
-    expect(await check(await sign(old, new Date(Date.now() - 8 * day)), old)).toMatchObject({ tone: 'ok', text: expect.stringContaining('the signature is valid. The key has expired.') });
+    expect(await check(await sign(old, new Date(Date.now() - 8 * day)), old)).toMatchObject({ tone: 'ok', text: expect.stringContaining('the signature is valid. The key has expired; an updated one from its owner may help.') });
   });
 
   test('the address of a key is not in the name of its owner', async () => {
@@ -126,18 +130,20 @@ describe('a signature is the sender’s only with the address that is shown', ()
     for (let i = 0; i < 4000; i += 1) {
       const kind = pick(['pgp', 'smime'] as const);
       const emails = [...new Set(Array.from({ length: random(4) }, () => pick(all).toLowerCase()))];
-      const kept: Kept[] = Array.from({ length: random(5) }, () => ({ id: pick(['A', 'B', 'C']), kind: pick(['pgp', 'smime'] as const), address: pick([...all, '']).toLowerCase() }));
+      const kept: Kept[] = Array.from({ length: random(5) }, () => ({ id: pick(['A', 'B', 'C']), kind: pick(['pgp', 'smime'] as const), addresses: Array.from({ length: 1 + random(2) }, () => pick([...all, '']).toLowerCase()) }));
       const checked: Checked = { kind, status: 'valid', key: 'A', emails, signer: pick([null, 'Mallory', pick(all), `${pick(all)} <${pick(all)}>`, 'Bob Smith <bob@contoso.test>', '\u202eevil', 'x'.repeat(200)]) };
       const from = pick([`Bob <${pick(all)}>`, `"${pick(all)}" <${pick(all)}>`, `${pick(all)}, ${pick(all)}`, 'Bob', `"bob@contoso.test"${padding}${pick(all)}`]);
       const shown = drawn(from)?.toLowerCase();
       const { tone, text } = judgeKept(checked, from, kept);
       count[tone] += 1;
-      const mine = kept.filter((one) => one.kind === kind && one.id === 'A').map((one) => one.address);
+      const mine = kept.filter((one) => one.kind === kind && one.id === 'A');
+      const first = mine[0]?.addresses[0] || emails[0];
+      const keptFor = (of: Kept[]) => of.some((one) => shown && one.addresses.includes(shown));
       const wrong = tone === 'ok' && (!shown || !emails.includes(shown)
-        || (!mine.includes(shown) && kept.some((one) => one.kind === kind && one.address === shown))
-        // Kept for another address, or first for another: that one is in the text.
-        || (!mine.includes(shown) && (mine[0] || emails[0]) !== shown && !new RegExp(`with the (key|certificate) of ([^<;]* <)?${mine[0] || emails[0]}>?;`).test(text)));
-      if (wrong || /\u202e/.test(text) || (tone !== 'ok' && shown && emails.includes(shown) && mine.includes(shown))) throw new Error(`${text}: ${JSON.stringify({ checked, from, kept })}`);
+        || (!keptFor(mine) && keptFor(kept.filter((one) => one.kind === kind)))
+        // Known by another address: that one is in the text.
+        || (!mine.some((one) => one.addresses[0] === shown) && first !== shown && !new RegExp(`with the (key|certificate) of ([^<;]* <)?${first}>?;`).test(text)));
+      if (wrong || /\u202e/.test(text) || (tone !== 'ok' && shown && emails.includes(shown) && keptFor(mine))) throw new Error(`${text}: ${JSON.stringify({ checked, from, kept })}`);
     }
     expect(Math.min(count.ok, count.warn)).toBeGreaterThan(600);
   }, 60_000);

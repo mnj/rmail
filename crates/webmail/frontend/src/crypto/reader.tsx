@@ -9,17 +9,20 @@ import { Download, Lock, ShieldAlert, ShieldCheck, ShieldQuestion, Unlock } from
 import { MessageFrame, TextMessage } from '../mail/frame';
 import { blockOf, brief } from '../types';
 import { Banner } from '../ui';
+import { details } from './details';
 import { Crypto } from './hook';
+import { keep } from './keep';
+import { Kept } from './kept';
 import * as keys from './keys';
 import { Shown, binaryToBytes, bytesToBinary, crlf, decodedBody, encryptedPayload, parseEntity, protectionOf, readEntity, splitSigned } from './mime';
 import * as pgp from './pgp';
-import { Kept, Verdict as Judged, judge } from './signer';
+import { Verdict as Judged, judge } from './signer';
 import * as smime from './smime';
 import { UnreadLines } from './unread';
 
 type Verdict = Judged & {
   /** A sender's S/MIME certificate the user may keep for encrypting to them. */
-  certificate?: { pem: string; address: string };
+  certificate?: { pem: string; address: string; label: string };
 };
 type Opened = { shown: Shown | null; verdicts: Verdict[]; decrypted?: boolean };
 
@@ -68,7 +71,7 @@ async function signers(state: NonNullable<Crypto['state']>): Promise<{ armored: 
   const kept: Kept[] = [...state.publicKeys];
   for (const own of state.keys.filter((k) => k.kind === 'pgp')) {
     armored.push(await pgp.publicOf(own.data));
-    kept.push(...(await pgp.describe(own.data)).emails.map((address) => ({ id: own.id, kind: 'pgp' as const, address })));
+    kept.push(...(await pgp.describe(own.data)).emails.map((address) => ({ id: own.id, kind: 'pgp' as const, addresses: [address] })));
   }
   return { armored, kept };
 }
@@ -101,10 +104,12 @@ async function open(entity: string, crypto: Crypto, from: string, depth = 0): Pr
     const result = await smime.verify(signatureDer, content);
     const issued = result.status === 'valid' && result.issuer ? `The certificate says that “${brief(result.issuer, 100)}” issued it; that was not checked.` : '';
     const verdict: Verdict = judge({ ...result, kind: 'smime', note: [result.note, issued].filter(Boolean).join(' ') }, from, kept);
-    // Offer to keep the certificate for encrypting to the sender, only on the
-    // user's word; when they have another one, that has been said.
+    // Offer to keep the certificate for the sender, only on the user's word.
     const sender = verdict.sender?.toLowerCase();
-    if (sender && result.certificate && !kept.some((k) => k.kind === 'smime' && k.id === result.key && k.address === sender)) verdict.certificate = { pem: result.certificate, address: sender };
+    if (sender && result.certificate && !kept.some((k) => k.kind === 'smime' && k.id === result.key && k.addresses.includes(sender))) {
+      const { problem } = await details('smime', result.certificate);
+      verdict.certificate = { pem: result.certificate, address: sender, label: verdict.tone === 'ok' && !problem ? `Use to encrypt to ${sender}` : `Keep this certificate for ${sender}` };
+    }
     const inner = await open(result.content, crypto, from, depth + 1);
     return { ...inner, verdicts: [verdict, ...inner.verdicts] };
   }
@@ -154,18 +159,28 @@ async function openInline(text: string, crypto: Crypto, from: string): Promise<O
 }
 
 function Badge({ verdict, crypto }: { verdict: Verdict; crypto: Crypto }) {
-  const [kept, setKept] = useState(false);
-  async function keep() {
-    const info = await smime.describeCertificate(verdict.certificate!.pem);
-    if (!(await keys.confirmAddresses(info))) return;
-    await keys.savePublicKey(crypto.api, { id: info.id, kind: 'smime', address: verdict.certificate!.address, label: info.label, data: info.pem });
-    setKept(true);
-    await crypto.reload();
+  const [error, setError] = useState('');
+  const box = useRef<HTMLDivElement>(null);
+  const kept = useRef(false);
+  async function use({ pem, address }: NonNullable<Verdict['certificate']>) {
+    setError('');
+    try {
+      kept.current = await keep(crypto, await details('smime', pem), address);
+      if (kept.current) await crypto.reload();
+    } catch (err) {
+      setError(`It could not be kept: ${(err as Error).message}`);
+    }
   }
+  // The button goes, and the note says something else: on to that.
+  useEffect(() => {
+    if (kept.current) box.current?.focus();
+    kept.current = false;
+  }, [verdict]);
   const Icon = { ok: ShieldCheck, warn: ShieldQuestion, danger: ShieldAlert }[verdict.tone];
+  const { certificate } = verdict;
   return (
-    <Banner tone={verdict.tone} role="status" icon={<Icon size={16} />} actions={verdict.certificate && !kept && <button type="button" onClick={() => keep().catch(() => undefined)}>Use to encrypt to {verdict.certificate.address}</button>}>
-      {verdict.text}
+    <Banner ref={box} tone={verdict.tone} role="status" icon={<Icon size={16} />} actions={certificate && <button type="button" onClick={() => use(certificate)}>{certificate.label}</button>}>
+      {verdict.text}{error && <div role="alert">{error}</div>}
     </Banner>
   );
 }
@@ -199,17 +214,22 @@ export function ProtectedMessage({ crypto, folder, uid, protection, from, textBo
   const [busy, setBusy] = useState(false);
   // Results for a message no longer shown are dropped.
   const current = useRef(0);
+  /** The keys that the signatures were last checked with. */
+  const judged = useRef<keys.PublicKeyEntry[]>(undefined);
 
-  async function run() {
+  /** Open it, or with `again` see what to say about it now. */
+  async function run(again = false) {
     if (!crypto.state) return;
     const token = ++current.current;
+    judged.current = crypto.state.publicKeys;
     setBusy(true);
     setError('');
     try {
       const result = protection === 'pgp-inline' || protection === 'pgp-inline-signed'
         ? await openInline(textBody, crypto, from)
         : await open(await fetchRaw(folder, uid), crypto, from);
-      if (token === current.current) setOpened(result);
+      // What is shown stays as it is, wherever the reader is in it.
+      if (token === current.current) setOpened((before) => (again && before ? { ...before, verdicts: result.verdicts } : result));
     } catch (err) {
       const message = (err as Error).message;
       if (token === current.current && message !== 'cancelled') setError(message || 'The message could not be opened.');
@@ -227,6 +247,12 @@ export function ProtectedMessage({ crypto, folder, uid, protection, from, textBo
     if (!encrypted && crypto.state) run();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [folder, uid, protection, crypto.state === null]);
+  // Another key or certificate can make a signature somebody's.
+  const publicKeys = crypto.state?.publicKeys;
+  useEffect(() => {
+    if (opened && judged.current !== publicKeys) run(true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [opened, publicKeys]);
 
   const shown = opened?.shown;
   const notes = (
@@ -235,10 +261,10 @@ export function ProtectedMessage({ crypto, folder, uid, protection, from, textBo
         <div className="crypto-locked">
           <Lock size={20} />
           <div><strong>This message is encrypted.</strong><p className="muted small">It is decrypted in your browser with your {protection.startsWith('smime') ? 'S/MIME certificate' : 'OpenPGP key'}; nothing decrypted is sent to the server.</p></div>
-          <button type="button" className="primary" disabled={busy || !crypto.state} onClick={run}><Unlock size={14} />{busy ? 'Decrypting…' : 'Decrypt'}</button>
+          <button type="button" className="primary" disabled={busy || !crypto.state} onClick={() => run()}><Unlock size={14} />{busy ? 'Decrypting…' : 'Decrypt'}</button>
         </div>
       )}
-      {!encrypted && busy && <p className="muted small">Checking the signature…</p>}
+      {!encrypted && busy && !opened && <p className="muted small">Checking the signature…</p>}
       {opened?.decrypted && <Banner tone="info" icon={<Lock size={16} />}>Encrypted; decrypted here in your browser.{opened.verdicts.length === 0 && ' It was not signed.'}</Banner>}
       {opened?.verdicts.map((verdict, index) => <Badge key={index} verdict={verdict} crypto={crypto} />)}
       {error && <Banner tone="danger" role="alert" icon={<ShieldAlert size={16} />}>{error}</Banner>}

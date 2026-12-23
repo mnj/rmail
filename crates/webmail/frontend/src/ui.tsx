@@ -247,8 +247,8 @@ function MenuList({ label, right, anchor, onClose, onLeave, children }: { label:
 }
 
 /** One line that says something about what is under it, with what can be done about it. */
-export function Banner({ tone = 'info', icon, actions, role, className, children }: { tone?: 'info' | 'warn' | 'danger' | 'ok'; icon: React.ReactNode; actions?: React.ReactNode; role?: 'status' | 'alert' | 'note'; className?: string; children: React.ReactNode }) {
-  return <div className={`banner ${tone} ${className ?? ''}`} role={role}>{icon}<div className="banner-text">{children}</div>{actions && <div className="banner-actions">{actions}</div>}</div>;
+export function Banner({ ref, tone = 'info', icon, actions, role, className, children }: { ref?: React.Ref<HTMLDivElement>; tone?: 'info' | 'warn' | 'danger' | 'ok'; icon: React.ReactNode; actions?: React.ReactNode; role?: 'status' | 'alert' | 'note'; className?: string; children: React.ReactNode }) {
+  return <div ref={ref} tabIndex={ref ? -1 : undefined} className={`banner ${tone} ${className ?? ''}`} role={role}>{icon}<div className="banner-text">{children}</div>{actions && <div className="banner-actions">{actions}</div>}</div>;
 }
 
 /** A choice of a few, all of them in sight. */

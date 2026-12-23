@@ -4,6 +4,7 @@
 // address in it is the one that the reader sees above the message.
 import { isAddress, splitSender } from '../mail/sender';
 import { brief } from '../types';
+import { Kept } from './kept';
 
 /** A signature as OpenPGP or S/MIME found it: `emails` are the addresses in the key or certificate. */
 export type Checked = {
@@ -15,8 +16,6 @@ export type Checked = {
   /** What else there is to say about it. */
   note?: string;
 };
-/** A key or certificate the reader has, and the address it is kept for. */
-export type Kept = { id: string; kind: 'pgp' | 'smime'; address: string };
 /** The same, as it is shown. `sender` is the address of the sender, when the key gives it. */
 export type Verdict = { tone: 'ok' | 'warn' | 'danger'; text: string; sender?: string };
 
@@ -49,11 +48,15 @@ export function judge({ kind, status, signer, key, emails, reason, note }: Check
   const { address } = splitSender(from);
   const what = kind === 'pgp' ? 'key' : 'certificate';
   if (address && emails.some((one) => same(one, address))) {
-    const others = kept.filter((one) => one.kind === kind && same(one.address, address));
-    const usual = kept.find((one) => one.kind === kind && one.id === key)?.address || emails[0];
-    const known = others.some((one) => one.id === key);
-    const whose = known || same(usual, address) ? '' : ` with the ${what} of ${named(signer, usual)}`;
-    if (others.length && !known) return { tone: 'warn', text: said(`This may not be the sender: it is signed (${tech})${whose || ` with another ${what}`}, and you have a different one for ${address}.`), sender: address };
+    const mine = kept.filter((one) => one.kind === kind && one.id === key);
+    const known = mine.some((one) => one.addresses.some((it) => same(it, address)));
+    const others = kept.some((one) => one.kind === kind && one.id !== key && one.addresses.some((it) => same(it, address)));
+    const usual = mine[0]?.addresses[0] || emails[0];
+    const whose = same(usual, address) || mine.some((one) => same(one.addresses[0], address)) ? '' : ` with the ${what} of ${named(signer, usual)}`;
+    if (others && !known) {
+      const then = kind === 'pgp' ? 'remove the old one under Encryption' : 'keep this one';
+      return { tone: 'warn', text: said(`This may not be the sender: it is signed (${tech})${whose || ` with another ${what}`}, and you have a different one for ${address}. If they may have renewed it, ask them another way before you ${then}.`), sender: address };
+    }
     return { tone: 'ok', text: said(`Signed by ${address} (${tech})${whose}; the signature is valid.`), sender: address };
   }
   const whose = `the ${what} ${listed(emails) ? `is for ${listed(emails)}` : 'gives no address'}`;

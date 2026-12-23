@@ -117,6 +117,15 @@ button.danger:hover:not(:disabled) { border-color: var(--danger-hover); backgrou
 .dialog > footer { justify-content: flex-end; }
 .dialog h2 { display: flex; align-items: center; gap: var(--s2); font-size: var(--type-heading); overflow-wrap: anywhere; }
 .header-actions { display: flex; align-items: center; gap: var(--s2); }
+/* Two keys to compare, in the question about them. */
+.key-facts h3 { font-size: var(--type-body); }
+.key-facts dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 2px var(--s3); margin-top: 4px; font-size: var(--type-label); }
+.key-facts dt { color: var(--text-3); }
+.key-facts dd { margin: 0; overflow-wrap: anywhere; }
+.key-facts .fingerprint { font-family: var(--font-mono); }
+.dialog:has(.key-facts) { grid-template-columns: minmax(0, 1fr); }
+.dialog:has(.key-facts) > footer button { min-width: 0; white-space: normal; overflow-wrap: anywhere; }
+.dialog:has(.key-facts) > footer .secondary { flex: none; }
 /* The folders on a screen without room for them. */
 .dialog-scrim:has(> .drawer) { place-items: stretch start; padding: 0; }
 .dialog.drawer { width: min(300px, 86vw); max-height: none; height: 100%; padding: 8px 8px calc(8px + env(safe-area-inset-bottom)); border-radius: 0; background: var(--surface); grid-template-rows: auto minmax(0, 1fr); gap: 0; }

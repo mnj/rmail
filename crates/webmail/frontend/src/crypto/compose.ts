@@ -2,6 +2,7 @@
 // (`/api/compose/entity`), the browser protects it, and `/api/send` sends
 // the result as it is.
 
+import { newestFor } from './details';
 import { Crypto } from './hook';
 import * as keys from './keys';
 import { pgpEncryptedEntity, signedBytes, signedEntity, smimeEncryptedEntity } from './mime';
@@ -50,14 +51,14 @@ export async function protect(crypto: Crypto, payload: { bcc?: string[] }, secur
   if (encrypting) {
     // The user's own addresses are covered by their own key.
     const ownEmails = kind === 'pgp' ? (await pgp.describe(own.data)).emails : (await smime.ownCertificate(keys.openedSmime(own.id)!)).emails;
-    const missing: string[] = [];
+    const problems: string[] = [];
+    const problem = kind === 'pgp' ? await pgp.encryptionProblem(own.data) : null;
+    if (problem) problems.push(`Your own OpenPGP key ${problem}, so you could not read your copy.`);
     for (const address of made.recipients) {
       if (ownEmails.includes(address.toLowerCase()) || address.toLowerCase() === made.from.toLowerCase()) continue;
-      const found = crypto.state!.publicKeys.filter((k) => k.kind === kind && k.address === address.toLowerCase());
-      if (!found.length) missing.push(address);
-      recipientKeys.push(...found.map((k) => k.data));
+      try { recipientKeys.push(await newestFor(kind, address, crypto.state!.publicKeys)); } catch (err) { problems.push((err as Error).message); }
     }
-    if (missing.length) throw new Error(`No ${kind === 'pgp' ? 'OpenPGP key' : 'S/MIME certificate'} for ${missing.join(', ')}. Add theirs under Encryption, or send without encryption.`);
+    if (problems.length) throw new Error(`${problems.join(' ')} Or send without encryption.`);
   }
   if (kind === 'pgp') {
     const signer = signing ? keys.openedPgp(own.id) : null;

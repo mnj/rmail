@@ -1,13 +1,15 @@
 // Encryption settings: where the user's keys live, their own OpenPGP keys
 // and S/MIME certificates, and other people's public keys.
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Download, Plus, Trash2, Upload } from 'lucide-react';
 import { confirmed } from '../ask';
 import { Section } from '../settings/section';
 import { formatFullDate } from '../types';
 import { IconButton } from '../ui';
+import { details } from './details';
 import { Crypto } from './hook';
+import { keep } from './keep';
 import * as keys from './keys';
 import * as pgp from './pgp';
 import * as smime from './smime';
@@ -40,16 +42,20 @@ function download(name: string, text: string, type: string) {
 
 const short = (id: string) => id.length > 16 ? `${id.slice(0, 4)} … ${id.slice(-16).replace(/(.{4})/g, '$1 ').trim()}` : id;
 
-/** Every address in somebody's key besides the one it is kept for: mail from those counts as signed by them too. */
+/** Every address in somebody's key besides the first it is kept for, and those that it is not kept for. */
 function OtherAddresses({ entry }: { entry: keys.PublicKeyEntry }) {
-  const [others, setOthers] = useState<string[]>([]);
+  const [given, setGiven] = useState<string[]>([]);
   useEffect(() => {
     let live = true;
-    (entry.kind === 'pgp' ? pgp.describe(entry.data) : smime.describeCertificate(entry.data))
-      .then(({ emails }) => { if (live) setOthers(emails.filter((one) => one !== entry.address)); }, () => undefined);
+    details(entry.kind, entry.data).then(({ emails }) => { if (live) setGiven(emails); }, () => undefined);
     return () => { live = false; };
   }, [entry]);
-  return others.length > 0 && <small>Also for {others.join(', ')}</small>;
+  const also = entry.addresses.slice(1);
+  const not = given.filter((one) => !entry.addresses.includes(one));
+  return <>
+    {also.length > 0 && <small>Also for {also.join(', ')}</small>}
+    {not.length > 0 && <small>Not kept for {not.join(', ')}, which {not.length === 1 ? 'is' : 'are'} in it too</small>}
+  </>;
 }
 
 export function EncryptionSettings({ crypto }: { crypto: Crypto }) {
@@ -65,11 +71,24 @@ export function EncryptionSettings({ crypto }: { crypto: Crypto }) {
   const [busy, setBusy] = useState(false);
 
   const reset = () => { setForm(null); setName(''); setPassphrase(''); setAgain(''); setPassword(''); setText(''); setFile(null); setError(''); };
-  const run = async (work: () => Promise<void>) => {
+  /** Do it and close the form, unless that comes back with false. */
+  const run = async (work: () => Promise<void | boolean>) => {
     setBusy(true);
     setError('');
-    try { await work(); await reload(); reset(); } catch (err) { setError((err as Error).message); } finally { setBusy(false); }
+    try {
+      const done = await work();
+      await reload();
+      if (done !== false) reset();
+    } catch (err) { setError((err as Error).message); } finally { setBusy(false); }
   };
+  // The button that adds a key is off while there is a question about it, or gone with the form.
+  const addButton = useRef<HTMLButtonElement>(null);
+  const asked = useRef(false);
+  useEffect(() => {
+    if (busy || !asked.current) return;
+    asked.current = false;
+    addButton.current?.focus();
+  }, [busy]);
   if (!state) return <Section title="Encryption"><p className="muted">Loading…</p></Section>;
   const storage = state.storage;
   const passphraseOk = passphrase.length >= 8 && passphrase === again;
@@ -90,20 +109,15 @@ export function EncryptionSettings({ crypto }: { crypto: Crypto }) {
     const made = await smime.importP12(await readFile(file, true), password, passphrase || password);
     await addOwn({ id: made.info.id, kind: 'smime', label: made.info.label, data: made.data, created: Math.floor(Date.now() / 1000) });
   }
+  /** False when the user would rather not keep one of them. */
   async function addPublic() {
+    asked.current = true;
     const data = file ? await readFile(file, false) : text;
-    if (data.includes('-----BEGIN PGP')) {
-      for (const key of await pgp.readPublicKeys(data)) {
-        if (!(await keys.confirmAddresses(key.info))) continue;
-        await keys.savePublicKey(api, { id: key.info.fingerprint, kind: 'pgp', address: key.info.emails[0] ?? '', label: key.info.label, data: key.armored });
-      }
-    } else if (data.includes('-----BEGIN CERTIFICATE-----')) {
-      const info = await smime.describeCertificate(data);
-      if (!(await keys.confirmAddresses(info))) return;
-      await keys.savePublicKey(api, { id: info.id, kind: 'smime', address: info.emails[0] ?? '', label: info.label, data: info.pem });
-    } else {
-      throw new Error('Paste an OpenPGP public key block or a PEM certificate.');
-    }
+    if (data.includes('-----BEGIN CERTIFICATE-----')) return keep(crypto, await details('smime', data));
+    if (!data.includes('-----BEGIN PGP')) throw new Error('Paste an OpenPGP public key block or a PEM certificate.');
+    let all = true;
+    for (const key of await pgp.readPublicKeys(data)) if (!(await keep(crypto, await details('pgp', key.armored)))) all = false;
+    return all;
   }
   async function exportPublic(key: keys.OwnKey) {
     if (key.kind === 'pgp') download(`${address}.asc`, await pgp.publicOf(key.data), 'application/pgp-keys');
@@ -187,8 +201,8 @@ export function EncryptionSettings({ crypto }: { crypto: Crypto }) {
           {state.publicKeys.map((key) => (
             <li key={key.id}>
               <span className="kind">{key.kind === 'pgp' ? 'OpenPGP' : 'S/MIME'}</span>
-              <span><strong>{key.address || key.label}</strong><small className="muted">{key.label} · {short(key.id)}</small><OtherAddresses entry={key} /></span>
-              <IconButton label={`Remove the key for ${key.address}`} onClick={() => run(() => keys.removePublicKey(api, key.id))}><Trash2 size={16} /></IconButton>
+              <span><strong>{key.addresses[0] || key.label}</strong><small className="muted">{key.label} · {short(key.id)}</small><OtherAddresses entry={key} /></span>
+              <IconButton label={`Remove the key for ${key.addresses[0]}`} onClick={() => run(() => keys.removePublicKey(api, key.id))}><Trash2 size={16} /></IconButton>
             </li>
           ))}
         </ul>
@@ -198,9 +212,9 @@ export function EncryptionSettings({ crypto }: { crypto: Crypto }) {
           <label className="field"><span>Public key or certificate file</span><input type="file" accept=".asc,.gpg,.pem,.crt,.cer" onChange={(e) => setFile(e.target.files?.[0] ?? null)} /></label>
           {!file && <label className="field"><span>Or paste it</span><textarea rows={4} value={text} onChange={(e) => setText(e.target.value)} placeholder="-----BEGIN PGP PUBLIC KEY BLOCK----- or -----BEGIN CERTIFICATE-----" /></label>}
           <div className="buttons"><button type="button" className="secondary" onClick={reset}>Cancel</button><span className="spacer" />
-            <button type="button" className="primary" disabled={busy || (!file && !text.trim())} onClick={() => run(addPublic)}>Add</button></div>
+            <button type="button" ref={addButton} className="primary" disabled={busy || (!file && !text.trim())} onClick={() => run(addPublic)}>Add</button></div>
         </div>
-      ) : form === null && <div className="buttons"><button type="button" className="secondary" onClick={() => { reset(); setForm('public'); }}><Plus size={14} />Add a public key</button></div>}
+      ) : form === null && <div className="buttons"><button type="button" ref={addButton} className="secondary" onClick={() => { reset(); setForm('public'); }}><Plus size={14} />Add a public key</button></div>}
       {error && <p className="error small" role="alert">{error}</p>}
     </Section>
   );
