@@ -29,4 +29,5 @@ jobs:
           mkdir "$RUNNER_TEMP/cargo-audit"
           tar -xzf "$RUNNER_TEMP/cargo-audit.tgz" -C "$RUNNER_TEMP/cargo-audit" --strip-components=1
           echo "$RUNNER_TEMP/cargo-audit" >> "$GITHUB_PATH"
+      - run: bun test ./scripts/audit-versions.test.mjs
       - run: bun scripts/audit.mjs
