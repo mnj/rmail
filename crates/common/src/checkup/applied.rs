@@ -643,7 +643,7 @@ async fn the_services_can_read_the_key_at_every_step() {
             let certificate = &mut machine.local.certificate;
             certificate.key_path = key.clone();
             certificate.key_exposed = true;
-            certificate.key_files = Found::default();
+            certificate.key_files = Found::among(&[]);
             certificate.key_files.add(&key);
             certificate
                 .key_files

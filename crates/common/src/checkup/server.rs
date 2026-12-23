@@ -2195,16 +2195,25 @@ pub(super) fn files(local: &Local) -> Check {
     }
     if !files.foreign.is_empty() {
         result = result.min(Outcome::Warning);
-        let one = files.foreign.len() == 1;
+        let foreign = outermost(files.foreign.iter().map(PathBuf::as_path));
+        let one = foreign.len() == 1;
         let belong = if one { "belongs" } else { "belong" };
         let than = user.map_or("the database".to_string(), |user| {
             format!("{}, whom the services run as", user.name)
         });
         detail.push(format!(
             "{} {belong} to another user than {than}, so the services may not be able to change {}. That happens when files are copied as root, or a new disk is put in place.",
-            shown(&files.foreign),
+            listed(&names(&foreign)),
             if one { "it" } else { "them" },
         ));
+    }
+    if files.partly {
+        result = result.min(Outcome::NotChecked);
+        detail.push("There is too much in the mail folder to look at all of it, so some of it may belong to another user than the services run as, or be open to others, without being named here.".to_string());
+    }
+    if result == Outcome::NotChecked {
+        detail.push("What was looked at is as it should be.".to_string());
+        return Check::new(id, title, result, detail.join(" "));
     }
     if result == Outcome::Ok {
         return Check::new(
@@ -2247,9 +2256,17 @@ fn hand_over(mail_root: &Path, db: &Path, user: &Fact<ServiceUser>, files: &File
 
     // What is behind a link in the mail folder may be anything, even where the
     // link is root's: a copy made by root makes all links root's.
+    let mut mounted = BTreeSet::new();
     let lacking = files.closed.iter().chain(&files.foreign);
     let lacking = lacking
         .filter(|path| !files.links.contains_key(*path))
+        .filter(|path| match found.mounted(path) {
+            Ok(Some(mount)) => {
+                mounted.insert(mount);
+                false
+            }
+            _ => true,
+        })
         .map(PathBuf::as_path)
         .collect::<BTreeSet<_>>();
     // A folder comes before what is in it. There may be thousands, so this
@@ -2382,7 +2399,16 @@ fn hand_over(mail_root: &Path, db: &Path, user: &Fact<ServiceUser>, files: &File
         }
     }
     text.extend(about_links(files));
-    text.extend(by_hand(&left, &open, reason, user));
+    text.extend(about_mounts(&mounted, user));
+    // Whoever gives a folder by hand must not go into what is mounted in it.
+    let spared = found.mounts.is_some().then(|| {
+        let inside = found.mounts_inside().filter(|mount| {
+            let mut left = left.iter().filter_map(|path| real(path));
+            left.any(|folder| mount.starts_with(folder))
+        });
+        inside.collect()
+    });
+    text.extend(by_hand(&left, &open, spared, reason, user));
     fix.text = text.join(" ");
     fix
 }
@@ -2415,49 +2441,101 @@ fn about_links(files: &Files) -> Option<String> {
     ))
 }
 
-/// The steps in words, for `left` to be given to the services and `open` to be
-/// closed to everyone else.
+fn account(user: &Fact<ServiceUser>) -> String {
+    user.as_ref().map_or_else(
+        |_| "the account the services run as".to_string(),
+        |user| format!("the account {} (user id {})", user.name, user.uid),
+    )
+}
+
+fn about_mounts(mounted: &BTreeSet<&Path>, user: &Fact<ServiceUser>) -> Option<String> {
+    (!mounted.is_empty()).then(|| format!(
+        "Something else is mounted at {}: another disk, or a folder or file that is also in another place, where a change to it would show as well. It may not be rMail's, so no command is given for it. Find out who mounted it, and what it is. If it was not meant to be there, unmount it and change nothing in it. If it is rMail's, such as a domain on a disk of its own, give it to {} by hand, with what is in there.",
+        listed(&names(mounted)),
+        account(user)
+    ))
+}
+
+fn names(paths: &BTreeSet<&Path>) -> Vec<String> {
+    let names = paths.iter().map(|path| path.display().to_string());
+    names.collect()
+}
+
+/// `paths` without those that are in another one of them.
+fn outermost<'a>(paths: impl IntoIterator<Item = &'a Path>) -> BTreeSet<&'a Path> {
+    let paths = paths.into_iter().collect::<BTreeSet<_>>();
+    let inside = |path: &Path| path.ancestors().skip(1).any(|above| paths.contains(above));
+    let outer = paths.iter().filter(|path| !inside(path));
+    outer.copied().collect()
+}
+
+/// More places than this in one command are nothing to read in a sentence.
+const MAX_UNMOUNTED: usize = 10;
+
+/// The steps in words, for `left` to be given to the services except for what
+/// is mounted in there, and `open` to be closed to everyone else. Without the
+/// list of mounts, whoever does it has to look for them.
 fn by_hand(
     left: &[&Path],
     open: &BTreeSet<&Path>,
+    mounted: Option<BTreeSet<&Path>>,
     reason: Option<String>,
     user: &Fact<ServiceUser>,
 ) -> Option<String> {
-    let shown = |paths: &[&Path]| {
-        let paths = paths.iter().map(|path| path.display().to_string());
-        listed(&paths.collect::<Vec<_>>())
-    };
-    let mut all = left.to_vec();
-    all.extend(open.iter().filter(|path| !left.contains(path)));
-    let open = open.iter().copied().collect::<Vec<_>>();
+    let shown = |paths: BTreeSet<&Path>| listed(&names(&paths));
+    let all = outermost(left.iter().chain(open).copied());
     if all.is_empty() {
         return None;
     }
-    let account = user.as_ref().map_or_else(
-        |_| "the account the services run as".to_string(),
-        |user| format!("the account {} (user id {})", user.name, user.uid),
-    );
-    let mut steps = vec![
-        "stop the services".to_string(),
+    let mut steps = vec!["stop the services (sudo rmail_ctl service stop)".to_string()];
+    // Neither `chown -R` nor `find -xdev` stops at a folder that is mounted
+    // from another place on the same disk.
+    let unmount = match &mounted {
+        _ if left.is_empty() => None,
+        None => Some("look for what is mounted in there (findmnt), and unmount all of it (sudo umount and the place)".to_string()),
+        Some(mounted) if mounted.is_empty() => None,
+        Some(mounted) => {
+            // What is mounted in another one of them has to go first.
+            let words = mounted.iter().rev().map(|mount| shell::path(mount));
+            let words = words.collect::<Option<Vec<_>>>();
+            Some(match words.filter(|words| words.len() <= MAX_UNMOUNTED) {
+                Some(words) => format!(
+                    "unmount what is mounted in there (sudo umount {})",
+                    words.join(" ")
+                ),
+                None => format!(
+                    "unmount what is mounted in there, the innermost first (sudo umount and the place): {}",
+                    shown(mounted.clone())
+                ),
+            })
+        }
+    };
+    let unmounted = unmount.is_some();
+    steps.extend(unmount);
+    steps.push(
         "look there for links and for files that do not belong there, and find out who made them"
             .to_string(),
-    ];
+    );
     if !left.is_empty() {
         steps.push(format!(
-            "give {} to {account}, with what is in there and belongs to somebody else",
-            shown(left)
+            "give {} to {}, with what is in there and belongs to somebody else",
+            shown(outermost(left.iter().copied())),
+            account(user)
         ));
     }
     if !open.is_empty() {
         steps.push(format!(
             "take the access to {} away from everyone else",
-            shown(&open)
+            shown(outermost(open.iter().copied()))
         ));
     }
-    steps.push("start the services again".to_string());
+    if unmounted {
+        steps.push("mount again what is meant to be there".to_string());
+    }
+    steps.push("start the services again (sudo rmail_ctl service start)".to_string());
     Some(format!(
-        "For {} no command is given. {} Do it by hand, in this order: {}.",
-        shown(&all),
+        "For {} no command is given. {} Do it by hand, in this order: {}. This does not stop the timer of the nightly backup (rmail_backup.timer): a backup that runs in the meantime may fail, and can be made again afterwards.",
+        shown(all),
         reason.unwrap_or_else(|| "It is not in the folders of rMail.".to_string()),
         steps.join("; ")
     ))
