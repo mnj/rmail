@@ -313,14 +313,21 @@ in the mail folder also where it leads. Find out who made it before you change a
 The mail folder and the folder of the database can each be on a disk of their own. Anything else that is
 mounted in there, such as another disk or a folder or file bound to that place with `mount --bind`, is
 only named: it is also in another place, and may not be rMail's. Neither it nor anything in it gets a
-command, and no `-R` goes into a folder that has one. The same goes for a certificate key that is itself
-mounted as a file.
+command, and no `-R` goes into a folder that has one. If it is rMail's, such as a domain on a disk of its
+own, give it to the services' account by hand. A certificate key that is itself mounted as a file gets no
+command either. What counts is the list of mounts: a btrfs subvolume that is not mounted by itself is an
+ordinary folder.
+
+The check also looks into every mailbox: at its folders, its state database and a few messages.
+It takes at most two seconds for that, and stops when it has found 2,000 paths of somebody else's. If
+that was not enough for all of them, the check says so, and is "not checked" when nothing else was found.
 
 The package keeps the data in `/opt/rmail`, which belongs to `rmail`. So when a new disk on
 `/opt/rmail/mail` belongs to root, there is no command. Stop the services with
-`sudo rmail_ctl service stop`, look on the disk for links and for files that do not belong there, give it
-to the account `rmail` (but nothing that is mounted in there), and start the services again with
-`sudo rmail_ctl service start`. This does not stop the timer of the nightly backup
+`sudo rmail_ctl service stop`, unmount what is mounted further in (`sudo umount` and the place; neither
+`chown -R` nor `find -xdev` stops at a folder bound from the same disk), look on the disk for links and
+for files that do not belong there, give it to the account `rmail`, mount again what is meant to be there,
+and start the services again with `sudo rmail_ctl service start`. This does not stop the timer of the nightly backup
 (`rmail_backup.timer`): a backup that runs in the meantime may fail, and can be made again afterwards.
 When others can read the mail, `rmail` itself can close the folder: the command is then run as that
 account (`sudo -u rmail`), which can change nothing but its own files.

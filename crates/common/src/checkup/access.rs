@@ -492,10 +492,17 @@ fn mounts(text: &[u8]) -> BTreeSet<PathBuf> {
         .collect()
 }
 
+/// The same, if it is all of them: there is always something at `/`.
+fn all_mounts(text: &[u8]) -> Option<BTreeSet<PathBuf>> {
+    Some(mounts(text)).filter(|mounts| mounts.contains(Path::new("/")))
+}
+
 /// Whether all of `path` is `owner`'s, and nobody else can change any of it.
 /// `None` when that could not be found out. Another disk in there, or another
 /// folder that is mounted in there, is somebody's own business, and a command
-/// would go into it.
+/// would go into it. The list of `mounts` has them all. The number of the
+/// device says nothing: it is another one in a subvolume, and in an overlay for
+/// each layer, without anything being mounted there.
 fn is_all_of(
     owner: u32,
     path: &Path,
@@ -508,7 +515,6 @@ fn is_all_of(
     if mounts?.iter().any(inside) {
         return Some(false);
     }
-    let device = std::fs::symlink_metadata(path).ok()?.dev();
     let mut left = vec![path.to_path_buf()];
     while let Some(path) = left.pop() {
         patience.entries = patience.entries.checked_sub(1)?;
@@ -516,7 +522,7 @@ fn is_all_of(
             return None;
         }
         let meta = std::fs::symlink_metadata(&path).ok()?;
-        if meta.uid() != owner || meta.dev() != device {
+        if meta.uid() != owner {
             return Some(false);
         }
         // The commands do not follow those they come upon.
@@ -545,7 +551,7 @@ impl Found {
         Self {
             mounts: std::fs::read("/proc/self/mountinfo")
                 .ok()
-                .map(|text| mounts(&text)),
+                .and_then(|text| all_mounts(&text)),
             folders: folders
                 .iter()
                 .filter_map(|folder| Some(follow(folder).ok()?.real))
@@ -659,11 +665,6 @@ impl Found {
             return false;
         }
         if !self.is_whole(&real) {
-            // A volume of its own need not be mounted to be one.
-            let device = |path: &Path| std::fs::symlink_metadata(path).ok().map(|it| it.dev());
-            if !self.folders.contains(&real) && real.parent().and_then(device) != device(&real) {
-                return false;
-            }
             match is_all_of(0, &real, self.mounts.as_ref(), patience) {
                 Some(true) => self.whole.insert(real),
                 Some(false) => return false,
@@ -2027,13 +2028,48 @@ mod tests {
         assert!(!text.contains("/srv/mail/"), "{text}");
 
         // Whoever does it by hand must not go into what is not rMail's.
-        world.mounts = [MAIL, DOMAIN, ALICE].map(PathBuf::from).into();
-        let check = data_check(&world, Ok(user)).unwrap();
-        assert!(!world.follow(&check, &[]));
-        let text = check.fix.unwrap().text;
+        let mut said = |mounts: &[&str]| {
+            world.mounts = mounts.iter().map(PathBuf::from).collect();
+            let check = data_check(&world, Ok(user.clone())).unwrap();
+            assert!(!world.follow(&check, &[]));
+            check.fix.unwrap().text
+        };
+        let text = said(&[MAIL, DOMAIN, ALICE, "/srv/mail/a b"]);
         for part in [
             "Something else is mounted at /srv/mail/example.com: another disk",
-            "belongs to somebody else, but nothing that is mounted in there (/srv/mail/example.com);",
+            "on a disk of its own, give it to the account rmail (user id 990) by hand",
+            "service stop); unmount what is mounted in there (sudo umount /srv/mail/example.com/alice /srv/mail/example.com '/srv/mail/a b'); look there",
+            "belongs to somebody else; ",
+            "; mount again what is meant to be there; start the services",
+        ] {
+            assert!(text.contains(part), "{text}");
+        }
+        // In words where a name is no word, or there are many.
+        let many = (0..20).map(|number| format!("{MAIL}/{number}"));
+        let many = many.collect::<Vec<_>>();
+        let many = many.iter().map(String::as_str).collect::<Vec<_>>();
+        for mounts in [&["/srv/mail/a\\b"][..], &many] {
+            let text = said(mounts);
+            assert!(
+                text.contains("(sudo umount and the place): /srv/mail/"),
+                "{text}"
+            );
+        }
+        assert!(!said(&["/", "/srv", MAIL]).contains("mount "));
+
+        let mut local = healthy();
+        local.user = Ok(user);
+        let mut found = world.found(&[Path::new(MAIL)]);
+        found.mounts = None;
+        local.files = Ok(Files {
+            closed: vec![MAIL.into()],
+            found,
+            ..Files::default()
+        });
+        let text = server::files(&local).fix.unwrap().text;
+        for part in [
+            "service stop); look for what is mounted in there (findmnt), and unmount all of it",
+            "; mount again what is meant to be there; start the services",
         ] {
             assert!(text.contains(part), "{text}");
         }
@@ -2422,6 +2458,48 @@ mod tests {
         assert_eq!(all(me), Some(false));
     }
 
+    /// A subvolume has a number of its own as well, and is no mount.
+    #[test]
+    fn another_device_is_only_another_place_when_it_is_mounted() {
+        let name =
+            "checkup::access::tests::another_device_is_only_another_place_when_it_is_mounted";
+        if !super::super::tests::in_a_namespace(name) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap().join("mail");
+        let alice = root.join("example.com/a b");
+        std::fs::create_dir_all(&alice).unwrap();
+        let mounted = std::process::Command::new("mount")
+            .args(["-t", "tmpfs", "-o", "mode=755", "none"])
+            .arg(&alice)
+            .status();
+        assert!(mounted.unwrap().success());
+        std::fs::write(alice.join("1.eml"), "mail").unwrap();
+        let device = |path: &Path| std::fs::metadata(path).unwrap().dev();
+        assert_ne!(device(&root), device(&alice));
+
+        let look = |path: &Path, listed: bool| {
+            let mut found = Found::among(&[&root]);
+            let mounts = found.mounts.as_mut().unwrap();
+            assert!(mounts.contains(&alice));
+            if !listed {
+                mounts.remove(&alice);
+            }
+            found.add(path);
+            found.open_above(dir.path());
+            let whole = found.look_through(path, &mut Patience::default());
+            (whole, found.settled(path).is_ok())
+        };
+        for path in [&root, &alice] {
+            assert_eq!(look(path, false), (true, true), "{}", path.display());
+        }
+        assert_eq!(look(&root, true), (false, true));
+        assert!(!look(&alice, true).1);
+        let unmounted = std::process::Command::new("umount").arg(&alice).status();
+        assert!(unmounted.unwrap().success());
+    }
+
     #[test]
     fn mounts_are_read_with_any_name() {
         let text = b"22 1 0:21 / / rw - ext4 /dev/a rw\n\
@@ -2431,6 +2509,11 @@ mod tests {
         let expected = expected.map(|path| PathBuf::from(OsString::from_vec(path.to_vec())));
         assert_eq!(mounts(text), expected.into());
         assert!(Found::among(&[]).mounts.unwrap().contains(Path::new("/")));
+        // One that is cut off is as good as none.
+        assert_eq!(all_mounts(text), Some(mounts(text)));
+        let rest = text.iter().position(|byte| *byte == b'\n').unwrap();
+        assert_eq!(all_mounts(&text[rest..]), None);
+        assert_eq!(all_mounts(b""), None);
     }
 
     #[test]

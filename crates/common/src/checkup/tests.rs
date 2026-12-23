@@ -1473,6 +1473,13 @@ async fn disks_files_and_the_queue_are_looked_at() {
         after(id, files(|it| it.foreign = vec!["/srv/mail".into()])).await,
         Some(Warning)
     );
+    // Not to have looked at all of it is not to have found nothing.
+    assert_eq!(
+        after(id, files(|it| it.partly = true)).await,
+        Some(NotChecked)
+    );
+    let both = |it: &mut Files| (it.partly, it.foreign) = (true, vec!["/srv/mail".into()]);
+    assert_eq!(after(id, files(both)).await, Some(Warning));
     let closed = |local: &mut Local, _: &mut Probes| {
         local.config.global.mail_root = "/srv/mail".into();
         local.config.global.db_path = "/srv/db/rmail.db".into();
@@ -2130,6 +2137,134 @@ fn an_old_database_is_read_as_it_is() {
     assert_eq!(result(&report, "data_readable"), Some(Outcome::Ok));
 }
 
+/// Run the test `name` again as root of a namespace of its own, where it can
+/// give files away and mount something. Whether this is already there. Not
+/// every machine lets its users do that, and then the test is left out.
+pub(super) fn in_a_namespace(name: &str) -> bool {
+    const INSIDE: &str = "RMAIL_TEST_IN_A_NAMESPACE";
+    if std::env::var_os(INSIDE).is_some() {
+        return true;
+    }
+    let inside = || {
+        let mut command = std::process::Command::new("unshare");
+        command.args(["--user", "--map-root-user", "--map-auto", "--mount", "--"]);
+        command
+    };
+    let works = inside()
+        .args(["sh", "-c", "mount -t tmpfs none /mnt && chown 1 /mnt"])
+        .output();
+    if !works.is_ok_and(|output| output.status.success()) {
+        eprintln!("left out: no namespaces for users here");
+        return false;
+    }
+    let output = inside()
+        .arg(std::env::current_exe().unwrap())
+        .args(["--exact", name])
+        .env(INSIDE, "1")
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && said.contains("1 passed"),
+        "{said}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    false
+}
+
+#[test]
+fn what_is_in_a_mailbox_is_looked_at() {
+    if !in_a_namespace("checkup::tests::what_is_in_a_mailbox_is_looked_at") {
+        return;
+    }
+    let give = |path: &Path, uid| std::os::unix::fs::lchown(path, Some(uid), None).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (mail, db) = (dir.path().join("mail"), dir.path().join("rmail.db"));
+    std::fs::write(&db, "").unwrap();
+    for account in ["alice", "bob"] {
+        crate::maildir::deliver(&mail, DOMAIN, account, b"Subject: hi\r\n\r\n").unwrap();
+        crate::imap_state::list_folder_summaries(&mail, DOMAIN, account).unwrap();
+    }
+    let account = mail.join("example.com/alice");
+    let maildir = account.join("Maildir");
+    crate::maildir::ensure_maildir(&maildir.join(".Work")).unwrap();
+    std::fs::create_dir(account.join("more")).unwrap();
+    for end in ["-wal", "-shm"] {
+        let name = format!("{}{end}", crate::imap_state::STATE_DB_FILENAME);
+        std::fs::write(maildir.join(name), "").unwrap();
+    }
+    fn all(path: &Path, into: &mut Vec<PathBuf>) {
+        into.push(path.to_path_buf());
+        if path.is_dir() {
+            for entry in std::fs::read_dir(path).unwrap() {
+                all(&entry.unwrap().path(), into);
+            }
+        }
+    }
+    let mut paths = Vec::new();
+    all(dir.path(), &mut paths);
+    paths.iter().for_each(|path| give(path, 1));
+    // These are root's by nature, and the services do without them.
+    for name in ["lost+found", ".snapshots", "Maildir/.snapshots"] {
+        std::fs::create_dir(account.join(name)).unwrap();
+    }
+    let user = super::access::ServiceUser::made(1, "rmail", &[(1, "rmail")]);
+    let look = || local::files(&mail, &db, Some(&user)).unwrap();
+    let files = look();
+    assert!(files.foreign.is_empty(), "{:?}", files.foreign);
+    assert!(files.closed.is_empty() && !files.partly);
+
+    let mut tried = 0;
+    for path in paths.iter().filter(|path| path.starts_with(&account)) {
+        give(path, 0);
+        assert_eq!(look().foreign, std::slice::from_ref(path));
+        give(path, 1);
+        tried += 1;
+    }
+    assert!(tried > 15, "{tried}");
+
+    // With so many there is no need to find all of them.
+    for number in 0..2_100 {
+        std::fs::write(account.join(number.to_string()), "").unwrap();
+    }
+    let files = look();
+    assert_eq!((files.foreign.len(), files.partly), (2_000, true));
+}
+
+#[test]
+fn time_that_is_up_is_not_everything_looked_at() {
+    use std::time::{Duration, Instant};
+    let dir = tempfile::tempdir().unwrap();
+    for number in 0..10 {
+        crate::maildir::deliver(dir.path(), DOMAIN, &number.to_string(), b"hi").unwrap();
+    }
+    let mailboxes = (0..10).map(|it| (dir.path().join(DOMAIN).join(it.to_string()), None));
+    let mailboxes = mailboxes.collect::<Vec<_>>();
+    let look = |until| {
+        let mut seen = Vec::new();
+        let all = local::look_into(mailboxes.clone(), until, |path, _| {
+            seen.push(path.to_path_buf());
+            Some(None)
+        });
+        (all, seen)
+    };
+    assert_eq!(look(Instant::now()), (false, Vec::new()));
+    let (all, seen) = look(Instant::now() + Duration::from_secs(600));
+    assert!(all);
+    // What is needed most comes first, in every mailbox.
+    let first = seen.iter().take(70);
+    assert_eq!(first.filter(|it| it.ends_with("Maildir")).count(), 10);
+    assert_eq!(seen.len(), 80);
+    // One that is not to be gone into.
+    let mut seen = 0;
+    let until = Instant::now() + Duration::from_secs(600);
+    assert!(local::look_into(mailboxes, until, |_, _| {
+        seen += 1;
+        None
+    }));
+    assert_eq!(seen, 10);
+}
+
 #[test]
 fn what_is_wrong_on_disk_is_found() {
     use std::os::unix::fs::PermissionsExt;
@@ -2179,6 +2314,17 @@ fn what_is_wrong_on_disk_is_found() {
         }
         // What is in there is none of rMail's.
         assert_eq!(files.foreign.len(), 2, "{:?}", files.foreign);
+        // Nor what is behind one in a mailbox.
+        for place in ["Maildir", "Maildir/new"] {
+            let link = account.join(place);
+            std::os::unix::fs::symlink("/usr", &link).unwrap();
+            let files = server.gather().files.unwrap();
+            assert_eq!(files.foreign, std::slice::from_ref(&link));
+            assert_eq!(files.links[&link], (link.clone(), "/usr".into()));
+            std::fs::remove_file(&link).unwrap();
+            std::fs::create_dir(link).unwrap();
+        }
+        std::fs::remove_dir_all(account.join("Maildir")).unwrap();
     }
 
     server.sql(&format!(

@@ -2195,16 +2195,25 @@ pub(super) fn files(local: &Local) -> Check {
     }
     if !files.foreign.is_empty() {
         result = result.min(Outcome::Warning);
-        let one = files.foreign.len() == 1;
+        let foreign = outermost(files.foreign.iter().map(PathBuf::as_path));
+        let one = foreign.len() == 1;
         let belong = if one { "belongs" } else { "belong" };
         let than = user.map_or("the database".to_string(), |user| {
             format!("{}, whom the services run as", user.name)
         });
         detail.push(format!(
             "{} {belong} to another user than {than}, so the services may not be able to change {}. That happens when files are copied as root, or a new disk is put in place.",
-            shown(&files.foreign),
+            listed(&names(&foreign)),
             if one { "it" } else { "them" },
         ));
+    }
+    if files.partly {
+        result = result.min(Outcome::NotChecked);
+        detail.push("There is too much in the mail folder to look at all of it, so some of it may belong to another user than the services run as, or be open to others, without being named here.".to_string());
+    }
+    if result == Outcome::NotChecked {
+        detail.push("What was looked at is as it should be.".to_string());
+        return Check::new(id, title, result, detail.join(" "));
     }
     if result == Outcome::Ok {
         return Check::new(
@@ -2390,13 +2399,16 @@ fn hand_over(mail_root: &Path, db: &Path, user: &Fact<ServiceUser>, files: &File
         }
     }
     text.extend(about_links(files));
-    text.extend(about_mounts(&mounted));
+    text.extend(about_mounts(&mounted, user));
     // Whoever gives a folder by hand must not go into what is mounted in it.
-    let spared = found.mounts_inside().filter(|mount| {
-        let mut left = left.iter().filter_map(|path| real(path));
-        left.any(|folder| mount.starts_with(folder))
+    let spared = found.mounts.is_some().then(|| {
+        let inside = found.mounts_inside().filter(|mount| {
+            let mut left = left.iter().filter_map(|path| real(path));
+            left.any(|folder| mount.starts_with(folder))
+        });
+        inside.collect()
     });
-    text.extend(by_hand(&left, &open, spared.collect(), reason, user));
+    text.extend(by_hand(&left, &open, spared, reason, user));
     fix.text = text.join(" ");
     fix
 }
@@ -2429,10 +2441,18 @@ fn about_links(files: &Files) -> Option<String> {
     ))
 }
 
-fn about_mounts(mounted: &BTreeSet<&Path>) -> Option<String> {
+fn account(user: &Fact<ServiceUser>) -> String {
+    user.as_ref().map_or_else(
+        |_| "the account the services run as".to_string(),
+        |user| format!("the account {} (user id {})", user.name, user.uid),
+    )
+}
+
+fn about_mounts(mounted: &BTreeSet<&Path>, user: &Fact<ServiceUser>) -> Option<String> {
     (!mounted.is_empty()).then(|| format!(
-        "Something else is mounted at {}: another disk, or a folder or file that is also in another place, where a change to it would show as well. It may not be rMail's, so no command is given for it. Find out who mounted it, and what it is. If it was not meant to be there, unmount it and change nothing in it.",
-        listed(&names(mounted))
+        "Something else is mounted at {}: another disk, or a folder or file that is also in another place, where a change to it would show as well. It may not be rMail's, so no command is given for it. Find out who mounted it, and what it is. If it was not meant to be there, unmount it and change nothing in it. If it is rMail's, such as a domain on a disk of its own, give it to {} by hand, with what is in there.",
+        listed(&names(mounted)),
+        account(user)
     ))
 }
 
@@ -2449,12 +2469,16 @@ fn outermost<'a>(paths: impl IntoIterator<Item = &'a Path>) -> BTreeSet<&'a Path
     outer.copied().collect()
 }
 
+/// More places than this in one command are nothing to read in a sentence.
+const MAX_UNMOUNTED: usize = 10;
+
 /// The steps in words, for `left` to be given to the services except for what
-/// is `spared` of it, and `open` to be closed to everyone else.
+/// is mounted in there, and `open` to be closed to everyone else. Without the
+/// list of mounts, whoever does it has to look for them.
 fn by_hand(
     left: &[&Path],
     open: &BTreeSet<&Path>,
-    spared: BTreeSet<&Path>,
+    mounted: Option<BTreeSet<&Path>>,
     reason: Option<String>,
     user: &Fact<ServiceUser>,
 ) -> Option<String> {
@@ -2463,27 +2487,40 @@ fn by_hand(
     if all.is_empty() {
         return None;
     }
-    let account = user.as_ref().map_or_else(
-        |_| "the account the services run as".to_string(),
-        |user| format!("the account {} (user id {})", user.name, user.uid),
-    );
-    let mut steps = vec![
-        "stop the services (sudo rmail_ctl service stop)".to_string(),
+    let mut steps = vec!["stop the services (sudo rmail_ctl service stop)".to_string()];
+    // Neither `chown -R` nor `find -xdev` stops at a folder that is mounted
+    // from another place on the same disk.
+    let unmount = match &mounted {
+        _ if left.is_empty() => None,
+        None => Some("look for what is mounted in there (findmnt), and unmount all of it (sudo umount and the place)".to_string()),
+        Some(mounted) if mounted.is_empty() => None,
+        Some(mounted) => {
+            // What is mounted in another one of them has to go first.
+            let words = mounted.iter().rev().map(|mount| shell::path(mount));
+            let words = words.collect::<Option<Vec<_>>>();
+            Some(match words.filter(|words| words.len() <= MAX_UNMOUNTED) {
+                Some(words) => format!(
+                    "unmount what is mounted in there (sudo umount {})",
+                    words.join(" ")
+                ),
+                None => format!(
+                    "unmount what is mounted in there, the innermost first (sudo umount and the place): {}",
+                    shown(mounted.clone())
+                ),
+            })
+        }
+    };
+    let unmounted = unmount.is_some();
+    steps.extend(unmount);
+    steps.push(
         "look there for links and for files that do not belong there, and find out who made them"
             .to_string(),
-    ];
+    );
     if !left.is_empty() {
-        let except = if spared.is_empty() {
-            String::new()
-        } else {
-            format!(
-                ", but nothing that is mounted in there ({})",
-                shown(outermost(spared))
-            )
-        };
         steps.push(format!(
-            "give {} to {account}, with what is in there and belongs to somebody else{except}",
-            shown(outermost(left.iter().copied()))
+            "give {} to {}, with what is in there and belongs to somebody else",
+            shown(outermost(left.iter().copied())),
+            account(user)
         ));
     }
     if !open.is_empty() {
@@ -2491,6 +2528,9 @@ fn by_hand(
             "take the access to {} away from everyone else",
             shown(outermost(open.iter().copied()))
         ));
+    }
+    if unmounted {
+        steps.push("mount again what is meant to be there".to_string());
     }
     steps.push("start the services again (sudo rmail_ctl service start)".to_string());
     Some(format!(

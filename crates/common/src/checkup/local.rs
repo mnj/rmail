@@ -190,6 +190,9 @@ pub struct Files {
     pub links: BTreeMap<PathBuf, (PathBuf, PathBuf)>,
     /// The owners and permissions of all of them, and of the way to them.
     pub found: Found,
+    /// Some of the mailboxes were not looked into, as that took too long or
+    /// more than enough was found.
+    pub partly: bool,
 }
 
 /// Everything the rules need that is not asked over the network.
@@ -1179,6 +1182,101 @@ fn is_domain_directory(name: &str) -> bool {
     name.contains('.') && !name.starts_with('.') && !name.starts_with('_')
 }
 
+/// How long to look into the mailboxes.
+const MAILBOXES_TIME: Duration = Duration::from_secs(2);
+/// When this many paths are somebody else's, no more are looked for in the
+/// mailboxes. Far fewer are too many for a command.
+const MAX_FOREIGN: usize = 2_000;
+/// How many messages of each folder of the inbox are looked at.
+const FEW_MESSAGES: usize = 3;
+/// What every folder of a mailbox has.
+const PARTS: [&str; 3] = ["new", "cur", "tmp"];
+
+/// The link in the mail folder that something is reached through, and where
+/// that leads.
+type Through = Option<(PathBuf, PathBuf)>;
+
+/// Look with `visit` at what is in each of `mailboxes`, which may be somebody
+/// else's when the folder itself is the services', as after giving them only
+/// that. It takes what a path was reached through, and says so for what is in
+/// there, or `None` if that is not to be looked at. Whether `until` was enough.
+pub(super) fn look_into(
+    mailboxes: Vec<(PathBuf, Through)>,
+    until: Instant,
+    mut visit: impl FnMut(&Path, &Through) -> Option<Through>,
+) -> bool {
+    let state =
+        ["", "-wal", "-shm"].map(|end| format!("{}{end}", crate::imap_state::STATE_DB_FILENAME));
+    let entries = |path: &Path| std::fs::read_dir(path).into_iter().flatten().flatten();
+    // What no mail can be delivered or read without comes first, for all.
+    let mut inboxes = Vec::new();
+    for (mailbox, through) in &mailboxes {
+        if Instant::now() >= until {
+            return false;
+        }
+        let maildir = mailbox.join("Maildir");
+        let Some(through) = visit(&maildir, through) else {
+            continue;
+        };
+        let mut parts = Vec::new();
+        for part in PARTS {
+            let part = maildir.join(part);
+            if let Some(through) = visit(&part, &through) {
+                parts.push((part, through));
+            }
+        }
+        for name in &state {
+            visit(&maildir.join(name), &through);
+        }
+        inboxes.push((maildir, through, parts));
+    }
+    for (maildir, through, parts) in inboxes {
+        for (part, through) in parts {
+            for message in entries(&part).take(FEW_MESSAGES) {
+                visit(&message.path(), &through);
+            }
+        }
+        for entry in entries(&maildir) {
+            if Instant::now() >= until {
+                return false;
+            }
+            let (name, path) = (entry.file_name(), entry.path());
+            let known = |it: &str| name == it;
+            if PARTS.into_iter().any(known) || state.iter().any(|it| known(it)) {
+                continue;
+            }
+            // The other folders begin with a dot, as does what is not rMail's.
+            let missing = |part| {
+                let part = std::fs::symlink_metadata(path.join(part));
+                part.is_err_and(|error| {
+                    use std::io::ErrorKind::{NotADirectory, NotFound};
+                    matches!(error.kind(), NotFound | NotADirectory)
+                })
+            };
+            if is_foreign_by_nature(&name) && PARTS.into_iter().all(missing) {
+                continue;
+            }
+            if let Some(through) = visit(&path, &through) {
+                for part in PARTS {
+                    visit(&path.join(part), &through);
+                }
+            }
+        }
+    }
+    for (mailbox, through) in &mailboxes {
+        for entry in entries(mailbox) {
+            if Instant::now() >= until {
+                return false;
+            }
+            let name = entry.file_name();
+            if name != "Maildir" && !is_foreign_by_nature(&name) {
+                visit(&entry.path(), through);
+            }
+        }
+    }
+    true
+}
+
 pub(super) fn files(mail_root: &Path, db: &Path, user: Option<&ServiceUser>) -> Result<Files> {
     let read = |path: &Path| {
         std::fs::read_dir(path).with_context(|| format!("reading {}", path.display()))
@@ -1194,6 +1292,7 @@ pub(super) fn files(mail_root: &Path, db: &Path, user: Option<&ServiceUser>) -> 
         found: Found::among(&folders),
         ..Files::default()
     };
+    let strangers = std::cell::Cell::new(0);
     // Whether it can be gone into: what is behind a link to something that is
     // not the services' is not rMail's.
     let mut look = |path: &Path, private: bool, link: Option<&(PathBuf, PathBuf)>| {
@@ -1212,6 +1311,7 @@ pub(super) fn files(mail_root: &Path, db: &Path, user: Option<&ServiceUser>) -> 
         }
         if foreign {
             found.foreign.push(path.to_path_buf());
+            strangers.set(strangers.get() + 1);
         }
         meta.is_dir() && !elsewhere
     };
@@ -1230,7 +1330,13 @@ pub(super) fn files(mail_root: &Path, db: &Path, user: Option<&ServiceUser>) -> 
         look(&path, true, link(&path).as_ref());
     }
     let mut seen = 0;
-    'domains: for entry in read(mail_root)?.flatten().take(MAX_ENTRIES) {
+    let mut partly = false;
+    let mut mailboxes = Vec::new();
+    'domains: for (number, entry) in read(mail_root)?.flatten().enumerate() {
+        if number >= MAX_ENTRIES {
+            partly = true;
+            break;
+        }
         let path = entry.path();
         let name = entry.file_name();
         if is_foreign_by_nature(&name) {
@@ -1246,15 +1352,36 @@ pub(super) fn files(mail_root: &Path, db: &Path, user: Option<&ServiceUser>) -> 
         for entry in std::fs::read_dir(&path).into_iter().flatten().flatten() {
             seen += 1;
             if seen > MAX_ENTRIES {
+                partly = true;
                 break 'domains;
             }
             if !is_foreign_by_nature(&entry.file_name()) {
                 let path = entry.path();
                 let through = link(&path).or_else(|| through.clone());
-                look(&path, domain && path.is_dir(), through.as_ref());
+                let go_in = look(&path, domain && path.is_dir(), through.as_ref());
+                if domain && go_in {
+                    mailboxes.push((path, through));
+                }
             }
         }
     }
+    // Root's services can use all of it.
+    if owner.is_some() {
+        let until = Instant::now() + MAILBOXES_TIME;
+        partly |= !look_into(mailboxes, until, |path, through| {
+            // Nearly all are as they should be, and there are many.
+            let meta = std::fs::symlink_metadata(path).ok()?;
+            if owner == Some(meta.uid()) && !meta.is_symlink() && through.is_none() {
+                return meta.is_dir().then_some(None);
+            }
+            if strangers.get() >= MAX_FOREIGN {
+                return None;
+            }
+            let through = link(path).or_else(|| through.clone());
+            look(path, false, through.as_ref()).then_some(through)
+        });
+    }
+    found.partly = partly || strangers.get() >= MAX_FOREIGN;
     // New domains are made in the one, and SQLite makes files beside the
     // database. The folders may be root's and open to a group.
     for folder in folders {
