@@ -1,0 +1,149 @@
+/* The design in names: every colour, size and duration the other files use.
+   Nothing in here is about webmail, so that the admin console can take it
+   over as it is.
+
+   Colours are named for their job. Light and dark have the same names;
+   prefs.ts sets data-theme on <html> to one of the two, also when it follows
+   the system. contrast.test.ts holds them to 4.5:1 for text and 3:1 for the
+   edges of controls and the focus ring. */
+:root {
+  color-scheme: light;
+
+  /* Behind everything, what is read, what lies a step lower, what floats. */
+  --canvas: #f3f3f6;
+  --surface: #ffffff;
+  --sunken: #f8f8fa;
+  --raised: #ffffff;
+  --hover: #f1f1f5;
+  --selected: #edeaf8;
+
+  /* Lines divide; strong ones are the edge of something to use. */
+  --line: #e3e3e9;
+  --line-strong: #84848f;
+
+  --text: #1b1b22;
+  --text-2: #43434e;
+  --text-3: #62626e;
+
+  /* The one accent: the main action, what is selected, links. */
+  --accent: #6941c6;
+  --accent-hover: #5632a8;
+  --on-accent: #ffffff;
+  --accent-ink: #5a33b8;
+  --accent-tint: #f0edfa;
+  --focus: #6941c6;
+  --star: #b45309;
+
+  --info-bg: #eef4fb;
+  --info-ink: #1f4e87;
+  --info-line: #c4d8ef;
+  --ok-bg: #edf7f0;
+  --ok-ink: #1c613a;
+  --ok-line: #bfe0cb;
+  --warn-bg: #fdf5e3;
+  --warn-ink: #734708;
+  --warn-line: #efd9a7;
+  --danger-bg: #fdf0ef;
+  --danger-ink: #a82820;
+  --danger-line: #f2c6c2;
+  --danger: #c4332a;
+  --danger-hover: #a82820;
+
+  --notice-bg: #26262e;
+  --notice-ink: #f6f6f8;
+  --notice-action: #c9bafa;
+  --notice-danger: #8c221b;
+  --scrim: rgb(20 20 28 / .4);
+  --shadow-menu: 0 1px 2px rgb(20 20 28 / .08), 0 6px 20px rgb(20 20 28 / .14);
+  --shadow-dialog: 0 2px 6px rgb(20 20 28 / .1), 0 18px 48px rgb(20 20 28 / .22);
+
+  /* Type */
+  --font: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans", sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Noto Sans Mono", monospace;
+  --type-caption: 11px;
+  --type-small: 12px;
+  --type-label: 13px;
+  --type-body: 14px;
+  --type-read: 15px;
+  --type-heading: 16px;
+  --type-title: 20px;
+  --type-display: 24px;
+  --bold: 600;
+
+  /* Space, in steps of 4 */
+  --s1: 4px;
+  --s2: 8px;
+  --s3: 12px;
+  --s4: 16px;
+  --s5: 24px;
+  --s6: 32px;
+
+  --radius-small: 4px;
+  --radius: 6px;
+  --radius-large: 10px;
+  --radius-round: 999px;
+
+  /* Height of a button or field; fingers need 44 px. */
+  --control: 32px;
+  --control-small: 28px;
+
+  --quick: 120ms;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --canvas: #131318;
+  --surface: #1a1a20;
+  --sunken: #16161c;
+  --raised: #24242c;
+  --hover: #25252d;
+  --selected: #2f2947;
+  --line: #2e2e38;
+  --line-strong: #7a7a88;
+  --text: #ececf1;
+  --text-2: #c3c3cd;
+  --text-3: #a0a0ad;
+  --accent: #7a55d8;
+  --accent-hover: #6a45c8;
+  --on-accent: #ffffff;
+  --accent-ink: #b9a5f5;
+  --accent-tint: #2b2542;
+  --focus: #a48ef0;
+  --star: #e8a33d;
+  --info-bg: #1b2736;
+  --info-ink: #a9cbf2;
+  --info-line: #2f4660;
+  --ok-bg: #18291f;
+  --ok-ink: #97d3ad;
+  --ok-line: #2a4a37;
+  --warn-bg: #2d2413;
+  --warn-ink: #eac57c;
+  --warn-line: #524220;
+  --danger-bg: #341d1c;
+  --danger-ink: #f3a49d;
+  --danger-line: #5e322f;
+  --danger: #c4332a;
+  --danger-hover: #a82820;
+  --notice-bg: #34343f;
+  --notice-ink: #f6f6f8;
+  --notice-action: #c9bafa;
+  --notice-danger: #8c221b;
+  --scrim: rgb(0 0 0 / .6);
+  --shadow-menu: 0 0 0 1px rgb(255 255 255 / .06), 0 6px 20px rgb(0 0 0 / .5);
+  --shadow-dialog: 0 0 0 1px rgb(255 255 255 / .06), 0 18px 48px rgb(0 0 0 / .6);
+}
+
+@media (pointer: coarse) {
+  :root { --control: 44px; --control-small: 44px; }
+}
+/* A finger does not hover: what it touched last would stay grey. */
+@media (hover: none) {
+  :root, :root[data-theme="dark"] { --hover: transparent; }
+}
+@media (prefers-contrast: more) {
+  :root { --line: #84848f; --line-strong: #43434e; --text-2: #1b1b22; --text-3: #43434e; }
+  :root[data-theme="dark"] { --line: #7a7a88; --line-strong: #c3c3cd; --text-2: #ececf1; --text-3: #c3c3cd; }
+}
+@media (prefers-reduced-motion: reduce) {
+  :root { --quick: 0ms; }
+}
