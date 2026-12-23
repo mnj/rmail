@@ -182,23 +182,26 @@ async fn scan_rspamd(
         reqwest::header::CONTENT_LENGTH,
         message.len().to_string().parse()?,
     );
+    // From the bytes: an internationalised address (SMTPUTF8) is not ASCII, and
+    // parsing the text would refuse it, failing the scan of every such message.
+    let value = |text: &str| reqwest::header::HeaderValue::from_bytes(text.as_bytes());
     if let Some(from) = envelope.mail_from.as_deref() {
-        headers.insert("From", from.parse()?);
+        headers.insert("From", value(from)?);
     }
     for rcpt in &envelope.rcpts {
-        headers.append("Rcpt", rcpt.parse()?);
+        headers.append("Rcpt", value(rcpt)?);
     }
     if let Some(ip) = envelope.peer_ip {
         headers.insert("IP", ip.to_string().parse()?);
     }
     if let Some(helo) = envelope.helo.as_deref() {
-        headers.insert("Helo", helo.parse()?);
+        headers.insert("Helo", value(helo)?);
     }
     if let Some(hostname) = envelope.hostname.as_deref() {
-        headers.insert("Hostname", hostname.parse()?);
+        headers.insert("Hostname", value(hostname)?);
     }
     if let Some(user) = envelope.user.as_deref() {
-        headers.insert("User", user.parse()?);
+        headers.insert("User", value(user)?);
     }
 
     let resp = client
@@ -438,6 +441,45 @@ mod tests {
         assert_eq!(verdict.action, ScanAction::Quarantine);
         assert!(verdict.headers.iter().any(|(k, _)| k == "X-Rspamd-Action"));
         server.await.expect("server");
+    }
+
+    #[tokio::test]
+    async fn rspamd_gets_internationalised_addresses_as_they_are() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut buf = vec![0u8; 4096];
+            let n = stream.read(&mut buf).await.expect("read");
+            let body = br#"{"action":"no action"}"#;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(head.as_bytes()).await.expect("head");
+            stream.write_all(body).await.expect("body");
+            String::from_utf8(buf[..n].to_vec()).expect("UTF-8")
+        });
+        let cfg = SecurityConfig {
+            rspamd_enabled: true,
+            rspamd_url: format!("http://{addr}/checkv2"),
+            ..SecurityConfig::default()
+        };
+        let env = ScanEnvelope {
+            mail_from: Some("jürgen@bücher.example".to_string()),
+            rcpts: vec!["søren@example.test".to_string()],
+            peer_ip: None,
+            helo: Some("bücher.example".to_string()),
+            hostname: None,
+            user: None,
+        };
+        let verdict = scan_message(&cfg, Bytes::from_static(b"Subject: hi\r\n\r\nbody"), &env)
+            .await
+            .expect("scan");
+        assert_eq!(verdict.action, ScanAction::Clean);
+        let request = server.await.expect("server");
+        assert!(request.contains(": jürgen@bücher.example\r\n"), "{request}");
+        assert!(request.contains(": søren@example.test\r\n"), "{request}");
     }
 
     #[tokio::test]
