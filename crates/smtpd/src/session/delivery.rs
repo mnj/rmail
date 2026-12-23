@@ -5,12 +5,14 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use bytes::Bytes;
 use rmail_common::dav::imip::Verified;
 use rmail_common::mail_auth::{AuthenticationResults, AuthenticationScope};
+use rmail_common::turns::Turns;
 use rmail_common::{db, imap_state, metrics, relay_form, trace_headers};
 
 use super::filter::{self, Filter};
@@ -36,6 +38,8 @@ pub(super) struct DeliveryReport {
     postponed: Vec<(String, Vec<String>)>,
     /// Time spent on Sieve scripts, waiting for a turn included.
     filtering: Duration,
+    /// Time spent waiting to write to mailboxes.
+    waiting: Duration,
 }
 
 impl DeliveryReport {
@@ -48,6 +52,7 @@ impl DeliveryReport {
             refusals: Vec::new(),
             postponed: Vec::new(),
             filtering: Duration::ZERO,
+            waiting: Duration::ZERO,
         }
     }
 
@@ -225,7 +230,7 @@ impl Session {
         self.settle_refusals(&mail_root, data, &stored, &mut report)
             .await;
         if report.any_accepted() {
-            self.journal(&mail_root, data, &report).await;
+            self.journal(&mail_root, data, &mut report).await;
         }
         report
     }
@@ -392,7 +397,7 @@ impl Session {
     /// A journal copy for each domain whose mail is archived and that
     /// sent (authenticated sender) or received (local recipient) this
     /// message. Failures are logged; the delivery itself stands.
-    async fn journal(&self, mail_root: &Path, data: &Bytes, report: &DeliveryReport) {
+    async fn journal(&self, mail_root: &Path, data: &Bytes, report: &mut DeliveryReport) {
         let Some(db_path) = self.db_path.clone() else {
             return;
         };
@@ -424,52 +429,55 @@ impl Session {
         }
         let sender = self.tx.mail_from.clone().unwrap_or_default();
         let recipients = self.tx.rcpts.clone();
-        let (root, data) = (mail_root.to_path_buf(), data.to_vec());
-        let outcome = tokio::task::spawn_blocking(move || -> Vec<String> {
-            let mut errors = Vec::new();
-            for domain in domains {
-                let archive = match rmail_common::journal::archive_of(Path::new(&db_path), &domain)
-                {
-                    Ok(Some(archive)) => archive,
-                    Ok(None) => continue,
-                    Err(error) => {
-                        errors.push(format!("{domain}: {error:#}"));
-                        continue;
-                    }
-                };
-                // The archive already has the message when it was a recipient.
-                if recipients.iter().any(|r| r.eq_ignore_ascii_case(&archive)) {
+        for domain in domains {
+            let (db_path, of) = (db_path.clone(), domain.clone());
+            let archive = tokio::task::spawn_blocking(move || {
+                rmail_common::journal::archive_of(Path::new(&db_path), &of)
+            })
+            .await
+            .unwrap_or_else(|error| Err(error.into()));
+            let archive = match archive {
+                Ok(Some(archive)) => archive,
+                Ok(None) => continue,
+                Err(error) => {
+                    session_log!(self, "error", "journal_failed", { "message_id": self.message_id, "error": format!("{domain}: {error:#}") });
                     continue;
                 }
-                let direction = match (
-                    sender_domain.as_deref() == Some(domain.as_str()),
-                    receiving.contains(&domain),
-                ) {
-                    (true, true) => rmail_common::journal::Direction::Internal,
-                    (true, false) => rmail_common::journal::Direction::Outbound,
-                    _ => rmail_common::journal::Direction::Inbound,
-                };
-                let copy = rmail_common::journal::journal_copy(
-                    &data,
-                    direction,
-                    &domain,
-                    &sender,
-                    &recipients,
-                );
-                let Some((local, archive_domain)) = archive.split_once('@') else {
-                    continue;
-                };
-                if let Err(error) =
-                    rmail_common::imap_state::deliver_message(&root, archive_domain, local, &copy)
-                {
-                    errors.push(format!("{domain} to {archive}: {error:#}"));
-                }
+            };
+            // The archive already has the message when it was a recipient.
+            if recipients.iter().any(|r| r.eq_ignore_ascii_case(&archive)) {
+                continue;
             }
-            errors
-        })
-        .await;
-        for error in outcome.unwrap_or_default() {
-            session_log!(self, "error", "journal_failed", { "message_id": self.message_id, "error": error });
+            let direction = match (
+                sender_domain.as_deref() == Some(domain.as_str()),
+                receiving.contains(&domain),
+            ) {
+                (true, true) => rmail_common::journal::Direction::Internal,
+                (true, false) => rmail_common::journal::Direction::Outbound,
+                _ => rmail_common::journal::Direction::Inbound,
+            };
+            let Some((local, archive_domain)) = archive.split_once('@') else {
+                continue;
+            };
+            let (local, archive_domain) = (local.to_string(), archive_domain.to_string());
+            let (root, data) = (mail_root.to_path_buf(), data.clone());
+            let (of, sender, recipients) = (domain.clone(), sender.clone(), recipients.clone());
+            // All of a domain's mail goes to this one account.
+            let stored = self
+                .store_blocking(&archive, report, move || {
+                    let copy = rmail_common::journal::journal_copy(
+                        &data,
+                        direction,
+                        &of,
+                        &sender,
+                        &recipients,
+                    );
+                    imap_state::deliver_message(&root, &archive_domain, &local, &copy)
+                })
+                .await;
+            if let Err(error) = stored {
+                session_log!(self, "error", "journal_failed", { "message_id": self.message_id, "error": format!("{domain} to {archive}: {error:#}") });
+            }
         }
     }
 
@@ -539,6 +547,7 @@ impl Session {
                 folder,
                 stored,
                 Vec::new(),
+                report,
             )
             .await;
         let stored = self
@@ -779,6 +788,7 @@ impl Session {
                     "INBOX",
                     filed,
                     flags.clone(),
+                    report,
                 )
                 .await
             } else {
@@ -791,24 +801,33 @@ impl Session {
                     special_use.as_deref(),
                     filed,
                     flags.clone(),
+                    report,
                 )
                 .await
             };
             // A folder that cannot be used falls back to the inbox (RFC 5228
-            // section 4.1); a full mailbox does not.
+            // section 4.1); a full or busy mailbox does not.
             if let Err(error) = &result
                 && folder != "INBOX"
-                && error
-                    .downcast_ref::<imap_state::StorageQuotaExceeded>()
-                    .is_none()
+                && !error.is::<imap_state::StorageQuotaExceeded>()
+                && !error.is::<StoreBusy>()
             {
                 session_log!(self, "warn", "sieve_fileinto_failed", { "rcpt": rcpt, "folder": folder, "error": format!("{error:#}") });
                 target = "INBOX".to_string();
                 result = self
-                    .sieve_store(mail_root, domain, local, quota_bytes, "INBOX", filed, flags)
+                    .sieve_store(
+                        mail_root,
+                        domain,
+                        local,
+                        quota_bytes,
+                        "INBOX",
+                        filed,
+                        flags,
+                        report,
+                    )
                     .await;
             }
-            kept |= self
+            let stored = self
                 .finish_local(
                     mail_root,
                     rcpt,
@@ -820,6 +839,7 @@ impl Session {
                     report,
                 )
                 .await;
+            kept |= stored;
         }
         if own_copies && !kept {
             if !redirects.is_empty() {
@@ -845,6 +865,7 @@ impl Session {
                     "INBOX",
                     filed,
                     Vec::new(),
+                    report,
                 )
                 .await;
             kept = self
@@ -950,14 +971,16 @@ impl Session {
         folder: &str,
         data: &Bytes,
         flags: Vec<String>,
+        report: &mut DeliveryReport,
     ) -> Result<Option<u64>> {
+        let account = format!("{local}@{domain}");
         let (root, domain, local) = (
             mail_root.to_path_buf(),
             domain.to_string(),
             local.to_string(),
         );
         let (folder, data) = (folder.to_string(), data.clone());
-        store_blocking(move || {
+        self.store_blocking(&account, report, move || {
             imap_state::set_storage_quota(&root, &domain, &local, quota_bytes)?;
             let (_uidvalidity, uid) =
                 imap_state::deliver_message_to(&root, &domain, &local, &folder, &data, flags)?;
@@ -977,20 +1000,55 @@ impl Session {
         special_use: Option<&str>,
         data: &Bytes,
         flags: Vec<String>,
+        report: &mut DeliveryReport,
     ) -> Result<Option<u64>> {
-        let (root, domain_name, user, name) = (
+        let account = format!("{local}@{domain}");
+        let (root, domain, local) = (
             mail_root.to_path_buf(),
             domain.to_string(),
             local.to_string(),
-            folder.to_string(),
         );
+        let (folder, data) = (folder.to_string(), data.clone());
         let special_use = special_use.map(str::to_string);
-        store_blocking(move || {
-            filter::ensure_folder(&root, &domain_name, &user, &name, special_use.as_deref())
+        self.store_blocking(&account, report, move || {
+            filter::ensure_folder(&root, &domain, &local, &folder, special_use.as_deref())?;
+            imap_state::set_storage_quota(&root, &domain, &local, quota_bytes)?;
+            let (_uidvalidity, uid) =
+                imap_state::deliver_message_to(&root, &domain, &local, &folder, &data, flags)?;
+            Ok(Some(uid))
         })
-        .await?;
-        self.sieve_store(mail_root, domain, local, quota_bytes, folder, data, flags)
-            .await
+        .await
+    }
+
+    /// Run a write to `account`'s mailboxes on a blocking thread, when it is
+    /// the account's turn and one of [`MAX_CONCURRENT_STORES`] is free.
+    async fn store_blocking<T: Send + 'static>(
+        &self,
+        account: &str,
+        report: &mut DeliveryReport,
+        write: impl FnOnce() -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let patience = MAX_STORE_WAIT.saturating_sub(report.waiting);
+        let sessions = self.security.smtp_max_concurrent_sessions / 4;
+        let started = Instant::now();
+        let turn = async {
+            let turn = ACCOUNT_STORES
+                .take(account, patience, sessions.max(1))
+                .await?;
+            Some((turn, STORES.acquire().await.ok()?))
+        };
+        let turn = tokio::time::timeout(patience, turn).await;
+        report.waiting += started.elapsed();
+        let Ok(Some(turn)) = turn else {
+            return Err(StoreBusy.into());
+        };
+        tokio::task::spawn_blocking(move || {
+            // Held by the write itself: it goes on when the session is
+            // dropped.
+            let _turn = turn;
+            write()
+        })
+        .await?
     }
 
     /// Send a vacation auto-reply at most once per sender and period.
@@ -1173,19 +1231,28 @@ fn out_of_space(db_path: &str, mail_root: &Path, mailbox: &db::Mailbox, size: u6
 const MAX_CONCURRENT_STORES: usize = 64;
 static STORES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(MAX_CONCURRENT_STORES);
 
-/// Run a mailbox write on a blocking thread, at most
-/// [`MAX_CONCURRENT_STORES`] at a time.
-async fn store_blocking<T: Send + 'static>(
-    write: impl FnOnce() -> Result<T> + Send + 'static,
-) -> Result<T> {
-    let permit = STORES.acquire().await?;
-    tokio::task::spawn_blocking(move || {
-        // Held by the write itself: it goes on when the session is dropped.
-        let _permit = permit;
-        write()
-    })
-    .await?
+/// Writes to one account's mailboxes. They exclude each other anyway, so more
+/// at once would only fill the places others need and run into SQLite's
+/// timeouts.
+pub(crate) static ACCOUNT_STORES: LazyLock<Turns> = LazyLock::new(|| Turns::new(1));
+
+/// How long a message may wait to be written to its recipients' mailboxes,
+/// all in all. Clients wait ten minutes for the reply (RFC 5321 section
+/// 4.5.3.2.6), some less, and then send the message again to everyone.
+const MAX_STORE_WAIT: Duration = Duration::from_secs(120);
+
+/// The account has too many messages waiting, or this one waited too long.
+/// The client is told to come back.
+#[derive(Debug)]
+struct StoreBusy;
+
+impl std::fmt::Display for StoreBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("too many messages wait to be stored")
+    }
 }
+
+impl std::error::Error for StoreBusy {}
 
 /// True when `address` names the recipient itself. Recipients are already
 /// canonical (ASCII domain), so `address` is compared in that form too.

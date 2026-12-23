@@ -1,6 +1,7 @@
 //! Session-level tests driving `process_stream` over in-memory streams.
 mod inbound;
 mod sieve;
+mod storing;
 
 use super::{
     ConnectionTrace, ReplyTraceState, ReplyTrackingStream, SmtpService, TRACKING_TEST_EVENTS,

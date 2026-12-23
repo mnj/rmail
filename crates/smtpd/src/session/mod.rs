@@ -45,6 +45,8 @@ use crate::{
 };
 
 #[cfg(test)]
+pub(crate) use delivery::ACCOUNT_STORES;
+#[cfg(test)]
 pub(crate) use delivery::is_forwarded_recipient;
 #[cfg(test)]
 pub(crate) use message::test_results;

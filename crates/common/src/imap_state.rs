@@ -2479,28 +2479,32 @@ fn append_message_internal(
     recent: bool,
 ) -> Result<(u64, u64)> {
     let name = normalize_mailbox_name(mailbox)?;
-    let conn = open_account(maildir_root, domain, localpart)?;
-    if folder_id(&conn, &name)?.is_none() {
-        anyhow::bail!("destination mailbox does not exist");
+    {
+        // Checked again when it is published; this only avoids writing a
+        // message that has no place or does not fit.
+        let conn = open_account(maildir_root, domain, localpart)?;
+        if folder_id(&conn, &name)?.is_none() {
+            anyhow::bail!("destination mailbox does not exist");
+        }
+        enforce_storage_quota(&conn, data.len() as u64)?;
     }
-    // Checked again when it is published; this only avoids writing a message
-    // that does not fit.
-    enforce_storage_quota(&conn, data.len() as u64)?;
-    // Written and synced before the write lock is taken, which a slow disk
-    // would otherwise keep from every other session.
+    // Written and synced without the write lock and without one of the
+    // account's few connections, which a slow disk would otherwise keep from
+    // every other session.
     let path = append_staging_path(maildir_root, domain, localpart)?;
     let staging_guard = FileMutationGuard::copied(path.clone());
     let mut file = fs::File::create(&path)?;
     file.write_all(data)?;
     file.sync_all()?;
     drop(file);
+    hooks::at("append:synced");
     let staged = vec![StagedAppend {
         path,
         flags,
         internal_date,
     }];
     let (uidvalidity, uids) =
-        publish_staged(conn, maildir_root, domain, localpart, &name, staged, recent)?;
+        publish_staged(maildir_root, domain, localpart, &name, staged, recent)?;
     staging_guard.commit();
     Ok((uidvalidity, uids[0]))
 }
@@ -2564,12 +2568,10 @@ pub fn publish_staged_appends(
     staged: Vec<StagedAppend>,
 ) -> Result<(u64, Vec<u64>)> {
     let name = normalize_mailbox_name(mailbox)?;
-    let conn = open_account(maildir_root, domain, localpart)?;
-    publish_staged(conn, maildir_root, domain, localpart, &name, staged, false)
+    publish_staged(maildir_root, domain, localpart, &name, staged, false)
 }
 
 fn publish_staged(
-    mut conn: SqliteConnection,
     maildir_root: &Path,
     domain: &str,
     localpart: &str,
@@ -2577,7 +2579,10 @@ fn publish_staged(
     staged: Vec<StagedAppend>,
     recent: bool,
 ) -> Result<(u64, Vec<u64>)> {
+    // Before the account is opened, which would make a new one in place of
+    // one that was removed meanwhile, staged files and all.
     let metadata = validate_staged_appends(maildir_root, domain, localpart, &staged)?;
+    let mut conn = open_account(maildir_root, domain, localpart)?;
     // Count and number what other programs delivered first. Not inside the
     // transaction: importing a large folder there would hold the write lock.
     if folder_id(&conn, name)?.is_some() {

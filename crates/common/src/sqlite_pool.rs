@@ -61,6 +61,15 @@ fn connection_inner(path: &Path) -> Result<SqliteConnection> {
     }
 }
 
+/// How many connections to `path` are in use.
+#[cfg(test)]
+pub(crate) fn in_use(path: &Path) -> u32 {
+    POOLS.get(path).map_or(0, |pool| {
+        let state = pool.state();
+        state.connections - state.idle_connections
+    })
+}
+
 /// Whether the file the connection has open is no longer the one at its path.
 pub fn file_replaced(connection: &rusqlite::Connection) -> bool {
     let mut moved: std::ffi::c_int = 0;

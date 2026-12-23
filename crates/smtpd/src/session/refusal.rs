@@ -114,7 +114,16 @@ impl Session {
             report.failed(rcpt, TEMPORARY_FAILURE);
             let started = Instant::now();
             let result = self
-                .sieve_store(mail_root, domain, local, quota, "INBOX", stored, Vec::new())
+                .sieve_store(
+                    mail_root,
+                    domain,
+                    local,
+                    quota,
+                    "INBOX",
+                    stored,
+                    Vec::new(),
+                    report,
+                )
                 .await;
             self.finish_local(
                 mail_root,

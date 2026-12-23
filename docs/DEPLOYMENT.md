@@ -915,6 +915,10 @@ minutes; inactive database pools are evicted after fifteen minutes, and at most 
 database pools are retained. This bounds file descriptors and prevents concurrent IMAP, SMTP, and
 admin requests from creating a new connection for every command. A database that is replaced while
 the services run (one account restored from a backup) is noticed the next time it is used.
+Messages for one account are written one after the other, and 64 accounts at a time, so a burst to
+one of them does not hold up the rest. A message waits for its turn for up to two minutes, with at
+most a quarter of `smtp_max_concurrent_sessions` others for the same account; beyond that the
+client gets `451` and sends it again. IMAP `APPEND` takes turns in the same way, for a minute.
 Never copy a database over one that is in use: use `rmail_ctl backup restore`, which swaps it.
 
 Other programs may deliver into an account's Maildir (`tmp/`, then a rename into `new/`), move

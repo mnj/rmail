@@ -1,15 +1,15 @@
 //! Running the recipient's Sieve script: the account it asks about.
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use anyhow::Result;
 use bytes::Bytes;
+use rmail_common::turns::Turns;
 use rmail_common::{imap_state, sieve_duplicates};
 use rmail_sieve::{Error, Host, Message, Outcome, Script, TrackedId};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::Semaphore;
 
 /// Folders an account may have before scripts stop adding more. Folder names
 /// can come from the message (`fileinto "lists.${1}"`), so whoever writes to
@@ -66,8 +66,7 @@ static RUNS: Semaphore = Semaphore::const_new(MAX_CONCURRENT_RUNS);
 
 /// Of those, for one account: its script must not hold up others' mail.
 const MAX_ACCOUNT_RUNS: usize = 2;
-/// The accounts whose scripts run or wait to.
-static ACCOUNTS: LazyLock<Mutex<HashMap<String, Arc<Semaphore>>>> = LazyLock::new(Mutex::default);
+static ACCOUNT_RUNS: LazyLock<Turns> = LazyLock::new(|| Turns::new(MAX_ACCOUNT_RUNS));
 
 /// How long a message waits to be filtered. Clients give up after some
 /// minutes and send it again, to everyone; one that waited in vain is
@@ -75,46 +74,6 @@ static ACCOUNTS: LazyLock<Mutex<HashMap<String, Arc<Semaphore>>>> = LazyLock::ne
 const MAX_WAIT: Duration = Duration::from_secs(10);
 /// How long filtering one message for all its recipients may take.
 pub(super) const MAX_FILTERING: Duration = Duration::from_secs(120);
-
-/// One of an account's turns, or the wait for it.
-struct Turn {
-    account: String,
-    permit: Option<OwnedSemaphorePermit>,
-}
-
-impl Turn {
-    async fn take(account: &str) -> Self {
-        let turns = lock(&ACCOUNTS)
-            .entry(account.to_string())
-            .or_insert_with(|| Arc::new(Semaphore::new(MAX_ACCOUNT_RUNS)))
-            .clone();
-        let mut turn = Self {
-            account: account.to_string(),
-            permit: None,
-        };
-        turn.permit = turns.acquire_owned().await.ok();
-        turn
-    }
-}
-
-impl Drop for Turn {
-    fn drop(&mut self) {
-        let mut accounts = lock(&ACCOUNTS);
-        self.permit = None;
-        // Only the map holds it, so nobody runs or waits. New ones are
-        // handed out under the same lock.
-        if accounts
-            .get(&self.account)
-            .is_some_and(|turns| Arc::strong_count(turns) == 1)
-        {
-            accounts.remove(&self.account);
-        }
-    }
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
 
 /// Remember the message IDs a script asked about, once its actions are done.
 pub(super) async fn remember(db: String, account: String, ids: Vec<TrackedId>) -> Result<()> {
@@ -144,8 +103,12 @@ impl Filter {
         if patience.is_zero() {
             return Err(Error::Limit("filtering the message takes too long"));
         }
-        let turn = async { (Turn::take(&self.rcpt).await, RUNS.acquire().await) };
-        let Ok(turn) = tokio::time::timeout(patience.min(MAX_WAIT), turn).await else {
+        let patience = patience.min(MAX_WAIT);
+        let turn = async {
+            let turn = ACCOUNT_RUNS.take(&self.rcpt, patience, usize::MAX).await?;
+            Some((turn, RUNS.acquire().await.ok()?))
+        };
+        let Ok(Some(turn)) = tokio::time::timeout(patience, turn).await else {
             return Err(Error::Limit("too many scripts are running"));
         };
         tokio::task::spawn_blocking(move || {
@@ -216,7 +179,8 @@ mod tests {
     #[tokio::test]
     async fn an_account_has_few_turns() {
         let (busy, other) = ("busy@turns.test", "other@turns.test");
-        let taken = [Turn::take(busy).await, Turn::take(busy).await];
+        let take = || ACCOUNT_RUNS.take(busy, MAX_WAIT, 0);
+        let taken = [take().await.unwrap(), take().await.unwrap()];
         let patience = Duration::from_millis(100);
         let data = Bytes::from_static(b"Subject: x\r\n\r\nb");
         assert!(matches!(
@@ -230,11 +194,6 @@ mod tests {
             Err(Error::Limit(_))
         ));
         assert!(filter(busy).run(data, MAX_WAIT).await.is_ok());
-        assert!(
-            !lock(&ACCOUNTS)
-                .keys()
-                .any(|key| key.ends_with("@turns.test"))
-        );
     }
 
     #[test]
