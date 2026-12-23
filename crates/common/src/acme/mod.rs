@@ -318,7 +318,10 @@ pub struct AcmeStatus {
 }
 
 pub fn load_status(db_path: &str) -> Result<AcmeStatus> {
-    let conn = open(db_path)?;
+    load_status_in(&open(db_path)?)
+}
+
+pub(crate) fn load_status_in(conn: &Connection) -> Result<AcmeStatus> {
     let raw: Option<String> = conn
         .query_row("SELECT value FROM acme_state WHERE id = 1", [], |row| {
             row.get(0)

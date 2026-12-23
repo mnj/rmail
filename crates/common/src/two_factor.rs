@@ -194,7 +194,7 @@ impl Holder for String {
 pub struct Admin;
 
 /// Not an address, so no mailbox is filed under it.
-const ADMIN_KEY: &str = "admin console";
+pub(crate) const ADMIN_KEY: &str = "admin console";
 
 impl Holder for Admin {
     fn key(&self) -> Result<String> {

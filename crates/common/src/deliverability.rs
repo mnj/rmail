@@ -127,7 +127,7 @@ pub struct Deliverability {
 
 /// An address other servers could see mail arrive from: not private,
 /// loopback, link-local or carrier-grade NAT space.
-fn is_public(ip: IpAddr) -> bool {
+pub(crate) fn is_public(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
             let shared = v4.octets()[0] == 100 && (v4.octets()[1] & 0xc0) == 64;
@@ -352,7 +352,7 @@ fn outbound_addresses(port25: &Port25, host: &Host) -> Vec<(IpAddr, Source)> {
 /// Forward-confirmed reverse DNS: the address must reverse to a name, and
 /// that name must resolve back to the address. Receivers also compare the
 /// name with the one the server introduces itself as.
-async fn check_reverse(dns: &impl Dns, host: &Host, ip: IpAddr) -> Reverse {
+pub async fn check_reverse(dns: &impl Dns, host: &Host, ip: IpAddr) -> Reverse {
     let names = match dns.ptr(ip).await {
         Lookup::Found(names) => names,
         Lookup::Missing => {

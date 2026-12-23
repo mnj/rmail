@@ -822,6 +822,22 @@ pub async fn check_domain(
     .await
 }
 
+/// What to say about `records` when time ran out before they were looked up.
+pub fn unanswered(records: &[DnsRecord]) -> Vec<RecordCheck> {
+    records
+        .iter()
+        .map(|record| RecordCheck {
+            name: record.name.clone(),
+            kind: record.kind,
+            value: record.value.clone(),
+            need: Role::of(record).need(),
+            status: Status::Unknown,
+            published: Vec::new(),
+            detail: Some("DNS gave no answer in time.".to_string()),
+        })
+        .collect()
+}
+
 /// The process-wide resolver, as [`Dns`].
 pub struct SystemDns;
 

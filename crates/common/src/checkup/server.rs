@@ -1,0 +1,2027 @@
+//! The checks about the server as a whole.
+
+use std::collections::BTreeSet;
+use std::net::{IpAddr, SocketAddr};
+use std::path::Path;
+
+use crate::backup_state;
+use crate::config::ScannerFailureAction;
+use crate::dnscheck::{Lookup, Status};
+use crate::heartbeat::State;
+use crate::proxy::Network;
+
+use super::domains::{covers, or_unread};
+use super::local::{
+    CertificateFile, Disk, FAILED_DAYS, FEEDBACK_DAYS, INBOUND_DAYS, Local, UNUSED_DAYS,
+};
+use super::outbound::Finding;
+use super::probe::{Answer, Listener, Probes, listeners};
+use super::{Check, Fix, Outcome, SKIPPED, ago, days, listed, plural};
+
+const DAY: i64 = 86_400;
+const MIB: u64 = 1024 * 1024;
+const GIB: u64 = 1024 * MIB;
+/// A nightly backup may miss a night while the machine is down.
+const BACKUP_DAYS: i64 = 3;
+/// A message that waits longer than this is not just greylisted.
+const QUEUE_HOURS: i64 = 24;
+
+pub(super) fn checks(local: &Local, probes: Option<&Probes>) -> Vec<Check> {
+    let mut checks = vec![
+        services(local, probes),
+        receiving(local, probes),
+        inbound(local),
+        submission(local, probes),
+        reading(local, probes),
+    ];
+    checks.extend(other_listeners(local, probes));
+    checks.push(service_write_access(local));
+    checks.extend(restart_pending(local));
+    checks.push(version(local));
+    checks.push(certificate(local));
+    checks.extend(certificate_key(local));
+    checks.extend(certificate_in_use(local, probes));
+    checks.extend(certificate_renewal(local));
+    checks.push(plaintext_web(local));
+    checks.extend(plaintext_oauth(local));
+    checks.push(resolver(probes));
+    checks.push(host_name(local, probes));
+    checks.push(reverse_dns(local, probes));
+    checks.extend(outbound(local));
+    checks.push(admin(local));
+    checks.push(passwords(local));
+    checks.push(backup(local));
+    checks.push(offsite(local));
+    checks.extend(disks(local));
+    checks.push(files(local));
+    checks.push(queue(local));
+    checks.extend(relays(local));
+    checks.extend(quotas(local));
+    checks.push(app_passwords(local));
+    checks.push(catchalls(local));
+    checks.push(forged_mail(local));
+    checks.push(spam_filter(local, probes));
+    checks.push(sender_alignment(local));
+    checks.push(sending_limits(local));
+    checks.push(message_size(local));
+    checks.push(proxies(local));
+    checks.extend(lmtp(local));
+    checks.extend(feedback(local));
+    checks
+}
+
+/// Whether something noted at `then` still says how things are.
+pub(super) fn is_recent(now: i64, then: i64) -> bool {
+    now - then < DAY
+}
+
+fn quoted(text: &str) -> String {
+    if !text.is_empty()
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"@._-/:+".contains(&b))
+    {
+        text.to_string()
+    } else {
+        format!("'{}'", text.replace('\'', "'\\''"))
+    }
+}
+
+fn restart(services: &[&str]) -> String {
+    let units = services
+        .iter()
+        .map(|service| format!(" --unit {service}"))
+        .collect::<String>();
+    format!("sudo rmail_ctl service restart{units}")
+}
+
+// ---------------------------------------------------------------------------
+// Services and listeners
+
+/// What a service is called when talking to an administrator.
+fn described(service: &str) -> String {
+    let does = match service {
+        "smtpd" => "takes in mail",
+        "imapd" => "lets mail apps read mail",
+        "outbound" => "sends mail out",
+        "web" => "is the admin console and renews certificates",
+        "webmail" => "is mail in the browser",
+        "classifier" => "sorts mail",
+        _ => return service.to_string(),
+    };
+    format!("{service} (it {does})")
+}
+
+/// Services none of whose ports take connections.
+fn unreachable(probes: Option<&Probes>) -> BTreeSet<&'static str> {
+    let listeners = || {
+        probes
+            .into_iter()
+            .flat_map(|probes| &probes.ports.listeners)
+    };
+    let refused = |answer: &Answer| matches!(answer, Answer::Refused(_));
+    listeners()
+        .filter(|(_, answer)| refused(answer))
+        .map(|(listener, _)| listener.service)
+        .filter(|service| {
+            listeners()
+                .filter(|(listener, _)| listener.service == *service)
+                .all(|(_, answer)| refused(answer))
+        })
+        .collect()
+}
+
+/// Whether `service` is known to be down: it stopped reporting, or it never
+/// did and its ports are closed.
+fn is_down(service: &super::local::Service, unreachable: &BTreeSet<&str>) -> bool {
+    match service.state {
+        State::Running => false,
+        State::Stopped => true,
+        State::Unknown => unreachable.contains(service.name),
+    }
+}
+
+fn services(local: &Local, probes: Option<&Probes>) -> Check {
+    let unreachable = unreachable(probes);
+    let (id, title) = ("services", "Services");
+    let services = match or_unread(&local.services, id, title, "list of services") {
+        Ok(services) => services,
+        Err(check) => return *check,
+    };
+    let find = |state: &dyn Fn(&super::local::Service) -> bool| {
+        services
+            .iter()
+            .filter(|service| service.required && state(service))
+            .map(|service| service.name)
+            .collect::<Vec<_>>()
+    };
+    let start = |names: &[&str]| {
+        let units = names
+            .iter()
+            .map(|name| format!(" --unit {name}"))
+            .collect::<String>();
+        Fix::new("Start them. If they stop again, the log says why.")
+            .page("system")
+            .command(format!("sudo rmail_ctl service start{units}"))
+            .command(format!("sudo journalctl -u rmail_{} -n 50", names[0]))
+    };
+    let names =
+        |names: &[&str]| listed(&names.iter().map(|name| described(name)).collect::<Vec<_>>());
+    let stopped = find(&|service| is_down(service, &unreachable));
+    if !stopped.is_empty() {
+        let seen = services
+            .iter()
+            .filter(|service| stopped.contains(&service.name))
+            .filter_map(|service| service.last_seen)
+            .max()
+            .map(|at| format!(" The last sign of life was {}.", ago(local.now, at)))
+            .unwrap_or_default();
+        return Check::new(
+            id,
+            title,
+            Outcome::Problem,
+            format!("Not running: {}.{seen}", names(&stopped)),
+        )
+        .fix(start(&stopped));
+    }
+    let silent = find(&|service| service.state == State::Unknown);
+    if !silent.is_empty() {
+        return Check::new(
+            id,
+            title,
+            Outcome::Warning,
+            format!(
+                "Never heard from: {}. Either they have not been started on this server, or not since the last update.",
+                names(&silent)
+            ),
+        )
+        .fix(
+            start(&silent)
+                .setting("global.expected_services")
+                .also(" If you do not want one of them, take it off the list of expected services."),
+        );
+    }
+    Check::new(
+        id,
+        title,
+        Outcome::Ok,
+        "Every service this server needs has reported in the last minute or so.",
+    )
+}
+
+struct Port {
+    id: &'static str,
+    title: &'static str,
+    ok: &'static str,
+    kinds: &'static [&'static str],
+}
+
+fn is_local_only(address: SocketAddr) -> bool {
+    address.ip().is_loopback()
+}
+
+/// Whether the listeners of `port` answer. Without a `probes` it says that
+/// this was left out.
+fn answering(local: &Local, probes: Option<&Probes>, port: &Port) -> Check {
+    let check = |outcome, detail: String| Check::new(port.id, port.title, outcome, detail);
+    let Some(probes) = probes else {
+        return check(Outcome::NotChecked, SKIPPED.to_string());
+    };
+    let mine = probes
+        .ports
+        .listeners
+        .iter()
+        .filter(|(listener, _)| port.kinds.contains(&listener.kind))
+        .collect::<Vec<_>>();
+    if mine.is_empty() {
+        return check(
+            Outcome::NotChecked,
+            "The ports have not been tried since they were set.".to_string(),
+        );
+    }
+    let failed = mine
+        .iter()
+        .filter_map(|(listener, answer)| {
+            let reason = match answer {
+                Answer::Fine(_) | Answer::Unencrypted => return None,
+                Answer::Refused(error) => format!("does not take connections ({error})"),
+                Answer::Wrong(error) => format!("does not answer properly ({error})"),
+            };
+            Some((listener.service, format!("{} {reason}", listener.address)))
+        })
+        .collect::<Vec<_>>();
+    if failed.is_empty() {
+        return check(Outcome::Ok, port.ok.to_string());
+    }
+    let services = failed
+        .iter()
+        .map(|(service, _)| *service)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    let unreachable = unreachable(Some(probes));
+    let down = local.services.as_ref().is_ok_and(|all| {
+        services.iter().all(|name| {
+            all.iter().any(|service| {
+                service.name == *name && service.required && is_down(service, &unreachable)
+            })
+        })
+    });
+    if down {
+        return check(
+            Outcome::NotChecked,
+            format!("{} is not running; see \"Services\".", listed(&services)),
+        );
+    }
+    let failed = failed.into_iter().map(|(_, text)| text).collect::<Vec<_>>();
+    check(
+        Outcome::Problem,
+        format!("Tried from this server: {}.", listed(&failed)),
+    )
+    .fix(
+        Fix::new("The service may not have been restarted since the address was changed, or another program holds the port; then its log says so.")
+        .page("system")
+        .command(restart(&services))
+        .command(format!("sudo journalctl -u rmail_{} -n 50", services[0])),
+    )
+}
+
+fn configured(local: &Local, kinds: &[&str]) -> Vec<Listener> {
+    listeners(&local.config.global)
+        .into_iter()
+        .filter(|listener| kinds.contains(&listener.kind))
+        .collect()
+}
+
+fn from_outside(listeners: &[Listener]) -> bool {
+    listeners
+        .iter()
+        .any(|listener| !is_local_only(listener.address))
+}
+
+fn receiving(local: &Local, probes: Option<&Probes>) -> Check {
+    let port = Port {
+        id: "listener_smtp",
+        title: "Receiving mail (port 25)",
+        ok: "The service that takes mail from other servers answers on this machine.",
+        kinds: &["smtp"],
+    };
+    let answers = answering(local, probes, &port);
+    if answers.result == Outcome::Problem {
+        return answers;
+    }
+    let listeners = configured(local, port.kinds);
+    let detail = if !from_outside(&listeners) {
+        "Port 25 is only open to this machine itself, so no other server can deliver mail here."
+    } else if !listeners
+        .iter()
+        .any(|listener| listener.address.port() == 25)
+    {
+        "Mail is not taken on port 25. Other servers only ever try that port, so unless something passes it on, no mail arrives."
+    } else {
+        return answers;
+    };
+    Check::new(port.id, port.title, Outcome::Warning, detail).fix(
+        Fix::new("Listen on port 25 of every address, then restart smtpd.")
+            .setting("global.listeners.smtp")
+            .command("sudo rmail_ctl settings set global.listeners.smtp '[\"[::]:25\"]'")
+            .command(restart(&["smtpd"])),
+    )
+}
+
+/// The server cannot see itself from outside; what it can see is who came in.
+fn inbound(local: &Local) -> Check {
+    let (id, title) = ("inbound_reachable", "Reaching port 25 from the internet");
+    match &local.inbound {
+        Ok(Some(at)) => Check::new(
+            id,
+            title,
+            Outcome::Ok,
+            format!(
+                "A server on the internet connected {}, so mail can come in.",
+                ago(local.now, *at)
+            ),
+        ),
+        other => {
+            let host = local.config.global.server_hostname();
+            let why = match other {
+                Err(error) => format!("The record of connections could not be read ({error}), and"),
+                _ => format!(
+                    "No server on the internet has connected in the last {INBOUND_DAYS} days. That is normal for a new server, but"
+                ),
+            };
+            Check::new(
+                id,
+                title,
+                Outcome::NotChecked,
+                format!(
+                    "{why} a server cannot tell by itself whether a firewall or the provider blocks the port."
+                ),
+            )
+            .fix(
+                Fix::new("Send yourself a message from an account elsewhere, or run this on a computer in another network. \"220\" in the answer means it works; many home connections block the port on their side.")
+                    .command(format!("nc -w 10 {} 25", quoted(&host))),
+            )
+        }
+    }
+}
+
+fn submission(local: &Local, probes: Option<&Probes>) -> Check {
+    let port = Port {
+        id: "listener_submission",
+        title: "Sending from mail apps (ports 465 and 587)",
+        ok: "Mail apps can hand in mail over an encrypted connection.",
+        kinds: &["submission", "smtps"],
+    };
+    if from_outside(&configured(local, port.kinds)) {
+        return answering(local, probes, &port);
+    }
+    Check::new(
+        port.id,
+        port.title,
+        Outcome::Advice,
+        "Mail apps on phones and computers cannot send through this server, only webmail can.",
+    )
+    .fix(
+        Fix::new("Listen on port 465, which is encrypted from the start, then restart smtpd.")
+            .setting("global.listeners.smtps")
+            .command("sudo rmail_ctl settings set global.listeners.smtps '[\"[::]:465\"]'")
+            .command(restart(&["smtpd"])),
+    )
+}
+
+fn reading(local: &Local, probes: Option<&Probes>) -> Check {
+    let port = Port {
+        id: "listener_imap",
+        title: "Reading mail in apps (port 993)",
+        ok: "Mail apps can read mail over an encrypted connection.",
+        kinds: &["imap", "imaps"],
+    };
+    let answers = answering(local, probes, &port);
+    if answers.result == Outcome::Problem || from_outside(&configured(local, &["imaps"])) {
+        return answers;
+    }
+    let detail = if from_outside(&configured(local, &["imap"])) {
+        "Mail apps can only use port 143, where encryption starts after connecting. Port 993 is encrypted from the start, and is what most apps try first."
+    } else {
+        "Mail apps on phones and computers cannot read mail here, only webmail can."
+    };
+    Check::new(port.id, port.title, Outcome::Advice, detail).fix(
+        Fix::new("Listen on port 993, then restart imapd.")
+            .setting("global.listeners.imaps")
+            .command("sudo rmail_ctl settings set global.listeners.imaps '[\"[::]:993\"]'")
+            .command(restart(&["imapd"])),
+    )
+}
+
+fn other_listeners(local: &Local, probes: Option<&Probes>) -> Vec<Check> {
+    [
+        Port {
+            id: "listener_web",
+            title: "Webmail and the admin console",
+            ok: "Both answer on the addresses they are set to.",
+            kinds: &["webmail", "admin", "http"],
+        },
+        Port {
+            id: "listener_other",
+            title: "The other mail services",
+            ok: "Every other address the server is set to listen on answers.",
+            kinds: &["pop3", "pop3s", "managesieve", "lmtp"],
+        },
+    ]
+    .iter()
+    .filter(|port| !configured(local, port.kinds).is_empty())
+    .map(|port| answering(local, probes, port))
+    .collect()
+}
+
+fn service_write_access(local: &Local) -> Check {
+    let (id, title) = (
+        "service_write_access",
+        "The services' access to the data folders",
+    );
+    let services = match or_unread(&local.services, id, title, "list of services") {
+        Ok(services) => services,
+        Err(check) => return *check,
+    };
+    let known = services
+        .iter()
+        .filter_map(|service| Some((service.name, service.read_only.as_ref()?)))
+        .collect::<Vec<_>>();
+    if known.is_empty() {
+        return Check::new(
+            id,
+            title,
+            Outcome::NotChecked,
+            "No service is running on this machine whose view of the folders could be looked at.",
+        );
+    }
+    let blocked = known
+        .iter()
+        .filter(|(_, folders)| !folders.is_empty())
+        .collect::<Vec<_>>();
+    if blocked.is_empty() {
+        return Check::new(
+            id,
+            title,
+            Outcome::Ok,
+            "The mail folders and the database are writable for every running service.",
+        );
+    }
+    let folders = blocked
+        .iter()
+        .flat_map(|(_, folders)| folders.iter())
+        .collect::<BTreeSet<_>>();
+    let shown = folders
+        .iter()
+        .map(|folder| folder.display().to_string())
+        .collect::<Vec<_>>();
+    let names = blocked.iter().map(|(name, _)| *name).collect::<Vec<_>>();
+    let allow = shown
+        .iter()
+        .map(|folder| format!(" --allow {}", quoted(folder)))
+        .collect::<String>();
+    Check::new(
+        id,
+        title,
+        Outcome::Problem,
+        format!(
+            "{} may not write to {}, so mail cannot be stored there. Services are only allowed to write to the folders they were given, which matters after moving data to another disk.",
+            listed(&names),
+            listed(&shown)
+        ),
+    )
+    .fix(
+        Fix::new("Give the services access to the folders, then restart them.")
+            .command(format!("sudo rmail_ctl service paths{allow}"))
+            .command(restart(&names)),
+    )
+}
+
+fn restart_pending(local: &Local) -> Option<Check> {
+    let services = local.services.as_ref().ok()?;
+    let waiting = services
+        .iter()
+        .filter(|service| service.state == State::Running && !service.pending.is_empty())
+        .collect::<Vec<_>>();
+    if waiting.is_empty() {
+        return None;
+    }
+    let names = waiting
+        .iter()
+        .map(|service| service.name)
+        .collect::<Vec<_>>();
+    let settings = waiting
+        .iter()
+        .flat_map(|service| service.pending.iter().cloned())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    Some(
+        Check::new(
+            "restart_pending",
+            "Changed settings waiting for a restart",
+            Outcome::Warning,
+            format!(
+                "{} still {} with earlier values of {}.",
+                listed(&names),
+                if names.len() == 1 { "works" } else { "work" },
+                listed(&settings)
+            ),
+        )
+        .fix(
+            Fix::new("Restart them. Open connections are dropped; mail apps connect again by themselves.")
+                .page("settings")
+                .command(restart(&names)),
+        ),
+    )
+}
+
+fn version(local: &Local) -> Check {
+    let (id, title) = ("version", "Version in use");
+    let outdated = local
+        .services
+        .iter()
+        .flatten()
+        .filter(|service| service.outdated)
+        .map(|service| service.name)
+        .collect::<Vec<_>>();
+    if !outdated.is_empty() {
+        return Check::new(
+            id,
+            title,
+            Outcome::Warning,
+            format!(
+                "rMail was updated, but {} still {} the version from before, without its fixes.",
+                listed(&outdated),
+                if outdated.len() == 1 { "runs" } else { "run" }
+            ),
+        )
+        .fix(
+            Fix::new("Restart them.")
+                .page("system")
+                .command(restart(&outdated)),
+        );
+    }
+    Check::new(
+        id,
+        title,
+        Outcome::Ok,
+        format!(
+            "This is rMail {}. Whether there is a newer one is not looked up.",
+            env!("CARGO_PKG_VERSION")
+        ),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Certificate and encryption
+
+fn date(at: i64) -> String {
+    chrono::DateTime::from_timestamp(at, 0).map_or_else(
+        || "an unknown day".to_string(),
+        |at| at.format("%Y-%m-%d").to_string(),
+    )
+}
+
+fn new_certificate() -> Fix {
+    Fix::new("Turn on automatic certificates: Let's Encrypt issues them free of charge, and rMail renews them by itself.")
+        .page("certificates")
+        .command("sudo rmail_ctl settings set acme.enabled true")
+        .command("sudo rmail_ctl acme issue")
+}
+
+fn certificate(local: &Local) -> Check {
+    let (id, title) = ("certificate", "Certificate");
+    let check = |outcome, detail: String| Check::new(id, title, outcome, detail);
+    let info = match &local.certificate.file {
+        CertificateFile::Installed(info) => info,
+        CertificateFile::Unreadable(error) => {
+            return check(
+                Outcome::Problem,
+                format!("The certificate cannot be read ({error}), so no encrypted connection can be made."),
+            )
+            .fix(
+                Fix::new("Check the path, and that the rmail user can read the file.")
+                    .setting("global.tls_cert"),
+            );
+        }
+        CertificateFile::None => {
+            return check(
+                Outcome::Problem,
+                "There is no certificate, which proves to mail apps that they talk to your server and makes encryption possible. Mail apps cannot sign in without one.".to_string(),
+            )
+            .fix(new_certificate());
+        }
+    };
+    let now = local.now;
+    let host = local.config.global.server_hostname();
+    if info.not_after <= now {
+        return check(
+            Outcome::Problem,
+            format!(
+                "The certificate expired on {}. Mail apps refuse to connect or show a warning.",
+                date(info.not_after)
+            ),
+        )
+        .fix(new_certificate());
+    }
+    if info.not_before > now + 3600 {
+        return check(
+            Outcome::Problem,
+            format!(
+                "The certificate is only valid from {}. Either it was installed too early or this server's clock is wrong.",
+                date(info.not_before)
+            ),
+        )
+        .fix(Fix::new("Compare the time of the server with a clock.").command("timedatectl"));
+    }
+    if info.self_signed {
+        return check(
+            Outcome::Warning,
+            "The certificate was made by this server itself, so nobody can tell it from a forged one. Mail apps show a warning, and some refuse to connect.".to_string(),
+        )
+        .fix(new_certificate());
+    }
+    if !info.names.iter().any(|name| covers(name, &host)) {
+        return check(
+            Outcome::Warning,
+            format!(
+                "The certificate is for {}, but the server is called {host}. Mail apps warn about that or refuse to connect.",
+                if info.names.is_empty() { "no name at all".to_string() } else { listed(&info.names) }
+            ),
+        )
+        .fix(
+            Fix::new(format!("Get a certificate that includes {host}, or correct the server's name in the settings."))
+                .page("certificates"),
+        );
+    }
+    // Certificates last from days to a year, and are normally replaced when a
+    // third of that is left.
+    let left = info.not_after.saturating_sub(now);
+    if left < (14 * DAY).min(info.lifetime_secs() / 6) {
+        return check(
+            Outcome::Warning,
+            format!(
+                "The certificate expires on {}, in {}, and has not been replaced yet.",
+                date(info.not_after),
+                plural(days(left).max(0) as u64, "day")
+            ),
+        )
+        .fix(if local.config.acme.enabled {
+            Fix::new("See why the renewal does not work, and start it by hand.")
+                .page("certificates")
+                .command("sudo rmail_ctl acme issue")
+        } else {
+            new_certificate()
+        });
+    }
+    check(
+        Outcome::Ok,
+        format!(
+            "Issued by {} for {}, valid until {}.",
+            info.issuer,
+            listed(&info.names),
+            date(info.not_after)
+        ),
+    )
+}
+
+fn certificate_key(local: &Local) -> Vec<Check> {
+    let (id, title) = ("certificate_key", "The certificate's private key");
+    if !matches!(local.certificate.file, CertificateFile::Installed(_)) {
+        return Vec::new();
+    }
+    let path = local.certificate.key_path.display().to_string();
+    vec![if let Some(error) = &local.certificate.key_error {
+        Check::new(
+            id,
+            title,
+            Outcome::Problem,
+            format!("The services cannot use the certificate with its key {path}: {error}."),
+        )
+        .fix(
+            Fix::new("Check that the key belongs to the certificate and that the rmail user can read it.")
+                .setting("global.tls_key")
+                .command(format!("sudo ls -l {}", quoted(&path))),
+        )
+    } else if local.certificate.key_exposed {
+        Check::new(
+            id,
+            title,
+            Outcome::Problem,
+            format!("Every user and program on this machine can read {path}. Whoever has the key can pretend to be this server."),
+        )
+        .fix(
+            Fix::new("Take the access away. If others use this machine, get a new certificate with a new key as well.")
+                .command(format!("sudo chmod o-rwx {}", quoted(&path))),
+        )
+    } else {
+        Check::new(
+            id,
+            title,
+            Outcome::Ok,
+            "The key belongs to the certificate, and other users of the machine cannot read it.",
+        )
+    }]
+}
+
+/// Whether the services show the certificate that is installed.
+fn certificate_in_use(local: &Local, probes: Option<&Probes>) -> Option<Check> {
+    let (id, title) = ("certificate_in_use", "The certificate the services show");
+    if !matches!(local.certificate.file, CertificateFile::Installed(_))
+        || local.certificate.key_error.is_some()
+    {
+        return None;
+    }
+    let Some(probes) = probes else {
+        return Some(Check::new(id, title, Outcome::NotChecked, SKIPPED));
+    };
+    let mut old = BTreeSet::new();
+    let mut plain = BTreeSet::new();
+    let mut seen = false;
+    for (listener, answer) in &probes.ports.listeners {
+        match answer {
+            Answer::Fine(Some(shown)) => {
+                seen = true;
+                if *shown != local.certificate.der {
+                    old.insert(listener.service);
+                }
+            }
+            Answer::Unencrypted => {
+                plain.insert(listener.service);
+            }
+            _ => {}
+        }
+    }
+    let stale = old.union(&plain).copied().collect::<Vec<_>>();
+    Some(if !old.is_empty() {
+        Check::new(
+            id,
+            title,
+            Outcome::Warning,
+            format!(
+                "{} still shows another certificate than the one installed.",
+                listed(&stale)
+            ),
+        )
+        .fix(
+            Fix::new("Restart them.")
+                .page("system")
+                .command(restart(&stale)),
+        )
+    } else if !plain.is_empty() {
+        Check::new(
+            id,
+            title,
+            Outcome::Warning,
+            format!("{} does not offer encryption although there is a certificate, so mail travels in the open.", listed(&stale)),
+        )
+        .fix(Fix::new("Restart them.").page("system").command(restart(&stale)))
+    } else if seen {
+        Check::new(
+            id,
+            title,
+            Outcome::Ok,
+            "Every encrypted port that answers shows the installed certificate.",
+        )
+    } else {
+        Check::new(
+            id,
+            title,
+            Outcome::NotChecked,
+            "No encrypted port answered.",
+        )
+    })
+}
+
+fn certificate_renewal(local: &Local) -> Option<Check> {
+    let (id, title) = ("certificate_renewal", "Certificate renewal");
+    if !local.config.acme.enabled {
+        // Without one from an authority, that is the first thing to get.
+        let CertificateFile::Installed(info) = &local.certificate.file else {
+            return None;
+        };
+        return (!info.self_signed).then(|| {
+            Check::new(
+                id,
+                title,
+                Outcome::NotChecked,
+                format!(
+                    "rMail does not renew this certificate; it expires on {}. If another program such as certbot does, rMail picks up the new file by itself.",
+                    date(info.not_after)
+                ),
+            )
+            .fix(
+                Fix::new("If nothing renews it, turn on automatic certificates.")
+                    .page("certificates"),
+            )
+        });
+    }
+    let renewal = match or_unread(&local.renewal, id, title, "last renewal") {
+        Ok(renewal) => renewal,
+        Err(check) => return Some(*check),
+    };
+    if renewal.failures > 0 {
+        return Some(Check::new(
+            id,
+            title,
+            Outcome::Warning,
+            format!(
+                "The last {} to get a certificate failed{}. It is tried again by itself, but usually something has to be corrected first.",
+                plural(u64::from(renewal.failures), "attempt"),
+                renewal
+                    .error
+                    .as_ref()
+                    .map(|error| format!(": {error}"))
+                    .unwrap_or_default()
+            ),
+        )
+        .fix(
+            Fix::new("The certificates page shows each step of the last attempt. A test run changes nothing.")
+                .page("certificates")
+                .command("sudo rmail_ctl acme issue --test"),
+        ));
+    }
+    Some(match renewal.last_success {
+        Some(at) => Check::new(
+            id,
+            title,
+            Outcome::Ok,
+            format!(
+                "Automatic certificates are on, and it last worked {}.",
+                ago(local.now, at)
+            ),
+        ),
+        None => Check::new(
+            id,
+            title,
+            Outcome::NotChecked,
+            "Automatic certificates are on, but none has been requested yet.",
+        )
+        .fix(
+            Fix::new("The console requests it within the hour. To do it now:")
+                .page("certificates")
+                .command("sudo rmail_ctl acme issue"),
+        ),
+    })
+}
+
+/// The mail protocols refuse passwords without encryption by themselves; the
+/// web services can be told not to encrypt.
+fn plaintext_web(local: &Local) -> Check {
+    let (id, title) = ("plaintext_sign_in", "Encryption of passwords on the way");
+    let open = configured(local, &["webmail", "admin"])
+        .into_iter()
+        .filter(|listener| !is_local_only(listener.address))
+        .map(|listener| format!("{} on {}", listener.kind, listener.address))
+        .collect::<Vec<_>>();
+    if local.config.global.tls.web_http_only && !open.is_empty() {
+        return Check::new(
+            id,
+            title,
+            Outcome::Warning,
+            format!(
+                "{} can be reached from other machines without encryption. Anyone on the way can read the passwords that are typed in.",
+                listed(&open)
+            ),
+        )
+        .fix(
+            Fix::new("Turn encryption on for the web services. If a reverse proxy on this machine does the encryption, let them listen on 127.0.0.1 only.")
+                .setting("global.tls.web_http_only")
+                .command("sudo rmail_ctl settings set global.tls.web_http_only false")
+                .command(restart(&["web", "webmail"])),
+        );
+    }
+    Check::new(
+        id,
+        title,
+        Outcome::Ok,
+        "No service takes a password from another machine over an unencrypted connection.",
+    )
+}
+
+fn plaintext_oauth(local: &Local) -> Option<Check> {
+    let oauth = local.config.security.oauth.as_ref()?;
+    let url = reqwest::Url::parse(&oauth.introspection_url).ok()?;
+    let host = url.host_str()?.trim_matches(['[', ']']).to_string();
+    let here = host == "localhost" || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
+    (url.scheme() == "http" && !here).then(|| {
+        Check::new(
+            "plaintext_oauth",
+            "Encryption of sign-in tokens",
+            Outcome::Warning,
+            format!(
+                "Sign-in tokens are sent to {host} without encryption. Anyone on the way can read them and sign in as that person."
+            ),
+        )
+        .fix(
+            Fix::new("Use the https address of the identity provider.")
+                .setting("security.oauth.introspection_url"),
+        )
+    })
+}
+
+// ---------------------------------------------------------------------------
+// DNS and reputation
+
+fn resolver(probes: Option<&Probes>) -> Check {
+    let (id, title) = ("dns_resolver", "DNS lookups");
+    let Some(probes) = probes else {
+        return Check::new(id, title, Outcome::NotChecked, SKIPPED);
+    };
+    let records = || probes.domains.values().flat_map(|domain| &domain.records);
+    let answered = !matches!(probes.host.addresses, Lookup::Failed(_))
+        || records().any(|record| record.status != Status::Unknown);
+    if answered {
+        return Check::new(id, title, Outcome::Ok, "DNS answers.");
+    }
+    let error = match &probes.host.addresses {
+        Lookup::Failed(error) => error.as_str(),
+        _ => "no answer",
+    };
+    Check::new(
+        id,
+        title,
+        Outcome::Warning,
+        format!("No lookup got an answer ({error}). Without DNS no mail can be sent, and the checks that need it say nothing."),
+    )
+    .fix(
+        Fix::new("Check the name servers this machine is set to use, and its connection to the internet.")
+            .command("resolvectl status"),
+    )
+}
+
+fn host_name(local: &Local, probes: Option<&Probes>) -> Check {
+    let (id, title) = ("host_name", "The server's name");
+    let host = local.config.global.server_hostname();
+    let rename = || {
+        Fix::new("Give the server a full name such as mail.example.com, and add an address record (A, and AAAA for IPv6) for it at your DNS provider.")
+            .setting("global.hostname")
+            .command("sudo rmail_ctl settings set global.hostname mail.example.com")
+            .command(restart(&["smtpd", "outbound"]))
+    };
+    if !host.contains('.') || host.parse::<IpAddr>().is_ok() {
+        return Check::new(
+            id,
+            title,
+            Outcome::Problem,
+            format!("The server introduces itself as \"{host}\", which means nothing to others. Many refuse mail from a server without a proper name."),
+        )
+        .fix(rename());
+    }
+    let Some(probes) = probes else {
+        return Check::new(id, title, Outcome::NotChecked, SKIPPED);
+    };
+    match &probes.host.addresses {
+        Lookup::Found(addresses)
+            if addresses
+                .iter()
+                .any(|ip| crate::deliverability::is_public(*ip)) =>
+        {
+            Check::new(
+                id,
+                title,
+                Outcome::Ok,
+                format!(
+                    "{host} has the address {}.",
+                    listed(&addresses.iter().map(ToString::to_string).collect::<Vec<_>>())
+                ),
+            )
+        }
+        Lookup::Found(addresses) => Check::new(
+            id,
+            title,
+            Outcome::NotChecked,
+            format!(
+                "Seen from this machine, {host} has the address {}, which is only valid inside your own network. What the rest of the world sees cannot be told from here.",
+                listed(&addresses.iter().map(ToString::to_string).collect::<Vec<_>>())
+            ),
+        ),
+        Lookup::Missing => Check::new(
+            id,
+            title,
+            Outcome::Problem,
+            format!("{host} has no address in DNS, so neither mail apps nor other servers find this one."),
+        )
+        .fix(
+            Fix::new(format!(
+                "At your DNS provider, add an A record for {host} with this server's IPv4 address, and an AAAA record if it has an IPv6 address. If the name is wrong, correct it in the settings."
+            ))
+            .setting("global.hostname"),
+        ),
+        Lookup::Failed(error) => Check::new(
+            id,
+            title,
+            Outcome::NotChecked,
+            format!("The address of {host} could not be looked up: {error}"),
+        ),
+    }
+}
+
+const RELAYED: &str = "Your mail leaves through a relay, so what others think of this server's own address does not matter.";
+
+fn reverse_dns(local: &Local, probes: Option<&Probes>) -> Check {
+    let (id, title) = ("reverse_dns", "Name of the sending address (reverse DNS)");
+    let relay = match or_unread(&local.smarthost, id, title, "routes") {
+        Ok(relay) => relay,
+        Err(check) => return *check,
+    };
+    if relay.is_some() {
+        return Check::new(id, title, Outcome::Ok, RELAYED);
+    }
+    let Some(probes) = probes else {
+        return Check::new(id, title, Outcome::NotChecked, SKIPPED);
+    };
+    let of = |wanted: &[Status]| {
+        probes
+            .reverse
+            .iter()
+            .find(|(_, reverse)| wanted.contains(&reverse.status))
+            .map(|(ip, reverse)| {
+                reverse
+                    .detail
+                    .clone()
+                    .unwrap_or_else(|| format!("{ip} could not be looked up."))
+            })
+    };
+    let host = local.config.global.server_hostname();
+    let fix = || {
+        Fix::new(format!(
+            "Only whoever provides the address can set this, usually your hosting provider: look for \"reverse DNS\" or \"PTR\" in their panel and enter {host}."
+        ))
+        .page("delivery")
+    };
+    if let Some(detail) = of(&[Status::Missing, Status::Different, Status::Problem]) {
+        Check::new(
+            id,
+            title,
+            Outcome::Warning,
+            format!("{detail} Many servers refuse mail from an address without a matching name, or treat it as spam."),
+        )
+        .fix(fix())
+    } else if let Some(detail) = of(&[Status::Improve]) {
+        Check::new(id, title, Outcome::Advice, detail).fix(fix())
+    } else if let Some(detail) = of(&[Status::Unknown]) {
+        Check::new(id, title, Outcome::NotChecked, detail)
+    } else if probes.reverse.is_empty() {
+        Check::new(
+            id,
+            title,
+            Outcome::NotChecked,
+            "The public address that mail leaves from is not known.",
+        )
+    } else {
+        Check::new(
+            id,
+            title,
+            Outcome::Ok,
+            "The address mail is sent from leads back to this server's name.",
+        )
+    }
+}
+
+/// What the console's deliverability test found.
+fn outbound(local: &Local) -> Vec<Check> {
+    let checks = [
+        (
+            "outbound_port25",
+            "Reaching other mail servers (port 25)",
+            "Another mail server answered on port 25, so mail can be delivered.",
+        ),
+        (
+            "blocklists",
+            "Blocklists",
+            "None of the large blocklists has this server's address.",
+        ),
+    ];
+    let relayed = matches!(&local.smarthost, Ok(Some(_)));
+    checks
+        .into_iter()
+        .map(|(id, title, good)| {
+            if relayed {
+                return Check::new(id, title, Outcome::Ok, RELAYED);
+            }
+            let Some(seen) = local
+                .outbound
+                .as_ref()
+                .filter(|seen| is_recent(local.now, seen.at))
+            else {
+                return Check::new(
+                    id,
+                    title,
+                    Outcome::NotChecked,
+                    "This takes asking servers of others, which this check does not do. The admin console tests it every half hour while it runs, and has no result from the last day.",
+                )
+                .fix(
+                    Fix::new("Open the Delivery page of the console and test again.").page("delivery"),
+                );
+            };
+            let finding = if id == "blocklists" {
+                &seen.blocklists
+            } else {
+                &seen.port25
+            };
+            let when = ago(local.now, seen.at);
+            match finding {
+                Finding::Good(detail) => Check::new(
+                    id,
+                    title,
+                    Outcome::Ok,
+                    format!("{} Tested {when}.", detail.as_deref().unwrap_or(good)),
+                ),
+                Finding::Bad(detail) => {
+                    Check::new(id, title, Outcome::Problem, format!("{detail} Tested {when}."))
+                        .fix(if id == "blocklists" {
+                            Fix::new("Find out why first: look for an account that sends spam. Then ask the list to remove the address on its website.")
+                                .page("delivery")
+                        } else {
+                            Fix::new("Ask your hosting provider to open outgoing port 25, or send through a relay (a route for *).")
+                                .page("routing")
+                        })
+                }
+                Finding::Unknown(detail) => {
+                    Check::new(id, title, Outcome::NotChecked, format!("{detail} Tested {when}."))
+                }
+            }
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Accounts
+
+fn admin(local: &Local) -> Check {
+    let (id, title) = ("admin_two_factor", "Admin account");
+    let exposed = configured(local, &["admin"])
+        .iter()
+        .any(|listener| !is_local_only(listener.address));
+    let global = &local.config.global;
+    if global.web_admin_user.is_none() || global.web_admin_password_hash.is_none() {
+        return Check::new(
+            id,
+            title,
+            if exposed { Outcome::Warning } else { Outcome::Advice },
+            "Nobody has created the admin account of the console yet. Doing so takes a code that only this server shows.",
+        )
+        .fix(
+            Fix::new("Open the console and enter the code this prints.")
+                .command("sudo rmail_ctl setup-code"),
+        );
+    }
+    match or_unread(&local.admin_two_factor, id, title, "admin account") {
+        Err(check) => *check,
+        Ok(true) => Check::new(
+            id,
+            title,
+            Outcome::Ok,
+            "Signing in to the console takes a code from your phone as well as the password.",
+        ),
+        Ok(false) => Check::new(
+            id,
+            title,
+            if exposed { Outcome::Warning } else { Outcome::Advice },
+            format!(
+                "The admin password alone opens the console, and with it everybody's mail.{}",
+                if exposed {
+                    " The console can be reached from other machines, so anyone can try passwords."
+                } else {
+                    ""
+                }
+            ),
+        )
+        .fix(
+            Fix::new("Turn on two-factor sign-in under \"Admin account\". You need an authenticator app on your phone.")
+                .page("system"),
+        ),
+    }
+}
+
+fn passwords(local: &Local) -> Check {
+    let (id, title) = ("password_storage", "Stored passwords");
+    let accounts = match or_unread(&local.accounts, id, title, "accounts") {
+        Ok(accounts) => accounts,
+        Err(check) => return *check,
+    };
+    let command = |account: &str| format!("sudo rmail_ctl set-password {}", quoted(account));
+    if let Some(first) = accounts.unusable.first() {
+        return Check::new(
+            id,
+            title,
+            Outcome::Warning,
+            format!(
+                "The stored password of {} is in a form this server cannot check, so they cannot sign in.",
+                listed(&accounts.unusable)
+            ),
+        )
+        .fix(
+            Fix::new("Set a new password for each of them.")
+                .page("accounts")
+                .command(command(first)),
+        );
+    }
+    if let Some(first) = accounts.weak.first() {
+        return Check::new(
+            id,
+            title,
+            Outcome::Warning,
+            format!(
+                "The password of {} is stored with too little protection: whoever gets hold of the database or a backup could work it out.",
+                listed(&accounts.weak)
+            ),
+        )
+        .fix(
+            Fix::new("Set the passwords again; that stores them the current way.")
+                .page("accounts")
+                .command(command(first)),
+        );
+    }
+    Check::new(
+        id,
+        title,
+        Outcome::Ok,
+        "Passwords cannot be read from the database, and are slow to guess at (Argon2).",
+    )
+}
+
+fn app_passwords(local: &Local) -> Check {
+    let (id, title) = ("unused_app_passwords", "Forgotten app passwords");
+    let accounts = match or_unread(&local.accounts, id, title, "accounts") {
+        Ok(accounts) => accounts,
+        Err(check) => return *check,
+    };
+    if accounts.unused_app_passwords.is_empty() {
+        return Check::new(
+            id,
+            title,
+            Outcome::Ok,
+            format!("Every app password was used in the last {UNUSED_DAYS} days."),
+        );
+    }
+    let names = accounts
+        .unused_app_passwords
+        .iter()
+        .map(|(account, name)| {
+            if account == crate::two_factor::ADMIN_KEY {
+                format!("\"{name}\" of the admin console")
+            } else {
+                format!("\"{name}\" of {account}")
+            }
+        })
+        .collect::<Vec<_>>();
+    Check::new(
+        id,
+        title,
+        Outcome::Advice,
+        format!(
+            "Not used for over {UNUSED_DAYS} days: {}. A password on a phone that was sold or lost still works.",
+            listed(&names)
+        ),
+    )
+    .fix(Fix::new(
+        "Their owners can remove them in webmail under Settings, those of the console under System.",
+    ))
+}
+
+fn catchalls(local: &Local) -> Check {
+    let (id, title) = ("catchalls", "Catch-all addresses");
+    let accounts = match or_unread(&local.accounts, id, title, "accounts") {
+        Ok(accounts) => accounts,
+        Err(check) => return *check,
+    };
+    if accounts.catchalls.is_empty() {
+        return Check::new(
+            id,
+            title,
+            Outcome::Ok,
+            "Mail to an address that does not exist goes back to its sender.",
+        );
+    }
+    let names = accounts
+        .catchalls
+        .iter()
+        .map(|(domain, target)| format!("{domain} (to {target})"))
+        .collect::<Vec<_>>();
+    Check::new(
+        id,
+        title,
+        Outcome::Advice,
+        format!(
+            "A catch-all takes mail to any address of {}. Spammers try many addresses, and somebody who mistypes one is never told.",
+            listed(&names)
+        ),
+    )
+    .fix(Fix::new("Add aliases for the addresses that are used, then remove the catch-all.").page("routing"))
+}
+
+fn quotas(local: &Local) -> Option<Check> {
+    let full = &local.accounts.as_ref().ok()?.near_quota;
+    if full.is_empty() {
+        return None;
+    }
+    let names = full
+        .iter()
+        .map(|(account, percent)| format!("{account} ({percent}%)"))
+        .collect::<Vec<_>>();
+    Some(
+        Check::new(
+            "mailbox_quota",
+            "Full mailboxes",
+            Outcome::Warning,
+            format!(
+                "Nearly full: {}. Mail to a full mailbox is refused.",
+                listed(&names)
+            ),
+        )
+        .fix(Fix::new("Raise the quota, or have their owners delete mail.").page("accounts")),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Data
+
+fn backup(local: &Local) -> Check {
+    let (id, title) = ("backup", "Backup");
+    let backups = match or_unread(&local.backups, id, title, "record of backups") {
+        Ok(backups) => backups,
+        Err(check) => return *check,
+    };
+    let fix = || {
+        Fix::new(
+            "Turn on the nightly backup and make the first one now. Its log says why one failed.",
+        )
+        .command("sudo systemctl enable --now rmail_backup.timer")
+        .command("sudo systemctl start rmail_backup.service")
+        .command("sudo journalctl -u rmail_backup -n 50")
+    };
+    let Some(outcome) = &backups.local else {
+        return Check::new(
+            id,
+            title,
+            // One who backs up the whole machine in another way can say so.
+            Outcome::Advice,
+            "No backup by rMail is known. If the disk fails, all mail, accounts and settings are lost. If you back up this machine in another way, dismiss this.",
+        )
+        .fix(fix());
+    };
+    match judge_backup(local.now, outcome) {
+        Ok(at) => Check::new(
+            id,
+            title,
+            Outcome::Ok,
+            format!(
+                "The last one was made {}, in {}.",
+                ago(local.now, at),
+                outcome.place
+            ),
+        ),
+        Err(reason) => Check::new(
+            id,
+            title,
+            Outcome::Warning,
+            format!("{reason} Newer mail would be lost with the disk."),
+        )
+        .fix(fix()),
+    }
+}
+
+fn judge_backup(now: i64, outcome: &backup_state::Outcome) -> Result<i64, String> {
+    let last = match outcome.last_success {
+        Some(at) => format!("The last one that worked was {}.", ago(now, at)),
+        None => "None has worked so far.".to_string(),
+    };
+    if let Some(at) = outcome.last_failure {
+        return Err(format!("The backup failed {}. {last}", ago(now, at)));
+    }
+    match outcome.last_success {
+        Some(at) if now - at <= BACKUP_DAYS * DAY => Ok(at),
+        _ => Err(last),
+    }
+}
+
+fn offsite(local: &Local) -> Check {
+    let (id, title) = ("backup_offsite", "Copy of the backup elsewhere");
+    let backups = match or_unread(&local.backups, id, title, "record of backups") {
+        Ok(backups) => backups,
+        Err(check) => return *check,
+    };
+    let mail_root = Path::new(&local.config.global.mail_root);
+    let target = crate::offsite::target(&local.config.backup_upload, mail_root);
+    if matches!(target, Ok(None)) {
+        return Check::new(
+            id,
+            title,
+            Outcome::Advice,
+            "Backups stay on this machine. Fire, theft or somebody who breaks in can take them along with the mail.",
+        )
+        .fix(
+            Fix::new("Have each backup uploaded to storage somewhere else (S3, Azure or a server with SFTP).")
+                .setting("backup_upload.target"),
+        );
+    }
+    let fix = || {
+        Fix::new("Check the address and the credentials, then make a backup to try them.")
+            .setting("backup_upload.target")
+            .command("sudo rmail_ctl backup remote")
+            .command("sudo systemctl start rmail_backup.service")
+    };
+    let failed = match (&target, &backups.offsite) {
+        (Err(error), _) => format!("The storage for copies is not set up properly: {error:#}."),
+        (_, None) => {
+            return Check::new(
+                id,
+                title,
+                Outcome::NotChecked,
+                "Storage for copies is set up, but no backup has been uploaded since.",
+            )
+            .fix(fix());
+        }
+        (_, Some(outcome)) => match judge_backup(local.now, outcome) {
+            Ok(at) => {
+                return Check::new(
+                    id,
+                    title,
+                    Outcome::Ok,
+                    format!(
+                        "The last copy was uploaded {}, to {}.",
+                        ago(local.now, at),
+                        outcome.place
+                    ),
+                );
+            }
+            Err(reason) => reason,
+        },
+    };
+    Check::new(
+        id,
+        title,
+        Outcome::Warning,
+        format!("The copies elsewhere are not up to date. {failed}"),
+    )
+    .fix(fix())
+}
+
+fn size(bytes: u64) -> String {
+    match bytes {
+        0..GIB => format!("{} MiB", bytes / MIB),
+        GIB..1_099_511_627_776 => format!("{:.1} GiB", bytes as f64 / GIB as f64),
+        _ => format!("{:.1} TiB", bytes as f64 / (1024 * GIB) as f64),
+    }
+}
+
+fn disks(local: &Local) -> Vec<Check> {
+    let title = "Disk space";
+    let judge = |disk: &Disk| {
+        let percent = disk.free.saturating_mul(100) / disk.total.max(1);
+        let few_entries = disk.free_inodes.is_some_and(|percent| percent < 5);
+        if disk.free < 200 * MIB || (percent < 1 && disk.free < 2 * GIB) {
+            Outcome::Problem
+        } else if disk.free < GIB || (percent < 10 && disk.free < 20 * GIB) || few_entries {
+            Outcome::Warning
+        } else {
+            Outcome::Ok
+        }
+    };
+    let described = |disk: &Disk| {
+        format!(
+            "{} of {} are free where {} {} kept ({})",
+            size(disk.free),
+            size(disk.total),
+            disk.holds.join(" and "),
+            if disk.holds == ["mail"] { "is" } else { "are" },
+            disk.path.display()
+        )
+    };
+    let mut checks = Vec::new();
+    if let Some(error) = local.disks.iter().find_map(|disk| disk.as_ref().err()) {
+        checks.push(super::domains::unread(
+            "disk_space",
+            title,
+            "free space",
+            error,
+        ));
+    } else {
+        let disks = local.disks.iter().flatten().collect::<Vec<_>>();
+        let worst = disks
+            .iter()
+            .map(|disk| judge(disk))
+            .min()
+            .unwrap_or(Outcome::NotChecked);
+        let shown = disks
+            .iter()
+            .filter(|disk| judge(disk) == worst)
+            .map(|disk| described(disk))
+            .collect::<Vec<_>>();
+        let entries = worst == Outcome::Warning
+            && disks
+                .iter()
+                .any(|disk| disk.free_inodes.is_some_and(|percent| percent < 5));
+        let detail = format!("{}.", listed(&shown));
+        checks.push(if worst == Outcome::Ok {
+            Check::new("disk_space", title, worst, detail)
+        } else {
+            Check::new(
+                "disk_space",
+                title,
+                worst,
+                format!(
+                    "{detail} {}When it is full, no mail can be received.",
+                    if entries {
+                        "There is also little room for more files, however small. "
+                    } else {
+                        ""
+                    }
+                ),
+            )
+            .fix(
+                Fix::new(
+                    "Make room, or move the mail to a larger disk. This shows what takes the most.",
+                )
+                .command(format!(
+                    "sudo du -xh --max-depth=2 {} | sort -h | tail",
+                    quoted(&local.config.global.mail_root)
+                )),
+            )
+        });
+    }
+    checks
+}
+
+fn files(local: &Local) -> Check {
+    let (id, title) = ("data_permissions", "Access to the stored data");
+    let files = match or_unread(&local.files, id, title, "permissions of the data") {
+        Ok(files) => files,
+        Err(check) => return *check,
+    };
+    let shown = |paths: &[std::path::PathBuf]| {
+        listed(
+            &paths
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect::<Vec<_>>(),
+        )
+    };
+    let arguments = |paths: &[std::path::PathBuf]| {
+        paths
+            .iter()
+            .take(20)
+            .map(|path| format!(" {}", quoted(&path.display().to_string())))
+            .collect::<String>()
+    };
+    if !files.exposed.is_empty() {
+        return Check::new(
+            id,
+            title,
+            Outcome::Problem,
+            format!(
+                "Every user and program on this machine can read {}, which holds mail or passwords.",
+                shown(&files.exposed)
+            ),
+        )
+        .fix(
+            Fix::new("Take the access away from everyone else.")
+                .command(format!("sudo chmod -R o-rwx{}", arguments(&files.exposed))),
+        );
+    }
+    if !files.foreign.is_empty() {
+        return Check::new(
+            id,
+            title,
+            Outcome::Warning,
+            format!(
+                "{} {} to another user than the rest of the mail, so the services may not be able to change {}. That happens when files are copied as root.",
+                shown(&files.foreign),
+                if files.foreign.len() == 1 { "belongs" } else { "belong" },
+                if files.foreign.len() == 1 { "it" } else { "them" },
+            ),
+        )
+        .fix(
+            Fix::new("Give them to the user that owns the mail folder.").command(format!(
+                "sudo chown -R --reference={}{}",
+                quoted(&local.config.global.mail_root),
+                arguments(&files.foreign)
+            )),
+        );
+    }
+    Check::new(
+        id,
+        title,
+        Outcome::Ok,
+        "The mail folders and the database belong to the server's user, and others cannot read them.",
+    )
+}
+
+fn queue(local: &Local) -> Check {
+    let (id, title) = ("queue", "Outgoing mail");
+    let queue = match or_unread(&local.queue, id, title, "queue") {
+        Ok(queue) => queue,
+        Err(check) => return *check,
+    };
+    let fix = || {
+        Fix::new("The Delivery page shows what each receiving server said, and can try again.")
+            .page("delivery")
+            .command("sudo rmail_queuectl list")
+    };
+    let late = queue
+        .oldest
+        .filter(|at| local.now - at > QUEUE_HOURS * 3600 && queue.retrying > 0);
+    if let Some(at) = late {
+        let said = queue
+            .last_error
+            .as_ref()
+            .map(|error| format!(" The last answer for it was: {}", super::clip(error, 300)))
+            .unwrap_or_default();
+        return Check::new(
+            id,
+            title,
+            Outcome::Warning,
+            format!(
+                "{} waiting to be sent, the oldest since {}.{said}",
+                if queue.waiting == 1 {
+                    "1 message is".to_string()
+                } else {
+                    format!("{} messages are", queue.waiting)
+                },
+                ago(local.now, at)
+            ),
+        )
+        .fix(fix());
+    }
+    if queue.failed > 0 {
+        return Check::new(
+            id,
+            title,
+            Outcome::Advice,
+            format!(
+                "{} could not be delivered in the last {FAILED_DAYS} days. The senders have been told. A few are normal, usually because of mistyped addresses.",
+                plural(queue.failed as u64, "message")
+            ),
+        )
+        .fix(
+            Fix::new("The Delivery page shows why each one failed.")
+                .page("delivery")
+                .command("sudo rmail_queuectl list --spool failed"),
+        );
+    }
+    Check::new(
+        id,
+        title,
+        Outcome::Ok,
+        match queue.waiting {
+            0 => "No message is waiting.".to_string(),
+            waiting => format!(
+                "{} on the way; none has been waiting for long.",
+                plural(waiting as u64, "message")
+            ),
+        },
+    )
+}
+
+fn relays(local: &Local) -> Option<Check> {
+    let (id, title) = ("relay_sign_in", "Sign-in at the relay");
+    let refusals = match or_unread(&local.refusals, id, title, "routes") {
+        Ok(refusals) => refusals,
+        Err(check) => return Some(*check),
+    };
+    let first = refusals.first()?;
+    let names = refusals
+        .iter()
+        .map(|refusal| {
+            if refusal.domain == "*" {
+                format!("{} (for all mail)", refusal.host)
+            } else {
+                format!("{} (for {})", refusal.host, refusal.domain)
+            }
+        })
+        .collect::<Vec<_>>();
+    Some(
+        Check::new(
+            id,
+            title,
+            Outcome::Problem,
+            format!(
+                "{} has refused the stored user name or password since {}. The mail waits in the queue until that is corrected.",
+                listed(&names),
+                ago(local.now, first.since)
+            ),
+        )
+        .fix(Fix::new("Enter the current password for the route.").page("routing")),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Protection
+
+fn forged_mail(local: &Local) -> Check {
+    let (id, title) = ("dmarc_enforcement", "Forged mail to you");
+    if local.config.global.enforce_dmarc == Some(true) {
+        return Check::new(
+            id,
+            title,
+            Outcome::Ok,
+            "Mail that pretends to be from a domain is refused or put in Junk when that domain asks for it.",
+        );
+    }
+    Check::new(
+        id,
+        title,
+        Outcome::Advice,
+        "Mail that pretends to be from your bank is delivered even when the bank's domain asks to refuse it. Following such requests stops most phishing.",
+    )
+    .fix(
+        Fix::new("Turn on DMARC enforcement, then restart smtpd.")
+            .setting("global.enforce_dmarc")
+            .command("sudo rmail_ctl settings set global.enforce_dmarc true")
+            .command(restart(&["smtpd"])),
+    )
+}
+
+fn spam_filter(local: &Local, probes: Option<&Probes>) -> Check {
+    let (id, title) = ("spam_filter", "Spam and virus filter");
+    let security = &local.config.security;
+    let scanning = security.clamav_enabled || security.rspamd_enabled;
+    if !scanning && security.dnsbl_zones.is_empty() && !security.greylist_enabled {
+        return Check::new(
+            id,
+            title,
+            Outcome::Advice,
+            "Nothing filters incoming mail, so every piece of spam reaches the inbox.",
+        )
+        .fix(
+            Fix::new("Install rspamd, which scores each message, and turn it on here. Refusing mail from addresses on a blocklist needs no other program.")
+                .setting("security.rspamd_enabled"),
+        );
+    }
+    let ok = "A filter for incoming mail is turned on.";
+    if !scanning {
+        return Check::new(id, title, Outcome::Ok, ok);
+    }
+    let Some(probes) = probes else {
+        return Check::new(
+            id,
+            title,
+            Outcome::NotChecked,
+            format!("A scanner is turned on. {SKIPPED}"),
+        );
+    };
+    let gone = probes
+        .ports
+        .scanners
+        .iter()
+        .filter_map(|(name, reached)| Some(format!("{name} ({})", reached.as_ref().err()?)))
+        .collect::<Vec<_>>();
+    if gone.is_empty() {
+        return Check::new(
+            id,
+            title,
+            Outcome::Ok,
+            "The scanners that are turned on answer.",
+        );
+    }
+    let (outcome, effect) = match security.scanner_failure_action {
+        ScannerFailureAction::Tempfail => (
+            Outcome::Problem,
+            "Until it does, no mail is accepted; other servers keep trying for a few days.",
+        ),
+        ScannerFailureAction::Reject => (Outcome::Problem, "Until it does, all mail is refused."),
+        ScannerFailureAction::Accept => (
+            Outcome::Warning,
+            "Until it does, mail is delivered unchecked.",
+        ),
+    };
+    Check::new(
+        id,
+        title,
+        outcome,
+        format!("{} does not answer. {effect}", listed(&gone)),
+    )
+    .fix(
+        Fix::new("Start the scanner, correct its address, or turn it off.").setting(
+            if security.rspamd_enabled {
+                "security.rspamd_url"
+            } else {
+                "security.clamav_endpoint"
+            },
+        ),
+    )
+}
+
+fn sender_alignment(local: &Local) -> Check {
+    let (id, title) = ("sender_alignment", "Sending as somebody else");
+    if local.config.security.submission_require_from_alignment {
+        return Check::new(
+            id,
+            title,
+            Outcome::Ok,
+            "The sender address of a message has to be the account's own or one of its aliases.",
+        );
+    }
+    Check::new(
+        id,
+        title,
+        Outcome::Advice,
+        "Anyone with an account can send mail that shows a colleague's address as the sender.",
+    )
+    .fix(
+        Fix::new("Require the sender address to match the account, then restart smtpd. Leave it if people send from a shared address that is not their alias.")
+            .setting("security.submission_require_from_alignment")
+            .command("sudo rmail_ctl settings set security.submission_require_from_alignment true")
+            .command(restart(&["smtpd"])),
+    )
+}
+
+fn sending_limits(local: &Local) -> Check {
+    let (id, title) = ("sending_limits", "Limit on sent mail");
+    let security = &local.config.security;
+    let (account, domain) = (
+        security.submission_max_messages_per_user_per_day,
+        security.submission_max_messages_per_domain_per_hour,
+    );
+    if account > 0 || domain > 0 {
+        return Check::new(
+            id,
+            title,
+            Outcome::Ok,
+            if account > 0 {
+                format!(
+                    "One account can send {} a day.",
+                    plural(account as u64, "message")
+                )
+            } else {
+                format!(
+                    "One domain can send {} an hour.",
+                    plural(domain as u64, "message")
+                )
+            },
+        );
+    }
+    Check::new(
+        id,
+        title,
+        Outcome::Advice,
+        format!(
+            "An account can send {} a minute, all day long. If its password is stolen, that is enough to get the server on every blocklist.",
+            plural(security.submission_max_messages_per_minute as u64, "message")
+        ),
+    )
+    .fix(
+        Fix::new("Set a daily limit well above what anyone needs, then restart smtpd.")
+            .setting("security.submission_max_messages_per_user_per_day")
+            .command("sudo rmail_ctl settings set security.submission_max_messages_per_user_per_day 500")
+            .command(restart(&["smtpd"])),
+    )
+}
+
+fn message_size(local: &Local) -> Check {
+    let (id, title) = ("message_size", "Size of messages");
+    let security = &local.config.security;
+    let most = security.max_message_bytes as u64;
+    // Attachments grow by 37% on the way.
+    let attachments = size(most * 100 / 137);
+    let scanned = security.scanner_max_message_bytes as u64;
+    if (security.clamav_enabled || security.rspamd_enabled) && scanned > 0 && scanned < most {
+        return Check::new(
+            id,
+            title,
+            Outcome::Advice,
+            format!(
+                "The server takes messages of up to {}, but only those of up to {} are scanned. Larger ones are treated as if the scanner had failed.",
+                size(most),
+                size(scanned)
+            ),
+        )
+        .fix(
+            Fix::new("Set the largest scanned size to 0, which follows the largest message.")
+                .setting("security.scanner_max_message_bytes"),
+        );
+    }
+    let detail = if most < 10 * MIB {
+        format!(
+            "Files of more than {attachments} do not fit in a message, so mail with a few photos is refused."
+        )
+    } else if most > 150 * MIB {
+        format!(
+            "Messages of up to {} are taken. Hardly any other server accepts that much, and a few such messages at once can fill the memory.",
+            size(most)
+        )
+    } else {
+        return Check::new(
+            id,
+            title,
+            Outcome::Ok,
+            format!("Up to {attachments} of files fit in a message."),
+        );
+    };
+    Check::new(id, title, Outcome::Advice, detail).fix(
+        Fix::new("Most servers take 25 to 50 MiB; the default is 35.")
+            .setting("security.max_message_bytes"),
+    )
+}
+
+/// Whether a network is too wide to hold only proxies of one's own.
+fn too_wide(network: &Network) -> Option<Outcome> {
+    let public = crate::deliverability::is_public(network.address());
+    let (everyone, few) = if network.address().is_ipv4() {
+        (8, 24)
+    } else {
+        (16, 48)
+    };
+    match network.prefix() {
+        prefix if prefix < everyone => Some(Outcome::Problem),
+        prefix if public && prefix < few => Some(Outcome::Warning),
+        _ => None,
+    }
+}
+
+fn proxies(local: &Local) -> Check {
+    let (id, title) = ("trusted_proxies", "Trusted proxies");
+    let security = &local.config.security;
+    let mut worst: Option<Outcome> = None;
+    let mut wide = Vec::new();
+    let mut setting = "security.http_trusted_proxies";
+    for (key, networks) in [
+        (
+            "security.proxy_protocol_trusted_networks",
+            &security.proxy_protocol_trusted_networks,
+        ),
+        (
+            "security.http_trusted_proxies",
+            &security.http_trusted_proxies,
+        ),
+    ] {
+        for network in networks {
+            if let Some(outcome) = Network::parse(network).ok().as_ref().and_then(too_wide) {
+                worst = Some(worst.map_or(outcome, |worst| worst.min(outcome)));
+                wide.push(network.clone());
+                setting = key;
+            }
+        }
+    }
+    let Some(outcome) = worst else {
+        return Check::new(
+            id,
+            title,
+            Outcome::Ok,
+            "Nobody else can make the server believe that they connect from another address.",
+        );
+    };
+    Check::new(
+        id,
+        title,
+        outcome,
+        format!(
+            "{} {} far more machines than your own proxies. Each of them can claim any address, and so get around the limits on wrong passwords and hide in the logs.",
+            listed(&wide),
+            if wide.len() == 1 { "covers" } else { "cover" }
+        ),
+    )
+    .fix(Fix::new("List only the addresses of the proxies you run.").setting(setting))
+}
+
+fn lmtp(local: &Local) -> Option<Check> {
+    let open = configured(local, &["lmtp"])
+        .into_iter()
+        .filter(|listener| !is_local_only(listener.address))
+        .map(|listener| listener.address.to_string())
+        .collect::<Vec<_>>();
+    (!open.is_empty()).then(|| {
+        Check::new(
+            "lmtp_exposed",
+            "Local delivery (LMTP)",
+            Outcome::Warning,
+            format!(
+                "LMTP listens on {}. It is meant for programs of your own that hand in finished mail: anyone who can connect gets mail into the mailboxes past the checks made on port 25.",
+                listed(&open)
+            ),
+        )
+        .fix(
+            Fix::new("Let it listen on 127.0.0.1 only, or make sure a firewall lets nobody else through.")
+                .setting("global.listeners.lmtp"),
+        )
+    })
+}
+
+fn feedback(local: &Local) -> Option<Check> {
+    if !local.config.security.feedback_addresses.is_empty() {
+        return None;
+    }
+    let reports = local.unrecorded_feedback.as_ref().ok()?;
+    let busiest = reports.first()?;
+    let total = reports.iter().map(|entry| entry.reports).sum::<u64>();
+    Some(
+        Check::new(
+            "feedback_loop",
+            "Spam complaints",
+            Outcome::Advice,
+            format!(
+                "{} about spam arrived in the last {FEEDBACK_DAYS} days, most at {}. They were delivered, but not tied to the account that sent the mail, which is how a stolen account is noticed early.",
+                plural(total, "complaint"),
+                busiest.recipient
+            ),
+        )
+        .fix(
+            Fix::new(format!("Add {} as a feedback-loop address.", busiest.recipient))
+                .setting("security.feedback_addresses"),
+        ),
+    )
+}

@@ -1,6 +1,8 @@
 //! Test helpers shared across the workspace (`test-support` feature).
 
 use rustls_pki_types::{CertificateDer, ServerName, UnixTime, pem::PemObject};
+use std::collections::HashMap;
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use tokio_rustls::rustls::{
@@ -8,6 +10,9 @@ use tokio_rustls::rustls::{
     client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
     crypto::{CryptoProvider, ring, verify_tls12_signature, verify_tls13_signature},
 };
+
+use crate::discovery::DnsRecord;
+use crate::dnscheck::{Dns, Lookup, SpfVerdict, Srv};
 
 /// PEM certificate and key paths for a self-signed `localhost` certificate,
 /// generated once per test process so TLS tests need no checked-in keys.
@@ -339,5 +344,159 @@ pub async fn check_web_server_with_broken_pairs(binary: &str, listener: &str) {
         daemon.repair();
         wait_for_tls(&daemon, &address).await;
         assert!(daemon.is_running(), "{broken}");
+    }
+
+/// DNS answers without a network: what [`Zone::publish`] was given, and
+/// nothing else.
+#[derive(Default, Clone)]
+pub struct Zone {
+    txt: HashMap<String, Vec<String>>,
+    mx: HashMap<String, Vec<(u16, String)>>,
+    cname: HashMap<String, String>,
+    srv: HashMap<String, Vec<Srv>>,
+    ips: HashMap<String, Vec<IpAddr>>,
+    ptr: HashMap<IpAddr, Vec<String>>,
+    /// Every question fails, or never gets an answer.
+    pub failing: bool,
+    pub silent: bool,
+}
+
+impl Zone {
+    /// A server called `host` at `ip`, with matching reverse DNS.
+    pub fn of(host: &str, ip: &str) -> Self {
+        let ip: IpAddr = ip.parse().expect("an address");
+        let mut zone = Self::default();
+        zone.ips.insert(host.to_string(), vec![ip]);
+        zone.ptr.insert(ip, vec![host.to_string()]);
+        zone
+    }
+
+    /// Publish `records` as they were suggested.
+    pub fn publish(mut self, records: &[DnsRecord]) -> Self {
+        for record in records {
+            let name = record.name.clone();
+            let mut fields = record.value.split(' ');
+            let mut number = || {
+                fields
+                    .next()
+                    .and_then(|field| field.parse().ok())
+                    .unwrap_or(0)
+            };
+            let target = record
+                .value
+                .rsplit(' ')
+                .next()
+                .unwrap_or_default()
+                .trim_end_matches('.')
+                .to_string();
+            match record.kind {
+                "MX" => self.mx.entry(name).or_default().push((number(), target)),
+                "CNAME" => {
+                    self.cname.insert(name, target);
+                }
+                "SRV" => self.srv.entry(name).or_default().push(Srv {
+                    priority: number(),
+                    weight: number(),
+                    port: number(),
+                    target,
+                }),
+                _ => self.txt.entry(name).or_default().push(record.value.clone()),
+            }
+        }
+        self
+    }
+
+    /// Replace the TXT records at `name`.
+    pub fn txt(mut self, name: &str, values: &[&str]) -> Self {
+        let values = values.iter().map(|value| value.to_string()).collect();
+        self.txt.insert(name.to_string(), values);
+        self
+    }
+
+    pub fn mx(mut self, name: &str, values: &[(u16, &str)]) -> Self {
+        let values = values
+            .iter()
+            .map(|(preference, host)| (*preference, host.to_string()))
+            .collect();
+        self.mx.insert(name.to_string(), values);
+        self
+    }
+
+    pub fn ips(mut self, name: &str, values: &[&str]) -> Self {
+        let values = values
+            .iter()
+            .map(|ip| ip.parse().expect("an address"))
+            .collect();
+        self.ips.insert(name.to_string(), values);
+        self
+    }
+
+    /// Everything filed under `name` is gone.
+    pub fn without(mut self, name: &str) -> Self {
+        self.txt.remove(name);
+        self.mx.remove(name);
+        self.cname.remove(name);
+        self.srv.remove(name);
+        if let Some(ips) = self.ips.remove(name) {
+            for ip in ips {
+                self.ptr.remove(&ip);
+            }
+        }
+        self
+    }
+
+    async fn answer<T: Clone>(&self, found: Option<Vec<T>>) -> Lookup<T> {
+        if self.silent {
+            std::future::pending::<()>().await;
+        }
+        match found {
+            _ if self.failing => Lookup::Failed("SERVFAIL".to_string()),
+            Some(values) if !values.is_empty() => Lookup::Found(values),
+            _ => Lookup::Missing,
+        }
+    }
+}
+
+impl Dns for Zone {
+    async fn txt(&self, name: &str) -> Lookup<String> {
+        self.answer(self.txt.get(name).cloned()).await
+    }
+    async fn mx(&self, name: &str) -> Lookup<(u16, String)> {
+        self.answer(self.mx.get(name).cloned()).await
+    }
+    async fn cname(&self, name: &str) -> Lookup<String> {
+        self.answer(self.cname.get(name).map(|target| vec![target.clone()]))
+            .await
+    }
+    async fn srv(&self, name: &str) -> Lookup<Srv> {
+        self.answer(self.srv.get(name).cloned()).await
+    }
+    async fn ips(&self, name: &str) -> Lookup<IpAddr> {
+        // Like a resolver, follow a CNAME to its target's addresses.
+        let name = self.cname.get(name).map_or(name, String::as_str);
+        self.answer(self.ips.get(name).cloned()).await
+    }
+    async fn ptr(&self, ip: IpAddr) -> Lookup<String> {
+        self.answer(self.ptr.get(&ip).cloned()).await
+    }
+    /// Passes when the record says `mx` and the domain's MX has the address.
+    async fn spf(&self, domain: &str, ip: IpAddr, _helo: &str) -> SpfVerdict {
+        let says_mx = self
+            .txt
+            .get(domain)
+            .into_iter()
+            .flatten()
+            .any(|record| record.split(' ').any(|term| term == "mx"));
+        let covered = self
+            .mx
+            .get(domain)
+            .into_iter()
+            .flatten()
+            .any(|(_, host)| self.ips.get(host).is_some_and(|ips| ips.contains(&ip)));
+        if says_mx && covered {
+            SpfVerdict::Pass
+        } else {
+            SpfVerdict::NotPass("fail")
+        }
     }
 }

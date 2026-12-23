@@ -324,7 +324,10 @@ pub fn get_key(db_path: &Path, domain: &str, selector: &str) -> Result<Option<Dk
 }
 
 pub fn list_keys(db_path: &Path) -> Result<Vec<DkimKey>> {
-    let conn = open(db_path)?;
+    list_keys_in(&open(db_path)?)
+}
+
+pub(crate) fn list_keys_in(conn: &Connection) -> Result<Vec<DkimKey>> {
     let mut statement = conn.prepare(&format!(
         "SELECT {COLUMNS} FROM dkim_keys ORDER BY domain, selector"
     ))?;

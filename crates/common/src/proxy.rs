@@ -51,6 +51,15 @@ impl Network {
         Ok(Self { address, prefix })
     }
 
+    pub fn address(&self) -> IpAddr {
+        self.address
+    }
+
+    /// The number of leading bits that addresses in it share.
+    pub fn prefix(&self) -> u8 {
+        self.prefix
+    }
+
     pub fn contains(&self, ip: IpAddr) -> bool {
         // An IPv4 client on a dual-stack socket shows up as ::ffff:a.b.c.d.
         match (self.address, ip.to_canonical()) {

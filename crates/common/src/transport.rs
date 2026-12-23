@@ -283,7 +283,10 @@ pub fn get_route(db_path: &Path, domain: &str) -> Result<Option<Route>> {
 
 /// Every route, without passwords.
 pub fn list_routes(db_path: &Path) -> Result<Vec<Route>> {
-    let conn = open(db_path)?;
+    list_routes_in(&open(db_path)?)
+}
+
+pub(crate) fn list_routes_in(conn: &Connection) -> Result<Vec<Route>> {
     let mut statement =
         conn.prepare(&format!("{SELECT} ORDER BY r.domain = '*' DESC, r.domain"))?;
     let routes = statement

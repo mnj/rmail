@@ -2,7 +2,8 @@
 //! MTA-STS policy publishing (RFC 8461) and the DNS records an operator
 //! should publish for a hosted domain.
 
-use crate::config::Global;
+use crate::config::{Config, Global};
+use crate::dkim;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
@@ -401,6 +402,56 @@ pub fn domain_from_host(host: &str, prefix: &str) -> Option<String> {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-'))
     .then(|| domain.to_string())
+}
+
+/// One hosted domain's suggested DNS records and the DKIM keys behind them.
+pub struct DomainRecords {
+    pub domain: String,
+    pub records: Vec<DnsRecord>,
+    pub dkim: Vec<dkim::DkimKey>,
+}
+
+/// The records every hosted domain should publish, sorted by domain. A
+/// domain is hosted when it has mailboxes, aliases, a catchall or a DKIM key.
+/// `conn` is the server's main database.
+pub fn suggested_records(
+    config: &Config,
+    conn: &rusqlite::Connection,
+) -> anyhow::Result<Vec<DomainRecords>> {
+    let endpoints = ServiceEndpoints::from_global(&config.global);
+    let keys = dkim::list_keys_in(conn)?;
+    let mut domains = crate::db::local_domains_in(conn)?;
+    domains.extend(keys.iter().map(|key| key.domain.clone()));
+    domains.sort();
+    domains.dedup();
+    Ok(domains
+        .into_iter()
+        .map(|domain| {
+            let dkim = keys
+                .iter()
+                .filter(|key| key.domain == domain)
+                .cloned()
+                .collect::<Vec<_>>();
+            let mut records = dns_records(
+                &domain,
+                &endpoints,
+                config.security.mta_sts_mode,
+                config.security.mta_sts_max_age_secs,
+                &format!("postmaster@{domain}"),
+            );
+            records.extend(dkim.iter().map(|key| DnsRecord {
+                name: key.dns_name(),
+                kind: "TXT",
+                value: key.dns_record.clone(),
+                purpose: "DKIM public key that verifies this server's signatures",
+            }));
+            DomainRecords {
+                domain,
+                records,
+                dkim,
+            }
+        })
+        .collect())
 }
 
 #[cfg(test)]

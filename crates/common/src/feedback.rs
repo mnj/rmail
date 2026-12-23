@@ -518,7 +518,10 @@ pub fn note_unrecorded(db_path: &Path, recipient: &str, now: i64) -> Result<()> 
 
 /// Recipients that received unrecorded reports since `since`, busiest first.
 pub fn unrecorded(db_path: &Path, since: i64) -> Result<Vec<Unrecorded>> {
-    let conn = crate::sqlite_pool::connection(db_path)?;
+    unrecorded_in(&*crate::sqlite_pool::connection(db_path)?, since)
+}
+
+pub(crate) fn unrecorded_in(conn: &rusqlite::Connection, since: i64) -> Result<Vec<Unrecorded>> {
     let mut statement = conn.prepare(
         "SELECT recipient, reports, last_received_at FROM feedback_unrecorded \
          WHERE last_received_at >= ?1 ORDER BY reports DESC, recipient LIMIT 20",

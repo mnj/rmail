@@ -924,6 +924,11 @@ mod tests {
             "account_removals",
             "what is left to do of a removal, deleted when it is done",
         ),
+        (
+            "dismissed_checks",
+            "the administrator's choices; a domain's too",
+        ),
+        ("backup_state", "when the server's data was last copied"),
         ("settings", "the server's"),
         ("settings_changes", "the server's"),
         ("settings_meta", "the server's"),
