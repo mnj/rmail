@@ -67,6 +67,9 @@ tempfile = { version = "3.5", optional = true }
 [features]
 # Accept "plain:<password>" hashes. Test fixtures only; never enable in release builds.
 insecure-plaintext-passwords = []
+# Test-only: count what queries do (`sqlite_pool::work`), so that tests can
+# check that a request does not read more as a mailbox grows.
+count-query-work = []
 # Helpers for other crates' tests, e.g. a generated localhost certificate.
 test-support = ["dep:tempfile"]
 

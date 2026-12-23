@@ -31,7 +31,7 @@ use base64::Engine;
 use rmail_common::acl::{self, Rights};
 use rmail_common::http::Peer;
 use rmail_common::throttle::Attempt;
-use rmail_common::{auth, db, imap_state, two_factor};
+use rmail_common::{auth, cancel, db, imap_state, two_factor};
 use serde_json::{Map, Value, json};
 
 use crate::api::AppState;
@@ -187,12 +187,16 @@ fn user_for(address: &str) -> Option<User> {
     })
 }
 
+/// Run `work` on a thread that may block. When the request is given up, because
+/// it took too long or the client is gone, a query over a whole account stops
+/// (see [`cancel`]); anything else is finished.
 async fn blocking<T, F>(work: F) -> anyhow::Result<T>
 where
     T: Send + 'static,
     F: FnOnce() -> anyhow::Result<T> + Send + 'static,
 {
-    tokio::task::spawn_blocking(work)
+    let (_waiting, request) = cancel::request();
+    tokio::task::spawn_blocking(move || request.run(work))
         .await
         .map_err(|error| anyhow::anyhow!("background task failed: {error}"))?
 }

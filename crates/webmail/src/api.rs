@@ -18,7 +18,7 @@ use rmail_common::acl::{self, Rights};
 use rmail_common::http::Peer;
 use rmail_common::throttle::{Attempt, AuthThrottle};
 use rmail_common::{
-    auth, db,
+    auth, db, folder_view,
     imap_state::{self, Listed},
     websession,
 };
@@ -807,7 +807,7 @@ async fn related_messages(
         if !rmail_common::classifier_store::prefs(&conn)?.search_enabled {
             return Ok(Vec::new());
         }
-        let (info, _) = imap_state::load_folder(
+        let info = folder_view::folder(
             &state.mail_root,
             &session.domain,
             &session.localpart,
@@ -836,28 +836,23 @@ async fn related_messages(
             },
         )?;
         // Only messages still there (the index may lag behind deletions).
-        let mut folders: std::collections::HashMap<String, (u64, Vec<imap_state::Message>)> =
-            Default::default();
         let mut found = Vec::new();
         for (_, name, validity, u) in scored {
             if found.len() == MAX_RELATED {
                 break;
             }
-            if !folders.contains_key(&name) {
-                let loaded = imap_state::load_folder(
-                    &state.mail_root,
-                    &session.domain,
-                    &session.localpart,
-                    &name,
-                )
-                .map(|(info, messages)| (info.uidvalidity, messages))
-                .unwrap_or_default();
-                folders.insert(name.clone(), loaded);
-            }
-            let (current, messages) = &folders[&name];
-            let Some(message) = messages.iter().find(|m| *current == validity && m.uid == u) else {
+            let Ok((current, Some(message))) = folder_view::message_by_uid(
+                &state.mail_root,
+                &session.domain,
+                &session.localpart,
+                &name,
+                u,
+            ) else {
                 continue;
             };
+            if current.uidvalidity != validity {
+                continue;
+            }
             let Ok(raw) = rmail_common::maildir::read_message_file(&message.path) else {
                 continue;
             };
@@ -1244,6 +1239,24 @@ pub(crate) fn searchable(parsed: &rmail_common::mime::ParsedMessage, needle: &st
 /// Messages indexed per search before the rest are scanned.
 const INDEX_BUDGET: usize = 1000;
 
+/// The messages among `uids` that are still in the folder: none when it was
+/// deleted or renamed since `info` was read, even if there is another of its
+/// name now.
+fn still_there(
+    mail_root: &std::path::Path,
+    domain: &str,
+    localpart: &str,
+    info: &imap_state::Folder,
+    uids: &[u64],
+) -> Result<Vec<imap_state::Message>> {
+    match folder_view::messages_by_uid(mail_root, domain, localpart, &info.name, uids) {
+        Ok((now, found)) if now.uidvalidity == info.uidvalidity => Ok(found),
+        Ok(_) => Ok(Vec::new()),
+        Err(error) if error.is::<imap_state::FolderMissing>() => Ok(Vec::new()),
+        Err(error) => Err(error),
+    }
+}
+
 /// Full-text index answers for `needle` in this folder, or `None` to scan (the
 /// needle is too short for the index, or the index failed: it is only a cache).
 pub(crate) fn decoded_hits(
@@ -1251,7 +1264,7 @@ pub(crate) fn decoded_hits(
     domain: &str,
     localpart: &str,
     info: &imap_state::Folder,
-    messages: &[imap_state::Message],
+    uids: &[u64],
     needle: &str,
 ) -> Option<rmail_common::search_index::Hits> {
     use rmail_common::search_index::{Field, SearchIndex, usable_needle};
@@ -1260,11 +1273,11 @@ pub(crate) fn decoded_hits(
     }
     let result = (|| -> anyhow::Result<_> {
         let index = SearchIndex::open(mail_root, domain, localpart)?;
-        let files: Vec<(u64, std::path::PathBuf)> = messages
-            .iter()
-            .map(|message| (message.uid, message.path.clone()))
-            .collect();
-        index.sync(&info.name, info.uidvalidity, &files, INDEX_BUDGET)?;
+        let paths = |missing: &[u64]| {
+            let found = still_there(mail_root, domain, localpart, info, missing)?;
+            Ok(found.into_iter().map(|m| (m.uid, m.path)).collect())
+        };
+        index.sync_uids(&info.name, info.uidvalidity, uids, INDEX_BUDGET, paths)?;
         index.query(&info.name, info.uidvalidity, Field::Decoded, needle)
     })();
     match result {
@@ -1274,6 +1287,36 @@ pub(crate) fn decoded_hits(
             None
         }
     }
+}
+
+/// The UIDs among `uids`, in their order, of the messages a webmail search for
+/// `needle` finds. Indexed messages are matched without reading them.
+fn search_words(
+    root: &std::path::Path,
+    domain: &str,
+    local: &str,
+    info: &imap_state::Folder,
+    mut uids: Vec<u64>,
+    needle: &str,
+) -> Result<Vec<u64>> {
+    let hits = decoded_hits(root, domain, local, info, &uids, needle).unwrap_or_default();
+    let scan: Vec<u64> = uids
+        .iter()
+        .filter(|uid| !hits.covered.contains(uid))
+        .copied()
+        .collect();
+    let mut found = hits.hits;
+    for some in scan.chunks(500) {
+        for message in still_there(root, domain, local, info, some)? {
+            if rmail_common::maildir::read_message_file(&message.path)
+                .is_ok_and(|raw| searchable(&parse_message(&raw), needle))
+            {
+                found.insert(message.uid);
+            }
+        }
+    }
+    uids.retain(|uid| found.contains(uid));
+    Ok(uids)
 }
 
 async fn message_list(
@@ -1300,37 +1343,19 @@ async fn message_list(
     let result = blocking(move || {
         let location = locate(&state, &session, &folder)?;
         let folder = location.folder.clone();
-        let (info, mut messages) = imap_state::load_folder(
-            &state.mail_root,
-            &location.domain,
-            &location.localpart,
-            &folder,
-        )?;
-        let mut suggestions = if info.name == "INBOX" && !location.is_shared() {
-            organize::pending_for_inbox(
-                &state.mail_root,
-                &session.domain,
-                &session.localpart,
-                info.uidvalidity,
-            )
-        } else {
-            Default::default()
-        };
-        let labels = organize::labels(&state.mail_root, &session.domain, &session.localpart);
-        messages.sort_by(|a, b| b.internaldate.cmp(&a.internaldate).then(b.uid.cmp(&a.uid)));
-        let read = |message: &imap_state::Message| {
+        let (root, domain, local) = (&state.mail_root, &location.domain, &location.localpart);
+        let read = |message: imap_state::Message| {
             rmail_common::maildir::read_message_file(&message.path)
                 .ok()
-                .map(|raw| parse_message(&raw))
+                .map(|raw| (message, parse_message(&raw)))
         };
-        // Without a search only the requested page is read from disk.
-        let (total, page): (
-            usize,
-            Vec<(imap_state::Message, rmail_common::mime::ParsedMessage)>,
-        ) = if let Some(ranking) = ranking {
+        // Whatever is asked for, only the requested page is read from disk.
+        let (info, total, page) = if let Some(ranking) = ranking {
             // Closest first, as the index ranked them.
+            let uids = ranking.iter().map(|(_, uid, _)| *uid).collect::<Vec<_>>();
+            let (info, found) = folder_view::messages_by_uid(root, domain, local, &folder, &uids)?;
             let mut by_uid: std::collections::HashMap<u64, imap_state::Message> =
-                messages.into_iter().map(|m| (m.uid, m)).collect();
+                found.into_iter().map(|m| (m.uid, m)).collect();
             let current: Vec<_> = ranking
                 .into_iter()
                 .filter(|(validity, _, _)| *validity == info.uidvalidity)
@@ -1345,63 +1370,32 @@ async fn message_list(
                 .map(|(message, _)| message)
                 .collect();
             let total = ranked.len();
-            let page = ranked
-                .into_iter()
-                .skip(query.offset)
-                .take(limit)
-                .filter_map(|message| read(&message).map(|parsed| (message, parsed)))
-                .collect();
-            (total, page)
+            let page = ranked.into_iter().skip(query.offset).take(limit).collect();
+            (info, total, page)
         } else if needle.is_empty() {
-            let total = messages.len();
-            let page = messages
-                .into_iter()
-                .skip(query.offset)
-                .take(limit)
-                .filter_map(|message| read(&message).map(|parsed| (message, parsed)))
-                .collect();
-            (total, page)
-        } else if let Some(hits) = decoded_hits(
-            &state.mail_root,
-            &location.domain,
-            &location.localpart,
-            &info,
-            &messages,
-            &needle,
-        ) {
-            // Indexed messages are matched without reading them; the rest are
-            // scanned as below. Only the requested page is then read from disk.
-            let matching: Vec<_> = messages
-                .into_iter()
-                .filter(|message| match hits.lookup(message.uid) {
-                    Some(matches) => matches,
-                    None => read(message).is_some_and(|parsed| searchable(&parsed, &needle)),
-                })
-                .collect();
-            let total = matching.len();
-            let page = matching
-                .into_iter()
-                .skip(query.offset)
-                .take(limit)
-                .filter_map(|message| read(&message).map(|parsed| (message, parsed)))
-                .collect();
-            (total, page)
+            let (info, page) =
+                folder_view::newest_messages(root, domain, local, &folder, query.offset, limit)?;
+            (info, page.total, page.messages)
         } else {
-            let matching: Vec<_> = messages
-                .into_iter()
-                .filter_map(|message| read(&message).map(|parsed| (message, parsed)))
-                .filter(|(_, parsed)| searchable(parsed, &needle))
-                .collect();
-            let total = matching.len();
-            (
-                total,
-                matching
-                    .into_iter()
-                    .skip(query.offset)
-                    .take(limit)
-                    .collect(),
-            )
+            let (info, uids) = folder_view::newest_uids(root, domain, local, &folder)?;
+            let matching = search_words(root, domain, local, &info, uids, &needle)?;
+            let start = query.offset.min(matching.len());
+            let end = start.saturating_add(limit).min(matching.len());
+            let page = still_there(root, domain, local, &info, &matching[start..end])?;
+            (info, matching.len(), page)
         };
+        let page: Vec<_> = page.into_iter().filter_map(read).collect();
+        let mut suggestions = if info.name == "INBOX" && !location.is_shared() {
+            organize::pending_for_inbox(
+                &state.mail_root,
+                &session.domain,
+                &session.localpart,
+                info.uidvalidity,
+            )
+        } else {
+            Default::default()
+        };
+        let labels = organize::labels(&state.mail_root, &session.domain, &session.localpart);
         let messages = page
             .into_iter()
             .map(|(message, parsed)| {
@@ -1639,16 +1633,14 @@ async fn message_detail(
     let result = blocking(move || {
         let location = locate(&state, &session, &folder)?;
         let folder = location.folder.clone();
-        let (info, messages) = imap_state::load_folder(
+        let (info, message) = folder_view::message_by_uid(
             &state.mail_root,
             &location.domain,
             &location.localpart,
             &folder,
+            uid,
         )?;
-        let message = messages
-            .into_iter()
-            .find(|message| message.uid == uid)
-            .ok_or_else(|| anyhow::anyhow!("no such message"))?;
+        let message = message.ok_or_else(|| anyhow::anyhow!("no such message"))?;
         let bytes = rmail_common::maildir::read_message_file(&message.path)?;
         let invitation = invitation_card(&state, &session, &bytes, !location.shared);
         let booking = if location.shared {
@@ -1755,13 +1747,14 @@ async fn answer_invitation(
                 invitations::Refused::NotAllowed,
             )));
         }
-        let (_, messages) = imap_state::load_folder(
+        let (_, message) = folder_view::message_by_uid(
             &state.mail_root,
             &location.domain,
             &location.localpart,
             &location.folder,
+            uid,
         )?;
-        let Some(message) = messages.into_iter().find(|message| message.uid == uid) else {
+        let Some(message) = message else {
             return Ok(Err((
                 StatusCode::NOT_FOUND,
                 invitations::Refused::NotAnInvitation,
@@ -1955,16 +1948,14 @@ async fn attachment(
     let result = blocking(move || {
         let location = locate(&state, &session, &folder)?;
         let folder = location.folder.clone();
-        let (_, messages) = imap_state::load_folder(
+        let (_, message) = folder_view::message_by_uid(
             &state.mail_root,
             &location.domain,
             &location.localpart,
             &folder,
+            uid,
         )?;
-        let message = messages
-            .into_iter()
-            .find(|message| message.uid == uid)
-            .ok_or_else(|| anyhow::anyhow!("no such message"))?;
+        let message = message.ok_or_else(|| anyhow::anyhow!("no such message"))?;
         attachment_data(
             &rmail_common::maildir::read_message_file(&message.path)?,
             index,
@@ -2029,16 +2020,14 @@ async fn raw_message(
     let result = blocking(move || {
         let location = locate(&state, &session, &folder)?;
         let folder = location.folder.clone();
-        let (_, messages) = imap_state::load_folder(
+        let (_, message) = folder_view::message_by_uid(
             &state.mail_root,
             &location.domain,
             &location.localpart,
             &folder,
+            uid,
         )?;
-        let message = messages
-            .into_iter()
-            .find(|message| message.uid == uid)
-            .ok_or_else(|| anyhow::anyhow!("no such message"))?;
+        let message = message.ok_or_else(|| anyhow::anyhow!("no such message"))?;
         Ok(rmail_common::maildir::read_message_file(&message.path)?)
     })
     .await;
@@ -2209,6 +2198,7 @@ pub(crate) mod tests {
     use super::*;
     use axum::body::Body;
     use rmail_common::maildir;
+    use rmail_common::sqlite_pool::work;
     use std::fs;
     use tower::ServiceExt;
 
@@ -2488,6 +2478,71 @@ pub(crate) mod tests {
         let received = call("GET", "/api/calendars", "", &friend).await;
         let received: serde_json::Value = serde_json::from_slice(&received.body).unwrap();
         assert_eq!(received["shared"], serde_json::json!([]));
+    }
+
+    /// A search goes back to its folder many times. One that is renamed or
+    /// deleted meanwhile is not made again, in nobody's account.
+    #[tokio::test]
+    async fn a_search_does_not_bring_back_a_folder_that_went_meanwhile() {
+        let td = tempfile::tempdir().unwrap();
+        let state = state(&td);
+        let friend = "friend@example.test";
+        db::add_mailbox(&state.db_path, friend, Some("plain:secret"), None, None).unwrap();
+        let root = &state.mail_root;
+        for (reader, folder) in [
+            ("user@example.test", "Work"),
+            (friend, "Other Users/user@example.test/Work"),
+        ] {
+            let cookie = format!("{SESSION_COOKIE}={}", sign_session(&state, reader));
+            let headers = HeaderMap::from_iter([(header::COOKIE, cookie.parse().unwrap())]);
+            let session = Session::signed_in(&state, &headers).await.unwrap();
+            for (rename, indexed) in [(true, true), (false, true), (true, false), (false, false)] {
+                imap_state::create_folder(root, "example.test", "user", "Work").unwrap();
+                for n in 0..3 {
+                    let raw = format!("Subject: report {n}\r\n\r\nthe report");
+                    let raw = raw.as_bytes();
+                    imap_state::append_message(root, "example.test", "user", "Work", raw, vec![])
+                        .unwrap();
+                }
+                let work = folder_view::folder(root, "example.test", "user", "Work").unwrap();
+                acl::set_rights(
+                    &state.db_path,
+                    "user@example.test",
+                    &work.mailbox_id,
+                    friend,
+                    Rights::READ,
+                )
+                .unwrap();
+                let location = locate(&state, &session, folder).unwrap();
+                let (domain, local) = (&location.domain, &location.localpart);
+                let (info, uids) =
+                    folder_view::newest_uids(root, domain, local, &location.folder).unwrap();
+                assert_eq!(uids.len(), 3);
+                // Too short for the index, a needle is looked for in the files.
+                let needle = if indexed { "report" } else { "re" };
+                let search = |uids| search_words(root, domain, local, &info, uids, needle).unwrap();
+                match rename {
+                    true => imap_state::rename_folder(root, "example.test", "user", "Work", "Old"),
+                    false => imap_state::delete_folder(root, "example.test", "user", "Work"),
+                }
+                .unwrap();
+                assert!(search(uids.clone()).is_empty());
+                assert!(
+                    still_there(root, domain, local, &info, &uids)
+                        .unwrap()
+                        .is_empty()
+                );
+                let folders = imap_state::list_folders(root, "example.test", "user").unwrap();
+                assert!(folders.iter().all(|folder| folder.name != "Work"));
+                let dir = maildir::mailbox_dir(root, "example.test", "user", "Work").unwrap();
+                assert!(!dir.exists());
+                if rename {
+                    let old = folder_view::newest_uids(root, "example.test", "user", "Old");
+                    assert_eq!(old.unwrap().1.len(), 3);
+                    imap_state::delete_folder(root, "example.test", "user", "Old").unwrap();
+                }
+            }
+        }
     }
 
     #[tokio::test]
@@ -4525,5 +4580,53 @@ pub(crate) mod tests {
         assert_eq!(search("q=invoice&limit=10").await.0, 6);
         assert_eq!(search("q=zz").await.0, 0);
         assert_eq!(search("q=g@").await.0, 1);
+    }
+
+    /// Lists and single messages read no more of a folder ten times as large.
+    #[tokio::test]
+    async fn requests_do_not_read_the_whole_folder() {
+        let td = tempfile::tempdir().unwrap();
+        let state = state(&td);
+        let mut steps = Vec::new();
+        for (local, messages) in [("few", 100), ("many", 1000)] {
+            let address = format!("{local}@example.test");
+            db::add_mailbox(&state.db_path, &address, Some("plain:secret"), None, None).unwrap();
+            imap_state::init_account(&state.mail_root, "example.test", local).unwrap();
+            for _ in 0..messages {
+                imap_state::append_message(
+                    &state.mail_root,
+                    "example.test",
+                    local,
+                    "INBOX",
+                    b"Subject: x\r\n\r\nbody",
+                    Vec::new(),
+                )
+                .unwrap();
+            }
+            let token = sign_session(&state, &address);
+            let cookie = Some(format!("{SESSION_COOKIE}={token}"));
+            let database = imap_state::state_db_path(&state.mail_root, "example.test", local);
+            for path in [
+                "/api/folders",
+                "/api/folders/INBOX/messages?limit=20",
+                "/api/folders/INBOX/messages?limit=20&offset=50",
+                "/api/folders/INBOX/messages/30",
+                "/api/folders/INBOX/messages/30/raw",
+            ] {
+                // The least of a few times, as in `work::least`.
+                let mut least = u64::MAX;
+                for _ in 0..3 {
+                    let before = work::steps(&database);
+                    let response = route(req("GET", path, b"", cookie.clone()), &state).await;
+                    assert_eq!(response.status, 200, "{path}");
+                    least = least.min(work::steps(&database) - before);
+                }
+                steps.push((path, least));
+            }
+        }
+        let (few, many) = steps.split_at(steps.len() / 2);
+        for ((path, few), (_, many)) in few.iter().zip(many) {
+            assert!(many <= &(few + 20), "{path}: {few} steps, then {many}");
+        }
     }
 }

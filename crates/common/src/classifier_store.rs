@@ -13,8 +13,8 @@ use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
-use crate::imap_state;
 use crate::sqlite_pool::{self, SqliteConnection};
+use crate::{folder_view, imap_state};
 
 pub const STORE_FILENAME: &str = "classifier.sqlite";
 
@@ -1228,9 +1228,11 @@ pub fn set_keyword(
     keyword: &str,
     present: bool,
 ) -> Result<()> {
-    let (_folder, messages) = imap_state::load_folder(mail_root, domain, localpart, mailbox)?;
-    let Some(message) = messages.into_iter().find(|message| message.uid == uid) else {
-        return Ok(());
+    let message = match folder_view::message_by_uid(mail_root, domain, localpart, mailbox, uid) {
+        Ok((_, Some(message))) => message,
+        Ok((_, None)) => return Ok(()),
+        Err(error) if error.is::<imap_state::FolderMissing>() => return Ok(()),
+        Err(error) => return Err(error),
     };
     let has = message
         .flags
@@ -1258,7 +1260,7 @@ pub fn set_keyword(
 pub fn accept(mail_root: &Path, domain: &str, localpart: &str, uid: u64) -> Result<String> {
     let conn =
         open_existing(mail_root, domain, localpart)?.context("organization is not enabled")?;
-    let (inbox, _) = imap_state::load_folder(mail_root, domain, localpart, "INBOX")?;
+    let inbox = folder_view::folder(mail_root, domain, localpart, "INBOX")?;
     let Some(found) = suggestion(&conn, inbox.uidvalidity, uid)? else {
         bail!("no suggestion for this message");
     };
@@ -1284,7 +1286,7 @@ pub fn accept(mail_root: &Path, domain: &str, localpart: &str, uid: u64) -> Resu
 pub fn dismiss(mail_root: &Path, domain: &str, localpart: &str, uid: u64) -> Result<()> {
     let conn =
         open_existing(mail_root, domain, localpart)?.context("organization is not enabled")?;
-    let (inbox, _) = imap_state::load_folder(mail_root, domain, localpart, "INBOX")?;
+    let inbox = folder_view::folder(mail_root, domain, localpart, "INBOX")?;
     let Some(found) = suggestion(&conn, inbox.uidvalidity, uid)? else {
         bail!("no suggestion for this message");
     };

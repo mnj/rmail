@@ -99,7 +99,7 @@ pub(crate) fn get(ctx: &mut Ctx, args: Map<String, Value>) -> MethodResult {
     if let Some(filter) = args.get("filter") {
         terms(filter, &mut search_terms);
     }
-    let rows = visible_emails(ctx, &account, Some(&ids))?;
+    let rows = visible_emails(ctx, &account, &ids)?;
     let mut list = Vec::new();
     let mut not_found = Vec::new();
     for id in ids {

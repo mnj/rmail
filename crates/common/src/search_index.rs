@@ -150,53 +150,59 @@ impl SearchIndex {
         messages: &[(u64, PathBuf)],
         budget: usize,
     ) -> Result<usize> {
-        let current: HashSet<u64> = messages.iter().map(|(uid, _)| *uid).collect();
+        let uids: Vec<u64> = messages.iter().map(|(uid, _)| *uid).collect();
+        self.sync_uids(folder, uidvalidity, &uids, budget, |missing| {
+            let missing: HashSet<&u64> = missing.iter().collect();
+            let wanted = messages.iter().filter(|(uid, _)| missing.contains(uid));
+            Ok(wanted.cloned().collect())
+        })
+    }
+
+    /// [`SearchIndex::sync`] for a caller that knows only the UIDs: `paths` is
+    /// asked for the files of those to index, usually none.
+    pub fn sync_uids(
+        &self,
+        folder: &str,
+        uidvalidity: u64,
+        uids: &[u64],
+        budget: usize,
+        paths: impl FnOnce(&[u64]) -> Result<Vec<(u64, PathBuf)>>,
+    ) -> Result<usize> {
+        let current: HashSet<u64> = uids.iter().copied().collect();
         let tx = self.conn.unchecked_transaction()?;
         // Rows from another UIDVALIDITY of this folder are meaningless now.
-        let stale: Vec<i64> = {
+        let mut stale: Vec<i64> = Vec::new();
+        let mut indexed: HashSet<u64> = HashSet::with_capacity(uids.len());
+        {
             let mut stmt = tx.prepare("SELECT id, uid, uidvalidity FROM docs WHERE folder = ?1")?;
-            let rows = stmt.query_map([folder], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, i64>(2)?,
-                ))
-            })?;
-            let mut ids = Vec::new();
-            for row in rows {
-                let (id, uid, validity) = row?;
-                if validity as u64 != uidvalidity || !current.contains(&(uid as u64)) {
-                    ids.push(id);
+            let mut rows = stmt.query([folder])?;
+            while let Some(row) = rows.next()? {
+                let uid = row.get::<_, i64>(1)? as u64;
+                if row.get::<_, i64>(2)? as u64 != uidvalidity || !current.contains(&uid) {
+                    stale.push(row.get(0)?);
+                } else {
+                    indexed.insert(uid);
                 }
             }
-            ids
-        };
+        }
         for id in &stale {
             tx.execute("DELETE FROM msgtext WHERE rowid = ?1", [id])?;
             tx.execute("DELETE FROM docs WHERE id = ?1", [id])?;
         }
-        let indexed: HashSet<u64> = {
-            let mut stmt =
-                tx.prepare("SELECT uid FROM docs WHERE folder = ?1 AND uidvalidity = ?2")?;
-            let rows = stmt.query_map(rusqlite::params![folder, uidvalidity as i64], |row| {
-                row.get::<_, i64>(0)
-            })?;
-            rows.map(|row| row.map(|uid| uid as u64))
-                .collect::<rusqlite::Result<_>>()?
-        };
         tx.commit()?;
 
-        let missing: Vec<&(u64, PathBuf)> = messages
+        let missing: Vec<u64> = uids
             .iter()
-            .filter(|(uid, _)| !indexed.contains(uid))
+            .filter(|uid| !indexed.contains(uid))
+            .copied()
             .collect();
+        let batch = &missing[..budget.min(missing.len())];
+        let files = match batch.is_empty() {
+            true => Vec::new(),
+            false => paths(batch)?,
+        };
         let mut remaining = missing.len();
-        for chunk in missing
-            .iter()
-            .take(budget)
-            .collect::<Vec<_>>()
-            .chunks(INDEX_BATCH)
-        {
+        for chunk in files.chunks(INDEX_BATCH) {
             // Read outside the write transaction; unreadable files are skipped
             // (they stay uncovered, so the scan decides, and reports errors).
             let extracted: Vec<(u64, Extracted)> = chunk

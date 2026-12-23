@@ -1,11 +1,11 @@
 //! Thread objects (RFC 8621 section 3).
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use rmail_common::jmap::store;
 use serde_json::{Map, Value, json};
 
-use super::email::visible_emails;
+use super::email::{scan_all, visible_emails};
 use super::{Ctx, MethodResult, changes_response, current_state, ids_arg, project, properties_arg};
 
 pub(crate) fn get(ctx: &mut Ctx, args: Map<String, Value>) -> MethodResult {
@@ -22,13 +22,12 @@ pub(crate) fn get(ctx: &mut Ctx, args: Map<String, Value>) -> MethodResult {
     let ids = match ids {
         Some(ids) => ids,
         None => {
-            let mut threads = visible_emails(ctx, &account, None)?
-                .into_iter()
-                .map(|row| row.thread_id)
-                .collect::<Vec<_>>();
-            threads.sort();
-            threads.dedup();
-            threads
+            let mut threads = BTreeSet::new();
+            scan_all(ctx, &account, |email| {
+                threads.insert(email.thread_id);
+                true
+            })?;
+            threads.into_iter().collect()
         }
     };
     let conn = ctx.open(&account)?;
@@ -37,7 +36,7 @@ pub(crate) fn get(ctx: &mut Ctx, args: Map<String, Value>) -> MethodResult {
     let visible = if account.shared.is_some() {
         let members = threads.values().flatten().cloned().collect::<Vec<_>>();
         Some(
-            visible_emails(ctx, &account, Some(&members))?
+            visible_emails(ctx, &account, &members)?
                 .into_iter()
                 .map(|row| row.email_id)
                 .collect::<HashSet<_>>(),
@@ -91,16 +90,15 @@ pub(crate) fn changes(ctx: &mut Ctx, args: Map<String, Value>) -> MethodResult {
                 .collect::<Vec<_>>();
             let members = store::threads(conn, &ids)?;
             let all = members.values().flatten().cloned().collect::<Vec<_>>();
-            let readable =
-                store::emails(conn, root, &account.domain, &account.localpart, Some(&all))?
-                    .into_iter()
-                    .filter(|row| {
-                        row.copies
-                            .iter()
-                            .any(|copy| account.reads(&copy.mailbox_id))
-                    })
-                    .map(|row| row.thread_id)
-                    .collect::<HashSet<_>>();
+            let readable = store::emails(conn, root, &account.domain, &account.localpart, &all)?
+                .into_iter()
+                .filter(|row| {
+                    row.copies
+                        .iter()
+                        .any(|copy| account.reads(&copy.mailbox_id))
+                })
+                .map(|row| row.thread_id)
+                .collect::<HashSet<_>>();
             changes.created.retain(|id| readable.contains(id));
             let (kept, hidden): (Vec<_>, Vec<_>) = changes
                 .updated

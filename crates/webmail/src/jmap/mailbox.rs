@@ -128,10 +128,24 @@ impl View {
     }
 }
 
-/// The mailboxes of `account` the user may list, with their tree.
+/// The properties that take counting.
+const COUNTS: &[&str] = &[
+    "totalEmails",
+    "unreadEmails",
+    "totalThreads",
+    "unreadThreads",
+];
+
+/// The mailboxes of `account` the user may list, with their tree but all
+/// counts zero.
 pub(crate) fn views(ctx: &Ctx, account: &Account) -> Result<Vec<View>, MethodError> {
-    let conn = ctx.open(account)?;
-    let rows = store::mailboxes(&conn)?
+    let rows = store::mailboxes_without_counts(&*ctx.open(account)?)?;
+    Ok(tree(account, rows))
+}
+
+/// The listed mailboxes among `rows`, with their tree.
+fn tree(account: &Account, rows: Vec<MailboxRow>) -> Vec<View> {
+    let rows = rows
         .into_iter()
         .filter(|row| account.lists(&row.mailbox_id))
         .map(|mut row| {
@@ -145,8 +159,7 @@ pub(crate) fn views(ctx: &Ctx, account: &Account) -> Result<Vec<View>, MethodErr
         .iter()
         .map(|row| (row.name.clone(), row.mailbox_id.clone()))
         .collect::<HashMap<_, _>>();
-    Ok(rows
-        .iter()
+    rows.iter()
         .map(|row| {
             // The nearest listed ancestor is the parent.
             let mut parent = None;
@@ -169,15 +182,24 @@ pub(crate) fn views(ctx: &Ctx, account: &Account) -> Result<Vec<View>, MethodErr
                 row: row.clone(),
             }
         })
-        .collect())
+        .collect()
 }
 
 pub(crate) fn get(ctx: &mut Ctx, args: Map<String, Value>) -> MethodResult {
     let account = ctx.account(&args)?;
     let ids = ids_arg(ctx, &args, "ids")?;
     let properties = properties_arg(&args, "properties", PROPERTIES, PROPERTIES, |_| false)?;
-    let views = views(ctx, &account)?;
+    // Before the counts: a client told a newer state would not ask again for
+    // mail that arrived in between.
     let state = current_state(ctx, &account)?;
+    let views = if properties
+        .iter()
+        .any(|property| COUNTS.contains(&property.as_str()))
+    {
+        tree(&account, store::mailboxes(&*ctx.open(&account)?)?)
+    } else {
+        views(ctx, &account)?
+    };
     let mut list = Vec::new();
     let mut not_found = Vec::new();
     match ids {
@@ -482,19 +504,15 @@ impl Setter<'_> {
                 ));
             }
         }
-        let views = self
-            .views()
-            .map_err(|error| super::server_fail(format!("{error:?}")))?;
         let conn = self
             .ctx
             .open(&self.account)
             .map_err(|error| super::server_fail(format!("{error:?}")))?;
-        let exists = store::mailboxes(&conn)
+        let exists = store::mailboxes_without_counts(&conn)
             .map_err(|error| super::server_fail(error.to_string()))?
             .iter()
             .any(|row| row.name.eq_ignore_ascii_case(&full));
         drop(conn);
-        let _ = views;
         if exists {
             return Err(set_error_properties(
                 "invalidProperties",

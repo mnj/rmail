@@ -16,7 +16,7 @@ use rmail_common::compose::{self, Outgoing, OutgoingAttachment};
 use rmail_common::compose_html::{self, DataImages};
 use rmail_common::message_size::{max_attachment_bytes, max_message_bytes, megabytes};
 use rmail_common::{
-    compose_store, hold,
+    compose_store, folder_view, hold,
     imap_state::{self, Listed},
 };
 use serde::{Deserialize, Serialize};
@@ -213,16 +213,14 @@ fn outgoing(
     for stored in input.stored_attachments {
         // Forwarded attachments may come from a folder shared with the user.
         let location = super::locate(state, session, &stored.folder)?;
-        let (_, messages) = imap_state::load_folder(
+        let (_, message) = folder_view::message_by_uid(
             &state.mail_root,
             &location.domain,
             &location.localpart,
             &location.folder,
+            stored.uid,
         )?;
-        let message = messages
-            .into_iter()
-            .find(|message| message.uid == stored.uid)
-            .ok_or_else(|| anyhow::anyhow!("the original message is gone"))?;
+        let message = message.ok_or_else(|| anyhow::anyhow!("the original message is gone"))?;
         let (meta, data) = rmail_common::mime::attachment_data(
             &rmail_common::maildir::read_message_file(&message.path)?,
             stored.index,

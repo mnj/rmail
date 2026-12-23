@@ -442,6 +442,7 @@ async fn run() -> anyhow::Result<()> {
     tokio::pin!(shutdown_signal);
     let connections = ConnectionPool::new(max_idle_per_destination, max_idle_connections);
     rmail_common::heartbeat::spawn(&base, "outbound");
+    let mut queue = rmail_queue_manager::QueueIndex::new(&maildrop_dir);
     let mut next_metrics = Instant::now();
     let mut next_dead_letter_cleanup = Instant::now() + Duration::from_secs(60);
     loop {
@@ -496,12 +497,18 @@ async fn run() -> anyhow::Result<()> {
             next_dead_letter_cleanup = now + Duration::from_secs(60);
         }
 
-        start_etrn_queue_runs(&base, &maildrop_dir).await;
+        queue = start_etrn_queue_runs(&base, &maildrop_dir, queue).await;
+        // Set when there is room for a delivery but no message to deliver.
+        let mut look_again = None;
         while deliveries.len() < max_concurrent_deliveries {
-            let Some((inflight_eml, inflight_json)) =
-                claim_one(&maildrop_dir, per_dest_limit).await
-            else {
-                break;
+            let claimed;
+            (queue, claimed) = claim_one(&maildrop_dir, queue, per_dest_limit).await;
+            let (inflight_eml, inflight_json) = match claimed {
+                Ok(claimed) => claimed,
+                Err(wait) => {
+                    look_again = Some(wait);
+                    break;
+                }
             };
             deliveries.spawn(process_claim(
                 inflight_eml,
@@ -522,12 +529,17 @@ async fn run() -> anyhow::Result<()> {
                     signal?;
                     break;
                 }
-                _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                _ = tokio::time::sleep(look_again.unwrap_or_default()) => {}
             }
             continue;
         }
 
+        // A message that arrives, or falls due, does not wait for the
+        // deliveries under way: one of them may take minutes.
         let next_maintenance = next_metrics.min(next_dead_letter_cleanup);
+        let next_look = look_again.map_or(next_maintenance, |wait| {
+            next_maintenance.min(Instant::now() + wait)
+        });
         tokio::select! {
             signal = &mut shutdown_signal => {
                 signal?;
@@ -541,7 +553,7 @@ async fn run() -> anyhow::Result<()> {
                     );
                 }
             }
-            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(next_maintenance)) => {}
+            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(next_look)) => {}
         }
     }
 
@@ -590,14 +602,27 @@ async fn run() -> anyhow::Result<()> {
 /// Make queued mail for the nodes named in ETRN requests (RFC 1985) due
 /// now. Runs in the claim loop, so no message is claimed meanwhile; the
 /// idle loop polls every few seconds, which bounds how long a run waits.
-async fn start_etrn_queue_runs(base: &Path, maildrop_dir: &Path) {
-    let (base, maildrop_dir) = (base.to_path_buf(), maildrop_dir.to_path_buf());
-    let started = tokio::task::spawn_blocking(move || {
-        let nodes = rmail_common::etrn::take_requests(&base)?;
-        let messages = rmail_queue_manager::start_queue_runs(&maildrop_dir, &nodes)?;
-        anyhow::Ok((nodes, messages))
+async fn start_etrn_queue_runs(
+    base: &Path,
+    maildrop_dir: &Path,
+    mut queue: rmail_queue_manager::QueueIndex,
+) -> rmail_queue_manager::QueueIndex {
+    let base = base.to_path_buf();
+    let run = tokio::task::spawn_blocking(move || {
+        let started = rmail_common::etrn::take_requests(&base).and_then(|nodes| {
+            let messages = queue.start_queue_runs(&nodes)?;
+            Ok((nodes, messages))
+        });
+        (queue, started)
     })
     .await;
+    let (queue, started) = match run {
+        Ok((queue, started)) => (queue, Ok(started)),
+        Err(error) => (
+            rmail_queue_manager::QueueIndex::new(maildrop_dir),
+            Err(error),
+        ),
+    };
     match started {
         Ok(Ok((nodes, _))) if nodes.is_empty() => {}
         Ok(Ok((nodes, messages))) => rmail_common::structured_log!(
@@ -614,6 +639,7 @@ async fn start_etrn_queue_runs(base: &Path, maildrop_dir: &Path) {
             "error", "outbound", "etrn_queue_run_failed", { "error": error.to_string() }
         ),
     }
+    queue
 }
 
 /// Release scheduled messages (RFC 4865 FUTURERELEASE, JMAP delayed send)
@@ -640,6 +666,9 @@ async fn release_held_task(
         .run(stop, rmail_common::hold::STOP_GRACE)
         .await;
 }
+
+/// How long to wait after a claim failed.
+const CLAIM_RETRY: Duration = Duration::from_secs(5);
 
 fn positive_env(name: &str, default: usize) -> usize {
     std::env::var(name)
@@ -679,29 +708,41 @@ async fn arrival_from_file(path: &Path) -> i64 {
         .unwrap_or(now)
 }
 
-async fn claim_one(maildrop_dir: &Path, per_dest_limit: usize) -> Option<(PathBuf, PathBuf)> {
-    let maildrop_dir = maildrop_dir.to_path_buf();
-    match tokio::task::spawn_blocking(move || {
-        rmail_queue_manager::claim_one_with_limit(&maildrop_dir, per_dest_limit)
+/// Claim the next message, or tell how long to wait before asking again. The
+/// queue's index comes back with the answer; after a panic it is a new one.
+async fn claim_one(
+    maildrop_dir: &Path,
+    mut queue: rmail_queue_manager::QueueIndex,
+    per_dest_limit: usize,
+) -> (
+    rmail_queue_manager::QueueIndex,
+    Result<(PathBuf, PathBuf), Duration>,
+) {
+    let claim = tokio::task::spawn_blocking(move || {
+        let claimed = match queue.claim(per_dest_limit) {
+            Ok(Some(claimed)) => Ok(claimed),
+            Ok(None) => Err(queue.look_again()),
+            Err(error) => {
+                rmail_common::structured_log!(
+                    "error", "outbound", "queue_claim_failed",
+                    { "error": error.to_string() }
+                );
+                Err(CLAIM_RETRY)
+            }
+        };
+        (queue, claimed)
     })
-    .await
-    {
-        Ok(Ok(claimed)) => claimed,
-        Ok(Err(error)) => {
-            rmail_common::structured_log!(
-                "error", "outbound", "queue_claim_failed",
-                { "error": error.to_string() }
-            );
-            None
-        }
-        Err(error) => {
-            rmail_common::structured_log!(
-                "error", "outbound", "queue_claim_join_failed",
-                { "error": error.to_string() }
-            );
-            None
-        }
-    }
+    .await;
+    claim.unwrap_or_else(|error| {
+        rmail_common::structured_log!(
+            "error", "outbound", "queue_claim_join_failed",
+            { "error": error.to_string() }
+        );
+        (
+            rmail_queue_manager::QueueIndex::new(maildrop_dir),
+            Err(CLAIM_RETRY),
+        )
+    })
 }
 
 async fn write_control(

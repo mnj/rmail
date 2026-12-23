@@ -637,6 +637,11 @@ The services keep running during
 the upgrade and are then restarted into the new version; one you disabled stays off, one you only
 stopped is started. The database is brought up to date as the services start.
 
+Each account's message index is brought up to date when the account is first used. New indexes for a
+large mailbox are made after that in the background, in the running services, while mail comes in and
+is read. On a slow disk this can take some minutes. Until then the disk is busier, and lists in a
+large mailbox open no slower than before the upgrade, but not as fast as they will.
+
 Each service is checked a few seconds after its restart; `apt` prints a warning naming those that are
 not running, with their last error. Look there first when something is wrong after an upgrade.
 
