@@ -1205,6 +1205,9 @@ async fn a_message_has_one_from_field() {
     for fixture in [Fixture::new(), Fixture::submission()] {
         let reply = fixture.send("user@example.test", &to, two).await;
         assert!(reply.starts_with("554 5.6.0 "), "{reply}");
+        let odd = two.replace("from :", "Fr om:");
+        let reply = fixture.send("user@example.test", &to, &odd).await;
+        assert!(reply.starts_with("554 5.6.0 "), "{reply}");
         let reply = fixture.send("user@example.test", &to, one).await;
         assert_eq!(reply, ACCEPTED);
         assert_eq!((fixture.inbox().len(), fixture.junk().len()), (1, 0));

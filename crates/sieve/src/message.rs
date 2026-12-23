@@ -68,25 +68,25 @@ impl<'a> Message<'a> {
         let mut header_cut = head.len() > MAX_HEADER_BYTES;
         let head = &head[..head.len().min(MAX_HEADER_BYTES)];
         let mut headers: Vec<Field> = Vec::new();
-        for line in String::from_utf8_lossy(head).lines() {
-            if line.starts_with([' ', '\t']) {
-                if let Some(field) = headers.last_mut() {
-                    field.value.push(' ');
-                    field.value.push_str(line.trim());
-                }
-            } else if let Some((name, value)) = line.split_once(':') {
-                if headers.len() >= MAX_HEADER_FIELDS {
-                    header_cut = true;
-                    break;
-                }
-                headers.push(Field {
-                    name: name.trim().to_ascii_lowercase(),
-                    value: value.trim().to_string(),
-                    text: OnceLock::new(),
-                    addresses: OnceLock::new(),
-                    date: OnceLock::new(),
-                });
+        for field in mime_section::header_fields(head) {
+            if headers.len() >= MAX_HEADER_FIELDS {
+                header_cut = true;
+                break;
             }
+            let mut value = String::new();
+            for (index, line) in String::from_utf8_lossy(field.value).lines().enumerate() {
+                if index > 0 {
+                    value.push(' ');
+                }
+                value.push_str(line.trim());
+            }
+            headers.push(Field {
+                name: String::from_utf8_lossy(field.name).to_ascii_lowercase(),
+                value,
+                text: OnceLock::new(),
+                addresses: OnceLock::new(),
+                date: OnceLock::new(),
+            });
         }
         let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
         for (index, field) in headers.iter().enumerate() {

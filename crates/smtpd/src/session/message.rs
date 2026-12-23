@@ -180,7 +180,7 @@ impl Session {
         // Over LMTP this site's relay took the message already, and refusing
         // it would only make the relay send a bounce.
         let mut quarantine = self.service == SmtpService::Lmtp
-            && (large_header || trace_headers::count(&data, "From") > 1);
+            && (large_header || trace_headers::from_count(&data) > 1);
         if self.security.scanners_enabled() {
             match self.scan(data.clone()).await {
                 Scan::Deliver(scanned) => data = scanned,
@@ -447,7 +447,7 @@ impl Session {
         }
         // RFC 5322 section 3.6 allows one. With more, what a reader is shown
         // as the author need not be what was checked.
-        if self.service != SmtpService::Lmtp && trace_headers::count(&data, "From") > 1 {
+        if self.service != SmtpService::Lmtp && trace_headers::from_count(&data) > 1 {
             return Err("554 5.6.0 Message has more than one From header field");
         }
         data = trace_headers::strip_forged(data, crate::server_hostname());
