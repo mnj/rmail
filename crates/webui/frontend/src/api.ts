@@ -181,6 +181,53 @@ export type Checkup = {
   summary: { problems: number; warnings: number; advice: number; not_checked: number; ok: number; dismissed: number };
   checks: Check[];
 };
+export type GuideStepId = 'two_factor' | 'name' | 'services' | 'certificate' | 'domain' | 'dkim' | 'dns' | 'filter' | 'backup' | 'test';
+/** `waiting` for another step; `unknown` when nothing is known to be missing but nobody could tell yet. */
+export type GuideStepState = 'done' | 'open' | 'unknown' | 'waiting' | 'skipped';
+export type GuideStep = {
+  step: GuideStepId;
+  title: string;
+  why: string;
+  without: string;
+  state: GuideStepState;
+  waiting_for?: GuideStepId;
+  checks: Check[];
+  /** Does not hold the step up. */
+  better: Check[];
+  /** The way back from the last change of settings, null for a default. */
+  undo?: { before: Record<string, unknown>; after: Record<string, unknown>; at: number };
+};
+export type GuidePort = { port: number; what: string };
+export type GuidePreset = {
+  preset: 'apps' | 'webmail' | 'older_apps';
+  title: string;
+  text: string;
+  recommended: boolean;
+  ports: GuidePort[];
+  opens: number[];
+  closes: GuidePort[];
+  left_out: string[];
+  dismisses: string[];
+  /** Empty when the server is set this way. */
+  changes: Record<string, string[]>;
+};
+export type GuideDomain = { name: string; records: DnsCheck[]; looked_up: boolean; has_key: boolean; mailboxes: string[]; missing_roles: string[] };
+/** The setup guide: which steps are done, going by the setup check. */
+export type SetupGuide = {
+  offered: boolean;
+  put_away: boolean;
+  finished: boolean;
+  next: GuideStepId | null;
+  restart: Check | null;
+  /** Problems and warnings that belong to no step. */
+  besides: Check[];
+  revision: number;
+  steps: GuideStep[];
+  hostname: string;
+  looked_up_at: number | null;
+  domains: GuideDomain[];
+  presets: GuidePreset[];
+};
 export type DnsChecks = {
   checked_at: number;
   hostname: string;

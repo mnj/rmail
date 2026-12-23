@@ -6,7 +6,7 @@ import { RestartNotice, SettingControl, settingIds } from './Settings';
 
 type Drafts = Record<string, unknown>;
 
-const caLabels: Record<string, string> = {
+export const caLabels: Record<string, string> = {
   letsencrypt: "Let's Encrypt",
   'letsencrypt-staging': "Let's Encrypt (staging, untrusted)",
   zerossl: 'ZeroSSL',
@@ -71,7 +71,7 @@ function CertificateSummary({ view }: { view: Certificates }) {
   );
 }
 
-function RunLog({ view }: { view: Certificates }) {
+export function RunLog({ view }: { view: Certificates }) {
   const run = view.status.last_run;
   if (!run) return <Empty>No certificate has been requested yet.</Empty>;
   const state = run.ok === null ? (view.running ? 'running' : 'interrupted') : run.ok ? 'succeeded' : 'failed';

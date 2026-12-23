@@ -1,7 +1,7 @@
 import React from 'react';
-import { HardDrive, LockKeyhole, Send, Users } from 'lucide-react';
-import { api, Certificates, Overview, Stats } from '../api';
-import { Empty, ErrorBanner, formatBytes, numberFmt, Panel, plural, useResource } from '../ui';
+import { HardDrive, ListChecks, LockKeyhole, Send, Users } from 'lucide-react';
+import { api, Certificates, Overview, SetupGuide, Stats } from '../api';
+import { Empty, ErrorBanner, formatBytes, invalidate, numberFmt, Panel, plural, useFeedback, useResource } from '../ui';
 import { CheckupPanel } from './Checkup';
 import type { Page } from '../main';
 
@@ -26,7 +26,27 @@ function daysLeft(epochSeconds: number): number {
   return Math.floor((epochSeconds - Date.now() / 1000) / 86400);
 }
 
-export function OverviewPage({ navigate }: { navigate: (page: Page, query?: Record<string, string>) => void }) {
+/** The way into the setup guide while it is not finished or put away. */
+function SetupCard({ guide, navigate }: { guide: SetupGuide; navigate: (page: Page) => void }) {
+  const { run } = useFeedback();
+  const done = guide.steps.filter((step) => step.state === 'done' || step.state === 'skipped').length;
+  const next = guide.steps.find((step) => step.step === guide.next);
+  return (
+    <article className="panel callout">
+      <ListChecks size={24} aria-hidden="true" />
+      <div>
+        <h2>Set up your server</h2>
+        <p>{done} of {guide.steps.length} steps done.{next && <> Next: {next.title}.</>}</p>
+        <div className="buttonRow setupCardActions">
+          <button className="button primary" onClick={() => navigate('setup')}>{done ? 'Go on' : 'Begin'}</button>
+          <button className="button" onClick={() => run(async () => { await api('/api/setup-guide/put-away', 'POST', { away: true }); invalidate('setup-guide'); }, 'Put away. You find it under Set up.')}>Put away</button>
+        </div>
+      </div>
+    </article>
+  );
+}
+
+export function OverviewPage({ navigate, guide }: { navigate: (page: Page, query?: Record<string, string>) => void; guide: SetupGuide | null }) {
   const overview = useResource(() => api<Overview>('/api/overview'), [], 30000);
   const stats = useResource(() => api<Stats>('/stats'), [], 30000);
   const certs = useResource(() => api<Certificates>('/api/certificates').catch(() => null), [], 300000);
@@ -44,6 +64,7 @@ export function OverviewPage({ navigate }: { navigate: (page: Page, query?: Reco
   return (
     <>
       <ErrorBanner error={overview.error} />
+      {guide?.offered && <SetupCard guide={guide} navigate={navigate} />}
       <section className="kpis">
         <Kpi label="Mailboxes" value={loading(data?.accounts ?? stats.data?.mailboxes)} detail={data ? `${plural(data.total_messages, 'message')}, ${numberFmt.format(data.unseen_messages)} unseen` : 'Loading…'} icon={Users} onClick={() => navigate('accounts')} />
         <Kpi label="Storage used" value={loading(data?.used_bytes, formatBytes)} detail={data ? (data.near_quota ? `${plural(data.near_quota, 'mailbox', 'mailboxes')} near quota` : `${plural(data.folders, 'folder')} across all mailboxes`) : 'Loading…'} tone={data?.near_quota ? 'warn' : undefined} icon={HardDrive} onClick={() => navigate('accounts')} />

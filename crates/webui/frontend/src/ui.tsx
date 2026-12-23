@@ -43,7 +43,9 @@ export function invalidate(topic: string) {
   topics.get(topic)?.forEach((reload) => reload());
 }
 
-export function useResource<T>(load: () => Promise<T>, deps: React.DependencyList, refreshMs?: number, topic?: string) {
+export type Resource<T> = { data: T | null; error: string; loading: boolean; reload: () => Promise<void>; setData: (value: T | null) => void };
+
+export function useResource<T>(load: () => Promise<T>, deps: React.DependencyList, refreshMs?: number, topic?: string): Resource<T> {
   const [data, setLoaded] = useState<T | null>(null);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(true);

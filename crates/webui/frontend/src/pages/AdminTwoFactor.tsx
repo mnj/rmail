@@ -17,7 +17,7 @@ const titles: Record<Task, string> = {
   app: 'New app password',
 };
 
-export function AdminTwoFactorPanel() {
+export function AdminTwoFactorPanel({ onChange }: { onChange?: () => void }) {
   const { run, confirm } = useFeedback();
   const state = useResource(() => api<AdminTwoFactor>('/api/admin/two-factor'), [], undefined, 'admin-two-factor');
   const [step, setStep] = useState<Step | null>(null);
@@ -26,6 +26,7 @@ export function AdminTwoFactorPanel() {
   function done() {
     setStep(null);
     state.reload();
+    onChange?.();
   }
 
   async function revoke(id: number, name: string) {

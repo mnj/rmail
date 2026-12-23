@@ -22,12 +22,13 @@ const pageLabels: Partial<Record<Page, string>> = {
   settings: 'Open Settings',
   certificates: 'Open Certificates',
   system: 'Open System',
+  setup: 'Open the setup guide',
 };
 
 /** A server with many domains can have a long list; the start is enough to begin with. */
 const SHOWN = 10;
 
-function Row({ check, busy, navigate, onChange }: { check: Check; busy: boolean; navigate: Navigate; onChange: (action: 'dismiss' | 'restore', check: Check) => void }) {
+export function Row({ check, busy, navigate, onChange }: { check: Check; busy: boolean; navigate: Navigate; onChange: (action: 'dismiss' | 'restore', check: Check) => void }) {
   const { icon: Icon, label, tone } = looks[check.result];
   const fix = check.fix;
   const go = fix?.page && (
