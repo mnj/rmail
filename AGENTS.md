@@ -31,7 +31,7 @@ For the frontends (`crates/webui/frontend`, `crates/webmail/frontend`), use bun:
 bun install --frozen-lockfile
 bun run typecheck
 bun run build
-bun test
+bun run test
 ```
 
 Run all of these before pushing. Clippy must be warning-free.
@@ -77,11 +77,20 @@ Run all of these before pushing. Clippy must be warning-free.
 
 ## Screenshots and UI checks
 
+Every demo or server run is isolated, with loopback only: a server that is started just to look at
+it must not reach name servers, blocklists or other people's mail servers, nor write to the home
+directory or the checkout. `scripts/screenshots/isolate.sh --write <dir> -- <command>` does that for
+any command, the browser included: only `<dir>` can be written to, and it stops when that is not so.
+`/run` and `/tmp` are empty inside: name what the command needs from there with `--read <dir>`.
+Build before, outside. Do not work around it when it does not run where you are; say so instead.
+
 `scripts/screenshots/capture.sh [out-dir]` builds everything, starts a seeded demo instance on
-loopback ports and captures both web apps with Playwright (into `site/assets/screenshots` by
-default). Set `CHROMIUM_PATH` to use an installed Chromium. Capture into a scratch directory
-first and look at the results at desktop and phone width before committing them. The demo must
-keep the host name `mail.example.com` so no machine names end up in published images.
+loopback ports in that isolation, captures both web apps with Playwright (into
+`site/assets/screenshots` by default) and runs the webmail checks. It cleans up after itself, and a
+check that fails makes its exit code one. `--without-isolation` is for the maintainer to choose.
+Set `CHROMIUM_PATH` to use an installed Chromium. Capture into a scratch directory first and look at
+the results at desktop and phone width before committing them. The demo must keep the host name
+`mail.example.com` so no machine names end up in published images.
 
 ## Notes
 

@@ -156,6 +156,150 @@ impl Noted {
     }
 }
 
+impl Noted {
+    /// Nobody but the recipients is to read it, as far as anybody knows.
+    pub fn may_encrypt(self) -> bool {
+        !matches!(
+            self,
+            Noted::Choice(Choice {
+                security: Security::None | Security::Sign,
+                ..
+            })
+        )
+    }
+}
+
+/// Whether webmail keeps in mind (`draft_choices`) that a draft is to be
+/// encrypted, which another program may have changed since: then one that says
+/// nothing itself may be that one. Which one it is takes a guess, and that is
+/// for asking the author, not for giving the text away. One that is gone counts
+/// for [`GONE_SECONDS`] from when that was first seen, here or in webmail.
+pub fn may_be_lost(root: &std::path::Path, domain: &str, local: &str) -> anyhow::Result<bool> {
+    let kept = to_encrypt(root, domain, local)?;
+    if kept.is_empty() {
+        return Ok(false);
+    }
+    let there = drafts_there(root, domain, local, &kept)?;
+    let now = chrono::Utc::now().timestamp();
+    let (mut may_be, mut missed, mut back) = (false, Vec::new(), Vec::new());
+    for one in &kept {
+        let is_there = there.contains(&one.id);
+        may_be |= is_there || one.gone_at.is_none_or(|at| at > now - GONE_SECONDS);
+        match one.gone_at {
+            None if !is_there => missed.push(one.id),
+            Some(_) if is_there && !one.guessed => back.push(one.id),
+            _ => {}
+        }
+    }
+    if !missed.is_empty() || !back.is_empty() {
+        let conn = crate::imap_state::open_account(root, domain, local)?;
+        for id in back {
+            not_gone(&conn, id)?;
+        }
+        for (uidvalidity, uid) in missed {
+            conn.execute(
+                "UPDATE draft_choices SET gone_at = ?3
+                 WHERE uidvalidity = ?1 AND uid = ?2 AND gone_at IS NULL",
+                rusqlite::params![uidvalidity as i64, uid as i64, now],
+            )?;
+        }
+    }
+    Ok(may_be)
+}
+
+/// A draft that was missed is there again: when it goes once more, its time
+/// starts anew. Not for one that was guessed: its time is that of the one it may be.
+pub fn not_gone(
+    conn: &rusqlite::Connection,
+    (uidvalidity, uid): (u64, u64),
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE draft_choices
+         SET gone_at = NULL, closed_uidvalidity = NULL, closed_uid = NULL
+         WHERE uidvalidity = ?1 AND uid = ?2",
+        [uidvalidity as i64, uid as i64],
+    )?;
+    Ok(())
+}
+
+struct Kept {
+    /// UIDVALIDITY of Drafts, and the UID.
+    id: (u64, u64),
+    gone_at: Option<i64>,
+    guessed: bool,
+}
+
+fn to_encrypt(root: &std::path::Path, domain: &str, local: &str) -> anyhow::Result<Vec<Kept>> {
+    let conn = crate::imap_state::open_account(root, domain, local)?;
+    let there = "SELECT EXISTS (SELECT 1 FROM sqlite_master
+        WHERE type = 'table' AND name = 'draft_choices')";
+    if !conn.query_row(there, [], |row| row.get::<_, bool>(0))? {
+        return Ok(Vec::new());
+    }
+    // Nothing comes after one that was sent.
+    let mut statement = conn.prepare(
+        "SELECT uidvalidity, uid, gone_at, choice, source FROM draft_choices WHERE source != ?1",
+    )?;
+    let rows = statement.query_map([KEPT_AS_SENT], |row| {
+        let id = (row.get::<_, i64>(0)? as u64, row.get::<_, i64>(1)? as u64);
+        let one = Kept {
+            id,
+            gone_at: row.get(2)?,
+            guessed: row.get::<_, i64>(4)? == KEPT_AS_GUESS,
+        };
+        Ok((one, row.get::<_, String>(3)?))
+    })?;
+    let mut kept = Vec::new();
+    for row in rows {
+        let (one, choice) = row?;
+        let choice = choice.parse().map_or(Noted::Unclear, Noted::Choice);
+        if choice.may_encrypt() {
+            kept.push(one);
+        }
+    }
+    Ok(kept)
+}
+
+/// Which of `kept` are in Drafts, and not marked as deleted, as some programs
+/// do with the one they replaced.
+fn drafts_there(
+    root: &std::path::Path,
+    domain: &str,
+    local: &str,
+    kept: &[Kept],
+) -> anyhow::Result<std::collections::HashSet<(u64, u64)>> {
+    let folders = crate::imap_state::list_folders(root, domain, local)?;
+    let drafts = folders
+        .iter()
+        .find(|folder| folder.special_use.as_deref() == Some("\\Drafts"))
+        .or_else(|| {
+            folders
+                .iter()
+                .find(|folder| folder.name.eq_ignore_ascii_case("Drafts"))
+        });
+    let Some(drafts) = drafts else {
+        return Ok(Default::default());
+    };
+    let uids: Vec<u64> = kept.iter().map(|one| one.id.1).collect();
+    let (folder, there) =
+        crate::folder_view::messages_by_uid(root, domain, local, &drafts.name, &uids)?;
+    Ok(there
+        .into_iter()
+        .filter(|message| !message.flags.iter().any(|flag| flag == "\\Deleted"))
+        .map(|message| (folder.uidvalidity, message.uid))
+        .collect())
+}
+
+/// For how long after a draft was first seen to be gone another one may be this
+/// one with nothing left to know it by.
+pub const GONE_SECONDS: i64 = 30 * 86_400;
+
+/// `draft_choices.source` of a draft that was sent.
+pub const KEPT_AS_SENT: i64 = 3;
+
+/// The same of one that may be any that is gone.
+pub const KEPT_AS_GUESS: i64 = 2;
+
 /// Of the message as a whole: a text can quote an armored block.
 pub fn is_encrypted(message: &[u8]) -> bool {
     matches!(

@@ -137,6 +137,8 @@ def admin(path, method, body):
 
 
 admin("/api/login", "POST", {"username": "admin", "password": PASSWORD})
+# A server that is in use: the overview does not offer to set it up.
+admin("/api/setup-guide/put-away", "POST", {"away": True})
 admin("/api/routing/alias", "POST", {"address": "hello@example.com", "targets": ["alice@example.com", "bob@example.com"]})
 admin("/api/routing/alias", "POST", {"address": "postmaster@example.com", "targets": ["ops@example.org"]})
 admin("/api/routing/alias", "POST", {"address": "billing@example.com", "targets": ["support@example.com"]})

@@ -16,7 +16,7 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use rmail_common::draft_protection::{Choice, Noted, Security, noted};
+use rmail_common::draft_protection::{self, Choice, Noted, Security, noted};
 use rmail_common::imap_state::{Folder, Message};
 use rmail_common::sqlite_pool::SqliteConnection;
 use rmail_common::{folder_view, mime};
@@ -28,7 +28,7 @@ const MAX_GONE: usize = 200;
 
 /// For how long after a draft was first seen to be gone another one may be this
 /// one with nothing left to know it by, in seconds.
-const KEPT: i64 = 30 * 86_400;
+const KEPT: i64 = draft_protection::GONE_SECONDS;
 
 const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS draft_choices (
@@ -169,10 +169,10 @@ enum Source {
     /// It is like one that is gone.
     Likeness = 1,
     /// One is gone, and nothing says which this one is.
-    Guess = 2,
+    Guess = draft_protection::KEPT_AS_GUESS as isize,
     /// It was sent like that, and no other program changes it any more. But a
     /// window can still have it as it was before.
-    Sent = 3,
+    Sent = draft_protection::KEPT_AS_SENT as isize,
 }
 
 struct Kept {
@@ -242,7 +242,7 @@ fn kept(drafts: Drafts) -> anyhow::Result<Vec<Kept>> {
             source: match row.get(7)? {
                 0 => Source::Itself,
                 1 => Source::Likeness,
-                3 => Source::Sent,
+                draft_protection::KEPT_AS_SENT => Source::Sent,
                 _ => Source::Guess,
             },
             asked: row.get(8)?,
@@ -581,7 +581,6 @@ fn note_gone(drafts: Drafts, conn: &Connection) -> anyhow::Result<()> {
     let (folder, there) = there(drafts, &all)?;
     let mut long_gone = Vec::new();
     for one in &all {
-        let id = params![one.uidvalidity as i64, one.uid as i64];
         let is_there = there.contains(&one.id());
         if one.source == Source::Sent {
             if one.gone_at.is_none_or(|sent_at| sent_at <= now() - KEPT) {
@@ -591,12 +590,7 @@ fn note_gone(drafts: Drafts, conn: &Connection) -> anyhow::Result<()> {
         }
         if is_there && one.source != Source::Guess {
             if one.gone_at.is_some() {
-                conn.execute(
-                    "UPDATE draft_choices
-                     SET gone_at = NULL, closed_uidvalidity = NULL, closed_uid = NULL
-                     WHERE uidvalidity = ?1 AND uid = ?2",
-                    id,
-                )?;
+                draft_protection::not_gone(conn, one.id())?;
             }
             continue;
         }

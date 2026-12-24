@@ -165,7 +165,7 @@ export function splitAddress(value: string): { name: string; address: string } {
   const address = text.slice(open + 1, -1);
   if (open >= 0 && text.endsWith('>') && address && !address.includes('>')) {
     const name = text.slice(0, open).trim();
-    const quoted = /^"((?:\\.|[^"\\])*)"$/.exec(name);
+    const quoted = /^"([^"\\]*(?:\\.[^"\\]*)*)"$/.exec(name);
     const plain = quoted ? quoted[1].replace(/\\(.)/g, '$1') : name.replace(/^"/, '').replace(/"$/, '');
     if (quoted || !/["<]/.test(plain)) return { name: plain.trim() || address, address };
   }

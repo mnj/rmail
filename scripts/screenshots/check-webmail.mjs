@@ -926,6 +926,11 @@ const checks = {
     await lookOver(page, false);
     await page.click('.dialog button:text-is("Cancel")'); await page.waitForSelector(question, { state: 'detached' });
     expect(await page.isVisible('.compose .editor-root') && !(await sent()).length, 'it is sent all the same');
+    const back = () => until(page, () => document.activeElement.closest('.compose') && document.activeElement.textContent === 'Send');
+    await back();
+    await page.keyboard.press('Enter'); await page.waitForSelector(question); await page.keyboard.press('Escape'); await page.waitForSelector(question, { state: 'detached' }); await back();
+    await page.focus('.compose .editor-root'); await page.keyboard.press('Control+Enter'); await page.waitForSelector(question); await page.keyboard.press('Escape'); await page.waitForSelector(question, { state: 'detached' });
+    await until(page, () => document.activeElement.matches('.compose .editor-root'));
     await page.click(send); await page.click('.dialog footer button:has-text("Encrypt with this key")');
     await page.waitForSelector('.compose', { state: 'detached' });
     const [message] = await sent();
@@ -940,7 +945,34 @@ const checks = {
     await keep(first, bob); await page.reload(); await openRow(page, 'Sample keyed'); await page.waitForSelector('.crypto-panel .banner.ok');
     await keep(second, bob); await go(page, '#/mail/INBOX', '.message-list .row');
     await page.clock.install(); await page.clock.fastForward(61000);
-    await openRow(page, 'Sample keyed'); await page.waitForSelector('.crypto-panel .banner.warn:has-text("with a key that you do not use for bob@contoso.test")');
+    // Meanwhile it says that it does, and when it cannot, nothing is good by what may have changed.
+    const says = (tone, text) => page.waitForSelector(`.crypto-panel .banner.${tone}:has-text("${text}")`);
+    let answer;
+    const waiting = new Promise((resolve) => { answer = resolve; });
+    await page.route('**/api/crypto', async (route) => { await waiting; await route.fulfill({ status: 503, contentType: 'application/json', body: '{"error":"busy"}' }); });
+    provoked = /503/;
+    await openRow(page, 'Sample keyed'); await says('ok', 'Checking the keys again…');
+    answer(); await says('warn', 'Your keys could not be loaded again, so this goes by those of ');
+    expect(!(await page.isVisible('.crypto-panel .banner.ok')), 'a signature is good by old keys');
+    await lookOver(page, false);
+    await page.unroute('**/api/crypto'); provoked = undefined;
+    // The button is gone while it asks: the focus stays with the note.
+    const again = async () => {
+      await page.click('.crypto-panel button:text-is("Try again")');
+      const at = await page.evaluate(() => (document.activeElement.closest('.crypto-panel') ? '' : document.activeElement.tagName));
+      expect(!at, `Try again leaves the focus at ${at}`);
+    };
+    await again();
+    await says('warn', 'with a key that you do not use for bob@contoso.test');
+    expect(!(await page.isVisible('.crypto-panel .banner:has-text("could not be loaded")')), 'the note about old keys stays');
+    // No answer at all is a failure too, after a while, and then it can be asked again at once.
+    await go(page, '#/mail/INBOX', '.message-list .row'); await page.clock.fastForward(61000);
+    await page.route('**/api/crypto', () => undefined);
+    await openRow(page, 'Sample keyed'); await page.waitForSelector('.crypto-panel .banner:has-text("Checking the keys again…")');
+    await page.clock.fastForward(21000); await says('warn', 'Your keys could not be loaded again');
+    await page.unroute('**/api/crypto'); await again();
+    await page.waitForSelector('.crypto-panel .banner:has-text("could not be loaded")', { state: 'detached' });
+    await says('warn', 'with a key that you do not use for bob@contoso.test');
 
     // Without a key of one's own any more, what was to be encrypted is not sent as it is.
     await page.keyboard.press('c'); await page.waitForSelector('.compose .editor-root');
@@ -1100,6 +1132,112 @@ const checks = {
     await page.click('.compose button[aria-label=Discard]'); await page.waitForSelector('.compose', { state: 'detached' });
     await begin(); await signIn('bob@example.com');
     expect(!(await page.isVisible('.compose')), 'somebody else gets the message');
+    await context.close();
+  },
+
+  /** The signature goes with the sender, also in a draft that is opened again, and what is quoted keeps its own. */
+  async signatures() {
+    const { context, page } = await open(desktop);
+    const before = await ask(page, 'GET', '/api/identities');
+    const people = ['alice@example.com', 'alice@north-wind.example', 'alice@xn--mller-kva.example'].map((email) => before.find((one) => one.email === email));
+    const marks = ['One $$5 $& now', "Two $` and $' there", ''];
+    for (const [index, { id, name }] of people.entries()) await ask(page, 'PUT', `/api/identities/${id}`, { name, text_signature: marks[index], html_signature: '' });
+    await page.reload(); await page.waitForSelector('.message-list .row');
+    const plain = '.compose textarea.compose-body'; const rich = '.compose .editor-root';
+    const body = async () => (await page.isVisible(plain) ? page.inputValue(plain) : page.locator(rich).innerText());
+    const from = (index) => page.selectOption('.compose [aria-label=From]', people[index].id);
+    const inDrafts = async () => (await ask(page, 'GET', '/api/folders/Drafts/messages?limit=100')).messages.filter((m) => m.subject.includes('Sample signature'));
+    // Each one alone, above what is quoted; and there and back changes nothing.
+    const change = async (what) => {
+      await from(0);
+      const start = await body();
+      for (const index of [1, 2, 0]) {
+        await from(index);
+        const text = await body();
+        const own = text.split(/\nOn .* wrote:/)[0];
+        expect(own.includes('Hello') && marks.every((mark, other) => !mark || own.split(mark).length === (other === index ? 2 : 1)), `${what}: from ${people[index].email} it is ${JSON.stringify(text)}`);
+      }
+      const tidy = (text) => text.replace(/\s+/g, ' ');
+      expect(tidy(await body()) === tidy(start), `${what}: there and back makes ${JSON.stringify(await body())} of ${JSON.stringify(start)}`);
+    };
+    for (const format of ['html', 'text']) {
+      for (const answer of [false, true]) {
+        const what = `${format}${answer ? ', an answer' : ''}`;
+        if (answer) { await openRow(page, 'Sample authors'); await page.keyboard.press('r'); } else await page.keyboard.press('c');
+        await page.waitForSelector(rich);
+        if (format === 'text') { await page.click('.compose button[title*="lain text"]'); await page.waitForSelector(plain); }
+        await page.fill('.compose label:has-text("Subject") input', 'Sample signature');
+        await page.locator(format === 'html' ? rich : plain).focus(); await page.keyboard.press('Control+Home'); await page.keyboard.type('Hello');
+        await change(what);
+        await page.click('.compose button[aria-label^=Close]'); await page.waitForSelector('.compose', { state: 'detached' });
+        await go(page, '#/mail/Drafts', '.message-list .row'); await openRow(page, 'Sample signature');
+        await page.click('.reader-actions button:has-text("Edit draft")'); await page.waitForSelector(format === 'html' ? rich : plain);
+        await change(`${what}, opened again`);
+        await page.click('.compose button[aria-label=Discard]'); await page.waitForSelector('.compose', { state: 'detached' });
+        const left = (await inDrafts()).map((m) => m.uid);
+        if (left.length) await ask(page, 'POST', '/api/folders/Drafts/messages/bulk', { action: 'delete', uids: left });
+        await go(page, '#/mail/INBOX', '.message-list .row');
+      }
+    }
+    // What the user wrote and what others wrote stays, line by line, wherever the signature is.
+    const [one, two] = [`-- |${marks[0]}`, `-- |${marks[1]}`];
+    const passed = '---------- Forwarded message ----------|From: Bob'; const cited = 'On Monday, Bob wrote:|> Hello|> Bye';
+    const cases = [
+      // From whom, to whom, the text, and what becomes of it when that is not the same.
+      ['a forwarded message with a quote', 2, 0, `Look|${passed}|${cited}`, `Look|${one}|${passed}|${cited}`],
+      ['a forwarded message, and none any more', 0, 2, `Look|${one}|${passed}|${cited}`, `Look|${passed}|${cited}`],
+      ['a signature in a forwarded message', 2, 1, `Look|${passed}|${one}|${cited}`, `Look|${two}|${passed}|${one}|${cited}`],
+      ['a signature in a forwarded message, the own taken out', 0, 1, `Look|${passed}|${one}|${cited}`],
+      ['a line under it', 0, 1, `Hi|${one}|PS: the keys|${cited}`, `Hi|${two}|PS: the keys|${cited}`],
+      ['a line under it, and none any more', 0, 2, `Hi|${one}|PS: the keys`, 'Hi|PS: the keys'],
+      ['an edited one', 0, 1, `Hi|${one}, on the move|${cited}`],
+      ['an edited one, and none any more', 0, 2, `Hi|${one}, on the move`],
+      ['an edited one after a sender without', 2, 1, `Hi|${one}, on the move`],
+      ['one below the quote', 0, 1, `Hi|${cited}|Yes|${one}`, `Hi|${cited}|Yes|${two}`],
+      ['an edited one below the quote', 2, 1, `Hi|${cited}|Yes|${one}, on the move`],
+      ['two of them', 0, 1, `Hi|${one}|and|${one}`],
+    ];
+    const escaped = (line) => line.replace(/&/g, '&amp;').replace(/</g, '&lt;');
+    // Marked, as when it was put there, with what follows up to the quote in the same block; or as a stored draft has it.
+    const document = (text, marked) => {
+      const html = text.split('|').map((line) => (line.startsWith('> ') ? `<blockquote type="cite"><div>${escaped(line.slice(2))}</div></blockquote>` : `<div>${escaped(line)}</div>`)).join('').replaceAll('</blockquote><blockquote type="cite">', '');
+      return html.replace(/<div>-- <\/div>(?:<div>(?!-- |On |---)[^<]*<\/div>)+/g, (block) => `<div${marked ? ' data-rmail-signature="1"' : ''}>${block}</div>`);
+    };
+    const lines = (text) => text.split(/\n|\|/).map((line) => line.trim()).filter(Boolean).join('|');
+    for (const format of ['html', 'marked html', 'text']) {
+      await page.keyboard.press('c'); await page.waitForSelector(rich);
+      if (format === 'text') { await page.click('.compose button[title*="lain text"]'); await page.waitForSelector(plain); }
+      for (const [what, last, next, text, then = text] of cases) {
+        await from(last);
+        if (format === 'text') await page.fill(plain, text.replaceAll('|', '\n'));
+        else await page.locator(rich).evaluate((root, html) => { root.innerHTML = html; }, document(text, format !== 'html'));
+        await from(next);
+        const expected = lines(format === 'text' ? then : then.replaceAll('|> ', '|'));
+        expect(lines(await body()) === expected, `${format}, ${what}: ${JSON.stringify(lines(await body()))} and not ${JSON.stringify(expected)}`);
+      }
+      await page.click('.compose button[aria-label=Discard]'); await page.waitForSelector('.compose', { state: 'detached' });
+    }
+    // As it is typed: a line under the signature, which is in its block.
+    await page.keyboard.press('c'); await page.waitForSelector(rich); await from(0);
+    await page.locator(rich).focus(); await page.keyboard.press('Control+End'); await page.keyboard.press('Enter'); await page.keyboard.type('PS: the keys');
+    for (const [index, then] of [[1, `${two}|PS: the keys`], [2, 'PS: the keys']]) {
+      await from(index);
+      expect(lines(await body()) === lines(then), `typed under it: ${JSON.stringify(await body())}`);
+    }
+    await page.click('.compose button[aria-label=Discard]'); await page.waitForSelector('.compose', { state: 'detached' });
+    // A message that is forwarded, with a quote and a signature of its own in it.
+    await deliver([{ subject: 'Sample passed on', body: `Yes\r\n-- \r\n${marks[0]}\r\n\r\nOn Monday, Bob wrote:\r\n> Hello` }]);
+    await go(page, '#/mail/INBOX', '.message-list .row:has-text("Sample passed on")'); await openRow(page, 'Sample passed on');
+    await page.keyboard.press('f'); await page.waitForSelector(rich);
+    const passedOn = async () => lines((await body()).split('---------- Forwarded')[1] ?? '');
+    const foreign = await passedOn();
+    for (const index of [0, 2, 1, 2, 0]) {
+      await from(index);
+      const own = lines((await body()).split('---------- Forwarded')[0]);
+      expect(own === lines(marks[index] && `-- |${marks[index]}`) && await passedOn() === foreign, `forwarded from ${people[index].email}: ${JSON.stringify(await body())}`);
+    }
+    await page.click('.compose button[aria-label=Discard]'); await page.waitForSelector('.compose', { state: 'detached' });
+    for (const { id, name, text_signature, html_signature } of people) await ask(page, 'PUT', `/api/identities/${id}`, { name, text_signature, html_signature });
     await context.close();
   },
 
@@ -1587,6 +1725,41 @@ const checks = {
     }
     expect(seen.every((one) => one === '#/mail/INBOX'), `Back after signing out goes to ${seen.join(', ')}`);
     await context.close();
+  },
+
+  /** Nothing of a message that is to be encrypted goes to the writing suggestions. */
+  async unsuggested() {
+    const { context, page } = await open(desktop);
+    await ask(page, 'PUT', '/api/crypto', { storage: 'server' });
+    await ask(page, 'PUT', '/api/crypto/keys/OWN', { kind: 'pgp', label: 'Alice', data: alices.privateKey });
+    await page.reload(); await page.waitForSelector('.message-list .row');
+    let asked = 0;
+    page.on('request', (request) => { if (request.url().endsWith('/api/compose/assist')) asked++; });
+    const ghost = '.ghost-text:not([hidden])';
+    const choose = (security) => page.selectOption('.compose [aria-label="Sign or encrypt"]', security);
+    await page.keyboard.press('c'); await page.waitForSelector('.compose .editor-root');
+    await page.fill('.compose [aria-label=To]', 'bob@example.com');
+    for (const area of ['.compose .editor-root', '.compose textarea.compose-body']) {
+      if (area.includes('textarea')) { await page.click('.compose [aria-label="Switch to plain text"]'); await page.waitForSelector(area); }
+      const write = async (text) => { await page.click(area); await page.keyboard.press('Control+End'); await page.keyboard.type(text); };
+      await choose('sign'); await write(' The boat is');
+      await page.waitForSelector(ghost); await page.keyboard.press('Escape');
+      expect(await page.isVisible('.compose [aria-label="Rewrite selection"]'), 'nothing can be rewritten');
+      for (const security of ['encrypt', 'sign-encrypt']) {
+        await choose(security); asked = 0;
+        await write(' and the code is'); await settle(page, 1500);
+        expect(!asked && !(await page.isVisible(ghost)), `with ${security} the text goes to the service (${area})`);
+        expect(!(await page.isVisible('.compose [aria-label="Rewrite selection"]')), `with ${security} the text can be rewritten`);
+      }
+      // Chosen before the pause in typing is over.
+      await choose('none'); await write(' that'); await choose('encrypt'); asked = 0; await settle(page, 1500);
+      expect(!asked, 'the text goes to the service after Encrypt was chosen');
+      await choose('none'); await write(' we'); await page.waitForSelector(ghost); await page.keyboard.press('Escape');
+    }
+    await ask(page, 'DELETE', '/api/crypto/keys/OWN');
+    await ask(page, 'PUT', '/api/crypto', { storage: 'browser' });
+    await context.close();
+    await tidy(own.page, 'Drafts', () => true);
   },
 
   async offline() {

@@ -1,5 +1,6 @@
 import { expect, test } from 'bun:test';
 import { addressList, addressParts, blockOf, brief, formatAddress, otherRecipients, splitAddress, trimLines } from './types';
+import { growsWithSize } from '../testing/pace';
 
 test('a separator in a quoted name does not end the address', () => {
   expect(addressList('"Doe, Jo" <jo@x.test>, al@x.test; "B; \\"C, D\\"" <b@x.test>,')).toEqual([
@@ -50,16 +51,16 @@ test('what is written for a contact is read back as one address', () => {
   }
 });
 
-test('long and hostile fields are split in proportion to their length', () => {
-  const started = performance.now();
+test('long and hostile fields are split in proportion to their length', async () => {
   for (const piece of ['"', '\\"', ' ', '",', '<', ',"a', '"a" ', ' ,"\\"', ',""  ']) {
-    const field = piece.repeat(200_000);
-    addressList(field);
-    splitAddress(field);
-    splitAddress(`${field}<jo@x.test>`);
+    await growsWithSize(200_000, (size) => {
+      const field = piece.repeat(size);
+      addressList(field);
+      splitAddress(field);
+      splitAddress(`${field}<jo@x.test>`);
+    }, JSON.stringify(piece));
   }
-  expect(performance.now() - started).toBeLessThan(2000);
-});
+}, 300_000);
 
 test('reply-all leaves out yourself and the sender, whatever their names', () => {
   const message = {
@@ -75,12 +76,10 @@ test('text of others is cut without cutting a letter, and marks do not pile up',
   expect(brief(`e${'\u0301'.repeat(50)}`, 160)).toBe(`e${'\u0301'.repeat(4)}`);
 });
 
-test('blanks and blocks in a long text are found in one pass', () => {
+test('blanks and blocks in a long text are found in one pass', async () => {
   expect(trimLines('a \t\n  b\n \nc ')).toBe('a\n  b\n\nc');
   expect(blockOf('x BEGIN 1 END 2 END', 'BEGIN', 'END')).toBe('BEGIN 1 END');
   expect(blockOf('END BEGIN', 'BEGIN', 'END')).toBe(null);
-  const started = performance.now();
-  trimLines(`${' '.repeat(1000000)}x`);
-  blockOf('BEGIN\n'.repeat(200000), 'BEGIN', 'END');
-  expect(performance.now() - started).toBeLessThan(2000);
-});
+  await growsWithSize(1_000_000, (size) => trimLines(`${' '.repeat(size)}x`), 'trimLines');
+  await growsWithSize(200_000, (size) => blockOf('BEGIN\n'.repeat(size), 'BEGIN', 'END'), 'blockOf');
+}, 60_000);

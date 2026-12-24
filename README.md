@@ -119,6 +119,8 @@ screenshots of every page, and a quick start.
 More on the [screenshots page](https://mnj.github.io/rmail/screenshots.html). To regenerate them
 after a UI change, run `scripts/screenshots/capture.sh`. It builds everything, starts a throwaway
 demo instance on loopback ports, fills it with sample data and captures both apps with Playwright.
+The demo runs in Linux namespaces of its own, where it reaches no other machine and writes nowhere
+but in its temporary directory and the output directory.
 
 ## Repository layout
 
@@ -169,7 +171,7 @@ Both frontends (webmail and admin console) use Bun:
 cd crates/webmail/frontend   # or crates/webui/frontend
 bun install
 bun run typecheck
-bun test
+bun run test
 bun run build
 ```
 

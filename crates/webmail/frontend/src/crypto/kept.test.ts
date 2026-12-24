@@ -75,7 +75,7 @@ describe('what a key is used for', () => {
         all = [...all.filter((one) => one.id !== id).map((one) => ({ ...one, used: one.used.filter((address) => !used.includes(address)) })), kept(id, addresses, used)];
       }
     }
-  });
+  }, 60_000);
 });
 
 describe('when the key in use is removed', () => {

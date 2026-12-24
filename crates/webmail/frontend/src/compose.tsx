@@ -14,6 +14,7 @@ import {
 import { Stored, Upload, filesAfterSave } from './draftfiles';
 import { answerTo } from './mail/sender';
 import { leftBehind } from './sent';
+import { FORWARDED, aroundSignature, changeSignature, signatureText, withSignature } from './signature';
 import { useBack } from './ui';
 
 /** Until the server's own limit is known. */
@@ -104,8 +105,8 @@ export async function forwardSeed(api: Api, message: MessageDetail, folder: stri
   const original = message.html_body ? await sourceHtml(api, folder, message.uid, remote) : null;
   return {
     subject: prefixed(message.subject, 'Fwd'),
-    text: `\n\n---------- Forwarded message ----------\n${head.map(([k, v]) => `${k}: ${v}`).join('\n')}\n\n${message.text_body}\n`,
-    html: `<div><br></div><div>---------- Forwarded message ----------</div>${head.map(([k, v]) => `<div>${k}: ${escapeHtml(v)}</div>`).join('')}<div><br></div>${original || textToHtml(message.text_body)}`,
+    text: `\n\n${FORWARDED}\n${head.map(([k, v]) => `${k}: ${v}`).join('\n')}\n\n${message.text_body}\n`,
+    html: `<div><br></div><div>${FORWARDED}</div>${head.map(([k, v]) => `<div>${k}: ${escapeHtml(v)}</div>`).join('')}<div><br></div>${original || textToHtml(message.text_body)}`,
     // Inline images travel in the HTML; only real attachments are re-attached.
     stored: message.attachments.map((a: Attachment) => ({ folder, uid: message.uid, index: a.index, filename: a.filename, size: a.size })),
     source: { folder, uid: message.uid, kind: 'forward' },
@@ -153,6 +154,10 @@ function htmlToTextWithLinks(html: string): string {
     if (block.tagName === 'LI') block.prepend(doc.createTextNode('- '));
     block.append(doc.createTextNode('\n'));
   }
+  // What is quoted is marked as in a plain message; the innermost comes last in the document.
+  for (const quote of Array.from(doc.querySelectorAll('blockquote')).reverse()) {
+    quote.textContent = `${(quote.textContent || '').trim().split('\n').map((line) => `> ${line}`).join('\n')}\n`;
+  }
   return trimLines((doc.body.textContent || '').replace(/\u00a0/g, ' ')).trim();
 }
 
@@ -172,7 +177,8 @@ const signatureHtml = (identity?: Identity) =>
   identity && (identity.html_signature || identity.text_signature)
     ? `<div data-rmail-signature="1"><div>-- </div>${identity.html_signature || textToHtml(identity.text_signature)}</div>`
     : '';
-const signatureText = (identity?: Identity) => (identity?.text_signature ? `\n\n-- \n${identity.text_signature}` : '');
+/** The signatures that a text can have: that of an identity, and what is left of its formatted one in plain text. */
+const textSignatures = (identities: Identity[]) => identities.flatMap((one) => [one.text_signature, htmlToTextWithLinks(one.html_signature)]);
 
 /** An address field that suggests people from the address books and recent recipients while typing. */
 function AddressInput({ api, label, value, onChange, autoFocus, lang, describedBy }: { api: Api; label: string; value: string; onChange: (value: string) => void; autoFocus?: boolean; lang?: string; describedBy?: string }) {
@@ -365,8 +371,11 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
   const [drafts] = useState(() => typed?.drafts ?? new Set(seed.draft_uid !== undefined && seed.draft_folder ? [`${seed.draft_uid}/${seed.draft_folder}`] : []));
   // AI writing suggestions: offered by the server and turned on by the user.
   const aiOn = Boolean(prefs.ai?.available && prefs.ai_suggestions);
-  const subjectRef = useRef(subject);
-  subjectRef.current = subject;
+  /** Nothing of a message that is to be encrypted goes to the AI service. */
+  const aiHere = aiOn && (security === 'none' || security === 'sign');
+  /** The subject for a suggestion, null when none is to be asked for. */
+  const subjectRef = useRef<string | null>(null);
+  subjectRef.current = aiHere ? subject : null;
   // The editor attaches plugins once, when it is created.
   const plugins = useRef<EditorPlugin[] | null>(null);
   plugins.current ??= aiOn ? [ghostTextPlugin(api, () => subjectRef.current)] : [];
@@ -410,6 +419,10 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
 
   async function runRewrite(style: RewriteStyle, label: string, selection: SelectedText | null) {
     setRewriteOpen(false);
+    if (!aiHere) {
+      setError('Nothing of a message that is to be encrypted goes to the writing suggestions service.');
+      return;
+    }
     if (!selection) {
       setError('Select the text to rewrite first.');
       return;
@@ -516,6 +529,16 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
     }
   }
 
+  // The button is off while this is sent, and a question on the way has nowhere to give the focus back to.
+  const pressed = useRef<Element | null>(null);
+  useEffect(() => {
+    if (busy || !pressed.current) return;
+    const button = pressed.current;
+    pressed.current = null;
+    if (document.activeElement === document.body && !minimized) (document.contains(button) ? button as HTMLElement : sendButton.current)?.focus();
+  }, [busy, minimized]);
+  const sendButton = useRef<HTMLButtonElement>(null);
+
   async function send(sendAt?: Date) {
     if (busyRef.current) return;
     if (linking) {
@@ -527,6 +550,7 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
       return;
     }
     busyRef.current = 'send';
+    pressed.current = document.activeElement;
     setBusy('send');
     setError('');
     setLaterOpen(false);
@@ -685,10 +709,13 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
     // A pending rewrite belongs to the editor that is going away.
     closeRewrite();
     if (next === 'text') {
-      const plain = htmlToTextWithLinks(editorRef.current?.getHTML() || '');
-      setText(plain.replace(/\n{3,}/g, '\n\n'));
+      const plain = htmlToTextWithLinks(editorRef.current?.getHTML() || '').replace(/\n{3,}/g, '\n\n');
+      const known = textSignatures(identity ? [identity] : []);
+      setText(aroundSignature(plain, known) && identity?.text_signature ? withSignature(plain, known, '', identity.text_signature) : plain);
     } else {
-      initialHtml.current = textToHtml(text);
+      const around = aroundSignature(text, textSignatures(identity ? [identity] : []));
+      const html = (lines: string[]) => (lines.length ? textToHtml(lines.join('\n')) : '');
+      initialHtml.current = around ? `${html(around.before)}${signatureHtml(identity)}${html(around.after)}` : textToHtml(text);
     }
     touch();
     setFormat(next);
@@ -698,14 +725,10 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
     const next = identities.find((i) => i.id === id);
     if (format === 'html' && editorRef.current) {
       const doc = new DOMParser().parseFromString(editorRef.current.getHTML(), 'text/html');
-      const old = doc.querySelector('[data-rmail-signature]');
-      const replacement = signatureHtml(next);
-      if (old) old.outerHTML = replacement;
-      else if (replacement) doc.body.insertAdjacentHTML('afterbegin', `<div><br></div>${replacement}`);
+      changeSignature(doc, identities.map(signatureHtml), signatureHtml(identity), signatureHtml(next));
       editorRef.current.setHTML(doc.body.innerHTML);
     } else {
-      const oldSig = signatureText(identity);
-      setText(oldSig && text.includes(oldSig) ? text.replace(oldSig, signatureText(next)) : text);
+      setText(withSignature(text, textSignatures(identities), identity?.text_signature ?? '', next?.text_signature ?? ''));
     }
     setIdentityId(id);
     touch();
@@ -825,7 +848,7 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
       {(changed || encrypts(security)) && <p className="draft-note" id={draftNoteId} role={changed !== seed.changed ? 'status' : undefined}>{changed} {encrypts(security) && 'The draft is kept unencrypted until you send.'}</p>}
       <footer>
         <span className="send-group menu-anchor">
-          <button className="primary" disabled={busy !== null || linking !== null} onClick={() => send()} title={`Send (${mod}Enter)`}><Send size={14} />{busy === 'send' ? 'Sending…' : 'Send'}</button>
+          <button ref={sendButton} className="primary" disabled={busy !== null || linking !== null} onClick={() => send()} title={`Send (${mod}Enter)`}><Send size={14} />{busy === 'send' ? 'Sending…' : 'Send'}</button>
           <button className="primary send-more" disabled={busy !== null} aria-label="Send later" title="Send later" aria-expanded={laterOpen} onClick={() => setLaterOpen(!laterOpen)}><ChevronDown size={14} /></button>
           {laterOpen && (
             <div className="menu send-later" role="menu" aria-label="Send later">
@@ -839,7 +862,7 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
         </span>
         <input ref={fileRef} type="file" multiple hidden onChange={(e) => { addFiles(Array.from(e.target.files || [])); e.target.value = ''; }} />
         <button className="icon" aria-label="Attach files" title="Attach files (or drop them here)" onClick={() => fileRef.current?.click()}><Paperclip size={16} /></button>
-        {aiOn && (
+        {aiHere && (
           <span className="menu-anchor">
             <button type="button" className={`icon ${rewriteOpen ? 'active' : ''}`} aria-label="Rewrite selection" title="Rewrite the selected text" aria-expanded={rewriteOpen} onMouseDown={(e) => e.preventDefault()} onClick={() => setRewriteOpen(!rewriteOpen)}><Sparkles size={16} /></button>
             {rewriteOpen && (

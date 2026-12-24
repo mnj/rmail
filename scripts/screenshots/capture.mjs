@@ -34,6 +34,13 @@ async function shot(page, name) {
 const desktop = { viewport: { width: 1440, height: 900 }, deviceScaleFactor: 2, ignoreHTTPSErrors: true };
 const mobile = { viewport: { width: 390, height: 844 }, deviceScaleFactor: 3, isMobile: true, hasTouch: true, ignoreHTTPSErrors: true };
 
+/** A window that waits as long as a busy machine takes, as in check-webmail.mjs. */
+async function open(options) {
+  const context = await browser.newContext(options);
+  context.setDefaultTimeout(60000);
+  return context;
+}
+
 // The console checks the demo domains' DNS and the machine's own address
 // live, but example.com's real zone says nothing about this server and the
 // build machine's address has no place in a published image. Rewrite the
@@ -98,7 +105,7 @@ async function showSetUpServer(route) {
 
 // Admin console
 {
-  const ctx = await browser.newContext(desktop);
+  const ctx = await open(desktop);
   await ctx.route('**/api/dns-checks', showPublishedZone);
   await ctx.route('**/api/checkup', showSetUpServer);
   const page = await ctx.newPage();
@@ -164,7 +171,7 @@ async function newMessage(page) {
 const folder = (page, name) => page.click(`.folders a:has-text("${name}")`);
 
 {
-  const ctx = await browser.newContext(desktop);
+  const ctx = await open(desktop);
   const page = await ctx.newPage();
   await page.goto(webmail);
   await page.waitForSelector('.login-panel a:has-text("Example SSO")');
@@ -331,7 +338,7 @@ const folder = (page, name) => page.click(`.folders a:has-text("${name}")`);
 // Search by meaning: once the classifier has indexed the inbox, "boat trip"
 // finds the sailing club's mail, which never says either word.
 {
-  const ctx = await browser.newContext(desktop);
+  const ctx = await open(desktop);
   const page = await ctx.newPage();
   await signIn(page);
   for (let i = 0; i < 60; i++) {
@@ -370,7 +377,7 @@ const folder = (page, name) => page.click(`.folders a:has-text("${name}")`);
 // A file too large to attach goes as a download link, which works for the
 // recipient (here Alice herself) without signing in.
 {
-  const ctx = await browser.newContext(desktop);
+  const ctx = await open(desktop);
   const page = await ctx.newPage();
   await signIn(page);
   await newMessage(page);
@@ -397,7 +404,7 @@ const folder = (page, name) => page.click(`.folders a:has-text("${name}")`);
   }
   await openMessage(page, 'Site photos');
   const link = await page.frameLocator('iframe[title=Message]').locator('a:has-text("site-photos.zip")').getAttribute('href', { timeout: 10000 });
-  const anonymous = await browser.newContext({ ignoreHTTPSErrors: true });
+  const anonymous = await open({ ignoreHTTPSErrors: true });
   const response = await anonymous.request.get(link);
   if (response.status() !== 200 || (await response.body()).length !== big.length) throw new Error(`the link gave ${response.status()}`);
   if (!String(response.headers()['content-disposition']).startsWith('attachment')) throw new Error('the link is not a download');
@@ -407,7 +414,7 @@ const folder = (page, name) => page.click(`.folders a:has-text("${name}")`);
 
 // Files: a folder, an upload, a rename and a download in webmail's Files view.
 {
-  const ctx = await browser.newContext({ ...desktop, acceptDownloads: true });
+  const ctx = await open({ ...desktop, acceptDownloads: true });
   const page = await ctx.newPage();
   await signIn(page);
   await page.click('.rail a:has-text("Files")');
@@ -483,7 +490,7 @@ async function saveRaw(page, folder, subject, file) {
 }
 
 if (process.env.DEMO_DIR) {
-  const ctx = await browser.newContext({ ...desktop, acceptDownloads: true });
+  const ctx = await open({ ...desktop, acceptDownloads: true });
   const page = await ctx.newPage();
   await signIn(page);
   const phrase = 'correct horse battery';
@@ -598,7 +605,7 @@ async function ghostText(page, name) {
 }
 
 for (const theme of ['light', 'dark']) {
-  const ctx = await browser.newContext(desktop);
+  const ctx = await open(desktop);
   const page = await ctx.newPage();
   await page.addInitScript((t) => localStorage.setItem('rmail-webmail-theme', t), theme);
   await signIn(page);
@@ -633,7 +640,7 @@ for (const theme of ['light', 'dark']) {
 }
 
 {
-  const ctx = await browser.newContext(mobile);
+  const ctx = await open(mobile);
   const page = await ctx.newPage();
   await signIn(page);
   await page.waitForTimeout(500);
@@ -684,7 +691,7 @@ for (const theme of ['light', 'dark']) {
 
 // Single sign-on: the button goes to the provider and back, signed in.
 {
-  const ctx = await browser.newContext(desktop);
+  const ctx = await open(desktop);
   const page = await ctx.newPage();
   await page.goto(webmail);
   await page.click('.login-panel a:has-text("Example SSO")');

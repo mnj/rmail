@@ -1933,10 +1933,12 @@ under **Encryption** in webmail. Nothing needs enabling.
   use until another is chosen, which webmail asks for there. While any is kept for an address, in use
   or not, somebody else's never counts as the address's. Before it encrypts, webmail loads the keys
   again: when another one is in use than when the message was begun, it asks first, and when they
-  cannot be loaded, nothing is sent. Opening a signed message
-  loads them again as well when that was more than a minute ago, and the note follows. For databases from before this rule it is the one added last. A
-  certificate that is only good for signatures can be kept, but mail to its owner cannot be encrypted
-  while it is in use. Where there is no key to encrypt with, the message says whose is missing.
+  cannot be loaded, nothing is sent. Opening a signed message loads them again as well when that was
+  more than a minute ago. The note says so while it lasts, and follows what they are now. When they
+  cannot be loaded, it says from when the keys are that it goes by, does not call the signature good,
+  and offers to try again. For databases from before this rule the key in use is the one added last.
+  A certificate that is only good for signatures can be kept, but mail to its owner cannot be
+  encrypted while it is in use. Where there is no key to encrypt with, the message says whose is missing.
   Signing with S/MIME uses the certificate for the From address.
 - Signatures are checked when a signed message is opened; encrypted mail is decrypted on request,
   after the passphrase (keys stay unlocked until the tab is closed). Mail encrypted to someone is
@@ -1958,7 +1960,13 @@ under **Encryption** in webmail. Nothing needs enabling.
 - A draft is stored unencrypted until the message is sent, also that of a message to be encrypted;
   webmail says so beside the choice. The draft goes away when the message is sent. While the mailbox
   is busy that is tried again for about half an hour, as is keeping the copy in Sent, and the user is
-  told what is still open.
+  told what is still open. What the classifier does in the background (search by meaning,
+  learning folders, labels) leaves out a draft that is to be encrypted, in whichever folder it is.
+  When another program has saved drafts while webmail knows of one to be encrypted, it cannot be
+  told for sure which one that became, and all of those are left out, until 30 days after that one
+  was missed. One that was changed elsewhere is read like other mail when nobody opened it in webmail
+  for that long, or when it was moved out of Drafts by a program that does not mark it as a draft. Text that went to a hosted model before the choice was made, or before an update
+  that brought this, cannot be taken back.
 - The choice is in the draft's header (`X-Rmail-Draft-Protection`), which stays in the account: the
   submission service, JMAP and ActiveSync take it off before a message goes out. They refuse a draft
   that is to be signed or encrypted and is not (SMTP `554 5.7.1`, JMAP `forbiddenToSend`, ActiveSync
@@ -2143,6 +2151,8 @@ How requests are made:
   the signature), the subject and, in a reply, the start of the quoted original (up to 1,500
   characters). A rewrite sends the selection and the subject; selections over 4,000 characters are refused rather than cut, since the result replaces the whole selection. Nothing else
   from the mailbox is read. Webmail trims to these limits whatever the browser sends.
+- While **Encrypt** or **Sign and encrypt** is chosen for a message, nothing of it is sent, and there
+  are neither suggestions nor rewrites. What was written before that may have been sent already.
 - Prompts and answers are not logged. Failures are logged by kind with the provider's status and
   error code only, since provider error messages can quote part of the key.
 - The quoted original was written by someone else and may try to instruct the model; suggestions

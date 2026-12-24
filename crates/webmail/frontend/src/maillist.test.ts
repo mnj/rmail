@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import { Latest, MAX_PAGE, MailList, MessageRef, appendPage, emptyList, fetchShown, groupRows, keyTargets, recipients, refKey, refreshList, removeRows, rowAfter, rowDate, tickRows, updateRows, withFlag } from './maillist';
 import type { Message, MessagePage } from './types';
+import { growsWithSize } from '../testing/pace';
 
 const inbox = { folder: 'INBOX', query: '', meaning: false };
 const none = new Set<string>();
@@ -185,17 +186,15 @@ describe('Latest', () => {
   });
 });
 
-test('recipients', () => {
+test('recipients', async () => {
   expect(recipients('"Berg, Jonas" <jonas@example.test>, ann@example.test')).toBe('Berg, Jonas, ann@example.test');
   expect(recipients('<ann@example.test>')).toBe('ann@example.test');
   expect(recipients('A <a@x>, B <b@x>, C <c@x>, D <d@x>, E <e@x>')).toBe('A, B, C +2');
   expect(recipients('"A \\"Al\\" B" <a@x>')).toBe('A "Al" B');
   expect(recipients(' ')).toBe('(no recipient)');
   // Whatever is in the header, the page does not wait for it.
-  const started = performance.now();
-  for (const piece of ['\\"', '"', '",', ' ', '<', ' <a@b>', ',']) recipients(`"${piece.repeat(200000)}`);
-  expect(performance.now() - started).toBeLessThan(4000);
-});
+  for (const piece of ['\\"', '"', '",', ' ', '<', ' <a@b>', ',']) await growsWithSize(200_000, (size) => recipients(`"${piece.repeat(size)}`), JSON.stringify(piece));
+}, 300_000);
 
 describe('ticking', () => {
   const rows = loaded([5, 4, 3, 2, 1], 5).rows;

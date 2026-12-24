@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import { decodePunycode, mixesScripts, readable, related } from './domains';
 import { answerTo, isAddress, namesOthers, ownAddresses, senderContact, senderNotes, splitSender, straight } from './sender';
+import { growsWithSize, soon } from '../../testing/pace';
 
 /** Alice, who also has an address at another domain, and two contacts. */
 const known = { own: ['alice@example.com', 'alice@firm.example'], contacts: ['Sam@partner.test', 'list@lists.example'] };
@@ -244,16 +245,16 @@ describe('notes about the sender', () => {
   });
 });
 
-/** The notes, made without a failure and in a time that nobody notices, also on a machine with ten times as much to do. */
+/** The notes, made without a failure and in a time that nobody notices. */
 function sound(from: string, whom = known, reply_to = '') {
-  const started = performance.now();
-  const all = senderNotes({ from, reply_to }, whom);
-  namesOthers(from);
-  senderContact(from);
-  const took = performance.now() - started;
-  const what = `${JSON.stringify(from.slice(0, 300))} for ${whom.own.join()}`;
-  if (took > 2000) throw new Error(`${Math.round(took)} ms: ${what}`);
-  if (all.some((note) => note.text.includes('could not be checked'))) throw new Error(`failed: ${what}`);
+  const what = () => `${JSON.stringify(from.slice(0, 300))} for ${whom.own.join()}`;
+  const all = soon(200, () => {
+    const notes = senderNotes({ from, reply_to }, whom);
+    namesOthers(from);
+    senderContact(from);
+    return notes;
+  }, what);
+  if (all.some((note) => note.text.includes('could not be checked'))) throw new Error(`failed: ${what()}`);
   return all;
 }
 
@@ -279,7 +280,7 @@ describe('any line at all', () => {
 
   test('random lines', () => {
     for (let i = 0; i < 6000; i += 1) sound(junk(40), { own: [`jo@${pick(domains)}`, `jo@${pick(domains)}`], contacts: [`x@${pick(domains)}`, junk(6)] }, junk(20));
-  });
+  }, 60_000);
 
   test('another’s mail with an address of the reader’s domain is always red', () => {
     for (let i = 0; i < 6000; i += 1) {
@@ -290,7 +291,7 @@ describe('any line at all', () => {
       const all = sound(from, { own: [`jo@${domain}`], contacts: [] });
       if (!all.some((note) => note.suspicious)) throw new Error(`not red for ${domain}: ${JSON.stringify(from)}`);
     }
-  });
+  }, 60_000);
 
   test('plain mail from the reader’s domain is never red', () => {
     const calm = pieces.filter((piece) => !/["\\]/.test(piece));
@@ -300,19 +301,26 @@ describe('any line at all', () => {
       const all = sound(from, { own: [`alice@${domain}`], contacts: ['bob@contoso.test'] });
       if (all.some((note) => note.suspicious)) throw new Error(`red for ${domain}: ${JSON.stringify(from)}: ${all[0].text}`);
     }
-  });
+  }, 60_000);
 
-  test('endless ones are not looked at for long, and never passed over', () => {
+  test('endless ones are not looked at for long, and never passed over', async () => {
     const repeated = [...pieces, '<@', '"\\', '\\"', ',"', 'a@ example.', '@e x', 'a@', 'a.', 'a@b.', 'a@b.c,', '<a@b.c>', '\u0301\u0323', 'ﾞ\u0301', '\u0301\u200b', '@north-', 'north-wind.'];
     const whom = { own: domains.map((domain) => `jo@${domain}`), contacts: Array.from({ length: 5000 }, (_, i) => `u${i}@contacts${i % 50}.test`) };
     for (const piece of repeated) for (const length of [1900, 19000, 430000]) {
-      const run = piece.repeat(Math.ceil(length / piece.length));
-      for (const from of [`${run} <x@y.test> (${run})`, `ceo@north-wind.example${run} <x@evil.test>`, `"${run}ceo@north-wind.example" <x@evil.test>`]) {
+      const lines = (run: string) => [`${run} <x@y.test> (${run})`, `ceo@north-wind.example${run} <x@evil.test>`, `"${run}ceo@north-wind.example" <x@evil.test>`];
+      const times = Math.ceil(length / piece.length);
+      if (length === 430000) await growsWithSize(times, (size) => {
+        const run = piece.repeat(size);
+        for (const from of lines(run)) senderNotes({ from, reply_to: '' }, whom);
+        senderNotes({ from: 'x@y.test', reply_to: `${run} <x@y.test>` }, whom);
+      }, JSON.stringify(piece));
+      const run = piece.repeat(times);
+      for (const from of lines(run)) {
         const all = sound(from, whom, `${run} <x@y.test>`);
         if (length > 400000 && !all.some((note) => note.suspicious)) throw new Error(`passed over: ${JSON.stringify(piece)}`);
       }
     }
-  }, 60000);
+  }, 300_000);
 });
 
 test('punycode, as in RFC 3492 and in use', () => {

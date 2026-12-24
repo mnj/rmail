@@ -1072,6 +1072,91 @@ async fn a_window_is_told_that_its_draft_was_sent_encrypted() {
     }
 }
 
+/// The classifier asks this before it gives a draft that says nothing to a model.
+#[tokio::test(flavor = "multi_thread")]
+async fn it_is_known_that_a_draft_to_encrypt_may_have_lost_its_choice() {
+    let (mailbox, mut received) = sending().await;
+    let may_be_lost = || draft_protection::may_be_lost(&mailbox.state().mail_root, D, L).unwrap();
+    assert!(!may_be_lost());
+    let sign = json!({ "security": "sign", "technology": "pgp" });
+    mailbox.save("Planes", sign, None).await;
+    assert!(!may_be_lost());
+    let old = mailbox.save("Boats", encrypt(), None).await;
+    assert!(may_be_lost());
+    let new = mailbox.store(REWRITTEN[0]);
+    mailbox.remove(old);
+    assert!(may_be_lost());
+    mailbox.settled(new).await;
+    assert!(may_be_lost());
+    let message = to_bob(json!({
+        "protection": encrypt(), "entity": ENCRYPTED, "draft_uid": new,
+    }));
+    parse(&mailbox.ask("POST", "/api/send", message).await);
+    received.recv().await.unwrap();
+    assert!(!may_be_lost());
+    // One that was deleted elsewhere counts for a time, from when it is missed.
+    let age = || mailbox.sql("UPDATE draft_choices SET gone_at = gone_at - 31 * 86400");
+    let gone = mailbox.save("Boats", encrypt(), None).await;
+    assert!(may_be_lost());
+    age();
+    mailbox.remove(gone);
+    assert!(may_be_lost());
+    age();
+    assert!(!may_be_lost());
+    // One that is there counts for as long as it is, also one that was guessed.
+    mailbox.sql("DELETE FROM draft_choices");
+    let gone = mailbox.save("Boats", encrypt(), None).await;
+    mailbox.remove(gone);
+    let guessed = mailbox.store("Subject: Cars\r\n");
+    mailbox.settled(guessed).await;
+    age();
+    assert!(may_be_lost());
+    mailbox.remove(guessed);
+    assert!(!may_be_lost());
+}
+
+/// The time of one that was taken back starts anew, whoever has seen that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_draft_that_was_taken_back_is_not_gone_for_long_when_it_goes() {
+    for webmail_saw_it_gone in [false, true] {
+        let mailbox = Mailbox::new();
+        let root = &mailbox.state().mail_root;
+        let may_be_lost = || draft_protection::may_be_lost(root, D, L).unwrap();
+        // Webmail looks what is gone when it saves one that is protected.
+        let sign = || json!({ "security": "sign" });
+        let old = mailbox.save("Boats", encrypt(), None).await;
+        let mark = |flags: &[&str]| {
+            let flags = flags.iter().map(|flag| flag.to_string()).collect();
+            imap_state::set_uid_flags(root, D, L, "Drafts", old, flags).unwrap();
+        };
+        let a_month = || mailbox.sql("UPDATE draft_choices SET gone_at = gone_at - 31 * 86400");
+        mark(&["\\Draft", "\\Deleted"]);
+        assert!(may_be_lost());
+        if webmail_saw_it_gone {
+            a_month();
+            mailbox.save("Else", sign(), None).await;
+            assert!(!may_be_lost());
+        }
+        mark(&["\\Draft"]);
+        assert!(may_be_lost());
+        a_month();
+        // Another program changes it, twice.
+        let first = mailbox.store(REWRITTEN[2]);
+        mailbox.remove(old);
+        assert!(may_be_lost(), "{webmail_saw_it_gone}");
+        mailbox.save("Else", sign(), None).await;
+        let second = mailbox.store(REWRITTEN[2]);
+        mailbox.remove(first);
+        assert!(may_be_lost(), "{webmail_saw_it_gone}");
+        let asked = found(REWRITTEN[2]);
+        assert_eq!(
+            mailbox.protection(second).await,
+            asked,
+            "{webmail_saw_it_gone}"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn what_cannot_be_read_is_asked() {
     for damage in [

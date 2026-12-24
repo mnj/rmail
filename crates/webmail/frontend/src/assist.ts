@@ -142,9 +142,10 @@ class Ghost {
 
 /**
  * Ghost-text suggestions for one editing area. `subject` is read when a
- * suggestion is asked for. Returns the controller the host feeds events to.
+ * suggestion is asked for; while it is null nothing is sent. Returns the
+ * controller the host feeds events to.
  */
-function createAssistant(api: Api, subject: () => string, host: Host) {
+function createAssistant(api: Api, subject: () => string | null, host: Host) {
   const ghost = new Ghost(host.container, () => accept());
   let timer: number | undefined;
   let request: AbortController | null = null;
@@ -167,7 +168,8 @@ function createAssistant(api: Api, subject: () => string, host: Host) {
   }
 
   async function ask() {
-    if (stopped || Date.now() < pausedUntil || !host.focused()) return;
+    const about = subject();
+    if (about === null || stopped || Date.now() < pausedUntil || !host.focused()) return;
     const context = host.context();
     if (!context || !fits(context.before, context.after)) return;
     const controller = new AbortController();
@@ -175,7 +177,7 @@ function createAssistant(api: Api, subject: () => string, host: Host) {
     try {
       const text = await assist(api, {
         kind: 'continue',
-        subject: subject().slice(0, 300),
+        subject: about.slice(0, 300),
         before: context.before.slice(-MAX_BEFORE),
         after: context.after.slice(0, MAX_AFTER),
         quoted: context.quoted.slice(0, MAX_QUOTED),
@@ -267,7 +269,7 @@ function textColumn(element: HTMLElement): { left: number; width: number } {
 }
 
 /** Ghost text for the rich-text editor, through its plugin hook. */
-export function ghostTextPlugin(api: Api, subject: () => string): EditorPlugin {
+export function ghostTextPlugin(api: Api, subject: () => string | null): EditorPlugin {
   return (editor: Squire, root: HTMLElement) => {
     const container = root.parentElement!;
     const assistant = createAssistant(api, subject, {
@@ -373,7 +375,7 @@ export function insertIntoTextarea(textarea: HTMLTextAreaElement, text: string, 
 }
 
 /** Ghost text for the plain-text editor; returns its cleanup. */
-export function attachTextareaGhost(api: Api, subject: () => string, textarea: HTMLTextAreaElement): () => void {
+export function attachTextareaGhost(api: Api, subject: () => string | null, textarea: HTMLTextAreaElement): () => void {
   const container = textarea.parentElement!;
   const assistant = createAssistant(api, subject, {
     container,

@@ -13,8 +13,10 @@ export type Crypto = {
   reload: () => Promise<void>;
   /** As they are now, for what must not go by old ones; fails when that cannot be known. */
   latest: () => Promise<keys.CryptoState>;
-  /** Look again when that was a while ago, without anybody waiting for it: they can change in another browser. */
+  /** Look again when that was a while ago or did not work, without anybody waiting for it: they can change in another browser. */
   renew: () => void;
+  /** Whether that is going on, or did not work; `at` is when they were loaded last. */
+  renewal: { is: 'done' | 'loading' | 'failed'; at: number };
   ask: keys.AskPassphrase;
   address: string;
   api: Api;
@@ -51,33 +53,60 @@ function PassphraseDialog({ ownKey, onDone }: { ownKey: keys.OwnKey; onDone: (ok
 
 /** How old the keys may be when a signature is judged by them. */
 const FRESH = 60_000;
+/** How long to wait for them: a request that is never answered would look like one that still can be. */
+const PATIENCE = 20_000;
+
+/** `api` for reading, which gives up after that time. */
+const patient = (api: Api): Api => async <T,>(url: string, options?: RequestInit): Promise<T> => {
+  const waiting = new AbortController();
+  const timer = window.setTimeout(() => waiting.abort(), PATIENCE);
+  try {
+    return await api<T>(url, { ...options, signal: waiting.signal });
+  } catch (err) {
+    throw waiting.signal.aborted ? new Error('Your keys could not be loaded: the server does not answer.') : err;
+  } finally {
+    window.clearTimeout(timer);
+  }
+};
 
 /** The user's keys, and an element to render that asks for passphrases. */
 export function useCrypto(api: Api, address: string): [Crypto, React.ReactNode] {
   const [state, setState] = useState<keys.CryptoState | null>(null);
   const [asking, setAsking] = useState<{ key: keys.OwnKey; resolve: (ok: boolean) => void } | null>(null);
   const queue = useRef(Promise.resolve(true));
-  const loads = useRef({ asked: 0, got: 0, at: 0 });
+  const loads = useRef({ asked: 0, got: 0, at: 0, pending: 0, failed: false });
+  const [renewal, setRenewal] = useState<Crypto['renewal']>({ is: 'done', at: 0 });
   /** How often in a row they could not be loaded. */
   const [failed, setFailed] = useState(0);
   const latest = useCallback(async () => {
     const mine = (loads.current.asked += 1);
-    loads.current.at = Date.now();
-    const next = await keys.load(api, address).catch((err) => { setFailed((n) => n + 1); throw err; });
+    const at = Date.now();
+    loads.current.pending += 1;
+    const next = await keys.load(patient(api), address).catch((err) => {
+      setFailed((n) => n + 1);
+      if (mine === loads.current.asked) {
+        loads.current.failed = true;
+        setRenewal({ is: 'failed', at: loads.current.at });
+      }
+      throw err;
+    }).finally(() => { loads.current.pending -= 1; });
     setFailed(0);
     // An answer that was overtaken says less than what is there; the same again changes nothing.
     if (mine > loads.current.got) {
-      loads.current.got = mine;
+      Object.assign(loads.current, { got: mine, at, failed: false });
+      setRenewal({ is: 'done', at });
       setState((before) => (JSON.stringify(before) === JSON.stringify(next) ? before : next));
     }
     return next;
   }, [api, address]);
-  const reload = useCallback(async () => {
-    try { await latest(); } catch { setState(null); }
-  }, [latest]);
+  // Without an answer the ones that are there stay, and `renewal` says how old they are.
+  const reload = useCallback(async () => { await latest().catch(() => undefined); }, [latest]);
   const renew = useCallback(() => {
-    if (Date.now() - loads.current.at > FRESH) latest().catch(() => undefined);
-  }, [latest]);
+    const { at, pending } = loads.current;
+    if (!loads.current.failed && Date.now() - at <= FRESH) return;
+    setRenewal({ is: 'loading', at });
+    if (!pending) reload();
+  }, [reload]);
   useEffect(() => { reload(); }, [reload]);
   // The mailbox may have been too busy to say which keys there are.
   const turn = useBusyTurn();
@@ -97,5 +126,5 @@ export function useCrypto(api: Api, address: string): [Crypto, React.ReactNode] 
     return next;
   }, []);
   const element = asking && <PassphraseDialog ownKey={asking.key} onDone={(ok) => { asking.resolve(ok); setAsking(null); }} />;
-  return [{ state, reload, latest, renew, ask, address, api }, element];
+  return [{ state, reload, latest, renew, renewal, ask, address, api }, element];
 }
