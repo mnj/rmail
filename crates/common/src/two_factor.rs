@@ -150,7 +150,10 @@ pub fn reserve(db: &Path, account: &(impl Holder + ?Sized), check: Check) -> Res
 /// A passed check clears the count.
 pub fn record_success(db: &Path, account: &(impl Holder + ?Sized), check: Check) -> Result<()> {
     let account = account.key(db)?;
-    let conn = open(db)?;
+    clear_failures(&*open(db)?, &account, check)
+}
+
+fn clear_failures(conn: &Connection, account: &str, check: Check) -> Result<()> {
     conn.execute(
         "DELETE FROM sign_in_failures WHERE account = ?1 AND kind = ?2",
         params![account, check.as_str()],
@@ -454,13 +457,11 @@ pub fn verify(db: &Path, account: &(impl Holder + ?Sized), code: &str) -> Result
     if reserve(db, account, Check::Code)?.is_some() {
         return Ok(false);
     }
-    let passed = verify_code(db, account, code)?;
-    if passed {
-        record_success(db, account, Check::Code)?;
-    }
-    Ok(passed)
+    verify_code(db, account, code)
 }
 
+/// Spend `code` and clear the count of failures, both or neither: a code used
+/// up by a sign-in that failed after all could not be tried again.
 fn verify_code(db: &Path, account: &(impl Holder + ?Sized), code: &str) -> Result<bool> {
     let account = account.key(db)?;
     let mut conn = open(db)?;
@@ -483,6 +484,7 @@ fn verify_code(db: &Path, account: &(impl Holder + ?Sized), code: &str) -> Resul
             "UPDATE two_factor SET last_step = ?2 WHERE account = ?1",
             params![account, step],
         )?;
+        clear_failures(&tx, &account, Check::Code)?;
         tx.commit()?;
         return Ok(true);
     }
@@ -491,6 +493,9 @@ fn verify_code(db: &Path, account: &(impl Holder + ?Sized), code: &str) -> Resul
         "UPDATE recovery_codes SET used_at = ?3 WHERE account = ?1 AND digest = ?2 AND used_at IS NULL",
         params![account, digest(&normalized), now()],
     )?;
+    if used == 1 {
+        clear_failures(&tx, &account, Check::Code)?;
+    }
     tx.commit()?;
     Ok(used == 1)
 }
@@ -923,5 +928,29 @@ mod tests {
         assert!(provisioning_uri("a b@x.test", "ABC", "rMail mail.x.test").starts_with(
             "otpauth://totp/rMail%20mail.x.test:a%20b@x.test?secret=ABC&issuer=rMail%20mail.x.test"
         ));
+    }
+
+    #[test]
+    fn a_check_that_fails_uses_up_no_code() {
+        let td = tempfile::tempdir().unwrap();
+        let db = td.path().join("accounts.sqlite");
+        crate::db::init_db(&db).unwrap();
+        let account = "user@example.test";
+        crate::db::add_mailbox(&db, account, Some("plain:x"), None, None).unwrap();
+        let begun = begin(&db, account).unwrap();
+        let key = base32_decode(&begun).unwrap();
+        let app_code = |step: i64| format!("{:06}", code_at(&key, now() / STEP_SECONDS + step));
+        let recovery = confirm(&db, account, &app_code(0)).unwrap().unwrap();
+        // The count of failures cannot be cleared.
+        let conn = open(&db).unwrap();
+        let refuse = "CREATE TRIGGER refuse BEFORE DELETE ON sign_in_failures
+                      BEGIN SELECT RAISE(ABORT, 'refused'); END";
+        for code in [&recovery[0], &app_code(1)] {
+            conn.execute_batch(refuse).unwrap();
+            assert!(verify(&db, account, code).is_err());
+            conn.execute_batch("DROP TRIGGER refuse").unwrap();
+            assert!(verify(&db, account, code).unwrap(), "{code}");
+            assert!(!verify(&db, account, code).unwrap(), "only once");
+        }
     }
 }
