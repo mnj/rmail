@@ -193,7 +193,8 @@ impl std::fmt::Display for NotSent {
                  send it from Drafts"
             }
             NotSent::ChangedElsewhere(_) => {
-                "Nothing was sent: this draft was changed in another window"
+                "Nothing was sent: this draft was changed, sent or deleted elsewhere. Check how it is to \
+                 be protected"
             }
         })
     }
@@ -464,6 +465,7 @@ async fn send(app: State<Shared>, headers: HeaderMap, body: Body) -> Response {
         encrypted: draft_protection::is_encrypted(&wire.bytes),
         copy: copy.bytes,
         draft,
+        sent_as: chosen,
         recipients: named,
         answered: source.map(|source| Answered {
             folder: source.folder,
@@ -635,12 +637,13 @@ async fn save_draft(app: State<Shared>, headers: HeaderMap, body: Body) -> Respo
         }
         let (folder, uid) = store_draft(&state.mail_root, &session, &draft)?;
         if let Some(previous) = previous {
-            let _ = previous.delete(Drafts {
+            let drafts = Drafts {
                 root: &state.mail_root,
                 domain: &session.domain,
                 local: &session.localpart,
                 folder: &folder,
-            });
+            };
+            let _ = previous.delete(drafts, None);
         }
         Ok((folder, uid, missed))
     })

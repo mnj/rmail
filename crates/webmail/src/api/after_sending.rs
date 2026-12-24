@@ -10,7 +10,7 @@ use std::path::Path;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
-use rmail_common::draft_protection::Noted;
+use rmail_common::draft_protection::{self, Noted};
 use rmail_common::imap_state::{self, Listed};
 use rmail_common::sqlite_pool::is_busy;
 use rmail_common::{compose_store, folder_view, maildir};
@@ -33,9 +33,10 @@ pub(super) struct OldDraft {
 /// What was chosen for the draft that a window has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Chosen {
-    /// For that one, as it is there.
+    /// It says so itself, or nothing is known.
     Here(Option<Noted>),
-    /// It is gone or was replaced: for the one that came after it.
+    /// By what is kept, for that one or, when it is gone or was replaced, for
+    /// the one that came after it.
     Since(Option<Noted>),
 }
 
@@ -66,17 +67,23 @@ impl OldDraft {
             .is_none_or(|seen| seen == folder.uidvalidity);
         if let Some(there) = there.filter(|there| same && !draft_choices::is_replaced(there)) {
             let bytes = maildir::read_message_file(&there.path)?;
-            let chosen = draft_choices::chosen_for(drafts, self.uid, &bytes)?;
-            return Ok(Chosen::Here(chosen));
+            // What was found out the window may not know: when it began with
+            // this draft, the one that it comes from could still be there.
+            return Ok(match draft_choices::chosen_for(drafts, self.uid, &bytes)? {
+                found @ Some(_) if draft_protection::noted(&bytes).is_none() => {
+                    Chosen::Since(found)
+                }
+                said => Chosen::Here(said),
+            });
         }
         let id = (self.uidvalidity, self.uid);
         let chosen = draft_choices::since(drafts, id, message, silent)?;
         Ok(Chosen::Since(chosen))
     }
 
-    /// Delete it, with what is kept about it. It is no error when it is gone,
-    /// or Drafts is another folder by now.
-    pub(super) fn delete(&self, drafts: Drafts) -> anyhow::Result<()> {
+    /// Delete it, with what is kept about it but how it was sent. It is no error
+    /// when it is gone, or Drafts is another folder by now.
+    pub(super) fn delete(&self, drafts: Drafts, sent_as: Option<Noted>) -> anyhow::Result<()> {
         let (root, domain, local) = (drafts.root, drafts.domain, drafts.local);
         let (folder, message) =
             folder_view::message_by_uid(root, domain, local, drafts.folder, self.uid)?;
@@ -89,23 +96,29 @@ impl OldDraft {
         let Some(message) = message else {
             return Ok(());
         };
-        let kept = maildir::read_message_file(&message.path)
-            .map_err(anyhow::Error::from)
-            .and_then(|bytes| {
-                draft_choices::kept_for(drafts, (folder.uidvalidity, self.uid), &bytes)
-            })
-            .unwrap_or_default();
+        // Another program has put one in its place, which is still to be known.
+        let id = (folder.uidvalidity, self.uid);
+        let bytes = maildir::read_message_file(&message.path).unwrap_or_default();
+        let is_replaced = draft_choices::is_replaced(&message);
+        let kept = if is_replaced || bytes.is_empty() {
+            Vec::new()
+        } else {
+            draft_choices::kept_for(drafts, id, &bytes).unwrap_or_default()
+        };
         let listed = Listed {
             mailbox: drafts.folder,
             uidvalidity: Some(folder.uidvalidity),
             uids: &[self.uid],
         };
         match imap_state::delete_messages(root, domain, local, listed) {
-            Err(error) if !error.is::<imap_state::FolderReplaced>() => return Err(error),
-            _ => {}
-        }
+            Err(error) if error.is::<imap_state::FolderReplaced>() => return Ok(()),
+            deleted => deleted?,
+        };
         // At worst another draft is taken for one that was to be protected.
         let _ = draft_choices::forget(drafts, &kept);
+        if let Some(choice) = sent_as.filter(|_| !is_replaced) {
+            let _ = draft_choices::sent(drafts, id, &bytes, choice);
+        }
         Ok(())
     }
 }
@@ -124,6 +137,8 @@ pub(super) struct Rest {
     /// The message for Sent, with its Bcc.
     pub copy: Vec<u8>,
     pub draft: Option<OldDraft>,
+    /// How the message was protected, as chosen.
+    pub sent_as: Option<Noted>,
     /// The draft can be read, and what was sent cannot.
     pub encrypted: bool,
     pub recipients: Vec<String>,
@@ -155,12 +170,13 @@ impl Rest {
         }
         if let Some(draft) = &self.draft {
             let folder = special_folder(root, domain, local, "\\Drafts", "Drafts")?;
-            draft.delete(Drafts {
+            let drafts = Drafts {
                 root,
                 domain,
                 local,
                 folder: &folder,
-            })?;
+            };
+            draft.delete(drafts, self.sent_as)?;
             self.draft = None;
         }
         // In a full mailbox there may be room for it now.

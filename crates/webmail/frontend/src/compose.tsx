@@ -308,8 +308,8 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
   const [technology, setTechnology] = useState<Technology | null>(typed ? typed.technology : seed.technology ?? null);
   /** What there is to say about a draft that was changed elsewhere. */
   const [changed, setChanged] = useState(seed.changed);
-  /** What was chosen in another window, once the user is told. */
-  const seen = useRef<Protection | undefined>(undefined);
+  /** What was chosen elsewhere, once the user is told. */
+  const seen = useRef<Protection | undefined>(seed.changed ? { security: seed.security ?? 'none', technology: seed.technology ?? null } : undefined);
   /** Another window has saved the draft since, to be protected more than here: that counts until the user says otherwise. */
   function takeOver(theirs: Protection) {
     seen.current = theirs;
@@ -822,7 +822,7 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
       )}
       {dragging && <div className="drop-hint" aria-hidden="true"><Paperclip size={18} />Drop files to attach (images dropped in the text are placed inline)</div>}
       {error && <p className="error compose-error" role="alert">{error}</p>}
-      {(changed || encrypts(security)) && <p className="draft-note" id={draftNoteId} role={seen.current && 'status'}>{changed} {encrypts(security) && 'The draft is kept unencrypted until you send.'}</p>}
+      {(changed || encrypts(security)) && <p className="draft-note" id={draftNoteId} role={changed !== seed.changed ? 'status' : undefined}>{changed} {encrypts(security) && 'The draft is kept unencrypted until you send.'}</p>}
       <footer>
         <span className="send-group menu-anchor">
           <button className="primary" disabled={busy !== null || linking !== null} onClick={() => send()} title={`Send (${mod}Enter)`}><Send size={14} />{busy === 'send' ? 'Sending…' : 'Send'}</button>

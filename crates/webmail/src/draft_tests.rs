@@ -56,6 +56,16 @@ impl Mailbox {
         saved["uid"].as_u64().unwrap()
     }
 
+    /// The user opened a draft and wants it to be neither, having seen what was
+    /// found out about it.
+    async fn decide(&self, uid: u64, seen: Value) -> u64 {
+        let draft = to_bob(json!({
+            "protection": { "security": "none" }, "seen_protection": seen, "draft_uid": uid,
+        }));
+        let saved = parse(&self.ask("POST", "/api/drafts", draft).await);
+        saved["uid"].as_u64().unwrap()
+    }
+
     /// Store a draft as other programs do.
     fn store(&self, headers: &str) -> u64 {
         let draft = format!("From: user@example.test\r\n{headers}\r\nHello, changed.\r\n");
@@ -78,26 +88,33 @@ impl Mailbox {
         conn.execute_batch(sql).unwrap();
     }
 
-    fn kept(&self) -> i64 {
+    fn kept(&self, uid: u64) -> bool {
         let conn = rusqlite::Connection::open(self.index()).unwrap();
-        conn.query_row("SELECT COUNT(*) FROM draft_choices", [], |row| row.get(0))
-            .unwrap()
+        let sql = "SELECT EXISTS (SELECT 1 FROM draft_choices WHERE uid = ?1)";
+        conn.query_row(sql, [uid as i64], |row| row.get(0))
+            .unwrap_or(false)
     }
 
-    /// What is found out about a draft is kept in the background.
-    async fn settled(&self, uid: u64) {
+    /// Open a draft, and wait until what was found out is kept, which is done
+    /// in the background.
+    async fn settled(&self, uid: u64) -> Value {
+        let protection = self.protection(uid).await;
         for _ in 0..200 {
-            let conn = rusqlite::Connection::open(self.index()).unwrap();
-            let sql = "SELECT EXISTS (SELECT 1 FROM draft_choices WHERE uid = ?1 AND asked = 1)";
-            if conn
-                .query_row(sql, [uid as i64], |row| row.get(0))
-                .unwrap_or(false)
-            {
-                return;
+            if self.kept(uid) {
+                return protection;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        panic!("{uid} is not settled");
+        panic!("what was found out is not kept");
+    }
+
+    /// Time passes, during which drafts are saved now and then.
+    async fn days(&self, days: u32) {
+        self.save("Else", encrypt(), None).await;
+        self.sql(&format!(
+            "UPDATE draft_choices SET gone_at = gone_at - {days} * 86400"
+        ));
+        self.save("Else", encrypt(), None).await;
     }
 
     /// The messages in a folder, by UID.
@@ -129,6 +146,10 @@ impl Mailbox {
         }
         assert_eq!(now(), (drafts, sent), "drafts and sent");
     }
+}
+
+fn encrypt() -> Value {
+    json!({ "security": "encrypt", "technology": "pgp" })
 }
 
 fn says(security: &str, technology: Option<&str>, changed_elsewhere: bool) -> Value {
@@ -182,7 +203,6 @@ async fn a_draft_keeps_how_it_is_to_be_protected() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn another_program_that_changes_a_draft_does_not_lose_it() {
-    let encrypt = || json!({ "security": "encrypt", "technology": "pgp" });
     let kept = says("encrypt", Some("pgp"), true);
     let changed = [
         ("Subject: Boats\r\n", &kept),
@@ -221,8 +241,7 @@ async fn another_program_that_changes_a_draft_does_not_lose_it() {
         .await;
     let new = mailbox.store("Subject: Boats\r\n");
     mailbox.remove(one);
-    assert_eq!(mailbox.protection(new).await, kept);
-    mailbox.settled(new).await;
+    assert_eq!(mailbox.settled(new).await, kept);
     mailbox.remove(two);
     assert_eq!(mailbox.protection(new).await, kept);
     // Two of them that differ.
@@ -235,13 +254,30 @@ async fn another_program_that_changes_a_draft_does_not_lose_it() {
     mailbox.remove(one);
     mailbox.remove(two);
     assert_eq!(mailbox.protection(new).await, says("ask", None, true));
-    // Once its author has decided, and after deleting one, that is over.
-    let saved = mailbox
-        .save("Boats", json!({ "security": "none" }), Some(new))
-        .await;
+    // Once its author has decided, that is over for this one. Which of the two
+    // it was is still not known.
+    let saved = mailbox.decide(new, json!({ "security": "ask" })).await;
     assert_eq!(mailbox.protection(saved).await, says("none", None, false));
     let another = mailbox.store("Subject: Boats\r\n");
+    assert_eq!(mailbox.protection(another).await, says("ask", None, true));
+    // With only one there is no doubt, nor after deleting one.
+    let mailbox = Mailbox::new();
+    let one = mailbox.save("Boats", encrypt(), None).await;
+    let new = mailbox.store("Subject: Boats\r\n");
+    mailbox.remove(one);
+    assert_eq!(mailbox.settled(new).await, kept);
+    mailbox.decide(new, encrypt()).await;
+    let another = mailbox.store("Subject: Boats\r\n");
     assert_eq!(mailbox.protection(another).await, Value::Null);
+    // One that only goes to the same person need not be this one.
+    let one = mailbox.save("Boats", encrypt(), None).await;
+    let other = mailbox.store("To: bob@b.test\r\nSubject: Planes\r\n");
+    mailbox.remove(one);
+    assert_eq!(mailbox.settled(other).await, kept);
+    mailbox.decide(other, encrypt()).await;
+    let itself = mailbox.store("Subject: Boats\r\n");
+    assert_eq!(mailbox.settled(itself).await, kept);
+    mailbox.decide(itself, encrypt()).await;
     let deleted = mailbox.save("Boats", encrypt(), None).await;
     let bulk = json!({ "action": "delete", "uids": [deleted] });
     let answer = mailbox
@@ -607,7 +643,6 @@ async fn a_page_of_yesterday_does_not_send_a_draft_as_it_is() {
 async fn a_window_is_told_what_another_one_chose() {
     let (mailbox, mut received) = sending().await;
     let none = || json!({ "security": "none", "technology": null });
-    let encrypt = || json!({ "security": "encrypt", "technology": "pgp" });
     let first = mailbox.save("Boats", none(), None).await;
     let second = mailbox.save("Boats", encrypt(), Some(first)).await;
     let theirs = says("encrypt", Some("pgp"), true);
@@ -628,7 +663,7 @@ async fn a_window_is_told_what_another_one_chose() {
             said["error"]
                 .as_str()
                 .unwrap()
-                .contains("in another window"),
+                .contains("changed, sent or deleted elsewhere"),
             "{said}"
         );
     }
@@ -683,62 +718,383 @@ async fn a_window_is_told_what_another_one_chose() {
     assert_eq!(mailbox.ask("POST", "/api/send", message).await.status, 409);
 }
 
+/// What other programs make of a draft to Bob about boats that was to be
+/// encrypted: nothing but its subject, its recipient or neither is left.
+const REWRITTEN: [&str; 3] = [
+    "Subject: Boats\r\n",
+    "To: bob@b.test\r\nSubject: Ships\r\n",
+    "Subject: Ships\r\n",
+];
+
+fn found(headers: &str) -> Value {
+    if headers == REWRITTEN[2] {
+        says("ask", None, true)
+    } else {
+        says("encrypt", Some("pgp"), true)
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
-async fn what_is_kept_is_asked_about_once_and_not_for_ever() {
-    let encrypt = || json!({ "security": "encrypt", "technology": "pgp" });
-    let ask = says("ask", None, true);
+async fn a_draft_that_was_left_alone_for_long_is_still_known() {
+    for headers in REWRITTEN {
+        for saves in [false, true] {
+            // Changed after all that time.
+            let mailbox = Mailbox::new();
+            let old = mailbox.save("Boats", encrypt(), None).await;
+            if saves {
+                mailbox.days(31).await;
+                mailbox.days(31).await;
+            }
+            let new = mailbox.store(headers);
+            mailbox.remove(old);
+            assert_eq!(mailbox.protection(new).await, found(headers), "{headers}");
+            // Changed at once, and opened after all that time.
+            let mailbox = Mailbox::new();
+            let old = mailbox.save("Boats", encrypt(), None).await;
+            let new = mailbox.store(headers);
+            mailbox.remove(old);
+            if saves {
+                mailbox.days(31).await;
+                mailbox.days(31).await;
+            }
+            assert_eq!(mailbox.protection(new).await, found(headers), "{headers}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_draft_that_is_gone_for_long_is_not_looked_for_everywhere() {
+    let mailbox = Mailbox::new();
+    let old = mailbox.save("Boats", encrypt(), None).await;
+    mailbox.remove(old);
+    mailbox.days(31).await;
+    for (headers, wanted) in REWRITTEN.into_iter().zip([
+        // Too much of a coincidence.
+        found(REWRITTEN[0]),
+        Value::Null,
+        Value::Null,
+    ]) {
+        let late = mailbox.store(headers);
+        assert_eq!(mailbox.protection(late).await, wanted, "{headers}");
+    }
+    // It is not gone when it can be seen again.
+    let mailbox = Mailbox::new();
+    let old = mailbox.save("Boats", encrypt(), None).await;
+    let flag = |flags: &[&str]| {
+        let flags = flags.iter().map(|flag| flag.to_string()).collect();
+        imap_state::set_uid_flags(&mailbox.state.mail_root, D, L, "Drafts", old, flags).unwrap();
+    };
+    flag(&["\\Deleted"]);
+    mailbox.days(31).await;
+    flag(&[]);
+    mailbox.days(0).await;
+    let new = mailbox.store(REWRITTEN[2]);
+    mailbox.remove(old);
+    assert_eq!(mailbox.protection(new).await, found(REWRITTEN[2]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn each_of_two_drafts_that_are_alike_is_known() {
+    for subjects in [["Boats", "Trains"], ["Boats", "Boats"]] {
+        for headers in REWRITTEN {
+            let mailbox = Mailbox::new();
+            let mut old = Vec::new();
+            for subject in subjects {
+                old.push(mailbox.save(subject, encrypt(), None).await);
+            }
+            let new = [mailbox.store(headers), mailbox.store(headers)];
+            old.into_iter().for_each(|uid| mailbox.remove(uid));
+            for uid in new {
+                assert_eq!(mailbox.settled(uid).await, found(headers), "{headers}");
+            }
+            // Also when they are opened again, and when a third one comes.
+            for uid in new {
+                assert_eq!(mailbox.protection(uid).await, found(headers), "{headers}");
+            }
+            let other = mailbox.store("To: ann@a.test\r\nSubject: Planes\r\n");
+            // Both are like the one about boats, so where is the other?
+            let wanted = if subjects[0] != subjects[1] && headers == REWRITTEN[0] {
+                says("ask", None, true)
+            } else {
+                Value::Null
+            };
+            assert_eq!(mailbox.protection(other).await, wanted, "{headers}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn of_several_the_one_most_like_it_counts_unless_that_could_be_too_little() {
+    let sign = || json!({ "security": "sign", "technology": "pgp" });
+    let ask = || says("ask", None, true);
+    let draft = |to: &str, subject: &str, protection: Value| json!({ "to": [to], "subject": subject, "text": "Hello.", "protection": protection });
+    for (one, other, headers, wanted) in [
+        // The same subject, and one of the recipients.
+        (
+            draft("ann@a.test", "Boats", sign()),
+            draft("bob@b.test", "Boats", encrypt()),
+            "To: bob@b.test\r\nSubject: Boats\r\n",
+            says("encrypt", Some("pgp"), true),
+        ),
+        // It could still be the other one.
+        (
+            draft("ann@a.test", "Boats", sign()),
+            draft("bob@b.test", "Boats", encrypt()),
+            "To: ann@a.test\r\nSubject: Boats\r\n",
+            ask(),
+        ),
+        (
+            draft("ann@a.test", "Boats", sign()),
+            draft("bob@b.test", "Trains", encrypt()),
+            "To: bob@b.test\r\nSubject: Boats\r\n",
+            ask(),
+        ),
+        // A recipient alone does not say much.
+        (
+            draft("ann@a.test", "Boats", sign()),
+            draft("bob@b.test", "Trains", encrypt()),
+            "To: ann@a.test\r\nSubject: Planes\r\n",
+            ask(),
+        ),
+        (
+            draft("ann@a.test", "Boats", sign()),
+            draft("bob@b.test", "Trains", encrypt()),
+            "Subject: Boats\r\n",
+            says("sign", Some("pgp"), true),
+        ),
+    ] {
+        let mailbox = Mailbox::new();
+        for draft in [one, other] {
+            let saved = parse(&mailbox.ask("POST", "/api/drafts", draft).await);
+            mailbox.remove(saved["uid"].as_u64().unwrap());
+        }
+        let new = mailbox.store(headers);
+        assert_eq!(mailbox.settled(new).await, wanted, "{headers}");
+    }
+    // What the message is called is certain.
+    let mailbox = Mailbox::new();
+    let same = "Message-ID: <a@b.test>\r\n";
+    let old = mailbox.store(&format!("{same}X-Rmail-Draft-Protection: sign\r\n"));
+    mailbox.settled(old).await;
+    mailbox.remove(old);
+    let other = mailbox.save("Boats", encrypt(), None).await;
+    mailbox.remove(other);
+    let new = mailbox.store(&format!("{same}Subject: Boats\r\n"));
+    assert_eq!(mailbox.protection(new).await, says("sign", None, true));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_draft_that_is_changed_again_and_again_is_still_known() {
+    for (first, second) in [
+        (REWRITTEN[0], REWRITTEN[0]),
+        (REWRITTEN[1], REWRITTEN[1]),
+        (REWRITTEN[2], REWRITTEN[2]),
+        (REWRITTEN[0], "Subject: Planes\r\n"),
+        (REWRITTEN[1], "Subject: Planes\r\n"),
+        (REWRITTEN[2], "Subject: Planes\r\n"),
+    ] {
+        for opened in [true, false] {
+            let mailbox = Mailbox::new();
+            let old = mailbox.save("Boats", encrypt(), None).await;
+            let new = mailbox.store(first);
+            mailbox.remove(old);
+            if opened {
+                mailbox.settled(new).await;
+            }
+            let newer = mailbox.store(second);
+            mailbox.remove(new);
+            let wanted = if second == first {
+                found(first)
+            } else {
+                says("ask", None, true)
+            };
+            assert_eq!(
+                mailbox.settled(newer).await,
+                wanted,
+                "{first} {second} {opened}"
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_draft_that_was_deleted_elsewhere_is_asked_about_once() {
     let mailbox = Mailbox::new();
     let gone = mailbox.save("Boats", encrypt(), None).await;
     mailbox.remove(gone);
     let one = mailbox.store("Subject: Trains\r\n");
-    assert_eq!(mailbox.protection(one).await, ask);
-    mailbox.settled(one).await;
-    // Not for the next, but for that one as long as it is there.
+    assert_eq!(mailbox.settled(one).await, says("ask", None, true));
     let two = mailbox.store("Subject: Planes\r\n");
     assert_eq!(mailbox.protection(two).await, Value::Null);
-    assert_eq!(mailbox.protection(one).await, ask);
-    // And for what another program makes of it.
-    let changed = mailbox.store("To: ann@a.test\r\nSubject: Trains\r\n");
-    mailbox.remove(one);
-    assert_eq!(mailbox.protection(changed).await, ask);
-    mailbox.settled(changed).await;
     // The one that it really is may still come.
     let itself = mailbox.store("Subject: Boats\r\n");
-    let kept = says("encrypt", Some("pgp"), true);
-    assert_eq!(mailbox.protection(itself).await, kept);
-    mailbox.settled(itself).await;
-    let like_it = mailbox.store("Subject: Boats\r\n");
-    assert_eq!(mailbox.protection(like_it).await, Value::Null);
+    assert_eq!(mailbox.settled(itself).await, found(REWRITTEN[0]));
+    assert_eq!(mailbox.settled(one).await, says("ask", None, true));
+    // From guess to guess the time does not begin anew, while each stays what
+    // it was found to be.
+    mailbox.days(31).await;
+    assert_eq!(mailbox.settled(one).await, says("ask", None, true));
+    mailbox.remove(one);
+    let three = mailbox.store("Subject: Cars\r\n");
+    assert_eq!(mailbox.protection(three).await, Value::Null);
+}
 
-    // After a month a draft that is gone does not come back, and one that is
-    // found out stays that.
-    mailbox.sql("UPDATE draft_choices SET kept_at = kept_at - 31 * 86400");
-    assert_eq!(mailbox.protection(itself).await, kept);
-    mailbox.remove(itself);
-    let late = mailbox.store("Subject: Boats\r\n");
-    assert_eq!(mailbox.protection(late).await, Value::Null);
-    let there = mailbox.save("Ships", encrypt(), None).await;
-    assert_eq!(mailbox.kept(), 2, "that one, and one that is there");
-    // The month begins when it is not there any more.
-    mailbox.sql("UPDATE draft_choices SET kept_at = kept_at - 31 * 86400");
-    mailbox.save("Cars", encrypt(), None).await;
-    let changed = mailbox.store("Subject: Ships\r\n");
-    mailbox.remove(there);
-    assert_eq!(mailbox.protection(changed).await, kept);
-
-    // A folder that was made anew has none of them.
+#[tokio::test(flavor = "multi_thread")]
+async fn drafts_are_known_in_a_folder_that_was_made_anew() {
     let mailbox = Mailbox::new();
-    for subject in ["Boats", "Trains"] {
-        mailbox.save(subject, encrypt(), None).await;
-    }
+    let there = mailbox.save("Boats", encrypt(), None).await;
+    mailbox.save("Trains", encrypt(), None).await;
     mailbox.sql("UPDATE draft_choices SET uidvalidity = uidvalidity + 1");
+    let itself = mailbox.store("Subject: Boats\r\n");
+    assert_eq!(mailbox.settled(itself).await, found(REWRITTEN[0]));
+    // Two are gone, and one of them explained.
     let first = mailbox.store("Subject: Planes\r\n");
-    assert_eq!(mailbox.protection(first).await, ask);
-    mailbox.settled(first).await;
+    assert_eq!(mailbox.settled(first).await, says("ask", None, true));
     let next = mailbox.store("Subject: Cars\r\n");
     assert_eq!(mailbox.protection(next).await, Value::Null);
-    let itself = mailbox.store("Subject: Boats\r\n");
-    assert_eq!(mailbox.protection(itself).await, kept);
+    // What a draft says itself is kept again when it is opened.
+    mailbox.sql("DELETE FROM draft_choices");
+    mailbox.settled(there).await;
+    mailbox.remove(there);
+    let new = mailbox.store(REWRITTEN[2]);
+    assert_eq!(mailbox.protection(new).await, found(REWRITTEN[2]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_draft_that_is_put_away_and_taken_back_is_known() {
+    let mailbox = Mailbox::new();
+    let bulk = async |folder: &str, body: Value| {
+        let path = format!("/api/folders/{folder}/messages/bulk");
+        let answer = parse(&mailbox.ask("POST", &path, body).await);
+        answer["moved_to"]["uids"][0].as_u64().unwrap()
+    };
+    let away_and_back = async |uid: u64| {
+        let away = bulk("Drafts", json!({ "action": "delete", "uids": [uid] })).await;
+        let back = json!({ "action": "move", "uids": [away], "target": "Drafts" });
+        bulk("Trash", back).await
+    };
+    // One that says it itself.
+    let old = mailbox.save("Boats", encrypt(), None).await;
+    let back = away_and_back(old).await;
+    assert!(mailbox.kept(back) && !mailbox.kept(old));
+    let new = mailbox.store(REWRITTEN[2]);
+    mailbox.remove(back);
+    assert_eq!(mailbox.settled(new).await, found(REWRITTEN[2]));
+    // One that does not.
+    let back = away_and_back(new).await;
+    assert_eq!(mailbox.protection(back).await, found(REWRITTEN[2]));
+
+    // Another one of the same number is meant when the folder was another.
+    let mailbox = Mailbox::new();
+    let old = mailbox.save("Boats", encrypt(), None).await;
+    mailbox.sql("UPDATE draft_choices SET uidvalidity = uidvalidity + 1");
+    let away = json!({ "action": "delete", "uids": [old] });
+    let path = "/api/folders/Drafts/messages/bulk";
+    parse(&mailbox.ask("POST", path, away).await);
+    let new = mailbox.store(REWRITTEN[0]);
+    assert_eq!(mailbox.protection(new).await, found(REWRITTEN[0]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_window_learns_what_is_found_out_after_it_was_opened() {
+    let (mailbox, mut received) = sending().await;
+    let none = || json!({ "security": "none", "technology": null });
+    let old = mailbox.save("Boats", encrypt(), None).await;
+    // Opened between storing the new one and deleting the old one.
+    let new = mailbox.store("To: bob@b.test\r\nSubject: Boats\r\n");
+    assert_eq!(mailbox.protection(new).await, Value::Null);
+    mailbox.remove(old);
+    let message = |more: Value| {
+        let mut message = to_bob(more);
+        message["draft_uid"] = new.into();
+        message["protection"] = none();
+        message
+    };
+    let refused = mailbox.ask("POST", "/api/send", message(json!({}))).await;
+    assert_eq!(refused.status, 409);
+    let said: Value = serde_json::from_slice(&refused.body).unwrap();
+    assert_eq!(said["draft_protection"], found(REWRITTEN[0]));
+    assert!(received.try_recv().is_err(), "sent");
+    let seen = message(json!({ "seen_protection": encrypt() }));
+    parse(&mailbox.ask("POST", "/api/send", seen).await);
+    received.recv().await.unwrap();
+    // The user has decided about it.
+    let other = mailbox.store(REWRITTEN[0]);
+    assert_eq!(mailbox.protection(other).await, Value::Null);
+    // Another window found it out, and then it was deleted.
+    let old = mailbox.save("Boats", encrypt(), None).await;
+    let new = mailbox.store(REWRITTEN[0]);
+    mailbox.remove(old);
+    mailbox.settled(new).await;
+    mailbox.remove(new);
+    let message = to_bob(json!({ "protection": none(), "draft_uid": new }));
+    let refused = mailbox.ask("POST", "/api/send", message).await;
+    assert_eq!(refused.status, 409);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_window_is_told_that_its_draft_was_sent_encrypted() {
+    for saved in [true, false] {
+        let (mailbox, mut received) = sending().await;
+        let none = || json!({ "security": "none", "technology": null });
+        let theirs = mailbox.save("Boats", none(), None).await;
+        let ours = if saved {
+            mailbox.save("Boats", encrypt(), Some(theirs)).await
+        } else {
+            theirs
+        };
+        let message = to_bob(json!({
+            "protection": encrypt(), "entity": ENCRYPTED, "draft_uid": ours,
+        }));
+        parse(&mailbox.ask("POST", "/api/send", message).await);
+        received.recv().await.unwrap();
+        let message = |more: Value| {
+            let mut message = to_bob(more);
+            message["draft_uid"] = theirs.into();
+            message["protection"] = none();
+            message
+        };
+        let refused = mailbox.ask("POST", "/api/send", message(json!({}))).await;
+        assert_eq!(refused.status, 409, "{saved}");
+        assert!(received.try_recv().is_err(), "sent");
+        // No other program changes one that was sent.
+        for headers in REWRITTEN {
+            let other = mailbox.store(headers);
+            assert_eq!(mailbox.protection(other).await, Value::Null, "{headers}");
+        }
+        let seen = message(json!({ "seen_protection": encrypt() }));
+        parse(&mailbox.ask("POST", "/api/send", seen).await);
+        received.recv().await.unwrap();
+        // And it is not kept for ever.
+        assert!(mailbox.kept(ours));
+        mailbox.days(31).await;
+        assert!(!mailbox.kept(ours));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_cannot_be_read_is_asked() {
+    for damage in [
+        "UPDATE draft_choices SET choice = 'rot13'",
+        "UPDATE draft_choices SET subject = x'ff', recipients = x'ff'",
+        "UPDATE draft_choices SET choice = x'00'",
+        "ALTER TABLE draft_choices DROP COLUMN gone_at",
+        "DROP TABLE draft_choices; CREATE TABLE draft_choices (other)",
+    ] {
+        let mailbox = Mailbox::new();
+        let old = mailbox.save("Boats", encrypt(), None).await;
+        let new = mailbox.store(REWRITTEN[0]);
+        mailbox.remove(old);
+        mailbox.sql(damage);
+        let asked = says("ask", None, true);
+        assert_eq!(mailbox.protection(new).await, asked, "{damage}");
+        // A draft is saved nevertheless.
+        let uid = mailbox.save("Trains", encrypt(), None).await;
+        assert_eq!(
+            mailbox.protection(uid).await,
+            says("encrypt", Some("pgp"), false)
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -755,6 +1111,13 @@ async fn a_draft_that_is_only_marked_as_deleted_was_replaced() {
     assert_eq!(mailbox.protection(new).await, Value::Null);
     mark(old);
     assert_eq!(mailbox.protection(new).await, says("encrypt", None, true));
+    // When that is sent or saved after all, the new one is still there.
+    let message = to_bob(json!({ "protection": encrypt, "entity": ENCRYPTED, "draft_uid": old }));
+    let newer = mailbox.store("Subject: Boats\r\n");
+    parse(&mailbox.ask("POST", "/api/send", message).await);
+    received.recv().await.unwrap();
+    assert!(mailbox.all("Drafts").iter().all(|(uid, _)| *uid != old));
+    assert_eq!(mailbox.protection(newer).await, says("encrypt", None, true));
     // The window that has the one that was replaced is told.
     let first = mailbox.save("Trains", none(), None).await;
     mailbox.save("Trains", encrypt, None).await;
@@ -771,26 +1134,28 @@ async fn only_so_many_drafts_are_kept_in_mind() {
     let first = mailbox
         .save("Boats", json!({ "security": "encrypt" }), None)
         .await;
-    mailbox.sql(&format!(
-        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 199)
-         INSERT INTO draft_choices SELECT uidvalidity, uid + 1000 + i, choice, '', '', 'x', '', kept_at, 0
-         FROM draft_choices, n WHERE uid = {first}"
-    ));
-    assert_eq!(mailbox.kept(), 200);
+    // Many more that are there or gone for a short time, and that are long gone.
+    let many = |from: u64, closed: &str| {
+        mailbox.sql(&format!(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 300)
+             INSERT INTO draft_choices
+             SELECT uidvalidity, {from} + i, choice, '', '', 'x', '', 0, 0,
+                 strftime('%s') - 4000 + i, {closed}, {closed}
+             FROM draft_choices, n WHERE uid = {first}"
+        ));
+    };
+    many(1000, "NULL");
+    many(2000, "1");
     let last = mailbox
         .save("Trains", json!({ "security": "encrypt" }), None)
         .await;
-    assert_eq!(mailbox.kept(), 200);
-    // The oldest is gone, and says it itself.
-    let conn = rusqlite::Connection::open(mailbox.index()).unwrap();
-    let uids = |uid: u64| -> i64 {
-        let sql = "SELECT COUNT(*) FROM draft_choices WHERE uid = ?1";
-        conn.query_row(sql, [uid as i64], |row| row.get(0)).unwrap()
-    };
-    assert_eq!((uids(first), uids(last)), (0, 1));
+    assert!(mailbox.kept(first) && mailbox.kept(last));
+    let kept = |from: u64| (from + 1..=from + 300).filter(|uid| mailbox.kept(*uid));
+    assert_eq!(kept(1000).count(), 300);
+    // The oldest go.
     assert_eq!(
-        mailbox.protection(first).await,
-        says("encrypt", None, false)
+        kept(2000).collect::<Vec<_>>(),
+        (2101..=2300).collect::<Vec<_>>()
     );
 }
 

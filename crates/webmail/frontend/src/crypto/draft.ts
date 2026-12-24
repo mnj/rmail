@@ -42,12 +42,12 @@ export function changedNote({ draft_protection: said }: Draft): string | undefin
     : 'This draft comes from another program, and may be one that was to be signed or encrypted. Choose how to protect it before you send it.';
 }
 
-/** The same when it was in another window; what was chosen there is chosen here from then on. */
+/** The same when this window's draft is not the last one, or gone: by its likeness to another. What was chosen there is chosen here from then on. */
 export function changedInWindow({ security }: Protection): string {
   const was = words[security];
   return was
-    ? `This draft was changed in another window. It was ${was} there, and that is chosen now: change it if you do not want that.`
-    : 'This draft was changed in another window, and may be to be signed or encrypted. Choose how to protect it before you send it.';
+    ? `This draft was changed, sent or deleted elsewhere. It, or one like it, was ${was}, and that is chosen now: change it if you do not want that.`
+    : 'This draft was changed, sent or deleted elsewhere, and may be to be signed or encrypted. Choose how to protect it before you send it.';
 }
 
 /** The files of a decrypted message as those of one being written; images that are in its text stay there. */

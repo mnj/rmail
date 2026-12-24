@@ -39,7 +39,7 @@ test('that another program changed a draft is said', () => {
 });
 
 test('that another window changed a draft is said, with what was chosen there', () => {
-  expect(changedInWindow({ security: 'encrypt', technology: 'pgp' })).toContain('It was to be encrypted there, and that is chosen now');
+  expect(changedInWindow({ security: 'encrypt', technology: 'pgp' })).toContain('It, or one like it, was to be encrypted, and that is chosen now');
   expect(changedInWindow({ security: 'ask', technology: null })).toContain('Choose how to protect it before you send it');
 });
 

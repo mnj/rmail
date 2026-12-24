@@ -5,25 +5,29 @@
 //! that edits a draft stores a new message and deletes the old one, and does
 //! not take over a header field it does not know. So for drafts that are to be
 //! signed or encrypted the choice is also kept here, with what the new message
-//! can be recognised by. A wrong guess only protects a draft that need not be,
-//! and the user sees that before sending it.
+//! can be recognised by.
+//!
+//! When in doubt this asks once too often, never once too seldom: a wrong guess
+//! only protects a draft that need not be, and the user sees that before
+//! sending it. So what is kept goes only when its own draft is sent or deleted
+//! here, or when the user has decided about the one it became. That a draft was
+//! opened, or that time has passed, does not say that.
 
 use std::collections::HashSet;
 use std::path::Path;
 
 use rmail_common::draft_protection::{Choice, Noted, Security, noted};
-use rmail_common::imap_state::Message;
+use rmail_common::imap_state::{Folder, Message};
 use rmail_common::sqlite_pool::SqliteConnection;
 use rmail_common::{folder_view, mime};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
-/// The most drafts this is kept for; the oldest go first. Each still says it
-/// itself.
-const MAX_DRAFTS: i64 = 200;
+/// The most drafts this is kept for that are long gone; the oldest go first.
+const MAX_GONE: usize = 200;
 
-/// How long after it was last known to be there a draft may turn up as another
-/// one, in seconds.
+/// For how long after a draft was first seen to be gone another one may be this
+/// one with nothing left to know it by, in seconds.
 const KEPT: i64 = 30 * 86_400;
 
 const SCHEMA: &str = "
@@ -35,8 +39,11 @@ const SCHEMA: &str = "
         in_reply_to TEXT NOT NULL,
         subject TEXT NOT NULL,
         recipients TEXT NOT NULL,
-        kept_at INTEGER NOT NULL,
-        asked INTEGER NOT NULL,
+        source INTEGER NOT NULL,
+        asked INTEGER NOT NULL DEFAULT 0,
+        gone_at INTEGER,
+        closed_uidvalidity INTEGER,
+        closed_uid INTEGER,
         PRIMARY KEY (uidvalidity, uid)
     );
 ";
@@ -66,11 +73,6 @@ pub(super) struct DraftProtection {
 }
 
 impl DraftProtection {
-    /// The draft does not say it itself.
-    pub(super) fn is_found_out(&self) -> bool {
-        self.changed_elsewhere
-    }
-
     pub(super) fn of(noted: Noted, changed_elsewhere: bool) -> Self {
         let (security, technology) = match noted {
             Noted::Choice(choice) => (
@@ -133,16 +135,44 @@ impl Traits {
         }
     }
 
-    /// Whether `later` looks like this one, changed.
-    fn seen_in(&self, later: &Traits) -> bool {
+    /// In what `later` is like this one.
+    fn likeness(&self, later: &Traits) -> u8 {
         let same = |a: &str, b: &str| !a.is_empty() && a == b;
-        same(&self.in_reply_to, &later.in_reply_to)
-            || same(&self.subject, &later.subject)
-            || self
-                .recipients
-                .lines()
-                .any(|one| later.recipients.lines().any(|other| one == other))
+        let one_of = |one: &str| later.recipients.lines().any(|other| one == other);
+        [
+            (MESSAGE_ID, same(&self.message_id, &later.message_id)),
+            (IN_REPLY_TO, same(&self.in_reply_to, &later.in_reply_to)),
+            (SUBJECT, same(&self.subject, &later.subject)),
+            (RECIPIENTS, same(&self.recipients, &later.recipients)),
+            (RECIPIENT, self.recipients.lines().any(one_of)),
+        ]
+        .into_iter()
+        .filter_map(|(trait_, same)| same.then_some(trait_))
+        .sum()
     }
+}
+
+const MESSAGE_ID: u8 = 16;
+const IN_REPLY_TO: u8 = 8;
+const SUBJECT: u8 = 4;
+/// All of them, and at least one.
+const RECIPIENTS: u8 = 2;
+const RECIPIENT: u8 = 1;
+/// Many drafts go to the same people.
+const WEAK: u8 = RECIPIENTS | RECIPIENT;
+
+/// Why a choice is kept for a draft.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Source {
+    /// The draft says it itself.
+    Itself = 0,
+    /// It is like one that is gone.
+    Likeness = 1,
+    /// One is gone, and nothing says which this one is.
+    Guess = 2,
+    /// It was sent like that, and no other program changes it any more. But a
+    /// window can still have it as it was before.
+    Sent = 3,
 }
 
 struct Kept {
@@ -150,19 +180,27 @@ struct Kept {
     uid: u64,
     choice: Noted,
     traits: Traits,
-    kept_at: i64,
-    /// Its author was asked already whether another draft is this one, with
-    /// nothing to connect them. That is not asked again.
+    source: Source,
+    /// A draft that is like no other was taken for this one already, and its
+    /// author asked. The next one is not.
     asked: bool,
+    /// When that was first seen.
+    gone_at: Option<i64>,
+    /// UIDVALIDITY and the UID from which on drafts came too late to be this
+    /// one, unless they are like it.
+    closed: Option<DraftId>,
 }
 
 impl Kept {
-    fn is_recent(&self) -> bool {
-        self.kept_at > now() - KEPT
-    }
-
     fn id(&self) -> DraftId {
         (self.uidvalidity, self.uid)
+    }
+
+    /// By when a draft was stored, not by when it is looked at: it may lie there
+    /// for long.
+    fn is_too_old_for(&self, (uidvalidity, uid): DraftId) -> bool {
+        self.closed
+            .is_some_and(|closed| closed.0 == uidvalidity && closed.1 <= uid)
     }
 }
 
@@ -184,7 +222,7 @@ fn kept(drafts: Drafts) -> anyhow::Result<Vec<Kept>> {
     }
     let mut statement = conn.prepare(
         "SELECT uidvalidity, uid, choice, message_id, in_reply_to, subject, recipients,
-                kept_at, asked
+                source, asked, gone_at, closed_uidvalidity, closed_uid
          FROM draft_choices ORDER BY rowid",
     )?;
     let rows = statement.query_map([], |row| {
@@ -201,28 +239,39 @@ fn kept(drafts: Drafts) -> anyhow::Result<Vec<Kept>> {
                 subject: row.get(5)?,
                 recipients: row.get(6)?,
             },
-            kept_at: row.get(7)?,
+            source: match row.get(7)? {
+                0 => Source::Itself,
+                1 => Source::Likeness,
+                3 => Source::Sent,
+                _ => Source::Guess,
+            },
             asked: row.get(8)?,
+            gone_at: row.get(9)?,
+            closed: row
+                .get::<_, Option<i64>>(10)?
+                .zip(row.get::<_, Option<i64>>(11)?)
+                .map(|(uidvalidity, uid)| (uidvalidity as u64, uid as u64)),
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-/// Those of the UIDs that are there, and the folder's UIDVALIDITY.
-fn there(drafts: Drafts, uids: &[u64]) -> anyhow::Result<(u64, HashSet<u64>)> {
+/// The folder, and which of `ones` are there.
+fn there(drafts: Drafts, ones: &[Kept]) -> anyhow::Result<(Folder, HashSet<DraftId>)> {
+    let uids: Vec<u64> = ones.iter().map(|one| one.uid).collect();
     let (folder, there) = folder_view::messages_by_uid(
         drafts.root,
         drafts.domain,
         drafts.local,
         drafts.folder,
-        uids,
+        &uids,
     )?;
     let there = there
         .into_iter()
         .filter(|message| !is_replaced(message))
-        .map(|message| message.uid)
+        .map(|message| (folder.uidvalidity, message.uid))
         .collect();
-    Ok((folder.uidvalidity, there))
+    Ok((folder, there))
 }
 
 /// Some programs only mark the draft that they replaced.
@@ -231,69 +280,119 @@ pub(super) fn is_replaced(draft: &Message) -> bool {
 }
 
 /// What was chosen for all of `ones`.
-fn together(ones: &[Kept]) -> Option<Noted> {
-    let first = ones.first()?.choice;
-    Some(if ones.iter().all(|one| one.choice == first) {
-        first
-    } else {
-        Noted::Unclear
-    })
+fn together<'a>(ones: impl IntoIterator<Item = &'a Kept>) -> Option<Noted> {
+    ones.into_iter()
+        .map(|one| one.choice)
+        .reduce(|one, other| if one == other { one } else { Noted::Unclear })
 }
 
 /// What a draft that says nothing itself may be.
 #[derive(Default)]
 struct Origin {
-    /// The drafts that are not there any more it may come from.
-    from: Vec<Kept>,
+    /// What was chosen for the ones it may come from.
     choice: Option<Noted>,
-    /// Something connects it with them.
-    known: bool,
+    source: Option<Source>,
+    /// The only one it is most like, in more than who it goes to.
+    certain: Option<DraftId>,
+    /// One that this explains. There may be more that became other drafts, so it
+    /// explains no other.
+    explained: Option<DraftId>,
+    explained_gone_at: Option<i64>,
 }
 
-/// Which of the drafts that are not there any more `message` may be, changed by
-/// another program, and what was chosen for it.
-fn origin(drafts: Drafts, uid: u64, message: &[u8]) -> anyhow::Result<Origin> {
-    let mut all = kept(drafts)?;
-    if all.is_empty() {
-        return Ok(Origin::default());
-    }
-    let uids: Vec<u64> = all.iter().map(|one| one.uid).collect();
-    let (uidvalidity, there) = there(drafts, &uids)?;
-    // Found out before (`settle`).
-    if let Some(at) = all.iter().position(|one| one.id() == (uidvalidity, uid)) {
-        let itself = all.swap_remove(at);
-        return Ok(Origin {
-            choice: Some(itself.choice),
-            from: vec![itself],
-            known: true,
-        });
-    }
+/// Which of those kept the draft `id` may be, changed by another program, and
+/// what was chosen for it.
+fn origin(all: &[Kept], there: &HashSet<DraftId>, id: DraftId, message: &[u8]) -> Origin {
     let now = Traits::of(message);
-    let same_id =
-        |one: &Kept| !now.message_id.is_empty() && one.traits.message_id == now.message_id;
-    // The new message comes after the one it replaces.
-    all.retain(|one| {
-        let current = one.uidvalidity == uidvalidity;
-        one.is_recent()
-            && (same_id(one) || !current || (one.uid < uid && !there.contains(&one.uid)))
-    });
-    let known = if all.iter().any(same_id) {
-        all.retain(same_id);
-        true
-    } else if all.iter().any(|one| one.traits.seen_in(&now)) {
-        all.retain(|one| one.traits.seen_in(&now));
-        true
-    } else {
-        // One of them is gone, and this one says nothing: it may be another
-        // message, or that one with everything changed.
-        all.retain(|one| !one.asked);
-        false
+    // What a program stores in place of a draft comes after it. While that is
+    // there this is another one, but for the few moments between the two.
+    let may_be = |one: &Kept, likeness: u8| {
+        one.id() != id
+            && one.source != Source::Sent
+            && (likeness & MESSAGE_ID != 0
+                || one.uidvalidity != id.0
+                || (one.uid < id.1 && !there.contains(&one.id())))
+            && !(likeness & !WEAK == 0 && one.is_too_old_for(id))
     };
-    Ok(Origin {
-        choice: together(&all).map(|choice| if known { choice } else { Noted::Unclear }),
-        from: all,
-        known,
-    })
+    let (mut like, unlike): (Vec<_>, Vec<_>) = all
+        .iter()
+        .map(|one| (one.traits.likeness(&now), one))
+        .filter(|(likeness, one)| may_be(one, *likeness))
+        .partition(|(likeness, _)| *likeness != 0);
+    if like.iter().any(|(likeness, _)| likeness & MESSAGE_ID != 0) {
+        like.retain(|(likeness, _)| likeness & MESSAGE_ID != 0);
+    }
+    // Those that nothing is known of yet. Two that are gone can have become two
+    // others, so each is asked about once.
+    let open: Vec<&Kept> = unlike
+        .into_iter()
+        .map(|(_, one)| one)
+        .filter(|one| !one.asked)
+        .collect();
+    let explained = |ones: &[&Kept]| {
+        ones.iter()
+            .filter(|one| !one.asked)
+            .max_by_key(|one| one.uid)
+            .map(|one| (one.id(), one.gone_at))
+            .unzip()
+    };
+    // Another one is like it in all that this one is, and in more.
+    let is_less = |this: u8| {
+        like.iter()
+            .any(|(other, _)| other & this == this && *other != this)
+    };
+    let (best, less): (Vec<_>, Vec<_>) =
+        like.iter().copied().partition(|(this, _)| !is_less(*this));
+    if best.is_empty() {
+        let (explained, gone_at) = explained(&open);
+        return Origin {
+            choice: explained.map(|_| Noted::Unclear),
+            source: Some(Source::Guess),
+            certain: None,
+            explained,
+            explained_gone_at: gone_at.flatten(),
+        };
+    }
+    let is_weak = best.iter().all(|(likeness, _)| likeness & !WEAK == 0);
+    let best: Vec<&Kept> = best.into_iter().map(|(_, one)| one).collect();
+    let mut others: Vec<&Kept> = less.into_iter().map(|(_, one)| one).collect();
+    if is_weak {
+        others.extend(&open);
+    }
+    // It could be one of the others, which was to be protected more.
+    let choice = together(best.iter().copied()).map(|choice| {
+        if others.iter().all(|one| choice.covers(one.choice)) {
+            choice
+        } else {
+            Noted::Unclear
+        }
+    });
+    let certain = match best[..] {
+        [one] if !is_weak && !there.contains(&one.id()) => Some(one.id()),
+        _ => None,
+    };
+    let (explained, _) = explained(&best);
+    Origin {
+        choice,
+        source: Some(Source::Likeness),
+        certain,
+        explained,
+        explained_gone_at: None,
+    }
+}
+
+/// The same, with what was found out before (`settle`).
+fn look_up(drafts: Drafts, uid: u64, message: &[u8]) -> anyhow::Result<Option<Noted>> {
+    let all = kept(drafts)?;
+    if all.is_empty() {
+        return Ok(None);
+    }
+    let (folder, there) = there(drafts, &all)?;
+    let id = (folder.uidvalidity, uid);
+    if let Some(itself) = all.iter().find(|one| one.id() == id) {
+        return Ok(Some(itself.choice));
+    }
+    Ok(origin(&all, &there, id, message).choice)
 }
 
 /// What a message says itself, wherever it is.
@@ -323,87 +422,131 @@ pub(super) fn chosen_for(
     if let Some(noted) = noted(message) {
         return Ok(Some(noted));
     }
-    Ok(match crate::busy::optional(origin(drafts, uid, message))? {
-        Some(origin) => origin.choice,
-        None => Some(Noted::Unclear),
-    })
+    Ok(crate::busy::optional(look_up(drafts, uid, message))?.unwrap_or(Some(Noted::Unclear)))
 }
 
-/// The user is told what the draft `uid` was found to be, so that is kept for
-/// this one. The ones it comes from are not looked for in others any more.
+/// The draft `uid` was opened, and what was chosen for it is kept with it from
+/// now on: other programs do not take that over. The ones it may come from stay,
+/// as its author has not decided anything yet.
 pub(super) fn settle(drafts: Drafts, uid: u64, message: &[u8]) -> anyhow::Result<()> {
-    let Origin {
-        from,
-        choice: Some(choice),
-        known,
-    } = origin(drafts, uid, message)?
-    else {
+    let all = kept(drafts)?;
+    let (folder, there) = there(drafts, &all)?;
+    let id = (folder.uidvalidity, uid);
+    if all.iter().any(|one| one.id() == id) {
+        return Ok(());
+    }
+    let mut origin = origin(&all, &there, id, message);
+    if let Some(said) = noted(message) {
+        // One that was moved here, or kept by a program that knows no more.
+        origin = Origin {
+            choice: is_protected(said).then_some(said),
+            source: Some(Source::Itself),
+            ..Origin::default()
+        };
+    }
+    let (Some(choice), Some(source)) = (origin.choice, origin.source) else {
         return Ok(());
     };
-    let (uidvalidity, there) = there(drafts, &[uid])?;
-    if !there.contains(&uid) || from.iter().any(|one| one.id() == (uidvalidity, uid)) {
+    let (_, still) =
+        folder_view::message_by_uid(drafts.root, drafts.domain, drafts.local, drafts.folder, uid)?;
+    if still.is_none_or(|draft| is_replaced(&draft)) {
         return Ok(());
     }
-    // It does not last longer for that.
-    let kept_at = from.iter().map(|one| one.kept_at).min().unwrap_or_default();
     let mut conn = open(drafts)?;
-    let tx = conn.transaction()?;
-    for one in &from {
-        let sql = if known {
-            "DELETE FROM draft_choices WHERE uidvalidity = ?1 AND uid = ?2"
-        } else {
-            // The one that it really is may still come.
-            "UPDATE draft_choices SET asked = 1 WHERE uidvalidity = ?1 AND uid = ?2"
-        };
-        tx.execute(sql, params![one.uidvalidity as i64, one.uid as i64])?;
+    conn.execute_batch(SCHEMA)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    // It was opened twice, and explains only one.
+    let known = "SELECT EXISTS (SELECT 1 FROM draft_choices WHERE uidvalidity = ?1 AND uid = ?2)";
+    if tx.query_row(known, params![id.0 as i64, id.1 as i64], |row| row.get(0))? {
+        return Ok(());
     }
-    insert(&tx, (uidvalidity, uid), choice, message, kept_at, true)?;
+    if let Some(explained) = origin.explained {
+        mark_asked(&tx, explained)?;
+    }
+    insert(&tx, id, choice, message, source)?;
+    if source == Source::Guess {
+        // Else one that is gone would be guessed again and again, from one
+        // draft to the next.
+        set_gone_at(&tx, id, origin.explained_gone_at.unwrap_or_else(now))?;
+    }
     tx.commit()?;
-    Ok(())
+    note_gone(drafts, &conn)
+}
+
+fn set_gone_at(conn: &Connection, (uidvalidity, uid): DraftId, at: i64) -> rusqlite::Result<usize> {
+    conn.execute(
+        "UPDATE draft_choices SET gone_at = ?3 WHERE uidvalidity = ?1 AND uid = ?2",
+        params![uidvalidity as i64, uid as i64, at],
+    )
+}
+
+fn mark_asked(conn: &Connection, (uidvalidity, uid): DraftId) -> rusqlite::Result<usize> {
+    conn.execute(
+        "UPDATE draft_choices SET asked = 1 WHERE uidvalidity = ?1 AND uid = ?2",
+        params![uidvalidity as i64, uid as i64],
+    )
 }
 
 /// A window has the draft `uid`, which is gone or was replaced. What was chosen
-/// for the one that seems to come after it, by its likeness to `message`; with
-/// `itself` also what was chosen for that one.
+/// for the one that seems to come after it, by its likeness to `message`, or
+/// found out for itself, or how it was sent; with `itself` also what it said.
 pub(super) fn since(
     drafts: Drafts,
     (uidvalidity, uid): (Option<u64>, u64),
     message: &[u8],
     itself: bool,
 ) -> anyhow::Result<Option<Noted>> {
-    let mut all = kept(drafts)?;
+    let all = kept(drafts)?;
     let same = |one: &Kept| uidvalidity.is_none_or(|seen| seen == one.uidvalidity);
-    if itself && let Some(one) = all.iter().find(|one| one.uid == uid && same(one)) {
+    if let Some(one) = all
+        .iter()
+        .find(|one| one.uid == uid && same(one) && (itself || one.source != Source::Itself))
+    {
         return Ok(Some(one.choice));
     }
     let now = Traits::of(message);
-    all.retain(|one| one.is_recent() && (!same(one) || one.uid > uid) && one.traits.seen_in(&now));
-    Ok(together(&all))
+    Ok(together(all.iter().filter(|one| {
+        (!same(one) || one.uid > uid) && one.traits.likeness(&now) != 0
+    })))
+}
+
+fn is_protected(noted: Noted) -> bool {
+    !matches!(
+        noted,
+        Noted::Choice(Choice {
+            security: Security::None,
+            ..
+        })
+    )
 }
 
 /// `message` was saved as the draft `uid`.
-pub(super) fn remember(
-    drafts: Drafts,
-    (uidvalidity, uid): DraftId,
-    message: &[u8],
-) -> anyhow::Result<()> {
-    let choice = match noted(message) {
-        None
-        | Some(Noted::Choice(Choice {
-            security: Security::None,
-            ..
-        })) => return Ok(()),
-        Some(noted) => noted,
+pub(super) fn remember(drafts: Drafts, id: DraftId, message: &[u8]) -> anyhow::Result<()> {
+    let Some(choice) = noted(message).filter(|noted| is_protected(*noted)) else {
+        return Ok(());
     };
     let conn = open(drafts)?;
     conn.execute_batch(SCHEMA)?;
-    insert(&conn, (uidvalidity, uid), choice, message, now(), false)?;
-    conn.execute(
-        "DELETE FROM draft_choices WHERE rowid <=
-             (SELECT rowid FROM draft_choices ORDER BY rowid DESC LIMIT 1 OFFSET ?1)",
-        [MAX_DRAFTS],
+    insert(&conn, id, choice, message, Source::Itself)?;
+    note_gone(drafts, &conn)
+}
+
+/// The user put these back among the drafts.
+pub(super) fn remember_moved(drafts: Drafts, uids: &[u64]) -> anyhow::Result<()> {
+    let (folder, messages) = folder_view::messages_by_uid(
+        drafts.root,
+        drafts.domain,
+        drafts.local,
+        drafts.folder,
+        uids,
     )?;
-    clear(drafts, &conn)
+    for message in messages {
+        let bytes = rmail_common::maildir::read_message_file(&message.path)?;
+        if noted(&bytes).is_some_and(is_protected) {
+            remember(drafts, (folder.uidvalidity, message.uid), &bytes)?;
+        }
+    }
+    Ok(())
 }
 
 fn insert(
@@ -411,14 +554,13 @@ fn insert(
     (uidvalidity, uid): DraftId,
     choice: Noted,
     message: &[u8],
-    kept_at: i64,
-    asked: bool,
+    source: Source,
 ) -> rusqlite::Result<usize> {
     let traits = Traits::of(message);
     conn.execute(
         "INSERT OR REPLACE INTO draft_choices
-             (uidvalidity, uid, choice, message_id, in_reply_to, subject, recipients, kept_at, asked)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+             (uidvalidity, uid, choice, message_id, in_reply_to, subject, recipients, source)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         params![
             uidvalidity as i64,
             uid as i64,
@@ -427,65 +569,64 @@ fn insert(
             traits.in_reply_to,
             traits.subject,
             traits.recipients,
-            kept_at,
-            asked
+            source as i64,
         ],
     )
 }
 
-/// The time runs from when a draft was last known to be there, looked up once a
-/// day. What was kept for one that has long been gone goes.
-fn clear(drafts: Drafts, conn: &Connection) -> anyhow::Result<()> {
-    let mut old = kept(drafts)?;
-    old.retain(|one| one.kept_at < now() - 86_400);
-    if old.is_empty() {
-        return Ok(());
-    }
-    let uids: Vec<u64> = old.iter().map(|one| one.uid).collect();
-    let (uidvalidity, there) = there(drafts, &uids)?;
-    for one in old {
-        let (validity, uid) = (one.uidvalidity as i64, one.uid as i64);
-        if one.uidvalidity == uidvalidity && there.contains(&one.uid) {
-            if !one.asked {
+/// The time runs from when a draft was first seen to be gone. What is kept for
+/// one that is there, or not gone for long, always stays.
+fn note_gone(drafts: Drafts, conn: &Connection) -> anyhow::Result<()> {
+    let all = kept(drafts)?;
+    let (folder, there) = there(drafts, &all)?;
+    let mut long_gone = Vec::new();
+    for one in &all {
+        let id = params![one.uidvalidity as i64, one.uid as i64];
+        let is_there = there.contains(&one.id());
+        if one.source == Source::Sent {
+            if one.gone_at.is_none_or(|sent_at| sent_at <= now() - KEPT) {
+                delete(conn, &[one.id()])?;
+            }
+            continue;
+        }
+        if is_there && one.source != Source::Guess {
+            if one.gone_at.is_some() {
                 conn.execute(
-                    "UPDATE draft_choices SET kept_at = ?3 WHERE uidvalidity = ?1 AND uid = ?2",
-                    params![validity, uid, now()],
+                    "UPDATE draft_choices
+                     SET gone_at = NULL, closed_uidvalidity = NULL, closed_uid = NULL
+                     WHERE uidvalidity = ?1 AND uid = ?2",
+                    id,
                 )?;
             }
-        } else if !one.is_recent() {
+            continue;
+        }
+        let Some(gone_at) = one.gone_at else {
+            set_gone_at(conn, one.id(), now())?;
+            continue;
+        };
+        if one.closed.is_none() && gone_at <= now() - KEPT {
             conn.execute(
-                "DELETE FROM draft_choices WHERE uidvalidity = ?1 AND uid = ?2",
-                params![validity, uid],
+                "UPDATE draft_choices SET closed_uidvalidity = ?3, closed_uid = ?4
+                 WHERE uidvalidity = ?1 AND uid = ?2",
+                params![
+                    one.uidvalidity as i64,
+                    one.uid as i64,
+                    folder.uidvalidity as i64,
+                    folder.uidnext as i64
+                ],
             )?;
         }
+        if one.closed.is_some() && !is_there {
+            long_gone.push((gone_at, one.id()));
+        }
     }
-    Ok(())
+    long_gone.sort_unstable();
+    long_gone.truncate(long_gone.len().saturating_sub(MAX_GONE));
+    let ids: Vec<DraftId> = long_gone.into_iter().map(|(_, id)| id).collect();
+    delete(conn, &ids)
 }
 
-/// What is kept for the draft `uid` and those it may come from: its author has
-/// decided now, and it is replaced or sent.
-pub(super) fn kept_for(
-    drafts: Drafts,
-    (uidvalidity, uid): DraftId,
-    message: &[u8],
-) -> anyhow::Result<Vec<DraftId>> {
-    let mut ids = match noted(message) {
-        Some(_) => Vec::new(),
-        None => origin(drafts, uid, message)?
-            .from
-            .iter()
-            .map(Kept::id)
-            .collect(),
-    };
-    ids.push((uidvalidity, uid));
-    Ok(ids)
-}
-
-pub(super) fn forget(drafts: Drafts, ids: &[DraftId]) -> anyhow::Result<()> {
-    if kept(drafts)?.is_empty() {
-        return Ok(());
-    }
-    let conn = open(drafts)?;
+fn delete(conn: &Connection, ids: &[DraftId]) -> anyhow::Result<()> {
     for (uidvalidity, uid) in ids {
         conn.execute(
             "DELETE FROM draft_choices WHERE uidvalidity = ?1 AND uid = ?2",
@@ -495,16 +636,69 @@ pub(super) fn forget(drafts: Drafts, ids: &[DraftId]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The user put these drafts away, so no other can be one of them.
-pub(super) fn forget_deleted(drafts: Drafts, uids: &[u64]) -> anyhow::Result<()> {
-    let ids: Vec<_> = kept(drafts)?
-        .into_iter()
-        .map(|one| one.id())
-        .filter(|(_, uid)| uids.contains(uid))
-        .collect();
-    if ids.is_empty() {
-        Ok(())
-    } else {
-        forget(drafts, &ids)
+/// What is kept for the draft `uid`, and the one it certainly comes from: its
+/// author has decided now, and it is replaced or sent.
+pub(super) fn kept_for(
+    drafts: Drafts,
+    id: DraftId,
+    message: &[u8],
+) -> anyhow::Result<Vec<DraftId>> {
+    let mut ids = vec![id];
+    if noted(message).is_none() {
+        let all = kept(drafts)?;
+        let (_, there) = there(drafts, &all)?;
+        ids.extend(origin(&all, &there, id, message).certain);
     }
+    Ok(ids)
+}
+
+pub(super) fn forget(drafts: Drafts, ids: &[DraftId]) -> anyhow::Result<()> {
+    if ids.is_empty() || kept(drafts)?.is_empty() {
+        return Ok(());
+    }
+    delete(&*open(drafts)?, ids)
+}
+
+/// The draft `id` with this content was sent, protected like that.
+pub(super) fn sent(
+    drafts: Drafts,
+    id: DraftId,
+    message: &[u8],
+    choice: Noted,
+) -> anyhow::Result<()> {
+    if !is_protected(choice) {
+        return Ok(());
+    }
+    let conn = open(drafts)?;
+    conn.execute_batch(SCHEMA)?;
+    insert(&conn, id, choice, message, Source::Sent)?;
+    set_gone_at(&conn, id, now())?;
+    note_gone(drafts, &conn)
+}
+
+/// The user put these drafts away, so no other can be one of them. One that does
+/// not say itself what was chosen may be taken back.
+pub(super) fn forget_deleted(
+    drafts: Drafts,
+    uidvalidity: Option<u64>,
+    uids: &[u64],
+) -> anyhow::Result<()> {
+    let mut all = kept(drafts)?;
+    if all.is_empty() {
+        return Ok(());
+    }
+    let uidvalidity = match uidvalidity {
+        Some(listed) => listed,
+        None => there(drafts, &[])?.0.uidvalidity,
+    };
+    all.retain(|one| one.uidvalidity == uidvalidity && uids.contains(&one.uid));
+    let conn = open(drafts)?;
+    for one in &all {
+        if one.source == Source::Itself {
+            delete(&conn, &[one.id()])?;
+        } else {
+            mark_asked(&conn, one.id())?;
+        }
+    }
+    Ok(())
 }

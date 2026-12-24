@@ -1714,10 +1714,7 @@ async fn message_detail(
                 folder: &folder,
             };
             let of_draft = draft_choices::of_draft(drafts, uid, &bytes)?;
-            if of_draft
-                .as_ref()
-                .is_some_and(draft_choices::DraftProtection::is_found_out)
-            {
+            if of_draft.is_some() {
                 // Reading does not wait for whoever is writing.
                 let (state, session) = (state.clone(), session.clone());
                 let (folder, bytes) = (folder.clone(), bytes.clone());
@@ -2021,7 +2018,18 @@ async fn bulk(
                     local,
                     folder: &folder,
                 };
-                let _ = draft_choices::forget_deleted(drafts, &moved.done);
+                let _ = draft_choices::forget_deleted(drafts, input.uidvalidity, &moved.done);
+            }
+            if let Some(there) = &moved.moved_to
+                && special("\\Drafts", "Drafts").as_deref() == Some(&there.folder[..])
+            {
+                let drafts = draft_choices::Drafts {
+                    root,
+                    domain,
+                    local,
+                    folder: &there.folder,
+                };
+                let _ = draft_choices::remember_moved(drafts, &there.uids);
             }
             return Ok(Ok(Some(moved)));
         }
