@@ -6,7 +6,7 @@
 import { ReactNode, useEffect, useMemo, useRef, useState } from 'react';
 import { Download, Info, Lock, ShieldAlert, ShieldCheck, ShieldQuestion, Unlock } from 'lucide-react';
 import { MessageFrame, TextMessage } from '../mail/frame';
-import { MessageDetail, formatSize } from '../types';
+import { MessageDetail, formatFullDate, formatSize } from '../types';
 import { Banner } from '../ui';
 import { CONTENT_CSP, cleanHtml, fetchRaw } from './content';
 import { details } from './details';
@@ -56,10 +56,19 @@ function Badge({ layer, name, crypto }: { layer: Layer & { type: 'signature' }; 
     kept.current = false;
   }, [layer]);
   const { certificate, verdict } = layer;
-  const Icon = { ok: ShieldCheck, warn: ShieldQuestion, danger: ShieldAlert }[verdict.tone];
+  // Whose it is goes by the keys that are kept: nothing is good by some that may have changed since.
+  const { is, at } = verdict.sender ? crypto.renewal : { is: 'done', at: 0 };
+  const tone = is === 'failed' && verdict.tone === 'ok' ? 'warn' : verdict.tone;
+  const Icon = { ok: ShieldCheck, warn: ShieldQuestion, danger: ShieldAlert }[tone];
   return (
-    <Banner ref={box} tone={verdict.tone} role="status" icon={<Icon size={16} />} actions={certificate && <button type="button" onClick={() => use(certificate)}>Keep this certificate for {certificate.address}</button>}>
-      {name && <strong>{name}: </strong>}{verdict.text}{error && <div role="alert">{error}</div>}
+    <Banner ref={box} tone={tone} role="status" icon={<Icon size={16} />} actions={(certificate || is === 'failed') && <>
+      {is === 'failed' && <button type="button" onClick={crypto.renew}>Try again</button>}
+      {certificate && <button type="button" onClick={() => use(certificate)}>Keep this certificate for {certificate.address}</button>}
+    </>}>
+      {name && <strong>{name}: </strong>}{verdict.text}
+      {is === 'loading' && <span className="part-loading"> Checking the keys again…</span>}
+      {is === 'failed' && ` Your keys could not be loaded again, so this goes by those of ${formatFullDate(at / 1000)}.`}
+      {error && <div role="alert">{error}</div>}
     </Banner>
   );
 }
@@ -154,6 +163,9 @@ export function ProtectedMessage({ crypto, message, files, children }: {
   const shown = opened?.shown;
   const notes = (
     <div className="crypto-panel">
+      {!crypto.state && crypto.renewal.is === 'failed' && (
+        <Banner tone="warn" role="status" icon={<ShieldQuestion size={16} />} actions={<button type="button" onClick={crypto.renew}>Try again</button>}>Your keys could not be loaded, so nothing has been checked or decrypted yet.</Banner>
+      )}
       {large && !opened && (
         <Banner icon={<Info size={16} />} actions={<button type="button" disabled={busy || !crypto.state} onClick={() => run(false)}>{busy ? 'Checking…' : 'Check the signature'}</button>}>
           This is signed (S/MIME), and nobody has checked it yet: with {formatSize(message.size)} that can take a while.

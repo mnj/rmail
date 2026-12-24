@@ -926,6 +926,11 @@ const checks = {
     await lookOver(page, false);
     await page.click('.dialog button:text-is("Cancel")'); await page.waitForSelector(question, { state: 'detached' });
     expect(await page.isVisible('.compose .editor-root') && !(await sent()).length, 'it is sent all the same');
+    const back = () => until(page, () => document.activeElement.closest('.compose') && document.activeElement.textContent === 'Send');
+    await back();
+    await page.keyboard.press('Enter'); await page.waitForSelector(question); await page.keyboard.press('Escape'); await page.waitForSelector(question, { state: 'detached' }); await back();
+    await page.focus('.compose .editor-root'); await page.keyboard.press('Control+Enter'); await page.waitForSelector(question); await page.keyboard.press('Escape'); await page.waitForSelector(question, { state: 'detached' });
+    await until(page, () => document.activeElement.matches('.compose .editor-root'));
     await page.click(send); await page.click('.dialog footer button:has-text("Encrypt with this key")');
     await page.waitForSelector('.compose', { state: 'detached' });
     const [message] = await sent();
@@ -940,7 +945,20 @@ const checks = {
     await keep(first, bob); await page.reload(); await openRow(page, 'Sample keyed'); await page.waitForSelector('.crypto-panel .banner.ok');
     await keep(second, bob); await go(page, '#/mail/INBOX', '.message-list .row');
     await page.clock.install(); await page.clock.fastForward(61000);
-    await openRow(page, 'Sample keyed'); await page.waitForSelector('.crypto-panel .banner.warn:has-text("with a key that you do not use for bob@contoso.test")');
+    // Meanwhile it says that it does, and when it cannot, nothing is good by what may have changed.
+    const says = (tone, text) => page.waitForSelector(`.crypto-panel .banner.${tone}:has-text("${text}")`);
+    let answer;
+    const waiting = new Promise((resolve) => { answer = resolve; });
+    await page.route('**/api/crypto', async (route) => { await waiting; await route.fulfill({ status: 503, contentType: 'application/json', body: '{"error":"busy"}' }); });
+    provoked = /503/;
+    await openRow(page, 'Sample keyed'); await says('ok', 'Checking the keys again…');
+    answer(); await says('warn', 'Your keys could not be loaded again, so this goes by those of ');
+    expect(!(await page.isVisible('.crypto-panel .banner.ok')), 'a signature is good by old keys');
+    await lookOver(page, false);
+    await page.unroute('**/api/crypto'); provoked = undefined;
+    await page.click('.crypto-panel button:text-is("Try again")');
+    await says('warn', 'with a key that you do not use for bob@contoso.test');
+    expect(!(await page.isVisible('.crypto-panel .banner:has-text("could not be loaded")')), 'the note about old keys stays');
 
     // Without a key of one's own any more, what was to be encrypted is not sent as it is.
     await page.keyboard.press('c'); await page.waitForSelector('.compose .editor-root');

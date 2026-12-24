@@ -112,7 +112,10 @@ export function EncryptionSettings({ crypto }: { crypto: Crypto }) {
     asked.current = false;
     addButton.current?.focus();
   }, [busy]);
-  if (!state) return <Section title="Encryption"><p className="muted">Loading…</p>{error && <p className="error small" role="alert">{error}</p>}</Section>;
+  const old = crypto.renewal.is === 'failed' && (
+    <Banner tone="warn" role="status" icon={<ShieldQuestion size={16} />} actions={<button type="button" onClick={crypto.renew}>Try again</button>}>Your keys could not be loaded{state && ` again: what is here is of ${formatFullDate(crypto.renewal.at / 1000)}`}.</Banner>
+  );
+  if (!state) return <Section title="Encryption">{old || <p className="muted">Loading…</p>}{error && <p className="error small" role="alert">{error}</p>}</Section>;
   const storage = state.storage;
   const passphraseOk = passphrase.length >= 8 && passphrase === again;
 
@@ -175,6 +178,7 @@ export function EncryptionSettings({ crypto }: { crypto: Crypto }) {
 
   return (
     <Section title="Encryption" intro="Sign and encrypt mail with OpenPGP or S/MIME. All signing, encrypting and decrypting happens in your browser; your keys are always locked with your passphrase.">
+      {old}
       <h3>Where your keys are kept</h3>
       <div className="radio-list" role="radiogroup" aria-label="Where your keys are kept">
         <label><input type="radio" checked={storage === 'browser'} disabled={busy} onChange={() => move('browser')} />

@@ -516,6 +516,16 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
     }
   }
 
+  // The button is off while this is sent, and a question on the way has nowhere to give the focus back to.
+  const pressed = useRef<Element | null>(null);
+  useEffect(() => {
+    if (busy || !pressed.current) return;
+    const button = pressed.current;
+    pressed.current = null;
+    if (document.activeElement === document.body && !minimized) (document.contains(button) ? button as HTMLElement : sendButton.current)?.focus();
+  }, [busy, minimized]);
+  const sendButton = useRef<HTMLButtonElement>(null);
+
   async function send(sendAt?: Date) {
     if (busyRef.current) return;
     if (linking) {
@@ -527,6 +537,7 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
       return;
     }
     busyRef.current = 'send';
+    pressed.current = document.activeElement;
     setBusy('send');
     setError('');
     setLaterOpen(false);
@@ -825,7 +836,7 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
       {(changed || encrypts(security)) && <p className="draft-note" id={draftNoteId} role={changed !== seed.changed ? 'status' : undefined}>{changed} {encrypts(security) && 'The draft is kept unencrypted until you send.'}</p>}
       <footer>
         <span className="send-group menu-anchor">
-          <button className="primary" disabled={busy !== null || linking !== null} onClick={() => send()} title={`Send (${mod}Enter)`}><Send size={14} />{busy === 'send' ? 'Sending…' : 'Send'}</button>
+          <button ref={sendButton} className="primary" disabled={busy !== null || linking !== null} onClick={() => send()} title={`Send (${mod}Enter)`}><Send size={14} />{busy === 'send' ? 'Sending…' : 'Send'}</button>
           <button className="primary send-more" disabled={busy !== null} aria-label="Send later" title="Send later" aria-expanded={laterOpen} onClick={() => setLaterOpen(!laterOpen)}><ChevronDown size={14} /></button>
           {laterOpen && (
             <div className="menu send-later" role="menu" aria-label="Send later">
