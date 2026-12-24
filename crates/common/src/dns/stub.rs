@@ -193,6 +193,11 @@ impl Stub {
         Self { address, asked }
     }
 
+    /// For the configuration of a resolver.
+    pub fn server(&self) -> mail_auth::hickory_resolver::config::NameServerConfig {
+        super::server(self.address.ip(), self.address.port())
+    }
+
     /// The questions so far.
     pub fn asked(&self) -> Vec<Question> {
         self.asked.lock().unwrap().clone()

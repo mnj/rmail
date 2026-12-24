@@ -1,30 +1,23 @@
 //! What the answers of name servers mean for the mail that waits.
 
 use super::*;
+use hickory_resolver::config::{ResolveHosts, ResolverConfig};
 use rmail_common::dns::stub::{Reply, Stub, kind};
 use std::net::IpAddr;
-use trust_dns_resolver::config::{NameServerConfigGroup, ResolverConfig, ResolverOpts};
 
 const TIMEOUT: Duration = Duration::from_millis(300);
 
 /// A resolver that asks `servers` the way `outbound_resolver` does, and has a
 /// search domain.
-fn resolver(servers: &[&Stub], attempts: usize) -> TokioAsyncResolver {
-    let mut group = NameServerConfigGroup::new();
-    for server in servers {
-        group.merge(NameServerConfigGroup::from_ips_clear(
-            &[server.address.ip()],
-            server.address.port(),
-            false,
-        ));
-    }
+fn resolver(servers: &[&Stub], attempts: usize) -> Resolver {
+    let servers = servers.iter().map(|server| server.server()).collect();
     let mut options = ResolverOpts::default();
     options.timeout = TIMEOUT;
     options.attempts = attempts;
-    options.use_hosts_file = false;
+    options.use_hosts_file = ResolveHosts::Never;
     let search = vec!["search.test.".parse().unwrap()];
-    TokioAsyncResolver::tokio(
-        ResolverConfig::from_parts(None, search, group),
+    Resolver::new(
+        ResolverConfig::from_parts(None, search, servers),
         configure_resolver_options(options, false),
     )
     .unwrap()
@@ -32,7 +25,7 @@ fn resolver(servers: &[&Stub], attempts: usize) -> TokioAsyncResolver {
 
 /// The hosts for a domain, or how the message fails: for good with a status,
 /// or for now with an empty one.
-async fn hosts(resolver: &TokioAsyncResolver, domain: &str) -> Result<Vec<String>, String> {
+async fn hosts(resolver: &Resolver, domain: &str) -> Result<Vec<String>, String> {
     match mx_targets(resolver, domain).await {
         Ok(targets) => Ok(targets.into_iter().map(|target| target.host).collect()),
         Err(error) => Err(error
@@ -150,6 +143,39 @@ async fn a_server_without_an_answer_does_not_hide_one_that_has_it() {
 }
 
 #[tokio::test]
+async fn the_last_of_several_servers_is_asked_when_the_others_are_silent() {
+    let silent = [
+        Stub::start(|_, _| None).await,
+        Stub::start(|_, _| None).await,
+    ];
+    let good = Stub::start(|_, _| Some(mx("mail.test"))).await;
+    let resolver = resolver(&[&silent[0], &silent[1], &good], 2);
+    let found = hosts(&resolver, "a.test").await;
+    assert_eq!(found, Ok(vec!["mail.test".to_string()]));
+}
+
+/// `RMAIL_REQUIRE_DNSSEC`: an answer without proof is none, and says nothing
+/// about the domain either.
+#[tokio::test]
+async fn answers_without_proof_make_mail_wait_when_proof_is_required() {
+    let stub = Stub::start(|name, _| {
+        Some(match name {
+            "mx.test." => mx("mail.test"),
+            "none.test." => Reply::default(),
+            _ => absent(Reply::NXDOMAIN, 60),
+        })
+    })
+    .await;
+    let options = configure_resolver_options(ResolverOpts::default(), true);
+    let config = ResolverConfig::from_parts(None, vec![], vec![stub.server()]);
+    let resolver = Resolver::new(config, options).unwrap();
+    for domain in ["mx.test", "none.test", "gone.test"] {
+        let found = hosts(&resolver, domain).await;
+        assert_eq!(found, Err(String::new()), "{domain}");
+    }
+}
+
+#[tokio::test]
 async fn an_answer_counts_when_the_other_server_only_fails() {
     for failure in [Some(Reply::SERVFAIL), Some(Reply::REFUSED), None] {
         let failing = Stub::start(move |_, _| {
@@ -240,6 +266,7 @@ async fn addresses_follow_aliases_and_international_names() {
         Some(match (name, record_type) {
             ("mail.alias.test.", kind::A) => alias("host.test", 0, Some(address(9))),
             ("mail.alias.test.", _) => alias("host.test", 0, None),
+            ("mail.xn--strae-oqa.test.", kind::A) => Reply::records(kind::A, [address(7).1]),
             ("mail.xn--bcher-kva.test.", kind::A) => Reply::records(kind::A, [address(8).1]),
             _ => Reply::code(Reply::NXDOMAIN),
         })
@@ -250,6 +277,8 @@ async fn addresses_follow_aliases_and_international_names() {
         ("mail.alias.test", Some("192.0.2.9")),
         ("mail.bücher.test", Some("192.0.2.8")),
         ("MAIL.xn--bcher-kva.TEST", Some("192.0.2.8")),
+        // Not "strasse", which is another name.
+        ("mail.straße.test", Some("192.0.2.7")),
         ("nowhere.test", None),
     ] {
         let expected = address.map(|it| it.parse::<IpAddr>().unwrap());

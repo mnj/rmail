@@ -8,13 +8,14 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
 use hmac::{Hmac, Mac};
+use mail_auth::hickory_resolver::config::{ResolverConfig, ResolverOpts};
+use mail_auth::hickory_resolver::proto::rr::{RData, RecordType};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use trust_dns_resolver::TokioAsyncResolver;
-use trust_dns_resolver::config::{NameServerConfigGroup, ResolverConfig, ResolverOpts};
 
 use super::rfc2136;
 use crate::config::{AcmeDnsConfig, DnsProviderKind};
+use crate::dns::Resolver;
 
 const API_TIMEOUT: Duration = Duration::from_secs(30);
 const RECORD_TTL: u32 = 120;
@@ -683,23 +684,29 @@ async fn route53_change(
 // ---------------------------------------------------------------------------
 // Zone discovery and propagation
 
-fn system_resolver() -> Result<TokioAsyncResolver> {
-    let (config, mut options) = trust_dns_resolver::system_conf::read_system_conf()
-        .unwrap_or_else(|_| (ResolverConfig::default(), ResolverOpts::default()));
-    options.cache_size = 0;
-    TokioAsyncResolver::tokio(config, options).context("creating DNS resolver")
+fn system_resolver() -> Result<Resolver> {
+    Resolver::system(|mut options| {
+        options.cache_size = 0;
+        options
+    })
+    .context("reading the system DNS configuration")
 }
 
 /// A resolver that asks one name server, known by these addresses.
-fn resolver_at(ips: &[IpAddr], port: u16, recursion: bool) -> Result<TokioAsyncResolver> {
-    let group = NameServerConfigGroup::from_ips_clear(ips, port, true);
+fn resolver_at(ips: &[IpAddr], port: u16, recursion: bool) -> Result<Resolver> {
+    let servers = ips.iter().map(|ip| crate::dns::server(*ip, port));
     let mut options = ResolverOpts::default();
     options.cache_size = 0;
     options.recursion_desired = recursion;
     options.timeout = Duration::from_secs(5);
     options.attempts = 1;
-    TokioAsyncResolver::tokio(ResolverConfig::from_parts(None, vec![], group), options)
-        .context("creating a resolver for a name server")
+    // Some old servers know nothing of the extension.
+    options.edns0 = false;
+    Resolver::new(
+        ResolverConfig::from_parts(None, vec![], servers.collect()),
+        options,
+    )
+    .context("creating a resolver for a name server")
 }
 
 fn same_name(a: &str, b: &str) -> bool {
@@ -713,17 +720,17 @@ pub(super) async fn find_zone(name: &str) -> Result<String> {
     find_zone_with(&system_resolver()?, name).await
 }
 
-async fn find_zone_with(resolver: &TokioAsyncResolver, name: &str) -> Result<String> {
+async fn find_zone_with(resolver: &Resolver, name: &str) -> Result<String> {
     let name = name.trim_end_matches('.');
     let labels = name.split('.').collect::<Vec<_>>();
     for start in 0..labels.len().saturating_sub(1) {
         let candidate = labels[start..].join(".");
-        if let Ok(lookup) = resolver.soa_lookup(format!("{candidate}.")).await
-            && lookup
-                .as_lookup()
-                .records()
+        if let Ok(records) = resolver
+            .lookup(&format!("{candidate}."), RecordType::SOA)
+            .await
+            && records
                 .iter()
-                .any(|record| same_name(&record.name().to_string(), &candidate))
+                .any(|record| same_name(&record.name.to_string(), &candidate))
         {
             return Ok(candidate);
         }
@@ -733,21 +740,23 @@ async fn find_zone_with(resolver: &TokioAsyncResolver, name: &str) -> Result<Str
 
 /// A resolver for each name server of `zone`, which they answer at `port`.
 async fn authoritative_resolvers(
-    resolver: &TokioAsyncResolver,
+    resolver: &Resolver,
     zone: &str,
     port: u16,
-) -> Result<Vec<(String, TokioAsyncResolver)>> {
+) -> Result<Vec<(String, Resolver)>> {
     let servers = resolver
-        .ns_lookup(format!("{zone}."))
+        .lookup(&format!("{zone}."), RecordType::NS)
         .await
         .map_err(|_| anyhow!("no NS records found for {zone}"))?;
     let mut out = Vec::new();
     for server in servers.iter() {
-        let host = server.to_string();
-        let Ok(ips) = resolver.lookup_ip(host.as_str()).await else {
+        let RData::NS(host) = &server.data else {
             continue;
         };
-        let ips = ips.iter().collect::<Vec<IpAddr>>();
+        let host = host.to_string();
+        let Ok(ips) = resolver.lookup_ip(&host).await else {
+            continue;
+        };
         if ips.is_empty() {
             continue;
         }
@@ -760,19 +769,18 @@ async fn authoritative_resolvers(
     Ok(out)
 }
 
-async fn txt_values(resolver: &TokioAsyncResolver, fqdn: &str) -> Vec<String> {
-    match resolver.txt_lookup(format!("{fqdn}.")).await {
-        Ok(lookup) => lookup
-            .iter()
-            .map(|txt| {
-                txt.txt_data()
-                    .iter()
-                    .map(|part| String::from_utf8_lossy(part).into_owned())
-                    .collect::<String>()
-            })
-            .collect(),
-        Err(_) => Vec::new(),
-    }
+async fn txt_values(resolver: &Resolver, fqdn: &str) -> Vec<String> {
+    let name = format!("{fqdn}.");
+    let records = resolver.lookup(&name, RecordType::TXT).await;
+    records
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|record| match &record.data {
+            RData::TXT(txt) => Some(txt.txt_data.iter()),
+            _ => None,
+        })
+        .map(|parts| parts.map(|part| String::from_utf8_lossy(part)).collect())
+        .collect()
 }
 
 /// Wait until every authoritative server of `zone` serves all `values` at

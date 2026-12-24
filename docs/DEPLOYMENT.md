@@ -1119,6 +1119,14 @@ Optional outbound-worker tuning in `/etc/default/rmail`:
 - `RMAIL_PER_DEST_LIMIT` — maximum simultaneous deliveries for one recipient domain (default: `5`)
 - `RMAIL_IDLE_CONNECTIONS_PER_DEST` — reusable idle SMTP sessions retained for one MX host (default: `2`)
 - `RMAIL_MAX_IDLE_CONNECTIONS` — total reusable idle SMTP sessions (default: outbound concurrency)
+- `RMAIL_REQUIRE_DNSSEC` — check DNSSEC for every DNS answer about a recipient's domain (default:
+  `false`). Unsigned domains still get their mail; an answer that cannot be shown to be genuine or
+  unsigned makes mail wait. The name servers in `/etc/resolv.conf` must pass DNSSEC records on,
+  otherwise all mail waits. DANE does not need this
+
+When a name server gives no usable answer, mail waits. With several in `/etc/resolv.conf`, an answer
+with records from any of them counts, and mail is returned for a domain that does not exist only when
+none of them knows it. Restart `rmail_outbound` after a change to that file.
 
 SQLite access uses shared, path-keyed connection pools. Each database is limited to eight open
 connections with a five-second acquisition/busy timeout. Idle connections are retired after five
