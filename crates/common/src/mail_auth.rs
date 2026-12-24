@@ -184,7 +184,7 @@ pub async fn lookup_ip_addrs(name: &str) -> Result<Vec<IpAddr>> {
     let started = std::time::Instant::now();
     let result = authenticator()?.resolver().lookup_ip(name).await;
     crate::metrics::observe_dns_duration(started.elapsed());
-    Ok(result?.iter().collect())
+    Ok(crate::dns::checked(result)?.iter().collect())
 }
 
 /// Return true when a message has at least one RFC 5322 From mailbox and all

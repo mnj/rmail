@@ -927,7 +927,7 @@ mod system {
         let started = std::time::Instant::now();
         let result = tokio::time::timeout(LOOKUP_TIMEOUT, lookup).await;
         crate::metrics::observe_dns_duration(started.elapsed());
-        match result {
+        match result.map(crate::dns::checked) {
             Ok(Ok(answer)) => Lookup::from_vec(
                 answer
                     .answers()
@@ -1030,7 +1030,7 @@ mod system {
                 tokio::time::timeout(LOOKUP_TIMEOUT, resolver.resolver().lookup_ip(fqdn(name)))
                     .await;
             crate::metrics::observe_dns_duration(started.elapsed());
-            match result {
+            match result.map(crate::dns::checked) {
                 Ok(Ok(answer)) => Lookup::from_vec(answer.iter().collect()),
                 Ok(Err(error)) if error.is_no_records_found() => Lookup::Missing,
                 Ok(Err(error)) => Lookup::Failed(error.to_string()),
