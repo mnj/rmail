@@ -36,6 +36,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
+use crate::dav::order::About;
 use crate::local_submit::{self, Refused, RefusedRecipient, Unconfirmed};
 use crate::message_trace::{self, Facts, Outcome};
 use crate::tracking::{self, TrackingEvent};
@@ -89,6 +90,11 @@ pub struct Held {
     /// empty.
     #[serde(default)]
     pub tracking_id: String,
+    /// What it says about an event, if it is a scheduling message. It is not
+    /// sent to those who were sent something newer in the meantime, and not
+    /// before what else they are still to get about the event.
+    #[serde(default)]
+    pub about: Option<About>,
 }
 
 /// A recipient the message will not be sent to any more, and why.
@@ -610,6 +616,32 @@ impl Claim {
         Ok(())
     }
 
+    /// Recipients of a scheduling message who were sent something newer about
+    /// the event in the meantime.
+    fn outdated(&self, conn: &rusqlite::Connection) -> Result<Vec<String>> {
+        let mut outdated = Vec::new();
+        if let Some(about) = &self.held.about {
+            for recipient in &self.held.recipients {
+                if about.is_outdated(conn, recipient)? {
+                    outdated.push(recipient.clone());
+                }
+            }
+        }
+        Ok(outdated)
+    }
+
+    /// Do not send it to `recipients` any more.
+    fn leave_out(&mut self, mail_root: &Path, recipients: &[String]) -> Result<()> {
+        let mut held = self.held.clone();
+        held.recipients.retain(|one| !recipients.contains(one));
+        self.save(held)?;
+        for address in recipients {
+            let facts = Facts::of(address, Outcome::Cancelled);
+            note(mail_root, &self.held, "superseded", facts, None);
+        }
+        Ok(())
+    }
+
     /// The service accepted it.
     fn accept(&mut self, accepted: &Held) -> Result<()> {
         if accepted.is_done() || !self.files.exists() {
@@ -644,6 +676,114 @@ pub fn take_back(mail_root: &Path, id: &str) -> Result<bool> {
         }
         _ => Ok(false),
     }
+}
+
+/// What became of the scheduling messages `user` had waiting about an event
+/// when something newer is sent about it.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Earlier {
+    /// Those who would have heard of the event from one that is now withdrawn,
+    /// for the first time.
+    pub never_heard: HashSet<String>,
+    /// Those whose withdrawn message was not the first they would have had.
+    pub withdrawn: HashSet<String>,
+    /// Those who still get one, or are getting it just now.
+    pub waiting: HashSet<String>,
+}
+
+/// Withdraw what `user` has waiting about the event `uid` from everyone who was
+/// sent something newer. `conn` is the user's database, which knows that.
+pub fn withdraw_outdated(
+    mail_root: &Path,
+    user: &str,
+    conn: &rusqlite::Connection,
+    uid: &str,
+) -> Result<Earlier> {
+    let mut earlier = Earlier::default();
+    for held in about(mail_root, user, uid)? {
+        let mut claim = match Claim::take(mail_root, &held.id)? {
+            Taken::Claimed(claim) => claim,
+            // The worker looks again before the next attempt.
+            Taken::Busy => {
+                earlier.waiting.extend(held.recipients);
+                continue;
+            }
+            Taken::Gone => continue,
+        };
+        let outdated = claim.outdated(conn)?;
+        let held = claim.held.clone();
+        if !outdated.is_empty() {
+            claim.leave_out(mail_root, &outdated)?;
+        }
+        let first = held.about.map(|about| about.first).unwrap_or_default();
+        for recipient in held.recipients {
+            if !outdated.contains(&recipient) {
+                earlier.waiting.insert(recipient);
+            } else if held.unconfirmed == 0 && first.contains(&recipient) {
+                earlier.never_heard.insert(recipient);
+            } else {
+                earlier.withdrawn.insert(recipient);
+            }
+        }
+    }
+    Ok(earlier)
+}
+
+/// The scheduling messages about the event `uid` that `user` has waiting.
+pub fn about(mail_root: &Path, user: &str, uid: &str) -> Result<Vec<Held>> {
+    let mut held = waiting_for(mail_root, user)?;
+    held.retain(|held| held.about.as_ref().is_some_and(|about| about.uid == uid));
+    Ok(held)
+}
+
+/// Whether a scheduling message is still to be sent as it is, just before that.
+enum Turn {
+    Now,
+    /// Nobody is left who needs it.
+    Withdrawn,
+    /// Something older about the event goes first.
+    Later,
+}
+
+fn turn(mail_root: &Path, claim: &mut Claim) -> Result<Turn> {
+    let Some(about_it) = claim.held.about.clone() else {
+        return Ok(Turn::Now);
+    };
+    let user = claim.held.user.clone();
+    let Some((local, domain)) = user.split_once('@') else {
+        return Ok(Turn::Now);
+    };
+    if !has_mailbox(mail_root, &user) {
+        return Ok(Turn::Now);
+    }
+    let conn = crate::jmap::store::open(mail_root, domain, local)?;
+    let outdated = claim.outdated(&conn)?;
+    if !outdated.is_empty() {
+        claim.leave_out(mail_root, &outdated)?;
+        if claim.held.recipients.is_empty() {
+            return Ok(Turn::Withdrawn);
+        }
+    }
+    for other in about(mail_root, &user, &about_it.uid)? {
+        let older = other
+            .about
+            .as_ref()
+            .is_some_and(|other| other.older_than(&about_it));
+        // One that may be there already is only repeated, hours later.
+        if !older || other.unconfirmed > 0 {
+            continue;
+        }
+        for recipient in &other.recipients {
+            let both = claim.held.recipients.contains(recipient);
+            if both
+                && let Some(about) = &other.about
+                && !about.is_outdated(&conn, recipient)?
+            {
+                return Ok(Turn::Later);
+            }
+        }
+    }
+    Ok(Turn::Now)
 }
 
 /// Entries a stopped worker of an earlier version was sending, which had
@@ -1075,6 +1215,36 @@ impl Shared {
                 .record(claim, held, move |claim| claim.save(next.clone()))
                 .await;
         }
+        let root = self.mail_root.clone();
+        let (back, turn) = tokio::task::spawn_blocking(move || {
+            let turn = turn(&root, &mut claim);
+            (claim, turn)
+        })
+        .await?;
+        claim = back;
+        let held = match turn {
+            Ok(Turn::Now) => claim.held.clone(),
+            Ok(Turn::Withdrawn) => {
+                crate::structured_log!("info", "outbound", "held_message_superseded", {
+                    "id": held.id,
+                    "user": held.user,
+                });
+                return self.report(claim).await;
+            }
+            Ok(Turn::Later) => {
+                let mut later = claim.held.clone();
+                later.release_at = now + BUSY_SECONDS;
+                return tokio::task::spawn_blocking(move || claim.save(later)).await?;
+            }
+            // Not known, so it waits: sent now, it could take back what the
+            // newer one said.
+            Err(error) => {
+                let next = held.after(now, &[], Rest::of(&error));
+                return self
+                    .record(claim, held, move |claim| claim.save(next.clone()))
+                    .await;
+            }
+        };
         let offer = match local_submit::offer(
             self.submission,
             &self.mail_root,
@@ -1560,6 +1730,144 @@ mod tests {
         assert!(
             notice.contains("\r\nSubject: plan\r\n\r\nthe plan\r\n"),
             "{notice}"
+        );
+    }
+
+    /// Tell the guest something about the event, and leave it waiting.
+    fn plan(fixture: &Fixture, method: crate::dav::itip::Method, id: &str) -> (String, About) {
+        let conn = crate::jmap::store::open(fixture.root(), "example.test", "user").unwrap();
+        let calendar = crate::dav::text::parse(&format!(
+            "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:e-1\r\n{id}DTSTART:20270201T090000Z\r\n\
+             END:VEVENT\r\nEND:VCALENDAR\r\n"
+        ))
+        .unwrap();
+        let to = ["to@remote.test"];
+        let number = crate::dav::order::number(&conn, 0, method, &calendar, &to, fixture.now());
+        let about = About::of(method, &calendar, number.unwrap()).unwrap();
+        let entry = Held {
+            about: Some(about.clone()),
+            ..held(fixture.now())
+        };
+        let data = format!("Subject: {method:?}\r\n\r\n{id}");
+        let entry = hold(fixture.root(), entry, data.as_bytes()).unwrap();
+        (entry.id, about)
+    }
+
+    #[tokio::test]
+    async fn a_scheduling_message_is_not_sent_after_a_newer_one() {
+        use crate::dav::itip::Method;
+        let fixture = Fixture::new();
+        let service = Service::start(Script::default()).await;
+        let (invitation, _) = plan(&fixture, Method::Request, "");
+        let (cancellation, _) = plan(&fixture, Method::Cancel, "");
+        // The invitation is found first, and is dropped.
+        fixture.pass(service.address).await;
+        assert_eq!(service.copies(), 1);
+        for id in [invitation, cancellation] {
+            assert_eq!(fixture.entry(&id), None);
+        }
+        assert!(fixture.inbox().is_empty(), "nothing failed");
+
+        // Not known whether there is something newer: it waits.
+        let (id, _) = plan(&fixture, Method::Request, "");
+        let path = crate::imap_state::state_db_path(fixture.root(), "example.test", "user");
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch("ALTER TABLE dav_sent RENAME COLUMN number TO away")
+            .unwrap();
+        fixture.pass(service.address).await;
+        assert_eq!(service.copies(), 1);
+        let entry = fixture.entry(&id).unwrap();
+        assert!(entry.release_at > fixture.now() && entry.unreported.is_empty());
+        conn.execute_batch("ALTER TABLE dav_sent RENAME COLUMN away TO number")
+            .unwrap();
+        fixture.wait(RETRY_SECONDS);
+        fixture.pass(service.address).await;
+        assert_eq!(service.copies(), 2);
+        assert!(fixture.files().is_empty());
+    }
+
+    /// The organizer may have the old answer already. Repeated after a newer one
+    /// it would count again.
+    #[tokio::test]
+    async fn an_unconfirmed_scheduling_message_is_not_repeated_after_a_newer_one() {
+        use crate::dav::itip::Method;
+        let fixture = Fixture::new();
+        let service = Service::start(Script {
+            data: "",
+            ..Default::default()
+        })
+        .await;
+        let (accepted, _) = plan(&fixture, Method::Reply, "");
+        fixture.pass(service.address).await;
+        assert_eq!(fixture.entry(&accepted).unwrap().unconfirmed, 1);
+        // The next answer goes straight into the organizer's calendar.
+        let (declined, _) = plan(&fixture, Method::Reply, "");
+        assert!(cancel(fixture.root(), &declined).unwrap());
+        fixture.wait(HOUR);
+        fixture.pass(service.address).await;
+        assert_eq!(service.copies(), 1);
+        assert!(fixture.files().is_empty() && fixture.inbox().is_empty());
+    }
+
+    #[tokio::test]
+    async fn scheduling_messages_for_one_person_keep_their_order() {
+        use crate::dav::itip::Method;
+        let fixture = Fixture::new();
+        let service = Service::start(Script::default()).await;
+        // Off as a whole, and invited to one occurrence after that.
+        let (cancellation, _) = plan(&fixture, Method::Cancel, "");
+        let one = "RECURRENCE-ID:20270208T090000Z\r\n";
+        let (invitation, _) = plan(&fixture, Method::Request, one);
+        // The first one has to be tried again later.
+        let mut claim = claimed(fixture.root(), &cancellation);
+        let mut later = claim.held.clone();
+        later.release_at = fixture.now() + RETRY_SECONDS;
+        claim.save(later).unwrap();
+        drop(claim);
+        fixture.pass(service.address).await;
+        assert_eq!(service.copies(), 0);
+        let waits = fixture.entry(&invitation).unwrap();
+        assert!(waits.last_error.is_none() && waits.tried_for == 0);
+        fixture.wait(RETRY_SECONDS);
+        fixture.pass(service.address).await;
+        fixture.wait(RETRY_SECONDS);
+        fixture.pass(service.address).await;
+        assert_eq!(service.copies(), 2);
+        assert!(fixture.files().is_empty());
+    }
+
+    #[test]
+    fn what_is_withdrawn_tells_who_never_heard_of_the_event() {
+        use crate::dav::itip::Method;
+        let fixture = Fixture::new();
+        let (id, mut about) = plan(&fixture, Method::Request, "");
+        about.first = vec!["to@remote.test".to_string()];
+        let mut claim = claimed(fixture.root(), &id);
+        let entry = Held {
+            about: Some(about),
+            recipients: vec!["to@remote.test".into(), "two@remote.test".into()],
+            ..claim.held.clone()
+        };
+        claim.save(entry).unwrap();
+        drop(claim);
+        let conn = crate::jmap::store::open(fixture.root(), "example.test", "user").unwrap();
+        let withdraw = || withdraw_outdated(fixture.root(), USER, &conn, "e-1").unwrap();
+        // Nothing newer yet.
+        let names = |of: &HashSet<String>| of.len();
+        assert_eq!(names(&withdraw().waiting), 2);
+        let (newer, _) = plan(&fixture, Method::Cancel, "");
+        cancel(fixture.root(), &newer).unwrap();
+        // Busy: it might be sent.
+        let busy = claimed(fixture.root(), &id);
+        assert_eq!(names(&withdraw().waiting), 2);
+        drop(busy);
+        let earlier = withdraw();
+        assert!(earlier.never_heard.contains("to@remote.test"));
+        assert!(earlier.waiting.contains("two@remote.test") && earlier.withdrawn.is_empty());
+        assert_eq!(fixture.entry(&id).unwrap().recipients, ["two@remote.test"]);
+        assert_eq!(
+            withdraw_outdated(fixture.root(), USER, &conn, "e-2").unwrap(),
+            Earlier::default()
         );
     }
 

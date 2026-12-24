@@ -1043,14 +1043,8 @@ async fn simultaneous_answers_both_reach_the_organizer() {
                 let reply =
                     itip::attendee_reply(Some(&before), Some(&after), &attendee.address).unwrap();
                 barrier.wait();
-                super::schedule::deliver_local(
-                    &state,
-                    &attendee.address,
-                    &account(USER),
-                    &reply,
-                    &super::schedule::Opened::new(&attendee, &conn),
-                )
-                .unwrap();
+                let from = attendee.address.clone();
+                super::schedule::send(&state, &attendee, &conn, &from, vec![reply]).unwrap();
             })
         });
         for thread in threads {

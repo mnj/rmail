@@ -148,7 +148,7 @@ pub fn init_account(maildir_root: &Path, domain: &str, localpart: &str) -> Resul
 /// account database, including the parts in `jmap::store`, `dav::store`,
 /// `urlauth` and `compose_store` (a test compares the schema with a
 /// fingerprint to catch a forgotten one).
-const STATE_SCHEMA_VERSION: i64 = 6;
+const STATE_SCHEMA_VERSION: i64 = 7;
 
 /// Open the account's database, creating or upgrading it when needed.
 ///

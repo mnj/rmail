@@ -2205,20 +2205,25 @@ respected.
 - The server schedules meetings (CalDAV scheduling, RFC 6638), so clients such as Thunderbird and
   Apple Calendar leave invitations to it. Attendees with an account in the organizer's domain get
   invitations, updates and cancellations straight into their calendar (and schedule inbox), and
-  their answers update the organizer's copy. Everyone else, including accounts in other domains
-  on the same server, gets an invitation email with the event attached, sent through the
-  submission service like any other mail; with no loopback submission listener, those attendees
-  are marked undeliverable (`SCHEDULE-STATUS` 5.1). Each attendee gets only the occurrences of a
-  recurring meeting they are invited to. A message that cannot be delivered at the moment (the
-  attendee's mailbox is busy, or the submission service is down) is kept and mailed later, like a
-  scheduled message. When that is not possible, or the attendee's address is refused, the sender
-  gets a message in their inbox that says who was not told. Free-busy lookups answer for accounts in the asker's
-  domain, and for accounts in other domains here whose administrator shares the domain's
-  free-busy times with the whole server (the **Free-busy** column of the console's
-  **Directory and free-busy** panel, or `rmail_ctl directory free-busy <domain> on`). Free-busy
-  shows only when someone is busy, never what the events are; it is off by default. A calendar a
-  client marks as not affecting availability (`schedule-calendar-transp`, such as birthdays) is
-  left out.
+  their answers update the organizer's copy. Everyone else, including accounts in other domains on
+  the same server, gets an invitation email with the event attached, sent through the submission
+  service like any other mail; with no loopback submission listener, those attendees are marked
+  undeliverable (`SCHEDULE-STATUS` 5.1). Each attendee gets only the occurrences of a recurring
+  meeting they are invited to. A message that cannot be delivered at the moment (the attendee's
+  mailbox is busy, or the submission service is down) is kept and mailed later, like a scheduled
+  message. It then arrives as an invitation email like one from outside: a kept invitation is not in
+  the calendar until it is accepted, and a kept change or cancellation leaves the guest's copy as it
+  is until they apply it. When that is not possible, or the attendee's address is refused, the
+  sender gets a message in their inbox that says who was not told. Messages about one event reach
+  each person in order: a kept one is withdrawn when something newer about the event is sent to
+  them, and someone whose invitation never went out is not sent a cancellation either. A kept
+  message that has already left as an email, and is delayed on its way, counts when it arrives, like
+  any other email. Free-busy lookups answer for accounts in the asker's domain, and for accounts in
+  other domains here whose administrator shares the domain's free-busy times with the whole server
+  (the **Free-busy** column of the console's **Directory and free-busy** panel, or `rmail_ctl
+  directory free-busy <domain> on`). Free-busy shows only when someone is busy, never what the
+  events are; it is off by default. A calendar a client marks as not affecting availability
+  (`schedule-calendar-transp`, such as birthdays) is left out.
 - Invitation emails received from other servers (and from accounts in other domains here) are
   delivered as usual and their invitation, cancellation or reply is also put in the account's
   schedule inbox, where calendar clients offer it. Invitations and cancellations are never written
