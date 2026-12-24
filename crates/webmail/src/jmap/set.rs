@@ -10,7 +10,7 @@ use rmail_common::jmap::store;
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 use serde_json::{Map, Value, json};
 
-use super::{Account, Ctx, MethodError, current_state, server_fail, set_error};
+use super::{Account, Ctx, MethodError, server_fail, set_error};
 use crate::busy;
 
 /// Why an object was not created, updated or destroyed: its SetError.
@@ -73,6 +73,18 @@ fn attempt<T>(ctx: &mut Ctx, work: impl FnOnce(&mut Ctx) -> Attempt<T>) -> Resul
 }
 
 impl Outcome {
+    /// Whether the response says that this object changed.
+    pub fn mentions(&self, id: &str) -> bool {
+        self.updated.contains_key(id)
+            || self.destroyed.iter().any(|destroyed| destroyed == id)
+            || self.created.values().any(|created| created["id"] == id)
+    }
+
+    /// How many changes the response tells of.
+    pub fn count(&self) -> usize {
+        self.created.len() + self.updated.len() + self.destroyed.len()
+    }
+
     /// Create one object: `work` returns what the server set, `id` included.
     pub fn create(
         &mut self,
@@ -197,13 +209,35 @@ pub(crate) fn state_or(
     })
 }
 
-/// [`state_or`] for the objects in the account's change log, after indexing
-/// what the call stored.
-pub(crate) fn state_after(ctx: &mut Ctx, account: &Account, old_state: &str) -> String {
+/// [`state_or`] for the objects of `kind` in the account's change log, after
+/// indexing what the call stored. An app takes the new state for its own once
+/// it has the response, so when anything changed that the response does not
+/// mention (a message that arrived meanwhile), the state stays the old one, and
+/// the app's next `/changes` returns that as well.
+pub(crate) fn state_after(
+    ctx: &mut Ctx,
+    account: &Account,
+    old_state: &str,
+    kind: &str,
+    outcome: &Outcome,
+) -> String {
     ctx.touched(account);
     state_or(ctx, old_state, |ctx| {
         let account = ctx.account_by_id(&account.id)?;
-        current_state(ctx, &account)
+        let since = account.parse_state(old_state);
+        let since = since.ok_or_else(|| MethodError::new("cannotCalculateChanges"))?;
+        let conn = ctx.open(&account)?;
+        let changes = store::changes(&conn, kind, since, None)?;
+        let changes = changes.map_err(|_| MethodError::new("cannotCalculateChanges"))?;
+        let mut changed = changes
+            .created
+            .iter()
+            .chain(&changes.updated)
+            .chain(&changes.destroyed);
+        Ok(match changed.all(|id| outcome.mentions(id)) {
+            true => account.state(changes.new_state),
+            false => old_state.to_string(),
+        })
     })
 }
 

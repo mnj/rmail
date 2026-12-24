@@ -1061,7 +1061,7 @@ fn finish(ctx: &mut Ctx, account: &Account, outcome: &mut Outcome, old_state: &s
         .filter_map(|created| created["id"].as_str().map(str::to_string))
         .collect::<Vec<_>>();
     ctx.touched(account);
-    set::state_or(ctx, old_state, |ctx| {
+    let unknown = set::state_or(ctx, old_state, |ctx| {
         let account = ctx.account_by_id(&account.id)?;
         if !ids.is_empty() {
             let rows = visible_emails(ctx, &account, &ids)?;
@@ -1072,8 +1072,12 @@ fn finish(ctx: &mut Ctx, account: &Account, outcome: &mut Outcome, old_state: &s
                 }
             }
         }
-        current_state(ctx, &account)
-    })
+        Ok(String::new())
+    });
+    if !unknown.is_empty() {
+        return unknown;
+    }
+    set::state_after(ctx, account, old_state, "Email", outcome)
 }
 
 /// Apply one update patch to an email.

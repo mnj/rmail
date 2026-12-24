@@ -26,7 +26,8 @@ use rmail_common::dav::text;
 use serde_json::{Map, Value, json};
 
 use super::contacts::{
-    apply_patch, b64, card_state_of, collection_changes, max_changes, parse_state, since_arg,
+    apply_patch, b64, card_state_of, collection_changes, collections_state_after, max_changes,
+    objects_state_after, parse_state, since_arg,
 };
 use super::identity::own_account;
 use super::set::{self, Outcome};
@@ -444,7 +445,11 @@ pub(crate) fn calendar_set(ctx: &mut Ctx, args: Map<String, Value>) -> MethodRes
             Ok(())
         });
     }
-    let new_state = set::state_or(ctx, &old_state, |_| Ok(calendars_state(&calendars(&conn)?)));
+    let new_state = set::state_or(ctx, &old_state, |_| {
+        let state = calendars_state(&calendars(&conn)?);
+        let id = |id| format!("cal{id}");
+        Ok(collections_state_after(state, &old_state, &outcome, id))
+    });
     Ok(vec![(
         "Calendar/set".to_string(),
         outcome.response(&account, &old_state, &new_state),
@@ -1149,7 +1154,9 @@ pub(crate) fn event_set(ctx: &mut Ctx, args: Map<String, Value>) -> MethodResult
         });
     }
     ctx.touched(&account);
-    let new_state = set::state_or(ctx, &old_state, |_| Ok(events_state(&calendars(&conn)?)));
+    let new_state = set::state_or(ctx, &old_state, |_| {
+        objects_state_after(&conn, &calendars(&conn)?, &old_state, &outcome, event_id)
+    });
     Ok(vec![(
         "CalendarEvent/set".to_string(),
         outcome.response(&account, &old_state, &new_state),

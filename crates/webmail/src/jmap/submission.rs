@@ -588,7 +588,7 @@ pub(crate) fn set(ctx: &mut Ctx, args: Map<String, Value>) -> MethodResult {
             })
         });
     }
-    let new_state = set::state_after(ctx, &account, &old_state);
+    let new_state = set::state_after(ctx, &account, &old_state, "EmailSubmission", &outcome);
     let mut responses = vec![(
         "EmailSubmission/set".to_string(),
         outcome.response(&account, &old_state, &new_state),
