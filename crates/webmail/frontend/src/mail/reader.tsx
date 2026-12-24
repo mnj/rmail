@@ -6,7 +6,7 @@ import {
 import { folderPath } from '../api';
 import { ContactSeed } from '../contacts';
 import { Crypto } from '../crypto/hook';
-import { ENCRYPTED, ProtectedMessage } from '../crypto/reader';
+import { ProtectedMessage } from '../crypto/reader';
 import { BookingCard, InvitationCard } from '../invitation';
 import { MessageRef, OpenMessage, recipients } from '../maillist';
 import { RelatedPanel } from '../related';
@@ -98,14 +98,14 @@ export function Reader({ api, mail, address, own: addresses, canSend, crypto, or
   const contacts = useContactAddresses(api, selected);
   const notes = selected ? senderNotes(selected, { own: addresses, contacts }) : [];
   const suspicious = notes.some((note) => note.suspicious);
-  const locked = Boolean(selected?.protection && ENCRYPTED.has(selected.protection));
 
   /**
    * The message: a header with everything the app has to say about it, a line,
    * and under that the sender's own words on a sheet with an edge. Whatever
-   * those look like, they cannot be taken for the app's.
+   * those look like, they cannot be taken for the app's. With `locked` they
+   * are encrypted, and the server has nothing but that.
    */
-  const letter = (message: OpenMessage, protection: ReactNode, decrypted: ReactNode) => <>
+  const letter = (message: OpenMessage, protection: ReactNode, decrypted: ReactNode, beside: ReactNode, locked: boolean) => <>
     <header className="letter-head">
       <Subject text={message.subject} headingRef={mail.headingRef} />
       <LabelChips labels={message.labels} onRemove={can(openFolder, 'w') ? (one) => mail.removeLabel(message, one) : undefined} />
@@ -123,8 +123,8 @@ export function Reader({ api, mail, address, own: addresses, canSend, crypto, or
         </Banner>
       )}
       {panel}
-      {message.invitation && <InvitationCard api={api} folder={message.folder} uid={message.uid} invitation={message.invitation} />}
-      {message.booking && <BookingCard api={api} booking={message.booking} />}
+      {!locked && message.invitation && <InvitationCard api={api} folder={message.folder} uid={message.uid} invitation={message.invitation} />}
+      {!locked && message.booking && <BookingCard api={api} booking={message.booking} />}
     </header>
     <div className="letter-body">
       {decrypted}
@@ -134,6 +134,7 @@ export function Reader({ api, mail, address, own: addresses, canSend, crypto, or
           : <TextMessage text={message.text_body} />}
         <Attachments folder={message.folder} uid={message.uid} attachments={message.attachments} />
       </>}
+      {beside}
       {own && organize?.search_enabled && <RelatedPanel api={api} folder={message.folder} uid={message.uid} onOpen={mail.openRelated} />}
     </div>
   </>;
@@ -207,8 +208,10 @@ export function Reader({ api, mail, address, own: addresses, canSend, crypto, or
                 </NotShown>
               </header>
             )}>{() => (selected.protection ? (
-              <ProtectedMessage crypto={crypto} folder={selected.folder} uid={selected.uid} protection={selected.protection} from={selected.from} textBody={selected.text_body}>{(notes, content) => letter(selected, notes, content)}</ProtectedMessage>
-            ) : letter(selected, null, null))}</Guard>}
+              <ProtectedMessage crypto={crypto} message={selected} files={selected.beside && <Attachments folder={selected.folder} uid={selected.uid} attachments={selected.beside.attachments} />}>
+                {(notes, content, beside, closed) => letter(selected, notes, content, beside, closed)}
+              </ProtectedMessage>
+            ) : letter(selected, null, null, null, false))}</Guard>}
           </article>
         </div>
       )}

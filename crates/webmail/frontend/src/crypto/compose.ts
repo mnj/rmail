@@ -2,7 +2,11 @@
 // (`/api/compose/entity`), the browser protects it, and `/api/send` sends
 // the result as it is.
 
+import { confirmed } from '../ask';
+import { details, keyFor } from './details';
 import { Crypto } from './hook';
+import { changedQuestion } from './keep';
+import { changed } from './kept';
 import * as keys from './keys';
 import { pgpEncryptedEntity, signedBytes, signedEntity, smimeEncryptedEntity } from './mime';
 import * as pgp from './pgp';
@@ -35,8 +39,30 @@ async function ownKey(crypto: Crypto, kind: Technology, from: string): Promise<k
   throw new Error(`None of your S/MIME certificates is for ${from}.`);
 }
 
+/**
+ * The keys of other people as they are now, not as this page once got them:
+ * they may have been changed in another browser. Where another one is in use
+ * for a recipient than in `seen`, the user has to agree first.
+ */
+async function currentKeys(crypto: Crypto, own: keys.OwnKey, recipients: string[], seen: Seen): Promise<keys.PublicKeyEntry[]> {
+  const now = await crypto.latest().catch(() => { throw new Error('It is not known which keys are in use now, as they could not be loaded again. Nothing was sent: try again in a moment, or send without encryption.'); });
+  if (!now.keys.some((one) => one.id === own.id)) throw new Error('Your own key was removed in another window. Nothing was sent.');
+  const others = changed(own.kind, recipients, seen.current ?? [], now.publicKeys);
+  if (others.length) {
+    const all = await Promise.all(others.map(async (one) => ({
+      address: one.address, now: await details(own.kind, one.now.data), before: await details(own.kind, one.before.data).catch(() => null),
+    })));
+    if (!(await confirmed(changedQuestion(own.kind, all)))) throw new Error('cancelled');
+  }
+  seen.current = now.publicKeys;
+  return now.publicKeys;
+}
+
+/** The keys that were there when the user began to write, or last agreed to others. */
+export type Seen = { current: keys.PublicKeyEntry[] | undefined };
+
 /** The body to send for `payload`, signed and/or encrypted. */
-export async function protect(crypto: Crypto, payload: { bcc?: string[] }, security: Security, kind: Technology): Promise<string> {
+export async function protect(crypto: Crypto, payload: { bcc?: string[] }, security: Security, kind: Technology, seen: Seen): Promise<string> {
   const encryptingAtAll = security === 'encrypt' || security === 'sign-encrypt';
   // Every recipient's key is named in an encrypted message, so Bcc would not stay hidden.
   if (encryptingAtAll && payload.bcc?.length) throw new Error('Encrypted mail cannot have Bcc recipients: the others could see whose keys it is encrypted to. Send them a separate copy.');
@@ -50,14 +76,15 @@ export async function protect(crypto: Crypto, payload: { bcc?: string[] }, secur
   if (encrypting) {
     // The user's own addresses are covered by their own key.
     const ownEmails = kind === 'pgp' ? (await pgp.describe(own.data)).emails : (await smime.ownCertificate(keys.openedSmime(own.id)!)).emails;
-    const missing: string[] = [];
-    for (const address of made.recipients) {
-      if (ownEmails.includes(address.toLowerCase()) || address.toLowerCase() === made.from.toLowerCase()) continue;
-      const found = crypto.state!.publicKeys.filter((k) => k.kind === kind && k.address === address.toLowerCase());
-      if (!found.length) missing.push(address);
-      recipientKeys.push(...found.map((k) => k.data));
+    const problems: string[] = [];
+    const problem = kind === 'pgp' ? await pgp.encryptionProblem(own.data) : null;
+    if (problem) problems.push(`Your own OpenPGP key ${problem}, so you could not read your copy.`);
+    const recipients = made.recipients.filter((address) => !ownEmails.includes(address.toLowerCase()) && address.toLowerCase() !== made.from.toLowerCase());
+    const publicKeys = await currentKeys(crypto, own, recipients, seen);
+    for (const address of recipients) {
+      try { recipientKeys.push(await keyFor(kind, address, publicKeys)); } catch (err) { problems.push((err as Error).message); }
     }
-    if (missing.length) throw new Error(`No ${kind === 'pgp' ? 'OpenPGP key' : 'S/MIME certificate'} for ${missing.join(', ')}. Add theirs under Encryption, or send without encryption.`);
+    if (problems.length) throw new Error(`${problems.join(' ')} Or send without encryption.`);
   }
   if (kind === 'pgp') {
     const signer = signing ? keys.openedPgp(own.id) : null;

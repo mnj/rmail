@@ -25,9 +25,10 @@ use rmail_common::{
 use serde::{Deserialize, Serialize};
 
 use rmail_common::mime::{
-    Attachment, attachment_data, display_html, has_remote_content, parse_message,
-    sanitize_email_html, snippet,
+    Attachment, display_html, has_remote_content, parse_message, sanitize_email_html, snippet,
 };
+
+use rmail_common::signed::{Beside, unseal};
 
 pub(crate) mod assist;
 mod bookings;
@@ -740,6 +741,17 @@ struct MessageDetail {
     /// protection`); the browser verifies or decrypts it.
     #[serde(skip_serializing_if = "Option::is_none")]
     protection: Option<&'static str>,
+    /// Of a signed message all of the above is what the signature covers,
+    /// and this the SHA-256 of that: only when the browser has checked the
+    /// same bytes does the signature say anything about what is shown.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    signed_digest: Option<String>,
+    /// The signed lines with their signature, when both are in the text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    signed_block: Option<String>,
+    /// What the message holds that no signature covers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    beside: Option<Beside>,
 }
 
 #[derive(Deserialize)]
@@ -1347,7 +1359,7 @@ async fn message_list(
         let read = |message: imap_state::Message| {
             rmail_common::maildir::read_message_file(&message.path)
                 .ok()
-                .map(|raw| (message, parse_message(&raw)))
+                .map(|raw| (message, parse_message(&unseal(&raw).message)))
         };
         // Whatever is asked for, only the requested page is read from disk.
         let (info, total, page) = if let Some(ranking) = ranking {
@@ -1642,15 +1654,17 @@ async fn message_detail(
         )?;
         let message = message.ok_or_else(|| anyhow::anyhow!("no such message"))?;
         let bytes = rmail_common::maildir::read_message_file(&message.path)?;
-        let invitation = invitation_card(&state, &session, &bytes, !location.shared);
+        let protection = rmail_common::mime::protection(&bytes);
+        let unsealed = unseal(&bytes);
+        let content = &unsealed.message;
+        let invitation = invitation_card(&state, &session, content, !location.shared);
         let booking = if location.shared {
             None
         } else {
-            bookings::card(&state, &session, &bytes)
+            bookings::card(&state, &session, content)
         };
-        let protection = rmail_common::mime::protection(&bytes);
-        let parsed = parse_message(&bytes);
-        let html = display_html(&bytes, &parsed);
+        let parsed = parse_message(content);
+        let html = display_html(content, &parsed);
         let labels = labels_for(
             &organize::labels(&state.mail_root, &session.domain, &session.localpart),
             &message.flags,
@@ -1677,6 +1691,9 @@ async fn message_detail(
             invitation,
             booking,
             protection,
+            beside: unsealed.beside(),
+            signed_digest: unsealed.digest,
+            signed_block: unsealed.block,
             has_remote_content: parsed.html_body.as_deref().is_some_and(has_remote_content),
             html_body: html.map(|html| sanitize_email_html(&html, allow_remote)),
         })
@@ -1766,10 +1783,22 @@ async fn answer_invitation(
             domain: session.domain.clone(),
             localpart: session.localpart.clone(),
         };
+        let unsealed = unseal(&bytes);
         let state_for_card = state.clone();
         Ok(
-            match invitations::act(state, user, &bytes, &input.action, input.proposal)? {
-                Ok(()) => Ok(invitation_card(&state_for_card, &session, &bytes, true)),
+            match invitations::act(
+                state,
+                user,
+                &unsealed.message,
+                &input.action,
+                input.proposal,
+            )? {
+                Ok(()) => Ok(invitation_card(
+                    &state_for_card,
+                    &session,
+                    &unsealed.message,
+                    true,
+                )),
                 Err(refused) => Err((StatusCode::CONFLICT, refused)),
             },
         )
@@ -1956,11 +1985,9 @@ async fn attachment(
             uid,
         )?;
         let message = message.ok_or_else(|| anyhow::anyhow!("no such message"))?;
-        attachment_data(
-            &rmail_common::maildir::read_message_file(&message.path)?,
-            index,
-        )
-        .ok_or_else(|| anyhow::anyhow!("no such attachment"))
+        unseal(&rmail_common::maildir::read_message_file(&message.path)?)
+            .attachment(index)
+            .ok_or_else(|| anyhow::anyhow!("no such attachment"))
     })
     .await;
     let Ok((meta, bytes)) = result else {
@@ -3279,6 +3306,86 @@ pub(crate) mod tests {
         send["entity"] = serde_json::json!("Content-Type: text/plain\r\n\r\nbare\nnewline\r\n");
         let refused = call("POST", "/api/send", send.to_string().into_bytes()).await;
         assert_eq!(refused.status, 422);
+    }
+
+    #[tokio::test]
+    async fn only_what_a_signature_covers_is_the_message() {
+        let td = tempfile::tempdir().unwrap();
+        let state = state(&td);
+        let (root, d, l) = (state.mail_root.clone(), "example.test", "user");
+        imap_state::init_account(&root, d, l).unwrap();
+        let cookie = Some(format!(
+            "{SESSION_COOKIE}={}",
+            sign_session(&state, "user@example.test")
+        ));
+        let calendar = |title: &str| {
+            format!(
+                "Content-Type: text/calendar; method=REQUEST\r\n\r\nBEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:x\r\nMETHOD:REQUEST\r\n\
+                 BEGIN:VEVENT\r\nUID:{title}\r\nDTSTAMP:20300101T000000Z\r\nDTSTART:20300101T100000Z\r\nDTEND:20300101T110000Z\r\nSUMMARY:{title}\r\n\
+                 ORGANIZER:mailto:bob@example.com\r\nATTENDEE:mailto:user@example.test\r\nEND:VEVENT\r\nEND:VCALENDAR"
+            )
+        };
+        let html = |words: &str| format!("Content-Type: text/html\r\n\r\n<p>{words}</p>");
+        let message = |kind: &str, signed: &str, extra: &str| {
+            format!(
+                "From: Bob <bob@example.com>\r\nSubject: {kind}\r\n\
+                 Content-Type: multipart/signed; protocol=\"application/{kind}-signature\"; boundary=b\r\n\r\n\
+                 --b\r\n{signed}\r\n--b\r\nContent-Type: application/{kind}-signature\r\n\r\nx\r\n--b\r\n{extra}\r\n--b--\r\n"
+            )
+        };
+        let get = |path: String| {
+            let (state, cookie) = (state.clone(), cookie.clone());
+            async move {
+                let response = route(req("GET", &path, b"", cookie), &state).await;
+                assert_eq!(response.status, 200, "{path}");
+                response.body
+            }
+        };
+        let json = |body: Vec<u8>| serde_json::from_slice::<serde_json::Value>(&body).unwrap();
+        for kind in ["pgp", "pkcs7"] {
+            let deliver = |signed: &str, extra: &str| {
+                let message = message(kind, signed, extra);
+                imap_state::deliver_message(&root, d, l, message.as_bytes())
+                    .unwrap()
+                    .1
+            };
+            // Whatever is added, it is not shown for the message.
+            let uid = deliver("Content-Type: text/plain\r\n\r\nSigned.", &html("Added."));
+            let path = format!("/api/folders/INBOX/messages/{uid}");
+            let detail = json(get(path.clone()).await);
+            assert_eq!(detail["text_body"], "Signed.");
+            assert_eq!(detail["html_body"], serde_json::Value::Null);
+            assert_eq!(detail["attachments"], serde_json::json!([]));
+            assert_eq!(detail["beside"]["text"], "Added.");
+            assert!(detail["signed_digest"].is_string());
+            let source = json(get(format!("{path}/compose")).await);
+            assert_eq!(source["html"], serde_json::Value::Null);
+            let list = json(get("/api/folders/INBOX/messages".into()).await);
+            let row = &list["messages"][0];
+            assert_eq!(
+                (&row["uid"], &row["snippet"]),
+                (&uid.into(), &"Signed.".into())
+            );
+            assert_eq!(row["has_attachments"], false);
+
+            let uid = deliver(&html("Signed."), &html("Added."));
+            let source = json(get(format!("/api/folders/INBOX/messages/{uid}/compose")).await);
+            assert_eq!(source["html"], "<p>Signed.</p>");
+
+            // An invitation is one when it is signed.
+            let uid = deliver(&calendar("signed"), &calendar("added"));
+            let detail = json(get(format!("/api/folders/INBOX/messages/{uid}")).await);
+            assert_eq!(detail["invitation"]["summary"], "signed");
+            let uid = deliver("\r\nWords.", &calendar("added"));
+            let detail = json(get(format!("/api/folders/INBOX/messages/{uid}")).await);
+            assert_eq!(detail["invitation"], serde_json::Value::Null);
+            let index = &detail["beside"]["attachments"][0]["index"];
+            let file = get(format!(
+                "/api/folders/INBOX/messages/{uid}/attachments/{index}"
+            ))
+            .await;
+            assert!(String::from_utf8(file).unwrap().contains("SUMMARY:added"));
+        }
     }
 
     #[tokio::test]

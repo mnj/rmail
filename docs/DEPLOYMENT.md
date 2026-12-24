@@ -1830,9 +1830,22 @@ under **Encryption** in webmail. Nothing needs enabling.
   cannot be recovered.
 - OpenPGP keys are made in webmail (Curve25519) or imported; S/MIME certificates are imported as
   `.p12`/`.pfx` (RSA). Other people's public keys and certificates are kept on the server for every
-  device; a certificate from S/MIME-signed mail can be kept for encrypting to its sender with one
-  click on the message (never on its own, and a certificate that differs from the stored one is
-  pointed out). Signing with S/MIME uses the certificate for the From address.
+  device; a certificate from S/MIME-signed mail can be kept for its sender from the message, never on
+  its own. Webmail always asks first and shows the address, the issuer (not checked) and the
+  fingerprint: compare it with the owner in another way than by mail. When another key or
+  certificate is kept for that address already, both are shown with their dates.
+- Each address has one key and one certificate in use: the one that its user kept or chose last,
+  whatever dates it gives itself. Mail to the address is encrypted with that one, and only its
+  signatures count as the address's. The others stay in the list under **Encryption**, which shows
+  what each one is used for and can put it to use again. When the one in use is deleted, none is in
+  use until another is chosen, which webmail asks for there. While any is kept for an address, in use
+  or not, somebody else's never counts as the address's. Before it encrypts, webmail loads the keys
+  again: when another one is in use than when the message was begun, it asks first, and when they
+  cannot be loaded, nothing is sent. Opening a signed message
+  loads them again as well when that was more than a minute ago, and the note follows. For databases from before this rule it is the one added last. A
+  certificate that is only good for signatures can be kept, but mail to its owner cannot be encrypted
+  while it is in use. Where there is no key to encrypt with, the message says whose is missing.
+  Signing with S/MIME uses the certificate for the From address.
 - Signatures are checked when a signed message is opened; encrypted mail is decrypted on request,
   after the passphrase (keys stay unlocked until the tab is closed). Mail encrypted to someone is
   also encrypted to the sender, so the Sent copy can be read. Drafts are saved unencrypted, and
@@ -1845,8 +1858,21 @@ under **Encryption** in webmail. Nothing needs enabling.
   not the one the key is kept for, the note names the owner of the key, and it is a warning when
   another key is kept for that address. All addresses of a key are listed when it is added and in
   the settings; user IDs that the key has revoked are ignored.
+- What stands under the note about a signature is what was signed and nothing else, for the text,
+  the attachments, invitations, the preview in the list, and what an answer or a forwarded message
+  takes over. Other parts of such a message are shown below it, under "Not part of the signed
+  message". The server and the browser each find the signed part; when they do not agree, no
+  signature counts and the message says so. A signed part inside a message that is not signed as a
+  whole, such as one with the footer of a mailing list, is shown without a note.
+- S/MIME signatures are read beside the message (`multipart/signed`) and around it
+  (`application/pkcs7-mime` with signed-data, as Outlook can send), made with RSA (PKCS #1 v1.5) or
+  ECDSA (P-256, P-384, P-521) and SHA-2; SHA-1 is noted as weak, MD5 counts for nothing. With several
+  signers all signatures must be valid, and the others are named. A signature that is made in another
+  way, such as with RSA-PSS or Ed25519, or that is not built as the standard says, is said not to be
+  checkable. A signature around more than 5 MB is checked on request. Up to four signatures and
+  encryptions around each other are opened.
 - Limits: S/MIME certificates are not checked against trusted certificate authorities (the reader
-  names the issuer); S/MIME uses RSA keys and AES-CBC content encryption (no `authEnveloped-data`);
+  names the issuer); S/MIME signs and encrypts with RSA keys and AES-CBC content encryption (no `authEnveloped-data`);
   encrypted mail cannot be searched on the server; keys are not looked up automatically (no WKD or
   Autocrypt yet).
 

@@ -7,6 +7,8 @@ use std::collections::{BTreeMap, HashMap};
 use base64::Engine;
 use serde::Serialize;
 
+use crate::signed;
+
 /// Nested multipart levels followed; deeper parts are ignored.
 const MAX_DEPTH: usize = 12;
 
@@ -122,7 +124,8 @@ impl Leaf<'_> {
 /// `Content-Type` (or an armored OpenPGP block in a plain-text body):
 /// `pgp-encrypted`, `pgp-signed`, `pgp-inline`, `smime-encrypted`,
 /// `smime-signed` (detached) or `smime-opaque` (signed-data inside). The
-/// webmail reader decrypts and verifies these in the browser.
+/// webmail reader decrypts and verifies these in the browser, and
+/// [`signed::unseal`] finds what is signed.
 pub fn protection(bytes: &[u8]) -> Option<&'static str> {
     let (head, body) = split_head(bytes);
     let headers = parse_headers(head);
@@ -155,7 +158,9 @@ pub fn protection(bytes: &[u8]) -> Option<&'static str> {
         "application/pkcs7-mime" | "application/x-pkcs7-mime" => {
             match param("smime-type").as_str() {
                 "signed-data" => Some("smime-opaque"),
-                "enveloped-data" | "authenveloped-data" | "" => Some("smime-encrypted"),
+                "enveloped-data" | "authenveloped-data" => Some("smime-encrypted"),
+                "" if signed::is_signed_data(&signed::opaque_data(bytes)) => Some("smime-opaque"),
+                "" => Some("smime-encrypted"),
                 _ => None,
             }
         }
@@ -479,7 +484,7 @@ pub(crate) fn split_multipart<'a>(body: &'a [u8], boundary: &[u8]) -> Vec<&'a [u
     parts
 }
 
-fn parse_headers(head: &[u8]) -> HashMap<String, String> {
+pub(crate) fn parse_headers(head: &[u8]) -> HashMap<String, String> {
     let mut out = HashMap::new();
     for field in crate::mime_section::header_fields(head) {
         let name = String::from_utf8_lossy(field.name).to_ascii_lowercase();

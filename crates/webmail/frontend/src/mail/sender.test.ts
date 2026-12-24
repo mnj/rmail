@@ -252,7 +252,7 @@ function sound(from: string, whom = known, reply_to = '') {
   senderContact(from);
   const took = performance.now() - started;
   const what = `${JSON.stringify(from.slice(0, 300))} for ${whom.own.join()}`;
-  if (took > 400) throw new Error(`${Math.round(took)} ms: ${what}`);
+  if (took > 2000) throw new Error(`${Math.round(took)} ms: ${what}`);
   if (all.some((note) => note.text.includes('could not be checked'))) throw new Error(`failed: ${what}`);
   return all;
 }

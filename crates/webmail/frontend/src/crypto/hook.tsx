@@ -10,6 +10,10 @@ import * as keys from './keys';
 export type Crypto = {
   state: keys.CryptoState | null;
   reload: () => Promise<void>;
+  /** As they are now, for what must not go by old ones; fails when that cannot be known. */
+  latest: () => Promise<keys.CryptoState>;
+  /** Look again when that was a while ago, without anybody waiting for it: they can change in another browser. */
+  renew: () => void;
   ask: keys.AskPassphrase;
   address: string;
   api: Api;
@@ -44,14 +48,32 @@ function PassphraseDialog({ ownKey, onDone }: { ownKey: keys.OwnKey; onDone: (ok
   );
 }
 
+/** How old the keys may be when a signature is judged by them. */
+const FRESH = 60_000;
+
 /** The user's keys, and an element to render that asks for passphrases. */
 export function useCrypto(api: Api, address: string): [Crypto, React.ReactNode] {
   const [state, setState] = useState<keys.CryptoState | null>(null);
   const [asking, setAsking] = useState<{ key: keys.OwnKey; resolve: (ok: boolean) => void } | null>(null);
   const queue = useRef(Promise.resolve(true));
-  const reload = useCallback(async () => {
-    try { setState(await keys.load(api, address)); } catch { setState(null); }
+  const loads = useRef({ asked: 0, got: 0, at: 0 });
+  const latest = useCallback(async () => {
+    const mine = (loads.current.asked += 1);
+    loads.current.at = Date.now();
+    const next = await keys.load(api, address);
+    // An answer that was overtaken says less than what is there; the same again changes nothing.
+    if (mine > loads.current.got) {
+      loads.current.got = mine;
+      setState((before) => (JSON.stringify(before) === JSON.stringify(next) ? before : next));
+    }
+    return next;
   }, [api, address]);
+  const reload = useCallback(async () => {
+    try { await latest(); } catch { setState(null); }
+  }, [latest]);
+  const renew = useCallback(() => {
+    if (Date.now() - loads.current.at > FRESH) latest().catch(() => undefined);
+  }, [latest]);
   useEffect(() => { reload(); }, [reload]);
   const ask = useCallback<keys.AskPassphrase>((key) => {
     // One prompt at a time.
@@ -60,5 +82,5 @@ export function useCrypto(api: Api, address: string): [Crypto, React.ReactNode] 
     return next;
   }, []);
   const element = asking && <PassphraseDialog ownKey={asking.key} onDone={(ok) => { asking.resolve(ok); setAsking(null); }} />;
-  return [{ state, reload, ask, address, api }, element];
+  return [{ state, reload, latest, renew, ask, address, api }, element];
 }

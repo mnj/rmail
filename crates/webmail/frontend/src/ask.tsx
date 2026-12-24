@@ -8,10 +8,14 @@ import { Modal } from './ui';
 
 export type Prompt = {
   title: string; note?: string; confirm: string;
+  /** More than a note. */
+  body?: React.ReactNode;
   /** Asks for a text; without it this is a yes or no. */
   label?: string; initial?: string; placeholder?: string;
   /** Starts on Cancel, so that a key pressed too often does not go through with it. */
   danger?: boolean;
+  /** Starts on Cancel as well, for something to read before it is answered. */
+  careful?: boolean;
   /** What it throws is shown, and the dialog stays open. */
   onSubmit: (value: string) => Promise<void> | void;
   onCancel?: () => void;
@@ -43,7 +47,7 @@ export function Asking() {
   return now && <PromptDialog key={now.id} {...now.prompt} onClose={() => { if (shown?.id === now.id) set(null); }} />;
 }
 
-function PromptDialog({ title, label, note, initial, placeholder, confirm, danger, onSubmit, onCancel, onClose }: Prompt & { onClose: () => void }) {
+function PromptDialog({ title, label, note, body, initial, placeholder, confirm, danger, careful, onSubmit, onCancel, onClose }: Prompt & { onClose: () => void }) {
   const [value, setValue] = useState(initial || '');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
@@ -62,8 +66,9 @@ function PromptDialog({ title, label, note, initial, placeholder, confirm, dange
     }
   }
   return (
-    <Modal title={title} small onClose={cancel} onSubmit={submit} footer={<><button type="button" className="secondary" autoFocus={danger} onClick={cancel}>Cancel</button><button className={danger ? 'danger' : 'primary'} disabled={busy || (!!label && !value.trim())} autoFocus={!label && !danger}>{danger && <AlertTriangle size={16} />}{confirm}</button></>}>
+    <Modal title={title} small onClose={cancel} onSubmit={submit} footer={<><button type="button" className="secondary" autoFocus={danger || careful} onClick={cancel}>Cancel</button><button className={danger ? 'danger' : 'primary'} disabled={busy || (!!label && !value.trim())} autoFocus={!label && !danger && !careful}>{danger && <AlertTriangle size={16} />}{confirm}</button></>}>
       {note && <p>{note}</p>}
+      {body}
       {label && <label className="field"><span>{label}</span><input autoFocus value={value} onChange={(e) => setValue(e.target.value)} placeholder={placeholder} /></label>}
       {error && <p className="error" role="alert">{error}</p>}
     </Modal>
