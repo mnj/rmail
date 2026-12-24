@@ -278,6 +278,9 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
   crypto?: Crypto;
 }) {
   const kinds = crypto ? technologies(crypto) : [];
+  /** Whose keys were in use when this was begun: with others nothing is encrypted without a word. */
+  const seenKeys = useRef(crypto?.state?.publicKeys);
+  seenKeys.current ??= crypto?.state?.publicKeys;
   const [security, setSecurity] = useState<Security>(typed?.security ?? 'none');
   const [technology, setTechnology] = useState<Technology | null>(typed?.technology ?? null);
   const tech: Technology | undefined = technology && kinds.includes(technology) ? technology : kinds[0];
@@ -493,7 +496,7 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
     setLaterOpen(false);
     try {
       const timing = sendAt ? { send_at: Math.floor(sendAt.getTime() / 1000) } : prefs.undo_seconds > 0 ? { delay: prefs.undo_seconds } : {};
-      const entity = security !== 'none' && crypto && tech ? await protect(crypto, payload(), security, tech) : undefined;
+      const entity = security !== 'none' && crypto && tech ? await protect(crypto, payload(), security, tech, seenKeys) : undefined;
       const result = await api<SendResult>('/api/send', { method: 'POST', body: JSON.stringify({ ...payload(), ...timing, ...(entity ? { entity } : {}) }) });
       savedRevision.current = revision.current;
       onSent(result, draftUid);

@@ -97,13 +97,13 @@ function Badge({ layer, name, crypto }: { layer: Layer & { type: 'signature' }; 
 }
 
 /** What came with a protected message without being part of what is signed or encrypted, under the message and apart from it. */
-export function Beside({ of, text, children }: { of: 'signed' | 'encrypted'; text: string; children?: ReactNode }) {
+function Beside({ of, texts, children }: { of: 'signed' | 'encrypted'; texts: string[]; children?: ReactNode }) {
   const title = `Not part of the ${of} message`;
   return (
     <section className="beside" aria-label={title}>
       <h2>{title}</h2>
       <p className="muted small">Anybody can have added this on the way.</p>
-      {text && <TextMessage text={text} />}
+      {texts.map((text, index) => text && <TextMessage key={index} text={text} />)}
       {children}
     </section>
   );
@@ -126,10 +126,10 @@ function DecryptedFrame({ shown }: { shown: Shown }) {
   return <MessageFrame html={html} title="Decrypted message" />;
 }
 
-/** What there is to say about how a message is protected and, once decrypted, its content; `children` puts them in their places. With `closed` what the server has of the message is not its content. */
-export function ProtectedMessage({ crypto, message, children }: {
-  crypto: Crypto; message: MessageDetail & { folder: string };
-  children: (notes: ReactNode, content: ReactNode, closed: boolean) => ReactNode;
+/** What there is to say about how a message is protected and, once decrypted, its content; `children` puts them in their places. With `closed` what the server has of the message is not its content. `files` are those that the server found beside it. */
+export function ProtectedMessage({ crypto, message, files, children }: {
+  crypto: Crypto; message: MessageDetail & { folder: string }; files: ReactNode;
+  children: (notes: ReactNode, content: ReactNode, beside: ReactNode, closed: boolean) => ReactNode;
 }) {
   const { folder, uid, protection = '' } = message;
   const encrypted = ENCRYPTED.has(protection);
@@ -168,6 +168,7 @@ export function ProtectedMessage({ crypto, message, children }: {
     setOpened(null);
     setError('');
     setBusy(false);
+    crypto.renew();
     if (!encrypted && !large && crypto.state) run(false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [folder, uid, protection, crypto.state === null]);
@@ -204,9 +205,19 @@ export function ProtectedMessage({ crypto, message, children }: {
       {opened?.unread && <UnreadLines unread={opened.unread} />}
     </div>
   );
+  // Under one heading, wherever in the message it was: what the server found, and what was in the encryption.
+  const beside = (['signed', 'encrypted'] as const).map((of) => {
+    const outside = of === 'signed' ? message.beside : null;
+    const inside = shown && opened.besideOf === of ? opened.beside : [];
+    return (outside || inside.length > 0) && (
+      <Beside key={of} of={of} texts={[...(outside ? [outside.text] : []), ...inside.map((one) => one.text || (one.html ? 'A page that is not shown.' : ''))]}>
+        {outside && files}
+        {inside.map((one, index) => <AttachmentLinks key={index} shown={one} />)}
+      </Beside>
+    );
+  });
   return children(notes, shown && <>
     {shown.html ? <DecryptedFrame shown={shown} /> : <TextMessage text={shown.text} />}
     <AttachmentLinks shown={shown} />
-    {opened.beside.map((one, index) => <Beside key={index} of={opened.besideOf} text={one.text || (one.html ? 'A page that is not shown.' : '')}><AttachmentLinks shown={one} /></Beside>)}
-  </>, waits !== null || Boolean(shown));
+  </>, beside, waits !== null || Boolean(shown));
 }

@@ -6,7 +6,7 @@ import {
 import { folderPath } from '../api';
 import { ContactSeed } from '../contacts';
 import { Crypto } from '../crypto/hook';
-import { Beside, ProtectedMessage } from '../crypto/reader';
+import { ProtectedMessage } from '../crypto/reader';
 import { BookingCard, InvitationCard } from '../invitation';
 import { MessageRef, OpenMessage, recipients } from '../maillist';
 import { RelatedPanel } from '../related';
@@ -105,7 +105,7 @@ export function Reader({ api, mail, address, own: addresses, canSend, crypto, or
    * those look like, they cannot be taken for the app's. With `locked` they
    * are encrypted, and the server has nothing but that.
    */
-  const letter = (message: OpenMessage, protection: ReactNode, decrypted: ReactNode, locked: boolean) => <>
+  const letter = (message: OpenMessage, protection: ReactNode, decrypted: ReactNode, beside: ReactNode, locked: boolean) => <>
     <header className="letter-head">
       <Subject text={message.subject} headingRef={mail.headingRef} />
       <LabelChips labels={message.labels} onRemove={can(openFolder, 'w') ? (one) => mail.removeLabel(message, one) : undefined} />
@@ -134,11 +134,7 @@ export function Reader({ api, mail, address, own: addresses, canSend, crypto, or
           : <TextMessage text={message.text_body} />}
         <Attachments folder={message.folder} uid={message.uid} attachments={message.attachments} />
       </>}
-      {message.beside && (
-        <Beside of="signed" text={message.beside.text}>
-          <Attachments folder={message.folder} uid={message.uid} attachments={message.beside.attachments} />
-        </Beside>
-      )}
+      {beside}
       {own && organize?.search_enabled && <RelatedPanel api={api} folder={message.folder} uid={message.uid} onOpen={mail.openRelated} />}
     </div>
   </>;
@@ -212,8 +208,10 @@ export function Reader({ api, mail, address, own: addresses, canSend, crypto, or
                 </NotShown>
               </header>
             )}>{() => (selected.protection ? (
-              <ProtectedMessage crypto={crypto} message={selected}>{(notes, content, closed) => letter(selected, notes, content, closed)}</ProtectedMessage>
-            ) : letter(selected, null, null, false))}</Guard>}
+              <ProtectedMessage crypto={crypto} message={selected} files={selected.beside && <Attachments folder={selected.folder} uid={selected.uid} attachments={selected.beside.attachments} />}>
+                {(notes, content, beside, closed) => letter(selected, notes, content, beside, closed)}
+              </ProtectedMessage>
+            ) : letter(selected, null, null, null, false))}</Guard>}
           </article>
         </div>
       )}
