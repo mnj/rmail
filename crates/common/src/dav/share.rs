@@ -297,6 +297,29 @@ mod tests {
     }
 
     #[test]
+    fn accounts_are_named_in_any_case() {
+        let (_dir, db) = db();
+        let (owner, friend) = ("owner@example.test", "friend@example.test");
+        let read = Some(Access::Read);
+        set_access(&db, "Owner@example.test", 7, "Friend@example.test", read).unwrap();
+        // Not another grant for the same account.
+        let write = Some(Access::ReadWrite);
+        set_access(&db, owner, 7, "FRIEND@example.test", write).unwrap();
+        let grants = all_grants(&db).unwrap();
+        assert_eq!(grants.len(), 1);
+        assert_eq!((&*grants[0].owner, &*grants[0].grantee), (owner, friend));
+        for name in [friend, "Friend@example.test"] {
+            assert_eq!(shared_with(&db, name).unwrap(), grants);
+            let found = grant(&db, "OWNER@example.test", 7, name).unwrap();
+            assert_eq!(found.unwrap().access, Access::ReadWrite);
+        }
+        assert_eq!(granted_by(&db, "Owner@example.test").unwrap(), grants);
+        assert!(set_access(&db, owner, 7, "Owner@example.test", read).is_err());
+        assert!(delete(&db, "Owner@example.test", 7, "Friend@example.test").unwrap());
+        assert!(all_grants(&db).unwrap().is_empty());
+    }
+
+    #[test]
     fn grants_are_per_collection_and_only_to_accounts() {
         let (_dir, db) = db();
         let owner = "owner@example.test";
