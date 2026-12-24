@@ -2,7 +2,7 @@
 // (`/api/compose/entity`), the browser protects it, and `/api/send` sends
 // the result as it is.
 
-import { newestFor } from './details';
+import { keyFor } from './details';
 import { Crypto } from './hook';
 import * as keys from './keys';
 import { pgpEncryptedEntity, signedBytes, signedEntity, smimeEncryptedEntity } from './mime';
@@ -56,7 +56,7 @@ export async function protect(crypto: Crypto, payload: { bcc?: string[] }, secur
     if (problem) problems.push(`Your own OpenPGP key ${problem}, so you could not read your copy.`);
     for (const address of made.recipients) {
       if (ownEmails.includes(address.toLowerCase()) || address.toLowerCase() === made.from.toLowerCase()) continue;
-      try { recipientKeys.push(await newestFor(kind, address, crypto.state!.publicKeys)); } catch (err) { problems.push((err as Error).message); }
+      try { recipientKeys.push(await keyFor(kind, address, crypto.state!.publicKeys)); } catch (err) { problems.push((err as Error).message); }
     }
     if (problems.length) throw new Error(`${problems.join(' ')} Or send without encryption.`);
   }

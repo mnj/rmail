@@ -71,7 +71,7 @@ async function signers(state: NonNullable<Crypto['state']>): Promise<{ armored: 
   const kept: Kept[] = [...state.publicKeys];
   for (const own of state.keys.filter((k) => k.kind === 'pgp')) {
     armored.push(await pgp.publicOf(own.data));
-    kept.push(...(await pgp.describe(own.data)).emails.map((address) => ({ id: own.id, kind: 'pgp' as const, addresses: [address] })));
+    kept.push(...(await pgp.describe(own.data)).emails.map((address) => ({ id: own.id, kind: 'pgp' as const, addresses: [address], used: [address] })));
   }
   return { armored, kept };
 }

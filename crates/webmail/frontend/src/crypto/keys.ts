@@ -90,9 +90,11 @@ export async function moveKeys(api: Api, owner: string, state: CryptoState, to: 
   }
 }
 
-export async function savePublicKey(api: Api, { id, kind, addresses, label, data }: Omit<PublicKeyEntry, 'created'>): Promise<void> {
+/** Keep a key, and use it for `used` from now on in place of any other. */
+export async function savePublicKey(api: Api, { id, kind, addresses, used, label, data }: Omit<PublicKeyEntry, 'created'>): Promise<void> {
   if (addresses[0].includes(',')) throw new Error('A key cannot be kept for an address with a comma in it.');
-  await api(`/api/crypto/public-keys/${encodeURIComponent(id)}`, { method: 'PUT', body: JSON.stringify({ kind, address: addresses.filter((one) => !one.includes(',')).join(','), label: label.slice(0, 200), data }) });
+  const plain = (all: string[]) => all.filter((one) => !one.includes(','));
+  await api(`/api/crypto/public-keys/${encodeURIComponent(id)}`, { method: 'PUT', body: JSON.stringify({ kind, address: plain(addresses).join(','), used: plain(used), label: [...label].slice(0, 200).join(''), data }) });
 }
 
 export async function removePublicKey(api: Api, id: string): Promise<void> {

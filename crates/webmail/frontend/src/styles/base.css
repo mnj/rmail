@@ -124,6 +124,8 @@ button.danger:hover:not(:disabled) { border-color: var(--danger-hover); backgrou
 .key-facts dd { margin: 0; overflow-wrap: anywhere; }
 .key-facts .fingerprint { font-family: var(--font-mono); }
 .dialog:has(.key-facts) { grid-template-columns: minmax(0, 1fr); }
+/* Always in sight: the focus starts there, and would else scroll past what there is to read. */
+.dialog:has(.key-facts) > footer { position: sticky; bottom: -20px; margin: 0 -24px -20px; padding: var(--s3) 24px 20px; background: var(--raised); }
 .dialog:has(.key-facts) > footer button { min-width: 0; white-space: normal; overflow-wrap: anywhere; }
 .dialog:has(.key-facts) > footer .secondary { flex: none; }
 /* The folders on a screen without room for them. */

@@ -42,19 +42,20 @@ function download(name: string, text: string, type: string) {
 
 const short = (id: string) => id.length > 16 ? `${id.slice(0, 4)} … ${id.slice(-16).replace(/(.{4})/g, '$1 ').trim()}` : id;
 
-/** Every address in somebody's key besides the first it is kept for, and those that it is not kept for. */
-function OtherAddresses({ entry }: { entry: keys.PublicKeyEntry }) {
+/** Which of the addresses in somebody's key it is used for; for each of the others that can be changed. */
+function Uses({ entry, disabled, onUse }: { entry: keys.PublicKeyEntry; disabled: boolean; onUse: (address: string) => void }) {
   const [given, setGiven] = useState<string[]>([]);
   useEffect(() => {
     let live = true;
     details(entry.kind, entry.data).then(({ emails }) => { if (live) setGiven(emails); }, () => undefined);
     return () => { live = false; };
   }, [entry]);
-  const also = entry.addresses.slice(1);
-  const not = given.filter((one) => !entry.addresses.includes(one));
+  const not = given.filter((one) => !entry.used.includes(one));
   return <>
-    {also.length > 0 && <small>Also for {also.join(', ')}</small>}
-    {not.length > 0 && <small>Not kept for {not.join(', ')}, which {not.length === 1 ? 'is' : 'are'} in it too</small>}
+    {(!!entry.used.length || !not.length) && <small>{entry.used.length ? `In use for ${entry.used.join(', ')}` : 'Not in use'}</small>}
+    {not.slice(0, 20).map((one) => (
+      <small key={one} className="not-used">Not used for {one} <button type="button" className="link" disabled={disabled} onClick={() => onUse(one)}>Use it for {one}</button></small>
+    ))}
   </>;
 }
 
@@ -84,6 +85,7 @@ export function EncryptionSettings({ crypto }: { crypto: Crypto }) {
   // The button that adds a key is off while there is a question about it, or gone with the form.
   const addButton = useRef<HTMLButtonElement>(null);
   const asked = useRef(false);
+  const list = useRef<HTMLUListElement>(null);
   useEffect(() => {
     if (busy || !asked.current) return;
     asked.current = false;
@@ -118,6 +120,11 @@ export function EncryptionSettings({ crypto }: { crypto: Crypto }) {
     let all = true;
     for (const key of await pgp.readPublicKeys(data)) if (!(await keep(crypto, await details('pgp', key.armored)))) all = false;
     return all;
+  }
+  /** The focus goes to the list, as the button goes when it is used. */
+  async function use(key: keys.PublicKeyEntry, one: string) {
+    await run(async () => keep(crypto, await details(key.kind, key.data), one));
+    list.current?.focus();
   }
   async function exportPublic(key: keys.OwnKey) {
     if (key.kind === 'pgp') download(`${address}.asc`, await pgp.publicOf(key.data), 'application/pgp-keys');
@@ -195,13 +202,13 @@ export function EncryptionSettings({ crypto }: { crypto: Crypto }) {
       )}
 
       <h3>Other people's keys</h3>
-      <p className="hint">Needed to encrypt to someone. A certificate from S/MIME-signed mail can be added from the message.</p>
+      <p className="hint">Needed to encrypt to someone. A certificate from S/MIME-signed mail can be added from the message. Each address has one that is used for it: the one that you kept or chose last.</p>
       {state.publicKeys.length > 0 && (
-        <ul className="item-list">
+        <ul className="item-list" ref={list} tabIndex={-1} aria-label="Other people’s keys">
           {state.publicKeys.map((key) => (
             <li key={key.id}>
               <span className="kind">{key.kind === 'pgp' ? 'OpenPGP' : 'S/MIME'}</span>
-              <span><strong>{key.addresses[0] || key.label}</strong><small className="muted">{key.label} · {short(key.id)}</small><OtherAddresses entry={key} /></span>
+              <span><strong>{key.addresses[0] || key.label}</strong><small className="muted">{key.label} · {short(key.id)}</small><Uses entry={key} disabled={busy} onUse={(one) => use(key, one)} /></span>
               <IconButton label={`Remove the key for ${key.addresses[0]}`} onClick={() => run(() => keys.removePublicKey(api, key.id))}><Trash2 size={16} /></IconButton>
             </li>
           ))}

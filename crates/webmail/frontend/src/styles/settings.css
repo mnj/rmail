@@ -24,6 +24,7 @@
 .item-list > li > span:not(.kind) { flex: 1; min-width: 0; display: grid; overflow-wrap: anywhere; }
 .item-list strong { font-weight: 500; }
 .item-list small { color: var(--text-3); font-size: var(--type-small); }
+.item-list .not-used { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 var(--s2); }
 .item-list small.danger-text { color: var(--danger-ink); }
 .kind { flex: none; width: 64px; color: var(--text-3); font-size: var(--type-small); font-weight: 500; }
 .identity { display: grid; gap: var(--s3); }
