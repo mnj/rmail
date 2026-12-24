@@ -1536,6 +1536,17 @@ Content-Type: multipart/alternative; boundary=inner\r\n\r\n\
     }
 
     #[test]
+    fn an_envelope_has_the_last_of_repeated_fields() {
+        let envelope =
+            envelope(b"Subject: one\r\nFrom: a@x.test\r\nSubject: two\r\nFrom: b@x.test\r\n\r\n");
+        assert_eq!(
+            String::from_utf8(envelope).unwrap(),
+            "(NIL \"two\" ((NIL NIL \"b\" \"x.test\")) ((NIL NIL \"b\" \"x.test\")) \
+             ((NIL NIL \"b\" \"x.test\")) NIL NIL NIL NIL NIL)"
+        );
+    }
+
+    #[test]
     fn envelopes_hold_whole_values_and_split_addresses_outside_quotes() {
         assert_eq!(
             String::from_utf8(envelope(

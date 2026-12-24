@@ -322,9 +322,9 @@ fn bare_message_id(id: &str) -> &str {
     id.strip_suffix('>').unwrap_or(id).trim()
 }
 
-/// The first Message-ID header of `data`, for [`Facts::header_id`].
+/// The Message-ID header of `data`, for [`Facts::header_id`].
 pub fn header_id(data: &[u8]) -> Option<String> {
-    let value = crate::trace_headers::values(data, "Message-ID").next()?;
+    let value = crate::trace_headers::values(data, "Message-ID").last()?;
     let value = &value[..value.len().min(2 * MAX_FACT_BYTES)];
     let id = String::from_utf8_lossy(value).trim().to_string();
     (!id.is_empty()).then_some(id)

@@ -169,8 +169,8 @@
   "beside": []
  },
  {
-  "name": "two types, of which the first counts",
-  "message": "From: Bob <bob@example.com>\r\nTo: user@example.com\r\nSubject: Signed\r\nMIME-Version: 1.0\r\nContent-Type: multipart/signed; micalg=sha-256;\r\n protocol=\"application/pgp-signature\"; boundary=b1\r\nContent-Type: multipart/signed; protocol=\"application/pgp-signature\"; boundary=other\r\n\r\n--b1\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nThe signed words.\r\n\r\n--b1\r\nContent-Type: application/pgp-signature; name=\"signature.asc\"\r\n\r\n-----BEGIN PGP SIGNATURE-----\r\n\r\nabc\r\n-----END PGP SIGNATURE-----\r\n\r\n--b1--\r\n--other\r\nContent-Type: text/plain\r\n\r\nAdded words.\r\n\r\n--other\r\nContent-Type: application/pgp-signature; name=\"signature.asc\"\r\n\r\n-----BEGIN PGP SIGNATURE-----\r\n\r\nabc\r\n-----END PGP SIGNATURE-----\r\n\r\n--other--\r\n",
+  "name": "two types, of which the last counts",
+  "message": "From: Bob <bob@example.com>\r\nTo: user@example.com\r\nSubject: Signed\r\nMIME-Version: 1.0\r\nContent-Type: multipart/signed; protocol=\"application/pgp-signature\"; boundary=other\r\nContent-Type: multipart/signed; micalg=sha-256;\r\n protocol=\"application/pgp-signature\"; boundary=b1\r\n\r\n--b1\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nThe signed words.\r\n\r\n--b1\r\nContent-Type: application/pgp-signature; name=\"signature.asc\"\r\n\r\n-----BEGIN PGP SIGNATURE-----\r\n\r\nabc\r\n-----END PGP SIGNATURE-----\r\n\r\n--b1--\r\n--other\r\nContent-Type: text/plain\r\n\r\nAdded words.\r\n\r\n--other\r\nContent-Type: application/pgp-signature; name=\"signature.asc\"\r\n\r\n-----BEGIN PGP SIGNATURE-----\r\n\r\nabc\r\n-----END PGP SIGNATURE-----\r\n\r\n--other--\r\n",
   "signed": "Content-Type: text/plain; charset=utf-8\r\n\r\nThe signed words.\r\n",
   "beside": []
  },

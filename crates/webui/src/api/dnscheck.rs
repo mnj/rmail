@@ -420,7 +420,7 @@ fn explain_test(
         }
         "temperror" => "A DNS lookup failed while evaluating; try again.",
         "permerror" => {
-            "The From domain's DMARC record cannot be read, so receivers treat the domain as if it had none."
+            "DMARC could not be evaluated: the From domain's record cannot be read, or the message has more than one From field."
         }
         _ => {
             "Neither DKIM nor SPF passed for the From domain, or it has no DMARC record. Receivers decide for themselves what to do with such mail."

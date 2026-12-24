@@ -27,7 +27,7 @@ type Entity = { headers: Map<string, string>; body: string };
 /** Signatures and encryption around one another that are opened. The server takes off as many signatures (`MAX_LAYERS` in signed.rs). */
 export const MAX_LAYERS = 4;
 
-/** Split an entity into its (unfolded, lower-cased) headers and body. Of two with the same name the first one counts, as on the server. */
+/** Split an entity into its (unfolded, lower-cased) headers and body. Of two with the same name the last one counts, as on the server. */
 export function parseEntity(text: string): Entity {
   // A part can begin with the empty line, and so have no header.
   const match = /^\r?\n/.exec(text) ?? /\r?\n\r?\n/.exec(text);
@@ -41,7 +41,7 @@ export function parseEntity(text: string): Entity {
       return;
     }
     const name = line.slice(0, Math.max(0, line.indexOf(':'))).trim().toLowerCase();
-    last = name && !headers.has(name) ? name : null;
+    last = name || null;
     if (last) headers.set(last, line.slice(line.indexOf(':') + 1).trim());
   });
   return { headers, body };

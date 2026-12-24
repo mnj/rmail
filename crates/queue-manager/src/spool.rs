@@ -291,20 +291,25 @@ fn parse_head(data: &[u8]) -> Head {
         }
     }
     let mut subject: Option<String> = None;
+    let mut in_subject = false;
     for line in lines {
         if line.is_empty() {
             break;
         }
-        if let Some(subject) = &mut subject {
-            if !line.starts_with([' ', '\t']) {
-                break;
+        if line.starts_with([' ', '\t']) {
+            if let Some(subject) = subject.as_mut().filter(|_| in_subject) {
+                subject.push(' ');
+                subject.push_str(line.trim());
             }
-            subject.push(' ');
-            subject.push_str(line.trim());
-        } else if let Some((name, value)) = line.split_once(':')
-            && name.trim_end().eq_ignore_ascii_case("subject")
-        {
-            subject = Some(value.trim().to_string());
+        } else {
+            let value = line.split_once(':').and_then(|(name, value)| {
+                name.trim_end()
+                    .eq_ignore_ascii_case("subject")
+                    .then_some(value)
+            });
+            in_subject = value.is_some();
+            // The last one, as mail readers show it.
+            subject = value.map(|value| value.trim().to_string()).or(subject);
         }
     }
     head.subject = subject
@@ -834,6 +839,21 @@ mod tests {
 
     fn listed(page: &Page) -> Vec<&str> {
         page.entries.iter().map(|e| e.name.as_str()).collect()
+    }
+
+    #[test]
+    fn the_subject_is_the_last_one_with_its_folds() {
+        for (fields, subject) in [
+            ("Subject: one\r\n more\r\nTo: x\r\n y", Some("one more")),
+            (
+                "Subject: one\r\n more\r\nSUBJECT : two\r\n\tlines\r\nTo: x",
+                Some("two lines"),
+            ),
+            ("To: x\r\n Subject: folded", None),
+        ] {
+            let head = parse_head(format!("\r\n{fields}\r\n\r\nSubject: no\r\n").as_bytes());
+            assert_eq!(head.subject.as_deref(), subject, "{fields}");
+        }
     }
 
     #[test]

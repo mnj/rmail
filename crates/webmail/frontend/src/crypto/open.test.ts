@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import * as openpgp from 'openpgp';
 import cases from '../../../../common/src/signed_cases.json';
 import { PublicKeyEntry } from './keys';
-import { pgpEncryptedEntity, signedBytes, signedEntity, smimeEncryptedEntity } from './mime';
+import { parseEntity, pgpEncryptedEntity, signedBytes, signedEntity, smimeEncryptedEntity } from './mime';
 import { Closed, open } from './open';
 import * as pgp from './pgp';
 import * as smime from './smime';
@@ -16,6 +16,11 @@ const PROTOCOLS = { pgp: 'application/pgp-signature', smime: 'application/pkcs7-
 const opened = async (raw: string, protection: string, shown: string | null, { crypto = nobody, decrypt = false, ...more }: Partial<Closed> & { crypto?: typeof nobody; decrypt?: boolean } = {}) =>
   open({ from, protection, text_body: '', signed_digest: shown === null ? undefined : await smime.sha256(shown), ...more }, async () => raw, crypto, decrypt);
 const tones = (result: Awaited<ReturnType<typeof opened>>) => result.layers.map((one) => (one.type === 'signature' ? one.verdict.tone : one.type));
+
+test('of repeated header fields the last one counts', () => {
+  const { headers } = parseEntity('Subject: one\r\n more\r\nTo: x\r\nsubject: two\r\n lines\r\n\r\nSubject: three');
+  expect([...headers]).toEqual([['subject', 'two lines'], ['to', 'x']]);
+});
 
 test('the server and the browser find the same signed part', async () => {
   const outcomes = { found: 0, not: 0 };

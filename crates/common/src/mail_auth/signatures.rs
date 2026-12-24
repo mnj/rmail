@@ -1,6 +1,6 @@
 //! What rMail does itself for DKIM and ARC signatures, where mail-auth 0.11
-//! departs from RFC 6376: the end of a body in relaxed form, and one way to
-//! write an RSA key.
+//! departs from RFC 6376: the end of a body in relaxed form, one way to write
+//! an RSA key, and which header fields a signature has to cover.
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -64,10 +64,120 @@ pub(super) fn parse(data: &[u8]) -> Option<AuthenticatedMessage<'_>> {
     Some(message)
 }
 
-/// Checks the DKIM signatures of `message`, from [`parse`]. Those that fail
-/// are checked again when their key is one mail-auth cannot read; `keys` is
-/// where such keys are kept.
+/// Fields a message has once (RFC 5322 section 3.6, RFC 2045) and that say
+/// who wrote it, where answers go, and what is read. With more of them than a
+/// signature covers, a reader may show one that nobody signed.
+///
+/// The others are left out, because they matter less and programs that send
+/// two of them (`To` or `Cc` of a web script, `MIME-Version`) mean no harm. This
+/// server's readers take the last, which is the one a signature covers.
+const SINGLE_FIELDS: [&str; 6] = [
+    "From",
+    "Subject",
+    "Date",
+    "Reply-To",
+    "Content-Type",
+    "Content-Transfer-Encoding",
+];
+
+/// How often a signature has to name each of [`SINGLE_FIELDS`] so that it
+/// covers them all, if it names them.
+struct Coverage([usize; SINGLE_FIELDS.len()]);
+
+impl Coverage {
+    fn needed(data: &[u8], message: &AuthenticatedMessage<'_>) -> Self {
+        /// The words of a value, for folding is no difference (RFC 6376
+        /// section 3.4.2).
+        fn words(value: &[u8]) -> Vec<&[u8]> {
+            value
+                .split(u8::is_ascii_whitespace)
+                .filter(|word| !word.is_empty())
+                .collect()
+        }
+        Self(SINGLE_FIELDS.map(|name| {
+            let read: Vec<_> = crate::mime_section::header_fields(data)
+                .filter(|field| field.is(name))
+                .map(|field| words(field.value))
+                .collect();
+            let checked: Vec<_> = message
+                .headers
+                .iter()
+                .filter(|(field, _)| field.trim_ascii().eq_ignore_ascii_case(name.as_bytes()))
+                .map(|(_, value)| words(value))
+                .collect();
+            let same = |fields: &[Vec<&[u8]>]| fields.iter().all(|field| *field == fields[0]);
+            if read == checked {
+                // Copies say nothing new, so covering one of them will do.
+                if same(&read) {
+                    read.len().min(1)
+                } else {
+                    read.len()
+                }
+            } else {
+                // Parsers differ on malformed headers. What is shown must be
+                // what was checked.
+                match (read.first(), checked.first()) {
+                    (Some(a), Some(b)) if a == b && same(&read) && same(&checked) => 1,
+                    _ => usize::MAX,
+                }
+            }
+        }))
+    }
+
+    /// Why a signature of the fields `named` does not count, if so.
+    fn refuse(&self, named: &[String]) -> Option<DkimOutput<'static>> {
+        let times = |name: &str| {
+            named
+                .iter()
+                .filter(|named| named.eq_ignore_ascii_case(name))
+                .count()
+        };
+        // RFC 6376 sections 5.4 and 6.1.1.
+        if times("From") == 0 {
+            return Some(DkimOutput::perm_err(Error::MissingParameters));
+        }
+        // Section 8.15 leaves this to the verifier.
+        SINGLE_FIELDS
+            .iter()
+            .zip(self.0)
+            .any(|(name, needed)| (1..needed).contains(&times(name)))
+            .then(|| DkimOutput::neutral(Error::NotAligned))
+    }
+}
+
+/// Checks the DKIM signatures of `message`, which [`parse`] read from `data`.
+/// `keys` is where keys are kept that mail-auth cannot read.
 pub(super) async fn verify_dkim<'x>(
+    resolver: &MessageAuthenticator,
+    data: &[u8],
+    message: &'x AuthenticatedMessage<'x>,
+    keys: &'x OnceCell<Keys>,
+) -> Vec<DkimOutput<'x>> {
+    let mut output = verify_signatures(resolver, message, keys).await;
+    if output.is_empty() {
+        return output;
+    }
+    let coverage = Coverage::needed(data, message);
+    for output in &mut output {
+        let signature = output.signature().and_then(|checked| {
+            message
+                .dkim_headers
+                .iter()
+                .map(|field| &field.header)
+                .find(|signature| std::ptr::eq(*signature, checked))
+        });
+        if let Some(signature) = signature
+            && let Some(refused) = coverage.refuse(&signature.h)
+        {
+            *output = refused.with_signature(signature);
+        }
+    }
+    output
+}
+
+/// Checks the signatures as such. Those that fail are checked again when
+/// their key is one mail-auth cannot read.
+async fn verify_signatures<'x>(
     resolver: &MessageAuthenticator,
     message: &'x AuthenticatedMessage<'x>,
     keys: &'x OnceCell<Keys>,
