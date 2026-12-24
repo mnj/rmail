@@ -157,6 +157,23 @@ test("each web app has the notices of its own libraries for the browsers", () =>
   for (const name of Object.keys(EXCEPTIONS)) expect(lock).toMatch(new RegExp(`"${name}": \\["${name}@[\\d.]+", "", .*"sha512-`));
 });
 
+test("holders that only the headers of sources name are in the notices", () => {
+  const all = shipped("x86_64-unknown-linux-gnu");
+  const files = [notices(all), noticesOf("webmail", all)];
+  for (const text of files) {
+    for (const holder of [
+      "Copyright (c) 2012 Kenji Urushima",
+      "Copyright (C) Ellis Pritchard, Guardian Unlimited 2003.",
+      "Distributed under the BSD License.",
+      "Copyright (c) 2014 Lautaro Cozzani",
+      "(c) Cure53 and other contributors",
+    ]) {
+      expect(text).toContain(holder);
+    }
+  }
+  for (const holder of ["Fortanix, Inc.", "John Nagle", "Alexander Huszagh", "Stalwart Labs LLC"]) expect(files[0]).toContain(holder);
+}, 300_000);
+
 test("the work of others inside a library is all named", () => {
   const openpgp = bundled("webmail").find(({ name }) => name === "openpgp");
   const { sources } = JSON.parse(readFileSync(join(openpgp.dir, "dist/openpgp.min.mjs.map"), "utf8"));

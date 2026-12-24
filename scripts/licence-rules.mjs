@@ -24,6 +24,8 @@ export const ACCEPTED = [
   "LicenseRef-public-domain",
   // Any use, as long as the notice is in the documentation.
   "LicenseRef-hanewin",
+  // "Distributed under the BSD License", and the source does not say which one.
+  "LicenseRef-BSD",
 ];
 
 /** Packages under another licence that rMail ships all the same, each with the
@@ -47,13 +49,16 @@ the library:
   },
 };
 
-/** Whose the packages are that say it neither in a licence file nor in their
- *  manifest; taken from their repositories. */
+/** Whose the packages are that do not say it in a licence file; taken from the
+ *  headers of their sources, or else from their repositories. */
 export const HOLDERS = {
   "llama-cpp-2": ["Copyright (c) Dial AI"],
   "llama-cpp-sys-2": ["Copyright (c) Dial AI"],
   rrule: ["Copyright (c) 2021 Fredrik Meringdal", "Copyright (c) 2021 Ralph Bisschops"],
-  yasna: ["Copyright (c) 2016 Masaki Hara"],
+  yasna: ["Copyright (c) 2016 Masaki Hara", "Copyright 2017, 2019 Fortanix, Inc."],
+  "mail-auth": ["Copyright (C) 2020, Stalwart Labs LLC"],
+  "mail-builder": ["Copyright (C) 2020, Stalwart Labs LLC"],
+  "mail-parser": ["Copyright (C) 2020, Stalwart Labs LLC"],
 };
 
 /**
@@ -81,6 +86,8 @@ export const INSIDE = {
     { name: "llamafile (sgemm)", licence: "MIT", file: "llama.cpp/ggml/src/ggml-cpu/llamafile/sgemm.cpp", marker: "Mozilla Foundation" },
     { name: "YaRN", licence: "MIT", holders: ["Copyright (c) 2023 Jeffrey Quesnelle and Bowen Peng"] },
   ],
+  chrono: [{ name: "date and time parsing", licence: "MIT", file: "src/format/parse.rs", marker: "John Nagle" }],
+  serde_json: [{ name: "lexical", licence: "MIT", file: "src/lexical/mod.rs", marker: "Alexander Huszagh" }],
   "zstd-sys": [
     { name: "libdivsufsort-lite", licence: "MIT", file: "zstd/lib/dictBuilder/divsufsort.c", marker: "Yuta Mori" },
     { name: "zstdmt", licence: "BSD-3-Clause", holders: ["Copyright (c) 2016 Tino Reichardt"] },
@@ -92,12 +99,18 @@ export const INSIDE = {
     { name: "stringencoders", licence: "BSD-3-Clause", holders: ["Copyright 2005, 2006, 2007 Nick Galbreath"] },
   ],
   dompurify: [
+    // Its licence file does not say whose it is.
+    { name: "DOMPurify", licence: "Apache-2.0", file: "dist/purify.es.mjs", marker: "(c) Cure53" },
     { name: "regenerator-runtime", licence: "MIT", holders: ["Copyright (c) 2014-present, Facebook, Inc."] },
   ],
   "node-forge": [
     { name: "jsbn", licence: "MIT", file: "lib/jsbn.js", marker: "2003-2005  Tom Wu" },
     { name: "base-x", licence: "MIT", file: "lib/baseN.js", marker: "base-x contributors" },
     { name: "DES", licence: "BSD-3-Clause", file: "lib/des.js", marker: "Paul Tero" },
+    // One comment has the notices of both.
+    { name: "jsjws", licence: "MIT", file: "lib/pkcs1.js", marker: "Kenji Urushima" },
+    { name: "RSAES-OAEP.js", licence: "LicenseRef-BSD", file: "lib/pkcs1.js", marker: "Ellis Pritchard" },
+    { name: "RSA-KEM", licence: "BSD-3-Clause", file: "lib/kem.js", marker: "Lautaro Cozzani" },
   ],
   openpgp: [
     { name: "@noble/ciphers", licence: "MIT", holders: ["Copyright (c) 2023 Paul Miller (paulmillr.com)"] },
