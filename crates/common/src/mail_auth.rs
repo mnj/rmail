@@ -7,6 +7,8 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 use std::net::IpAddr;
 
+mod signatures;
+
 static AUTHENTICATOR: OnceCell<MessageAuthenticator> = OnceCell::new();
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -362,11 +364,12 @@ async fn analyze_with(
     host_domain: &str,
     mail_from: Option<&str>,
 ) -> Result<AuthenticationResults> {
-    let message = AuthenticatedMessage::parse(data)
+    let message = signatures::parse(data)
         .ok_or_else(|| anyhow!("message does not contain valid RFC 5322 headers"))?;
 
+    let keys = OnceCell::new();
     let started = std::time::Instant::now();
-    let dkim_output = resolver.verify_dkim(&message).await;
+    let dkim_output = signatures::verify_dkim(resolver, &message, &keys).await;
     crate::metrics::observe_dns_duration(started.elapsed());
     let started = std::time::Instant::now();
     let arc_output = resolver.verify_arc(&message).await;
@@ -849,17 +852,18 @@ fn dkim_signature(key: &crate::dkim::DkimKey, data: &[u8]) -> Result<String> {
     use mail_auth::common::headers::HeaderWriter;
     use mail_auth::dkim::DkimSigner;
     let headers = crate::dkim::headers_to_sign(crate::dkim::SIGNED_HEADERS, data);
+    let signed = signatures::part_to_sign(data);
     let signature = match crate::dkim::parse_key(&key.private_key)? {
         SigningKey::Rsa(signing) => DkimSigner::from_key(signing)
             .domain(key.domain.clone())
             .selector(key.selector.clone())
             .headers(headers)
-            .sign(data),
+            .sign(signed),
         SigningKey::Ed25519(signing) => DkimSigner::from_key(signing)
             .domain(key.domain.clone())
             .selector(key.selector.clone())
             .headers(headers)
-            .sign(data),
+            .sign(signed),
     }
     .with_context(|| format!("signing with {}", key.dns_name()))?;
     Ok(signature.to_header())
@@ -887,13 +891,7 @@ pub async fn seal_forwarded<'a>(
     let Some(arc_key) = crate::dkim::arc_key(db_path)? else {
         return Ok(Cow::Borrowed(outgoing));
     };
-    // ARC verifiers expect rsa-sha256 (RFC 8617 section 4.1.3).
-    let crate::dkim::SigningKey::Rsa(key) = crate::dkim::parse_key(&arc_key.private_key)? else {
-        bail!("the ARC key {} is not RSA", arc_key.dns_name());
-    };
-    let domain = arc_key.domain.clone();
-
-    let message = AuthenticatedMessage::parse(data)
+    let message = signatures::parse(data)
         .ok_or_else(|| anyhow!("message does not contain valid RFC 5322 headers"))?;
     let resolver = authenticator()?;
     let arc_output = resolver.verify_arc(&message).await;
@@ -902,7 +900,8 @@ pub async fn seal_forwarded<'a>(
     {
         return Ok(Cow::Borrowed(outgoing));
     }
-    let dkim_output = resolver.verify_dkim(&message).await;
+    let keys = OnceCell::new();
+    let dkim_output = signatures::verify_dkim(resolver, &message, &keys).await;
     let sender = mail_from.filter(|value| !value.is_empty()).unwrap_or("");
     let spf_output = resolver
         .verify_spf(SpfParameters::verify_mail_from(
@@ -926,30 +925,44 @@ pub async fn seal_forwarded<'a>(
         .await;
 
     let header_from = message.from.first().map(String::as_str).unwrap_or("");
-    let auth_results = mail_auth::AuthenticationResults::new(&domain)
+    let auth_results = mail_auth::AuthenticationResults::new(&arc_key.domain)
         .with_dkim_results(&dkim_output, header_from)
         .with_spf_mailfrom_result(&spf_output, peer_ip, sender, helo_domain)
         .with_dmarc_result(&dmarc_output)
         .with_arc_result(&arc_output, peer_ip);
-    use mail_auth::arc::ArcSealer;
-    use mail_auth::common::headers::HeaderWriter;
-    let sent = AuthenticatedMessage::parse(outgoing)
-        .ok_or_else(|| anyhow!("message does not contain valid RFC 5322 headers"))?;
-    let arc_set = ArcSealer::from_key(key)
-        .domain(domain.clone())
-        .selector(arc_key.selector.clone())
-        .headers(crate::dkim::headers_to_sign(
-            crate::dkim::ARC_SIGNED_HEADERS,
-            outgoing,
-        ))
-        .seal(&sent, &auth_results, &arc_output)
-        .context("sealing forwarded message")?;
-    let headers = arc_set.to_header();
+    let headers = arc_set(&arc_key, outgoing, &auth_results, &arc_output)?;
     let mut sealed = Vec::with_capacity(headers.len() + outgoing.len());
     sealed.extend_from_slice(headers.as_bytes());
     sealed.extend_from_slice(outgoing);
     crate::metrics::inc_arc_sealed();
     Ok(Cow::Owned(sealed))
+}
+
+/// The ARC headers `arc_key` adds to `outgoing`, after those in `chain`.
+fn arc_set(
+    arc_key: &crate::dkim::DkimKey,
+    outgoing: &[u8],
+    results: &mail_auth::AuthenticationResults<'_>,
+    chain: &mail_auth::ArcOutput<'_>,
+) -> Result<String> {
+    use mail_auth::arc::ArcSealer;
+    use mail_auth::common::headers::HeaderWriter;
+    // ARC verifiers expect rsa-sha256 (RFC 8617 section 4.1.3).
+    let crate::dkim::SigningKey::Rsa(key) = crate::dkim::parse_key(&arc_key.private_key)? else {
+        bail!("the ARC key {} is not RSA", arc_key.dns_name());
+    };
+    let message = AuthenticatedMessage::parse(signatures::part_to_sign(outgoing))
+        .ok_or_else(|| anyhow!("message does not contain valid RFC 5322 headers"))?;
+    let set = ArcSealer::from_key(key)
+        .domain(arc_key.domain.clone())
+        .selector(arc_key.selector.clone())
+        .headers(crate::dkim::headers_to_sign(
+            crate::dkim::ARC_SIGNED_HEADERS,
+            outgoing,
+        ))
+        .seal(&message, results, chain)
+        .context("sealing forwarded message")?;
+    Ok(set.to_header())
 }
 
 fn contains_arc_header(data: &[u8]) -> bool {
@@ -1454,13 +1467,13 @@ mod result_tests {
         ConnectionConfig, NameServerConfig, ResolverConfig, ResolverOpts,
     };
 
-    const NOERROR: u8 = 0;
+    pub(super) const NOERROR: u8 = 0;
     const SERVFAIL: u8 = 2;
-    const NXDOMAIN: u8 = 3;
+    pub(super) const NXDOMAIN: u8 = 3;
 
     /// A loopback DNS server: `answer` maps a lower-case name (no final dot)
     /// to a response code and TXT record. Other record types come back empty.
-    async fn dns(
+    pub(super) async fn dns(
         answer: impl Fn(&str) -> (u8, &'static str) + Send + 'static,
     ) -> MessageAuthenticator {
         let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -1540,7 +1553,7 @@ mod result_tests {
         }
     }
 
-    async fn analyze(
+    pub(super) async fn analyze(
         resolver: &MessageAuthenticator,
         message: &[u8],
         mail_from: &str,
