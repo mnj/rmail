@@ -15,8 +15,6 @@ import { withinReach } from "./audit-versions.mjs";
 const ACCEPTED = {
   "RUSTSEC-2024-0421":
     "idna 0.2 only converts names for trust-dns lookups, and who can send a false one controls the DNS answer anyway; it goes when outbound, queuectl and the ACME check move to hickory-resolver",
-  "RUSTSEC-2023-0071":
-    "rsa only signs here (DKIM, ARC) and never decrypts; 0.10 needs mail-auth 0.17, whose checks and API differ",
 };
 
 const FRONTENDS = ["crates/webui/frontend", "crates/webmail/frontend"];

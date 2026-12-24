@@ -30,6 +30,7 @@ pub mod directory;
 pub mod discovery;
 pub mod dkim;
 pub mod dmarc_reports;
+pub mod dns;
 pub mod dnsbl;
 pub mod dnscheck;
 pub mod domain;

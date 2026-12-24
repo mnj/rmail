@@ -156,7 +156,9 @@ pub struct FailureReportRequest {
 
 pub(crate) fn authenticator() -> Result<&'static MessageAuthenticator> {
     AUTHENTICATOR.get_or_try_init(|| {
-        MessageAuthenticator::new_system_conf().context("loading the system DNS configuration")
+        let (config, options) = mail_auth::hickory_resolver::system_conf::read_system_conf()
+            .context("loading the system DNS configuration")?;
+        Ok(MessageAuthenticator(crate::dns::resolver(config, options)?))
     })
 }
 
@@ -1458,7 +1460,9 @@ mod result_tests {
 
     /// A loopback DNS server: `answer` maps a lower-case name (no final dot)
     /// to a response code and TXT record. Other record types come back empty.
-    async fn dns(answer: fn(&str) -> (u8, &'static str)) -> MessageAuthenticator {
+    async fn dns(
+        answer: impl Fn(&str) -> (u8, &'static str) + Send + 'static,
+    ) -> MessageAuthenticator {
         let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let address = socket.local_addr().unwrap();
         tokio::spawn(async move {
@@ -1481,9 +1485,12 @@ mod result_tests {
                 reply.extend(question);
                 if answers == 1 {
                     reply.extend([0xc0, 12, 0, 16, 0, 1, 0, 0, 0, 60]);
-                    reply.extend((text.len() as u16 + 1).to_be_bytes());
-                    reply.push(text.len() as u8);
-                    reply.extend(text.as_bytes());
+                    let parts = text.as_bytes().chunks(255);
+                    reply.extend(((text.len() + parts.len()) as u16).to_be_bytes());
+                    for part in parts {
+                        reply.push(part.len() as u8);
+                        reply.extend(part);
+                    }
                 }
                 let _ = socket.send_to(&reply, peer).await;
             }
@@ -1494,11 +1501,43 @@ mod result_tests {
         let mut options = ResolverOpts::default();
         options.attempts = 1;
         options.timeout = std::time::Duration::from_secs(2);
-        MessageAuthenticator::new(
-            ResolverConfig::from_parts(None, Vec::new(), vec![server]),
-            options,
-        )
-        .unwrap()
+        let config = ResolverConfig::from_parts(None, Vec::new(), vec![server]);
+        MessageAuthenticator(crate::dns::resolver(config, options).unwrap())
+    }
+
+    /// RFC 8301, 3.2: a signature of a shorter key does not count.
+    #[tokio::test]
+    async fn signatures_count_from_1024_bits() {
+        let message = b"From: a@sender.test\r\nSubject: hi\r\n\r\nbody\r\n";
+        for (bits, result) in [
+            (512, "fail"),
+            (1024, "pass"),
+            (2048, "pass"),
+            (4096, "pass"),
+        ] {
+            let key = openssl::rsa::Rsa::generate(bits).unwrap();
+            let pem = String::from_utf8(key.private_key_to_pem().unwrap()).unwrap();
+            let record = crate::dkim::dns_record(&pem).unwrap();
+            let key = crate::dkim::DkimKey {
+                domain: "sender.test".into(),
+                selector: "k1".into(),
+                algorithm: crate::dkim::Algorithm::Rsa,
+                private_key: pem,
+                arc: false,
+                created_at: 0,
+                dns_record: record.clone(),
+            };
+            let mut signed = dkim_signature(&key, message).unwrap().into_bytes();
+            signed.extend_from_slice(message);
+            let record: &'static str = Box::leak(record.into_boxed_str());
+            let resolver = dns(move |name| match name {
+                "k1._domainkey.sender.test" => (NOERROR, record),
+                _ => (NXDOMAIN, ""),
+            })
+            .await;
+            let results = analyze(&resolver, &signed, "a@sender.test").await;
+            assert_eq!(results.dkim.as_deref(), Some(result), "{bits}: {results:?}");
+        }
     }
 
     async fn analyze(
