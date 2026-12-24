@@ -30,6 +30,12 @@ export type MessageDetail = {
   booking?: Booking;
   /** How the message is signed or encrypted; the browser checks and decrypts it. */
   protection?: string;
+  /** Of a signed message, all of the above is what the signature is for, and this the SHA-256 of that. */
+  signed_digest?: string;
+  /** The signed lines with their signature, when both are in the text. */
+  signed_block?: string;
+  /** What is in the message besides, for which no signature is. */
+  beside?: { text: string; attachments: Attachment[] };
 };
 export type InvitationPerson = { address: string; name: string };
 export type InvitationAttendee = InvitationPerson & { status: string };

@@ -24,32 +24,56 @@ export function crlf(text: string): string {
 
 type Entity = { headers: Map<string, string>; body: string };
 
-/** Split an entity into its (unfolded, lower-cased) headers and body. */
+/** Signatures and encryption around one another that are opened. The server takes off as many signatures (`MAX_LAYERS` in signed.rs). */
+export const MAX_LAYERS = 4;
+
+/** Split an entity into its (unfolded, lower-cased) headers and body. Of two with the same name the first one counts, as on the server. */
 export function parseEntity(text: string): Entity {
-  const match = /\r?\n\r?\n/.exec(text);
+  // A part can begin with the empty line, and so have no header.
+  const match = /^\r?\n/.exec(text) ?? /\r?\n\r?\n/.exec(text);
   const head = match ? text.slice(0, match.index) : text;
   const body = match ? text.slice(match.index + match[0].length) : '';
   const headers = new Map<string, string>();
-  let last = '';
-  for (const line of head.split(/\r?\n/)) {
-    if (/^[ \t]/.test(line) && last) {
-      headers.set(last, `${headers.get(last)} ${line.trim()}`);
-      continue;
+  let last: string | null = null;
+  head.split(/\r?\n/).forEach((line, index) => {
+    if (index && /^[ \t]/.test(line)) {
+      if (last) headers.set(last, `${headers.get(last)} ${line.trim()}`);
+      return;
     }
-    const colon = line.indexOf(':');
-    if (colon <= 0) continue;
-    last = line.slice(0, colon).trim().toLowerCase();
-    headers.set(last, line.slice(colon + 1).trim());
-  }
+    const name = line.slice(0, Math.max(0, line.indexOf(':'))).trim().toLowerCase();
+    last = name && !headers.has(name) ? name : null;
+    if (last) headers.set(last, line.slice(line.indexOf(':') + 1).trim());
+  });
   return { headers, body };
 }
 
-/** A parameter of a header value (`boundary`, `protocol`...). */
-export function param(value: string | undefined, name: string): string | undefined {
-  if (!value) return undefined;
-  const re = new RegExp(`;\\s*${name}\\s*=\\s*("([^"]*)"|[^;\\s]+)`, 'i');
-  const match = re.exec(value);
-  return match ? (match[2] ?? match[1]) : undefined;
+/** A parameter of a header value (`boundary`, `protocol`...), read as the server does: of two with the same name the last one counts. */
+export function param(value: string | undefined, wanted: string): string | undefined {
+  let found: string | undefined;
+  if (!value) return found;
+  const after = (at: number) => { const next = value.indexOf(';', at); return next < 0 ? value.length : next + 1; };
+  for (let at = after(0); at < value.length;) {
+    const equals = value.indexOf('=', at);
+    if (equals < 0) break;
+    const name = value.slice(at, equals).trim().replace(/^;+/, '').trim().toLowerCase();
+    at = equals + 1;
+    while (/\s/.test(value[at] ?? '')) at += 1;
+    let given = '';
+    if (value[at] === '"') {
+      // What looks like another parameter in the quotes is none.
+      for (at += 1; at < value.length && value[at] !== '"'; at += 1) {
+        if (value[at] === '\\') at += 1;
+        given += value[at] ?? '';
+      }
+      at = after(at + 1);
+    } else {
+      const start = at;
+      at = after(at);
+      given = value.slice(start, value[at - 1] === ';' ? at - 1 : at).trim();
+    }
+    if (name === wanted) found = given;
+  }
+  return found;
 }
 
 /** The parts of a multipart body, each exactly as it stands between the delimiters. */
@@ -67,29 +91,45 @@ export function multipartParts(entity: Entity): string[] {
     if (lineEnd < 0) break;
     if (body.slice(at + delimiter.length, at + delimiter.length + 2) === '--') break;
     const next = body.indexOf(`\n${delimiter}`, lineEnd);
-    if (next < 0) break;
+    if (next < 0) {
+      // The last one may have no delimiter after it.
+      if (lineEnd + 1 < body.length) parts.push(body.slice(lineEnd + 1));
+      break;
+    }
     // The line break before a delimiter belongs to the delimiter.
     const end = body[next - 1] === '\r' ? next - 1 : next;
-    parts.push(body.slice(lineEnd + 1, end));
+    parts.push(body.slice(lineEnd + 1, Math.max(lineEnd + 1, end)));
     at = next + 1;
   }
   return parts;
 }
 
-/** The decoded body of an entity (base64 or as it is), as a binary string. */
+/** The decoded body of an entity (base64 or as it is), as a binary string. What follows the end of base64 is not part of it. */
 export function decodedBody(entity: Entity): string {
   const encoding = (entity.headers.get('content-transfer-encoding') || '').toLowerCase();
-  if (encoding === 'base64') return atob(entity.body.replace(/[^A-Za-z0-9+/=]/g, ''));
+  if (encoding === 'base64') {
+    const digits = entity.body.split('=', 1)[0].replace(/[^A-Za-z0-9+/]/g, '');
+    return atob(digits.length % 4 === 1 ? digits.slice(0, -1) : digits);
+  }
   return entity.body;
 }
 
-/** A detached signature's two halves: the signed part and the signature. */
-export function splitSigned(raw: string): { signed: string; signature: string } | null {
-  const message = parseEntity(raw);
-  const parts = multipartParts(message);
-  if (parts.length < 2) return null;
-  return { signed: parts[0], signature: decodedBody(parseEntity(parts[1])) };
+const SIGNATURES = { 'pgp-signed': /^application\/pgp-signature$/, 'smime-signed': /^application\/(x-)?pkcs7-signature$/ };
+
+/**
+ * A detached signature's two halves, the signed part and the signature, and
+ * the parts after them, which are not signed. Null when it is not built like
+ * that: the signature is the second part and says so.
+ */
+export function splitSigned(raw: string, kind: keyof typeof SIGNATURES): { signed: string; signature: string; beside: string[] } | null {
+  const [signed, second, ...beside] = multipartParts(parseEntity(raw));
+  if (second === undefined) return null;
+  const signature = parseEntity(second);
+  if (!SIGNATURES[kind].test(mediaType(signature))) return null;
+  return { signed, signature: decodedBody(signature), beside };
 }
+
+const mediaType = (entity: Entity) => (entity.headers.get('content-type') || 'text/plain').split(';')[0].trim().toLowerCase();
 
 /** The encrypted payload of a message: the armored PGP/MIME part, or S/MIME's DER. */
 export function encryptedPayload(raw: string): string | null {
@@ -272,6 +312,9 @@ function unreadLines(dropped: string[]): Shown['unread'] {
   return { text, cut: all.length - text.length };
 }
 
+/** The lines in the headers of an entity that show nowhere. */
+export const unreadIn = (entity: string) => unreadLines(withReadableHeaders(entity).dropped);
+
 /** A decrypted entity as the reader shows it. */
 export async function readEntity(entity: string): Promise<Shown> {
   const PostalMime = (await import('postal-mime')).default;
@@ -297,7 +340,7 @@ export async function readEntity(entity: string): Promise<Shown> {
 export function protectionOf(entity: string): string | null {
   const parsed = parseEntity(entity);
   const value = parsed.headers.get('content-type') || 'text/plain';
-  const type = value.split(';')[0].trim().toLowerCase();
+  const type = mediaType(parsed);
   const protocol = (param(value, 'protocol') || '').toLowerCase();
   if (type === 'multipart/encrypted' && protocol === 'application/pgp-encrypted') return 'pgp-encrypted';
   if (type === 'multipart/signed' && protocol === 'application/pgp-signature') return 'pgp-signed';

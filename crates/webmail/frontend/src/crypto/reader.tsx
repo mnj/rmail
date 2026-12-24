@@ -5,30 +5,21 @@
 
 import { ReactNode, useEffect, useMemo, useRef, useState } from 'react';
 import DOMPurify from 'dompurify';
-import { Download, Lock, ShieldAlert, ShieldCheck, ShieldQuestion, Unlock } from 'lucide-react';
+import { Download, Info, Lock, ShieldAlert, ShieldCheck, ShieldQuestion, Unlock } from 'lucide-react';
 import { MessageFrame, TextMessage } from '../mail/frame';
-import { blockOf, brief } from '../types';
+import { MessageDetail, formatSize } from '../types';
 import { Banner } from '../ui';
 import { details } from './details';
 import { Crypto } from './hook';
 import { keep } from './keep';
-import { Kept } from './kept';
 import * as keys from './keys';
-import { Shown, binaryToBytes, bytesToBinary, crlf, decodedBody, encryptedPayload, parseEntity, protectionOf, readEntity, splitSigned } from './mime';
-import * as pgp from './pgp';
-import { Verdict as Judged, judge } from './signer';
-import * as smime from './smime';
+import { MAX_LAYERS, Shown, bytesToBinary } from './mime';
+import { Layer, Opened, open } from './open';
 import { UnreadLines } from './unread';
 
-type Verdict = Judged & {
-  /** A sender's S/MIME certificate the user may keep for encrypting to them. */
-  certificate?: { pem: string; address: string; label: string };
-};
-type Opened = { shown: Shown | null; verdicts: Verdict[]; decrypted?: boolean };
-
 const ENCRYPTED = new Set(['pgp-encrypted', 'smime-encrypted', 'pgp-inline']);
-/** What the server cannot show, as only opening it here gives the content. */
-export const CLOSED = new Set([...ENCRYPTED, 'smime-opaque']);
+/** Content inside its signature takes as long to read as it is large: from here on only when asked. */
+const LARGE = 5 * 1024 * 1024;
 
 // No decrypted content may load anything (EFAIL-style exfiltration, read
 // receipts): a strict policy in the document, and the attributes and
@@ -62,107 +53,27 @@ async function fetchRaw(folder: string, uid: number): Promise<string> {
   return bytesToBinary(new Uint8Array(await res.arrayBuffer()));
 }
 
-/** A signed part without the signature. */
-const unsigned = (kind: 'pgp' | 'smime', from: string) => judge({ kind, status: 'invalid', signer: null, emails: [], note: 'The signature could not be found.' }, from, []);
-
-/** The OpenPGP keys that signatures are checked with, and what each key and certificate is kept for. One's own is for all its addresses. */
-async function signers(state: NonNullable<Crypto['state']>): Promise<{ armored: string[]; kept: Kept[] }> {
-  const armored = state.publicKeys.filter((k) => k.kind === 'pgp').map((k) => k.data);
-  const kept: Kept[] = [...state.publicKeys];
-  for (const own of state.keys.filter((k) => k.kind === 'pgp')) {
-    armored.push(await pgp.publicOf(own.data));
-    kept.push(...(await pgp.describe(own.data)).emails.map((address) => ({ id: own.id, kind: 'pgp' as const, addresses: [address], used: [address] })));
-  }
-  return { armored, kept };
+/** The layers with the name of each, where there are several of a kind to tell apart. */
+function named(layers: Layer[], waits: boolean): { layer: Layer; name: string }[] {
+  const total = { signature: 0, encryption: waits ? 1 : 0 };
+  for (const { type } of layers) total[type] += 1;
+  const seen = { signature: 0, encryption: 0 };
+  return layers.map((layer, index) => {
+    const { type } = layer;
+    const at = (seen[type] += 1);
+    const many = total[type];
+    if (many > 1) return { layer, name: at === 1 ? `Outer ${type}` : at === many ? `Inner ${type}` : `${type === 'signature' ? 'Signature' : 'Encryption'} ${at} of ${many}` };
+    // It says who sent the closed message, not who wrote what is in it.
+    const around = type === 'signature' && (waits || layers.slice(index).some((one) => one.type === 'encryption'));
+    return { layer, name: around ? 'Signature around the encryption' : '' };
+  });
 }
 
-/** Open an entity: decrypt and check signatures, layer by layer. */
-async function open(entity: string, crypto: Crypto, from: string, depth = 0): Promise<Opened> {
-  const state = crypto.state!;
-  const said = depth > 4 ? null : protectionOf(entity);
-  // Without a type of its own it is taken for encrypted, which it need not be.
-  const kind = said === 'smime-encrypted' && smime.isSigned(encryptedPayload(entity) ?? '') ? 'smime-opaque' : said;
-  const { armored: pgpPublic, kept } = await signers(state);
-  if (kind === 'pgp-signed') {
-    const parts = splitSigned(entity);
-    if (!parts) return { shown: await readEntity(entity), verdicts: [unsigned('pgp', from)] };
-    const verdict = await pgp.verifyDetached(parts.signed, parts.signature, pgpPublic);
-    const inner = await open(parts.signed, crypto, from, depth + 1);
-    return { ...inner, verdicts: [judge({ kind: 'pgp', ...verdict }, from, kept), ...inner.verdicts] };
-  }
-  if (kind === 'smime-signed' || kind === 'smime-opaque') {
-    let signatureDer: string;
-    let content: string | null = null;
-    if (kind === 'smime-signed') {
-      const parts = splitSigned(entity);
-      if (!parts) return { shown: await readEntity(entity), verdicts: [unsigned('smime', from)] };
-      signatureDer = parts.signature;
-      content = parts.signed;
-    } else {
-      signatureDer = decodedBody(parseEntity(entity));
-    }
-    const result = await smime.verify(signatureDer, content);
-    const issued = result.status === 'valid' && result.issuer ? `The certificate says that “${brief(result.issuer, 100)}” issued it; that was not checked.` : '';
-    const verdict: Verdict = judge({ ...result, kind: 'smime', note: [result.note, issued].filter(Boolean).join(' ') }, from, kept);
-    // Offer to keep the certificate for the sender, only on the user's word.
-    const sender = verdict.sender?.toLowerCase();
-    if (sender && result.certificate && !kept.some((k) => k.kind === 'smime' && k.id === result.key && k.addresses.includes(sender))) {
-      const { problem } = await details('smime', result.certificate);
-      verdict.certificate = { pem: result.certificate, address: sender, label: verdict.tone === 'ok' && !problem ? `Use to encrypt to ${sender}` : `Keep this certificate for ${sender}` };
-    }
-    const inner = await open(result.content, crypto, from, depth + 1);
-    return { ...inner, verdicts: [verdict, ...inner.verdicts] };
-  }
-  if (kind === 'pgp-encrypted') {
-    const armored = encryptedPayload(entity);
-    if (!armored) throw new Error('The encrypted part is missing.');
-    const ids = await pgp.recipientsOf(armored);
-    const candidates = await pgp.matchingKeys(state.keys.filter((k) => k.kind === 'pgp'), ids);
-    const own = state.keys.find((k) => candidates.includes(k.id));
-    if (!own) throw new Error(`This message was not encrypted to any of your OpenPGP keys (it is for ${ids.join(', ') || 'unknown keys'}).`);
-    if (!(await keys.ensureUnlocked(own, crypto.ask))) throw new Error('cancelled');
-    const result = await pgp.decrypt(armored, [keys.openedPgp(own.id)!], pgpPublic);
-    const inner = await open(crlf(result.data), crypto, from, depth + 1);
-    return { shown: inner.shown, decrypted: true, verdicts: [...(result.verdict ? [judge({ kind: 'pgp', ...result.verdict }, from, kept)] : []), ...inner.verdicts] };
-  }
-  if (kind === 'smime-encrypted') {
-    const der = encryptedPayload(entity);
-    if (!der) throw new Error('The encrypted part is missing.');
-    const own = state.keys.filter((k) => k.kind === 'smime');
-    if (!own.length) throw new Error('You have no S/MIME certificate to decrypt this with.');
-    for (const key of own) if (!(await keys.ensureUnlocked(key, crypto.ask))) throw new Error('cancelled');
-    const inner = await smime.decrypt(der, own.map((k) => keys.openedSmime(k.id)!).filter(Boolean));
-    return { ...await open(crlf(inner), crypto, from, depth + 1), decrypted: true };
-  }
-  return { shown: await readEntity(entity), verdicts: [] };
-}
-
-/** An inline OpenPGP block in a plain-text body. */
-async function openInline(text: string, crypto: Crypto, from: string): Promise<Opened> {
-  const state = crypto.state!;
-  const { armored: pgpPublic, kept } = await signers(state);
-  const signedBlock = blockOf(text, '-----BEGIN PGP SIGNED MESSAGE-----', '-----END PGP SIGNATURE-----');
-  if (signedBlock) {
-    const result = await pgp.verifyCleartext(signedBlock, pgpPublic);
-    return { shown: { text: result.text, html: null, attachments: [], unread: null }, verdicts: [judge({ kind: 'pgp', ...result.verdict }, from, kept)] };
-  }
-  const block = blockOf(text, '-----BEGIN PGP MESSAGE-----', '-----END PGP MESSAGE-----');
-  if (!block) throw new Error('The encrypted block is missing.');
-  const ids = await pgp.recipientsOf(block);
-  const candidates = await pgp.matchingKeys(state.keys.filter((k) => k.kind === 'pgp'), ids);
-  const own = state.keys.find((k) => candidates.includes(k.id));
-  if (!own) throw new Error('This message was not encrypted to any of your OpenPGP keys.');
-  if (!(await keys.ensureUnlocked(own, crypto.ask))) throw new Error('cancelled');
-  const result = await pgp.decrypt(block, [keys.openedPgp(own.id)!], pgpPublic);
-  const decoded = new TextDecoder().decode(binaryToBytes(result.data));
-  return { shown: { text: decoded, html: null, attachments: [], unread: null }, decrypted: true, verdicts: result.verdict ? [judge({ kind: 'pgp', ...result.verdict }, from, kept)] : [] };
-}
-
-function Badge({ verdict, crypto }: { verdict: Verdict; crypto: Crypto }) {
+function Badge({ layer, name, crypto }: { layer: Layer & { type: 'signature' }; name: string; crypto: Crypto }) {
   const [error, setError] = useState('');
   const box = useRef<HTMLDivElement>(null);
   const kept = useRef(false);
-  async function use({ pem, address }: NonNullable<Verdict['certificate']>) {
+  async function use({ pem, address }: NonNullable<typeof layer.certificate>) {
     setError('');
     try {
       kept.current = await keep(crypto, await details('smime', pem), address);
@@ -175,13 +86,26 @@ function Badge({ verdict, crypto }: { verdict: Verdict; crypto: Crypto }) {
   useEffect(() => {
     if (kept.current) box.current?.focus();
     kept.current = false;
-  }, [verdict]);
+  }, [layer]);
+  const { certificate, verdict } = layer;
   const Icon = { ok: ShieldCheck, warn: ShieldQuestion, danger: ShieldAlert }[verdict.tone];
-  const { certificate } = verdict;
   return (
-    <Banner ref={box} tone={verdict.tone} role="status" icon={<Icon size={16} />} actions={certificate && <button type="button" onClick={() => use(certificate)}>{certificate.label}</button>}>
-      {verdict.text}{error && <div role="alert">{error}</div>}
+    <Banner ref={box} tone={verdict.tone} role="status" icon={<Icon size={16} />} actions={certificate && <button type="button" onClick={() => use(certificate)}>Keep this certificate for {certificate.address}</button>}>
+      {name && <strong>{name}: </strong>}{verdict.text}{error && <div role="alert">{error}</div>}
     </Banner>
+  );
+}
+
+/** What came with a protected message without being part of what is signed or encrypted, under the message and apart from it. */
+export function Beside({ of, text, children }: { of: 'signed' | 'encrypted'; text: string; children?: ReactNode }) {
+  const title = `Not part of the ${of} message`;
+  return (
+    <section className="beside" aria-label={title}>
+      <h2>{title}</h2>
+      <p className="muted small">Anybody can have added this on the way.</p>
+      {text && <TextMessage text={text} />}
+      {children}
+    </section>
   );
 }
 
@@ -202,13 +126,14 @@ function DecryptedFrame({ shown }: { shown: Shown }) {
   return <MessageFrame html={html} title="Decrypted message" />;
 }
 
-/** Signature verdicts and, once decrypted, the content of a protected message; `children` puts them in their places. */
-export function ProtectedMessage({ crypto, folder, uid, protection, from, textBody, children }: {
-  crypto: Crypto; folder: string; uid: number; protection: string; from: string; textBody: string;
-  children: (notes: ReactNode, content: ReactNode) => ReactNode;
+/** What there is to say about how a message is protected and, once decrypted, its content; `children` puts them in their places. With `closed` what the server has of the message is not its content. */
+export function ProtectedMessage({ crypto, message, children }: {
+  crypto: Crypto; message: MessageDetail & { folder: string };
+  children: (notes: ReactNode, content: ReactNode, closed: boolean) => ReactNode;
 }) {
+  const { folder, uid, protection = '' } = message;
   const encrypted = ENCRYPTED.has(protection);
-  const closed = CLOSED.has(protection);
+  const large = protection === 'smime-opaque' && message.size > LARGE;
   const [opened, setOpened] = useState<Opened | null>(null);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
@@ -217,22 +142,21 @@ export function ProtectedMessage({ crypto, folder, uid, protection, from, textBo
   /** The keys that the signatures were last checked with. */
   const judged = useRef<keys.PublicKeyEntry[]>(undefined);
 
-  /** Open it, or with `again` see what to say about it now. */
-  async function run(again = false) {
-    if (!crypto.state) return;
+  /** Check and, with `decrypt`, open it; or with `again` see what to say about it now. */
+  async function run(decrypt: boolean, again = false) {
+    const { state, ask } = crypto;
+    if (!state) return;
     const token = ++current.current;
-    judged.current = crypto.state.publicKeys;
+    judged.current = state.publicKeys;
     setBusy(true);
     setError('');
     try {
-      const result = protection === 'pgp-inline' || protection === 'pgp-inline-signed'
-        ? await openInline(textBody, crypto, from)
-        : await open(await fetchRaw(folder, uid), crypto, from);
+      const result = await open(message, () => fetchRaw(folder, uid), { state, ask }, decrypt);
       // What is shown stays as it is, wherever the reader is in it.
-      if (token === current.current) setOpened((before) => (again && before ? { ...before, verdicts: result.verdicts } : result));
+      if (token === current.current) setOpened((before) => (again && before ? { ...before, layers: result.layers } : result));
     } catch (err) {
-      const message = (err as Error).message;
-      if (token === current.current && message !== 'cancelled') setError(message || 'The message could not be opened.');
+      const why = (err as Error).message;
+      if (token === current.current && why !== 'cancelled') setError(why || 'The message could not be opened.');
     } finally {
       if (token === current.current) setBusy(false);
     }
@@ -244,35 +168,45 @@ export function ProtectedMessage({ crypto, folder, uid, protection, from, textBo
     setOpened(null);
     setError('');
     setBusy(false);
-    if (!encrypted && crypto.state) run();
+    if (!encrypted && !large && crypto.state) run(false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [folder, uid, protection, crypto.state === null]);
   // Another key or certificate can make a signature somebody's.
   const publicKeys = crypto.state?.publicKeys;
   useEffect(() => {
-    if (opened && judged.current !== publicKeys) run(true);
+    if (opened && judged.current !== publicKeys) run(opened.shown !== null, true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [opened, publicKeys]);
 
+  const waits = opened ? opened.waits : encrypted ? (protection.startsWith('smime') ? 'smime' : 'pgp') : null;
+  const layers = opened?.layers ?? [];
   const shown = opened?.shown;
   const notes = (
     <div className="crypto-panel">
-      {encrypted && !opened && (
+      {large && !opened && (
+        <Banner icon={<Info size={16} />} actions={<button type="button" disabled={busy || !crypto.state} onClick={() => run(false)}>{busy ? 'Checking…' : 'Check the signature'}</button>}>
+          This is signed (S/MIME), and nobody has checked it yet: with {formatSize(message.size)} that can take a while.
+        </Banner>
+      )}
+      {!encrypted && !large && busy && !opened && <p className="muted small" role="status">Checking the signature…</p>}
+      {named(layers, waits !== null).map(({ layer, name }, index) => (layer.type === 'signature'
+        ? <Badge key={index} layer={layer} name={name} crypto={crypto} />
+        : <Banner key={index} tone="info" icon={<Lock size={16} />}>{name && <strong>{name}: </strong>}Encrypted; decrypted here in your browser.{!layers.some((one) => one.type === 'signature') && ' It was not signed.'}</Banner>))}
+      {waits && (
         <div className="crypto-locked">
           <Lock size={20} />
-          <div><strong>This message is encrypted.</strong><p className="muted small">It is decrypted in your browser with your {protection.startsWith('smime') ? 'S/MIME certificate' : 'OpenPGP key'}; nothing decrypted is sent to the server.</p></div>
-          <button type="button" className="primary" disabled={busy || !crypto.state} onClick={() => run()}><Unlock size={14} />{busy ? 'Decrypting…' : 'Decrypt'}</button>
+          <div><strong>This message is encrypted.</strong><p className="muted small">It is decrypted in your browser with your {waits === 'smime' ? 'S/MIME certificate' : 'OpenPGP key'}; nothing decrypted is sent to the server.</p></div>
+          <button type="button" className="primary" disabled={busy || !crypto.state} onClick={() => run(true)}><Unlock size={14} />{busy ? 'Decrypting…' : 'Decrypt'}</button>
         </div>
       )}
-      {!encrypted && busy && !opened && <p className="muted small">Checking the signature…</p>}
-      {opened?.decrypted && <Banner tone="info" icon={<Lock size={16} />}>Encrypted; decrypted here in your browser.{opened.verdicts.length === 0 && ' It was not signed.'}</Banner>}
-      {opened?.verdicts.map((verdict, index) => <Badge key={index} verdict={verdict} crypto={crypto} />)}
+      {opened?.deeper && <Banner tone="warn" icon={<ShieldQuestion size={16} />}>There are more signatures or encryption inside than the {MAX_LAYERS} that are opened here.</Banner>}
       {error && <Banner tone="danger" role="alert" icon={<ShieldAlert size={16} />}>{error}</Banner>}
-      {shown?.unread && <UnreadLines unread={shown.unread} />}
+      {opened?.unread && <UnreadLines unread={opened.unread} />}
     </div>
   );
-  return children(notes, closed && shown && <>
+  return children(notes, shown && <>
     {shown.html ? <DecryptedFrame shown={shown} /> : <TextMessage text={shown.text} />}
     <AttachmentLinks shown={shown} />
-  </>);
+    {opened.beside.map((one, index) => <Beside key={index} of={opened.besideOf} text={one.text || (one.html ? 'A page that is not shown.' : '')}><AttachmentLinks shown={one} /></Beside>)}
+  </>, waits !== null || Boolean(shown));
 }

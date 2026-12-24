@@ -156,6 +156,9 @@
 
 .reader section > h2, .related summary { display: flex; align-items: center; gap: 6px; color: var(--text-2); font-size: var(--type-label); font-weight: var(--bold); }
 .attachments, .related { display: grid; gap: var(--s2); padding-top: var(--s4); border-top: 1px solid var(--line); }
+.beside { display: grid; gap: var(--s2); margin-top: var(--s4); padding-top: var(--s4); border-top: 1px solid var(--line-edge); }
+.beside .text-message { max-height: 320px; overflow: auto; background: var(--sunken); color: var(--text-2); font-size: var(--type-body); }
+.beside .attachments { padding-top: 0; border-top: 0; }
 .attachments h2 small { color: var(--text-3); font-weight: 400; }
 .attachments ul { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: var(--s2); list-style: none; }
 .attachment { display: grid; grid-template-columns: 36px minmax(0, 1fr) auto; align-items: center; gap: 10px; min-height: 52px; padding: 7px 10px 7px 8px; border: 1px solid var(--line); border-radius: var(--radius); color: var(--text-3); text-decoration: none; }
