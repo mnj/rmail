@@ -182,6 +182,9 @@ pub(super) struct Session {
     /// The addresses the authenticated user may send as: their own and the
     /// aliases that deliver to them (`db::sender_addresses`).
     sender_addresses: Vec<String>,
+    /// The aliases among them could not be read, so an address that is
+    /// missing may be the user's own.
+    aliases_unread: bool,
     /// Webmail on this host authenticated with the local submission secret
     /// (`X-RMAIL-WEBMAIL`); loopback traffic stands in for TLS.
     local_trusted: bool,
@@ -300,6 +303,7 @@ pub(crate) async fn process_stream_with_bindings(
         access: None,
         webmail_only,
         sender_addresses: Vec::new(),
+        aliases_unread: false,
         local_trusted: false,
         message_id: None,
         tx: Transaction::default(),
@@ -935,21 +939,49 @@ impl Session {
     }
 
     /// Record a successful authentication and the addresses `user` may send
-    /// as. Without the database (or if it fails) only their own address.
+    /// as. Without a database that is only their own.
     async fn signed_in(&mut self, access: Access) {
         let user = access.address();
         self.access = Some(access);
-        let db_path = self.db_path.clone();
-        let lookup = user.clone();
-        let addresses = tokio::task::spawn_blocking(move || {
-            db_path.and_then(|db_path| rmail_common::db::sender_addresses(&db_path, &lookup).ok())
+        self.sender_addresses = vec![user.clone()];
+        self.aliases_unread = self.db_path.is_some();
+        self.authenticated_user = Some(user);
+        self.read_aliases().await;
+    }
+
+    /// Read the aliases `authenticated_user` may send as, unless they are
+    /// known.
+    pub(super) async fn read_aliases(&mut self) {
+        let (true, Some(db_path), Some(user)) = (
+            self.aliases_unread,
+            self.db_path.clone(),
+            self.authenticated_user.clone(),
+        ) else {
+            return;
+        };
+        let read = tokio::task::spawn_blocking(move || {
+            rmail_common::db::sender_addresses(&db_path, &user)
         })
         .await
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| vec![user.clone()]);
-        self.sender_addresses = addresses;
-        self.authenticated_user = Some(user);
+        .unwrap_or_else(|error| Err(error.into()));
+        match read {
+            Ok(addresses) => {
+                self.sender_addresses = addresses;
+                self.aliases_unread = false;
+            }
+            Err(error) => {
+                session_log!(self, "error", "sender_addresses_unread", { "error": format!("{error:#}") });
+            }
+        }
+    }
+
+    /// The reply for a sender address that is not among the user's own.
+    pub(super) fn sender_refusal(&self, definite: &'static str) -> &'static str {
+        if self.aliases_unread {
+            "451 4.3.0 The addresses of this account cannot be looked up now"
+        } else {
+            definite
+        }
     }
 
     /// End the session (with 421) when the account it signed in to, or the
@@ -1130,6 +1162,7 @@ impl Session {
         self.generation = self.generation.wrapping_add(1);
         self.tx.mail_from = parsed.sender;
         if self.submitting() {
+            self.read_aliases().await;
             let user = self.authenticated_user.as_deref();
             let sender_matches_identity = self.tx.mail_from.as_deref().is_some_and(|sender| {
                 user.is_some()
@@ -1141,11 +1174,9 @@ impl Session {
             if !sender_matches_identity {
                 self.tx.mail_from = None;
                 self.tx.active = false;
-                return reply(
-                    reader,
-                    b"553 5.7.1 Sender address not owned by authenticated user\r\n",
-                )
-                .await;
+                let refusal =
+                    self.sender_refusal("553 5.7.1 Sender address not owned by authenticated user");
+                return reply(reader, format!("{refusal}\r\n").as_bytes()).await;
             }
             if user.is_some_and(|user| {
                 !submission_quota_available(user, self.security.submission_max_messages_per_minute)

@@ -231,10 +231,19 @@ impl Session {
             Ok(Some(targets)) => {
                 session_log!(self, "info", "rcpt_alias", { "rcpt": address, "targets": targets });
                 let lmtp = self.service == SmtpService::Lmtp;
+                if lmtp && targets.len() == 1 {
+                    match self.is_mailbox(address, &targets[0]).await {
+                        Err(()) => return Decision::Reject(TEMPORARY_ERROR),
+                        Ok(true) => {}
+                        Ok(false) => {
+                            return Decision::Reject(
+                                b"550 5.1.1 LMTP alias has a non-local target\r\n",
+                            );
+                        }
+                    }
+                }
                 return if lmtp && targets.len() != 1 {
                     Decision::Reject(b"550 5.1.1 LMTP alias must resolve to one local mailbox\r\n")
-                } else if lmtp && !self.all_local(&targets).await {
-                    Decision::Reject(b"550 5.1.1 LMTP alias has a non-local target\r\n")
                 } else if targets.is_empty() {
                     Decision::Reject(b"550 5.1.1 Alias has no targets\r\n")
                 } else if targets.len() > room {
@@ -263,11 +272,18 @@ impl Session {
             Err(()) => Decision::Reject(TEMPORARY_ERROR),
             Ok(Some(target)) => {
                 session_log!(self, "info", "rcpt_catchall", { "rcpt": address, "target": target });
-                if self.service == SmtpService::Lmtp
-                    && !self.all_local(std::slice::from_ref(&target)).await
-                {
-                    Decision::Reject(b"550 5.1.1 LMTP catchall has a non-local target\r\n")
-                } else if room == 0 {
+                if self.service == SmtpService::Lmtp {
+                    match self.is_mailbox(address, &target).await {
+                        Err(()) => return Decision::Reject(TEMPORARY_ERROR),
+                        Ok(true) => {}
+                        Ok(false) => {
+                            return Decision::Reject(
+                                b"550 5.1.1 LMTP catchall has a non-local target\r\n",
+                            );
+                        }
+                    }
+                }
+                if room == 0 {
                     Decision::Reject(TOO_MANY_RECIPIENTS)
                 } else {
                     Decision::Accept {
@@ -318,19 +334,21 @@ impl Session {
         }
     }
 
-    /// Every target is a local mailbox (LMTP never relays).
-    async fn all_local(&self, targets: &[String]) -> bool {
+    /// Whether `target`, which `address` leads to, is a mailbox here (LMTP
+    /// never relays).
+    async fn is_mailbox(&self, address: &str, target: &str) -> Result<bool, ()> {
         let Some(db_path) = self.db_path.clone() else {
-            return false;
+            return Ok(false);
         };
-        let targets = targets.to_vec();
-        tokio::task::spawn_blocking(move || {
-            targets.iter().all(|target| {
-                db::get_mailbox(&db_path, target).is_ok_and(|mailbox| mailbox.is_some())
-            })
+        let target = target.to_string();
+        self.lookup(address, "target", move || {
+            // Not an address, so nobody's.
+            if rmail_common::domain::canonicalize_mailbox_address(&target).is_err() {
+                return Ok(false);
+            }
+            db::mailbox_exists(db_path, &target)
         })
         .await
-        .unwrap_or(false)
     }
 }
 

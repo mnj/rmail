@@ -638,3 +638,63 @@ pub fn but_free_space(mut checks: serde_json::Value) -> serde_json::Value {
     }
     checks
 }
+
+/// A database nobody can read while this lives, as during a restore or on a
+/// disk that hangs. Connections in use must have been given back.
+pub struct Unreadable(rusqlite::Connection);
+
+impl Unreadable {
+    pub fn new(path: &std::path::Path) -> Self {
+        // Readers of a database in WAL mode never wait. The copy is not in
+        // that mode, and the pool opens it once the file is another.
+        let copy = path.with_extension("copy");
+        rusqlite::Connection::open(path)
+            .and_then(|conn| conn.execute("VACUUM INTO ?1", [copy.to_string_lossy()]))
+            .unwrap();
+        for log in ["-wal", "-shm"] {
+            let mut name = path.as_os_str().to_owned();
+            name.push(log);
+            let _ = std::fs::remove_file(name);
+        }
+        std::fs::rename(&copy, path).unwrap();
+        let conn = rusqlite::Connection::open(path).unwrap();
+        conn.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        Self(conn)
+    }
+
+    pub fn release(self) {
+        self.0.execute_batch("COMMIT").unwrap();
+    }
+}
+
+/// A column that queries cannot find for now, so that those which need it
+/// fail while the rest of the database is read as usual.
+pub struct SetAside<'a> {
+    path: &'a std::path::Path,
+    table: &'a str,
+    column: &'a str,
+}
+
+impl<'a> SetAside<'a> {
+    pub fn new(path: &'a std::path::Path, table: &'a str, column: &'a str) -> Self {
+        let this = Self {
+            path,
+            table,
+            column,
+        };
+        this.rename(column, "set_aside");
+        this
+    }
+
+    pub fn put_back(self) {
+        self.rename("set_aside", self.column);
+    }
+
+    fn rename(&self, from: &str, to: &str) {
+        let table = self.table;
+        crate::sqlite_pool::connection(self.path)
+            .unwrap()
+            .execute_batch(&format!("ALTER TABLE {table} RENAME COLUMN {from} TO {to}"))
+            .unwrap();
+    }
+}
