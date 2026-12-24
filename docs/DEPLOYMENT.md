@@ -1791,7 +1791,8 @@ permanent and asks first. Mail deleted from someone else's shared folder goes to
 and only the owner can bring it back. An Undo that could not reach the server offers **Try again**.
 Sending waits ten seconds for **Undo** unless the user has
 chosen another delay under **Settings → Writing**. When the server can't be reached, a bar says so
-until it answers again.
+until it answers again. When the session ends while a message is being written, the message is kept in
+the page (not with single sign-on, which leaves it) until the same user signs in there again.
 
 The web apps' own files are served compressed (Brotli or gzip, made by `bun run build` next to each
 file in `dist`) and cached by browsers: files under `/assets/` for good, as their names change with
@@ -1939,10 +1940,30 @@ under **Encryption** in webmail. Nothing needs enabling.
   Signing with S/MIME uses the certificate for the From address.
 - Signatures are checked when a signed message is opened; encrypted mail is decrypted on request,
   after the passphrase (keys stay unlocked until the tab is closed). Mail encrypted to someone is
-  also encrypted to the sender, so the Sent copy can be read. Drafts are saved unencrypted, and
-  encrypted mail cannot have Bcc recipients (whose keys would show). Decrypted HTML is shown
+  also encrypted to the sender, so the Sent copy can be read. Encrypted mail cannot have Bcc
+  recipients (whose keys would show). Decrypted HTML is shown
   under a policy that loads nothing from the network. Lines in the headers inside a signed or
   encrypted message that are no header fields are listed above the message, up to 1000 characters.
+- Whether a message is to be signed or encrypted, and with which kind of key, is kept with its draft
+  and holds until the message is sent or its author changes it: on another device, after an undone or
+  cancelled sending, and after another program has edited the draft (webmail says so then). When it
+  is not known any more what was chosen, webmail asks before it sends. When in doubt it asks once too
+  often: another program's draft can be taken for one that is gone, above all when it has the same
+  subject or goes to the same people. For 30 days after a draft was found to be gone, one with
+  nothing in common can be, too. When the chosen kind of key is gone, or the keys cannot be loaded,
+  nothing is sent.
+- When a draft is open in two windows and one chooses more protection, or sends it so, the other sends
+  nothing before its user has been told. A page that was loaded before an update that brought this
+  cannot send a draft that is to be signed or encrypted; it asks to be loaded again.
+- A draft is stored unencrypted until the message is sent, also that of a message to be encrypted;
+  webmail says so beside the choice. The draft goes away when the message is sent. While the mailbox
+  is busy that is tried again for about half an hour, as is keeping the copy in Sent, and the user is
+  told what is still open.
+- The choice is in the draft's header (`X-Rmail-Draft-Protection`), which stays in the account: the
+  submission service, JMAP and ActiveSync take it off before a message goes out. They refuse a draft
+  that is to be signed or encrypted and is not (SMTP `554 5.7.1`, JMAP `forbiddenToSend`, ActiveSync
+  status 120), as another mail app cannot know of the choice: send it from webmail, or choose "Not
+  signed" there first. A mail app that writes the draft anew and sends that itself is not stopped.
 - A signature counts as the sender's (green) only when the address in the key or the certificate is
   the one shown above the message. A valid signature by anybody else says that the signer is not the
   sender, and on a message without a valid sender address no signature counts. When the address is
@@ -2056,7 +2077,8 @@ everyone has it or the sender got it back. If the notice cannot be stored, becau
 mailbox is full, say, it is tried again every hour.
 
 Webmail lists all of these under Settings → Scheduled and shared files, with the reason for a delay.
-A message can be taken back as a draft until it is handed over; one that may have been sent can
+A message can be taken back as a draft until it is handed over (an encrypted one is opened with the
+user's key to be edited); one that may have been sent can
 only be stopped from being sent again. The worker hands over four messages at a time, one of each
 user, so a user with many due messages does not hold up the others; one that takes longer than 30
 seconds makes room for another, up to 32 of them. When it is stopped it finishes those first, for

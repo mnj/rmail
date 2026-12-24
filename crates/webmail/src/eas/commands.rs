@@ -1641,7 +1641,15 @@ fn send(
         }
     };
     let message = crate::outgoing::with_crlf(&message);
-    let wire = crate::outgoing::without_bcc(&message);
+    // A draft that webmail was to encrypt does not go as it is.
+    let message = match rmail_common::draft_protection::for_sending(message) {
+        Ok(message) => message,
+        Err(error) => {
+            webmail_log!("warn", "activesync_send_failed", { "address": account.user.address, "error": error.to_string() });
+            return Ok(failure("120"));
+        }
+    };
+    let wire = crate::outgoing::without_private(&message);
     let user = account.user.address.clone();
     let mail_root = account.state.mail_root.clone();
     let sent = tokio::runtime::Handle::current().block_on(rmail_common::local_submit::submit_as(

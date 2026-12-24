@@ -112,7 +112,7 @@ export function EncryptionSettings({ crypto }: { crypto: Crypto }) {
     asked.current = false;
     addButton.current?.focus();
   }, [busy]);
-  if (!state) return <Section title="Encryption"><p className="muted">Loading…</p></Section>;
+  if (!state) return <Section title="Encryption"><p className="muted">Loading…</p>{error && <p className="error small" role="alert">{error}</p>}</Section>;
   const storage = state.storage;
   const passphraseOk = passphrase.length >= 8 && passphrase === again;
 
@@ -155,7 +155,15 @@ export function EncryptionSettings({ crypto }: { crypto: Crypto }) {
     await run(() => keys.removeKey(api, address, storage, key.id));
   }
   async function move(to: keys.Storage) {
-    await run(() => keys.moveKeys(api, address, state!, to));
+    await run(async () => {
+      try {
+        await keys.moveKeys(api, address, state!, to);
+      } catch (err) {
+        // It may have got half-way: show where they are, not where they were.
+        await reload();
+        throw err;
+      }
+    });
   }
 
   const passphraseFields = (label = 'Passphrase to lock it') => (

@@ -50,5 +50,5 @@
 @media (pointer: coarse) and (max-width: 480px) {
   .compose > footer { column-gap: 0; }
   /* Closing saves a draft too, and its place is needed. */
-  .compose > footer > .secondary { display: none; }
+  .compose-end > .secondary { display: none; }
 }

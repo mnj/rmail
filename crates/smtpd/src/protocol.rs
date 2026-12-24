@@ -776,6 +776,170 @@ pub(crate) fn parse_rcpt_to_args(args: &str, smtp_utf8: bool) -> Result<RcptToAr
     })
 }
 
+use tokio::io::{AsyncBufRead, AsyncBufReadExt};
+
+/// RFC 5321 section 4.5.3.1.4: command line including CRLF.
+pub(crate) const MAX_COMMAND_LINE_BYTES: usize = 512;
+/// MAIL grows by the advertised extensions' allowances: SIZE (RFC 1870,
+/// +26), ENVID/RET (RFC 3461, +100), AUTH= (RFC 4954, +500), MT-PRIORITY
+/// (RFC 6710, +15), BY (RFC 2852, +17) and a margin for the keyword-only
+/// parameters (BODY=, SMTPUTF8, REQUIRETLS).
+pub(crate) const MAX_MAIL_LINE_BYTES: usize =
+    MAX_COMMAND_LINE_BYTES + 26 + 100 + 500 + 15 + 17 + 50;
+/// RCPT grows by 500 for NOTIFY and ORCPT (RFC 3461 section 4).
+pub(crate) const MAX_RCPT_LINE_BYTES: usize = MAX_COMMAND_LINE_BYTES + 500;
+/// Largest RFC 5321 path, including the angle brackets (section 4.5.3.1.3).
+const MAX_PATH_BYTES: usize = 256;
+
+/// Line length limit for a command; AUTH lines are bounded separately.
+pub(crate) fn command_line_limit(command: &Command<'_>) -> usize {
+    match command {
+        Command::Mail(_) => MAX_MAIL_LINE_BYTES,
+        Command::Rcpt(_) => MAX_RCPT_LINE_BYTES,
+        // IMAP URLs with long mailbox names exceed 512 octets.
+        Command::Auth(_) | Command::Burl(_) => MAX_AUTH_LINE_BYTES,
+        _ => MAX_COMMAND_LINE_BYTES,
+    }
+}
+pub(crate) const MAX_AUTH_LINE_BYTES: usize = 12 * 1024;
+pub(crate) const SMTP_SASL_MECHANISMS: &[&str] = &[
+    "PLAIN",
+    "LOGIN",
+    "SCRAM-SHA-256",
+    "SCRAM-SHA-256-PLUS",
+    "OAUTHBEARER",
+    "XOAUTH2",
+];
+/// Mechanisms that need TLS channel-binding data (RFC 5802 section 6).
+pub(crate) const CHANNEL_BINDING_MECHANISMS: &[&str] = &["SCRAM-SHA-256-PLUS"];
+
+pub(crate) fn validate_sasl_mechanisms(
+    configured: &[String],
+    oauth_configured: bool,
+) -> anyhow::Result<()> {
+    if configured.is_empty() {
+        anyhow::bail!("security.smtp_sasl_mechanisms must not be empty");
+    }
+    let mut seen = Vec::new();
+    for mechanism in configured {
+        let canonical = SMTP_SASL_MECHANISMS
+            .iter()
+            .copied()
+            .find(|supported| supported.eq_ignore_ascii_case(mechanism))
+            .ok_or_else(|| anyhow::anyhow!("unsupported SMTP SASL mechanism {mechanism:?}"))?;
+        if seen.contains(&canonical) {
+            anyhow::bail!("duplicate SMTP SASL mechanism {canonical:?}");
+        }
+        seen.push(canonical);
+    }
+    if !oauth_configured
+        && seen
+            .iter()
+            .any(|mechanism| matches!(*mechanism, "OAUTHBEARER" | "XOAUTH2"))
+    {
+        anyhow::bail!("OAuth SMTP SASL mechanisms require security.oauth configuration");
+    }
+    Ok(())
+}
+
+/// Configured mechanisms in configuration order. Channel-binding
+/// mechanisms are left out unless the session has TLS binding data.
+pub(crate) fn advertised_sasl_mechanisms(
+    configured: &[String],
+    channel_binding_available: bool,
+) -> String {
+    configured
+        .iter()
+        .filter_map(|configured| {
+            SMTP_SASL_MECHANISMS
+                .iter()
+                .copied()
+                .find(|supported| supported.eq_ignore_ascii_case(configured))
+        })
+        .filter(|mechanism| {
+            channel_binding_available || !CHANNEL_BINDING_MECHANISMS.contains(mechanism)
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AuthArgs<'a> {
+    pub(crate) mechanism: &'a str,
+    pub(crate) initial_response: Option<&'a str>,
+}
+
+pub(crate) fn parse_auth_args(args: &str) -> Option<AuthArgs<'_>> {
+    let mut parts = args.split_ascii_whitespace();
+    let mechanism = parts.next()?;
+    let initial_response = parts.next();
+    if parts.next().is_some()
+        || mechanism.is_empty()
+        || !mechanism
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+    {
+        return None;
+    }
+    Some(AuthArgs {
+        mechanism,
+        initial_response,
+    })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum BoundedLine {
+    Eof,
+    Line(Vec<u8>),
+    /// With its start, which says what follows (see [`announced_chunk`]).
+    TooLong(Vec<u8>),
+}
+
+/// How much of a line that is too long is kept: more than a verb and a size.
+const START_KEPT: usize = 64;
+
+pub(crate) async fn read_bounded_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    limit: usize,
+) -> std::io::Result<BoundedLine> {
+    let mut line = Vec::new();
+    let mut too_long = false;
+    loop {
+        let (consumed, newline) = {
+            let available = reader.fill_buf().await?;
+            if available.is_empty() {
+                return if too_long {
+                    Ok(BoundedLine::TooLong(line))
+                } else if line.is_empty() {
+                    Ok(BoundedLine::Eof)
+                } else {
+                    Ok(BoundedLine::Line(line))
+                };
+            }
+            let consumed = available
+                .iter()
+                .position(|byte| *byte == b'\n')
+                .map_or(available.len(), |index| index + 1);
+            if !too_long {
+                line.extend_from_slice(&available[..consumed]);
+                if line.len() > limit {
+                    too_long = true;
+                    line.truncate(START_KEPT);
+                }
+            }
+            (consumed, available[..consumed].ends_with(b"\n"))
+        };
+        reader.consume(consumed);
+        if newline {
+            return if too_long {
+                Ok(BoundedLine::TooLong(line))
+            } else {
+                Ok(BoundedLine::Line(line))
+            };
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1344,168 +1508,5 @@ mod tests {
         assert!(
             validate_sasl_mechanisms(&["PLAIN".to_string(), "plain".to_string()], false).is_err()
         );
-    }
-}
-use tokio::io::{AsyncBufRead, AsyncBufReadExt};
-
-/// RFC 5321 section 4.5.3.1.4: command line including CRLF.
-pub(crate) const MAX_COMMAND_LINE_BYTES: usize = 512;
-/// MAIL grows by the advertised extensions' allowances: SIZE (RFC 1870,
-/// +26), ENVID/RET (RFC 3461, +100), AUTH= (RFC 4954, +500), MT-PRIORITY
-/// (RFC 6710, +15), BY (RFC 2852, +17) and a margin for the keyword-only
-/// parameters (BODY=, SMTPUTF8, REQUIRETLS).
-pub(crate) const MAX_MAIL_LINE_BYTES: usize =
-    MAX_COMMAND_LINE_BYTES + 26 + 100 + 500 + 15 + 17 + 50;
-/// RCPT grows by 500 for NOTIFY and ORCPT (RFC 3461 section 4).
-pub(crate) const MAX_RCPT_LINE_BYTES: usize = MAX_COMMAND_LINE_BYTES + 500;
-/// Largest RFC 5321 path, including the angle brackets (section 4.5.3.1.3).
-const MAX_PATH_BYTES: usize = 256;
-
-/// Line length limit for a command; AUTH lines are bounded separately.
-pub(crate) fn command_line_limit(command: &Command<'_>) -> usize {
-    match command {
-        Command::Mail(_) => MAX_MAIL_LINE_BYTES,
-        Command::Rcpt(_) => MAX_RCPT_LINE_BYTES,
-        // IMAP URLs with long mailbox names exceed 512 octets.
-        Command::Auth(_) | Command::Burl(_) => MAX_AUTH_LINE_BYTES,
-        _ => MAX_COMMAND_LINE_BYTES,
-    }
-}
-pub(crate) const MAX_AUTH_LINE_BYTES: usize = 12 * 1024;
-pub(crate) const SMTP_SASL_MECHANISMS: &[&str] = &[
-    "PLAIN",
-    "LOGIN",
-    "SCRAM-SHA-256",
-    "SCRAM-SHA-256-PLUS",
-    "OAUTHBEARER",
-    "XOAUTH2",
-];
-/// Mechanisms that need TLS channel-binding data (RFC 5802 section 6).
-pub(crate) const CHANNEL_BINDING_MECHANISMS: &[&str] = &["SCRAM-SHA-256-PLUS"];
-
-pub(crate) fn validate_sasl_mechanisms(
-    configured: &[String],
-    oauth_configured: bool,
-) -> anyhow::Result<()> {
-    if configured.is_empty() {
-        anyhow::bail!("security.smtp_sasl_mechanisms must not be empty");
-    }
-    let mut seen = Vec::new();
-    for mechanism in configured {
-        let canonical = SMTP_SASL_MECHANISMS
-            .iter()
-            .copied()
-            .find(|supported| supported.eq_ignore_ascii_case(mechanism))
-            .ok_or_else(|| anyhow::anyhow!("unsupported SMTP SASL mechanism {mechanism:?}"))?;
-        if seen.contains(&canonical) {
-            anyhow::bail!("duplicate SMTP SASL mechanism {canonical:?}");
-        }
-        seen.push(canonical);
-    }
-    if !oauth_configured
-        && seen
-            .iter()
-            .any(|mechanism| matches!(*mechanism, "OAUTHBEARER" | "XOAUTH2"))
-    {
-        anyhow::bail!("OAuth SMTP SASL mechanisms require security.oauth configuration");
-    }
-    Ok(())
-}
-
-/// Configured mechanisms in configuration order. Channel-binding
-/// mechanisms are left out unless the session has TLS binding data.
-pub(crate) fn advertised_sasl_mechanisms(
-    configured: &[String],
-    channel_binding_available: bool,
-) -> String {
-    configured
-        .iter()
-        .filter_map(|configured| {
-            SMTP_SASL_MECHANISMS
-                .iter()
-                .copied()
-                .find(|supported| supported.eq_ignore_ascii_case(configured))
-        })
-        .filter(|mechanism| {
-            channel_binding_available || !CHANNEL_BINDING_MECHANISMS.contains(mechanism)
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct AuthArgs<'a> {
-    pub(crate) mechanism: &'a str,
-    pub(crate) initial_response: Option<&'a str>,
-}
-
-pub(crate) fn parse_auth_args(args: &str) -> Option<AuthArgs<'_>> {
-    let mut parts = args.split_ascii_whitespace();
-    let mechanism = parts.next()?;
-    let initial_response = parts.next();
-    if parts.next().is_some()
-        || mechanism.is_empty()
-        || !mechanism
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
-    {
-        return None;
-    }
-    Some(AuthArgs {
-        mechanism,
-        initial_response,
-    })
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum BoundedLine {
-    Eof,
-    Line(Vec<u8>),
-    /// With its start, which says what follows (see [`announced_chunk`]).
-    TooLong(Vec<u8>),
-}
-
-/// How much of a line that is too long is kept: more than a verb and a size.
-const START_KEPT: usize = 64;
-
-pub(crate) async fn read_bounded_line<R: AsyncBufRead + Unpin>(
-    reader: &mut R,
-    limit: usize,
-) -> std::io::Result<BoundedLine> {
-    let mut line = Vec::new();
-    let mut too_long = false;
-    loop {
-        let (consumed, newline) = {
-            let available = reader.fill_buf().await?;
-            if available.is_empty() {
-                return if too_long {
-                    Ok(BoundedLine::TooLong(line))
-                } else if line.is_empty() {
-                    Ok(BoundedLine::Eof)
-                } else {
-                    Ok(BoundedLine::Line(line))
-                };
-            }
-            let consumed = available
-                .iter()
-                .position(|byte| *byte == b'\n')
-                .map_or(available.len(), |index| index + 1);
-            if !too_long {
-                line.extend_from_slice(&available[..consumed]);
-                if line.len() > limit {
-                    too_long = true;
-                    line.truncate(START_KEPT);
-                }
-            }
-            (consumed, available[..consumed].ends_with(b"\n"))
-        };
-        reader.consume(consumed);
-        if newline {
-            return if too_long {
-                Ok(BoundedLine::TooLong(line))
-            } else {
-                Ok(BoundedLine::Line(line))
-            };
-        }
     }
 }

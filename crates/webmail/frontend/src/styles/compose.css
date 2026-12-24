@@ -36,7 +36,7 @@
 .file-chip button { display: grid; place-items: center; min-width: 24px; min-height: 24px; padding: 0; border: 0; border-radius: var(--radius-small); background: none; color: var(--text-3); }
 .file-chip button:hover { background: var(--hover); color: var(--text); }
 .compose-error { padding: 0 16px 8px; }
-.compose > footer { display: flex; align-items: center; gap: 4px; padding: 10px 12px; border-top: 1px solid var(--line); }
+.compose > footer { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 4px; padding: 10px 12px; border-top: 1px solid var(--line); }
 .drop-hint { display: flex; align-items: center; gap: var(--s2); margin: 0 16px 8px; padding: 10px 12px; border-radius: var(--radius); background: var(--accent-tint); color: var(--accent-ink); font-size: var(--type-label); }
 .send-group { gap: 1px; margin-right: 4px; }
 .send-group .primary:first-child { border-radius: var(--radius) 0 0 var(--radius); }
@@ -46,10 +46,12 @@
 .send-later { min-width: 260px; }
 .later-custom { display: flex; gap: 6px; margin-top: 4px; padding: 6px; border-top: 1px solid var(--line); }
 .later-custom input { flex: 1; }
+.compose-end { display: inline-flex; align-items: center; gap: 4px; margin-left: auto; }
 .save-state { white-space: nowrap; }
 .compose-security { display: inline-flex; align-items: center; gap: 4px; color: var(--text-3); }
 .compose-security.on { color: var(--accent-ink); }
 .compose-security select { min-height: var(--control-small); padding: 2px 4px; font-size: var(--type-label); }
+.draft-note { margin: 0; padding: 0 16px 8px; color: var(--text-2); font-size: var(--type-label); }
 .link-offer { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2); margin: 0 16px 8px; padding: 8px 12px; border: 1px solid var(--info-line); border-radius: var(--radius); background: var(--info-bg); color: var(--info-ink); font-size: var(--type-label); }
 .link-offer > span { flex: 1; min-width: 12em; overflow-wrap: anywhere; }
 .link-offer progress { flex: 1; min-width: 8em; }
@@ -101,6 +103,5 @@
   .shell:has(.compose-bar) .compose-float { bottom: 72px; }
   .compose > footer { padding: 8px 8px calc(8px + env(safe-area-inset-bottom)); }
   .save-state { display: none; }
-  .compose > footer { flex-wrap: wrap; row-gap: 8px; }
   .compose-security { order: 10; flex-basis: 100%; padding-left: 8px; }
 }

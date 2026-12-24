@@ -721,7 +721,7 @@ async fn a_forwarded_message_does_not_tell_who_got_it_secretly() {
         &state.mail_root,
         domain,
         localpart,
-        b"From: user@example.test\r\nTo: ann@x.test\r\nBcc: hidden@x.test\r\nSubject: Sent\r\n\r\nText\r\n",
+        b"From: user@example.test\r\nTo: ann@x.test\r\nBcc: hidden@x.test\r\nX-Rmail-Draft-Protection: sign\r\nSubject: Sent\r\n\r\nText\r\n",
     )
     .unwrap();
     let found = client.one("Email/query", json!({})).await;
@@ -755,7 +755,9 @@ async fn a_forwarded_message_does_not_tell_who_got_it_secretly() {
         .decoded(&data);
     let attached = String::from_utf8(attached).unwrap();
     assert!(
-        attached.contains("Subject: Sent") && !attached.contains("hidden@"),
+        attached.contains("Subject: Sent")
+            && !attached.contains("hidden@")
+            && !attached.contains("X-Rmail-Draft"),
         "{attached}"
     );
     assert!(

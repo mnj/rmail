@@ -32,7 +32,7 @@ const USER: &str = "user@example.test";
 const WAIT: Duration = Duration::from_secs(5);
 
 /// A lock on a database until this is dropped.
-struct Held(Connection);
+pub(crate) struct Held(Connection);
 
 impl Drop for Held {
     fn drop(&mut self) {
@@ -48,18 +48,18 @@ fn hold(path: &Path, begin: &str) -> Held {
 }
 
 /// Keep others from writing, as a long import does.
-fn hold_writes(path: &Path) -> Held {
+pub(crate) fn hold_writes(path: &Path) -> Held {
     hold(path, "BEGIN IMMEDIATE")
 }
 
 /// Keep others from reading as well, as a commit to a slow disk does.
-fn hold_all(path: &Path) -> Held {
+pub(crate) fn hold_all(path: &Path) -> Held {
     hold(path, "BEGIN EXCLUSIVE")
 }
 
 /// Readers of a database in WAL mode wait only while it is recovered or
 /// replaced. A copy without the log, put in its place, stands in for that.
-fn without_log(path: &Path) {
+pub(crate) fn without_log(path: &Path) {
     let copy = path.with_extension("copy");
     Connection::open(path)
         .unwrap()

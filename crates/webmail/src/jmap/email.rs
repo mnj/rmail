@@ -1345,7 +1345,7 @@ pub(crate) fn set_inner(
                 };
                 // A forwarded message does not tell who got it secretly.
                 Some(if blob::is_message(blob_id) {
-                    crate::outgoing::without_bcc(&data)
+                    crate::outgoing::without_private(&data)
                 } else {
                     data
                 })

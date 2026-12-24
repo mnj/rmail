@@ -23,14 +23,15 @@ export function useApi(onUnauthorized: () => void, onSetupRequired?: () => void)
       const text = await res.text();
       // Errors meant for the user come as {"error": "..."}; show just that.
       let message = text || res.statusText;
+      let more: Record<string, unknown> | undefined;
       try {
         const parsed = JSON.parse(text);
-        if (parsed && typeof parsed.error === 'string') message = parsed.error;
+        if (parsed && typeof parsed.error === 'string') { message = parsed.error; more = parsed; }
         else if (parsed && parsed.two_factor === true) message = 'two_factor';
         // The domain started requiring 2FA while the app was open.
         if (res.status === 403 && parsed && parsed.two_factor_setup === true) onSetupRequired?.();
       } catch { /* plain text */ }
-      throw new ApiError(message, res.status);
+      throw new ApiError(message, res.status, more);
     }
     if (res.status === 204 || res.status === 201) return undefined as T;
     const type = res.headers.get('content-type') || '';

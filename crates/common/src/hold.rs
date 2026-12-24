@@ -95,6 +95,10 @@ pub struct Held {
     /// before what else they are still to get about the event.
     #[serde(default)]
     pub about: Option<About>,
+    /// How its author chose to protect it, for when it becomes a draft again
+    /// (`crate::draft_protection`).
+    #[serde(default)]
+    pub draft_protection: Option<String>,
 }
 
 /// A recipient the message will not be sent to any more, and why.

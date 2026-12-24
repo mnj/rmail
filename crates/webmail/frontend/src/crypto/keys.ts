@@ -79,8 +79,9 @@ export async function moveKeys(api: Api, owner: string, state: CryptoState, to: 
       for (const key of state.keys) await saveKey(api, owner, 'server', key);
     } catch (err) {
       // Back to the browser, where the keys still are (the server drops what it got).
-      await api('/api/crypto', { method: 'PUT', body: JSON.stringify({ storage: 'browser' }) }).catch(() => undefined);
-      throw err;
+      const back = await api('/api/crypto', { method: 'PUT', body: JSON.stringify({ storage: 'browser' }) }).then(() => true, () => false);
+      if (back) throw err;
+      throw new Error(`${(err as Error).message} The server may have some of your keys now. All of them are still in this browser: choose “In this browser only” to go on with those.`);
     }
     for (const key of state.keys) await tx('readwrite', (store) => store.delete(`${owner}\u0000${key.id}`));
   } else {

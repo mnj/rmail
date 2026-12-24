@@ -14,13 +14,13 @@ use axum::{Json, Router};
 use base64::Engine;
 use rmail_common::compose::{self, Outgoing, OutgoingAttachment};
 use rmail_common::compose_html::{self, DataImages};
+use rmail_common::draft_protection::{self, Noted};
 use rmail_common::message_size::{max_attachment_bytes, max_message_bytes, megabytes};
-use rmail_common::{
-    compose_store, folder_view, hold,
-    imap_state::{self, Listed},
-};
+use rmail_common::{compose_store, folder_view, hold, imap_state};
 use serde::{Deserialize, Serialize};
 
+use super::after_sending::{self, Answered, Chosen, OldDraft, Rest};
+use super::draft_choices::{self, DraftProtection, Drafts, Requested};
 use super::{Session, Shared, blocking, internal_error};
 use crate::jmap::identity;
 use crate::outgoing::special_folder;
@@ -141,6 +141,84 @@ struct ComposeRequest {
     /// `/api/compose/entity` made of this request; sent as it is.
     #[serde(default)]
     entity: Option<String>,
+    /// How the message is to be protected. The browser does it: here this is
+    /// kept with a draft, and nothing is sent that is not protected like that.
+    #[serde(default)]
+    protection: Option<Requested>,
+    /// What was chosen in another window, if the user was told: `protection`
+    /// is what they decided after that.
+    #[serde(default)]
+    seen_protection: Option<Requested>,
+}
+
+/// How a message is to be protected, as the window has it that it comes from.
+struct Wanted {
+    /// `None` from a page that was loaded before the server knew of this.
+    chosen: Option<Noted>,
+    seen: Option<Noted>,
+}
+
+impl Wanted {
+    fn of(input: &ComposeRequest) -> Self {
+        Wanted {
+            chosen: input.protection.as_ref().map(Requested::noted),
+            seen: input.seen_protection.as_ref().map(Requested::noted),
+        }
+    }
+
+    /// What another window chose for the draft since, when this one has less
+    /// and its user does not know.
+    fn missed(&self, draft: Chosen) -> Option<Noted> {
+        let Chosen::Since(Some(theirs)) = draft else {
+            return None;
+        };
+        (self.seen != Some(theirs) && !self.chosen?.covers(theirs)).then_some(theirs)
+    }
+}
+
+/// Why a message is not sent that is not protected as was chosen.
+#[derive(Debug)]
+enum NotSent {
+    /// The page cannot say how it is to be protected.
+    OldPage,
+    ChangedElsewhere(Noted),
+}
+
+impl std::fmt::Display for NotSent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            NotSent::OldPage => {
+                "Nothing was sent: this message may have to be signed or encrypted, and this page \
+                 is from before the server was updated. Save the draft, load the page again and \
+                 send it from Drafts"
+            }
+            NotSent::ChangedElsewhere(_) => {
+                "Nothing was sent: this draft was changed, sent or deleted elsewhere. Check how it is to \
+                 be protected"
+            }
+        })
+    }
+}
+
+impl std::error::Error for NotSent {}
+
+/// What was chosen for the draft that `message` replaces.
+fn chosen_before(
+    state: &Shared,
+    session: &Session,
+    draft: &OldDraft,
+    message: &[u8],
+    wanted: &Wanted,
+) -> anyhow::Result<Chosen> {
+    let (root, domain, local) = (&state.mail_root, &session.domain, &session.localpart);
+    let folder = special_folder(root, domain, local, "\\Drafts", "Drafts")?;
+    let drafts = Drafts {
+        root,
+        domain,
+        local,
+        folder: &folder,
+    };
+    draft.chosen(drafts, message, wanted.chosen.is_none())
 }
 
 /// The user's identities (creating the default one the first time).
@@ -261,24 +339,6 @@ fn outgoing(
     Ok((message, mail_from, input.source, draft))
 }
 
-/// The draft a message replaces.
-struct OldDraft {
-    uid: u64,
-    uidvalidity: Option<u64>,
-}
-
-impl OldDraft {
-    /// Best effort: it may be gone, or Drafts another folder by now.
-    fn delete(&self, root: &std::path::Path, domain: &str, local: &str, drafts: &str) {
-        let listed = Listed {
-            mailbox: drafts,
-            uidvalidity: self.uidvalidity,
-            uids: &[self.uid],
-        };
-        let _ = imap_state::delete_messages(root, domain, local, listed);
-    }
-}
-
 fn rejected(status: StatusCode, message: impl Into<String>) -> Response {
     (status, message.into()).into_response()
 }
@@ -334,13 +394,32 @@ async fn send(app: State<Shared>, headers: HeaderMap, body: Body) -> Response {
         Ok(at) => at,
         Err(error) => return rejected(StatusCode::UNPROCESSABLE_ENTITY, error),
     };
+    let wanted = Wanted::of(&input);
     let prepared = {
         let (state, session) = (state.clone(), session.clone());
         blocking(move || {
             let (message, mail_from, source, draft) = outgoing(&state, &session, input)?;
             let recipients = message.envelope_recipients()?;
             let wire = compose::build(&message, false, None)?;
+            // What was chosen is done, or nothing is sent.
+            let mut chosen = wanted.chosen;
+            match chosen {
+                Some(Noted::Choice(choice)) => draft_protection::check(&choice, &wire.bytes)?,
+                Some(Noted::Unclear) => return Err(draft_protection::NotDone.into()),
+                None => {}
+            }
             let copy = compose::build(&message, true, Some(&wire.message_id))?;
+            if let Some(draft) = &draft {
+                let before = chosen_before(&state, &session, draft, &copy.bytes, &wanted)?;
+                if let (None, Chosen::Here(there) | Chosen::Since(there)) = (chosen, before) {
+                    if there.is_some_and(|noted| !noted.is_done(&wire.bytes)) {
+                        return Err(NotSent::OldPage.into());
+                    }
+                    chosen = there;
+                } else if let Some(theirs) = wanted.missed(before) {
+                    return Err(NotSent::ChangedElsewhere(theirs).into());
+                }
+            }
             let named: Vec<String> = message
                 .to
                 .iter()
@@ -357,11 +436,13 @@ async fn send(app: State<Shared>, headers: HeaderMap, body: Body) -> Response {
                 draft,
                 named,
                 message.subject,
+                chosen,
             ))
         })
         .await
     };
-    let (recipients, mail_from, wire, copy, source, draft, named, subject) = match prepared {
+    let (recipients, mail_from, wire, copy, source, draft, named, subject, chosen) = match prepared
+    {
         Ok(prepared) => prepared,
         Err(error) => return not_composed(error),
     };
@@ -380,6 +461,18 @@ async fn send(app: State<Shared>, headers: HeaderMap, body: Body) -> Response {
     if wire.bytes.len() > max_message_bytes() {
         return rejected(StatusCode::PAYLOAD_TOO_LARGE, too_large("message"));
     }
+    let rest = Rest {
+        encrypted: draft_protection::is_encrypted(&wire.bytes),
+        copy: copy.bytes,
+        draft,
+        sent_as: chosen,
+        recipients: named,
+        answered: source.map(|source| Answered {
+            folder: source.folder,
+            uid: source.uid,
+            forwarded: source.kind == "forward",
+        }),
+    };
     let mut scheduled = None;
     if let Some(release_at) = release_at {
         let held = {
@@ -396,6 +489,10 @@ async fn send(app: State<Shared>, headers: HeaderMap, body: Body) -> Response {
                         mail_from,
                         recipients,
                         release_at,
+                        draft_protection: chosen.and_then(|chosen| match chosen {
+                            Noted::Choice(choice) => Some(choice.to_string()),
+                            Noted::Unclear => None,
+                        }),
                         ..Default::default()
                     },
                     &data,
@@ -436,40 +533,14 @@ async fn send(app: State<Shared>, headers: HeaderMap, body: Body) -> Response {
         };
     }
     webmail_log!("info", if scheduled.is_some() { "message_scheduled" } else { "message_sent" }, { "address": session.address, "recipients": recipients.len(), "message_id": wire.message_id });
-    // The message is out (or waiting); keeping a copy and tidying up are
-    // best effort.
-    let message_id = wire.message_id.clone();
-    let kept = blocking(move || {
-        let (root, domain, local) = (&state.mail_root, &session.domain, &session.localpart);
-        crate::outgoing::keep_copy(root, domain, local, &copy.bytes)?;
-        if let Some(draft) = draft {
-            let drafts = special_folder(root, domain, local, "\\Drafts", "Drafts")?;
-            draft.delete(root, domain, local, &drafts);
-        }
-        let _ = compose_store::record_recipients(root, domain, local, &named);
-        // Marking the original needs the write right in a shared folder.
-        if let Some(source) = source
-            && let Ok(location) = super::locate(&state, &session, &source.folder)
-            && location.rights.contains(rmail_common::acl::Rights::WRITE)
-        {
-            let _ = crate::outgoing::mark_source(
-                root,
-                &location.domain,
-                &location.localpart,
-                &location.folder,
-                source.uid,
-                source.kind == "forward",
-            );
-        }
-        Ok(())
-    })
-    .await;
-    if let Err(error) = &kept {
-        webmail_log!("warn", "sent_copy_failed", { "error": format!("{error:#}") });
-    }
+    // The message is out (or waiting): whatever is left is no failure to send.
+    let held = scheduled.as_ref().map(|scheduled| scheduled.id.as_str());
+    let done = after_sending::tidy(state, session, rest, held).await;
     Json(serde_json::json!({
-        "message_id": message_id,
-        "saved_copy": kept.is_ok(),
+        "message_id": wire.message_id,
+        "saved_copy": done.copied,
+        "draft_left": done.draft_left,
+        "tidied_later": done.later,
         "scheduled": scheduled,
     }))
     .into_response()
@@ -515,6 +586,13 @@ async fn entity(app: State<Shared>, headers: HeaderMap, body: Body) -> Response 
 
 /// Why a message was not made from what the user wrote.
 fn not_composed(error: anyhow::Error) -> Response {
+    if let Some(NotSent::ChangedElsewhere(theirs)) = error.downcast_ref() {
+        let body = serde_json::json!({
+            "error": error.to_string(),
+            "draft_protection": DraftProtection::of(*theirs, true),
+        });
+        return (StatusCode::CONFLICT, Json(body)).into_response();
+    }
     busy::or(error, |error| {
         rejected(StatusCode::UNPROCESSABLE_ENTITY, format!("{error:#}"))
     })
@@ -534,38 +612,83 @@ async fn save_draft(app: State<Shared>, headers: HeaderMap, body: Body) -> Respo
         return rejected(StatusCode::BAD_REQUEST, "invalid json");
     };
     let result = blocking(move || {
-        // Drafts are kept as written; signing and encrypting is for sending.
+        // Drafts are kept as written; signing and encrypting is for sending,
+        // and until then the draft says which.
+        let wanted = Wanted::of(&input);
         let (mut message, _, _, previous) = outgoing(&state, &session, input)?;
         message.entity = None;
-        let built = compose::build(&message, true, None)?;
-        if built.bytes.len() > max_message_bytes() {
+        let mut draft = compose::build(&message, true, None)?.bytes;
+        let (mut chosen, mut missed) = (wanted.chosen, None);
+        if let Some(previous) = &previous {
+            let before = chosen_before(&state, &session, previous, &draft, &wanted)?;
+            missed = wanted.missed(before);
+            // Kept until the user has seen it, or for good when the page
+            // cannot show it.
+            chosen = match (chosen, before) {
+                (None, Chosen::Here(there) | Chosen::Since(there)) => there,
+                (chosen, _) => missed.or(chosen),
+            };
+        }
+        if let Some(chosen) = chosen {
+            draft = draft_protection::with(draft, chosen);
+        }
+        if draft.len() > max_message_bytes() {
             anyhow::bail!(too_large("draft"));
         }
-        let (root, domain, local) = (&state.mail_root, &session.domain, &session.localpart);
-        let drafts = special_folder(root, domain, local, "\\Drafts", "Drafts")?;
-        let (_, uid) = imap_state::append_message(
-            root,
-            domain,
-            local,
-            &drafts,
-            &built.bytes,
-            vec!["\\Draft".to_string(), "\\Seen".to_string()],
-        )?;
+        let (folder, uid) = store_draft(&state.mail_root, &session, &draft)?;
         if let Some(previous) = previous {
-            previous.delete(root, domain, local, &drafts);
+            let drafts = Drafts {
+                root: &state.mail_root,
+                domain: &session.domain,
+                local: &session.localpart,
+                folder: &folder,
+            };
+            let _ = previous.delete(drafts, None);
         }
-        Ok((drafts, uid))
+        Ok((folder, uid, missed))
     })
     .await;
     match result {
-        Ok((folder, uid)) => {
-            Json(serde_json::json!({ "folder": folder, "uid": uid })).into_response()
-        }
+        Ok((folder, uid, missed)) => Json(serde_json::json!({
+            "folder": folder,
+            "uid": uid,
+            "changed_elsewhere": missed.map(|theirs| DraftProtection::of(theirs, true)),
+        }))
+        .into_response(),
         Err(error) if error.to_string().contains("larger than") => {
             rejected(StatusCode::PAYLOAD_TOO_LARGE, error.to_string())
         }
         Err(error) => internal_error(error),
     }
+}
+
+/// Put a message in Drafts. Returns the folder and UID.
+fn store_draft(
+    root: &std::path::Path,
+    session: &Session,
+    draft: &[u8],
+) -> anyhow::Result<(String, u64)> {
+    let (domain, local) = (&session.domain, &session.localpart);
+    let folder = special_folder(root, domain, local, "\\Drafts", "Drafts")?;
+    let stored = imap_state::append_message(
+        root,
+        domain,
+        local,
+        &folder,
+        draft,
+        vec!["\\Draft".to_string(), "\\Seen".to_string()],
+    )?;
+    let drafts = Drafts {
+        root,
+        domain,
+        local,
+        folder: &folder,
+    };
+    // The draft is there and says it itself.
+    if let Err(error) = draft_choices::remember(drafts, stored, draft) {
+        webmail_log!("warn", "draft_choice_not_kept", { "error": format!("{error:#}") });
+    }
+    Ok((folder, stored.1))
 }
 
 // ---------------------------------------------------------------------------
@@ -693,8 +816,18 @@ async fn cancel_scheduled(
         if claim.data.is_empty() {
             anyhow::bail!("the message is missing on the server");
         }
+        // The copy with its Bcc may not be in Sent yet. Until this is done
+        // nobody else puts it there.
+        let waiting = after_sending::waiting(&id);
+        let mut rest = waiting.as_ref().map(|waiting| after_sending::lock(waiting));
+        let copy = rest.as_deref().and_then(Option::as_ref);
+        let copy = copy.map(|rest| &rest.copy[..]);
         // Without room for the draft it stays scheduled.
-        let draft = back_to_drafts(root, &session, &claim.data)?;
+        let draft = back_to_drafts(root, &session, &claim, copy.filter(|copy| !copy.is_empty()))?;
+        if let Some(rest) = rest.as_deref_mut().and_then(Option::as_mut) {
+            // What is left to do is to remove the draft it was before.
+            rest.copy.clear();
+        }
         claim.remove()?;
         Ok(Ok(draft))
     })
@@ -747,36 +880,39 @@ async fn stop_scheduled(
     result.unwrap_or_else(internal_error)
 }
 
-/// Make a draft of a message taken back, from its Sent copy if there is one.
-/// Returns the folder and UID.
+/// Make a draft of a message taken back, from its Sent copy if there is one:
+/// `copy` when that is not in Sent yet. It says how it was to be protected, as
+/// it was before. Returns the folder and UID.
 fn back_to_drafts(
     root: &std::path::Path,
     session: &Session,
-    data: &[u8],
+    claim: &hold::Claim,
+    copy: Option<&[u8]>,
 ) -> anyhow::Result<(String, u64)> {
     let (domain, local) = (&session.domain, &session.localpart);
-    let message_id = message_id_of(data);
+    let message_id = message_id_of(&claim.data);
     let sent = special_folder(root, domain, local, "\\Sent", "Sent")?;
     let (_, messages) = imap_state::load_folder(root, domain, local, &sent)?;
-    let copy = messages.iter().rev().take(SENT_SEARCH).find_map(|message| {
+    let in_sent = messages.iter().rev().take(SENT_SEARCH).find_map(|message| {
         let bytes = rmail_common::maildir::read_message_file(&message.path).ok()?;
         (!message_id.is_empty() && message_id_of(&bytes) == message_id)
             .then_some((message.uid, bytes))
     });
-    let drafts = special_folder(root, domain, local, "\\Drafts", "Drafts")?;
-    let draft = copy.as_ref().map_or(data, |(_, bytes)| bytes);
-    let (_, uid) = imap_state::append_message(
-        root,
-        domain,
-        local,
-        &drafts,
-        draft,
-        vec!["\\Draft".to_string(), "\\Seen".to_string()],
-    )?;
-    if let Some((sent_uid, _)) = copy {
+    let mut draft = in_sent
+        .as_ref()
+        .map(|(_, bytes)| &bytes[..])
+        .or(copy)
+        .unwrap_or(&claim.data)
+        .to_vec();
+    if let Some(chosen) = &claim.held.draft_protection {
+        let chosen = chosen.parse().map_or(Noted::Unclear, Noted::Choice);
+        draft = draft_protection::with(draft, chosen);
+    }
+    let stored = store_draft(root, session, &draft)?;
+    if let Some((sent_uid, _)) = in_sent {
         let _ = imap_state::delete_message_by_uid(root, domain, local, &sent, sent_uid);
     }
-    Ok((drafts, uid))
+    Ok(stored)
 }
 
 // ---------------------------------------------------------------------------

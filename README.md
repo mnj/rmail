@@ -82,7 +82,8 @@ screenshots of every page, and a quick start.
   Exchange ActiveSync (all when the
   administrator turns them on). OpenPGP and S/MIME (under
   Encryption) sign, encrypt, verify and decrypt in the browser, with keys kept in the browser or
-  locked on the server, as each user chooses. Out-of-office replies and mail filters are
+  locked on the server, as each user chooses; a draft keeps how it is to be protected, and only
+  leaves like that. Out-of-office replies and mail filters are
   edited in webmail and applied on the server at delivery, so they work in every mail app; filters
   are kept as Sieve, and a hand-written script is shown and edited as text. Composing has a
   rich-text editor (formatting, lists, quotes, links, inline images, cleaned-up pastes from Word or
