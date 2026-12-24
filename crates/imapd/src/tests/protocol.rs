@@ -404,11 +404,15 @@ async fn post_starttls_session_continues_without_a_second_greeting() {
 #[tokio::test]
 async fn starttls_rejects_pipelined_plaintext_without_losing_commands() {
     let td = tempfile::tempdir().expect("tempdir");
-    let server_config = tokio_rustls::rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_cert_resolver(Arc::new(
-            tokio_rustls::rustls::server::ResolvesServerCertUsingSni::new(),
-        ));
+    let server_config = tokio_rustls::rustls::ServerConfig::builder_with_provider(Arc::new(
+        rmail_common::tls::provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_cert_resolver(Arc::new(
+        tokio_rustls::rustls::server::ResolvesServerCertUsingSni::new(),
+    ));
     let tls_context = Arc::new(crate::tls::TlsContext {
         acceptor: tokio_rustls::TlsAcceptor::from(Arc::new(server_config)),
         server_end_point: vec![0; 32],

@@ -163,7 +163,7 @@ async fn fetch_unbounded(url: &reqwest::Url) -> Result<String> {
     for _ in 0..=MAX_REDIRECTS {
         let address = public_address(&url).await?;
         let host = url.host_str().context("no host")?.to_string();
-        let client = reqwest::Client::builder()
+        let client = crate::tls::https_client()
             .timeout(TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()

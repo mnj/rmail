@@ -14,7 +14,7 @@ use tokio_rustls::rustls;
 /// certificates. Left to itself it reads them all, and does not work on a
 /// machine that has none.
 pub fn resolver(config: ResolverConfig, options: ResolverOpts) -> Result<TokioResolver, NetError> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(crate::tls::provider());
     let tls = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|error| NetError::from(error.to_string()))?

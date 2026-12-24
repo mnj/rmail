@@ -177,7 +177,7 @@ async fn scan_rspamd(
     envelope: &ScanEnvelope,
 ) -> Result<ScanVerdict> {
     // The whole message goes to the scanner, and to no one else.
-    let client = reqwest::Client::builder()
+    let client = crate::tls::https_client()
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
     let mut headers = reqwest::header::HeaderMap::new();

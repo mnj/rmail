@@ -441,7 +441,7 @@ fn clean_continuation(answer: &str, before: &str) -> String {
 fn client() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
+        crate::tls::https_client()
             .connect_timeout(Duration::from_secs(5))
             .pool_idle_timeout(Duration::from_secs(60))
             // The key and what the user writes are for the provider alone.

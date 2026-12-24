@@ -266,7 +266,7 @@ pub fn download_client() -> reqwest::Result<reqwest::Client> {
 }
 
 fn download_client_builder() -> reqwest::ClientBuilder {
-    reqwest::Client::builder()
+    crate::tls::https_client()
         .connect_timeout(Duration::from_secs(30))
         .referer(false)
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
@@ -504,7 +504,7 @@ mod tests {
         let (cert, key) = crate::test_support::localhost_cert();
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(
             tokio_rustls::rustls::ServerConfig::builder_with_provider(Arc::new(
-                tokio_rustls::rustls::crypto::ring::default_provider(),
+                crate::tls::provider(),
             ))
             .with_safe_default_protocol_versions()
             .unwrap()
@@ -542,7 +542,7 @@ mod tests {
     async fn downloads_are_verified_before_they_appear() {
         let dir = tempfile::tempdir().unwrap();
         let url = serve(b"model-bytes").await;
-        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let client = crate::tls::https_client().no_proxy().build().unwrap();
         let mut request = DownloadRequest {
             file: "m.gguf".into(),
             url,

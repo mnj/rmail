@@ -405,6 +405,8 @@ pub struct Local {
     /// What was noted about the setup guide.
     pub guide: Fact<super::guide::Noted>,
     pub outbound: Option<Observed>,
+    /// What outgoing mail is encrypted with.
+    pub sending: Option<super::sending::Library>,
 }
 
 /// Open a database that exists, so that nothing can be written through it.
@@ -577,6 +579,7 @@ impl Local {
             inbound: history.map(|history| history.inbound),
             guide,
             outbound: Observed::load(mail_root),
+            sending: super::sending::Library::load(mail_root),
             certificate: certificate(&config, now),
             user,
             config,

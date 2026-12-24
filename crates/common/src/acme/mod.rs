@@ -24,9 +24,9 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use instant_acme::{
-    Account, AccountCredentials, AuthorizationStatus, CertificateIdentifier, ChallengeType,
-    ExternalAccountKey, Identifier, LetsEncrypt, NewAccount, NewOrder, OrderStatus, RetryPolicy,
-    ZeroSsl,
+    Account, AccountBuilder, AccountCredentials, AuthorizationStatus, CertificateIdentifier,
+    ChallengeType, ExternalAccountKey, Identifier, LetsEncrypt, NewAccount, NewOrder, OrderStatus,
+    RetryPolicy, ZeroSsl,
 };
 use rand::RngCore;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -585,6 +585,12 @@ pub fn format_time(timestamp: i64) -> String {
         .unwrap_or_else(|_| timestamp.to_string())
 }
 
+/// Its connections to the authority use rMail's own choice of cryptography.
+fn account_builder() -> Result<AccountBuilder, instant_acme::Error> {
+    crate::tls::install_provider();
+    Account::builder()
+}
+
 async fn load_account(
     db_path: &str,
     directory: &str,
@@ -607,7 +613,7 @@ async fn load_account(
     if let Some((credentials, stored_contact)) = stored {
         let credentials: AccountCredentials =
             serde_json::from_str(&credentials).context("stored ACME account is unreadable")?;
-        let account = Account::builder()?
+        let account = account_builder()?
             .from_credentials(credentials)
             .await
             .context("loading the ACME account")?;
@@ -637,7 +643,7 @@ async fn load_account(
         )),
         _ => None,
     };
-    let (account, credentials) = Account::builder()?
+    let (account, credentials) = account_builder()?
         .create(
             &NewAccount {
                 contact: &contacts,
@@ -993,7 +999,7 @@ async fn complete_order(
 }
 
 async fn self_check_http(identifier: &str, token: &str) -> Result<()> {
-    let client = reqwest::Client::builder()
+    let client = crate::tls::https_client()
         .timeout(Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::limited(5))
         .build()?;
@@ -1462,7 +1468,7 @@ async fn refresh_renewal_window(config: &Config, db_path: &str) {
         return;
     };
     let window = async {
-        let account = Account::builder()?.from_credentials(credentials).await?;
+        let account = account_builder()?.from_credentials(credentials).await?;
         let (info, _) = account.renewal_info(&id).await?;
         Ok::<_, instant_acme::Error>((
             info.suggested_window.start.unix_timestamp(),

@@ -16,6 +16,11 @@ screenshots of every page, and a quick start.
   QUOTA, METADATA, NOTIFY, UIDONLY, REPLACE, COMPRESS and SCRAM-SHA-256-PLUS.
 - **Mail authentication**: inbound SPF, DKIM, DMARC (with aggregate reports) and ARC; outbound DKIM
   and ARC signing; optional ClamAV and rspamd filtering.
+- **Ready for quantum computers**: with apps, browsers and servers that support it too, TLS
+  connections use a hybrid key exchange (X25519MLKEM768), so what somebody records today is not
+  expected to be decrypted by a future quantum computer either. Every service offers it; outgoing
+  mail does with OpenSSL 3.5 or newer, which comes with the system. Certificates and DKIM
+  signatures are still of the usual kinds.
 - **POP3 and Sieve**: POP3 with STLS, server-side Sieve filtering (variables, dates, duplicate
   detection, refusing mail, vacation replies and more), and ManageSieve for clients to edit
   scripts.
@@ -188,6 +193,7 @@ certification results.
 | RFC 6152 | `8BITMIME` | 100% | BODY declarations are parsed and retained, undeclared 8-bit content is refused from submission clients and tolerated from other servers, and outbound relay negotiates and declares 8BITMIME. |
 | RFC 2920 | `PIPELINING` | 100% | Command pipelining is supported with ordered replies and guarded STARTTLS transitions. |
 | RFC 3207 | `STARTTLS` | 95% | A real TLS upgrade, state reset, fresh EHLO requirement, timeout, and plaintext-pipelining rejection are integration-tested; external conformance testing remains. |
+| RFC 10024 / RFC 9954 | Hybrid post-quantum key exchange in TLS 1.3 | 90% | `X25519MLKEM768` on every TLS service, in rMail's own HTTPS requests, and for outgoing mail when the system's OpenSSL has it (3.5 or newer). The two other groups, with P-256 and P-384, are not offered by the services. Without it on the other side, X25519, P-256 or P-384 is used as before. |
 | RFC 4954 | SMTP AUTH | 95% | Configurable TLS-gated mechanisms, strict grammar, initial responses, bounded continuations, cancellation, state restrictions, the `AUTH=` MAIL parameter, and enhanced replies are implemented; external conformance testing remains. |
 | RFC 4616 | SASL `PLAIN` | 100% | Initial and continuation forms, authzid policy, UTF-8 validation, and shared credential verification are implemented under TLS. |
 | RFC 5802 / RFC 7677 | `SCRAM-SHA-256` and `SCRAM-SHA-256-PLUS` | 100% | Strict SCRAM grammar, stored verifiers, `y`-flag downgrade detection when -PLUS is offered, fake challenges for unknown users, client proof validation, and server-final data are implemented and integration-tested. -PLUS supports `tls-server-end-point` (RFC 5929) and `tls-exporter` on TLS 1.3 (RFC 9266). |

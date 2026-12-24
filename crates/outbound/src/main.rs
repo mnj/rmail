@@ -21,6 +21,9 @@ use trust_dns_resolver::error::{ResolveError, ResolveErrorKind};
 use trust_dns_resolver::proto::op::{Query, ResponseCode};
 use trust_dns_resolver::proto::rr::{Name, RecordType};
 mod dane;
+mod hybrid;
+
+use hybrid::KeyExchange;
 
 // Trait object helper so the outbound worker can swap plain and TLS streams dynamically.
 trait AsyncStream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
@@ -209,23 +212,37 @@ enum StartTls {
 /// TLS failed in a way that ends the connection. The server may still take
 /// mail without TLS on a new one.
 #[derive(Debug)]
-struct TlsUnusable(String);
+struct TlsUnusable {
+    reason: String,
+    /// The hybrid key exchange may be the reason ([`hybrid::HelloRefused`]).
+    hello_refused: bool,
+}
+
+impl TlsUnusable {
+    fn new(reason: String) -> Self {
+        Self {
+            reason,
+            hello_refused: false,
+        }
+    }
+}
 
 impl fmt::Display for TlsUnusable {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.0)
+        formatter.write_str(&self.reason)
     }
 }
 
 impl Error for TlsUnusable {}
 
-/// The error of a session that goes on without TLS because of `tls_failure`.
-/// A refusal may then only mean that the server insists on TLS, which works
-/// again soon, so it is not a verdict on the message unless it says so.
-fn blame_tls(error: anyhow::Error, tls_failure: &str) -> anyhow::Error {
+/// The error of a session that goes on `without` something because of
+/// `tls_failure`. A refusal may then only mean that the server insists on TLS,
+/// which works again soon, so it is not a verdict on the message unless it
+/// says so.
+fn blame_tls(error: anyhow::Error, tls_failure: &str, without: &str) -> anyhow::Error {
     match error.downcast_ref::<SmtpReplyError>() {
         Some(reply) if reply.is_permanent() && !reply.concerns_the_message() => {
-            TlsUnusable(format!("{tls_failure}; without TLS: {reply}")).into()
+            TlsUnusable::new(format!("{tls_failure}; without {without}: {reply}")).into()
         }
         _ => error,
     }
@@ -399,6 +416,20 @@ async fn run() -> anyhow::Result<()> {
             "inflight_recovered",
             { "messages": recovered }
         );
+    }
+
+    let library = tokio::task::spawn_blocking(hybrid::library)
+        .await
+        .context("asking OpenSSL what it can do")?;
+    rmail_common::structured_log!(
+        "info",
+        "outbound",
+        "tls_library",
+        { "name": library.name, "offers_hybrid": library.offers_hybrid }
+    );
+    // Only the security check reads it.
+    if let Err(error) = library.save(&base) {
+        rmail_common::structured_log!("warn", "outbound", "tls_library_not_noted", { "error": format!("{error:#}") });
     }
 
     rmail_common::structured_log!(
@@ -2883,7 +2914,7 @@ async fn mta_sts_dns_id(resolver: &TokioAsyncResolver, domain: &str) -> Option<S
 }
 
 async fn fetch_mta_sts_policy(domain: &str) -> Option<MtaStsPolicy> {
-    let response = reqwest::Client::builder()
+    let response = rmail_common::tls::https_client()
         .timeout(Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::none())
         .build()
@@ -3013,7 +3044,7 @@ async fn tls_report_recipients(resolver: &TokioAsyncResolver, domain: &str) -> T
 
 /// POST a gzipped report to an https: rua target; any 2xx is success.
 async fn post_tls_report(url: &str, gz: &[u8]) -> anyhow::Result<()> {
-    reqwest::Client::builder()
+    rmail_common::tls::https_client()
         .timeout(Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::none())
         .build()?
@@ -3637,7 +3668,7 @@ async fn attempt_delivery(
             }
             Err(error) => {
                 let error = match &connection.tls_failure {
-                    Some(tls_failure) => blame_tls(error, tls_failure),
+                    Some(tls_failure) => blame_tls(error, tls_failure, "TLS"),
                     None => error,
                 };
                 trace.emit("transaction", "failed", Some(error.to_string()), None);
@@ -3737,18 +3768,21 @@ async fn establish_smtp_connection(
     let may_fall_back =
         !requirement.needs_tls() && auth.is_none() && !requiretls_message && !implicit_tls;
     let open = |starttls| {
-        open_smtp_session(
-            resolver,
-            host,
-            port,
-            implicit_tls,
-            auth,
-            requirement,
-            requiretls_message,
-            starttls,
-            tracking,
-            tracking_id,
-        )
+        with_or_without_hybrid(host, port, tracking_id, move |key_exchange| {
+            open_smtp_session(
+                resolver,
+                host,
+                port,
+                implicit_tls,
+                auth,
+                requirement,
+                requiretls_message,
+                starttls,
+                key_exchange,
+                tracking,
+                tracking_id,
+            )
+        })
     };
     if !may_fall_back {
         return open(StartTls::Insist).await;
@@ -3766,8 +3800,48 @@ async fn establish_smtp_connection(
     log_plaintext_fallback(host, tracking_id, &failure);
     let mut connection = open(StartTls::Skip)
         .await
-        .map_err(|error| blame_tls(error, &failure))?;
+        .map_err(|error| blame_tls(error, &failure, "TLS"))?;
     connection.tls_failure = Some(failure);
+    Ok(connection)
+}
+
+/// Open a session, and when the server may have stumbled over the hybrid key
+/// exchange, once more without it. Both are opened the same way otherwise, so
+/// neither accepts what the other would not.
+async fn with_or_without_hybrid<F>(
+    host: &str,
+    port: u16,
+    tracking_id: &str,
+    open: impl Fn(KeyExchange) -> F,
+) -> anyhow::Result<SmtpConnection>
+where
+    F: Future<Output = anyhow::Result<SmtpConnection>>,
+{
+    let error = match open(hybrid::for_host(host, port)).await {
+        Ok(connection) => return Ok(connection),
+        Err(error) => error,
+    };
+    let refused = error.is::<hybrid::HelloRefused>()
+        || error
+            .downcast_ref::<TlsUnusable>()
+            .is_some_and(|error| error.hello_refused);
+    if !refused {
+        return Err(error);
+    }
+    let failure = format!("{error:#}");
+    rmail_common::structured_log!(
+        "info", "outbound", "tls_retry_without_hybrid",
+        { "host": host, "message_id": tracking_id, "error": failure }
+    );
+    let mut connection = open(KeyExchange::Classical)
+        .await
+        .map_err(|error| blame_tls(error, &failure, "the hybrid key exchange"))?;
+    if connection.tls == dane::TlsAuth::Plaintext {
+        // This time it did not offer TLS at all.
+        connection.tls_failure.get_or_insert(failure);
+    } else {
+        hybrid::avoid(host, port);
+    }
     Ok(connection)
 }
 
@@ -3788,6 +3862,7 @@ async fn open_smtp_session(
     requirement: dane::TlsRequirement<'_>,
     requiretls_message: bool,
     starttls: StartTls,
+    key_exchange: KeyExchange,
     tracking: &TrackingHub,
     tracking_id: &str,
 ) -> anyhow::Result<SmtpConnection> {
@@ -3813,7 +3888,7 @@ async fn open_smtp_session(
     let mut tls = dane::TlsAuth::Plaintext;
     let boxed_stream: Box<dyn AsyncStream> = if implicit_tls {
         let started = Instant::now();
-        let handshake = dane::connect(stream, host, requirement).await;
+        let handshake = dane::connect(stream, host, requirement, key_exchange).await;
         rmail_common::metrics::observe_tls_handshake_duration(started.elapsed());
         let (tls_stream, auth) = handshake.context("implicit TLS")?;
         tls = auth;
@@ -3866,7 +3941,7 @@ async fn open_smtp_session(
             }
             // After 421 the server hangs up, so this takes a new connection.
             if code == 421 {
-                return Err(TlsUnusable(refusal).into());
+                return Err(TlsUnusable::new(refusal).into());
             }
             log_plaintext_fallback(host, tracking_id, &refusal);
             tls_failure = Some(refusal);
@@ -3874,10 +3949,12 @@ async fn open_smtp_session(
         if tls_failure.is_none() {
             let inner = reader.into_inner();
             let started = Instant::now();
-            let handshake = dane::connect(inner, host, requirement).await;
+            let handshake = dane::connect(inner, host, requirement, key_exchange).await;
             rmail_common::metrics::observe_tls_handshake_duration(started.elapsed());
-            let (tls_stream, auth) =
-                handshake.map_err(|error| TlsUnusable(format!("STARTTLS: {error:#}")))?;
+            let (tls_stream, auth) = handshake.map_err(|error| TlsUnusable {
+                reason: format!("STARTTLS: {error:#}"),
+                hello_refused: error.is::<hybrid::HelloRefused>(),
+            })?;
             reader = BufReader::new(Box::new(tls_stream));
             tls = auth;
             trace.emit("tls", "encrypted", Some(host.to_string()), None);
@@ -6115,8 +6192,276 @@ mod tests {
                 .err()
                 .unwrap_or_else(|| panic!("{name} fell back to plaintext after {trouble:?}"));
                 // One session, given up at STARTTLS, and tried again later.
-                assert_eq!(commands.lock().unwrap().len(), 2, "{name} {trouble:?}");
+                // When the handshake breaks, that may be about the hybrid.
+                let sessions = if trouble == TlsTrouble::BreaksHandshake
+                    && hybrid::is_offered(KeyExchange::Default)
+                {
+                    2
+                } else {
+                    1
+                };
+                let commands = commands.lock().unwrap();
+                assert_eq!(commands.len(), 2 * sessions, "{name} {trouble:?}");
                 assert!(!is_definitive(&error), "{name} {trouble:?}: {error:#}");
+            }
+        }
+    }
+
+    /// What a [`picky_server`] does with the large first message of a
+    /// handshake that offers the hybrid key exchange.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum LargeHello {
+        Taken,
+        Reset,
+        Ignored,
+        Refused,
+    }
+
+    /// The key exchange group of each connection a server had: `None` when
+    /// the handshake was not finished, "plaintext" when there was none.
+    type Groups = Arc<std::sync::Mutex<Vec<Option<String>>>>;
+
+    /// A server with the certificate of [`localhost_cert`], on any port of
+    /// 127.0.0.1, that takes mail with and without TLS.
+    ///
+    /// [`localhost_cert`]: rmail_common::test_support::localhost_cert
+    async fn picky_server(large: LargeHello) -> (u16, Groups) {
+        let (cert, key) = rmail_common::test_support::localhost_cert();
+        let policy = rmail_common::config::TlsPolicy::default();
+        let tls = rmail_common::tls::load_server_tls_context(cert, key, &policy).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        // The port may be remembered as one to avoid the hybrid with, so no
+        // other test may get it.
+        std::mem::forget(listener.try_clone().unwrap());
+        let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let groups = Groups::default();
+        let seen = groups.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let (tls, seen) = (tls.clone(), seen.clone());
+                tokio::spawn(async move {
+                    let mut stream = BufReader::new(stream);
+                    stream.get_mut().write_all(b"220 ready\r\n").await.unwrap();
+                    if !take_mail(&mut stream, "250 STARTTLS\r\n").await {
+                        seen.lock().unwrap().push(Some("plaintext".into()));
+                        return;
+                    }
+                    let mut stream = stream.into_inner();
+                    let mut header = [0; 5];
+                    while stream.peek(&mut header).await.unwrap() < header.len() {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    let place = {
+                        let mut seen = seen.lock().unwrap();
+                        seen.push(None);
+                        seen.len() - 1
+                    };
+                    if large != LargeHello::Taken
+                        && u16::from_be_bytes([header[3], header[4]]) > 1000
+                    {
+                        match large {
+                            LargeHello::Ignored => std::future::pending().await,
+                            LargeHello::Refused => {
+                                // A fatal decode_error.
+                                let alert = [21, 3, 1, 0, 2, 2, 50];
+                                stream.write_all(&alert).await.unwrap();
+                                let _ = stream.read(&mut [0; 4096]).await;
+                            }
+                            // What was not read makes this a reset.
+                            _ => drop(stream),
+                        }
+                        return;
+                    }
+                    let Ok(stream) = tls.acceptor.accept(stream).await else {
+                        return;
+                    };
+                    let group = stream.get_ref().1.negotiated_key_exchange_group();
+                    let group = group.map(|group| format!("{:?}", group.name()));
+                    seen.lock().unwrap()[place] = group;
+                    take_mail(&mut BufReader::new(stream), "250 ok\r\n").await;
+                });
+            }
+        });
+        (port, groups)
+    }
+
+    /// Accept everything, until the client leaves or, which this returns,
+    /// wants to go on with TLS.
+    async fn take_mail<S>(stream: &mut BufReader<S>, ehlo: &str) -> bool
+    where
+        S: AsyncStream,
+    {
+        let mut in_data = false;
+        let mut line = String::new();
+        while stream.read_line(&mut line).await.unwrap_or(0) > 0 {
+            let command = line.trim_end().to_string();
+            line.clear();
+            let reply = match command.split(' ').next().unwrap() {
+                "." => {
+                    in_data = false;
+                    "250 accepted\r\n"
+                }
+                _ if in_data => continue,
+                "EHLO" => ehlo,
+                "STARTTLS" => {
+                    stream.get_mut().write_all(b"220 go\r\n").await.unwrap();
+                    return true;
+                }
+                "DATA" => {
+                    in_data = true;
+                    "354 go\r\n"
+                }
+                _ => "250 ok\r\n",
+            };
+            if stream.get_mut().write_all(reply.as_bytes()).await.is_err() {
+                break;
+            }
+        }
+        false
+    }
+
+    /// What `groups` has to be after a connection, by whether the loaded
+    /// OpenSSL has the hybrid.
+    async fn expect_groups(groups: &Groups, with: &[Option<&str>], without: &[Option<&str>]) {
+        let expected = if hybrid::is_offered(KeyExchange::Default) {
+            with
+        } else {
+            without
+        };
+        let is_expected = || {
+            let groups = groups.lock().unwrap();
+            groups
+                .iter()
+                .map(Option::as_deref)
+                .eq(expected.iter().copied())
+        };
+        // The client may be done with a connection before the server is.
+        for _ in 0..500 {
+            if is_expected() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(is_expected(), "{groups:?} instead of {expected:?}");
+        groups.lock().unwrap().clear();
+    }
+
+    #[tokio::test]
+    async fn a_server_that_cannot_take_the_hybrid_gets_mail_encrypted_without_it() {
+        const HYBRID: Option<&str> = Some("X25519MLKEM768");
+        const CLASSICAL: Option<&str> = Some("X25519");
+        let (port, groups) = picky_server(LargeHello::Taken).await;
+        for _ in 0..2 {
+            attempt(&[port], None, &ConnectionPool::new(0, 0))
+                .await
+                .unwrap();
+            expect_groups(&groups, &[HYBRID], &[CLASSICAL]).await;
+        }
+        for large in [LargeHello::Reset, LargeHello::Ignored, LargeHello::Refused] {
+            let (port, groups) = picky_server(large).await;
+            let deliver = || async move {
+                attempt(&[port], None, &ConnectionPool::new(0, 0))
+                    .await
+                    .unwrap_or_else(|error| panic!("{large:?}: {error:#}"))
+            };
+            deliver().await;
+            expect_groups(&groups, &[None, CLASSICAL], &[CLASSICAL]).await;
+            // It is remembered.
+            deliver().await;
+            expect_groups(&groups, &[CLASSICAL], &[CLASSICAL]).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn the_second_try_is_as_strict_as_the_first() {
+        use dane::TlsRequirement::{Dane, Mandatory, Pkix};
+        const HYBRID: Option<&str> = Some("X25519MLKEM768");
+        const CLASSICAL: Option<&str> = Some("X25519");
+        let dir = tempfile::tempdir().unwrap();
+        let hub = TrackingHub::start(dir.path(), "outbound-test").unwrap();
+        let resolver = outbound_resolver().await.unwrap();
+        let pin = |data: Vec<u8>| {
+            [dane::TlsaRecord {
+                usage: 3,
+                selector: 0,
+                mtype: 0,
+                data,
+            }]
+        };
+        let right = pin(rmail_common::test_support::localhost_cert_der().to_vec());
+        let wrong = pin(vec![1]);
+        for (requirement, complaint) in [
+            (Dane(&right), None),
+            (Mandatory, None),
+            (Dane(&wrong), Some("does not match its DANE")),
+            // Signed by nobody that anyone knows, as under MTA-STS.
+            (Pkix, Some("certificate verification failed")),
+        ] {
+            for large in [LargeHello::Taken, LargeHello::Reset] {
+                let (port, groups) = picky_server(large).await;
+                let session = establish_smtp_connection(
+                    resolver,
+                    "127.0.0.1",
+                    port,
+                    false,
+                    None,
+                    requirement,
+                    false,
+                    &hub,
+                    "t",
+                )
+                .await;
+                match (session, complaint) {
+                    (Ok(session), None) => assert!(requirement.satisfied_by(session.tls)),
+                    (Err(error), Some(complaint)) => {
+                        assert!(format!("{error:#}").contains(complaint), "{error:#}");
+                        assert!(!is_definitive(&error), "{error:#}");
+                    }
+                    (session, _) => panic!("{requirement:?} {large:?}: {:?}", session.err()),
+                }
+                // A certificate that is not accepted is no reason to try
+                // again, and nothing is ever sent without encryption.
+                if large == LargeHello::Taken {
+                    expect_groups(&groups, &[HYBRID], &[CLASSICAL]).await;
+                } else {
+                    expect_groups(&groups, &[None, CLASSICAL], &[CLASSICAL]).await;
+                }
+            }
+        }
+    }
+
+    /// Any of the groups that servers have had so far will do.
+    #[tokio::test]
+    async fn servers_without_the_hybrid_are_reached_at_once() {
+        use openssl::ssl::{Ssl, SslAcceptor, SslMethod, SslVersion};
+        let (key, cert) = relay_certificate();
+        for version in [SslVersion::TLS1_2, SslVersion::TLS1_3] {
+            // The client sends key shares for the first at most, and has to
+            // be asked for the others.
+            for group in ["X25519", "P-256", "P-384"] {
+                let mut acceptor = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
+                acceptor.set_private_key(&key).unwrap();
+                acceptor.set_certificate(&cert).unwrap();
+                acceptor.set_min_proto_version(Some(version)).unwrap();
+                acceptor.set_max_proto_version(Some(version)).unwrap();
+                acceptor.set_groups_list(group).unwrap();
+                let ssl = Ssl::new(acceptor.build().context()).unwrap();
+                let (near, far) = tokio::io::duplex(64 * 1024);
+                let mut server = tokio_openssl::SslStream::new(ssl, far).unwrap();
+                let (accepted, connected) = tokio::join!(
+                    std::pin::Pin::new(&mut server).accept(),
+                    dane::connect(
+                        near,
+                        "relay.test",
+                        dane::TlsRequirement::Mandatory,
+                        KeyExchange::Default,
+                    )
+                );
+                accepted.unwrap_or_else(|error| panic!("{group}: {error}"));
+                let (stream, _) = connected.unwrap_or_else(|error| panic!("{group}: {error:#}"));
+                assert_eq!(stream.ssl().version2(), Some(version));
             }
         }
     }

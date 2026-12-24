@@ -11,7 +11,9 @@ use tokio::net::TcpStream;
 use tokio_rustls::rustls::client::danger::{
     HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
 };
-use tokio_rustls::rustls::crypto::{ring, verify_tls12_signature, verify_tls13_signature};
+use tokio_rustls::rustls::crypto::{
+    CryptoProvider, aws_lc_rs, verify_tls12_signature, verify_tls13_signature,
+};
 use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName, UnixTime, pem::PemObject};
 use tokio_rustls::rustls::{
     ClientConfig, DigitallySignedStruct, Error as TlsError, RootCertStore, SignatureScheme,
@@ -217,7 +219,8 @@ async fn imaps_connect(connection: &ImapConnection) -> Result<BufReader<TimedStr
     if certificates.is_empty() {
         bail!("CA certificate file contains no certificates");
     }
-    let mut config = ClientConfig::builder()
+    let mut config = ClientConfig::builder_with_provider(Arc::new(provider()))
+        .with_safe_default_protocol_versions()?
         .with_root_certificates(if connection.ca_cert.is_some() {
             let mut roots = RootCertStore::empty();
             let (added, _) = roots.add_parsable_certificates(certificates.iter().cloned());
@@ -268,6 +271,15 @@ async fn imaps_connect(connection: &ImapConnection) -> Result<BufReader<TimedStr
     Ok(reader)
 }
 
+/// Offers the key exchanges that current mail apps do, the hybrid one first.
+fn provider() -> CryptoProvider {
+    use aws_lc_rs::kx_group::{SECP256R1, X25519, X25519MLKEM768};
+    CryptoProvider {
+        kx_groups: vec![X25519MLKEM768, X25519, SECP256R1],
+        ..aws_lc_rs::default_provider()
+    }
+}
+
 #[derive(Debug)]
 struct PinnedCertificate(CertificateDer<'static>);
 
@@ -295,7 +307,7 @@ impl ServerCertVerifier for PinnedCertificate {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> std::result::Result<HandshakeSignatureValid, TlsError> {
-        let algorithms = ring::default_provider().signature_verification_algorithms;
+        let algorithms = provider().signature_verification_algorithms;
         verify_tls12_signature(message, cert, dss, &algorithms)
     }
 
@@ -305,12 +317,12 @@ impl ServerCertVerifier for PinnedCertificate {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> std::result::Result<HandshakeSignatureValid, TlsError> {
-        let algorithms = ring::default_provider().signature_verification_algorithms;
+        let algorithms = provider().signature_verification_algorithms;
         verify_tls13_signature(message, cert, dss, &algorithms)
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        ring::default_provider()
+        provider()
             .signature_verification_algorithms
             .supported_schemes()
     }

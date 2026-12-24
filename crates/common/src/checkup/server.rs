@@ -63,6 +63,7 @@ pub(super) fn checks(local: &Local, probes: Option<&Probes>) -> Vec<Check> {
     checks.extend(certificate_renewal(local));
     checks.push(plaintext_web(local));
     checks.extend(plaintext_oauth(local));
+    checks.push(later_decryption(local, probes));
     checks.push(resolver(probes));
     checks.push(host_name(local, probes));
     checks.push(reverse_dns(local, probes));
@@ -1542,7 +1543,7 @@ fn certificate_in_use(local: &Local, probes: Option<&Probes>) -> Option<Check> {
         match answer {
             Answer::Fine(Some(shown)) => {
                 seen = true;
-                if *shown != local.certificate.der {
+                if shown.certificate != local.certificate.der {
                     old.insert(listener.service);
                 }
             }
@@ -1726,6 +1727,69 @@ fn plaintext_oauth(local: &Local) -> Option<Check> {
                 .setting("security.oauth.introspection_url"),
         )
     })
+}
+
+/// Whether recorded connections stay closed to a future quantum computer.
+/// For information only: nothing is unsafe today without it, and for outgoing
+/// mail it depends on the system rMail runs on.
+fn later_decryption(local: &Local, probes: Option<&Probes>) -> Check {
+    let (id, title) = ("later_decryption", "Protection against quantum computers");
+    let sending = match &local.sending {
+        Some(library) if library.offers_hybrid => format!(
+            "Outgoing mail has the same protection where the receiving server supports it ({}).",
+            library.name
+        ),
+        Some(library) if library.knows_hybrid => format!(
+            "Outgoing mail is encrypted as usual, but without this: the settings of {} on this system leave it out.",
+            library.name
+        ),
+        Some(library) => format!(
+            "Outgoing mail is encrypted as usual, but without this: it takes OpenSSL 3.5, and this system comes with {}. A newer release of the system brings it, such as Debian 13 or Ubuntu 26.04. There is nothing you need to do.",
+            library.name
+        ),
+        None => "Whether outgoing mail has it too is known once the outbound service has started."
+            .to_string(),
+    };
+    let Some(probes) = probes else {
+        return Check::new(
+            id,
+            title,
+            Outcome::NotChecked,
+            format!("{SKIPPED} {sending}"),
+        );
+    };
+    let mut encrypted = false;
+    let mut without = BTreeSet::new();
+    for (listener, answer) in &probes.ports.listeners {
+        if let Answer::Fine(Some(encryption)) = answer {
+            encrypted = true;
+            if !encryption.hybrid {
+                without.insert(listener.service);
+            }
+        }
+    }
+    if !encrypted {
+        return Check::new(
+            id,
+            title,
+            Outcome::NotChecked,
+            format!("No encrypted port answered. {sending}"),
+        );
+    }
+    let without = without.into_iter().collect::<Vec<_>>();
+    let but = match without.len() {
+        0 => String::new(),
+        1 => format!(" So far {} does not do this.", listed(&without)),
+        _ => format!(" So far {} do not do this.", listed(&without)),
+    };
+    Check::new(
+        id,
+        title,
+        Outcome::Ok,
+        format!(
+            "Connections to this server are protected against being recorded now and decrypted later with a quantum computer, where the mail app or browser supports that too.{but} {sending}"
+        ),
+    )
 }
 
 // ---------------------------------------------------------------------------

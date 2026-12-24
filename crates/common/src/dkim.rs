@@ -196,9 +196,9 @@ fn pem(label: &str, der: &[u8]) -> String {
 }
 
 /// An RSA key that signs with OpenSSL: how long that takes says nothing about
-/// the key, which matters as anybody can have mail signed and time it. Of the
-/// libraries at hand, ring does not sign with keys below 2048 bits, which
-/// imported ones may have.
+/// the key, which matters as anybody can have mail signed and time it. The
+/// other library at hand, AWS-LC, does not sign with keys below 2048 bits,
+/// which imported ones may have.
 pub(crate) struct RsaKey(PKey<Private>);
 
 impl RsaKey {
@@ -247,12 +247,27 @@ fn key_der(pem: &str) -> Result<PrivateKeyDer<'static>> {
     PrivateKeyDer::from_pem_slice(pem.as_bytes()).context("parsing the private key PEM")
 }
 
+fn ed25519_key(der: &[u8]) -> Option<Ed25519Key> {
+    // Not every program writes the public key next to the private one.
+    if let Ok(key) = Ed25519Key::from_pkcs8_maybe_unchecked_der(der) {
+        return Some(key);
+    }
+    // Early versions of ring, and programs that used them, wrote the public
+    // key with one tag too many around it.
+    let (head, key) = der.split_at_checked(ED25519_HEAD.len())?;
+    let (private, public) = key.split_at_checked(32)?;
+    let public = public.strip_prefix(b"\xa1\x23\x03\x21\x00")?;
+    if head[..2] != [0x30, 0x53] || head[2..] != ED25519_HEAD[2..] {
+        return None;
+    }
+    Ed25519Key::from_seed_and_public_key(private, public).ok()
+}
+
 /// Parse a PEM private key: Ed25519 (PKCS#8) or RSA (PKCS#1 or PKCS#8).
 pub(crate) fn parse_key(pem: &str) -> Result<SigningKey> {
     let der = key_der(pem)?;
     if let PrivateKeyDer::Pkcs8(pkcs8) = &der
-        // Not every program writes the public key next to the private one.
-        && let Ok(key) = Ed25519Key::from_pkcs8_maybe_unchecked_der(pkcs8.secret_pkcs8_der())
+        && let Some(key) = ed25519_key(pkcs8.secret_pkcs8_der())
     {
         return Ok(SigningKey::Ed25519(key));
     }
@@ -664,6 +679,23 @@ mod tests {
              -----END PRIVATE KEY-----\n";
         assert_eq!(dns_record(attributes).unwrap(), BEFORE[2].1);
         assert_eq!(BASE64.encode(sign(attributes, b"signed")), BEFORE[2].2);
+        // The same key as early versions of ring wrote it.
+        let ours = key_der(BEFORE[2].0).unwrap().secret_der().to_vec();
+        let (seed, public) = (&ours[16..48], BEFORE[2].1.rsplit_once("p=").unwrap().1);
+        let public = BASE64.decode(public).unwrap();
+        let early = |public: &[u8]| {
+            let head = [&[0x30, 0x53], &ED25519_HEAD[2..]].concat();
+            let der = [&head, seed, b"\xa1\x23\x03\x21\x00", public].concat();
+            pem("PRIVATE KEY", &der)
+        };
+        assert_eq!(dns_record(&early(&public)).unwrap(), BEFORE[2].1);
+        assert_eq!(BASE64.encode(sign(&early(&public), b"signed")), BEFORE[2].2);
+        // The two have to belong together, and nothing may be missing.
+        let mut other = public.clone();
+        other[0] ^= 1;
+        for wrong in [&other[..], &public[..31], &[&public[..], &[0]].concat()] {
+            assert!(parse_key(&early(wrong)).is_err());
+        }
         // Short, as many a key from years ago, and long.
         for bits in [1024, 4096] {
             let key = PKey::from_rsa(Rsa::generate(bits).unwrap()).unwrap();

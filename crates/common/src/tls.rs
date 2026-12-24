@@ -6,7 +6,7 @@ use tokio_rustls::{
     TlsAcceptor,
     rustls::{
         ServerConfig, SupportedCipherSuite,
-        crypto::{CryptoProvider, ring},
+        crypto::{CryptoProvider, SupportedKxGroup, aws_lc_rs},
         sign::{CertifiedKey, SigningKey, SingleCertAndKey},
     },
 };
@@ -26,6 +26,49 @@ pub struct ServerTlsMaterial {
 }
 
 const MAX_OCSP_RESPONSE_BYTES: u64 = 1024 * 1024;
+
+/// The key exchanges rMail offers and accepts, the preferred one first.
+///
+/// The first is a hybrid (RFC 10024): X25519 together with ML-KEM-768. Whoever
+/// records the connection would have to break both, so a quantum computer that
+/// breaks X25519 one day does not open what was recorded before.
+const KEY_EXCHANGES: [&dyn SupportedKxGroup; 4] = [
+    aws_lc_rs::kx_group::X25519MLKEM768,
+    aws_lc_rs::kx_group::X25519,
+    aws_lc_rs::kx_group::SECP256R1,
+    aws_lc_rs::kx_group::SECP384R1,
+];
+
+/// The cryptography of every TLS connection that rustls makes for rMail.
+///
+/// Handed to each configuration rather than left to rustls to choose: it
+/// chooses by which crates happen to be compiled in, and panics when there are
+/// two.
+pub fn provider() -> CryptoProvider {
+    CryptoProvider {
+        kx_groups: KEY_EXCHANGES.to_vec(),
+        ..aws_lc_rs::default_provider()
+    }
+}
+
+/// Whether a connection's key exchange was the hybrid one.
+pub fn is_hybrid(group: Option<&dyn SupportedKxGroup>) -> bool {
+    group.is_some_and(|group| group.name() == aws_lc_rs::kx_group::X25519MLKEM768.name())
+}
+
+/// Make [`provider`] the one that libraries find which build their TLS
+/// configuration themselves. Only the first call does anything.
+pub fn install_provider() {
+    let _ = provider().install_default();
+}
+
+/// Where every HTTPS client of rMail starts. reqwest takes the installed
+/// provider, and panics without one.
+#[allow(clippy::disallowed_methods)]
+pub fn https_client() -> reqwest::ClientBuilder {
+    install_provider();
+    reqwest::Client::builder()
+}
 
 pub type ServerTlsSender = tokio::sync::watch::Sender<Option<Arc<ServerTlsContext>>>;
 pub type ServerTlsReceiver = tokio::sync::watch::Receiver<Option<Arc<ServerTlsContext>>>;
@@ -437,7 +480,7 @@ fn server_tls_material(
     let mut usable = Vec::new();
     let mut unusable = None;
     for key in keys {
-        match ring::sign::any_supported_type(&key) {
+        match aws_lc_rs::sign::any_supported_type(&key) {
             Ok(key) => usable.push(key),
             Err(error) => unusable = Some(error),
         }
@@ -524,7 +567,7 @@ pub fn build_server_config(
     };
     let provider = CryptoProvider {
         cipher_suites: cipher_suites(policy)?,
-        ..ring::default_provider()
+        ..provider()
     };
     // Not `with_single_cert`: it refuses certificates that rustls cannot read,
     // such as X.509 v1 ones.
@@ -551,13 +594,13 @@ pub fn reload_server_tls_context(
 
 fn cipher_suites(policy: &TlsPolicy) -> anyhow::Result<Vec<SupportedCipherSuite>> {
     if policy.cipher_suites.is_empty() {
-        return Ok(ring::DEFAULT_CIPHER_SUITES.to_vec());
+        return Ok(aws_lc_rs::DEFAULT_CIPHER_SUITES.to_vec());
     }
     policy
         .cipher_suites
         .iter()
         .map(|name| {
-            ring::ALL_CIPHER_SUITES
+            aws_lc_rs::ALL_CIPHER_SUITES
                 .iter()
                 .copied()
                 .find(|suite| format!("{:?}", suite.suite()) == *name)
@@ -867,5 +910,191 @@ mod tests {
             .set_len(MAX_OCSP_RESPONSE_BYTES + 1)
             .unwrap();
         assert!(load_server_tls_material(cert_path, key_path, oversized.to_str()).is_err());
+    }
+
+    use tokio_rustls::rustls::{
+        self, ClientConfig, HandshakeKind, NamedGroup, ProtocolVersion, SupportedProtocolVersion,
+        version::{TLS12, TLS13},
+    };
+
+    /// What the listeners use, with a certificate for `localhost` of this kind.
+    fn listener(key: &KeyPair) -> (ServerConfig, CertificateDer<'static>) {
+        let certificate = CertificateParams::new(vec!["localhost".into()])
+            .unwrap()
+            .self_signed(key)
+            .unwrap();
+        let material = material(&certificate.pem(), &key.serialize_pem()).unwrap();
+        let config = build_server_config(material, &TlsPolicy::default()).unwrap();
+        (config, certificate.der().clone())
+    }
+
+    /// A client that offers `groups` in this order, with a key share for the
+    /// first one only.
+    fn client(
+        trusted: &CertificateDer<'static>,
+        version: &'static SupportedProtocolVersion,
+        groups: &[&'static dyn SupportedKxGroup],
+    ) -> ClientConfig {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(trusted.clone()).unwrap();
+        let provider = CryptoProvider {
+            kx_groups: groups.to_vec(),
+            ..provider()
+        };
+        ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[version])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth()
+    }
+
+    /// Connect, send a byte each way, and say what both ends agreed on. A
+    /// resumed TLS 1.2 session has no key exchange.
+    async fn agreed(
+        server: &Arc<ServerConfig>,
+        client: &Arc<ClientConfig>,
+    ) -> std::io::Result<(ProtocolVersion, Option<NamedGroup>, HandshakeKind)> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (near, far) = tokio::io::duplex(64 * 1024);
+        let acceptor = TlsAcceptor::from(server.clone());
+        let connector = tokio_rustls::TlsConnector::from(client.clone());
+        let name = rustls_pki_types::ServerName::try_from("localhost").unwrap();
+        let (accepted, connected) =
+            tokio::join!(acceptor.accept(far), connector.connect(name, near));
+        let (mut accepted, mut connected) = (accepted?, connected?);
+        // Session tickets come with the first data.
+        accepted.write_all(b"s").await?;
+        connected.read_u8().await?;
+        connected.write_all(b"c").await?;
+        accepted.read_u8().await?;
+        let ours = accepted.get_ref().1;
+        let theirs = connected.get_ref().1;
+        let group = ours.negotiated_key_exchange_group().map(|it| it.name());
+        assert_eq!(
+            theirs.negotiated_key_exchange_group().map(|it| it.name()),
+            group
+        );
+        let expected = group == Some(NamedGroup::X25519MLKEM768);
+        assert_eq!(is_hybrid(theirs.negotiated_key_exchange_group()), expected);
+        Ok((
+            ours.protocol_version().unwrap(),
+            group,
+            ours.handshake_kind().unwrap(),
+        ))
+    }
+
+    fn keys() -> [KeyPair; 2] {
+        [&rcgen::PKCS_RSA_SHA256, &rcgen::PKCS_ECDSA_P256_SHA256]
+            .map(|kind| KeyPair::generate_for(kind).unwrap())
+    }
+
+    #[tokio::test]
+    async fn listeners_agree_on_the_hybrid_and_on_every_group_from_before() {
+        use NamedGroup::*;
+        let [hybrid, x25519, p256, p384] = KEY_EXCHANGES;
+        for key in keys() {
+            let (server, certificate) = listener(&key);
+            let server = Arc::new(server);
+            for (groups, on_13, on_12) in [
+                // As browsers and mail apps offer them. TLS 1.2 has no hybrid.
+                (KEY_EXCHANGES.to_vec(), X25519MLKEM768, Some(X25519)),
+                (vec![hybrid], X25519MLKEM768, None),
+                (vec![x25519], X25519, Some(X25519)),
+                (vec![p256], secp256r1, Some(secp256r1)),
+                (vec![p384], secp384r1, Some(secp384r1)),
+            ] {
+                let modern = Arc::new(client(&certificate, &TLS13, &groups));
+                assert_eq!(
+                    agreed(&server, &modern).await.unwrap(),
+                    (ProtocolVersion::TLSv1_3, Some(on_13), HandshakeKind::Full)
+                );
+                let old = Arc::new(client(&certificate, &TLS12, &groups));
+                let expected =
+                    on_12.map(|group| (ProtocolVersion::TLSv1_2, Some(group), HandshakeKind::Full));
+                assert_eq!(agreed(&server, &old).await.ok(), expected);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_client_is_asked_again_when_its_key_share_is_for_another_group() {
+        let (server, certificate) = listener(&KeyPair::generate().unwrap());
+        // Its share is for a group that the server does not know.
+        let unknown = aws_lc_rs::kx_group::MLKEM1024;
+        for known in KEY_EXCHANGES {
+            let client = client(&certificate, &TLS13, &[unknown, known]);
+            let (_, group, kind) = agreed(&Arc::new(server.clone()), &Arc::new(client))
+                .await
+                .unwrap();
+            assert_eq!(group, Some(known.name()));
+            assert_eq!(kind, HandshakeKind::FullWithHelloRetryRequest);
+        }
+    }
+
+    #[tokio::test]
+    async fn sessions_are_resumed_and_keep_the_hybrid() {
+        for key in keys() {
+            let (server, certificate) = listener(&key);
+            let server = Arc::new(server);
+            // TLS 1.3 exchanges new keys each time.
+            let hybrid = Some(NamedGroup::X25519MLKEM768);
+            for (version, groups) in [
+                (&TLS13, [hybrid, hybrid]),
+                (&TLS12, [Some(NamedGroup::X25519), None]),
+            ] {
+                let client = Arc::new(client(&certificate, version, &KEY_EXCHANGES));
+                let kinds = [HandshakeKind::Full, HandshakeKind::Resumed];
+                for expected in groups.into_iter().zip(kinds) {
+                    let (_, group, kind) = agreed(&server, &client).await.unwrap();
+                    assert_eq!((group, kind), expected);
+                }
+            }
+        }
+    }
+
+    /// rMail's own clients reach servers that know nothing of the hybrid.
+    #[tokio::test]
+    async fn own_clients_offer_the_hybrid_and_make_do_without() {
+        let (server, certificate) = listener(&KeyPair::generate().unwrap());
+        let client = Arc::new(client(&certificate, &TLS13, &KEY_EXCHANGES));
+        for only in KEY_EXCHANGES {
+            let mut server = server.clone();
+            server = ServerConfig::builder_with_provider(Arc::new(CryptoProvider {
+                kx_groups: vec![only],
+                ..provider()
+            }))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_cert_resolver(server.cert_resolver.clone());
+            let (_, group, _) = agreed(&Arc::new(server), &client).await.unwrap();
+            assert_eq!(group, Some(only.name()));
+        }
+    }
+
+    #[test]
+    fn every_cipher_suite_that_can_be_set_is_still_known() {
+        // As in the description of `global.tls.cipher_suites`' names so far.
+        let names = [
+            "TLS13_AES_256_GCM_SHA384",
+            "TLS13_AES_128_GCM_SHA256",
+            "TLS13_CHACHA20_POLY1305_SHA256",
+            "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384",
+            "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256",
+            "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256",
+            "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384",
+            "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
+            "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256",
+        ];
+        let set = |names: &[&str]| {
+            cipher_suites(&TlsPolicy {
+                cipher_suites: names.iter().map(ToString::to_string).collect(),
+                ..TlsPolicy::default()
+            })
+            .unwrap()
+        };
+        // Without a setting it is these, in this order.
+        assert_eq!(set(&names), set(&[]));
+        assert_eq!(set(&names[4..5]).len(), 1);
     }
 }

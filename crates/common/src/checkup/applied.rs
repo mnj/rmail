@@ -404,7 +404,7 @@ impl Machine {
         answers.extend(
             listeners
                 .into_iter()
-                .map(|listener| (listener, Answer::Fine(Some(der.clone())))),
+                .map(|listener| (listener, Answer::Fine(Some(encrypted(der))))),
         );
         let services = self.local.services.as_mut().unwrap();
         let service = services.iter_mut().find(|it| it.name == name).unwrap();
@@ -446,7 +446,7 @@ impl Machine {
             CertificateFile::Installed(crate::acme::cert::CertificateInfo { names, ..new });
         self.local.renewal = healthy().renewal;
         for (_, answer) in &mut self.probes.ports.listeners {
-            *answer = Answer::Fine(Some(self.local.certificate.der.clone()));
+            *answer = Answer::Fine(Some(encrypted(&self.local.certificate.der)));
         }
     }
 }
@@ -877,7 +877,7 @@ const OTHERS: &[(&str, bool, Change)] = &[
     }),
     ("certificate_in_use", true, |it| {
         for (_, answer) in &mut it.probes.ports.listeners {
-            *answer = Answer::Fine(Some(b"the last one".to_vec()));
+            *answer = Answer::Fine(Some(encrypted(b"the last one")));
         }
     }),
     ("certificate", false, |it| {

@@ -10,7 +10,6 @@ use std::time::Duration;
 use rustls_pki_types::{CertificateDer, ServerName, UnixTime, pem::PemObject};
 use tokio_rustls::rustls::RootCertStore;
 use tokio_rustls::rustls::client::{WebPkiServerVerifier, danger::ServerCertVerifier};
-use tokio_rustls::rustls::crypto::ring;
 use x509_parser::extensions::ParsedExtension;
 use x509_parser::prelude::{FromDer, X509Certificate};
 
@@ -71,7 +70,7 @@ fn accepted(
     };
     let now = UnixTime::since_unix_epoch(Duration::from_secs(now.max(0) as u64));
     // Without any authority there is no such verifier.
-    WebPkiServerVerifier::builder_with_provider(Arc::new(roots), Arc::new(ring::default_provider()))
+    WebPkiServerVerifier::builder_with_provider(Arc::new(roots), Arc::new(crate::tls::provider()))
         .build()
         .is_ok_and(|verifier| {
             verifier

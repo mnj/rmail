@@ -367,7 +367,7 @@ impl Provider {
 }
 
 fn http_client() -> Result<reqwest::Client> {
-    reqwest::Client::builder()
+    crate::tls::https_client()
         .timeout(API_TIMEOUT)
         // Every request has the provider's token or a signature in it.
         .redirect(reqwest::redirect::Policy::none())

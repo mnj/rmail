@@ -33,11 +33,15 @@ fn scram_account(dir: &tempfile::TempDir) -> (PathBuf, PathBuf) {
 /// A TLS context whose tls-server-end-point value is known, without a real
 /// handshake (the session is marked encrypted).
 fn fake_tls_context() -> Arc<crate::tls::TlsContext> {
-    let server_config = tokio_rustls::rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_cert_resolver(Arc::new(
-            tokio_rustls::rustls::server::ResolvesServerCertUsingSni::new(),
-        ));
+    let server_config = tokio_rustls::rustls::ServerConfig::builder_with_provider(Arc::new(
+        rmail_common::tls::provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_cert_resolver(Arc::new(
+        tokio_rustls::rustls::server::ResolvesServerCertUsingSni::new(),
+    ));
     Arc::new(crate::tls::TlsContext {
         acceptor: tokio_rustls::TlsAcceptor::from(Arc::new(server_config)),
         server_end_point: vec![0x5a; 32],
@@ -234,6 +238,10 @@ async fn scram_plus_verifies_tls_exporter_binding_over_tls13() {
         client.get_ref().1.protocol_version(),
         Some(tokio_rustls::rustls::ProtocolVersion::TLSv1_3)
     );
+    // The binding covers the hybrid key exchange like any other.
+    assert!(rmail_common::tls::is_hybrid(
+        client.get_ref().1.negotiated_key_exchange_group()
+    ));
     let mut exporter = [0u8; 32];
     client
         .get_ref()

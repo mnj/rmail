@@ -67,7 +67,7 @@ impl Audience {
 impl OAuthValidator {
     pub fn new(config: OAuthConfig) -> anyhow::Result<Self> {
         validate_config(&config)?;
-        let client = reqwest::Client::builder()
+        let client = crate::tls::https_client()
             .timeout(Duration::from_millis(config.timeout_ms))
             // The request has the user's token and our secret in it.
             .redirect(reqwest::redirect::Policy::none())
