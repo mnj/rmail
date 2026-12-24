@@ -112,8 +112,13 @@ export function EncryptionSettings({ crypto }: { crypto: Crypto }) {
     asked.current = false;
     addButton.current?.focus();
   }, [busy]);
+  /** The button goes: on to the heading. */
+  const tryAgain = (event: React.MouseEvent) => {
+    event.currentTarget.closest('.section')?.querySelector<HTMLElement>('h2')?.focus();
+    crypto.renew();
+  };
   const old = crypto.renewal.is === 'failed' && (
-    <Banner tone="warn" role="status" icon={<ShieldQuestion size={16} />} actions={<button type="button" onClick={crypto.renew}>Try again</button>}>Your keys could not be loaded{state && ` again: what is here is of ${formatFullDate(crypto.renewal.at / 1000)}`}.</Banner>
+    <Banner tone="warn" role="status" icon={<ShieldQuestion size={16} />} actions={<button type="button" onClick={tryAgain}>Try again</button>}>Your keys could not be loaded{state && ` again: what is here is of ${formatFullDate(crypto.renewal.at / 1000)}`}.</Banner>
   );
   if (!state) return <Section title="Encryption">{old || <p className="muted">Loading…</p>}{error && <p className="error small" role="alert">{error}</p>}</Section>;
   const storage = state.storage;

@@ -62,7 +62,7 @@ function Badge({ layer, name, crypto }: { layer: Layer & { type: 'signature' }; 
   const Icon = { ok: ShieldCheck, warn: ShieldQuestion, danger: ShieldAlert }[tone];
   return (
     <Banner ref={box} tone={tone} role="status" icon={<Icon size={16} />} actions={(certificate || is === 'failed') && <>
-      {is === 'failed' && <button type="button" onClick={crypto.renew}>Try again</button>}
+      {is === 'failed' && <button type="button" onClick={() => { box.current?.focus(); crypto.renew(); }}>Try again</button>}
       {certificate && <button type="button" onClick={() => use(certificate)}>Keep this certificate for {certificate.address}</button>}
     </>}>
       {name && <strong>{name}: </strong>}{verdict.text}
@@ -120,6 +120,7 @@ export function ProtectedMessage({ crypto, message, files, children }: {
   const current = useRef(0);
   /** The keys that the signatures were last checked with. */
   const judged = useRef<keys.PublicKeyEntry[]>(undefined);
+  const panel = useRef<HTMLDivElement>(null);
 
   /** Check and, with `decrypt`, open it; or with `again` see what to say about it now. */
   async function run(decrypt: boolean, again = false) {
@@ -162,9 +163,9 @@ export function ProtectedMessage({ crypto, message, files, children }: {
   const layers = opened?.layers ?? [];
   const shown = opened?.shown;
   const notes = (
-    <div className="crypto-panel">
+    <div ref={panel} tabIndex={-1} className="crypto-panel">
       {!crypto.state && crypto.renewal.is === 'failed' && (
-        <Banner tone="warn" role="status" icon={<ShieldQuestion size={16} />} actions={<button type="button" onClick={crypto.renew}>Try again</button>}>Your keys could not be loaded, so nothing has been checked or decrypted yet.</Banner>
+        <Banner tone="warn" role="status" icon={<ShieldQuestion size={16} />} actions={<button type="button" onClick={() => { panel.current?.focus(); crypto.renew(); }}>Try again</button>}>Your keys could not be loaded, so nothing has been checked or decrypted yet.</Banner>
       )}
       {large && !opened && (
         <Banner icon={<Info size={16} />} actions={<button type="button" disabled={busy || !crypto.state} onClick={() => run(false)}>{busy ? 'Checking…' : 'Check the signature'}</button>}>

@@ -956,9 +956,23 @@ const checks = {
     expect(!(await page.isVisible('.crypto-panel .banner.ok')), 'a signature is good by old keys');
     await lookOver(page, false);
     await page.unroute('**/api/crypto'); provoked = undefined;
-    await page.click('.crypto-panel button:text-is("Try again")');
+    // The button is gone while it asks: the focus stays with the note.
+    const again = async () => {
+      await page.click('.crypto-panel button:text-is("Try again")');
+      const at = await page.evaluate(() => (document.activeElement.closest('.crypto-panel') ? '' : document.activeElement.tagName));
+      expect(!at, `Try again leaves the focus at ${at}`);
+    };
+    await again();
     await says('warn', 'with a key that you do not use for bob@contoso.test');
     expect(!(await page.isVisible('.crypto-panel .banner:has-text("could not be loaded")')), 'the note about old keys stays');
+    // No answer at all is a failure too, after a while, and then it can be asked again at once.
+    await go(page, '#/mail/INBOX', '.message-list .row'); await page.clock.fastForward(61000);
+    await page.route('**/api/crypto', () => undefined);
+    await openRow(page, 'Sample keyed'); await page.waitForSelector('.crypto-panel .banner:has-text("Checking the keys again…")');
+    await page.clock.fastForward(21000); await says('warn', 'Your keys could not be loaded again');
+    await page.unroute('**/api/crypto'); await again();
+    await page.waitForSelector('.crypto-panel .banner:has-text("could not be loaded")', { state: 'detached' });
+    await says('warn', 'with a key that you do not use for bob@contoso.test');
 
     // Without a key of one's own any more, what was to be encrypted is not sent as it is.
     await page.keyboard.press('c'); await page.waitForSelector('.compose .editor-root');

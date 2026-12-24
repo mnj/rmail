@@ -53,13 +53,28 @@ function PassphraseDialog({ ownKey, onDone }: { ownKey: keys.OwnKey; onDone: (ok
 
 /** How old the keys may be when a signature is judged by them. */
 const FRESH = 60_000;
+/** How long to wait for them: a request that is never answered would look like one that still can be. */
+const PATIENCE = 20_000;
+
+/** `api` for reading, which gives up after that time. */
+const patient = (api: Api): Api => async <T,>(url: string, options?: RequestInit): Promise<T> => {
+  const waiting = new AbortController();
+  const timer = window.setTimeout(() => waiting.abort(), PATIENCE);
+  try {
+    return await api<T>(url, { ...options, signal: waiting.signal });
+  } catch (err) {
+    throw waiting.signal.aborted ? new Error('Your keys could not be loaded: the server does not answer.') : err;
+  } finally {
+    window.clearTimeout(timer);
+  }
+};
 
 /** The user's keys, and an element to render that asks for passphrases. */
 export function useCrypto(api: Api, address: string): [Crypto, React.ReactNode] {
   const [state, setState] = useState<keys.CryptoState | null>(null);
   const [asking, setAsking] = useState<{ key: keys.OwnKey; resolve: (ok: boolean) => void } | null>(null);
   const queue = useRef(Promise.resolve(true));
-  const loads = useRef({ asked: 0, got: 0, at: 0, pending: 0 });
+  const loads = useRef({ asked: 0, got: 0, at: 0, pending: 0, failed: false });
   const [renewal, setRenewal] = useState<Crypto['renewal']>({ is: 'done', at: 0 });
   /** How often in a row they could not be loaded. */
   const [failed, setFailed] = useState(0);
@@ -67,15 +82,18 @@ export function useCrypto(api: Api, address: string): [Crypto, React.ReactNode] 
     const mine = (loads.current.asked += 1);
     const at = Date.now();
     loads.current.pending += 1;
-    const next = await keys.load(api, address).catch((err) => {
+    const next = await keys.load(patient(api), address).catch((err) => {
       setFailed((n) => n + 1);
-      if (mine === loads.current.asked) setRenewal({ is: 'failed', at: loads.current.at });
+      if (mine === loads.current.asked) {
+        loads.current.failed = true;
+        setRenewal({ is: 'failed', at: loads.current.at });
+      }
       throw err;
     }).finally(() => { loads.current.pending -= 1; });
     setFailed(0);
     // An answer that was overtaken says less than what is there; the same again changes nothing.
     if (mine > loads.current.got) {
-      Object.assign(loads.current, { got: mine, at });
+      Object.assign(loads.current, { got: mine, at, failed: false });
       setRenewal({ is: 'done', at });
       setState((before) => (JSON.stringify(before) === JSON.stringify(next) ? before : next));
     }
@@ -85,7 +103,7 @@ export function useCrypto(api: Api, address: string): [Crypto, React.ReactNode] 
   const reload = useCallback(async () => { await latest().catch(() => undefined); }, [latest]);
   const renew = useCallback(() => {
     const { at, pending } = loads.current;
-    if (Date.now() - at <= FRESH) return;
+    if (!loads.current.failed && Date.now() - at <= FRESH) return;
     setRenewal({ is: 'loading', at });
     if (!pending) reload();
   }, [reload]);
