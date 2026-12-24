@@ -295,10 +295,10 @@ export function OrganizationPage() {
     const percent = running && download!.total ? Math.round((download!.received / download!.total) * 100) : null;
     return (
       <tr key={model.file}>
-        <td><strong>{model.name}</strong><small>{model.file}{model.notes ? ` · ${model.notes}` : ''}</small></td>
+        <td className="cardTitle"><strong>{model.name}</strong><small>{model.file}{model.notes ? ` · ${model.notes}` : ''}</small></td>
         <td><span className="pill">{kindLabel[model.kind]}</span></td>
-        <td>{have ? formatBytes(have.size) : model.size_mb ? `~${model.size_mb} MB` : '—'}{model.ram_mb ? <small>~{model.ram_mb} MB RAM</small> : null}</td>
-        <td>{model.license || '—'}</td>
+        <td data-label="Size">{have ? formatBytes(have.size) : model.size_mb ? `~${model.size_mb} MB` : '—'}{model.ram_mb ? <small>~{model.ram_mb} MB RAM</small> : null}</td>
+        <td data-label="License">{model.license || '—'}</td>
         <td className="usage">
           {running && <><span>{formatBytes(download!.received)}{download!.total ? ` of ${formatBytes(download!.total)}` : ''}</span>{percent !== null && <div className="usageBar"><i style={{ width: `${percent}%` }} /></div>}</>}
           {download?.status.state === 'failed' && <span className="errorText">{download.status.error}</span>}
@@ -341,7 +341,7 @@ export function OrganizationPage() {
         actions={<button className="button" onClick={() => setCustom(true)}><Plus size={16} />Add by URL</button>}
       >
         <div className="tableScroll">
-        <table>
+        <table className="cardTable">
           <thead><tr><th>Model</th><th>Kind</th><th>Size</th><th>License</th><th>Status</th><th><span className="visuallyHidden">Actions</span></th></tr></thead>
           <tbody>
             {data.catalog.map((model) => row({ ...model, catalog: model }))}
