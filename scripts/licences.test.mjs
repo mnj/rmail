@@ -157,6 +157,17 @@ test("each web app has the notices of its own libraries for the browsers", () =>
   for (const name of Object.keys(EXCEPTIONS)) expect(lock).toMatch(new RegExp(`"${name}": \\["${name}@[\\d.]+", "", .*"sha512-`));
 });
 
+test("Cargo's output is read when the environment asks for colours", () => {
+  const before = process.env.CARGO_TERM_COLOR;
+  process.env.CARGO_TERM_COLOR = "always";
+  try {
+    expect(shipped("x86_64-unknown-linux-gnu").length).toBeGreaterThan(200);
+  } finally {
+    if (before === undefined) delete process.env.CARGO_TERM_COLOR;
+    else process.env.CARGO_TERM_COLOR = before;
+  }
+}, 300_000);
+
 test("holders that only the headers of sources name are in the notices", () => {
   const all = shipped("x86_64-unknown-linux-gnu");
   const files = [notices(all), noticesOf("webmail", all)];
