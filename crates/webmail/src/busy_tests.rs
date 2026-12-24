@@ -1032,3 +1032,36 @@ async fn a_busy_account_database_signs_nobody_out() {
     ];
     all_answer(state, cases).await;
 }
+
+/// A recovery code passes only once, so it is not spent on a sign-in that
+/// fails for another reason.
+#[tokio::test]
+async fn a_sign_in_that_fails_spends_no_recovery_code() {
+    use rmail_common::two_factor;
+    let td = tempfile::tempdir().unwrap();
+    let state = state(&td);
+    let secret = two_factor::begin(&state.db_path, USER).unwrap();
+    let step = chrono::Utc::now().timestamp() / two_factor::STEP_SECONDS;
+    let code = two_factor::code_at(&two_factor::base32_decode(&secret).unwrap(), step);
+    let codes = two_factor::confirm(&state.db_path, USER, &format!("{code:06}")).unwrap();
+    let login = json!({"address": USER, "password": "secret", "code": codes.unwrap()[0]});
+    let login = login.to_string();
+    let status = async || {
+        let request = req("POST", "/api/login", login.as_bytes(), None);
+        route(request, &state).await.status
+    };
+    // The database is busy from when the answer is put together.
+    without_log(&state.db_path);
+    let held: Arc<std::sync::Mutex<Option<Held>>> = Arc::default();
+    let (path, taken) = (state.db_path.clone(), held.clone());
+    hooks::on_step(Some(Box::new(move |step| {
+        if step == "session" {
+            taken.lock().unwrap().get_or_insert_with(|| hold_all(&path));
+        }
+    })));
+    assert_eq!(status().await, 503);
+    hooks::on_step(None);
+    assert!(held.lock().unwrap().take().is_some());
+    assert_eq!(status().await, 200);
+    assert_eq!(status().await, 401, "it passes once");
+}

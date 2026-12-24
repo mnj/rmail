@@ -517,6 +517,7 @@ fn files_enabled(db_path: &std::path::Path) -> Result<bool> {
 
 /// What webmail is told about a signed-in account.
 async fn session_response(state: &AppState, address: String) -> Result<SessionResponse> {
+    busy::hooks::step("session");
     let (db_path, account) = (state.db_path.clone(), address.clone());
     let (two_factor_setup, files) = blocking(move || {
         let setup = rmail_common::two_factor::setup_required(&db_path, &account);
