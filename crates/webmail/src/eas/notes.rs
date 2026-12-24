@@ -24,6 +24,18 @@ fn all(account: &Account) -> anyhow::Result<Vec<Note>> {
     )
 }
 
+/// What the note the device calls `id` is called now. It may have changed a note
+/// before it heard that the server names those without an identifier otherwise.
+fn current_name(account: &Account, base: &Items, id: &str) -> anyhow::Result<String> {
+    let known = base.get(id).filter(|_| notes::is_old_name(id));
+    let Some(version) = known else {
+        return Ok(id.to_string());
+    };
+    let notes = all(account)?;
+    let now = notes::renamed(&notes, id, version).map(|note| note.id.clone());
+    Ok(now.unwrap_or_else(|| id.to_string()))
+}
+
 fn note_data(note: &Note) -> Element {
     Element::new("AirSync:ApplicationData")
         .with(Element::text("Notes:Subject", note.title.clone()))
@@ -162,8 +174,9 @@ pub(super) fn sync_collection(
                         Some(text) => {
                             let (root, user) = (&account.state.mail_root, &account.user);
                             let (domain, local) = (&user.domain, &user.localpart);
+                            let name = current_name(account, &base, &server_id)?;
                             // Deleted meanwhile: the device hears of that next.
-                            notes::edit(root, &user.address, domain, local, &server_id, &text)?
+                            notes::edit(root, &user.address, domain, local, &name, &text)?
                                 .ok_or("8")
                         }
                         None => Err("6"),
@@ -184,7 +197,7 @@ pub(super) fn sync_collection(
                         &account.state.mail_root,
                         &account.user.domain,
                         &account.user.localpart,
-                        &server_id,
+                        &current_name(account, &base, &server_id)?,
                     );
                     base.remove(&server_id);
                     if !allowed(deleted)? {

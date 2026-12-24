@@ -217,7 +217,7 @@ fn date_of(text: Option<String>) -> Option<i64> {
 /// Whether `id` is a UID with an `m`, which named notes without an identifier
 /// before. Pages and phones may still have such names, and they fit a message
 /// in each folder.
-fn is_old_name(id: &str) -> bool {
+pub(crate) fn is_old_name(id: &str) -> bool {
     id.strip_prefix('m')
         .is_some_and(|uid| !uid.is_empty() && uid.bytes().all(|b| b.is_ascii_digit()))
 }
@@ -254,6 +254,18 @@ fn note(folder: &Place, uid: u64, stored: i64, raw: &[u8]) -> Note {
     };
     note.id = note.identifier.clone().unwrap_or_else(|| note.at());
     note
+}
+
+/// What the note a phone calls `old` is called now, given the version the phone
+/// has of it. Nothing when a second note fits the name: it is not known then
+/// which of them the phone means.
+pub(crate) fn renamed<'a>(notes: &'a [Note], old: &str, version: &str) -> Option<&'a Note> {
+    let uid: u64 = old.strip_prefix('m')?.parse().ok()?;
+    let mut fits = notes
+        .iter()
+        .filter(|note| note.uid == uid && note.identifier.is_none());
+    let one = fits.next().filter(|note| note.version() == version)?;
+    fits.next().is_none().then_some(one)
 }
 
 /// The current one of messages with the same identifier. An edit stores a new

@@ -2646,3 +2646,82 @@ async fn notes_under_a_legal_hold_can_be_edited_but_not_deleted() {
             .is_some()
     );
 }
+
+/// Notes without an identifier have new names since an update. What the phone
+/// did to one before it heard of that is not lost.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_note_under_its_old_name_can_be_edited_and_deleted() {
+    let td = tempfile::tempdir().unwrap();
+    let state = phone(&td);
+    let root = &state.mail_root;
+    let foreign = |folder: &str, text: &str| {
+        let raw = format!("Subject: {text}\r\nContent-Type: text/plain\r\n\r\n{text}\r\n");
+        let _ = imap_state::create_folder(root, "example.test", "user", folder);
+        let stored = imap_state::append_message(
+            root,
+            "example.test",
+            "user",
+            folder,
+            raw.as_bytes(),
+            Vec::new(),
+        );
+        stored.unwrap().1
+    };
+    let texts = || {
+        let notes = crate::notes::list(root, "example.test", "user").unwrap();
+        let mut texts: Vec<String> = notes.into_iter().map(|note| note.text).collect();
+        texts.sort();
+        texts
+    };
+    let uids = ["Bread", "Milk", "Soap"].map(|text| foreign("Notes", text));
+    let notes = folder_ids(&state).await["10"].clone();
+    let (_, key) = exchange(&state, &notes, "0", Vec::new()).await;
+    let (_, key) = exchange(&state, &notes, &key, Vec::new()).await;
+    // As the phone knew them before the update.
+    let db =
+        super::state::open(&imap_state::account_maildir(root, "example.test", "user")).unwrap();
+    let old = uids.map(|uid| (format!("m{uid}"), format!("Notes:{uid}")));
+    let (device, snapshot): (String, String) = db
+        .query_row(
+            "SELECT device_id, snapshot FROM sync_state WHERE collection = 'notes'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert!(snapshot.contains("u."), "{snapshot}");
+    let known: super::state::Items = old.iter().cloned().collect();
+    super::state::save_items(&db, &device, "notes", key.parse().unwrap(), &known, None).unwrap();
+    // Two folders have a message with this UID.
+    assert_eq!(foreign("Notes/Home", "Paint"), uids[0]);
+
+    let id = |name: &str| Element::text("AirSync:ServerId", name);
+    let change = |name: &str, text: &str| {
+        let body = Element::new("AirSyncBase:Body")
+            .with(Element::text("AirSyncBase:Type", "1"))
+            .with(Element::text("AirSyncBase:Data", text));
+        Element::new("AirSync:Change")
+            .with(id(name))
+            .with(Element::new("AirSync:ApplicationData").with(body))
+    };
+    let commands = vec![
+        change(&old[0].0, "Which one"),
+        change(&old[1].0, "Milk and eggs"),
+        Element::new("AirSync:Delete").with(id(&old[2].0)),
+    ];
+    let (answer, key) = exchange(&state, &notes, &key, commands).await;
+    assert_eq!(texts(), ["Bread", "Milk and eggs", "Paint"]);
+    let refused = answer.child("AirSync:Responses").unwrap();
+    assert_eq!(refused.children.len(), 1);
+    let refused = &refused.children[0];
+    assert_eq!(
+        refused.value("AirSync:ServerId").as_deref(),
+        Some(&*old[0].0)
+    );
+    assert_eq!(refused.value("AirSync:Status").as_deref(), Some("8"));
+    // The phone gets the new names, once.
+    let commands = answer.child("AirSync:Commands").unwrap();
+    assert_eq!(commands.children_named("AirSync:Delete").count(), 2);
+    assert_eq!(commands.children_named("AirSync:Add").count(), 3);
+    let (answer, _) = exchange(&state, &notes, &key, Vec::new()).await;
+    assert!(answer.child("AirSync:Commands").is_none());
+}
