@@ -714,10 +714,17 @@ async fn a_note_that_was_saved_is_not_reported_as_unsaved() {
         std::thread::spawn(move || {
             let held = Arc::new(std::sync::Mutex::new(None));
             let holder = held.clone();
-            hooks::on_step(Some(Box::new(move |_| {
-                *holder.lock().unwrap() = Some(hold_writes(&index));
+            hooks::on_step(Some(Box::new(move |step| {
+                if step == "noted" {
+                    *holder.lock().unwrap() = Some(hold_writes(&index));
+                }
             })));
-            let saved = crate::notes::save(&root, USER, D, L, id.as_deref(), text);
+            let saved = match &id {
+                Some(id) => {
+                    crate::notes::edit(&root, USER, D, L, id, text).map(|note| note.unwrap())
+                }
+                None => crate::notes::create(&root, USER, D, L, None, text),
+            };
             assert!(held.lock().unwrap().take().is_some());
             hooks::on_step(None);
             let listed = crate::notes::list(&root, D, L).unwrap();

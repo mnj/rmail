@@ -1801,7 +1801,7 @@ ActiveSync. Ticking off a repeating task marks the whole task done.
 Notes uses over IMAP, so iPhone and Mac Notes show the same notes for the mail account, and phones
 get them over ActiveSync. A note's first line is its title. Webmail and phones edit notes as plain
 text: formatting made in Apple Notes (bold, lists, checklists) is not kept when a note is edited
-there. The folder is not shown among webmail's mail folders.
+there. Pictures and files in it are kept, after the text. The folder is not shown among webmail's mail folders.
 
 **Search by meaning** (with an embedding model configured): users turn it on under **Organize my
 mail**; the classifier then indexes their folders (not Trash or Junk) in the background, newest

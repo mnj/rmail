@@ -2925,7 +2925,9 @@ fn publish_staged_in_tx(
     Ok((folder.uidvalidity, uids, guards))
 }
 
-/// [`replace_message`] within `mailbox`, by a message in memory.
+/// [`replace_message`] within `mailbox`, by a message in memory, if `uid` is
+/// still there. Otherwise somebody replaced or deleted it meanwhile, and
+/// nothing is stored: `None`.
 pub fn replace_data(
     maildir_root: &Path,
     domain: &str,
@@ -2934,9 +2936,9 @@ pub fn replace_data(
     uid: u64,
     data: &[u8],
     flags: &[String],
-) -> Result<ReplaceOutcome> {
+) -> Result<Option<ReplaceOutcome>> {
     let (staged, guard) = stage(maildir_root, domain, localpart, data, flags.to_vec(), None)?;
-    let replaced = replace_message(
+    let replaced = replace(
         maildir_root,
         domain,
         localpart,
@@ -2944,8 +2946,11 @@ pub fn replace_data(
         uid,
         mailbox,
         staged,
+        true,
     )?;
-    guard.commit();
+    if replaced.is_some() {
+        guard.commit();
+    }
     Ok(replaced)
 }
 
@@ -2971,6 +2976,32 @@ pub fn replace_message(
     destination: &str,
     staged: StagedAppend,
 ) -> Result<ReplaceOutcome> {
+    let replaced = replace(
+        maildir_root,
+        domain,
+        localpart,
+        source_mailbox,
+        source_uid,
+        destination,
+        staged,
+        false,
+    )?;
+    replaced.context("the message was not stored")
+}
+
+/// [`replace_message`]; with `only_existing`, nothing is stored and `None`
+/// returned when the source is gone.
+#[allow(clippy::too_many_arguments)]
+fn replace(
+    maildir_root: &Path,
+    domain: &str,
+    localpart: &str,
+    source_mailbox: &str,
+    source_uid: u64,
+    destination: &str,
+    staged: StagedAppend,
+    only_existing: bool,
+) -> Result<Option<ReplaceOutcome>> {
     let staged = vec![staged];
     let metadata = validate_staged_appends(maildir_root, domain, localpart, &staged)?;
     let source = normalize_mailbox_name(source_mailbox)?;
@@ -2987,6 +3018,9 @@ pub fn replace_message(
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let (expunged, tombstones) =
         expunge_uids_in_tx(&tx, maildir_root, domain, localpart, &source, &[source_uid])?;
+    if only_existing && expunged.is_empty() {
+        return Ok(None);
+    }
     let (uidvalidity, uids, guards) = publish_staged_in_tx(
         &tx,
         maildir_root,
@@ -3003,11 +3037,11 @@ pub fn replace_message(
         guard.commit();
     }
     finish_expunge(tombstones);
-    Ok(ReplaceOutcome {
+    Ok(Some(ReplaceOutcome {
         uidvalidity,
         uid: uids[0],
         expunged: !expunged.is_empty(),
-    })
+    }))
 }
 
 #[cfg(unix)]

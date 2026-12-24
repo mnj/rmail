@@ -66,6 +66,8 @@ pub struct InlineImage {
 
 /// A non-multipart part: its headers and still-encoded body.
 struct Leaf<'a> {
+    /// The headers as they were sent.
+    head: &'a [u8],
     headers: HashMap<String, String>,
     body: &'a [u8],
 }
@@ -197,7 +199,7 @@ pub fn parse_message(bytes: &[u8]) -> ParsedMessage {
     parsed.references = get("references");
 
     let mut parts = Vec::new();
-    collect_leaves(headers, body, 0, &mut parts);
+    collect_leaves(head, headers, body, 0, &mut parts);
     let mut text = None;
     let mut html = None;
     for (index, part) in parts.iter().enumerate() {
@@ -261,7 +263,7 @@ fn display_html_within(bytes: &[u8], parsed: &ParsedMessage, max: usize) -> Opti
     }
     let (head, body) = split_head(bytes);
     let mut parts = Vec::new();
-    collect_leaves(parse_headers(head), body, 0, &mut parts);
+    collect_leaves(head, parse_headers(head), body, 0, &mut parts);
     // Of parts sharing a Content-ID, the last one counts.
     let by_cid: HashMap<&str, &Attachment> = parsed
         .inline_images
@@ -342,9 +344,44 @@ pub fn attachment_data(bytes: &[u8], index: usize) -> Option<(Attachment, Vec<u8
         .and_then(|attachment| {
             let (head, body) = split_head(bytes);
             let mut parts = Vec::new();
-            collect_leaves(parse_headers(head), body, 0, &mut parts);
+            collect_leaves(head, parse_headers(head), body, 0, &mut parts);
             parts.get(index).map(|part| (attachment, part.decoded()))
         })
+}
+
+/// The parts of a message besides the text [`parse_message`] shows, pictures
+/// and files, each as it was sent and ready to be a part of another message.
+pub fn parts_besides_text(bytes: &[u8]) -> Vec<Vec<u8>> {
+    let (head, body) = split_head(bytes);
+    let mut parts = Vec::new();
+    collect_leaves(head, parse_headers(head), body, 0, &mut parts);
+    let (mut text, mut html) = (false, false);
+    let mut others = Vec::new();
+    for part in parts {
+        let content_type = part.content_type();
+        if part.disposition() != "attachment" && part.filename().is_none() {
+            if content_type == "text/plain" && !std::mem::replace(&mut text, true) {
+                continue;
+            }
+            if content_type == "text/html" && !std::mem::replace(&mut html, true) {
+                continue;
+            }
+        }
+        let mut raw = Vec::with_capacity(part.head.len() + part.body.len());
+        // The only part of a message shares its headers.
+        for field in crate::mime_section::header_fields(part.head) {
+            if (field.name.to_ascii_lowercase()).starts_with(b"content-") {
+                raw.extend_from_slice(field.raw);
+                if !raw.ends_with(b"\n") {
+                    raw.extend_from_slice(b"\r\n");
+                }
+            }
+        }
+        raw.extend_from_slice(b"\r\n");
+        raw.extend_from_slice(part.body);
+        others.push(raw);
+    }
+    others
 }
 
 /// The first `text/calendar` part of a message (iMIP, RFC 6047).
@@ -362,7 +399,7 @@ pub enum CalendarPart {
 pub fn calendar_part(bytes: &[u8], max: usize) -> CalendarPart {
     let (head, body) = split_head(bytes);
     let mut parts = Vec::new();
-    collect_leaves(parse_headers(head), body, 0, &mut parts);
+    collect_leaves(head, parse_headers(head), body, 0, &mut parts);
     let Some(part) = parts
         .iter()
         .find(|part| part.content_type() == "text/calendar")
@@ -422,6 +459,7 @@ pub(crate) fn split_head(bytes: &[u8]) -> (&[u8], &[u8]) {
 }
 
 fn collect_leaves<'a>(
+    head: &'a [u8],
     headers: HashMap<String, String>,
     body: &'a [u8],
     depth: usize,
@@ -437,11 +475,15 @@ fn collect_leaves<'a>(
     {
         for part in split_multipart(body, boundary.as_bytes()) {
             let (head, body) = split_head(part);
-            collect_leaves(parse_headers(head), body, depth + 1, out);
+            collect_leaves(head, parse_headers(head), body, depth + 1, out);
         }
         return;
     }
-    out.push(Leaf { headers, body });
+    out.push(Leaf {
+        head,
+        headers,
+        body,
+    });
 }
 
 /// The parts between `--boundary` delimiter lines, up to `--boundary--`.

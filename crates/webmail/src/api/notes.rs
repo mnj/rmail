@@ -54,22 +54,12 @@ async fn write(state: Shared, headers: HeaderMap, id: Option<String>, body: Byte
         return refused(StatusCode::BAD_REQUEST, "The note is too long.");
     }
     let result = blocking(move || {
-        if let Some(id) = &id
-            && !notes::list(&state.mail_root, &session.domain, &session.localpart)?
-                .iter()
-                .any(|n| &n.id == id)
-        {
-            return Ok(None);
+        let (root, address) = (&state.mail_root, &session.address);
+        let (domain, local) = (&session.domain, &session.localpart);
+        match &id {
+            Some(id) => notes::edit(root, address, domain, local, id, &input.text),
+            None => notes::create(root, address, domain, local, None, &input.text).map(Some),
         }
-        notes::save(
-            &state.mail_root,
-            &session.address,
-            &session.domain,
-            &session.localpart,
-            id.as_deref(),
-            &input.text,
-        )
-        .map(Some)
     })
     .await;
     match result {

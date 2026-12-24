@@ -1091,7 +1091,7 @@ async fn notes_sync_both_ways_and_keep_their_ids() {
             .collect(),
     )
     .unwrap();
-    let first = crate::notes::save(
+    let first = crate::notes::create(
         &root,
         "user@example.test",
         "example.test",
@@ -2604,15 +2604,13 @@ async fn notes_under_a_legal_hold_can_be_edited_but_not_deleted() {
     let td = tempfile::tempdir().unwrap();
     let state = phone(&td);
     let save = |id: Option<&str>, text: &str| {
-        crate::notes::save(
-            &state.mail_root,
-            "user@example.test",
-            "example.test",
-            "user",
-            id,
-            text,
-        )
-        .unwrap()
+        let (root, user) = (&state.mail_root, "user@example.test");
+        match id {
+            Some(id) => crate::notes::edit(root, user, "example.test", "user", id, text)
+                .unwrap()
+                .unwrap(),
+            None => crate::notes::create(root, user, "example.test", "user", None, text).unwrap(),
+        }
     };
     let note = save(None, "Milk");
     let notes = folder_ids(&state).await["10"].clone();
