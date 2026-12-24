@@ -123,6 +123,10 @@ jobs:
           - arch: arm64
             runner: ubuntu-22.04-arm
     runs-on: ${{ matrix.runner }}
+    env:
+      # AWS-LC, the cryptography of TLS, is always built from the crate and
+      # never taken from the runner.
+      AWS_LC_SYS_USE_SYSTEM: "0"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

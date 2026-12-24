@@ -2,12 +2,20 @@
 # reqwest to choose panics at run time when two providers are compiled in, or
 # when none is installed.
 # The blocking client exists only in rmail_classifier.
+# `Client::default()` is not here: clippy does not find the methods of traits.
 disallowed-methods = [
   { path = "reqwest::Client::new", reason = "use rmail_common::tls::https_client" },
   { path = "reqwest::Client::builder", reason = "use rmail_common::tls::https_client" },
   { path = "reqwest::ClientBuilder::new", reason = "use rmail_common::tls::https_client" },
+  { path = "reqwest::get", reason = "use rmail_common::tls::https_client" },
   { path = "reqwest::blocking::Client::new", reason = "call rmail_common::tls::install_provider first", allow-invalid = true },
   { path = "reqwest::blocking::Client::builder", reason = "call rmail_common::tls::install_provider first", allow-invalid = true },
+  { path = "reqwest::blocking::ClientBuilder::new", reason = "call rmail_common::tls::install_provider first", allow-invalid = true },
+  { path = "reqwest::blocking::get", reason = "call rmail_common::tls::install_provider first", allow-invalid = true },
   { path = "rustls::ClientConfig::builder", reason = "use builder_with_provider with rmail_common::tls::provider" },
+  { path = "rustls::ClientConfig::builder_with_protocol_versions", reason = "use builder_with_provider with rmail_common::tls::provider" },
   { path = "rustls::ServerConfig::builder", reason = "use builder_with_provider with rmail_common::tls::provider" },
+  { path = "rustls::ServerConfig::builder_with_protocol_versions", reason = "use builder_with_provider with rmail_common::tls::provider" },
+  { path = "rustls::client::WebPkiServerVerifier::builder", reason = "use builder_with_provider with rmail_common::tls::provider" },
+  { path = "rustls::server::WebPkiClientVerifier::builder", reason = "use builder_with_provider with rmail_common::tls::provider" },
 ]

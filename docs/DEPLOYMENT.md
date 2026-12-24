@@ -1503,13 +1503,14 @@ to the certificate is used, and a chain in the wrong order is put right.
 
 TLS 1.3 connections use the hybrid key exchange `X25519MLKEM768` when both sides have it, and X25519,
 P-256 or P-384 otherwise. Somebody may record encrypted connections now and wait for a quantum
-computer; the hybrid is there so that such a recording stays closed. It protects nothing else:
+computer; with the hybrid, such a recording is not expected to be decrypted. It protects nothing else:
 certificates and DKIM signatures are of the usual kinds, and TLS 1.2 does not have it. There is
 nothing to configure.
 
 - **Connections to rMail** (webmail, admin console, IMAP, POP3, ManageSieve, SMTP and submission) and
   rMail's own HTTPS requests have it on every system. Current browsers use it by themselves; with
-  mail apps it depends on the app and its system. To see it:
+  mail apps it depends on the app and its system. The order of the client counts: one that has the
+  hybrid but prefers X25519 gets X25519. To see it:
   `openssl s_client -connect mail.example.com:993 </dev/null | grep group` with OpenSSL 3.5 or newer.
 - **Outgoing mail** uses the OpenSSL of the system, which has it from version 3.5 on: Debian 13 and
   Ubuntu 26.04 do, Debian 12, Ubuntu 22.04 and Ubuntu 24.04 do not. There, outgoing mail is encrypted

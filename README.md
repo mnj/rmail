@@ -16,11 +16,11 @@ screenshots of every page, and a quick start.
   QUOTA, METADATA, NOTIFY, UIDONLY, REPLACE, COMPRESS and SCRAM-SHA-256-PLUS.
 - **Mail authentication**: inbound SPF, DKIM, DMARC (with aggregate reports) and ARC; outbound DKIM
   and ARC signing; optional ClamAV and rspamd filtering.
-- **Recorded traffic stays closed**: with apps, browsers and servers that support it too, TLS
-  connections use a key exchange that a future quantum computer is not expected to break either
-  (X25519MLKEM768), so what somebody records today cannot be decrypted then. Every service offers
-  it; outgoing mail does with OpenSSL 3.5 or newer, which comes with the system. Certificates and
-  DKIM signatures are still of the usual kinds.
+- **Ready for quantum computers**: with apps, browsers and servers that support it too, TLS
+  connections use a hybrid key exchange (X25519MLKEM768), so what somebody records today is not
+  expected to be decrypted by a future quantum computer either. Every service offers it; outgoing
+  mail does with OpenSSL 3.5 or newer, which comes with the system. Certificates and DKIM
+  signatures are still of the usual kinds.
 - **POP3 and Sieve**: POP3 with STLS, server-side Sieve filtering (variables, dates, duplicate
   detection, refusing mail, vacation replies and more), and ManageSieve for clients to edit
   scripts.
