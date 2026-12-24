@@ -1,9 +1,9 @@
 // Everything once signed in: the apps and which is in front, the message
 // being written, and what the views share. Mail itself is in mail/.
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { folderPath, isShownElsewhere } from './api';
+import { folderPath, isPassing, isShownElsewhere } from './api';
 import { ComposeHandle, ComposeSeed, ComposeWindow, Typed, draftSeed, forwardSeed, replySeed } from './compose';
-import { useOffline } from './connection';
+import { useBusyTurn, useOffline } from './connection';
 import type { ContactSeed } from './contacts';
 import { useCrypto } from './crypto/hook';
 import { Answer } from './mail/reader';
@@ -48,13 +48,14 @@ function useSettings(api: Api, offline: boolean, canSend: boolean) {
     api<ComposePrefs>('/api/compose/settings').then(setPrefs).catch(() => undefined);
     api<Identity[]>('/api/identities').then(setIdentities).catch(() => undefined);
   }, [api, canSend]);
-  const loadOrganize = useCallback(() => api<Organize>('/api/organize').then(setOrganize).catch((err) => { if (!isShownElsewhere(err)) setOrganize(null); }), [api]);
+  const loadOrganize = useCallback(() => api<Organize>('/api/organize').then(setOrganize).catch((err) => { if (!isShownElsewhere(err) && !isPassing(err)) setOrganize(null); }), [api]);
+  const turn = useBusyTurn();
   useEffect(() => {
     if (offline) return;
     loadCompose();
     loadOrganize();
     api<Vacation>('/api/vacation').then(setVacation).catch(() => undefined);
-  }, [api, offline, loadCompose, loadOrganize]);
+  }, [api, offline, loadCompose, loadOrganize, turn]);
   return { prefs, identities, vacation, setVacation, organize, loadCompose, loadOrganize };
 }
 

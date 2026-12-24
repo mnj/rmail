@@ -14,6 +14,7 @@ use rmail_common::dav::store::{Collection, Kind};
 use serde::{Deserialize, Serialize};
 
 use super::{Session, Shared, blocking, internal_error};
+use crate::busy;
 
 pub(crate) fn routes() -> Router<Shared> {
     Router::new()
@@ -175,9 +176,9 @@ async fn change(
                 access,
             ) {
                 Ok(()) => Ok(()),
-                Err(error) => {
-                    Err((StatusCode::UNPROCESSABLE_ENTITY, format!("{error:#}")).into_response())
-                }
+                Err(error) => Err(busy::or(error, |error| {
+                    (StatusCode::UNPROCESSABLE_ENTITY, format!("{error:#}"))
+                })),
             },
         )
     })

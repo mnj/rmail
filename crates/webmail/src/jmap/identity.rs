@@ -9,10 +9,12 @@ use rmail_common::jmap::store;
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Map, Value, json};
 
+use super::set::{self, Outcome};
 use super::{
     Account, Ctx, MethodError, MethodResult, changes_response, check_if_in_state, current_state,
     ids_arg, new_id, project, properties_arg, set_error, set_error_properties,
 };
+use crate::busy;
 
 const PROPERTIES: &[&str] = &[
     "id",
@@ -170,21 +172,19 @@ pub(crate) fn changes(ctx: &mut Ctx, args: Map<String, Value>) -> MethodResult {
 
 /// Whether the user may send as `email`: their own address, or an alias
 /// that delivers to them.
-fn may_send_as(ctx: &Ctx, email: &str) -> bool {
+fn may_send_as(ctx: &Ctx, email: &str) -> anyhow::Result<bool> {
     let Ok(email) = rmail_common::domain::canonicalize_mailbox_address(email) else {
-        return false;
+        return Ok(false);
     };
     if email.eq_ignore_ascii_case(&ctx.user.address) {
-        return true;
+        return Ok(true);
     }
-    db::get_alias_targets(&ctx.app.db_path, &email)
-        .ok()
-        .flatten()
-        .is_some_and(|targets| {
-            targets
-                .iter()
-                .any(|target| target.eq_ignore_ascii_case(&ctx.user.address))
-        })
+    let targets = db::get_alias_targets(&ctx.app.db_path, &email);
+    Ok(busy::optional(targets)?.flatten().is_some_and(|targets| {
+        targets
+            .iter()
+            .any(|target| target.eq_ignore_ascii_case(&ctx.user.address))
+    }))
 }
 
 fn address_list(value: &Value, property: &str) -> Result<Option<String>, Value> {
@@ -246,134 +246,81 @@ pub(crate) fn set(ctx: &mut Ctx, args: Map<String, Value>) -> MethodResult {
     let account = own_account(ctx, &args)?;
     identities(ctx, &account)?;
     let old_state = check_if_in_state(ctx, &account, &args)?;
+    // Only checked here: they may name what this call creates.
+    ids_arg(ctx, &args, "destroy")?;
     let conn = ctx.open(&account)?;
-    let mut created = Map::new();
-    let mut not_created = Map::new();
-    for (creation_id, object) in args
-        .get("create")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default()
-    {
-        let outcome = (|| {
-            let object = object
-                .as_object()
-                .ok_or_else(|| set_error("invalidProperties", "not an object"))?;
+    let mut outcome = Outcome::default();
+    for (creation_id, value) in set::objects_arg(&args, "create") {
+        outcome.create(ctx, creation_id, |ctx| {
+            let object = set::object(&value)?;
             let email = object.get("email").and_then(Value::as_str).ok_or_else(|| {
                 set_error_properties("invalidProperties", "email is required", &["email"])
             })?;
-            if !may_send_as(ctx, email) {
-                return Err(set_error(
-                    "forbiddenFrom",
-                    "you may not send as this address",
-                ));
+            if !may_send_as(ctx, email)? {
+                return Err(
+                    set_error("forbiddenFrom", "you may not send as this address").into(),
+                );
             }
             let mut fields = (String::new(), None, None, String::new(), String::new());
             apply(&mut fields, object, true)?;
             let id = new_id("I");
-            conn.execute(
-                "INSERT INTO jmap_identities(id, name, email, reply_to, bcc, text_signature, html_signature)
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![id, fields.0, email.to_ascii_lowercase(), fields.1, fields.2, fields.3, fields.4],
-            )
-            .map_err(|error| super::server_fail(error.to_string()))?;
-            store::log_change(&conn, "Identity", &id, true, false)
-                .map_err(|error| super::server_fail(error.to_string()))?;
-            Ok(id)
-        })();
-        match outcome {
-            Ok(id) => {
-                ctx.created_ids.insert(creation_id.clone(), id.clone());
-                created.insert(creation_id, json!({"id": id, "mayDelete": true}));
-            }
-            Err(error) => {
-                not_created.insert(creation_id, error);
-            }
-        }
+            set::whole(&conn, |conn| {
+                conn.execute(
+                    "INSERT INTO jmap_identities(id, name, email, reply_to, bcc, text_signature, html_signature)
+                     VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![id, fields.0, email.to_ascii_lowercase(), fields.1, fields.2, fields.3, fields.4],
+                )?;
+                set::log(conn, "Identity", &id, true, false)
+            })?;
+            Ok(json!({"id": id, "mayDelete": true}))
+        });
     }
-    let mut updated = Map::new();
-    let mut not_updated = Map::new();
-    for (id, patch) in args
-        .get("update")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default()
-    {
+    for (id, value) in set::objects_arg(&args, "update") {
         let id = ctx.resolve_id(&id).unwrap_or(id);
-        let outcome = (|| {
-            let patch = patch
-                .as_object()
-                .ok_or_else(|| set_error("invalidPatch", "not an object"))?;
-            let mut fields = conn
-                .query_row(
-                    "SELECT name, reply_to, bcc, text_signature, html_signature
-                     FROM jmap_identities WHERE id = ?1",
-                    params![id],
-                    |row| {
-                        Ok((
-                            row.get(0)?,
-                            row.get(1)?,
-                            row.get(2)?,
-                            row.get(3)?,
-                            row.get(4)?,
-                        ))
-                    },
-                )
-                .optional()
-                .map_err(|error| super::server_fail(error.to_string()))?
-                .ok_or_else(|| set_error("notFound", "no such identity"))?;
-            apply(&mut fields, patch, false)?;
-            conn.execute(
-                "UPDATE jmap_identities SET name = ?2, reply_to = ?3, bcc = ?4,
-                     text_signature = ?5, html_signature = ?6 WHERE id = ?1",
-                params![id, fields.0, fields.1, fields.2, fields.3, fields.4],
-            )
-            .map_err(|error| super::server_fail(error.to_string()))?;
-            store::log_change(&conn, "Identity", &id, false, false)
-                .map_err(|error| super::server_fail(error.to_string()))?;
-            Ok(())
-        })();
-        match outcome {
-            Ok(()) => {
-                updated.insert(id, Value::Null);
-            }
-            Err(error) => {
-                not_updated.insert(id, error);
-            }
-        }
+        outcome.update(ctx, id, |_, id| {
+            let patch = set::patch(&value)?;
+            set::whole(&conn, |conn| {
+                let mut fields = conn
+                    .query_row(
+                        "SELECT name, reply_to, bcc, text_signature, html_signature
+                         FROM jmap_identities WHERE id = ?1",
+                        params![id],
+                        |row| {
+                            Ok((
+                                row.get(0)?,
+                                row.get(1)?,
+                                row.get(2)?,
+                                row.get(3)?,
+                                row.get(4)?,
+                            ))
+                        },
+                    )
+                    .optional()?
+                    .ok_or_else(|| set_error("notFound", "no such identity"))?;
+                apply(&mut fields, patch, false)?;
+                conn.execute(
+                    "UPDATE jmap_identities SET name = ?2, reply_to = ?3, bcc = ?4,
+                         text_signature = ?5, html_signature = ?6 WHERE id = ?1",
+                    params![id, fields.0, fields.1, fields.2, fields.3, fields.4],
+                )?;
+                set::log(conn, "Identity", id, false, false)
+            })
+        });
     }
-    let mut destroyed = Vec::new();
-    let mut not_destroyed = Map::new();
     for id in ids_arg(ctx, &args, "destroy")?.unwrap_or_default() {
-        let removed = conn.execute("DELETE FROM jmap_identities WHERE id = ?1", params![id])?;
-        if removed == 0 {
-            not_destroyed.insert(id, set_error("notFound", "no such identity"));
-        } else {
-            store::log_change(&conn, "Identity", &id, false, true)?;
-            destroyed.push(id);
-        }
+        outcome.destroy(ctx, id, |_, id| {
+            set::whole(&conn, |conn| {
+                if conn.execute("DELETE FROM jmap_identities WHERE id = ?1", params![id])? == 0 {
+                    return Err(set_error("notFound", "no such identity").into());
+                }
+                set::log(conn, "Identity", id, false, true)
+            })
+        });
     }
     drop(conn);
-    let new_state = current_state(ctx, &account)?;
-    let null_if_empty = |map: Map<String, Value>| {
-        if map.is_empty() {
-            Value::Null
-        } else {
-            Value::Object(map)
-        }
-    };
+    let new_state = set::state_after(ctx, &account, &old_state);
     Ok(vec![(
         "Identity/set".to_string(),
-        json!({
-            "accountId": account.id,
-            "oldState": old_state,
-            "newState": new_state,
-            "created": null_if_empty(created),
-            "updated": null_if_empty(updated),
-            "destroyed": if destroyed.is_empty() { Value::Null } else { json!(destroyed) },
-            "notCreated": null_if_empty(not_created),
-            "notUpdated": null_if_empty(not_updated),
-            "notDestroyed": null_if_empty(not_destroyed),
-        }),
+        outcome.response(&account, &old_state, &new_state),
     )])
 }

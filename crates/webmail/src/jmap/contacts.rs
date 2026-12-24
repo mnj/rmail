@@ -25,6 +25,7 @@ use rmail_common::dav::text::{self, Component};
 use serde_json::{Map, Value, json};
 
 use super::identity::own_account;
+use super::set::{self, Outcome};
 use super::{
     Account, Ctx, MethodError, MethodResult, fnv1a, ids_arg, project, properties_arg, set_error,
     set_error_properties, str_arg, uint_arg, utc_date,
@@ -215,14 +216,6 @@ pub(crate) fn max_changes(args: &Map<String, Value>) -> Result<Option<usize>, Me
     }
 }
 
-pub(crate) fn null_if_empty(map: Map<String, Value>) -> Value {
-    if map.is_empty() {
-        Value::Null
-    } else {
-        Value::Object(map)
-    }
-}
-
 // ---------------------------------------------------------------------------
 // AddressBook
 
@@ -351,7 +344,7 @@ fn apply_book(
             }
             _ => return Err(invalid("not a property that can be set")),
         };
-        result.map_err(|error| set_error("serverFail", format!("{error:#}")))?;
+        result.map_err(super::server_fail)?;
     }
     Ok(())
 }
@@ -364,126 +357,79 @@ pub(crate) fn book_set(ctx: &mut Ctx, args: Map<String, Value>) -> MethodResult 
     {
         return Err(MethodError::new("stateMismatch"));
     }
-    let mut created = Map::new();
-    let mut not_created = Map::new();
-    for (creation_id, object) in args
-        .get("create")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default()
-    {
-        let Some(object) = object.as_object() else {
-            not_created.insert(creation_id, set_error("invalidProperties", "not an object"));
-            continue;
-        };
+    // Only checked here: they may name what this call creates.
+    ids_arg(ctx, &args, "destroy")?;
+    let remove_contents = super::bool_arg(&args, "onDestroyRemoveContents")?;
+    let mut outcome = Outcome::default();
+    for (creation_id, value) in set::objects_arg(&args, "create") {
+        outcome.create(ctx, creation_id, |_| {
+        let object = set::object(&value)?;
         if !object.contains_key("name") {
-            not_created.insert(
-                creation_id,
-                set_error_properties("invalidProperties", "name is required", &["name"]),
-            );
-            continue;
+            return Err(set_error_properties("invalidProperties", "name is required", &["name"]).into());
         }
-        let collection = store::create(&conn, Kind::AddressBook, &webmail::uuid(), None, &[])?;
-        match apply_book(&conn, &collection, object) {
-            Ok(()) => {
-                let id = book_id(&collection);
-                ctx.created_ids.insert(creation_id.clone(), id.clone());
-                created.insert(
-                    creation_id,
-                    json!({
-                        "id": id,
-                        "isDefault": false,
-                        "myRights": {"mayRead": true, "mayWrite": true, "mayShare": false, "mayDelete": true},
-                    }),
+        let collection = set::whole(&conn, |conn| {
+            let name = webmail::uuid();
+            let collection = store::create(conn, Kind::AddressBook, &name, None, &[])?;
+            apply_book(conn, &collection, object)?;
+            Ok(collection)
+        })?;
+        Ok(json!({
+            "id": book_id(&collection),
+            "isDefault": false,
+            "myRights": {"mayRead": true, "mayWrite": true, "mayShare": false, "mayDelete": true},
+        }))
+    });
+    }
+    for (id, value) in set::objects_arg(&args, "update") {
+        let id = ctx.resolve_id(&id).unwrap_or(id);
+        outcome.update(ctx, id, |_, id| {
+            let found = parse_book_id(id)
+                .map(|book| store::collection_by_id(&conn, book))
+                .transpose()?
+                .flatten()
+                .filter(|book| book.kind == Kind::AddressBook);
+            let Some(collection) = found else {
+                return Err(set_error("notFound", "no such address book").into());
+            };
+            if collection.managed {
+                return Err(
+                    set_error("forbidden", "this address book is kept by the server").into(),
                 );
             }
-            Err(error) => {
-                store::delete_collection(&conn, &collection)?;
-                not_created.insert(creation_id, error);
-            }
-        }
+            let patch = set::patch(&value)?;
+            set::whole(&conn, |conn| Ok(apply_book(conn, &collection, patch)?))
+        });
     }
-    let mut updated = Map::new();
-    let mut not_updated = Map::new();
-    for (id, patch) in args
-        .get("update")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default()
-    {
-        let id = ctx.resolve_id(&id).unwrap_or(id);
-        let found = parse_book_id(&id)
-            .map(|book| store::collection_by_id(&conn, book))
-            .transpose()?
-            .flatten()
-            .filter(|book| book.kind == Kind::AddressBook);
-        let Some(collection) = found else {
-            not_updated.insert(id, set_error("notFound", "no such address book"));
-            continue;
-        };
-        if collection.managed {
-            not_updated.insert(
-                id,
-                set_error("forbidden", "this address book is kept by the server"),
-            );
-            continue;
-        }
-        let Some(patch) = patch.as_object() else {
-            not_updated.insert(id, set_error("invalidPatch", "not an object"));
-            continue;
-        };
-        match apply_book(&conn, &collection, patch) {
-            Ok(()) => {
-                updated.insert(id, Value::Null);
-            }
-            Err(error) => {
-                not_updated.insert(id, error);
-            }
-        }
-    }
-    let remove_contents = super::bool_arg(&args, "onDestroyRemoveContents")?;
-    let mut destroyed = Vec::new();
-    let mut not_destroyed = Map::new();
     for id in ids_arg(ctx, &args, "destroy")?.unwrap_or_default() {
-        let found = parse_book_id(&id)
-            .map(|book| store::collection_by_id(&conn, book))
-            .transpose()?
-            .flatten()
-            .filter(|book| book.kind == Kind::AddressBook);
-        let Some(collection) = found else {
-            not_destroyed.insert(id, set_error("notFound", "no such address book"));
-            continue;
-        };
-        if collection.managed {
-            not_destroyed.insert(
-                id,
-                set_error("forbidden", "this address book is kept by the server"),
-            );
-            continue;
-        }
-        if !remove_contents && !store::objects(&conn, &collection)?.is_empty() {
-            not_destroyed.insert(
-                id,
-                set_error("addressBookHasContents", "the address book still has cards"),
-            );
-            continue;
-        }
-        store::delete_collection(&conn, &collection)?;
-        destroyed.push(id);
+        outcome.destroy(ctx, id, |_, id| {
+            let found = parse_book_id(id)
+                .map(|book| store::collection_by_id(&conn, book))
+                .transpose()?
+                .flatten()
+                .filter(|book| book.kind == Kind::AddressBook);
+            let Some(collection) = found else {
+                return Err(set_error("notFound", "no such address book").into());
+            };
+            if collection.managed {
+                return Err(
+                    set_error("forbidden", "this address book is kept by the server").into(),
+                );
+            }
+            if !remove_contents && !store::objects(&conn, &collection)?.is_empty() {
+                return Err(set_error(
+                    "addressBookHasContents",
+                    "the address book still has cards",
+                )
+                .into());
+            }
+            store::delete_collection(&conn, &collection)?;
+            Ok(())
+        });
     }
+    let new_state = set::state_or(ctx, &old_state, |_| Ok(book_state(&books(&conn)?)));
     Ok(vec![(
         "AddressBook/set".to_string(),
-        json!({
-            "accountId": account.id,
-            "oldState": old_state,
-            "newState": book_state(&books(&conn)?),
-            "created": null_if_empty(created),
-            "updated": null_if_empty(updated),
-            "destroyed": if destroyed.is_empty() { Value::Null } else { json!(destroyed) },
-            "notCreated": null_if_empty(not_created),
-            "notUpdated": null_if_empty(not_updated),
-            "notDestroyed": null_if_empty(not_destroyed),
-        }),
+        outcome.response(&account, &old_state, &new_state),
     )])
 }
 
@@ -1078,249 +1024,190 @@ pub(crate) fn card_set(ctx: &mut Ctx, args: Map<String, Value>) -> MethodResult 
     {
         return Err(MethodError::new("stateMismatch"));
     }
-    let mut created = Map::new();
-    let mut not_created = Map::new();
-    for (creation_id, object) in args
-        .get("create")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default()
-    {
-        let books = books(&conn)?;
-        let Some(card) = object.as_object() else {
-            not_created.insert(creation_id, set_error("invalidProperties", "not an object"));
-            continue;
-        };
-        let Some(book) = single_book(card, ctx).and_then(|id| books.iter().find(|b| b.id == id))
-        else {
-            not_created.insert(
-                creation_id,
-                set_error_properties(
+    // Only checked here: they may name what this call creates.
+    ids_arg(ctx, &args, "destroy")?;
+    let mut outcome = Outcome::default();
+    for (creation_id, value) in set::objects_arg(&args, "create") {
+        outcome.create(ctx, creation_id, |ctx| {
+            let books = books(&conn)?;
+            let card = set::object(&value)?;
+            let Some(book) =
+                single_book(card, ctx).and_then(|id| books.iter().find(|b| b.id == id))
+            else {
+                return Err(set_error_properties(
                     "invalidProperties",
                     "name exactly one of the account's address books",
                     &["addressBookIds"],
-                ),
-            );
-            continue;
-        };
-        if book.managed {
-            not_created.insert(
-                creation_id,
-                set_error("forbidden", "this address book is kept by the server"),
-            );
-            continue;
-        }
-        let fields = match fields_from(card) {
-            Ok(fields) => fields,
-            Err(Unsupported(properties)) => {
-                let names = properties.iter().map(String::as_str).collect::<Vec<_>>();
-                not_created.insert(
-                    creation_id,
-                    set_error_properties("invalidProperties", "not supported here", &names),
+                )
+                .into());
+            };
+            if book.managed {
+                return Err(
+                    set_error("forbidden", "this address book is kept by the server").into(),
                 );
-                continue;
             }
-        };
-        if !webmail::valid_birthday(&fields.birthday) {
-            not_created.insert(
-                creation_id,
-                set_error_properties(
+            let fields = match fields_from(card) {
+                Ok(fields) => fields,
+                Err(Unsupported(properties)) => {
+                    let names = properties.iter().map(String::as_str).collect::<Vec<_>>();
+                    return Err(set_error_properties(
+                        "invalidProperties",
+                        "not supported here",
+                        &names,
+                    )
+                    .into());
+                }
+            };
+            if !webmail::valid_birthday(&fields.birthday) {
+                return Err(set_error_properties(
                     "invalidProperties",
                     webmail::BIRTHDAY_FORMAT,
                     &["anniversaries"],
-                ),
-            );
-            continue;
-        }
-        let fields = match checked(fields) {
-            Ok(fields) => fields,
-            Err(error) => {
-                not_created.insert(creation_id, error);
-                continue;
+                )
+                .into());
             }
-        };
-        let uid = match string_at(card, "uid").map(str::trim) {
-            Some(uid) if !uid.is_empty() && uid.len() <= 255 && !uid.contains(['\r', '\n']) => {
-                uid.to_string()
-            }
-            Some(_) => {
-                not_created.insert(
-                    creation_id,
-                    set_error_properties("invalidProperties", "not a usable uid", &["uid"]),
-                );
-                continue;
-            }
-            None => format!("urn:uuid:{}", webmail::uuid()),
-        };
-        let name = format!("{}.vcf", webmail::uuid());
-        let data = webmail::card_text(None, &fields, &uid);
-        match store::put(&conn, book, &name, &data, &|current| current.is_none())? {
-            Ok(_) => {
-                let id = card_id(book, &name);
-                ctx.created_ids.insert(creation_id.clone(), id.clone());
-                created.insert(creation_id, json!({"id": id, "uid": uid}));
-            }
-            Err(store::PutError::UidConflict(_)) => {
-                not_created.insert(
-                    creation_id,
-                    set_error_properties(
+            let fields = match checked(fields) {
+                Ok(fields) => fields,
+                Err(error) => {
+                    return Err(error.into());
+                }
+            };
+            let uid = match string_at(card, "uid").map(str::trim) {
+                Some(uid) if !uid.is_empty() && uid.len() <= 255 && !uid.contains(['\r', '\n']) => {
+                    uid.to_string()
+                }
+                Some(_) => {
+                    return Err(set_error_properties(
                         "invalidProperties",
-                        "the address book has a card with this uid",
+                        "not a usable uid",
                         &["uid"],
-                    ),
-                );
+                    )
+                    .into());
+                }
+                None => format!("urn:uuid:{}", webmail::uuid()),
+            };
+            let name = format!("{}.vcf", webmail::uuid());
+            let data = webmail::card_text(None, &fields, &uid);
+            match store::put(&conn, book, &name, &data, &|current| current.is_none())? {
+                Ok(_) => Ok(json!({"id": card_id(book, &name), "uid": uid})),
+                Err(store::PutError::UidConflict(_)) => Err(set_error_properties(
+                    "invalidProperties",
+                    "the address book has a card with this uid",
+                    &["uid"],
+                )
+                .into()),
+                Err(error) => Err(set_error("invalidProperties", format!("{error:?}")).into()),
             }
-            Err(error) => {
-                not_created.insert(
-                    creation_id,
-                    set_error("invalidProperties", format!("{error:?}")),
-                );
-            }
-        }
+        });
     }
-    let mut updated = Map::new();
-    let mut not_updated = Map::new();
-    for (id, patch) in args
-        .get("update")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default()
-    {
+    for (id, value) in set::objects_arg(&args, "update") {
         let id = ctx.resolve_id(&id).unwrap_or(id);
-        let books = books(&conn)?;
-        let Some((book, object)) = find_card(&conn, &books, &id)? else {
-            not_updated.insert(id, set_error("notFound", "no such card"));
-            continue;
-        };
-        if book.managed {
-            not_updated.insert(
-                id,
-                set_error("forbidden", "this address book is kept by the server"),
-            );
-            continue;
-        }
-        let (Some(patch), Some(mut card)) = (patch.as_object(), card_json(&book, &object)) else {
-            not_updated.insert(id, set_error("invalidPatch", "not an object"));
-            continue;
-        };
-        let before = card.clone();
-        if let Err(path) = apply_patch(&mut card, patch) {
-            not_updated.insert(
-                id,
-                set_error_properties("invalidPatch", "no such path", &[path.as_str()]),
-            );
-            continue;
-        }
-        let fixed = ["id", "uid", "addressBookIds", "kind"]
-            .into_iter()
-            .filter(|key| card.get(*key) != before.get(*key))
-            .collect::<Vec<_>>();
-        if !fixed.is_empty() {
-            not_updated.insert(
-                id,
-                set_error_properties(
+        outcome.update(ctx, id, |_, id| {
+            let books = books(&conn)?;
+            let Some((book, object)) = find_card(&conn, &books, id)? else {
+                return Err(set_error("notFound", "no such card").into());
+            };
+            if book.managed {
+                return Err(
+                    set_error("forbidden", "this address book is kept by the server").into(),
+                );
+            }
+            let (Some(patch), Some(mut card)) = (value.as_object(), card_json(&book, &object))
+            else {
+                return Err(set_error("invalidPatch", "not an object").into());
+            };
+            let before = card.clone();
+            if let Err(path) = apply_patch(&mut card, patch) {
+                return Err(
+                    set_error_properties("invalidPatch", "no such path", &[path.as_str()]).into(),
+                );
+            }
+            let fixed = ["id", "uid", "addressBookIds", "kind"]
+                .into_iter()
+                .filter(|key| card.get(*key) != before.get(*key))
+                .collect::<Vec<_>>();
+            if !fixed.is_empty() {
+                return Err(set_error_properties(
                     "invalidProperties",
                     "cannot be changed (a card stays in its address book)",
                     &fixed,
-                ),
-            );
-            continue;
-        }
-        let mut fields = match fields_from(&card) {
-            Ok(fields) => fields,
-            Err(Unsupported(properties)) => {
-                let names = properties.iter().map(String::as_str).collect::<Vec<_>>();
-                not_updated.insert(
-                    id,
-                    set_error_properties("invalidProperties", "not supported here", &names),
-                );
-                continue;
+                )
+                .into());
             }
-        };
-        // A birthday JSContact could not show (a year alone, say) stays as
-        // stored unless the patch sets one.
-        let touches_birthday = patch
-            .keys()
-            .any(|key| key == "anniversaries" || key.starts_with("anniversaries/"));
-        if !touches_birthday && !before.contains_key("anniversaries") {
-            fields.birthday = webmail::birthday_of(&object.data).unwrap_or_default();
-        }
-        let kept_birthday =
-            webmail::birthday_of(&object.data).as_deref() == Some(fields.birthday.as_str());
-        if !kept_birthday && !webmail::valid_birthday(&fields.birthday) {
-            not_updated.insert(
-                id,
-                set_error_properties(
+            let mut fields = match fields_from(&card) {
+                Ok(fields) => fields,
+                Err(Unsupported(properties)) => {
+                    let names = properties.iter().map(String::as_str).collect::<Vec<_>>();
+                    return Err(set_error_properties(
+                        "invalidProperties",
+                        "not supported here",
+                        &names,
+                    )
+                    .into());
+                }
+            };
+            // A birthday JSContact could not show (a year alone, say) stays as
+            // stored unless the patch sets one.
+            let touches_birthday = patch
+                .keys()
+                .any(|key| key == "anniversaries" || key.starts_with("anniversaries/"));
+            if !touches_birthday && !before.contains_key("anniversaries") {
+                fields.birthday = webmail::birthday_of(&object.data).unwrap_or_default();
+            }
+            let kept_birthday =
+                webmail::birthday_of(&object.data).as_deref() == Some(fields.birthday.as_str());
+            if !kept_birthday && !webmail::valid_birthday(&fields.birthday) {
+                return Err(set_error_properties(
                     "invalidProperties",
                     webmail::BIRTHDAY_FORMAT,
                     &["anniversaries"],
-                ),
-            );
-            continue;
-        }
-        let fields = match checked(fields) {
-            Ok(fields) => fields,
-            Err(error) => {
-                not_updated.insert(id, error);
-                continue;
+                )
+                .into());
             }
-        };
-        let current = text::parse(&object.data)
-            .ok()
-            .map(|card| webmail::fields_of(&card));
-        if current.as_ref() == Some(&fields) {
-            updated.insert(id, Value::Null);
-            continue;
-        }
-        let uid = object.uid.clone().unwrap_or_default();
-        let data = webmail::card_text(Some(&object.data), &fields, &uid);
-        let etag = object.etag.clone();
-        match store::put(&conn, &book, &object.name, &data, &|current| {
-            current.is_some_and(|current| current.etag == etag)
-        })? {
-            Ok(_) => {
-                updated.insert(id, Value::Null);
+            let fields = match checked(fields) {
+                Ok(fields) => fields,
+                Err(error) => {
+                    return Err(error.into());
+                }
+            };
+            let current = text::parse(&object.data)
+                .ok()
+                .map(|card| webmail::fields_of(&card));
+            if current.as_ref() == Some(&fields) {
+                return Ok(());
             }
-            Err(error) => {
-                not_updated.insert(id, set_error("invalidProperties", format!("{error:?}")));
+            let uid = object.uid.clone().unwrap_or_default();
+            let data = webmail::card_text(Some(&object.data), &fields, &uid);
+            let etag = object.etag.clone();
+            match store::put(&conn, &book, &object.name, &data, &|current| {
+                current.is_some_and(|current| current.etag == etag)
+            })? {
+                Ok(_) => Ok(()),
+                Err(error) => Err(set_error("invalidProperties", format!("{error:?}")).into()),
             }
-        }
+        });
     }
-    let mut destroyed = Vec::new();
-    let mut not_destroyed = Map::new();
     for id in ids_arg(ctx, &args, "destroy")?.unwrap_or_default() {
-        let books = books(&conn)?;
-        let Some((book, object)) = find_card(&conn, &books, &id)? else {
-            not_destroyed.insert(id, set_error("notFound", "no such card"));
-            continue;
-        };
-        if book.managed {
-            not_destroyed.insert(
-                id,
-                set_error("forbidden", "this address book is kept by the server"),
-            );
-            continue;
-        }
-        match store::delete(&conn, &book, &object.name, &|_| true)? {
-            store::Deleted::Deleted(_) => destroyed.push(id),
-            _ => {
-                not_destroyed.insert(id, set_error("notFound", "no such card"));
+        outcome.destroy(ctx, id, |_, id| {
+            let books = books(&conn)?;
+            let Some((book, object)) = find_card(&conn, &books, id)? else {
+                return Err(set_error("notFound", "no such card").into());
+            };
+            if book.managed {
+                return Err(
+                    set_error("forbidden", "this address book is kept by the server").into(),
+                );
             }
-        }
+            match store::delete(&conn, &book, &object.name, &|_| true)? {
+                store::Deleted::Deleted(_) => Ok(()),
+                _ => Err(set_error("notFound", "no such card").into()),
+            }
+        });
     }
+    let new_state = set::state_or(ctx, &old_state, |_| Ok(card_state(&books(&conn)?)));
     Ok(vec![(
         "ContactCard/set".to_string(),
-        json!({
-            "accountId": account.id,
-            "oldState": old_state,
-            "newState": card_state(&books(&conn)?),
-            "created": null_if_empty(created),
-            "updated": null_if_empty(updated),
-            "destroyed": if destroyed.is_empty() { Value::Null } else { json!(destroyed) },
-            "notCreated": null_if_empty(not_created),
-            "notUpdated": null_if_empty(not_updated),
-            "notDestroyed": null_if_empty(not_destroyed),
-        }),
+        outcome.response(&account, &old_state, &new_state),
     )])
 }
 

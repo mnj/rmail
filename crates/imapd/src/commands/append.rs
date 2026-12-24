@@ -406,6 +406,8 @@ pub(crate) async fn handle(
                 line = line.with_code("OVERQUOTA");
             } else if message.contains("does not exist") {
                 line = line.with_code("TRYCREATE");
+            } else if rmail_common::sqlite_pool::is_busy(&error) {
+                line = line.with_code("UNAVAILABLE");
             }
             write_response(reader, Response::new().status(line)).await?;
             Ok(failure())
@@ -1141,8 +1143,9 @@ fn bad(tag: &str, text: &str) -> Response {
 }
 
 /// Where an APPEND goes, and the reply refusing it when the mailbox is
-/// missing (or hidden) or the user lacks the insert right. A refused APPEND
-/// with a non-synchronizing literal still reads the literal first.
+/// missing (or hidden), cannot be looked up, or the user lacks the insert
+/// right. A refused APPEND with a non-synchronizing literal still reads the
+/// literal first: left where it is, the message would be read as commands.
 struct Destination {
     target: crate::shared::Target,
     refusal: Option<Response>,
@@ -1176,10 +1179,17 @@ async fn resolve_destination(
         anyhow::Ok((target, exists))
     })
     .await;
+    let refused = |error: anyhow::Error| {
+        let own = crate::shared::resolve(Path::new(mail_root), None, address, "INBOX");
+        Ok(Destination {
+            target: own.map_err(|error| unavailable(tag, error))?,
+            refusal: Some(unavailable(tag, error)),
+        })
+    };
     let (mut target, exists) = match resolved {
         Ok(Ok(resolved)) => resolved,
-        Ok(Err(error)) => return Err(unavailable(tag, error)),
-        Err(error) => return Err(unavailable(tag, error)),
+        Ok(Err(error)) => return refused(error),
+        Err(error) => return refused(error.into()),
     };
     let refusal =
         if !exists || !target.visible() {

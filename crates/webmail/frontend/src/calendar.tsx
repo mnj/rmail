@@ -5,7 +5,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, CalendarDays, ChevronLeft, ChevronRight, Clock, MapPin, Plus, RefreshCw, Repeat, Rss, Trash2, Users, X } from 'lucide-react';
 import { confirmed, useAskToClose } from './ask';
-import { useOffline } from './connection';
+import { useBusyTurn, useOffline } from './connection';
 import { nav } from './navigation';
 import { narrowScreen, useMedia } from './prefs';
 import type { CalendarMode } from './routes';
@@ -435,7 +435,8 @@ export function CalendarView({ api, mode: asked, date, flash }: { api: Api; /** 
     return api<Listing>(`/api/events?from=${from}&to=${to}`).then((next) => { if (latest.current === range) { setListing(next); setError(''); } }).catch((err) => { if (latest.current === range) setError((err as Error).message); });
   }, [api, range]);
   const offline = useOffline();
-  useEffect(() => { if (!offline) load(); }, [load, offline]);
+  const turn = useBusyTurn();
+  useEffect(() => { if (!offline) load(); }, [load, offline, turn]);
 
   const calendars = listing?.calendars ?? [];
   const events = (listing?.events ?? []).filter((e) => !hidden.includes(e.calendar));

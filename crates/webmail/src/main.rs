@@ -20,6 +20,9 @@ macro_rules! webmail_log {
 
 mod api;
 mod assets;
+mod busy;
+#[cfg(test)]
+mod busy_tests;
 mod dav;
 mod eas;
 mod jmap;

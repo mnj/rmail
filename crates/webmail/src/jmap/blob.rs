@@ -164,7 +164,7 @@ pub(crate) async fn upload(
             response
         }
         Ok(None) => (StatusCode::NOT_FOUND, "no such account").into_response(),
-        Err(error) => super::internal_response(format!("{error:#}")),
+        Err(error) => super::failure(error),
     }
 }
 
@@ -200,11 +200,12 @@ pub(crate) async fn download(
     let outcome = blocking(move || {
         let accounts = super::accounts(&task_state, &user)?;
         let mut ctx = Ctx::new(task_state.clone(), user.clone(), accounts);
-        let Ok(account) = ctx.account_by_id(&account_id) else {
-            return Ok(None);
+        let account = match ctx.account_by_id(&account_id) {
+            Ok(account) => account,
+            Err(error) if error.is_busy() => return Err(error.into_error()),
+            Err(_) => return Ok(None),
         };
-        let data =
-            blob_bytes(&ctx, &account, &task_blob).map_err(|error| anyhow::anyhow!("{error:?}"))?;
+        let data = blob_bytes(&ctx, &account, &task_blob).map_err(MethodError::into_error)?;
         let stored_type = task_blob
             .starts_with('U')
             .then(|| upload_type(&task_blob, &uploads_dir(&task_state.mail_root, &user)));
@@ -229,6 +230,6 @@ pub(crate) async fn download(
             response
         }
         Ok(None) => (StatusCode::NOT_FOUND, "no such blob").into_response(),
-        Err(error) => super::internal_response(format!("{error:#}")),
+        Err(error) => super::failure(error),
     }
 }

@@ -150,34 +150,38 @@ fn date_of(text: Option<String>) -> Option<i64> {
 /// A note from its message.
 fn read(folder: &str, message: &imap_state::Message) -> Option<Note> {
     let raw = rmail_common::maildir::read_message_file(&message.path).ok()?;
-    let parsed = mime::parse_message(&raw);
+    Some(note(folder, message.uid, message.internaldate, &raw))
+}
+
+fn note(folder: &str, uid: u64, stored: i64, raw: &[u8]) -> Note {
+    let parsed = mime::parse_message(raw);
     let text = match &parsed.html_body {
         Some(html) => html_text(html),
         None => parsed.text_body.trim().to_string(),
     };
-    let created = date_of(header(&raw, "X-Mail-Created-Date")).unwrap_or(message.internaldate);
-    let modified = date_of(header(&raw, "Date")).unwrap_or(message.internaldate);
-    let id = header(&raw, "X-Universally-Unique-Identifier")
+    let created = date_of(header(raw, "X-Mail-Created-Date")).unwrap_or(stored);
+    let modified = date_of(header(raw, "Date")).unwrap_or(stored);
+    let id = header(raw, "X-Universally-Unique-Identifier")
         .filter(|id| {
             !id.is_empty()
                 && id.len() <= 64
                 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
         })
-        .unwrap_or_else(|| format!("m{}", message.uid));
+        .unwrap_or_else(|| format!("m{uid}"));
     let title = if parsed.subject.trim().is_empty() {
         title_of(&text)
     } else {
         parsed.subject.trim().to_string()
     };
-    Some(Note {
+    Note {
         id,
         title,
         text,
         created,
         modified,
-        uid: message.uid,
+        uid,
         folder: folder.to_string(),
-    })
+    }
 }
 
 /// The notes folders as stored (any capitalisation), the top one first.
@@ -317,28 +321,33 @@ pub(crate) fn save(
     let data = message(address, &note_id, text.trim_end(), created);
     // An edited note stays in its folder.
     let folder = existing.as_ref().map_or(top, |n| n.folder.clone());
-    imap_state::append_message(
-        root,
-        domain,
-        local,
-        &folder,
-        &data,
-        vec!["\\Seen".to_string()],
-    )?;
-    if let Some(previous) = &existing {
-        let (folder, uid) = (&previous.folder, previous.uid);
-        match imap_state::delete_message_by_uid(root, domain, local, folder, uid) {
-            // On legal hold the previous version is kept, out of the way.
-            Err(error) if error.is::<imap_state::LegalHold>() => {
-                imap_state::move_message_by_uid(root, domain, local, folder, uid, "Trash")?;
+    let flags = vec!["\\Seen".to_string()];
+    let append = |flags| imap_state::append_message(root, domain, local, &folder, &data, flags);
+    let uid = match &existing {
+        None => append(flags)?.1,
+        // Both at once: with the new version stored and the old one still
+        // there, a failure would be a note saved again on the next try.
+        Some(previous) => {
+            let uid = previous.uid;
+            match imap_state::replace_data(root, domain, local, &folder, uid, &data, &flags) {
+                // On legal hold the previous version is kept, out of the way.
+                Err(error) if error.is::<imap_state::LegalHold>() => {
+                    let new = append(flags)?.1;
+                    let moved =
+                        imap_state::move_message_by_uid(root, domain, local, &folder, uid, "Trash");
+                    if let Err(error) = moved {
+                        webmail_log!("warn", "old_note_not_moved", { "error": format!("{error:#}") });
+                    }
+                    new
+                }
+                replaced => replaced?.uid,
             }
-            deleted => deleted?,
         }
-    }
-    list(root, domain, local)?
-        .into_iter()
-        .find(|n| n.id == note_id)
-        .ok_or_else(|| anyhow::anyhow!("the note was not stored"))
+    };
+    crate::busy::hooks::step("noted");
+    // From what was stored, not by reading it again, which may fail.
+    let now = chrono::Utc::now().timestamp();
+    Ok(note(&folder, uid, now, &data))
 }
 
 /// Delete note `id`; false when there is none.

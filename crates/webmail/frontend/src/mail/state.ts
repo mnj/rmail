@@ -8,7 +8,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { folderPath, isShownElsewhere } from '../api';
 import { prompt } from '../ask';
-import { retryDelay } from '../connection';
+import { retryDelay, useBusyTurn } from '../connection';
 import {
   Latest, MailList, MessageRef, OpenMessage, Row, View, appendPage, emptyList, fetchShown, refKey, refreshList, removeRows, rowAfter, tickRows, updateRows, withFlag,
 } from '../maillist';
@@ -174,7 +174,7 @@ export function useMail({ api, offline, notices: { flash, fail, dismiss } }: { a
     } catch (err) {
       if (!ticket.current()) return;
       if (err instanceof ApiError && err.status === 404 && shown.folder !== 'INBOX') {
-        // Gone, or just failing? Only a list of the folders without it says so: a mailbox that is locked for a moment has no folders at all.
+        // Gone, or just failing? Only a list of the folders without it says so.
         const was = folderNamed(shown.folder);
         const listed = await loadFolders().catch(() => false);
         if (ticket.current() && listed && !folderNamed(shown.folder)) {
@@ -197,7 +197,7 @@ export function useMail({ api, offline, notices: { flash, fail, dismiss } }: { a
     background(syncList());
   }
   useEffect(() => {
-    // Asking again does not change a refusal; not found can be a locked mailbox.
+    // Asking again does not change a refusal. Not found is asked again as long as the folder is listed.
     const { error } = listFailed ?? {};
     if (offline || !listFailed || (error instanceof ApiError && error.status >= 400 && error.status < 500 && error.status !== 404)) return;
     const id = window.setTimeout(() => { if (!requests.list.pending) background(syncList()); }, retryDelay(listFailed.failures));
@@ -268,6 +268,15 @@ export function useMail({ api, offline, notices: { flash, fail, dismiss } }: { a
     const id = window.setInterval(() => poll.current(), 60000);
     return () => window.clearInterval(id);
   }, []);
+
+  // The same after the mailbox was busy. What was never loaded is tried again where that is said.
+  const turn = useBusyTurn();
+  useEffect(() => {
+    if (!turn) return;
+    if (listNow.current.loaded && foldersNow.current !== standardFolders) poll.current();
+    if (openNow.current?.error && !openNow.current.gone) retryOpen();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [turn]);
 
   const folder = list.folder;
   const messages = list.rows;

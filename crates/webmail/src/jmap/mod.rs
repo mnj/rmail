@@ -30,11 +30,13 @@ use axum::routing::{get, post};
 use base64::Engine;
 use rmail_common::acl::{self, Rights};
 use rmail_common::http::Peer;
+use rmail_common::sqlite_pool::is_busy;
 use rmail_common::throttle::Attempt;
 use rmail_common::{auth, cancel, db, imap_state, two_factor};
 use serde_json::{Map, Value, json};
 
 use crate::api::AppState;
+use crate::busy;
 
 mod blob;
 mod calendars;
@@ -44,11 +46,14 @@ pub(crate) mod identity;
 mod mailbox;
 mod push;
 mod query;
+mod set;
 mod snippet;
 mod submission;
 mod thread;
 mod vacation;
 
+#[cfg(test)]
+mod busy_tests;
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -190,7 +195,7 @@ fn user_for(address: &str) -> Option<User> {
 /// Run `work` on a thread that may block. When the request is given up, because
 /// it took too long or the client is gone, a query over a whole account stops
 /// (see [`cancel`]); anything else is finished.
-async fn blocking<T, F>(work: F) -> anyhow::Result<T>
+pub(crate) async fn blocking<T, F>(work: F) -> anyhow::Result<T>
 where
     T: Send + 'static,
     F: FnOnce() -> anyhow::Result<T> + Send + 'static,
@@ -238,10 +243,17 @@ pub(crate) async fn authenticate(
             }
             db::get_mailbox(&db_path, &account)
         });
-        if let Ok(Some(mailbox)) = found.await
-            && let Some(user) = user_for(&mailbox.address.to_ascii_lowercase())
-        {
-            return Ok(user);
+        match found.await {
+            Ok(Some(mailbox)) => {
+                if let Some(user) = user_for(&mailbox.address.to_ascii_lowercase()) {
+                    return Ok(user);
+                }
+            }
+            Ok(None) => {}
+            // Whether it is one cannot be told: a 401 makes apps ask for the
+            // password again, and an app password is wrong as any other.
+            Err(error) if is_busy(&error) => return Err(Box::new(busy::response())),
+            Err(_) => {}
         }
     }
     let named = basic.as_ref().map_or("", |(address, _)| address);
@@ -281,7 +293,7 @@ pub(crate) async fn authenticate(
                 rmail_common::metrics::inc_auth_failures();
                 return Err(Box::new(unauthorized()));
             }
-            Err(remaining) => return Err(refused(remaining)),
+            Err(refusal) => return Err(refusal),
         }
     } else {
         return Err(reject(attempt));
@@ -289,11 +301,13 @@ pub(crate) async fn authenticate(
     // The stored account decides the address's spelling from here on.
     let db_path = state.db_path.clone();
     let lookup = address.clone();
-    let mailbox = blocking(move || db::get_mailbox(&db_path, &lookup))
-        .await
-        .ok()
-        .flatten();
-    let Some(user) = mailbox.and_then(|mailbox| user_for(&mailbox.address.to_ascii_lowercase()))
+    let mailbox = blocking(move || db::get_mailbox(&db_path, &lookup)).await;
+    let Ok(mailbox) = busy::optional(mailbox) else {
+        return Err(Box::new(busy::response()));
+    };
+    let Some(user) = mailbox
+        .flatten()
+        .and_then(|mailbox| user_for(&mailbox.address.to_ascii_lowercase()))
     else {
         return Err(reject(attempt));
     };
@@ -310,21 +324,23 @@ enum Verdict {
 }
 
 /// Whether `password`, which is not an app password, signs `address` in, or
-/// how long to wait when too many guesses were made at the account.
+/// the answer when that is not looked at: too many guesses were made at the
+/// account, or its database is busy.
 async fn verify_password(
     state: &AppState,
     address: &str,
     password: &str,
     attempt: &mut Attempt<'_>,
-) -> Result<Verdict, Duration> {
+) -> Result<Verdict, Box<Response>> {
     let (db_path, lookup) = (state.db_path.clone(), address.to_string());
     let mailbox = blocking(move || match lookup.as_str() {
         "" => Ok(None),
         address => db::get_mailbox(&db_path, address),
     })
-    .await
-    .ok()
-    .flatten();
+    .await;
+    let mailbox = busy::optional(mailbox)
+        .map_err(|_| Box::new(busy::response()))?
+        .flatten();
     let digest = password_digest(&state.session_secret, address, password);
     // Remembered against what the account has now, so a password that becomes
     // right is not refused. Unknown accounts are treated just the same.
@@ -343,7 +359,9 @@ async fn verify_password(
     if hash.is_some() && state.jmap_logins.accepts(address, &digest, &credential) {
         return Ok(Verdict::Right);
     }
-    attempt.admit_to_account(false)?;
+    attempt
+        .admit_to_account(false)
+        .map_err(|remaining| Box::new(crate::api::too_many_attempts(remaining)))?;
     let verified = match hash {
         Some(hash) => matches!(
             auth::verify_password_async(password.to_string(), hash).await,
@@ -653,7 +671,7 @@ async fn session_resource(
     .await
     {
         Ok(accounts) => json_response(&session_object(&state, &user, &accounts, &base)),
-        Err(error) => internal_response(format!("{error:#}")),
+        Err(error) => failure(error),
     }
 }
 
@@ -718,8 +736,34 @@ impl MethodError {
     }
 }
 
+/// `serverUnavailable`: the same call works a little later (RFC 8620 section
+/// 3.6.2).
+const UNAVAILABLE: &str = "serverUnavailable";
+
+impl MethodError {
+    fn busy() -> Self {
+        webmail_log!("warn", "jmap_mailbox_busy", {});
+        Self::with(UNAVAILABLE, busy::MESSAGE)
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.kind == UNAVAILABLE
+    }
+
+    /// For answers outside of method calls.
+    pub fn into_error(self) -> anyhow::Error {
+        match self.is_busy() {
+            true => rmail_common::sqlite_pool::Busy.into(),
+            false => anyhow::anyhow!("{self:?}"),
+        }
+    }
+}
+
 impl From<anyhow::Error> for MethodError {
     fn from(error: anyhow::Error) -> Self {
+        if is_busy(&error) {
+            return Self::busy();
+        }
         log_internal(format!("{error:#}"));
         Self::with("serverFail", INTERNAL_ERROR)
     }
@@ -727,8 +771,7 @@ impl From<anyhow::Error> for MethodError {
 
 impl From<rusqlite::Error> for MethodError {
     fn from(error: rusqlite::Error) -> Self {
-        log_internal(&error);
-        Self::with("serverFail", INTERNAL_ERROR)
+        anyhow::Error::from(error).into()
     }
 }
 
@@ -746,9 +789,22 @@ pub(crate) fn internal_response(detail: impl std::fmt::Display) -> Response {
     (StatusCode::INTERNAL_SERVER_ERROR, INTERNAL_ERROR).into_response()
 }
 
-/// A `serverFail` SetError for an internal failure, logged.
-pub(crate) fn server_fail(detail: impl std::fmt::Display) -> Value {
-    log_internal(detail);
+/// The response for something that failed: 503 when a database was busy, 500
+/// otherwise.
+pub(crate) fn failure(error: anyhow::Error) -> Response {
+    busy::or(error, |error| internal_response(format!("{error:#}")))
+}
+
+/// The SetError for an internal failure, logged: `serverFail`, or
+/// `serverUnavailable` when a database was busy.
+pub(crate) fn server_fail(error: impl Into<MethodError>) -> Value {
+    let error = error.into();
+    if error.is_busy() {
+        return set_error(error.kind, busy::MESSAGE);
+    }
+    if error.kind != "serverFail" {
+        log_internal(format!("{error:?}"));
+    }
     set_error("serverFail", INTERNAL_ERROR)
 }
 
@@ -773,6 +829,8 @@ pub(crate) struct Ctx {
     pub created_ids: HashMap<String, String>,
     pub using: HashSet<String>,
     synced: HashSet<String>,
+    /// A database was in use for longer than this request waits for one.
+    pub busy: bool,
 }
 
 impl Ctx {
@@ -784,6 +842,7 @@ impl Ctx {
             created_ids: HashMap::new(),
             using: HashSet::new(),
             synced: HashSet::new(),
+            busy: false,
         }
     }
 
@@ -805,12 +864,14 @@ impl Ctx {
             .find(|account| account.id == id)
             .cloned()
             .ok_or_else(|| MethodError::new("accountNotFound"))?;
-        if self.synced.insert(account.id.clone()) {
+        if !self.synced.contains(&account.id) {
+            busy::hooks::step("sync");
             rmail_common::jmap::store::sync_account(
                 &self.app.mail_root,
                 &account.domain,
                 &account.localpart,
             )?;
+            self.synced.insert(account.id.clone());
         }
         Ok(account)
     }
@@ -819,6 +880,10 @@ impl Ctx {
         &self,
         account: &Account,
     ) -> Result<rmail_common::sqlite_pool::SqliteConnection, MethodError> {
+        busy::hooks::step("open");
+        if busy::hooks::unreadable() {
+            return Err(MethodError::busy());
+        }
         Ok(rmail_common::jmap::store::open(
             &self.app.mail_root,
             &account.domain,
@@ -1049,15 +1114,23 @@ pub(crate) fn process(ctx: &mut Ctx, request: &Value) -> Result<Value, (&'static
                 "a method call is not [name, args, id]".to_string(),
             ));
         };
-        let outcome = resolve_references(args.clone(), &responses)
-            .and_then(|args| call_method(ctx, name, args));
+        // One call has waited for the database already. If each did, the
+        // client would have given up on the request before the answer.
+        let outcome = match ctx.busy {
+            true => Err(MethodError::busy()),
+            false => resolve_references(args.clone(), &responses)
+                .and_then(|args| call_method(ctx, name, args)),
+        };
         match outcome {
             Ok(results) => {
                 for (name, result) in results {
                     responses.push((name, result, call_id.clone()));
                 }
             }
-            Err(error) => responses.push(("error".to_string(), error.to_json(), call_id.clone())),
+            Err(error) => {
+                ctx.busy |= error.is_busy();
+                responses.push(("error".to_string(), error.to_json(), call_id.clone()));
+            }
         }
     }
     let session = session_state(&ctx.accounts, ctx.app.submission.is_some());
@@ -1150,7 +1223,7 @@ async fn api(
     match outcome {
         Ok(Ok(response)) => json_response(&response),
         Ok(Err((kind, detail))) => problem(kind, &detail),
-        Err(error) => internal_response(format!("{error:#}")),
+        Err(error) => failure(error),
     }
 }
 

@@ -46,7 +46,7 @@ use listener::{ListenerContext, run_listener};
 
 // Shared with the command modules.
 pub(crate) use input::{BoundedLine, read_bounded_line};
-pub(crate) use session::sync_selected_mailbox;
+pub(crate) use session::{sync_selected_mailbox, unless_busy};
 pub(crate) use transport::{AsyncStream, RawStream};
 
 // Internals exercised directly by the tests.

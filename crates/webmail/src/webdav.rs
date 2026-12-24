@@ -34,6 +34,7 @@ use rmail_common::http::Peer;
 use tokio::io::AsyncWriteExt;
 
 use crate::api::AppState;
+use crate::busy;
 use crate::jmap::{self, User};
 
 const PREFIX: &str = "/webdav";
@@ -108,21 +109,16 @@ fn key(path: &[String]) -> String {
 }
 
 /// The properties stored for `path`: (namespace, name, value).
-fn props_of(conn: Option<&rusqlite::Connection>, path: &[String]) -> Vec<(String, String, String)> {
-    let Some(conn) = conn else {
-        return Vec::new();
-    };
-    let Ok(mut statement) =
-        conn.prepare("SELECT ns, name, value FROM props WHERE path = ?1 ORDER BY ns, name")
-    else {
-        return Vec::new();
-    };
-    statement
+fn props_of(
+    conn: &rusqlite::Connection,
+    path: &[String],
+) -> anyhow::Result<Vec<(String, String, String)>> {
+    Ok(conn
+        .prepare_cached("SELECT ns, name, value FROM props WHERE path = ?1 ORDER BY ns, name")?
         .query_map([key(path)], |row| {
             Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-        })
-        .map(|rows| rows.flatten().collect())
-        .unwrap_or_default()
+        })?
+        .collect::<rusqlite::Result<_>>()?)
 }
 
 /// Bytes the properties of `path` and everything below it take.
@@ -178,11 +174,13 @@ fn carry_props(
     Ok(())
 }
 
-fn settings(state: &AppState) -> rmail_common::config::FilesConfig {
-    rmail_common::settings::open(&state.db_path)
-        .ok()
-        .and_then(|conn| rmail_common::settings::files(&conn).ok())
-        .unwrap_or_default()
+async fn settings(state: &AppState) -> anyhow::Result<rmail_common::config::FilesConfig> {
+    let db_path = state.db_path.clone();
+    let files = jmap::blocking(move || {
+        let conn = rmail_common::settings::open(&db_path)?;
+        rmail_common::settings::files(&conn)
+    });
+    Ok(busy::optional(files.await)?.unwrap_or_default())
 }
 
 /// The user's storage root.
@@ -354,18 +352,23 @@ async fn user_of(
 ) -> Result<User, Box<Response>> {
     if !headers.contains_key(header::AUTHORIZATION) {
         let reads = matches!(method.as_str(), "GET" | "HEAD" | "PROPFIND");
-        if (reads || headers.contains_key("x-rmail-webmail"))
-            && let Ok(session) = crate::api::Session::signed_in(state, headers).await
-        {
-            if let Some(refusal) = crate::api::needs_two_factor_setup(state, &session.address).await
-            {
-                return Err(Box::new(refusal));
+        if reads || headers.contains_key("x-rmail-webmail") {
+            match crate::api::Session::signed_in(state, headers).await {
+                Ok(session) => {
+                    if let Some(refusal) =
+                        crate::api::needs_two_factor_setup(state, &session.address).await
+                    {
+                        return Err(Box::new(refusal));
+                    }
+                    return Ok(User {
+                        address: session.address,
+                        domain: session.domain,
+                        localpart: session.localpart,
+                    });
+                }
+                Err(StatusCode::SERVICE_UNAVAILABLE) => return Err(Box::new(busy::response())),
+                Err(_) => {}
             }
-            return Ok(User {
-                address: session.address,
-                domain: session.domain,
-                localpart: session.localpart,
-            });
         }
     }
     jmap::authenticate(state, headers, peer).await
@@ -386,7 +389,10 @@ async fn handle(
     if !matches!(method, Method::GET | Method::HEAD) && jmap::from_another_site(&headers) {
         return jmap::cross_site_refusal();
     }
-    let config = settings(&state);
+    let config = match settings(&state).await {
+        Ok(config) => config,
+        Err(error) => return jmap::failure(error),
+    };
     if !config.enabled {
         return status(StatusCode::NOT_FOUND);
     }
@@ -412,7 +418,10 @@ async fn handle(
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("1")
                 .to_string();
-            blocking(move || propfind(&root, &path, &target, &depth, quota)).await
+            blocking(move || {
+                propfind(&root, &path, &target, &depth, quota).unwrap_or_else(jmap::failure)
+            })
+            .await
         }
         "PROPPATCH" => {
             let Ok(bytes) = read_small(body).await else {
@@ -423,7 +432,11 @@ async fn handle(
             }
             let writer = writer(&root);
             let _writing = writer.lock().await;
-            blocking(move || proppatch(&root, &path, target.is_dir(), &bytes, quota)).await
+            blocking(move || {
+                proppatch(&root, &path, target.is_dir(), &bytes, quota)
+                    .unwrap_or_else(|error| jmap::failure(error.into()))
+            })
+            .await
         }
         "MKCOL" => {
             let Ok(bytes) = read_small(body).await else {
@@ -807,14 +820,27 @@ fn multistatus(body: String) -> Response {
     response
 }
 
-fn propfind(root: &Path, path: &[String], target: &Path, depth: &str, quota: u64) -> Response {
+fn propfind(
+    root: &Path,
+    path: &[String],
+    target: &Path,
+    depth: &str,
+    quota: u64,
+) -> anyhow::Result<Response> {
     let Ok(meta) = std::fs::metadata(target) else {
-        return status(StatusCode::NOT_FOUND);
+        return Ok(status(StatusCode::NOT_FOUND));
     };
+    // The files are listed even if their properties cannot be read at all, but
+    // not without them while they are only in use: an app would take them for
+    // removed.
+    let props = busy::optional(props(root).map_err(Into::into))?;
     let used = if meta.is_dir() { usage(root) } else { 0 };
     let quota_info = meta.is_dir().then(|| (used, quota.saturating_sub(used)));
-    let props = props(root).ok();
-    let mut body = entry_xml(path, &meta, quota_info, &props_of(props.as_ref(), path));
+    let dead = |path: &[String]| match &props {
+        Some(conn) => busy::optional(props_of(conn, path)).map(Option::unwrap_or_default),
+        None => Ok(Vec::new()),
+    };
+    let mut body = entry_xml(path, &meta, quota_info, &dead(path)?);
     if meta.is_dir() && depth != "0" {
         let mut children: Vec<(String, std::fs::Metadata)> = std::fs::read_dir(target)
             .map(|entries| {
@@ -833,29 +859,30 @@ fn propfind(root: &Path, path: &[String], target: &Path, depth: &str, quota: u64
         for (name, child) in children {
             let mut segments = path.to_vec();
             segments.push(name);
-            let dead = props_of(props.as_ref(), &segments);
-            body.push_str(&entry_xml(&segments, &child, None, &dead));
+            body.push_str(&entry_xml(&segments, &child, None, &dead(&segments)?));
         }
     }
-    multistatus(body)
+    Ok(multistatus(body))
 }
 
 /// Set or remove properties (Windows timestamps, macOS tags...); they are
 /// kept and listed by PROPFIND (RFC 4918 9.2).
-fn proppatch(root: &Path, path: &[String], collection: bool, body: &[u8], quota: u64) -> Response {
+fn proppatch(
+    root: &Path,
+    path: &[String],
+    collection: bool,
+    body: &[u8],
+    quota: u64,
+) -> rusqlite::Result<Response> {
     let Ok(text) = std::str::from_utf8(body) else {
-        return status(StatusCode::BAD_REQUEST);
+        return Ok(status(StatusCode::BAD_REQUEST));
     };
     let Ok(doc) = roxmltree::Document::parse(text) else {
-        return status(StatusCode::BAD_REQUEST);
+        return Ok(status(StatusCode::BAD_REQUEST));
     };
-    let Ok(mut store) = props(root) else {
-        return jmap::internal_response("could not open the property store");
-    };
+    let mut store = props(root)?;
     // All of the request's changes or none (RFC 4918 9.2).
-    let Ok(conn) = store.transaction() else {
-        return jmap::internal_response("could not open the property store");
-    };
+    let conn = store.transaction()?;
     let mut names = String::new();
     for action in doc.root_element().children().filter(|n| n.is_element()) {
         let setting = match action.tag_name().name() {
@@ -868,7 +895,7 @@ fn proppatch(root: &Path, path: &[String], collection: bool, body: &[u8], quota:
                 let ns = element.tag_name().namespace().unwrap_or("").to_string();
                 let name = element.tag_name().name().to_string();
                 if ns.len() > MAX_PROP_NAME || name.len() > MAX_PROP_NAME {
-                    return status(StatusCode::INSUFFICIENT_STORAGE);
+                    return Ok(status(StatusCode::INSUFFICIENT_STORAGE));
                 }
                 let value: String = element
                     .descendants()
@@ -877,7 +904,7 @@ fn proppatch(root: &Path, path: &[String], collection: bool, body: &[u8], quota:
                     .flat_map(str::chars)
                     .take(MAX_PROP_VALUE)
                     .collect();
-                let stored = if setting {
+                if setting {
                     conn.execute(
                         "INSERT OR REPLACE INTO props (path, ns, name, value) VALUES (?1, ?2, ?3, ?4)",
                         [&key(path), &ns, &name, &value],
@@ -887,10 +914,7 @@ fn proppatch(root: &Path, path: &[String], collection: bool, body: &[u8], quota:
                         "DELETE FROM props WHERE path = ?1 AND ns = ?2 AND name = ?3",
                         [&key(path), &ns, &name],
                     )
-                };
-                if stored.is_err() {
-                    return jmap::internal_response("could not store the property");
-                }
+                }?;
                 names.push_str(&format!("<x:{name} xmlns:x=\"{}\"/>", xml_escape(&ns)));
             }
         }
@@ -899,20 +923,16 @@ fn proppatch(root: &Path, path: &[String], collection: bool, body: &[u8], quota:
         "SELECT COUNT(*) FROM props WHERE path = ?1",
         [key(path)],
         |row| row.get::<_, i64>(0),
-    );
-    let (Ok(count), Ok(used)) = (count, props_usage(&conn, &[])) else {
-        return jmap::internal_response("could not read the property store");
-    };
+    )?;
+    let used = props_usage(&conn, &[])?;
     if count > MAX_PROPS || tree_usage(root) + used > quota {
-        return status(StatusCode::INSUFFICIENT_STORAGE);
+        return Ok(status(StatusCode::INSUFFICIENT_STORAGE));
     }
-    if conn.commit().is_err() {
-        return jmap::internal_response("could not store the properties");
-    }
-    multistatus(format!(
+    conn.commit()?;
+    Ok(multistatus(format!(
         "<D:response><D:href>{}</D:href><D:propstat><D:prop>{names}</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>",
         xml_escape(&href(path, collection))
-    ))
+    )))
 }
 
 fn mkcol(root: &Path, target: &Path, quota: u64) -> Response {

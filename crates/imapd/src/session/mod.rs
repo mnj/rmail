@@ -364,14 +364,32 @@ async fn run_session(
             && session.selected.is_some()
         {
             let options = session.sync_options(spec.allows_expunge());
-            sync_selected_mailbox(
-                &mut reader,
-                &session.mail_root,
-                &mut session.selected,
-                &mut session.contexts,
-                options,
-            )
-            .await?;
+            let synchronized = unless_busy(
+                sync_selected_mailbox(
+                    &mut reader,
+                    &session.mail_root,
+                    &mut session.selected,
+                    &mut session.contexts,
+                    options,
+                )
+                .await,
+            )?;
+            if !synchronized && !goes_on_unsynchronized(call.command) {
+                let response = response::Response::new()
+                    .status(
+                        response::StatusLine::tagged(
+                            call.tag,
+                            response::Status::No,
+                            "The mailbox is busy, try again later",
+                        )
+                        .with_code("UNAVAILABLE"),
+                    )
+                    .encode();
+                session
+                    .respond(&mut reader, call.tag, &call.name, response)
+                    .await?;
+                continue;
+            }
         }
 
         // STARTTLS consumes the reader, so it is handled here.
@@ -784,9 +802,14 @@ impl Session {
     }
 
     /// Mirror the account quota from the database before commands that add
-    /// messages or report usage.
+    /// messages or report usage. While a database is busy, the one mirrored
+    /// before counts.
     async fn sync_quota(&self) -> Result<()> {
-        sync_account_storage_quota(&self.mail_root, self.address(), self.db_path.as_deref()).await
+        unless_busy(
+            sync_account_storage_quota(&self.mail_root, self.address(), self.db_path.as_deref())
+                .await,
+        )?;
+        Ok(())
     }
 }
 
@@ -873,6 +896,37 @@ fn is_plain_word(word: &str) -> bool {
             .all(|byte| byte.is_ascii_alphabetic() || byte == b'-')
 }
 
+/// Whether `result` was reached: false when a database was busy, which must not
+/// end the connection. What there is to report is reported the next time.
+pub(crate) fn unless_busy(result: Result<()>) -> Result<bool> {
+    match result {
+        Ok(()) => Ok(true),
+        Err(error) if rmail_common::sqlite_pool::is_busy(&error) => {
+            imap_log!("warn", "mailbox_busy", { "error": format!("{error:#}") });
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Commands that do without the latest state of the mailbox: they only report
+/// it (NOOP, CHECK), look again themselves (IDLE, CLOSE), or are followed by a
+/// message that has to be read first (REPLACE).
+fn goes_on_unsynchronized(command: &parser::Command) -> bool {
+    use parser::{Command, UidCommand};
+    matches!(
+        command,
+        Command::Noop
+            | Command::Check
+            | Command::Idle
+            | Command::Close
+            | Command::Replace
+            | Command::Uid {
+                command: UidCommand::Replace
+            }
+    )
+}
+
 /// Send untagged updates (EXISTS, EXPUNGE, FETCH FLAGS) for changes made by
 /// other sessions or deliveries, with the ESEARCH ADDTO/REMOVEFROM they
 /// cause in updating contexts (REMOVEFROM ahead of EXPUNGE, ADDTO after
@@ -887,7 +941,7 @@ pub(crate) async fn sync_selected_mailbox(
     let Some(current) = selected.as_ref() else {
         return Ok(());
     };
-    if mailbox::is_current(mail_root, current).await {
+    if mailbox::is_current(mail_root, current).await? {
         // Nothing to report, except for messages a context could not read
         // before.
         let output = contexts.refresh(Some(current), options.imap4rev2).await?;

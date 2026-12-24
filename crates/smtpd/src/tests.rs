@@ -2764,6 +2764,41 @@ fn webmail_auth(mail_root: &std::path::Path, user: &str, wrong: bool) -> Vec<u8>
     format!("EHLO localhost\r\nAUTH X-RMAIL-WEBMAIL {token}\r\n").into_bytes()
 }
 
+/// So that webmail can tell the user to try again, unlike after a wrong
+/// secret.
+#[tokio::test]
+async fn webmail_hears_that_the_accounts_are_busy() {
+    let held = std::cell::RefCell::new(None);
+    let (busy, _td) = run_session_from(
+        b"MAIL FROM:<user@example.test>\r\nQUIT\r\n".to_vec(),
+        SmtpService::Submission,
+        "127.0.0.1:40000",
+        |root| {
+            // Readers wait only while there is no log, which needs a file
+            // that nothing else has open.
+            let path = root.parent().unwrap().join("config.db");
+            let copy = path.with_extension("copy");
+            let open = || rmail_common::sqlite_pool::connection(&path).unwrap();
+            open()
+                .execute("VACUUM INTO ?1", [copy.to_str().unwrap()])
+                .unwrap();
+            for log in ["-wal", "-shm"] {
+                let _ = std::fs::remove_file(format!("{}{log}", path.display()));
+            }
+            std::fs::rename(copy, &path).unwrap();
+            let lock = open();
+            lock.execute_batch("PRAGMA journal_mode = DELETE; BEGIN EXCLUSIVE")
+                .unwrap();
+            held.replace(Some(lock));
+            webmail_auth(root, "user@example.test", false)
+        },
+    )
+    .await;
+    let reply = rmail_common::local_submit::BUSY_ACCOUNTS;
+    assert!(busy.iter().any(|l| l.starts_with(reply)), "{busy:?}");
+    assert!(busy.iter().any(|l| l.starts_with("530 ")), "{busy:?}");
+}
+
 /// Webmail and the scheduled mail of every account come from one address, so
 /// one deleted account must not lock the others out.
 #[tokio::test]

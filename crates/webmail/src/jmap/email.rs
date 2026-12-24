@@ -18,6 +18,7 @@ use serde_json::{Map, Value, json};
 
 use super::blob;
 use super::mailbox::{self, View};
+use super::set::{self, Attempt, Outcome, null_if_empty};
 use super::{
     Account, Ctx, MAX_OBJECTS_IN_SET, MethodError, MethodResult, bool_arg, changes_response,
     check_if_in_state, current_state, flag_to_keyword, ids_arg, keyword_to_flag, set_error,
@@ -989,11 +990,12 @@ fn storage_error(error: anyhow::Error) -> Value {
     {
         set_error("overQuota", "the account's storage quota is exceeded")
     } else {
-        super::server_fail(format!("{error:#}"))
+        super::server_fail(error)
     }
 }
 
-/// Store `data` in each mailbox; returns the new EMAILID.
+/// Store `data` in each mailbox, or on an error in none; returns the new
+/// EMAILID.
 fn store_message(
     ctx: &Ctx,
     account: &Account,
@@ -1017,34 +1019,20 @@ fn store_message(
         .filter(|flag| account.shared.is_none() || permitted_flag(first.rights, flag))
         .cloned()
         .collect::<Vec<_>>();
-    let root = ctx.mail_root();
-    let (_, uid) = imap_state::append_message_with_internal_date(
-        &root,
+    let mailboxes = targets
+        .iter()
+        .map(|target| target.row.name.clone())
+        .collect::<Vec<_>>();
+    imap_state::append_email(
+        &ctx.app.mail_root,
         &account.domain,
         &account.localpart,
-        &first.row.name,
+        &mailboxes,
         data,
-        flags,
+        &flags,
         received_at.map(|at| (at, 0)),
     )
-    .map_err(storage_error)?;
-    for other in &targets[1..] {
-        imap_state::copy_message_by_uid(
-            &root,
-            &account.domain,
-            &account.localpart,
-            &first.row.name,
-            uid,
-            &other.row.name,
-        )
-        .map_err(storage_error)?;
-    }
-    let conn = ctx
-        .open(account)
-        .map_err(|error| super::server_fail(format!("{error:?}")))?;
-    store::email_id_at(&conn, &first.row.name, uid)
-        .map_err(|error| super::server_fail(error.to_string()))?
-        .ok_or_else(|| super::server_fail("the stored message has no id"))
+    .map_err(storage_error)
 }
 
 /// Which flags `rights` allow setting (RFC 4314 section 4).
@@ -1058,34 +1046,34 @@ fn permitted_flag(rights: Rights, flag: &str) -> bool {
     }
 }
 
-/// `{id, blobId, threadId, size}` for created emails, after indexing them.
-fn created_json(
-    ctx: &mut Ctx,
-    account: &Account,
-    ids: &HashMap<String, String>,
-) -> Result<Map<String, Value>, MethodError> {
-    ctx.touched(account);
-    let account = ctx.account_by_id(&account.id)?;
-    let wanted = ids.values().cloned().collect::<Vec<_>>();
-    let rows = visible_emails(ctx, &account, &wanted)?;
-    let mut out = Map::new();
-    for (creation_id, id) in ids {
-        if let Some(row) = rows.iter().find(|row| &row.email_id == id) {
-            out.insert(
-                creation_id.clone(),
-                json!({"id": row.email_id, "blobId": row.email_id, "threadId": row.thread_id, "size": row.size}),
-            );
-        }
-    }
-    Ok(out)
+/// What a created email's `created` entry says before it is indexed.
+fn stored_json(id: &str, data: &[u8]) -> Value {
+    json!({"id": id, "blobId": id, "size": data.len()})
 }
 
-fn null_if_empty(map: Map<String, Value>) -> Value {
-    if map.is_empty() {
-        Value::Null
-    } else {
-        Value::Object(map)
-    }
+/// Index what was stored and add the threads to the `created` entries.
+/// Returns the state to report: that before the call when they could not be
+/// found out, so that the app asks for these emails again.
+fn finish(ctx: &mut Ctx, account: &Account, outcome: &mut Outcome, old_state: &str) -> String {
+    let ids = outcome
+        .created
+        .values()
+        .filter_map(|created| created["id"].as_str().map(str::to_string))
+        .collect::<Vec<_>>();
+    ctx.touched(account);
+    set::state_or(ctx, old_state, |ctx| {
+        let account = ctx.account_by_id(&account.id)?;
+        if !ids.is_empty() {
+            let rows = visible_emails(ctx, &account, &ids)?;
+            for created in outcome.created.values_mut() {
+                if let Some(row) = rows.iter().find(|row| created["id"] == row.email_id) {
+                    created["threadId"] = json!(row.thread_id);
+                    created["size"] = json!(row.size);
+                }
+            }
+        }
+        current_state(ctx, &account)
+    })
 }
 
 /// Apply one update patch to an email.
@@ -1290,7 +1278,7 @@ fn destroy_email(
 }
 
 /// The `Email/set` work, also used by EmailSubmission and Email/copy's
-/// implicit calls.
+/// implicit calls. An error means that nothing was changed.
 pub(crate) fn set_inner(
     ctx: &mut Ctx,
     account: &Account,
@@ -1303,32 +1291,27 @@ pub(crate) fn set_inner(
         return Err(MethodError::new("requestTooLarge"));
     }
     let views = mailbox::views(ctx, account)?;
-    let mut created_ids = HashMap::new();
-    let mut not_created = Map::new();
-    for (creation_id, object) in create {
-        let Some(object) = object.as_object() else {
-            not_created.insert(creation_id, set_error("invalidProperties", "not an object"));
-            continue;
-        };
-        for server_set in [
-            "id",
-            "blobId",
-            "threadId",
-            "size",
-            "hasAttachment",
-            "preview",
-        ] {
-            if object.contains_key(server_set) {
-                not_created.insert(
-                    creation_id.clone(),
-                    set_error_properties("invalidProperties", "server-set property", &[server_set]),
-                );
+    let mut outcome = Outcome::default();
+    for (creation_id, value) in create {
+        outcome.create(ctx, creation_id, |ctx| {
+            let object = set::object(&value)?;
+            for server_set in [
+                "id",
+                "blobId",
+                "threadId",
+                "size",
+                "hasAttachment",
+                "preview",
+            ] {
+                if object.contains_key(server_set) {
+                    return Err(set_error_properties(
+                        "invalidProperties",
+                        "server-set property",
+                        &[server_set],
+                    )
+                    .into());
+                }
             }
-        }
-        if not_created.contains_key(&creation_id) {
-            continue;
-        }
-        let outcome = (|| {
             let targets = target_mailboxes(
                 ctx,
                 &views,
@@ -1344,8 +1327,15 @@ pub(crate) fn set_inner(
                     || set_error_properties("invalidProperties", "invalid date", &["receivedAt"]),
                 )?),
             };
+            let unread = std::cell::RefCell::new(None);
             let blobs = |blob_id: &str| {
-                let data = blob::blob_bytes(ctx, account, blob_id).ok().flatten()?;
+                let data = match blob::blob_bytes(ctx, account, blob_id) {
+                    Ok(data) => data?,
+                    Err(error) => {
+                        *unread.borrow_mut() = Some(error);
+                        return None;
+                    }
+                };
                 // A forwarded message does not tell who got it secretly.
                 Some(if blob::is_message(blob_id) {
                     crate::outgoing::without_bcc(&data)
@@ -1353,78 +1343,79 @@ pub(crate) fn set_inner(
                     data
                 })
             };
-            let data = build_message(object, &ctx.user.domain, &blobs)?;
-            store_message(ctx, account, &targets, &data, &flags, received_at)
-        })();
-        match outcome {
-            Ok(id) => {
-                ctx.created_ids.insert(creation_id.clone(), id.clone());
-                created_ids.insert(creation_id, id);
+            let data = build_message(object, &ctx.user.domain, &blobs);
+            // An attachment that could not be read is not one that is gone.
+            if let Some(error) = unread.take() {
+                return Err(error.into());
             }
-            Err(error) => {
-                not_created.insert(creation_id, error);
-            }
-        }
+            let data = data?;
+            let id = store_message(ctx, account, &targets, &data, &flags, received_at)?;
+            Ok(stored_json(&id, &data))
+        });
     }
-    let created = created_json(ctx, account, &created_ids)?;
-    let account = &ctx.account_by_id(&account.id)?;
-
-    let mut updated = Map::new();
-    let mut not_updated = Map::new();
-    let update_ids = update
-        .keys()
-        .map(|id| ctx.resolve_id(id).unwrap_or_else(|| id.clone()))
+    // The updates and deletions may be of what was created.
+    if !outcome.created.is_empty() {
+        ctx.touched(account);
+    }
+    let update = update
+        .into_iter()
+        .map(|(id, patch)| (ctx.resolve_id(&id).unwrap_or(id), patch))
         .collect::<Vec<_>>();
-    let rows = visible_emails(ctx, account, &update_ids)?;
-    for (id, patch) in update {
-        let id = ctx.resolve_id(&id).unwrap_or(id);
-        let Some(row) = rows.iter().find(|row| row.email_id == id) else {
-            not_updated.insert(id, set_error("notFound", "no such email"));
-            continue;
-        };
-        let Some(patch) = patch.as_object() else {
-            not_updated.insert(id, set_error("invalidPatch", "not an object"));
-            continue;
-        };
-        match update_email(ctx, account, &views, row, patch) {
-            Ok(()) => {
-                updated.insert(id, Value::Null);
-            }
-            Err(error) => {
-                not_updated.insert(id, error);
-            }
-        }
+    let ids = update.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>();
+    let mut rows = None;
+    for (id, value) in update {
+        outcome.update(ctx, id, |ctx, id| {
+            let row = found(ctx, account, &mut rows, &ids, id)?;
+            update_email(ctx, account, &views, row, set::patch(&value)?)?;
+            Ok(())
+        });
     }
+    // Read again: the updates may have moved them.
+    let mut rows = None;
+    for id in destroy.clone() {
+        outcome.destroy(ctx, id, |ctx, id| {
+            let row = found(ctx, account, &mut rows, &destroy, id)?;
+            destroy_email(ctx, account, &views, row)?;
+            Ok(())
+        });
+    }
+    let new_state = finish(ctx, account, &mut outcome, &old_state);
+    Ok(outcome.response(account, &old_state, &new_state))
+}
 
-    let mut destroyed = Vec::new();
-    let mut not_destroyed = Map::new();
-    let rows = visible_emails(ctx, account, &destroy)?;
-    for id in destroy {
-        let Some(row) = rows.iter().find(|row| row.email_id == id) else {
-            not_destroyed.insert(id, set_error("notFound", "no such email"));
-            continue;
-        };
-        match destroy_email(ctx, account, &views, row) {
-            Ok(()) => destroyed.push(id),
-            Err(error) => {
-                not_destroyed.insert(id, error);
-            }
+/// The response of an implicit call. Its error is its own: what the call it
+/// belongs to did is done, and must not be tried again because of it.
+pub(crate) fn implicit_response(
+    ctx: &mut Ctx,
+    result: Result<Value, MethodError>,
+) -> (String, Value) {
+    match result {
+        Ok(response) => ("Email/set".to_string(), response),
+        Err(error) => {
+            ctx.busy |= error.is_busy();
+            ("error".to_string(), error.to_json())
         }
     }
-    ctx.touched(account);
-    let account = ctx.account_by_id(&account.id)?;
-    let new_state = current_state(ctx, &account)?;
-    Ok(json!({
-        "accountId": account.id,
-        "oldState": old_state,
-        "newState": new_state,
-        "created": null_if_empty(created),
-        "updated": null_if_empty(updated),
-        "destroyed": if destroyed.is_empty() { Value::Null } else { json!(destroyed) },
-        "notCreated": null_if_empty(not_created),
-        "notUpdated": null_if_empty(not_updated),
-        "notDestroyed": null_if_empty(not_destroyed),
-    }))
+}
+
+/// The email `id` in `rows`, which are those of `ids`, read when the first is
+/// asked for.
+fn found<'a>(
+    ctx: &mut Ctx,
+    account: &Account,
+    rows: &'a mut Option<Vec<EmailRow>>,
+    ids: &[String],
+    id: &str,
+) -> Attempt<&'a EmailRow> {
+    let rows = match rows {
+        Some(rows) => rows,
+        None => {
+            let account = ctx.account_by_id(&account.id)?;
+            rows.insert(visible_emails(ctx, &account, ids)?)
+        }
+    };
+    let row = rows.iter().find(|row| row.email_id == id);
+    row.ok_or_else(|| set_error("notFound", "no such email").into())
 }
 
 pub(crate) fn set(ctx: &mut Ctx, args: Map<String, Value>) -> MethodResult {
@@ -1457,13 +1448,10 @@ pub(crate) fn import(ctx: &mut Ctx, args: Map<String, Value>) -> MethodResult {
         return Err(MethodError::new("requestTooLarge"));
     }
     let views = mailbox::views(ctx, &account)?;
-    let mut created_ids = HashMap::new();
-    let mut not_created = Map::new();
-    for (creation_id, object) in emails {
-        let outcome = (|| {
-            let object = object
-                .as_object()
-                .ok_or_else(|| set_error("invalidProperties", "not an object"))?;
+    let mut outcome = Outcome::default();
+    for (creation_id, value) in emails {
+        outcome.create(ctx, creation_id, |ctx| {
+            let object = set::object(&value)?;
             let blob_id = object
                 .get("blobId")
                 .and_then(Value::as_str)
@@ -1473,8 +1461,7 @@ pub(crate) fn import(ctx: &mut Ctx, args: Map<String, Value>) -> MethodResult {
             let blob_id = ctx
                 .resolve_id(blob_id)
                 .unwrap_or_else(|| blob_id.to_string());
-            let data = blob::blob_bytes(ctx, &account, &blob_id)
-                .map_err(|error| super::server_fail(format!("{error:?}")))?
+            let data = blob::blob_bytes(ctx, &account, &blob_id)?
                 .ok_or_else(|| set_error("blobNotFound", "no such blob"))?;
             let targets = target_mailboxes(
                 ctx,
@@ -1489,28 +1476,19 @@ pub(crate) fn import(ctx: &mut Ctx, args: Map<String, Value>) -> MethodResult {
                 .get("receivedAt")
                 .and_then(Value::as_str)
                 .and_then(super::parse_utc_date);
-            store_message(ctx, &account, &targets, &data, &flags, received_at)
-        })();
-        match outcome {
-            Ok(id) => {
-                ctx.created_ids.insert(creation_id.clone(), id.clone());
-                created_ids.insert(creation_id, id);
-            }
-            Err(error) => {
-                not_created.insert(creation_id, error);
-            }
-        }
+            let id = store_message(ctx, &account, &targets, &data, &flags, received_at)?;
+            Ok(stored_json(&id, &data))
+        });
     }
-    let created = created_json(ctx, &account, &created_ids)?;
-    let new_state = current_state(ctx, &account)?;
+    let new_state = finish(ctx, &account, &mut outcome, &old_state);
     Ok(vec![(
         "Email/import".to_string(),
         json!({
             "accountId": account.id,
             "oldState": old_state,
             "newState": new_state,
-            "created": null_if_empty(created),
-            "notCreated": null_if_empty(not_created),
+            "created": null_if_empty(outcome.created),
+            "notCreated": null_if_empty(outcome.not_created),
         }),
     )])
 }
@@ -1540,20 +1518,18 @@ pub(crate) fn copy(ctx: &mut Ctx, args: Map<String, Value>) -> MethodResult {
     if create.len() > MAX_OBJECTS_IN_SET {
         return Err(MethodError::new("requestTooLarge"));
     }
+    let destroy_original = bool_arg(&args, "onSuccessDestroyOriginal")?;
+    let destroy_in_state = str_arg(&args, "destroyFromIfInState")?;
     let views = mailbox::views(ctx, &account)?;
-    let mut created_ids = HashMap::new();
     let mut copied_from = Vec::new();
-    let mut not_created = Map::new();
-    for (creation_id, object) in create {
-        let outcome = (|| {
-            let object = object
-                .as_object()
-                .ok_or_else(|| set_error("invalidProperties", "not an object"))?;
+    let mut outcome = Outcome::default();
+    for (creation_id, value) in create {
+        outcome.create(ctx, creation_id, |ctx| {
+            let object = set::object(&value)?;
             let source_id = object.get("id").and_then(Value::as_str).ok_or_else(|| {
                 set_error_properties("invalidProperties", "id is required", &["id"])
             })?;
-            let source = visible_emails(ctx, &from, &[source_id.to_string()])
-                .map_err(|error| super::server_fail(format!("{error:?}")))?
+            let source = visible_emails(ctx, &from, &[source_id.to_string()])?
                 .into_iter()
                 .next()
                 .ok_or_else(|| set_error("notFound", "no such email"))?;
@@ -1581,21 +1557,11 @@ pub(crate) fn copy(ctx: &mut Ctx, args: Map<String, Value>) -> MethodResult {
                 .and_then(super::parse_utc_date)
                 .or(Some(source.received_at));
             let id = store_message(ctx, &account, &targets, &data, &flags, received_at)?;
-            Ok::<_, Value>((id, source.email_id))
-        })();
-        match outcome {
-            Ok((id, source_id)) => {
-                ctx.created_ids.insert(creation_id.clone(), id.clone());
-                created_ids.insert(creation_id, id);
-                copied_from.push(source_id);
-            }
-            Err(error) => {
-                not_created.insert(creation_id, error);
-            }
-        }
+            copied_from.push(source.email_id);
+            Ok(stored_json(&id, &data))
+        });
     }
-    let created = created_json(ctx, &account, &created_ids)?;
-    let new_state = current_state(ctx, &account)?;
+    let new_state = finish(ctx, &account, &mut outcome, &old_state);
     let mut responses = vec![(
         "Email/copy".to_string(),
         json!({
@@ -1603,20 +1569,16 @@ pub(crate) fn copy(ctx: &mut Ctx, args: Map<String, Value>) -> MethodResult {
             "accountId": account.id,
             "oldState": old_state,
             "newState": new_state,
-            "created": null_if_empty(created),
-            "notCreated": null_if_empty(not_created),
+            "created": null_if_empty(outcome.created),
+            "notCreated": null_if_empty(outcome.not_created),
         }),
     )];
-    if bool_arg(&args, "onSuccessDestroyOriginal")? && !copied_from.is_empty() {
-        let from_state = current_state(ctx, &from)?;
-        if let Some(expected) = str_arg(&args, "destroyFromIfInState")?
-            && expected != from_state
-        {
-            responses.push(("error".to_string(), json!({"type": "stateMismatch"})));
-        } else {
-            let response = set_inner(ctx, &from, Map::new(), Map::new(), copied_from, from_state)?;
-            responses.push(("Email/set".to_string(), response));
-        }
+    if destroy_original && !copied_from.is_empty() {
+        let implicit = current_state(ctx, &from).and_then(|state| match destroy_in_state {
+            Some(expected) if expected != state => Err(MethodError::new("stateMismatch")),
+            _ => set_inner(ctx, &from, Map::new(), Map::new(), copied_from, state),
+        });
+        responses.push(implicit_response(ctx, implicit));
     }
     Ok(responses)
 }

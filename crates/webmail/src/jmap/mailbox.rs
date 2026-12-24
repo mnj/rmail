@@ -9,6 +9,7 @@ use rmail_common::jmap::store::{self, MailboxRow};
 use serde_json::{Map, Value, json};
 
 use super::query;
+use super::set::{self, Attempt, Outcome};
 use super::{
     Account, Ctx, MAX_OBJECTS_IN_SET, MethodError, MethodResult, bool_arg, changes_response,
     check_if_in_state, current_state, ids_arg, project, properties_arg, set_error,
@@ -408,24 +409,22 @@ fn valid_name(name: &str) -> bool {
 
 struct Setter<'a> {
     ctx: &'a mut Ctx,
-    account: Account,
+    account: &'a mut Account,
 }
 
 impl Setter<'_> {
     fn views(&self) -> Result<Vec<View>, MethodError> {
-        views(self.ctx, &self.account)
+        views(self.ctx, self.account)
     }
 
-    fn full_name(&self, parent_id: Option<&str>, name: &str) -> Result<String, Value> {
+    fn full_name(&self, parent_id: Option<&str>, name: &str) -> Attempt<String> {
         match parent_id {
             None => Ok(name.to_string()),
             Some(id) => {
                 let id = self.ctx.resolve_id(id).ok_or_else(|| {
                     set_error_properties("invalidProperties", "unknown parent", &["parentId"])
                 })?;
-                let views = self
-                    .views()
-                    .map_err(|error| super::server_fail(format!("{error:?}")))?;
+                let views = self.views()?;
                 let parent = views
                     .iter()
                     .find(|view| view.row.mailbox_id == id)
@@ -437,14 +436,15 @@ impl Setter<'_> {
         }
     }
 
-    fn create(&mut self, object: &Map<String, Value>) -> Result<Value, Value> {
+    fn create(&mut self, object: &Map<String, Value>) -> Attempt<Value> {
         for key in object.keys() {
             if !["name", "parentId", "role", "sortOrder", "isSubscribed"].contains(&key.as_str()) {
                 return Err(set_error_properties(
                     "invalidProperties",
                     "the property cannot be set",
                     &[key.as_str()],
-                ));
+                )
+                .into());
             }
         }
         let name = object
@@ -460,7 +460,8 @@ impl Setter<'_> {
                     "invalidProperties",
                     "parentId must be an id",
                     &["parentId"],
-                ));
+                )
+                .into());
             }
         };
         let special_use = match object.get("role") {
@@ -469,22 +470,18 @@ impl Setter<'_> {
                 set_error_properties("invalidProperties", "unsupported role", &["role"])
             })?),
             Some(_) => {
-                return Err(set_error_properties(
-                    "invalidProperties",
-                    "invalid role",
-                    &["role"],
-                ));
+                return Err(
+                    set_error_properties("invalidProperties", "invalid role", &["role"]).into(),
+                );
             }
         };
         let full = self.full_name(parent_id, name)?;
         if full.eq_ignore_ascii_case("INBOX")
             || full.starts_with(crate::api::OTHER_USERS.trim_end_matches('/'))
         {
-            return Err(set_error_properties(
-                "invalidProperties",
-                "reserved name",
-                &["name"],
-            ));
+            return Err(
+                set_error_properties("invalidProperties", "reserved name", &["name"]).into(),
+            );
         }
         if let Some(shared) = &self.account.shared {
             // A grantee needs `k` on the parent; shared accounts have no
@@ -498,18 +495,13 @@ impl Setter<'_> {
                 .get(&parent)
                 .is_some_and(|rights| rights.contains(Rights::CREATE))
             {
-                return Err(set_error(
-                    "forbidden",
-                    "no permission to create mailboxes here",
-                ));
+                return Err(
+                    set_error("forbidden", "no permission to create mailboxes here").into(),
+                );
             }
         }
-        let conn = self
-            .ctx
-            .open(&self.account)
-            .map_err(|error| super::server_fail(format!("{error:?}")))?;
-        let exists = store::mailboxes_without_counts(&conn)
-            .map_err(|error| super::server_fail(error.to_string()))?
+        let conn = self.ctx.open(self.account)?;
+        let exists = store::mailboxes_without_counts(&conn)?
             .iter()
             .any(|row| row.name.eq_ignore_ascii_case(&full));
         drop(conn);
@@ -518,58 +510,56 @@ impl Setter<'_> {
                 "invalidProperties",
                 "a mailbox with this name exists",
                 &["name"],
-            ));
+            )
+            .into());
         }
-        let root = self.ctx.mail_root();
-        imap_state::create_folder_with_special_use(
-            &root,
-            &self.account.domain,
-            &self.account.localpart,
-            &full,
-            special_use,
-        )
-        .map_err(|error| super::server_fail(error.to_string()))?;
         let subscribe = object
             .get("isSubscribed")
             .and_then(Value::as_bool)
             .unwrap_or(false)
             || !self.account.is_personal();
-        if self.account.is_personal() {
-            imap_state::set_subscription(
-                &root,
-                &self.account.domain,
-                &self.account.localpart,
-                &full,
-                subscribe,
-            )
-            .map_err(|error| super::server_fail(error.to_string()))?;
+        // Everything that can fail comes before the mailbox exists: one that
+        // was made and reported as not created could not be created again.
+        let mailbox_id = imap_state::new_mailbox_id();
+        let shared = self.account.shared.is_some();
+        if shared {
+            self.inherit_grants(&full, &mailbox_id)?;
         }
-        let folder =
-            imap_state::find_folder(&root, &self.account.domain, &self.account.localpart, &full)
-                .map_err(|error| super::server_fail(error.to_string()))?
-                .ok_or_else(|| super::server_fail("the new mailbox vanished"))?;
-        if self.account.shared.is_some() {
-            self.inherit_grants(&full, &folder.mailbox_id)
-                .map_err(|error| super::server_fail(error.to_string()))?;
-            // The user now sees the new mailbox with the parent's rights.
-            if let Some(parent) = parent_id.and_then(|id| self.ctx.resolve_id(id)) {
-                let rights = self.account.rights(&parent);
-                if let Some(shared) = &mut self.account.shared {
-                    shared.insert(folder.mailbox_id.clone(), rights);
-                }
-                if let Some(account) = self
-                    .ctx
-                    .accounts
-                    .iter_mut()
-                    .find(|account| account.id == self.account.id)
-                {
-                    account.shared = self.account.shared.clone();
-                }
+        let made = imap_state::create_folder_as(
+            &self.ctx.app.mail_root,
+            &self.account.domain,
+            &self.account.localpart,
+            &full,
+            imap_state::NewFolder {
+                special_use,
+                subscribed: subscribe,
+                mailbox_id: Some(&mailbox_id),
+            },
+        );
+        if let Err(error) = made {
+            if shared {
+                self.forget_grants(&mailbox_id);
+            }
+            return Err(error.into());
+        }
+        // The user now sees the new mailbox with the parent's rights.
+        if shared && let Some(parent) = parent_id.and_then(|id| self.ctx.resolve_id(id)) {
+            let rights = self.account.rights(&parent);
+            if let Some(shared) = &mut self.account.shared {
+                shared.insert(mailbox_id.clone(), rights);
+            }
+            if let Some(account) = self
+                .ctx
+                .accounts
+                .iter_mut()
+                .find(|account| account.id == self.account.id)
+            {
+                account.shared = self.account.shared.clone();
             }
         }
-        let rights = self.account.rights(&folder.mailbox_id);
+        let rights = self.account.rights(&mailbox_id);
         Ok(json!({
-            "id": folder.mailbox_id,
+            "id": mailbox_id,
             "sortOrder": sort_order(None),
             "totalEmails": 0,
             "unreadEmails": 0,
@@ -591,7 +581,7 @@ impl Setter<'_> {
                 name: String::new(),
                 rights,
             }
-            .to_json(&self.account)["myRights"],
+            .to_json(self.account)["myRights"],
         }))
     }
 
@@ -612,10 +602,8 @@ impl Setter<'_> {
         Ok(())
     }
 
-    fn update(&mut self, id: &str, patch: &Map<String, Value>) -> Result<(), Value> {
-        let views = self
-            .views()
-            .map_err(|error| super::server_fail(format!("{error:?}")))?;
+    fn update(&mut self, id: &str, patch: &Map<String, Value>) -> Attempt<()> {
+        let views = self.views()?;
         let view = views
             .iter()
             .find(|view| view.row.mailbox_id == id)
@@ -651,7 +639,8 @@ impl Setter<'_> {
                                 "invalidProperties",
                                 "parentId must be an id",
                                 &["parentId"],
-                            ));
+                            )
+                            .into());
                         }
                     };
                 }
@@ -670,7 +659,8 @@ impl Setter<'_> {
                             "invalidProperties",
                             "roles cannot be changed",
                             &["role"],
-                        ));
+                        )
+                        .into());
                     }
                 }
                 // Mailboxes are ordered by role; the order is not stored.
@@ -680,27 +670,26 @@ impl Setter<'_> {
                         "invalidProperties",
                         "the property cannot be set",
                         &[other],
-                    ));
+                    )
+                    .into());
                 }
             }
         }
         let root = self.ctx.mail_root();
         if new_name != view.name || new_parent != view.parent_id {
             if view.role() == Some("inbox") {
-                return Err(set_error("forbidden", "the inbox cannot be renamed"));
+                return Err(set_error("forbidden", "the inbox cannot be renamed").into());
             }
             if !view.rights.contains(Rights::DELETE_MAILBOX) {
-                return Err(set_error(
-                    "forbidden",
-                    "no permission to rename this mailbox",
-                ));
+                return Err(set_error("forbidden", "no permission to rename this mailbox").into());
             }
             if new_parent.as_deref() == Some(id) {
                 return Err(set_error_properties(
                     "invalidProperties",
                     "a mailbox cannot be its own parent",
                     &["parentId"],
-                ));
+                )
+                .into());
             }
             let full = self.full_name(new_parent.as_deref(), &new_name)?;
             if full.starts_with(&format!("{}/", view.row.name)) {
@@ -708,20 +697,21 @@ impl Setter<'_> {
                     "invalidProperties",
                     "a mailbox cannot move below itself",
                     &["parentId"],
-                ));
+                )
+                .into());
             }
             match &new_parent {
                 Some(parent) if !self.account.rights(parent).contains(Rights::CREATE) => {
-                    return Err(set_error(
-                        "forbidden",
-                        "no permission to create mailboxes there",
-                    ));
+                    return Err(
+                        set_error("forbidden", "no permission to create mailboxes there").into(),
+                    );
                 }
                 None if self.account.shared.is_some() => {
                     return Err(set_error(
                         "forbidden",
                         "shared mailboxes stay inside a shared one",
-                    ));
+                    )
+                    .into());
                 }
                 _ => {}
             }
@@ -733,7 +723,8 @@ impl Setter<'_> {
                     "invalidProperties",
                     "a mailbox with this name exists",
                     &["name"],
-                ));
+                )
+                .into());
             }
             imap_state::rename_folder(
                 &root,
@@ -741,8 +732,7 @@ impl Setter<'_> {
                 &self.account.localpart,
                 &view.row.name,
                 &full,
-            )
-            .map_err(|error| super::server_fail(error.to_string()))?;
+            )?;
         }
         if let Some(subscribe) = subscribe
             && !self.account.is_personal()
@@ -752,12 +742,12 @@ impl Setter<'_> {
                     "invalidProperties",
                     "shared mailboxes are always subscribed",
                     &["isSubscribed"],
-                ));
+                )
+                .into());
             }
         } else if let Some(subscribe) = subscribe {
             let name =
-                imap_state::list_folders(&root, &self.account.domain, &self.account.localpart)
-                    .map_err(|error| super::server_fail(error.to_string()))?
+                imap_state::list_folders(&root, &self.account.domain, &self.account.localpart)?
                     .into_iter()
                     .find(|folder| folder.mailbox_id == id)
                     .map(|folder| folder.name)
@@ -768,42 +758,31 @@ impl Setter<'_> {
                 &self.account.localpart,
                 &name,
                 subscribe,
-            )
-            .map_err(|error| super::server_fail(error.to_string()))?;
+            )?;
         }
         Ok(())
     }
 
-    fn destroy(&mut self, id: &str, remove_emails: bool) -> Result<(), Value> {
-        let conn = self
-            .ctx
-            .open(&self.account)
-            .map_err(|error| super::server_fail(format!("{error:?}")))?;
-        let rows =
-            store::mailboxes(&conn).map_err(|error| super::server_fail(error.to_string()))?;
+    fn destroy(&mut self, id: &str, remove_emails: bool) -> Attempt<()> {
+        let conn = self.ctx.open(self.account)?;
+        let rows = store::mailboxes(&conn)?;
         drop(conn);
         let row = rows
             .iter()
             .find(|row| row.mailbox_id == id && self.account.lists(id))
             .ok_or_else(|| set_error("notFound", "no such mailbox"))?;
         if role(row) == Some("inbox") {
-            return Err(set_error("forbidden", "the inbox cannot be destroyed"));
+            return Err(set_error("forbidden", "the inbox cannot be destroyed").into());
         }
         if !self.account.rights(id).contains(Rights::DELETE_MAILBOX) {
-            return Err(set_error(
-                "forbidden",
-                "no permission to destroy this mailbox",
-            ));
+            return Err(set_error("forbidden", "no permission to destroy this mailbox").into());
         }
         let prefix = format!("{}/", row.name);
         if rows.iter().any(|other| other.name.starts_with(&prefix)) {
-            return Err(set_error(
-                "mailboxHasChild",
-                "the mailbox has child mailboxes",
-            ));
+            return Err(set_error("mailboxHasChild", "the mailbox has child mailboxes").into());
         }
         if row.total_emails > 0 && !remove_emails {
-            return Err(set_error("mailboxHasEmail", "the mailbox is not empty"));
+            return Err(set_error("mailboxHasEmail", "the mailbox is not empty").into());
         }
         if row.total_emails > 0
             && !self
@@ -811,152 +790,112 @@ impl Setter<'_> {
                 .rights(id)
                 .contains(Rights::DELETE_MESSAGES.union(Rights::EXPUNGE))
         {
-            return Err(set_error(
-                "forbidden",
-                "no permission to remove the mailbox's emails",
-            ));
+            return Err(
+                set_error("forbidden", "no permission to remove the mailbox's emails").into(),
+            );
         }
         imap_state::delete_folder(
             &self.ctx.mail_root(),
             &self.account.domain,
             &self.account.localpart,
             &row.name,
-        )
-        .map_err(|error| super::server_fail(error.to_string()))?;
-        acl::forget_mailbox(&self.ctx.app.db_path, &self.account.owner, id)
-            .map_err(|error| super::server_fail(error.to_string()))?;
+        )?;
+        self.forget_grants(id);
         Ok(())
+    }
+
+    /// Remove the grants of a mailbox that does not exist. Should that fail,
+    /// they are of no use to anybody: no other mailbox gets its id.
+    fn forget_grants(&self, id: &str) {
+        let (db, owner) = (&self.ctx.app.db_path, &self.account.owner);
+        if let Err(error) = acl::forget_mailbox(db, owner, id) {
+            super::log_internal(format!("grants of the removed mailbox {id}: {error:#}"));
+        }
     }
 }
 
 pub(crate) fn set(ctx: &mut Ctx, args: Map<String, Value>) -> MethodResult {
     let account = ctx.account(&args)?;
     let old_state = check_if_in_state(ctx, &account, &args)?;
-    let create = args
-        .get("create")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    let update = args
-        .get("update")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    let destroy = ids_arg(ctx, &args, "destroy")?.unwrap_or_default();
+    let create = set::objects_arg(&args, "create");
+    let update = set::objects_arg(&args, "update");
+    let mut destroy = ids_arg(ctx, &args, "destroy")?.unwrap_or_default();
     if create.len() + update.len() + destroy.len() > MAX_OBJECTS_IN_SET {
         return Err(MethodError::new("requestTooLarge"));
     }
     let remove_emails = bool_arg(&args, "onDestroyRemoveEmails")?;
-    let mut setter = Setter {
-        ctx,
-        account: account.clone(),
-    };
-    let mut created = Map::new();
-    let mut not_created = Map::new();
+    // Creating a mailbox gives the user rights on it.
+    let mut account = account;
+    let mut outcome = Outcome::default();
     // Parents before children: a creation may name another one's id.
     let mut pending = create.into_iter().collect::<Vec<_>>();
     while !pending.is_empty() {
         let before = pending.len();
         let mut waiting = Vec::new();
-        for (creation_id, object) in pending {
-            let parent_pending = object
+        for (creation_id, value) in pending {
+            let parent_pending = value
                 .get("parentId")
                 .and_then(Value::as_str)
                 .and_then(|id| id.strip_prefix('#'))
-                .is_some_and(|parent| !setter.ctx.created_ids.contains_key(parent));
+                .is_some_and(|parent| !ctx.created_ids.contains_key(parent));
             if parent_pending && before > 1 {
-                waiting.push((creation_id, object));
+                waiting.push((creation_id, value));
                 continue;
             }
-            let Some(object) = object.as_object() else {
-                not_created.insert(creation_id, set_error("invalidProperties", "not an object"));
-                continue;
-            };
-            match setter.create(object) {
-                Ok(result) => {
-                    if let Some(id) = result.get("id").and_then(Value::as_str) {
-                        setter
-                            .ctx
-                            .created_ids
-                            .insert(creation_id.clone(), id.to_string());
-                    }
-                    created.insert(creation_id, result);
-                }
-                Err(error) => {
-                    not_created.insert(creation_id, error);
-                }
-            }
+            outcome.create(ctx, creation_id, |ctx| {
+                let object = set::object(&value)?;
+                let account = &mut account;
+                Setter { ctx, account }.create(object)
+            });
         }
         if waiting.len() == before {
             for (creation_id, _) in waiting {
-                not_created.insert(
-                    creation_id,
-                    set_error_properties("invalidProperties", "unknown parent", &["parentId"]),
-                );
+                // Its parent may only have to be created again.
+                let error = match ctx.busy {
+                    true => set::unavailable(),
+                    false => {
+                        set_error_properties("invalidProperties", "unknown parent", &["parentId"])
+                    }
+                };
+                outcome.not_created.insert(creation_id, error);
             }
             break;
         }
         pending = waiting;
     }
-    let mut updated = Map::new();
-    let mut not_updated = Map::new();
-    for (id, patch) in update {
-        let id = setter.ctx.resolve_id(&id).unwrap_or(id);
-        let Some(patch) = patch.as_object() else {
-            not_updated.insert(id, set_error("invalidPatch", "not an object"));
-            continue;
+    for (id, value) in update {
+        let id = ctx.resolve_id(&id).unwrap_or(id);
+        outcome.update(ctx, id, |ctx, id| {
+            let patch = set::patch(&value)?;
+            let account = &mut account;
+            Setter { ctx, account }.update(id, patch)
+        });
+    }
+    if destroy.len() > 1 {
+        // Children before parents, so a whole subtree can go in one call.
+        // Without the names, a parent may be refused for its children.
+        let views = match ctx.busy {
+            true => Vec::new(),
+            false => views(ctx, &account).unwrap_or_else(|error| {
+                ctx.busy |= error.is_busy();
+                Vec::new()
+            }),
         };
-        match setter.update(&id, patch) {
-            Ok(()) => {
-                updated.insert(id, Value::Null);
-            }
-            Err(error) => {
-                not_updated.insert(id, error);
-            }
-        }
+        let depth = views
+            .iter()
+            .map(|view| (&view.row.mailbox_id, view.row.name.matches('/').count()))
+            .collect::<HashMap<_, _>>();
+        destroy.sort_by_key(|id| std::cmp::Reverse(depth.get(id).copied().unwrap_or(0)));
     }
-    let mut destroyed = Vec::new();
-    let mut not_destroyed = Map::new();
-    // Children before parents, so a whole subtree can go in one call.
-    let names = views(setter.ctx, &setter.account)?
-        .into_iter()
-        .map(|view| (view.row.mailbox_id.clone(), view.row.name.clone()))
-        .collect::<HashMap<_, _>>();
-    let mut destroy = destroy;
-    destroy.sort_by_key(|id| {
-        std::cmp::Reverse(names.get(id).map_or(0, |name| name.matches('/').count()))
-    });
     for id in destroy {
-        match setter.destroy(&id, remove_emails) {
-            Ok(()) => destroyed.push(id),
-            Err(error) => {
-                not_destroyed.insert(id, error);
-            }
-        }
+        outcome.destroy(ctx, id, |ctx, id| {
+            let account = &mut account;
+            Setter { ctx, account }.destroy(id, remove_emails)
+        });
     }
-    let ctx = setter.ctx;
-    ctx.touched(&account);
-    let account = ctx.account_by_id(&account.id)?;
-    let new_state = current_state(ctx, &account)?;
-    let null_if_empty = |map: Map<String, Value>| {
-        if map.is_empty() {
-            Value::Null
-        } else {
-            Value::Object(map)
-        }
-    };
+    let new_state = set::state_after(ctx, &account, &old_state);
     Ok(vec![(
         "Mailbox/set".to_string(),
-        json!({
-            "accountId": account.id,
-            "oldState": old_state,
-            "newState": new_state,
-            "created": null_if_empty(created),
-            "updated": null_if_empty(updated),
-            "destroyed": if destroyed.is_empty() { Value::Null } else { json!(destroyed) },
-            "notCreated": null_if_empty(not_created),
-            "notUpdated": null_if_empty(not_updated),
-            "notDestroyed": null_if_empty(not_destroyed),
-        }),
+        outcome.response(&account, &old_state, &new_state),
     )])
 }

@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::{AppState, Session, Shared, blocking, internal_error};
+use crate::busy;
 
 /// Largest chunk one request carries (under the webmail body limit).
 pub(crate) const CHUNK_BYTES: usize = 8 * 1024 * 1024;
@@ -58,11 +59,10 @@ fn open(state: &AppState) -> anyhow::Result<rmail_common::sqlite_pool::SqliteCon
     Ok(conn)
 }
 
-fn settings(state: &AppState) -> rmail_common::config::FileLinksConfig {
-    rmail_common::settings::open(&state.db_path)
-        .ok()
-        .and_then(|conn| rmail_common::settings::file_links(&conn).ok())
-        .unwrap_or_default()
+fn settings(state: &AppState) -> anyhow::Result<rmail_common::config::FileLinksConfig> {
+    let links = rmail_common::settings::open(&state.db_path)
+        .and_then(|conn| rmail_common::settings::file_links(&conn));
+    Ok(busy::optional(links)?.unwrap_or_default())
 }
 
 fn now() -> i64 {
@@ -134,7 +134,7 @@ async fn list(app: State<Shared>, headers: HeaderMap) -> Response {
         Err(status) => return status.into_response(),
     };
     let result = blocking(move || {
-        let config = settings(&state);
+        let config = settings(&state)?;
         let conn = open(&state)?;
         let files = conn
             .prepare(
@@ -205,7 +205,7 @@ async fn start(app: State<Shared>, headers: HeaderMap, body: Bytes) -> Response 
         return refused(StatusCode::BAD_REQUEST, "invalid json");
     };
     let result = blocking(move || {
-        let config = settings(&state);
+        let config = settings(&state)?;
         if !config.enabled {
             return Ok(Err((StatusCode::CONFLICT, "Sending large files as links is not turned on here.".to_string())));
         }
@@ -325,7 +325,7 @@ async fn finish(app: State<Shared>, headers: HeaderMap, Path(id): Path<String>) 
         Err(status) => return status.into_response(),
     };
     let result = blocking(move || {
-        let config = settings(&state);
+        let config = settings(&state)?;
         let conn = open(&state)?;
         let Some((size, received)) = upload(&conn, &session.address, &id)? else {
             return Ok(Err((StatusCode::NOT_FOUND, "no such upload")));

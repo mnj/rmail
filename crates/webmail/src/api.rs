@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::message_body;
+use crate::{busy, message_body};
 use anyhow::Result;
 use axum::body::Bytes;
 use axum::extract::{Path, Query, Request, State};
@@ -16,6 +16,7 @@ use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use rmail_common::acl::{self, Rights};
 use rmail_common::http::Peer;
+use rmail_common::sqlite_pool::is_busy;
 use rmail_common::throttle::{Attempt, AuthThrottle};
 use rmail_common::{
     auth, db, folder_view,
@@ -222,7 +223,10 @@ pub(crate) fn router(state: Shared) -> Router {
     let webdav = crate::webdav::routes(state.clone()).layer(middleware::from_fn(security_headers));
     // ActiveSync holds requests open for push (Ping): its own deadline.
     let activesync = crate::eas::routes(state.clone()).layer(middleware::from_fn(security_headers));
-    app.merge(messages).merge(webdav).merge(activesync)
+    app.merge(messages)
+        .merge(webdav)
+        .merge(activesync)
+        .layer(middleware::from_fn(busy::retry_after))
 }
 
 // ---------------------------------------------------------------------------
@@ -280,11 +284,18 @@ async fn require_two_factor_setup(
     let exempt = !path.starts_with("/api/")
         || matches!(path, "/api/login" | "/api/logout" | "/api/session")
         || path.starts_with("/api/security");
-    if !exempt
-        && let Ok(session) = Session::signed_in(&state, request.headers()).await
-        && let Some(refusal) = needs_two_factor_setup(&state, &session.address).await
-    {
-        return refusal;
+    if !exempt {
+        match Session::signed_in(&state, request.headers()).await {
+            Ok(session) => {
+                if let Some(refusal) = needs_two_factor_setup(&state, &session.address).await {
+                    return refusal;
+                }
+            }
+            // The handler would only wait for the same once more.
+            Err(StatusCode::SERVICE_UNAVAILABLE) => return busy::response(),
+            // Handlers refuse those who are not signed in.
+            Err(_) => {}
+        }
     }
     next.run(request).await
 }
@@ -293,9 +304,12 @@ async fn require_two_factor_setup(
 /// first. If that cannot be told, the answer is no.
 pub(crate) async fn needs_two_factor_setup(state: &AppState, address: &str) -> Option<Response> {
     let (db_path, address) = (state.db_path.clone(), address.to_string());
-    let required = blocking(move || rmail_common::two_factor::setup_required(&db_path, &address))
-        .await
-        .unwrap_or(true);
+    let required = blocking(move || rmail_common::two_factor::setup_required(&db_path, &address));
+    let required = match required.await {
+        Ok(required) => required,
+        Err(error) if is_busy(&error) => return Some(busy::response()),
+        Err(_) => true,
+    };
     required.then(|| {
         (
             StatusCode::FORBIDDEN,
@@ -361,7 +375,9 @@ fn internal_error(error: anyhow::Error) -> Response {
         )
             .into_response();
     }
-    (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response()
+    busy::or(error, |error| {
+        (StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -377,7 +393,8 @@ pub(crate) struct Session {
 }
 
 impl Session {
-    /// The signed-in mailbox for a request, or 401. Handlers call this
+    /// The signed-in mailbox for a request, or 401 (503 when that cannot be
+    /// told right now: a 401 signs the user out of webmail). Handlers call this
     /// rather than taking `Session` as a parameter: the account then comes
     /// from the mailbox database, not from request data, which keeps
     /// CodeQL's taint analysis from treating every storage path as tainted.
@@ -396,7 +413,10 @@ impl Session {
         let address = session.subject.clone();
         let mailbox = blocking(move || db::get_mailbox(&db_path, &address))
             .await
-            .map_err(|_| StatusCode::UNAUTHORIZED)?;
+            .map_err(|error| match is_busy(&error) {
+                true => StatusCode::SERVICE_UNAVAILABLE,
+                false => StatusCode::UNAUTHORIZED,
+            })?;
         let mailbox = mailbox.ok_or(StatusCode::UNAUTHORIZED)?;
         let bound = mailbox.session_credential().is_some_and(|credential| {
             websession::credential_binding(&state.session_secret, &credential) == session.binding
@@ -481,11 +501,29 @@ struct SessionResponse {
 }
 
 /// Whether the administrator turned file storage on.
-fn files_enabled(state: &AppState) -> bool {
-    rmail_common::settings::open(&state.db_path)
-        .ok()
-        .and_then(|conn| rmail_common::settings::files(&conn).ok())
-        .is_some_and(|files| files.enabled)
+fn files_enabled(db_path: &std::path::Path) -> Result<bool> {
+    let files =
+        rmail_common::settings::open(db_path).and_then(|conn| rmail_common::settings::files(&conn));
+    Ok(busy::optional(files)?.is_some_and(|files| files.enabled))
+}
+
+/// What webmail is told about a signed-in account.
+async fn session_response(state: &AppState, address: String) -> Result<SessionResponse> {
+    let (db_path, account) = (state.db_path.clone(), address.clone());
+    let (two_factor_setup, files) = blocking(move || {
+        let setup = rmail_common::two_factor::setup_required(&db_path, &account);
+        Ok((
+            busy::optional(setup)?.unwrap_or(false),
+            files_enabled(&db_path)?,
+        ))
+    })
+    .await?;
+    Ok(SessionResponse {
+        address,
+        can_send: state.submission.is_some(),
+        two_factor_setup,
+        files,
+    })
 }
 
 /// Marks a browser as one the account signed in from, so that guesses made
@@ -553,10 +591,12 @@ async fn login(
     };
     let db_path = state.db_path.clone();
     let lookup = address.clone();
-    let mailbox = blocking(move || db::get_mailbox(&db_path, &lookup))
-        .await
-        .ok()
-        .flatten();
+    let mailbox = match blocking(move || db::get_mailbox(&db_path, &lookup)).await {
+        Ok(mailbox) => mailbox,
+        // Not a wrong password, and not counted as one.
+        Err(error) if is_busy(&error) => return busy::response(),
+        Err(_) => None,
+    };
     let Some((hash, mailbox)) = mailbox.and_then(|m| Some((m.password_hash.clone()?, m))) else {
         // Same cost as a real check so unknown accounts are not revealed.
         auth::burn_password_verification(input.password).await;
@@ -578,21 +618,20 @@ async fn login(
                 .into_response();
         };
         let (db_path, account) = (state.db_path.clone(), mailbox.address.clone());
-        let passed = blocking(move || rmail_common::two_factor::verify(&db_path, &account, &code))
-            .await
-            .unwrap_or(false);
-        if !passed {
-            return reject(attempt);
+        let passed = blocking(move || rmail_common::two_factor::verify(&db_path, &account, &code));
+        match passed.await {
+            Ok(true) => {}
+            Err(error) if is_busy(&error) => return busy::response(),
+            _ => return reject(attempt),
         }
     }
     attempt.succeed();
     let mail_root = state.mail_root.clone();
     let _ = blocking(move || imap_state::init_account(&mail_root, &domain, &localpart)).await;
-    let (db_path, account) = (state.db_path.clone(), address.clone());
-    let two_factor_setup =
-        blocking(move || rmail_common::two_factor::setup_required(&db_path, &account))
-            .await
-            .unwrap_or(false);
+    let session = match session_response(&state, address.clone()).await {
+        Ok(session) => session,
+        Err(error) => return internal_error(error),
+    };
     let credential = mailbox.session_credential().unwrap_or(hash);
     let binding = websession::credential_binding(&state.session_secret, &credential);
     let token = websession::sign(&state.session_secret, &address, &binding, SESSION_TTL_SECS);
@@ -610,12 +649,7 @@ async fn login(
         "Strict",
     );
     let response = with_cookie(
-        Json(SessionResponse {
-            two_factor_setup,
-            address,
-            can_send: state.submission.is_some(),
-            files: files_enabled(&state),
-        }),
+        Json(session),
         websession::set_cookie(
             SESSION_COOKIE,
             &token,
@@ -646,18 +680,10 @@ async fn session_info(app: State<Shared>, headers: HeaderMap) -> Response {
         Ok(session) => session,
         Err(status) => return status.into_response(),
     };
-    let (db_path, address) = (state.db_path.clone(), session.address.clone());
-    let two_factor_setup =
-        blocking(move || rmail_common::two_factor::setup_required(&db_path, &address))
-            .await
-            .unwrap_or(false);
-    Json(SessionResponse {
-        address: session.address,
-        can_send: state.submission.is_some(),
-        two_factor_setup,
-        files: files_enabled(&state),
-    })
-    .into_response()
+    match session_response(&state, session.address).await {
+        Ok(session) => Json(session).into_response(),
+        Err(error) => internal_error(error),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -853,13 +879,14 @@ async fn related_messages(
             if found.len() == MAX_RELATED {
                 break;
             }
-            let Ok((current, Some(message))) = folder_view::message_by_uid(
+            let found_now = folder_view::message_by_uid(
                 &state.mail_root,
                 &session.domain,
                 &session.localpart,
                 &name,
                 u,
-            ) else {
+            );
+            let Some((current, Some(message))) = busy::optional(found_now)? else {
                 continue;
             };
             if current.uidvalidity != validity {
@@ -882,7 +909,7 @@ async fn related_messages(
     .await;
     match result {
         Ok(found) => Json(serde_json::json!({ "messages": found })).into_response(),
-        Err(_) => StatusCode::NOT_FOUND.into_response(),
+        Err(error) => busy::or(error, |_| StatusCode::NOT_FOUND),
     }
 }
 
@@ -905,26 +932,15 @@ async fn semantic_ranking(
                 Some(conn) => rmail_common::classifier_store::prefs(conn)?,
                 None => Default::default(),
             };
-            let settings = rmail_common::settings::open(&state.db_path).ok();
-            let models = settings
-                .as_ref()
-                .and_then(|conn| rmail_common::settings::classifier_models(conn).ok())
-                .unwrap_or_default();
-            let running = settings
-                .as_ref()
-                .and_then(|conn| {
-                    rmail_common::settings::get(conn, "classifier.enabled")
-                        .ok()
-                        .flatten()
-                })
-                .and_then(|value| value.as_bool())
-                .unwrap_or(false);
+            let (running, models) = organize::server_settings(&state.db_path)?;
             Ok((location, prefs, models, running))
         })
         .await
     };
-    let (location, prefs, models, running) =
-        checked.map_err(|error| (StatusCode::NOT_FOUND, format!("{error:#}")))?;
+    let (location, prefs, models, running) = checked.map_err(|error| match is_busy(&error) {
+        true => (StatusCode::SERVICE_UNAVAILABLE, busy::MESSAGE.to_string()),
+        false => (StatusCode::NOT_FOUND, format!("{error:#}")),
+    })?;
     if location.is_shared() {
         return Err((
             StatusCode::CONFLICT,
@@ -1211,9 +1227,9 @@ async fn change_folder_sharing(
                 rights,
             ) {
                 Ok(()) => Ok(()),
-                Err(error) => {
-                    Err((StatusCode::UNPROCESSABLE_ENTITY, format!("{error:#}")).into_response())
-                }
+                Err(error) => Err(busy::or(error, |error| {
+                    (StatusCode::UNPROCESSABLE_ENTITY, format!("{error:#}"))
+                })),
             },
         )
     })
@@ -1227,8 +1243,8 @@ async fn change_folder_sharing(
 
 /// The MAILBOXID of the user's own folder `name`.
 fn own_folder_id(state: &AppState, session: &Session, name: &str) -> Result<Option<String>> {
-    let Ok(name) = stored_folder(&state.mail_root, &session.domain, &session.localpart, name)
-    else {
+    let name = stored_folder(&state.mail_root, &session.domain, &session.localpart, name);
+    let Some(name) = busy::optional(name)? else {
         return Ok(None);
     };
     Ok(
@@ -1397,17 +1413,11 @@ async fn message_list(
             (info, matching.len(), page)
         };
         let page: Vec<_> = page.into_iter().filter_map(read).collect();
-        let mut suggestions = if info.name == "INBOX" && !location.is_shared() {
-            organize::pending_for_inbox(
-                &state.mail_root,
-                &session.domain,
-                &session.localpart,
-                info.uidvalidity,
-            )
-        } else {
-            Default::default()
-        };
-        let labels = organize::labels(&state.mail_root, &session.domain, &session.localpart);
+        let inbox = (info.name == "INBOX" && !location.is_shared()).then_some(info.uidvalidity);
+        let organize::Decoration {
+            labels,
+            mut suggestions,
+        } = organize::decoration(&state.mail_root, &session.domain, &session.localpart, inbox);
         let messages = page
             .into_iter()
             .map(|(message, parsed)| {
@@ -1436,7 +1446,7 @@ async fn message_list(
     .await;
     match result {
         Ok(page) => Json(page).into_response(),
-        Err(_) => StatusCode::NOT_FOUND.into_response(),
+        Err(error) => busy::or(error, |_| StatusCode::NOT_FOUND),
     }
 }
 
@@ -1665,10 +1675,9 @@ async fn message_detail(
         };
         let parsed = parse_message(content);
         let html = display_html(content, &parsed);
-        let labels = labels_for(
-            &organize::labels(&state.mail_root, &session.domain, &session.localpart),
-            &message.flags,
-        );
+        let decoration =
+            organize::decoration(&state.mail_root, &session.domain, &session.localpart, None);
+        let labels = labels_for(&decoration.labels, &message.flags);
         Ok(MessageDetail {
             uidvalidity: info.uidvalidity,
             uid: message.uid,
@@ -1701,7 +1710,7 @@ async fn message_detail(
     .await;
     match result {
         Ok(detail) => Json(detail).into_response(),
-        Err(_) => StatusCode::NOT_FOUND.into_response(),
+        Err(error) => busy::or(error, |_| StatusCode::NOT_FOUND),
     }
 }
 
@@ -1990,8 +1999,9 @@ async fn attachment(
             .ok_or_else(|| anyhow::anyhow!("no such attachment"))
     })
     .await;
-    let Ok((meta, bytes)) = result else {
-        return StatusCode::NOT_FOUND.into_response();
+    let (meta, bytes) = match result {
+        Ok(found) => found,
+        Err(error) => return busy::or(error, |_| StatusCode::NOT_FOUND),
     };
     let previewable = matches!(
         meta.content_type.as_str(),
@@ -2058,8 +2068,9 @@ async fn raw_message(
         Ok(rmail_common::maildir::read_message_file(&message.path)?)
     })
     .await;
-    let Ok(bytes) = result else {
-        return StatusCode::NOT_FOUND.into_response();
+    let bytes = match result {
+        Ok(bytes) => bytes,
+        Err(error) => return busy::or(error, |_| StatusCode::NOT_FOUND),
     };
     let download = query.download.as_deref() == Some("1");
     let mut response = bytes.into_response();
@@ -2138,7 +2149,7 @@ async fn create_folder(app: State<Shared>, headers: HeaderMap, body: Bytes) -> R
     .await;
     match result {
         Ok(()) => StatusCode::CREATED.into_response(),
-        Err(error) => (StatusCode::CONFLICT, error.to_string()).into_response(),
+        Err(error) => busy::or(error, |error| (StatusCode::CONFLICT, error.to_string())),
     }
 }
 
@@ -2186,7 +2197,7 @@ async fn rename_folder(
     match result {
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
         Ok(false) => StatusCode::NOT_FOUND.into_response(),
-        Err(error) => (StatusCode::CONFLICT, error.to_string()).into_response(),
+        Err(error) => busy::or(error, |error| (StatusCode::CONFLICT, error.to_string())),
     }
 }
 
@@ -2216,7 +2227,7 @@ async fn delete_folder(
     match result {
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
         Ok(false) => StatusCode::NOT_FOUND.into_response(),
-        Err(error) => (StatusCode::CONFLICT, error.to_string()).into_response(),
+        Err(error) => busy::or(error, |error| (StatusCode::CONFLICT, error.to_string())),
     }
 }
 

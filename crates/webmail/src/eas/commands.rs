@@ -12,6 +12,7 @@ use base64::Engine;
 use rmail_common::folder_sync::FolderToken;
 use rmail_common::imap_state::{self, Folder, Message};
 use rmail_common::mime;
+use rmail_common::sqlite_pool::is_busy;
 use rmail_common::two_factor;
 use rusqlite::Connection;
 use sha2::{Digest, Sha256};
@@ -20,6 +21,7 @@ use super::state::{self, Claim, Snapshot};
 use super::wbxml::{self, Element};
 use super::{Params, wbxml_response};
 use crate::api::AppState;
+use crate::busy;
 use crate::jmap::User;
 
 /// Changes sent per collection per Sync when the device asks for none.
@@ -144,7 +146,7 @@ pub(super) async fn run(
         if error.is::<SignedOut>() {
             return crate::jmap::unauthorized();
         }
-        return crate::jmap::internal_response(format!("{error:#}"));
+        return crate::jmap::failure(error);
     }
     if params.command == "Ping" {
         return ping(account, body).await;
@@ -182,12 +184,16 @@ pub(super) async fn run(
     match outcome {
         Ok(Ok(response)) => response,
         Ok(Err(error)) if error.is::<SignedOut>() => crate::jmap::unauthorized(),
-        Ok(Err(error)) => {
-            webmail_log!("warn", "activesync_failed", { "error": format!("{error:#}") });
-            StatusCode::BAD_REQUEST.into_response()
-        }
+        Ok(Err(error)) => failed(error),
         Err(error) => crate::jmap::internal_response(error),
     }
+}
+
+/// The answer to a command that failed. With a 400 the device is told that
+/// its request was wrong, with a 503 to send the same one again.
+fn failed(error: anyhow::Error) -> Response {
+    webmail_log!("warn", "activesync_failed", { "error": format!("{error:#}") });
+    busy::or(error, |_| StatusCode::BAD_REQUEST)
 }
 
 // ---------------------------------------------------------------------------
@@ -342,7 +348,7 @@ fn folder_change(
                 .unwrap_or_default();
             match new_name(parent_name(&parent)?, name) {
                 Some(full) => imap_state::create_folder(root, domain, local, &full)
-                    .map(|_| Ok(Some(state::folder_id(&db, &full).unwrap_or_default()))),
+                    .and_then(|_| Ok(Ok(Some(state::folder_id(&db, &full)?)))),
                 None => Ok(Err("10")),
             }
         }
@@ -395,6 +401,7 @@ fn folder_change(
                 response.push(Element::text("FolderHierarchy:ServerId", id));
             }
         }
+        Err(error) if is_busy(&error) => return Err(error),
         Err(_) => response.push(status("6")),
     }
     Ok(response)
@@ -1197,7 +1204,8 @@ async fn ping(account: Account, body: Bytes) -> Response {
             );
         }
         Ok(Ok(Err(code))) => return status(code),
-        _ => return StatusCode::BAD_REQUEST.into_response(),
+        Ok(Err(error)) => return failed(error),
+        Err(error) => return crate::jmap::internal_response(error),
     };
     let deadline = Instant::now() + Duration::from_secs(interval);
     let account = Arc::new(account);
@@ -1249,6 +1257,9 @@ async fn ping(account: Account, body: Bytes) -> Response {
                 );
             }
             Ok(Ok(_)) => {}
+            // Looked at again at the next turn. "7" makes the device get its
+            // folders anew.
+            Ok(Err(error)) if is_busy(&error) => {}
             _ => return status("7"),
         }
         if Instant::now() + PING_POLL >= deadline {
@@ -1404,6 +1415,7 @@ fn fetch(account: &Account, db: &Connection, operation: &Element) -> anyhow::Res
 fn move_items(account: &Account, request: Option<&Element>) -> anyhow::Result<Element> {
     let db = account.db()?;
     let mut response = Element::new("Move:MoveItems");
+    let mut waited = false;
     for movement in request
         .map(|r| r.children_named("Move:Move").collect::<Vec<_>>())
         .unwrap_or_default()
@@ -1413,25 +1425,43 @@ fn move_items(account: &Account, request: Option<&Element>) -> anyhow::Result<El
         let to = movement.value("Move:DstFldId").unwrap_or_default();
         let mut result =
             Element::new("Move:Response").with(Element::text("Move:SrcMsgId", source.clone()));
-        let moved = match (
-            state::folder_name(&db, &from)?,
-            state::folder_name(&db, &to)?,
-            parse_server_id(&source),
-        ) {
-            (Some(from_folder), Some(to_folder), Some((_, uid))) if from != to => {
-                imap_state::move_message_by_uid(
-                    account.root(),
-                    &account.user.domain,
-                    &account.user.localpart,
-                    &from_folder,
-                    uid,
-                    &to_folder,
-                )?
-                .map(|new_uid| (to.clone(), new_uid))
-            }
-            _ => None,
+        let move_it = || -> anyhow::Result<Option<(String, u64)>> {
+            Ok(
+                match (
+                    state::folder_name(&db, &from)?,
+                    state::folder_name(&db, &to)?,
+                    parse_server_id(&source),
+                ) {
+                    (Some(from_folder), Some(to_folder), Some((_, uid))) if from != to => {
+                        imap_state::move_message_by_uid(
+                            account.root(),
+                            &account.user.domain,
+                            &account.user.localpart,
+                            &from_folder,
+                            uid,
+                            &to_folder,
+                        )?
+                        .map(|new_uid| (to.clone(), new_uid))
+                    }
+                    _ => None,
+                },
+            )
+        };
+        // Those moved already have to be reported, and the others waiting for
+        // the same would keep the device from hearing of it. "1" says that a
+        // message is gone, "7" to try again.
+        let moved = match waited {
+            true => None,
+            false => match move_it() {
+                Err(error) if is_busy(&error) => {
+                    waited = true;
+                    None
+                }
+                moved => moved?,
+            },
         };
         match moved {
+            None if waited => result.push(Element::text("Move:Status", "7")),
             Some((to, uid)) => {
                 result.push(Element::text("Move:Status", "3"));
                 result.push(Element::text("Move:DstMsgId", server_id(&to, uid)));
@@ -1624,6 +1654,9 @@ fn send(
     ));
     if let Err(error) = sent {
         webmail_log!("warn", "activesync_send_failed", { "address": user, "error": format!("{error:#}") });
+        if rmail_common::local_submit::is_busy(&error) {
+            return Err(rmail_common::sqlite_pool::Busy.into());
+        }
         return Ok(failure("120"));
     }
     if let Some(sending) = sending
@@ -1635,7 +1668,11 @@ fn send(
     // to one made at its address since. (A restored backup replaces the file,
     // too, but the account stays.)
     if rmail_common::sqlite_pool::file_replaced(&db) {
-        account.signed_in()?;
+        match account.signed_in() {
+            // The device would send it again after a 503.
+            Err(error) if is_busy(&error) => return Ok(StatusCode::OK.into_response()),
+            signed_in => signed_in?,
+        }
     }
     let (root, domain, local) = (
         account.root(),

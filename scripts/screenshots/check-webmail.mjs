@@ -941,6 +941,18 @@ const checks = {
     await keep(second, bob); await go(page, '#/mail/INBOX', '.message-list .row');
     await page.clock.install(); await page.clock.fastForward(61000);
     await openRow(page, 'Sample keyed'); await page.waitForSelector('.crypto-panel .banner.warn:has-text("with a key that you do not use for bob@contoso.test")');
+
+    // Without a key of one's own any more, what was to be encrypted is not sent as it is.
+    await page.keyboard.press('c'); await page.waitForSelector('.compose .editor-root');
+    await page.fill('.compose [aria-label=To]', bob); await page.fill('.compose label:has-text("Subject") input', 'Sample locked');
+    await page.selectOption('[aria-label="Sign or encrypt"]', 'encrypt');
+    await ask(other.page, 'DELETE', '/api/crypto/keys/OWN');
+    await go(page, '#/mail/INBOX', '.message-list .row'); await page.clock.fastForward(61000);
+    const renewed = page.waitForResponse('**/api/crypto');
+    await openRow(page, 'Sample keyed'); await renewed; await settle(page);
+    await page.click(send); await page.waitForSelector('.compose >> text=You have no key to sign or encrypt with');
+    expect(!(await sent()).length, 'it is sent without encryption');
+    await page.click('.compose button[aria-label=Discard]'); await page.waitForSelector('.compose', { state: 'detached' });
     await ask(page, 'PUT', '/api/crypto', { storage: 'browser' });
     for (const { id } of [first, second]) await ask(page, 'DELETE', `/api/crypto/public-keys/${id}`);
     await context.close(); await other.context.close();

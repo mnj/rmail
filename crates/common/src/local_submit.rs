@@ -24,6 +24,8 @@ const ACCEPT_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// has no account. A wrong secret is a problem of this server, not of the
 /// account, and answered as temporary.
 pub const UNKNOWN_ACCOUNT: &str = "550 5.1.1 No such account";
+/// The reply to it while the database of the accounts is in use.
+pub const BUSY_ACCOUNTS: &str = "454 4.3.0 The accounts are busy, please try again";
 /// Shutting down, or too many connections for now.
 const BUSY: u16 = 421;
 const QUIT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -51,6 +53,8 @@ pub struct Refused {
     reason: String,
     /// The reply code, when the message as a whole was refused.
     code: Option<u16>,
+    /// Whether that was for a passing state of the service (4.3.x).
+    mail_system: bool,
     unknown_account: bool,
     /// The recipients refused, when it was for them: all of them, or with
     /// [`submit_as`] at least one.
@@ -62,6 +66,7 @@ impl Refused {
         Self {
             reason: format!("{what}: {code} {text}"),
             code: Some(code),
+            mail_system: mail_system(code, text),
             unknown_account: false,
             recipients: Vec::new(),
         }
@@ -75,6 +80,17 @@ impl Refused {
     /// The service has no room for the connection; it may in a moment.
     pub fn is_busy(&self) -> bool {
         self.code == Some(BUSY)
+    }
+
+    /// Nothing is wrong with the message, its sender or its recipients.
+    fn is_for_mail_system(&self) -> bool {
+        match self.code {
+            Some(_) => self.is_busy() || self.mail_system,
+            None => {
+                let mut recipients = self.recipients.iter();
+                !self.recipients.is_empty() && recipients.all(|r| mail_system(r.code, &r.text))
+            }
+        }
     }
 
     /// The message was refused as a whole, but might be taken later.
@@ -110,6 +126,16 @@ impl std::fmt::Display for Unconfirmed {
 
 impl std::error::Error for Unconfirmed {}
 
+/// Whether sending failed only because the service, or a database it needs,
+/// was busy. Nothing was sent then, and the same message goes out a little
+/// later.
+pub fn is_busy(error: &anyhow::Error) -> bool {
+    match error.downcast_ref::<Refused>() {
+        Some(refused) => refused.is_for_mail_system(),
+        None => crate::sqlite_pool::is_busy(error),
+    }
+}
+
 /// A recipient the submission service refused, with its reply.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RefusedRecipient {
@@ -133,6 +159,12 @@ impl std::fmt::Display for RefusedRecipient {
 
 fn temporary(code: u16) -> bool {
     (400..500).contains(&code)
+}
+
+/// A temporary refusal for the state of the mail system (RFC 3463 X.3.X), not
+/// of an account, a mailbox or the message.
+fn mail_system(code: u16, text: &str) -> bool {
+    temporary(code) && text.starts_with("4.3.")
 }
 
 struct Client<S = TcpStream> {
@@ -305,7 +337,7 @@ async fn prepare(
             }
             .into());
         }
-        if code == BUSY {
+        if code == BUSY || mail_system(code, &text) {
             return Err(Refused::message("the server is busy", code, &text).into());
         }
         if code != 235 {
@@ -346,6 +378,7 @@ async fn prepare(
             return Err(Refused {
                 reason: format!("recipients refused: {}", list.join(", ")),
                 code: None,
+                mail_system: false,
                 unknown_account: false,
                 recipients: refused,
             }

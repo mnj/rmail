@@ -36,3 +36,16 @@ test('mail is encrypted with the keys as they are now, or not at all', async () 
   await expect(send(before, async () => { throw new Error('offline'); })).rejects.toThrow('Nothing was sent');
   await expect(send(before, async () => ({ ...before, keys: [] }))).rejects.toThrow('Your own key was removed');
 });
+
+test('what was to be encrypted is not sent as it is', async () => {
+  const asked: string[] = [];
+  const api = async (url: string) => { asked.push(url); };
+  const crypto = (state: CryptoState | null) => ({ state, api }) as unknown as Crypto;
+  const none: CryptoState = { storage: 'server', keys: [], publicKeys: [] };
+  for (const security of ['sign', 'encrypt', 'sign-encrypt'] as const) {
+    // The mailbox was busy when the keys were asked for.
+    for (const unknown of [undefined, crypto(null)]) await expect(protect(unknown, {}, security, undefined, { current: undefined })).rejects.toThrow('could not be loaded yet. Nothing was sent');
+    await expect(protect(crypto(none), {}, security, undefined, { current: [] })).rejects.toThrow('You have no key');
+  }
+  expect(asked).toEqual([]);
+});

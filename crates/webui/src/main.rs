@@ -3056,6 +3056,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_sign_in_says_that_the_server_is_busy() {
+        let td = tempdir().unwrap();
+        let db_path = td.path().join("rmail.db");
+        rmail_common::db::init_db(&db_path).unwrap();
+        let state = Arc::new(api::AdminState::new(
+            td.path().to_path_buf(),
+            Some(db_path.to_string_lossy().into_owned()),
+            Some(("root".into(), "plain:secret".into())),
+            ReadinessConfig::default(),
+        ));
+        let send = |request: String| send_to_state(state.clone(), "192.0.2.77:1", request);
+        let login = || {
+            post(
+                "/api/login",
+                r#"{"username":"root","password":"secret"}"#,
+                "",
+            )
+        };
+        let signed_in = send(login()).await;
+        assert!(signed_in.starts_with("HTTP/1.1 200"), "{signed_in}");
+        let cookie = format!("Cookie: {}\r\n", cookie_from(&signed_in));
+        // Readers wait only while there is no log, which needs a file that
+        // nothing else has open.
+        let open = || rmail_common::sqlite_pool::connection(&db_path).unwrap();
+        let copy = td.path().join("copy.db");
+        open()
+            .execute("VACUUM INTO ?1", [copy.to_str().unwrap()])
+            .unwrap();
+        for log in ["-wal", "-shm"] {
+            let _ = fs::remove_file(format!("{}{log}", db_path.display()));
+        }
+        fs::rename(copy, &db_path).unwrap();
+        let held = open();
+        held.execute_batch("PRAGMA journal_mode = DELETE; BEGIN EXCLUSIVE")
+            .unwrap();
+        let get = |path: &str| format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n{cookie}\r\n");
+        let answers = tokio::join!(
+            send(login()),
+            send(get("/api/session")),
+            send(get("/api/queue/summary"))
+        );
+        for answer in [answers.0, answers.1, answers.2] {
+            assert!(answer.starts_with("HTTP/1.1 503"), "{answer}");
+            assert!(
+                answer.contains("The server is busy. Try again in a moment."),
+                "{answer}"
+            );
+        }
+        held.execute_batch("ROLLBACK").unwrap();
+        drop(held);
+        assert!(send(login()).await.starts_with("HTTP/1.1 200"));
+    }
+
+    #[tokio::test]
     async fn admin_two_factor_holds_for_every_way_in() {
         use rmail_common::two_factor;
         let td = tempdir().unwrap();
@@ -3139,6 +3193,18 @@ mod tests {
         };
         let wrong = send(with_code("not-a-code")).await;
         assert!(wrong.starts_with("HTTP/1.1 401"), "{wrong}");
+        // The code is right, but cannot be noted as used right now.
+        {
+            let held = rmail_common::sqlite_pool::connection(&db_path).unwrap();
+            held.execute_batch("BEGIN IMMEDIATE").unwrap();
+            let busy = send(with_code(&code(1))).await;
+            assert!(busy.starts_with("HTTP/1.1 503"), "{busy}");
+            assert!(busy.contains("Try again in a moment"), "{busy}");
+            let unknown = api::security::code_passes(&state, code(1)).await;
+            let error = unknown.expect_err("neither right nor wrong");
+            assert!(rmail_common::sqlite_pool::is_busy(&error), "{error:#}");
+            held.execute_batch("ROLLBACK").unwrap();
+        }
         assert!(send(with_code(&code(1))).await.starts_with("HTTP/1.1 200"));
         assert!(send(with_code(&code(1))).await.starts_with("HTTP/1.1 401"));
         assert!(send(with_code(&recovery)).await.starts_with("HTTP/1.1 200"));

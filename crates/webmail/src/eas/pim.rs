@@ -755,8 +755,8 @@ pub(super) fn sync_collection(
             .with(Element::text("AirSync:CollectionId", id))
             .with(status("3")));
     };
-    let me = rmail_common::db::calendar_addresses(&account.state.db_path, &account.user.address)
-        .unwrap_or_else(|_| vec![account.user.address.clone()]);
+    let me = rmail_common::db::calendar_addresses(&account.state.db_path, &account.user.address);
+    let me = crate::busy::optional(me)?.unwrap_or_else(|| vec![account.user.address.clone()]);
     let mut responses = Element::new("AirSync:Responses");
     if let Some(commands) = request.child("AirSync:Commands") {
         for command in &commands.children {
@@ -780,9 +780,11 @@ pub(super) fn sync_collection(
                     };
                     let mut answer =
                         Element::new("AirSync:Add").with(Element::text("AirSync:ClientId", client));
-                    match stored.and_then(|(name, _)| {
-                        store::object(&conn, &collection, &name).ok().flatten()
-                    }) {
+                    let stored = match stored {
+                        Some((name, _)) => store::object(&conn, &collection, &name)?,
+                        None => None,
+                    };
+                    match stored {
                         Some(object) => {
                             let item = item_id(&object.name);
                             base.insert(item.clone(), object.etag.clone());
@@ -804,10 +806,13 @@ pub(super) fn sync_collection(
                         }
                         _ => None,
                     };
-                    match stored.and_then(|(name, echo)| {
-                        let object = store::object(&conn, &collection, &name).ok().flatten()?;
-                        Some((object, echo))
-                    }) {
+                    let stored = match stored {
+                        Some((name, echo)) => {
+                            store::object(&conn, &collection, &name)?.map(|object| (object, echo))
+                        }
+                        None => None,
+                    };
+                    match stored {
                         Some((object, echo)) => {
                             if !echo {
                                 base.insert(server_id, object.etag.clone());

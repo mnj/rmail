@@ -3,15 +3,14 @@
 import { useCallback, useEffect, useState } from 'react';
 import { flushSync } from 'react-dom';
 import { WifiOff } from 'lucide-react';
-import { useApi } from './api';
+import { isPassing, useApi } from './api';
 import { Asking } from './ask';
-import { useOffline } from './connection';
+import { retryDelay, useOffline } from './connection';
 import { kept } from './kept';
 import { Login, Session, forgetPlace } from './login';
 import { nav } from './navigation';
 import { SecurityRequired } from './security';
 import { Shell } from './shell';
-import { ApiError } from './types';
 
 function OfflineBar() {
   const offline = useOffline();
@@ -33,11 +32,19 @@ function Signed() {
   }, []);
   const offline = useOffline();
   const starting = session === undefined;
+  /** How often the server was asked without telling who is signed in. */
+  const [untold, setUntold] = useState(0);
   useEffect(() => {
     // Not reaching the server is not being signed out: ask again once it is back.
     if (!starting || offline) return;
-    api<Session>('/api/session').then(enter).catch((err) => { if (!(err instanceof ApiError && err.status === 0)) setSession(null); });
-  }, [api, starting, offline, enter]);
+    let retry: number | undefined;
+    let left = false;
+    api<Session>('/api/session').then(enter).catch((err) => {
+      if (!isPassing(err)) setSession(null);
+      else if (!left) retry = window.setTimeout(() => setUntold(untold + 1), retryDelay(untold + 1));
+    });
+    return () => { left = true; window.clearTimeout(retry); };
+  }, [api, starting, offline, enter, untold]);
 
   async function logout() {
     await api('/api/logout', { method: 'POST' }).catch(() => undefined);
@@ -49,7 +56,7 @@ function Signed() {
     forgetPlace();
   }
 
-  if (session === undefined) return <div className="boot">Loading…</div>;
+  if (session === undefined) return <div className="boot">{untold && !offline ? 'The mail server is busy. Trying again…' : 'Loading…'}</div>;
   if (!session) return <Login api={api} onSession={enter} />;
   if (session.two_factor_setup) {
     const recheck = () => { api<Session>('/api/session').then(setSession).catch(() => undefined); };

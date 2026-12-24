@@ -1,6 +1,7 @@
 // Signing in: address and password, the second factor, or the organisation's
 // own sign-in page.
 import React, { useEffect, useState } from 'react';
+import { isPassing } from './api';
 import { Api, ApiError } from './types';
 
 export type Session = { address: string; can_send: boolean; two_factor_setup: boolean; files: boolean };
@@ -11,6 +12,7 @@ const ssoErrors: Record<string, string> = {
   unverified: 'Your sign-in provider has not verified that email address.',
   cancelled: 'Sign-in was cancelled.',
   expired: 'That sign-in took too long or was already used. Try again.',
+  busy: 'The mail server is busy. Try again in a moment.',
   provider: 'The sign-in provider could not be reached or refused the sign-in. Try again, or use your password.',
 };
 
@@ -64,8 +66,9 @@ export function Login({ api, onSession }: { api: Api; onSession: (session: Sessi
     } catch (err) {
       if (err instanceof ApiError && err.message === 'two_factor') {
         setNeedCode(true);
-      } else if (err instanceof ApiError && (err.status === 429 || err.status === 0)) {
-        setError(err.message);
+      } else if (err instanceof ApiError && (err.status === 429 || isPassing(err))) {
+        // What a proxy answers is a page of its own.
+        setError(err.status > 500 ? ssoErrors.busy : err.message);
       } else {
         setError(needCode ? 'That code is not right. Try the newest one, or a recovery code.' : 'Invalid mailbox or password');
         setCode('');

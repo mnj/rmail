@@ -496,7 +496,7 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
     setLaterOpen(false);
     try {
       const timing = sendAt ? { send_at: Math.floor(sendAt.getTime() / 1000) } : prefs.undo_seconds > 0 ? { delay: prefs.undo_seconds } : {};
-      const entity = security !== 'none' && crypto && tech ? await protect(crypto, payload(), security, tech, seenKeys) : undefined;
+      const entity = security === 'none' ? undefined : await protect(crypto, payload(), security, tech, seenKeys);
       const result = await api<SendResult>('/api/send', { method: 'POST', body: JSON.stringify({ ...payload(), ...timing, ...(entity ? { entity } : {}) }) });
       savedRevision.current = revision.current;
       onSent(result, draftUid);
@@ -811,7 +811,7 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
           </span>
         )}
         <button className={`icon ${format === 'html' ? 'active' : ''}`} aria-pressed={format === 'html'} aria-label={format === 'html' ? 'Switch to plain text' : 'Switch to formatted text'} title={format === 'html' ? 'Formatted text (click for plain text)' : 'Plain text (click for formatted text)'} onClick={() => switchFormat(format === 'html' ? 'text' : 'html')}><Type size={16} /></button>
-        {kinds.length > 0 && (
+        {(kinds.length > 0 || security !== 'none') && (
           <span className={`compose-security ${security !== 'none' ? 'on' : ''}`}>
             <Lock size={14} aria-hidden="true" />
             <select aria-label="Sign or encrypt" value={security} onChange={(e) => setSecurity(e.target.value as Security)}>

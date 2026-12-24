@@ -5,6 +5,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { BookUser, Cake, ChevronLeft, Mail, MapPin, Pencil, Phone, Plus, Search, Trash2, X } from 'lucide-react';
 import { confirmed, useUnsaved } from './ask';
+import { useBusyTurn } from './connection';
 import { nav } from './navigation';
 import { formatRoute } from './routes';
 import { same } from './settings/section';
@@ -206,7 +207,8 @@ export function ContactsView({ api, seed, onSeedUsed, selected, onWrite }: {
   const show = (c: Contact | null, replace = false) => nav().go({ view: 'contacts', ...(c ? { contact: { book: c.book, name: c.name } } : {}) }, { replace });
 
   const load = () => api<Listing>('/api/addressbook').then((next) => { setListing(next); return next; });
-  useEffect(() => { load().catch((err) => setError((err as Error).message)); }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  const turn = useBusyTurn();
+  useEffect(() => { load().then(() => setError(''), (err) => setError((err as Error).message)); }, [turn]); // eslint-disable-line react-hooks/exhaustive-deps
   // Another contact, or none: the form for the one before is done with.
   useEffect(() => { setForm((now) => (now?.at === at ? now : null)); setError(''); }, [at]);
   useEffect(() => {

@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
 
 /// What a device was sent of one folder: UID -> flags it was told
@@ -75,15 +75,26 @@ pub fn open(account_dir: &Path) -> Result<Connection> {
 
 /// The id a folder is known by to devices (kept across restarts).
 pub fn folder_id(conn: &Connection, name: &str) -> Result<String> {
-    conn.execute(
-        "INSERT OR IGNORE INTO folder_ids (name) VALUES (?1)",
-        params![name],
-    )?;
-    let id: i64 = conn.query_row(
-        "SELECT id FROM folder_ids WHERE name = ?1",
-        params![name],
-        |row| row.get(0),
-    )?;
+    let known = || {
+        conn.query_row(
+            "SELECT id FROM folder_ids WHERE name = ?1",
+            params![name],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()
+    };
+    // Looked for first: an insert waits for other writers, even one that
+    // finds the name there.
+    let id = match known()? {
+        Some(id) => id,
+        None => {
+            conn.execute(
+                "INSERT OR IGNORE INTO folder_ids (name) VALUES (?1)",
+                params![name],
+            )?;
+            known()?.context("the folder's id was not kept")?
+        }
+    };
     Ok(id.to_string())
 }
 

@@ -10,10 +10,10 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
-use crate::sqlite_pool::{self, SqliteConnection};
+use crate::sqlite_pool::{self, Brief, SqliteConnection};
 use crate::{folder_view, imap_state};
 
 pub const STORE_FILENAME: &str = "classifier.sqlite";
@@ -38,6 +38,18 @@ pub fn open_existing(
     open_path(&path).map(Some)
 }
 
+/// [`open_existing`] for what is only shown beside something else, which must
+/// not wait for it: labels and suggestions in a list of messages.
+pub fn open_briefly(mail_root: &Path, domain: &str, localpart: &str) -> Result<Option<Brief>> {
+    let path = store_path(mail_root, domain, localpart);
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let conn = Brief::open(&path)?;
+    ensure_schema(&conn)?;
+    Ok(Some(conn))
+}
+
 /// Open the account's store, creating it when needed.
 pub fn open_or_create(mail_root: &Path, domain: &str, localpart: &str) -> Result<SqliteConnection> {
     let path = store_path(mail_root, domain, localpart);
@@ -54,10 +66,32 @@ fn open_path(path: &Path) -> Result<SqliteConnection> {
     Ok(conn)
 }
 
+/// The version of everything [`ensure_schema`] creates: **raise this with
+/// every change to it**. A store that has it is only read when it is opened,
+/// so that whoever writes to it keeps nobody waiting.
+const SCHEMA_VERSION: i64 = 1;
+
+fn is_current(conn: &Connection) -> rusqlite::Result<bool> {
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    // A store restored from a backup has no log yet.
+    let journal: String = conn.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+    Ok(version >= SCHEMA_VERSION && journal == "wal")
+}
+
 fn ensure_schema(conn: &Connection) -> Result<()> {
+    if is_current(conn)? {
+        return Ok(());
+    }
+    conn.execute_batch("PRAGMA journal_mode = WAL;")?;
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    create_schema(&tx)?;
+    tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    Ok(tx.commit()?)
+}
+
+fn create_schema(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "
-        PRAGMA journal_mode = WAL;
         CREATE TABLE IF NOT EXISTS prefs(
             id INTEGER PRIMARY KEY CHECK (id = 1),
             enabled INTEGER NOT NULL DEFAULT 0,
@@ -1474,6 +1508,48 @@ mod tests {
         assert!(!migrated.labels_enabled);
         assert!(migrated.cloud_consent.is_empty());
         assert!(!migrated.allows_cloud(&["openrouter"]));
+        assert!(is_current(&conn).unwrap(), "nothing is left to do");
+        assert!(labels(&conn).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_changed_schema_has_a_new_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = open_or_create(dir.path(), "example.test", "alice").unwrap();
+        let schema: String = conn
+            .query_row(
+                "SELECT group_concat(name || (SELECT group_concat(c.name || c.type) FROM
+                     pragma_table_info(s.name) AS c), ';')
+                 FROM (SELECT name FROM sqlite_schema WHERE sql IS NOT NULL
+                       AND type = 'table' ORDER BY name) AS s",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let sum = schema.bytes().fold(0_u32, |sum, byte| {
+            sum.wrapping_mul(31).wrapping_add(byte.into())
+        });
+        assert_eq!(
+            (SCHEMA_VERSION, sum),
+            (1, 910573814),
+            "the store's tables changed: raise SCHEMA_VERSION, or stores from before are never \
+             migrated, and update this sum"
+        );
+    }
+
+    #[test]
+    fn a_store_without_its_log_gets_one_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = store_path(dir.path(), "example.test", "alice");
+        drop(open_or_create(dir.path(), "example.test", "alice").unwrap());
+        let restored = path.with_extension("restored");
+        Connection::open(&path)
+            .unwrap()
+            .execute("VACUUM INTO ?1", [restored.to_str().unwrap()])
+            .unwrap();
+        std::fs::rename(&restored, &path).unwrap();
+        let conn = open_or_create(dir.path(), "example.test", "alice").unwrap();
+        assert!(is_current(&conn).unwrap());
     }
 
     #[test]

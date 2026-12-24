@@ -88,7 +88,7 @@ pub(crate) async fn handle(
     {
         Ok(Ok(target)) => target,
         Ok(Err(error)) => return failure(storage_error(tag, command_name, error)),
-        Err(error) => return failure(storage_error(tag, command_name, error)),
+        Err(error) => return failure(storage_error(tag, command_name, error.into())),
     };
     if !target.visible() || (target.is_shared() && target.mailbox_id.is_none()) {
         return failure(
@@ -155,7 +155,7 @@ pub(crate) async fn handle(
     {
         Ok(Ok(mappings)) => mappings,
         Ok(Err(error)) => return failure(storage_operation_error(tag, command_name, error)),
-        Err(error) => return failure(storage_error(tag, command_name, error)),
+        Err(error) => return failure(storage_error(tag, command_name, error.into())),
     };
     let root = mail_root.to_string();
     let destination_summary = match tokio::task::spawn_blocking(move || {
@@ -168,7 +168,7 @@ pub(crate) async fn handle(
     })
     .await
     {
-        Ok(Ok(Some(summary))) => summary,
+        Ok(Ok(Some(summary))) => Some(summary),
         Ok(Ok(None)) => {
             return failure(
                 Response::new().status(
@@ -177,8 +177,8 @@ pub(crate) async fn handle(
                 ),
             );
         }
-        Ok(Err(error)) => return failure(storage_operation_error(tag, command_name, error)),
-        Err(error) => return failure(storage_error(tag, command_name, error)),
+        // The messages are there. After a NO the client would send them again.
+        _ => None,
     };
 
     let mapped_source_uids = mappings.iter().map(|mapping| mapping.0).collect::<Vec<_>>();
@@ -206,10 +206,12 @@ pub(crate) async fn handle(
         }
     }
     let mut completion = StatusLine::tagged(tag, Status::Ok, format!("{command_name} completed"));
-    if !mapped_source_uids.is_empty() {
+    if let Some(destination) = destination_summary
+        && !mapped_source_uids.is_empty()
+    {
         completion = completion.with_code(format!(
             "COPYUID {} {} {}",
-            destination_summary.folder.uidvalidity,
+            destination.folder.uidvalidity,
             compress_ids(&mapped_source_uids),
             compress_ids(&destination_uids)
         ));
@@ -256,10 +258,12 @@ fn bad(tag: &str, text: String) -> Response {
     Response::new().status(StatusLine::tagged(tag, Status::Bad, text))
 }
 
-fn storage_error(tag: &str, command_name: &str, error: impl std::fmt::Display) -> Response {
+fn storage_error(tag: &str, command_name: &str, error: anyhow::Error) -> Response {
     let message = error.to_string();
     let mut line = StatusLine::tagged(tag, Status::No, format!("{command_name} failed: {message}"));
-    if message.contains("does not exist") {
+    if rmail_common::sqlite_pool::is_busy(&error) {
+        line = line.with_code("UNAVAILABLE");
+    } else if message.contains("does not exist") {
         line = line.with_code("TRYCREATE");
     }
     Response::new().status(line)

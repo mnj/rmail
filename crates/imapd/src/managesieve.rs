@@ -561,7 +561,6 @@ async fn script_command(db_path: &str, user: &str, name: &str, args: &[Arg]) -> 
         let db = db_path.to_string();
         let account = user.to_string();
         let text = |index: usize| args.get(index).and_then(Arg::text);
-        let blocking_err = |error: String| format!("NO {}\r\n", quote(&error));
         match name {
             "LISTSCRIPTS" => match listing(&db, &account).await {
                 Ok(list) => {
@@ -573,7 +572,7 @@ async fn script_command(db_path: &str, user: &str, name: &str, args: &[Arg]) -> 
                     out.push_str("OK \"Listscripts completed\"\r\n");
                     out
                 }
-                Err(error) => blocking_err(error),
+                Err(error) => error,
             },
             "GETSCRIPT" => {
                 let Some(script) = text(0) else {
@@ -591,7 +590,7 @@ async fn script_command(db_path: &str, user: &str, name: &str, args: &[Arg]) -> 
                     Ok(None) => {
                         "NO (NONEXISTENT) \"There is no script by that name\"\r\n".to_string()
                     }
-                    Err(error) => blocking_err(error),
+                    Err(error) => error,
                 }
             }
             "CHECKSCRIPT" => match text(0) {
@@ -621,7 +620,7 @@ async fn script_command(db_path: &str, user: &str, name: &str, args: &[Arg]) -> 
                         "NO (QUOTA/MAXSCRIPTS) \"Too many scripts\"\r\n".to_string()
                     }
                     Ok(_) => "OK \"Space available\"\r\n".to_string(),
-                    Err(error) => blocking_err(error),
+                    Err(error) => error,
                 }
             }
             "PUTSCRIPT" => {
@@ -646,7 +645,7 @@ async fn script_command(db_path: &str, user: &str, name: &str, args: &[Arg]) -> 
                         return "NO (QUOTA/MAXSCRIPTS) \"Too many scripts\"\r\n".to_string();
                     }
                     Ok(_) => {}
-                    Err(error) => return blocking_err(error),
+                    Err(error) => return error,
                 }
                 match run_db(move || {
                     rmail_common::db::put_sieve_script(&db, &account, &script, &source)
@@ -654,7 +653,7 @@ async fn script_command(db_path: &str, user: &str, name: &str, args: &[Arg]) -> 
                 .await
                 {
                     Ok(()) => "OK \"Putscript completed\"\r\n".to_string(),
-                    Err(error) => blocking_err(error),
+                    Err(error) => error,
                 }
             }
             "SETACTIVE" => {
@@ -671,7 +670,7 @@ async fn script_command(db_path: &str, user: &str, name: &str, args: &[Arg]) -> 
                     Ok(false) => {
                         "NO (NONEXISTENT) \"There is no script by that name\"\r\n".to_string()
                     }
-                    Err(error) => blocking_err(error),
+                    Err(error) => error,
                 }
             }
             "DELETESCRIPT" => {
@@ -680,7 +679,7 @@ async fn script_command(db_path: &str, user: &str, name: &str, args: &[Arg]) -> 
                 };
                 let list = match listing(&db, &account).await {
                     Ok(list) => list,
-                    Err(error) => return blocking_err(error),
+                    Err(error) => return error,
                 };
                 match list.iter().find(|(name, _)| *name == script) {
                     None => "NO (NONEXISTENT) \"There is no script by that name\"\r\n".to_string(),
@@ -693,7 +692,7 @@ async fn script_command(db_path: &str, user: &str, name: &str, args: &[Arg]) -> 
                     .await
                     {
                         Ok(_) => "OK \"Deletescript completed\"\r\n".to_string(),
-                        Err(error) => blocking_err(error),
+                        Err(error) => error,
                     },
                 }
             }
@@ -706,7 +705,7 @@ async fn script_command(db_path: &str, user: &str, name: &str, args: &[Arg]) -> 
                 }
                 let list = match listing(&db, &account).await {
                     Ok(list) => list,
-                    Err(error) => return blocking_err(error),
+                    Err(error) => return error,
                 };
                 if !list.iter().any(|(name, _)| *name == from) {
                     return "NO (NONEXISTENT) \"There is no script by that name\"\r\n".to_string();
@@ -721,7 +720,7 @@ async fn script_command(db_path: &str, user: &str, name: &str, args: &[Arg]) -> 
                 .await
                 {
                     Ok(_) => "OK \"Renamescript completed\"\r\n".to_string(),
-                    Err(error) => blocking_err(error),
+                    Err(error) => error,
                 }
             }
             _ => "NO \"Unknown command\"\r\n".to_string(),
@@ -729,16 +728,24 @@ async fn script_command(db_path: &str, user: &str, name: &str, args: &[Arg]) -> 
     }
 }
 
+/// The result of `work`, or the reply that it failed.
 async fn run_db<T, F>(work: F) -> Result<T, String>
 where
     T: Send + 'static,
     F: FnOnce() -> Result<T> + Send + 'static,
 {
-    match tokio::task::spawn_blocking(work).await {
-        Ok(Ok(value)) => Ok(value),
-        Ok(Err(error)) => Err(format!("Database error: {error}")),
-        Err(error) => Err(format!("Database error: {error}")),
-    }
+    let result = tokio::task::spawn_blocking(work).await;
+    result.map_err(Into::into).flatten().map_err(|error| {
+        // RFC 5804 section 1.3: the same command works a little later.
+        let code = match rmail_common::sqlite_pool::is_busy(&error) {
+            true => "(TRYLATER) ",
+            false => "",
+        };
+        format!(
+            "NO {code}{}\r\n",
+            quote(&format!("Database error: {error}"))
+        )
+    })
 }
 
 async fn listing(db: &str, account: &str) -> Result<Vec<(String, bool)>, String> {
@@ -812,6 +819,23 @@ mod tests {
         assert!(tokenize(b"X \"open").is_err());
         assert!(tokenize(br#"X "bad \n escape""#).is_err());
         assert!(tokenize(b"a b c d e f g h i j").is_err(), "argument cap");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_busy_database_is_something_to_try_again_later() {
+        let (_td, db) = setup();
+        let put = "PUTSCRIPT \"a\" {5+}\r\nkeep;\r\n";
+        let out = run_with(&db, LOOPBACK, &format!("{}{put}", login())).await;
+        assert!(out.contains("OK \"Putscript completed\""), "{out}");
+        let other = rusqlite::Connection::open(&db).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let commands = format!("{}SETACTIVE \"a\"\r\n", login());
+        let out = run_with(&db, LOOPBACK, &commands).await;
+        assert!(out.contains("NO (TRYLATER) "), "{out}");
+        assert!(!out.contains("NONEXISTENT"), "{out}");
+        drop(other);
+        let out = run_with(&db, LOOPBACK, &commands).await;
+        assert!(out.contains("OK \"Setactive completed\""), "{out}");
     }
 
     #[test]

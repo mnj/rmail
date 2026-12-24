@@ -1097,6 +1097,14 @@ most a quarter of `smtp_max_concurrent_sessions` others for the same account; be
 client gets `451` and sends it again. When the server stops, messages that still wait get `421` at
 once. IMAP `APPEND` takes turns in the same way, for a minute.
 
+When something keeps one of a mailbox's databases in use for longer than those five seconds (a long
+import, a backup tool, a slow disk), apps are told to try again and never that a folder, calendar or
+message is gone: webmail, CalDAV, CardDAV, ActiveSync and the files answer `503` with `Retry-After`,
+JMAP `serverUnavailable`, IMAP `NO [UNAVAILABLE]` without ending the connection, and ManageSieve
+`NO (TRYLATER)`. Webmail keeps showing what it has, says so, and asks again by itself. If only the
+mail classifier's database is in use, messages are shown at once, without their labels and
+suggestions (`labels_not_shown` in the log).
+
 When a message reaches some of its recipients and not others, its sender gets a report about the
 rest. A bounce, or mail whose sender domain disowns it, has nobody to tell: if the failure may
 pass, the client gets `451` (or `452` for a full mailbox) and keeps the message

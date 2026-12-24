@@ -169,7 +169,11 @@ pub(crate) async fn handle_webmail<S: AsyncRead + AsyncWrite + Unpin>(
         }
         Err(error) => {
             rmail_common::structured_log!("error", "smtpd", "webmail_mailbox_lookup_failed", { "error": error.to_string() });
-            return failure(reader, b"454 4.7.0 Temporary authentication failure\r\n").await;
+            let reply = match rmail_common::sqlite_pool::is_busy(&error) {
+                true => rmail_common::local_submit::BUSY_ACCOUNTS,
+                false => "454 4.7.0 Temporary authentication failure",
+            };
+            return failure(reader, format!("{reply}\r\n").as_bytes()).await;
         }
     };
     if write_reply(reader, b"235 2.7.0 Authentication succeeded\r\n")

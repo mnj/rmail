@@ -80,7 +80,7 @@ pub(crate) fn report(
                     dav,
                     &Resource::Object(&place, object),
                     &wanted,
-                ));
+                )?);
             }
         }
         return Ok(xml_response(
@@ -164,7 +164,7 @@ fn expand(
         if !xml::is_name(&name.1) {
             continue;
         }
-        let Some(value) = props::value(dav, &resource, &name) else {
+        let Some(value) = props::value(dav, &resource, &name)? else {
             response.add(404, xml::element(&name, None));
             continue;
         };
@@ -241,7 +241,7 @@ fn multiget(dav: &Dav, root: roxmltree::Node<'_, '_>, wanted: &Wanted) -> anyhow
                     dav,
                     &Resource::Object(&collection, &object),
                     wanted,
-                ));
+                )?);
             }
             None => {
                 let mut missing = xml::Response::new(&text);
@@ -285,7 +285,7 @@ fn sync(
                 dav,
                 &Resource::Object(place, &object),
                 wanted,
-            )),
+            )?),
             Change::Deleted(name) => {
                 let mut gone = xml::Response::new(&object_href(&dav.user, place, &name));
                 gone.status = Some(404);

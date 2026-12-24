@@ -5,6 +5,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { ChevronRight, Download, File, Folder, FolderOpen, FolderPlus, MoreHorizontal, Pencil, Trash2, Upload } from 'lucide-react';
 import { confirmed, prompt } from './ask';
+import { busy, isBusy, useBusyTurn } from './connection';
 import { nav } from './navigation';
 import { formatRoute } from './routes';
 import { formatFullDate, formatSize } from './types';
@@ -13,12 +14,14 @@ import { Menu, plainClick } from './ui';
 type Entry = { name: string; folder: boolean; size: number; modified: number };
 type Listing = { entries: Entry[]; used: number | null; available: number | null };
 
+const BUSY = 'The mailbox is busy. Try again in a moment.';
 const HEADERS = { 'X-Rmail-Webmail': '1' };
 const enc = (segments: string[]) => '/webdav/' + segments.map(encodeURIComponent).join('/');
 
 async function list(path: string[]): Promise<Listing> {
   const res = await fetch(enc(path) + (path.length ? '/' : ''), { method: 'PROPFIND', credentials: 'same-origin', headers: { ...HEADERS, Depth: '1' } });
-  if (!res.ok) throw new Error(res.status === 404 ? 'This folder no longer exists.' : `The files could not be listed (${res.status}).`);
+  if (isBusy(res)) busy();
+  if (!res.ok) throw new Error(isBusy(res) ? BUSY : res.status === 404 ? 'This folder no longer exists.' : `The files could not be listed (${res.status}).`);
   const doc = new DOMParser().parseFromString(await res.text(), 'application/xml');
   const ns = 'DAV:';
   const text = (node: Element, name: string) => node.getElementsByTagNameNS(ns, name)[0]?.textContent ?? '';
@@ -41,7 +44,7 @@ async function list(path: string[]): Promise<Listing> {
 async function dav(method: string, path: string[], headers: Record<string, string> = {}): Promise<void> {
   const res = await fetch(enc(path), { method, credentials: 'same-origin', headers: { ...HEADERS, ...headers } });
   if (!res.ok) {
-    const reasons: Record<number, string> = { 405: 'Something with that name already exists.', 409: 'The folder it goes in is missing.', 412: 'Something with that name already exists.', 507: 'There is not enough room left in your storage.' };
+    const reasons: Record<number, string> = { 405: 'Something with that name already exists.', 409: 'The folder it goes in is missing.', 412: 'Something with that name already exists.', 507: 'There is not enough room left in your storage.', 503: BUSY };
     throw new Error(reasons[res.status] ?? `That did not work (${res.status}).`);
   }
 }
@@ -55,7 +58,7 @@ function upload(path: string[], file: globalThis.File, progress: (sent: number) 
     xhr.upload.onprogress = (event) => progress(event.loaded);
     xhr.onload = () => {
       if (xhr.status >= 200 && xhr.status < 300) resolve();
-      else reject(new Error(xhr.status === 507 ? `${file.name} does not fit in your storage.` : xhr.status === 413 ? `${file.name} is larger than this server allows.` : `${file.name} could not be uploaded (${xhr.status}).`));
+      else reject(new Error(xhr.status === 503 ? BUSY : xhr.status === 507 ? `${file.name} does not fit in your storage.` : xhr.status === 413 ? `${file.name} is larger than this server allows.` : `${file.name} could not be uploaded (${xhr.status}).`));
     };
     xhr.onerror = () => reject(new Error(`${file.name} could not be uploaded.`));
     xhr.send(file);
@@ -80,8 +83,10 @@ export function FilesView({ address, path }: { address: string; path: string[] }
   // The answer for a folder that was left since is dropped.
   const now = useRef(place);
   now.current = place;
-  const load = useCallback(() => list(place ? place.split('/') : []).then((next) => { if (now.current === place) setListing(next); }, (err) => { if (now.current === place) setError((err as Error).message); }), [place]);
+  const load = useCallback(() => list(place ? place.split('/') : []).then((next) => { if (now.current === place) { setListing(next); setError(''); } }, (err) => { if (now.current === place) setError((err as Error).message); }), [place]);
   useEffect(() => { setListing(null); setError(''); load(); }, [load]);
+  const turn = useBusyTurn();
+  useEffect(() => { if (turn) load(); }, [turn]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const run = async (work: () => Promise<void>) => {
     setBusy(true);

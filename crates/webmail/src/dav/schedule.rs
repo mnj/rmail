@@ -44,6 +44,7 @@ use rusqlite::Connection;
 
 use super::xml::{self, ROOT_NAMESPACES};
 use super::{Dav, Target, status, xml_response};
+use crate::busy;
 use crate::jmap::User;
 
 type App = std::sync::Arc<crate::api::AppState>;
@@ -86,9 +87,9 @@ pub(crate) struct Outgoing {
 }
 
 /// The calendar addresses of `user`, its own first.
-pub(super) fn addresses(app: &App, user: &User) -> Vec<String> {
-    db::calendar_addresses(&app.db_path, &user.address)
-        .unwrap_or_else(|_| vec![user.address.clone()])
+pub(super) fn addresses(app: &App, user: &User) -> anyhow::Result<Vec<String>> {
+    let addresses = busy::optional(db::calendar_addresses(&app.db_path, &user.address))?;
+    Ok(addresses.unwrap_or_else(|| vec![user.address.clone()]))
 }
 
 /// The address of `addresses` an event involves the user under, now or
@@ -114,41 +115,46 @@ fn same_domain(user: &User, domain: &str) -> bool {
 
 /// The account in `sender`'s domain an address reaches, directly or as an
 /// alias with one target.
-fn local_account(app: &App, sender: &User, address: &str) -> Option<User> {
-    account_here(app, address).filter(|user| same_domain(sender, &user.domain))
+fn local_account(app: &App, sender: &User, address: &str) -> anyhow::Result<Option<User>> {
+    Ok(account_here(app, address)?.filter(|user| same_domain(sender, &user.domain)))
 }
 
 /// The account `address` (or its single-target alias) reaches on this
 /// server, in any domain.
-fn account_here(app: &App, address: &str) -> Option<User> {
-    let canonical = rmail_common::domain::canonicalize_mailbox_address(address).ok()?;
-    let target = if db::mailbox_exists(&app.db_path, &canonical).ok()? {
-        canonical
-    } else {
-        match db::get_alias_targets(&app.db_path, &canonical).ok()?? {
-            targets if targets.len() == 1 => {
-                let target =
-                    rmail_common::domain::canonicalize_mailbox_address(&targets[0]).ok()?;
-                db::mailbox_exists(&app.db_path, &target)
-                    .ok()?
-                    .then_some(target)?
-            }
-            _ => return None,
-        }
+fn account_here(app: &App, address: &str) -> anyhow::Result<Option<User>> {
+    let canonical =
+        |address: &str| rmail_common::domain::canonicalize_mailbox_address(address).ok();
+    // Not here is what makes a message go out by mail.
+    let exists = |address: &str| -> anyhow::Result<bool> {
+        let exists = busy::optional(db::mailbox_exists(&app.db_path, address))?;
+        Ok(exists.unwrap_or(false))
     };
-    let (localpart, domain) = target.rsplit_once('@')?;
-    Some(User {
+    let Some(mut target) = canonical(address) else {
+        return Ok(None);
+    };
+    if !exists(&target)? {
+        let targets = busy::optional(db::get_alias_targets(&app.db_path, &target))?.flatten();
+        let one = match targets.as_deref() {
+            Some([one]) => canonical(one),
+            _ => None,
+        };
+        match one {
+            Some(one) if exists(&one)? => target = one,
+            _ => return Ok(None),
+        }
+    }
+    Ok(target.rsplit_once('@').map(|(localpart, domain)| User {
         address: target.clone(),
         domain: domain.to_string(),
         localpart: localpart.to_string(),
-    })
+    }))
 }
 
 /// An account whose free-busy times `sender` may see: in its domain, or
 /// in a domain that shares them with the whole server.
 fn freebusy_account(dav: &Dav, sender: &User, address: &str) -> anyhow::Result<Option<User>> {
     let app = &dav.app;
-    let Some(user) = account_here(app, address) else {
+    let Some(user) = account_here(app, address)? else {
         return Ok(None);
     };
     if same_domain(sender, &user.domain)
@@ -159,23 +165,29 @@ fn freebusy_account(dav: &Dav, sender: &User, address: &str) -> anyhow::Result<O
     Ok(None)
 }
 
-fn route(app: &App, sender: &User, address: &str) -> Route {
-    if let Some(user) = local_account(app, sender, address) {
-        return Route::Local(user);
+fn route(app: &App, sender: &User, address: &str) -> anyhow::Result<Route> {
+    if let Some(user) = local_account(app, sender, address)? {
+        return Ok(Route::Local(user));
     }
-    if app.submission.is_some() {
+    Ok(if app.submission.is_some() {
         Route::Email
     } else {
         // Sending is off on this server.
         Route::Refused("5.1")
-    }
+    })
 }
 
 /// Send scheduling messages (a proposal, a declined proposal) as `owner`,
 /// from whichever of its addresses the event names.
-pub(crate) fn send(app: &App, owner: &User, from: &str, messages: Vec<Message>) {
-    let own = addresses(app, owner);
-    deliver(app, plan(app, owner, from, &own, messages));
+pub(crate) fn send(
+    app: &App,
+    owner: &User,
+    from: &str,
+    messages: Vec<Message>,
+) -> anyhow::Result<()> {
+    let own = addresses(app, owner)?;
+    deliver(app, plan(app, owner, from, &own, messages)?);
+    Ok(())
 }
 
 fn plan(
@@ -184,7 +196,7 @@ fn plan(
     from: &str,
     own: &[String],
     messages: Vec<Message>,
-) -> Vec<Outgoing> {
+) -> anyhow::Result<Vec<Outgoing>> {
     let mut budget = MAX_RECIPIENTS;
     messages
         .into_iter()
@@ -209,17 +221,17 @@ fn plan(
                         }
                     } else {
                         budget -= 1;
-                        route(app, sender, recipient)
+                        route(app, sender, recipient)?
                     };
-                    (recipient.clone(), route)
+                    Ok((recipient.clone(), route))
                 })
-                .collect();
-            Outgoing {
+                .collect::<anyhow::Result<_>>()?;
+            Ok(Outgoing {
                 sender: sender.clone(),
                 from: from.to_string(),
                 message,
                 routes,
-            }
+            })
         })
         .collect()
 }
@@ -308,7 +320,7 @@ fn prepare_put(
     let Ok(mut calendar) = text::parse(data) else {
         return Ok((unchanged(ScheduleTag::None), Vec::new()));
     };
-    let own = addresses(app, owner);
+    let own = addresses(app, owner)?;
     let uid = uid_of(&calendar);
     let replaces_another = current.is_some_and(|object| object.uid != uid);
     let (mut before, other) = if replaces_another {
@@ -360,7 +372,7 @@ fn prepare_put(
     let (messages, user, property) = messages_between(&own, before.as_ref(), Some(after));
     // Only now: it decides who gets a message.
     changed |= itip::strip_force_send(&mut calendar);
-    let outgoing = plan(app, owner, user, &own, messages);
+    let outgoing = plan(app, owner, user, &own, messages)?;
     let statuses = outgoing
         .iter()
         .flat_map(|outgoing| &outgoing.routes)
@@ -395,13 +407,13 @@ fn prepare_delete(
     owner: &User,
     copies: &[(Collection, Object)],
     place: (i64, &str),
-) -> Vec<Outgoing> {
-    let own = addresses(app, owner);
+) -> anyhow::Result<Vec<Outgoing>> {
+    let own = addresses(app, owner)?;
     let Some(before) = standing(&own, copies, None) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     if (before.collection, before.name.as_str()) != place {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let after = standing(&own, copies, Some(place));
     let (messages, user, _) = messages_between(
@@ -537,24 +549,24 @@ pub(crate) fn delete(
     notify: Notify,
     precondition: Precondition<'_>,
 ) -> anyhow::Result<Deleted> {
+    let sends = notify == Notify::Send && schedules(collection);
     // Looked up inside the write transaction, where the precondition runs:
-    // of two deletions at once, one sees that it takes the last copy.
-    let copies = std::cell::RefCell::new(Ok(Vec::new()));
+    // of two deletions at once, one sees that it takes the last copy. And
+    // nothing is deleted when it cannot be told who has to hear of it.
+    let outgoing = std::cell::RefCell::new(Ok(Vec::new()));
     let deleted = store::delete(conn, collection, name, &|current| {
         if !precondition(current) {
             return false;
         }
-        if let Some(uid) = current.and_then(|object| object.uid.as_deref()) {
-            *copies.borrow_mut() = store::copies(conn, uid);
+        if sends && let Some(uid) = current.and_then(|object| object.uid.as_deref()) {
+            *outgoing.borrow_mut() = store::copies(conn, uid)
+                .and_then(|copies| prepare_delete(app, owner, &copies, (collection.id, name)));
         }
-        copies.borrow().is_ok()
+        outgoing.borrow().is_ok()
     })?;
-    let copies = copies.into_inner()?;
-    if matches!(deleted, Deleted::Deleted(_)) && notify == Notify::Send && schedules(collection) {
-        deliver(
-            app,
-            prepare_delete(app, owner, &copies, (collection.id, name)),
-        );
+    let outgoing = outgoing.into_inner()?;
+    if matches!(deleted, Deleted::Deleted(_)) {
+        deliver(app, outgoing);
     }
     Ok(deleted)
 }
@@ -604,7 +616,7 @@ pub(crate) fn transfer(
         };
         let place = (from.at.collection.id, from.at.name);
         if remove && !same_owner {
-            let own = addresses(app, from.owner);
+            let own = addresses(app, from.owner)?;
             let copies = store::copies(from.at.conn, uid)?;
             leaves = standing(&own, &copies, None).is_some()
                 && standing(&own, &copies, Some(place)).is_none();
@@ -613,7 +625,7 @@ pub(crate) fn transfer(
             }
         }
         if replaced.is_some() {
-            let own = addresses(app, to.owner);
+            let own = addresses(app, to.owner)?;
             let mut copies = store::copies(to.at.conn, uid)?;
             let before = standing(&own, &copies, None);
             let target = (to.at.collection.id, to.at.name);
@@ -630,7 +642,7 @@ pub(crate) fn transfer(
                     Some(&before.calendar),
                     after.as_ref().map(|copy| &copy.calendar),
                 );
-                outgoing = plan(app, to.owner, user, &own, messages);
+                outgoing = plan(app, to.owner, user, &own, messages)?;
             }
         }
         Ok(true)
@@ -698,7 +710,7 @@ pub(super) fn deliver_local(
     let Some(uid) = uid_of(&message.calendar) else {
         return Ok(());
     };
-    let recipient = addresses(app, account);
+    let recipient = addresses(app, account)?;
     // The lookup only picks where the copy is; the message is applied to
     // the version the write transaction holds, so concurrent replies or
     // the recipient's own edits are not lost.
@@ -763,7 +775,7 @@ fn answer_as_resource(
         rmail_common::resources::approver_of(&app.db_path, &resource.address)?
     };
     // An approved booking stays approved through edits that keep its times.
-    let own = addresses(app, resource);
+    let own = addresses(app, resource)?;
     let kept = before.is_some_and(|before| {
         own_answer(before, &own).as_deref() == Some("ACCEPTED") && times(before) == times(&calendar)
     });
@@ -857,7 +869,7 @@ fn set_resource_answer(
     name: &str,
     partstat: &str,
 ) -> anyhow::Result<bool> {
-    let own = addresses(&resource_dav.app, resource);
+    let own = addresses(&resource_dav.app, resource)?;
     let mut invited = false;
     let written = write(
         &resource_dav.app,
@@ -1198,7 +1210,7 @@ pub(crate) fn post(
         ));
     };
     let organizer = query.property("ORGANIZER");
-    let own = addresses(app, &dav.user);
+    let own = addresses(app, &dav.user)?;
     if organizer
         .and_then(|organizer| itip::address(&organizer.value))
         .is_none_or(|address| !own.iter().any(|own| own.eq_ignore_ascii_case(&address)))
@@ -1276,7 +1288,7 @@ fn busy(
         )?)
     };
     let conn = conn.as_deref().unwrap_or(&dav.conn);
-    let own = addresses(app, account);
+    let own = addresses(app, account)?;
     let mut periods = Vec::new();
     let skip = match counted {
         Counted::Shown => None,

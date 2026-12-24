@@ -26,10 +26,10 @@ use rmail_common::dav::text;
 use serde_json::{Map, Value, json};
 
 use super::contacts::{
-    apply_patch, b64, card_state_of, collection_changes, max_changes, null_if_empty, parse_state,
-    since_arg,
+    apply_patch, b64, card_state_of, collection_changes, max_changes, parse_state, since_arg,
 };
 use super::identity::own_account;
+use super::set::{self, Outcome};
 use super::{
     Account, Ctx, MethodError, MethodResult, fnv1a, ids_arg, project, properties_arg, set_error,
     set_error_properties, str_arg, uint_arg, utc_date,
@@ -365,7 +365,7 @@ fn apply_calendar(
     }
     for (setting, value) in writes {
         store::set_property(conn, collection, setting, value.as_deref())
-            .map_err(|error| set_error("serverFail", format!("{error:#}")))?;
+            .map_err(super::server_fail)?;
     }
     Ok(())
 }
@@ -385,108 +385,70 @@ pub(crate) fn calendar_set(ctx: &mut Ctx, args: Map<String, Value>) -> MethodRes
     {
         return Err(MethodError::new("stateMismatch"));
     }
-    let mut created = Map::new();
-    let mut not_created = Map::new();
-    for (creation_id, object) in args
-        .get("create")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default()
-    {
-        let Some(object) = object.as_object() else {
-            not_created.insert(creation_id, set_error("invalidProperties", "not an object"));
-            continue;
-        };
-        if !object.contains_key("name") {
-            not_created.insert(
-                creation_id,
-                set_error_properties("invalidProperties", "name is required", &["name"]),
-            );
-            continue;
-        }
-        let name = format!("{:032x}", rand::random::<u128>());
-        let collection = store::create(&conn, Kind::Calendar, &name, None, &["VEVENT"])?;
-        match apply_calendar(&conn, &collection, object) {
-            Ok(()) => {
-                let id = calendar_id(&collection);
-                ctx.created_ids.insert(creation_id.clone(), id.clone());
-                created.insert(creation_id, json!({ "id": id, "isDefault": false, "myRights": calendar_json(&collection, None)["myRights"] }));
-            }
-            Err(error) => {
-                store::delete_collection(&conn, &collection)?;
-                not_created.insert(creation_id, error);
-            }
-        }
-    }
-    let mut updated = Map::new();
-    let mut not_updated = Map::new();
-    for (id, patch) in args
-        .get("update")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default()
-    {
-        let id = ctx.resolve_id(&id).unwrap_or(id);
-        let Some(collection) = find_calendar(&conn, &id)? else {
-            not_updated.insert(id, set_error("notFound", "no such calendar"));
-            continue;
-        };
-        if collection.managed {
-            not_updated.insert(
-                id,
-                set_error("forbidden", "this calendar is filled from a subscription"),
-            );
-            continue;
-        }
-        let Some(patch) = patch.as_object() else {
-            not_updated.insert(id, set_error("invalidPatch", "not an object"));
-            continue;
-        };
-        match apply_calendar(&conn, &collection, patch) {
-            Ok(()) => {
-                updated.insert(id, Value::Null);
-            }
-            Err(error) => {
-                not_updated.insert(id, error);
-            }
-        }
-    }
+    // Only checked here: they may name what this call creates.
+    ids_arg(ctx, &args, "destroy")?;
     let remove_events = super::bool_arg(&args, "onDestroyRemoveEvents")?;
-    let mut destroyed = Vec::new();
-    let mut not_destroyed = Map::new();
-    for id in ids_arg(ctx, &args, "destroy")?.unwrap_or_default() {
-        let Some(collection) = find_calendar(&conn, &id)? else {
-            not_destroyed.insert(id, set_error("notFound", "no such calendar"));
-            continue;
-        };
-        if !remove_events && !store::objects(&conn, &collection)?.is_empty() {
-            not_destroyed.insert(
-                id,
-                set_error("calendarHasEvent", "the calendar still has events"),
-            );
-            continue;
-        }
-        // A subscription goes with its calendar.
-        if collection.managed {
-            rmail_common::dav::subscription::unsubscribe(&conn, &collection)?;
-        } else {
-            store::delete_collection(&conn, &collection)?;
-        }
-        destroyed.push(id);
+    let mut outcome = Outcome::default();
+    for (creation_id, value) in set::objects_arg(&args, "create") {
+        outcome.create(ctx, creation_id, |_| {
+            let object = set::object(&value)?;
+            if !object.contains_key("name") {
+                return Err(set_error_properties(
+                    "invalidProperties",
+                    "name is required",
+                    &["name"],
+                )
+                .into());
+            }
+            let collection = set::whole(&conn, |conn| {
+                let name = format!("{:032x}", rand::random::<u128>());
+                let collection = store::create(conn, Kind::Calendar, &name, None, &["VEVENT"])?;
+                apply_calendar(conn, &collection, object)?;
+                Ok(collection)
+            })?;
+            Ok(json!({
+                "id": calendar_id(&collection),
+                "isDefault": false,
+                "myRights": calendar_json(&collection, None)["myRights"],
+            }))
+        });
     }
+    for (id, value) in set::objects_arg(&args, "update") {
+        let id = ctx.resolve_id(&id).unwrap_or(id);
+        outcome.update(ctx, id, |_, id| {
+            let Some(collection) = find_calendar(&conn, id)? else {
+                return Err(set_error("notFound", "no such calendar").into());
+            };
+            if collection.managed {
+                return Err(
+                    set_error("forbidden", "this calendar is filled from a subscription").into(),
+                );
+            }
+            let patch = set::patch(&value)?;
+            set::whole(&conn, |conn| Ok(apply_calendar(conn, &collection, patch)?))
+        });
+    }
+    for id in ids_arg(ctx, &args, "destroy")?.unwrap_or_default() {
+        outcome.destroy(ctx, id, |_, id| {
+            let Some(collection) = find_calendar(&conn, id)? else {
+                return Err(set_error("notFound", "no such calendar").into());
+            };
+            if !remove_events && !store::objects(&conn, &collection)?.is_empty() {
+                return Err(set_error("calendarHasEvent", "the calendar still has events").into());
+            }
+            // A subscription goes with its calendar.
+            if collection.managed {
+                rmail_common::dav::subscription::unsubscribe(&conn, &collection)?;
+            } else {
+                store::delete_collection(&conn, &collection)?;
+            }
+            Ok(())
+        });
+    }
+    let new_state = set::state_or(ctx, &old_state, |_| Ok(calendars_state(&calendars(&conn)?)));
     Ok(vec![(
         "Calendar/set".to_string(),
-        json!({
-            "accountId": account.id,
-            "oldState": old_state,
-            "newState": calendars_state(&calendars(&conn)?),
-            "created": null_if_empty(created),
-            "updated": null_if_empty(updated),
-            "destroyed": if destroyed.is_empty() { Value::Null } else { json!(destroyed) },
-            "notCreated": null_if_empty(not_created),
-            "notUpdated": null_if_empty(not_updated),
-            "notDestroyed": null_if_empty(not_destroyed),
-        }),
+        outcome.response(&account, &old_state, &new_state),
     )])
 }
 
@@ -1066,181 +1028,132 @@ pub(crate) fn event_set(ctx: &mut Ctx, args: Map<String, Value>) -> MethodResult
     let schedule = super::bool_arg(&args, "sendSchedulingMessages")?;
     let session = session_of(&account);
     let state = ctx.app.clone();
-    let mut created = Map::new();
-    let mut not_created = Map::new();
-    for (creation_id, object) in args
-        .get("create")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default()
-    {
-        let calendars = calendars(&conn)?;
-        let Some(event) = object.as_object() else {
-            not_created.insert(creation_id, set_error("invalidProperties", "not an object"));
-            continue;
-        };
-        let Some(calendar) =
-            single_calendar(event, ctx).and_then(|id| calendars.iter().find(|c| c.id == id))
-        else {
-            not_created.insert(
-                creation_id,
-                set_error_properties(
+    // Only checked here: they may name what this call creates.
+    ids_arg(ctx, &args, "destroy")?;
+    let mut outcome = Outcome::default();
+    for (creation_id, value) in set::objects_arg(&args, "create") {
+        outcome.create(ctx, creation_id, |ctx| {
+            let calendars = calendars(&conn)?;
+            let event = set::object(&value)?;
+            let Some(calendar) =
+                single_calendar(event, ctx).and_then(|id| calendars.iter().find(|c| c.id == id))
+            else {
+                return Err(set_error_properties(
                     "invalidProperties",
                     "name exactly one of the account's calendars",
                     &["calendarIds"],
-                ),
-            );
-            continue;
-        };
-        let fields = match fields_from(event, None) {
-            Ok(fields) => fields,
-            Err(Unsupported(properties)) => {
-                not_created.insert(creation_id, unsupported(&properties));
-                continue;
+                )
+                .into());
+            };
+            let fields = match fields_from(event, None) {
+                Ok(fields) => fields,
+                Err(Unsupported(properties)) => {
+                    return Err(unsupported(&properties).into());
+                }
+            };
+            if let Err(message) = events::check(&fields) {
+                return Err(set_error("invalidProperties", message).into());
             }
-        };
-        if let Err(message) = events::check(&fields) {
-            not_created.insert(creation_id, set_error("invalidProperties", message));
-            continue;
-        }
-        let uid = event
-            .get("uid")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|u| !u.is_empty() && u.len() <= 255 && !u.contains(['\r', '\n']))
-            .map(str::to_string);
-        let place = format!("own:{}", calendar.name);
-        match events::save(
-            &state,
-            &session,
-            &place,
-            None,
-            events::Change {
-                fields,
-                etag: None,
-                schedule,
-                uid,
-            },
-        )? {
-            Ok(name) => {
-                let id = event_id(calendar, &name);
-                ctx.created_ids.insert(creation_id.clone(), id.clone());
-                let uid = store::object(&conn, calendar, &name)?
-                    .and_then(|o| o.uid)
-                    .unwrap_or_default();
-                created.insert(creation_id, json!({ "id": id, "uid": uid }));
+            let uid = event
+                .get("uid")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|u| !u.is_empty() && u.len() <= 255 && !u.contains(['\r', '\n']))
+                .map_or_else(crate::api::events::uuid, str::to_string);
+            let place = format!("own:{}", calendar.name);
+            match events::save(
+                &state,
+                &session,
+                &place,
+                None,
+                events::Change {
+                    fields,
+                    etag: None,
+                    schedule,
+                    uid: Some(uid.clone()),
+                },
+            )? {
+                Ok(name) => Ok(json!({"id": event_id(calendar, &name), "uid": uid})),
+                Err((status, message)) => Err(refusal(status, message).into()),
             }
-            Err((status, message)) => {
-                not_created.insert(creation_id, refusal(status, message));
-            }
-        }
+        });
     }
-    let mut updated = Map::new();
-    let mut not_updated = Map::new();
-    for (id, patch) in args
-        .get("update")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default()
-    {
+    for (id, value) in set::objects_arg(&args, "update") {
         let id = ctx.resolve_id(&id).unwrap_or(id);
-        let calendars = calendars(&conn)?;
-        let Some((calendar, object)) = find_event(&conn, &calendars, &id)? else {
-            not_updated.insert(id, set_error("notFound", "no such event"));
-            continue;
-        };
-        let (Some(patch), Some(before)) = (
-            patch.as_object(),
-            event_json(&calendar, &object, &account.owner, None),
-        ) else {
-            not_updated.insert(id, set_error("invalidPatch", "not an object"));
-            continue;
-        };
-        let mut event = before.clone();
-        if let Err(path) = apply_patch(&mut event, patch) {
-            not_updated.insert(
-                id,
-                set_error_properties("invalidPatch", "no such path", &[path.as_str()]),
-            );
-            continue;
-        }
-        let fixed: Vec<&str> = ["id", "uid", "calendarIds"]
-            .into_iter()
-            .filter(|key| event.get(*key) != before.get(*key))
-            .collect();
-        if !fixed.is_empty() {
-            not_updated.insert(
-                id,
-                set_error_properties(
+        outcome.update(ctx, id, |_, id| {
+            let calendars = calendars(&conn)?;
+            let Some((calendar, object)) = find_event(&conn, &calendars, id)? else {
+                return Err(set_error("notFound", "no such event").into());
+            };
+            let (Some(patch), Some(before)) = (
+                value.as_object(),
+                event_json(&calendar, &object, &account.owner, None),
+            ) else {
+                return Err(set_error("invalidPatch", "not an object").into());
+            };
+            let mut event = before.clone();
+            if let Err(path) = apply_patch(&mut event, patch) {
+                return Err(
+                    set_error_properties("invalidPatch", "no such path", &[path.as_str()]).into(),
+                );
+            }
+            let fixed: Vec<&str> = ["id", "uid", "calendarIds"]
+                .into_iter()
+                .filter(|key| event.get(*key) != before.get(*key))
+                .collect();
+            if !fixed.is_empty() {
+                return Err(set_error_properties(
                     "invalidProperties",
                     "cannot be changed (an event stays in its calendar)",
                     &fixed,
-                ),
-            );
-            continue;
-        }
-        let fields = match fields_from(&event, Some(&before)) {
-            Ok(fields) => fields,
-            Err(Unsupported(properties)) => {
-                not_updated.insert(id, unsupported(&properties));
-                continue;
+                )
+                .into());
             }
-        };
-        if let Err(message) = events::check(&fields) {
-            not_updated.insert(id, set_error("invalidProperties", message));
-            continue;
-        }
-        let place = format!("own:{}", calendar.name);
-        match events::save(
-            &state,
-            &session,
-            &place,
-            Some(&object.name),
-            events::Change {
-                fields,
-                etag: Some(object.etag.clone()),
-                schedule,
-                uid: None,
-            },
-        )? {
-            Ok(_) => {
-                updated.insert(id, Value::Null);
+            let fields = match fields_from(&event, Some(&before)) {
+                Ok(fields) => fields,
+                Err(Unsupported(properties)) => {
+                    return Err(unsupported(&properties).into());
+                }
+            };
+            if let Err(message) = events::check(&fields) {
+                return Err(set_error("invalidProperties", message).into());
             }
-            Err((status, message)) => {
-                not_updated.insert(id, refusal(status, message));
+            let place = format!("own:{}", calendar.name);
+            match events::save(
+                &state,
+                &session,
+                &place,
+                Some(&object.name),
+                events::Change {
+                    fields,
+                    etag: Some(object.etag.clone()),
+                    schedule,
+                    uid: None,
+                },
+            )? {
+                Ok(_) => Ok(()),
+                Err((status, message)) => Err(refusal(status, message).into()),
             }
-        }
+        });
     }
-    let mut destroyed = Vec::new();
-    let mut not_destroyed = Map::new();
     for id in ids_arg(ctx, &args, "destroy")?.unwrap_or_default() {
-        let calendars = calendars(&conn)?;
-        let Some((calendar, object)) = find_event(&conn, &calendars, &id)? else {
-            not_destroyed.insert(id, set_error("notFound", "no such event"));
-            continue;
-        };
-        let place = format!("own:{}", calendar.name);
-        match events::remove_event(&state, &session, &place, &object.name, None, schedule)? {
-            Ok(()) => destroyed.push(id),
-            Err((status, message)) => {
-                not_destroyed.insert(id, refusal(status, message));
+        outcome.destroy(ctx, id, |_, id| {
+            let calendars = calendars(&conn)?;
+            let Some((calendar, object)) = find_event(&conn, &calendars, id)? else {
+                return Err(set_error("notFound", "no such event").into());
+            };
+            let place = format!("own:{}", calendar.name);
+            match events::remove_event(&state, &session, &place, &object.name, None, schedule)? {
+                Ok(()) => Ok(()),
+                Err((status, message)) => Err(refusal(status, message).into()),
             }
-        }
+        });
     }
     ctx.touched(&account);
+    let new_state = set::state_or(ctx, &old_state, |_| Ok(events_state(&calendars(&conn)?)));
     Ok(vec![(
         "CalendarEvent/set".to_string(),
-        json!({
-            "accountId": account.id,
-            "oldState": old_state,
-            "newState": events_state(&calendars(&conn)?),
-            "created": null_if_empty(created),
-            "updated": null_if_empty(updated),
-            "destroyed": if destroyed.is_empty() { Value::Null } else { json!(destroyed) },
-            "notCreated": null_if_empty(not_created),
-            "notUpdated": null_if_empty(not_updated),
-            "notDestroyed": null_if_empty(not_destroyed),
-        }),
+        outcome.response(&account, &old_state, &new_state),
     )])
 }
 
