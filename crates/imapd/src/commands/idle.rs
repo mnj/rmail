@@ -1,11 +1,12 @@
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::AsyncWriteExt;
 
 use crate::{
-    AsyncStream, MAX_AUTHENTICATED_LINE_BYTES,
+    BoundedLine, ImapReader, MAX_LINE_BYTES,
     mailbox::{SelectedMailbox, SyncOptions},
+    read_bounded_line,
     response::{Response, Status, StatusLine},
     session::{AUTOLOGOUT_BYE, SIGNED_OUT_BYE, SignIns},
     sync_selected_mailbox,
@@ -30,7 +31,7 @@ pub(crate) enum Outcome {
 }
 
 pub(crate) async fn handle(
-    reader: &mut BufReader<Box<dyn AsyncStream + Send + 'static>>,
+    reader: &mut ImapReader,
     tag: &str,
     mail_root: &str,
     selected: &mut Option<SelectedMailbox>,
@@ -49,11 +50,10 @@ pub(crate) async fn handle(
     report_changes(reader, mail_root, selected, contexts, options, &mut notify).await?;
 
     let mut keepalive_elapsed = Duration::ZERO;
-    let mut line = Vec::new();
-    let mut line_too_long = false;
     loop {
-        match read_event(reader, &mut line, &mut line_too_long).await? {
-            ReadEvent::Line => {
+        let line = read_bounded_line(reader, MAX_LINE_BYTES);
+        match tokio::time::timeout(SYNC_INTERVAL, line).await {
+            Ok(Ok(BoundedLine::Line(line))) => {
                 let done = std::str::from_utf8(&line)
                     .ok()
                     .map(|line| line.trim_end_matches(['\r', '\n']))
@@ -66,8 +66,8 @@ pub(crate) async fn handle(
                 write(reader, response).await?;
                 return Ok(Outcome::Completed);
             }
-            ReadEvent::Eof => return Ok(Outcome::Disconnected),
-            ReadEvent::TooLong => {
+            Ok(Ok(BoundedLine::Eof)) => return Ok(Outcome::Disconnected),
+            Ok(Ok(BoundedLine::TooLong)) => {
                 write(
                     reader,
                     Response::new().status(StatusLine::tagged(tag, Status::Bad, "Expected DONE")),
@@ -75,7 +75,8 @@ pub(crate) async fn handle(
                 .await?;
                 return Ok(Outcome::Completed);
             }
-            ReadEvent::Tick => {
+            Ok(Err(error)) => return Err(error.into()),
+            Err(_) => {
                 if access.ended(db_path).await {
                     reader.get_mut().write_all(SIGNED_OUT_BYE).await?;
                     reader.get_mut().flush().await?;
@@ -104,7 +105,7 @@ pub(crate) async fn handle(
 }
 
 async fn report_changes(
-    reader: &mut BufReader<Box<dyn AsyncStream + Send + 'static>>,
+    reader: &mut ImapReader,
     mail_root: &str,
     selected: &mut Option<SelectedMailbox>,
     contexts: &mut UpdateContexts,
@@ -133,57 +134,7 @@ async fn report_changes(
     Ok(())
 }
 
-enum ReadEvent {
-    Line,
-    TooLong,
-    Eof,
-    Tick,
-}
-
-async fn read_event(
-    reader: &mut BufReader<Box<dyn AsyncStream + Send + 'static>>,
-    line: &mut Vec<u8>,
-    too_long: &mut bool,
-) -> std::io::Result<ReadEvent> {
-    loop {
-        let available = match tokio::time::timeout(SYNC_INTERVAL, reader.fill_buf()).await {
-            Ok(result) => result?,
-            Err(_) => return Ok(ReadEvent::Tick),
-        };
-        if available.is_empty() {
-            return Ok(ReadEvent::Eof);
-        }
-
-        let consume = available
-            .iter()
-            .position(|byte| *byte == b'\n')
-            .map(|index| index + 1)
-            .unwrap_or(available.len());
-        let found_newline = available.get(consume.saturating_sub(1)) == Some(&b'\n');
-        if !*too_long {
-            if line.len().saturating_add(consume) > MAX_AUTHENTICATED_LINE_BYTES {
-                *too_long = true;
-                line.clear();
-            } else {
-                line.extend_from_slice(&available[..consume]);
-            }
-        }
-        reader.consume(consume);
-
-        if found_newline {
-            return Ok(if *too_long {
-                ReadEvent::TooLong
-            } else {
-                ReadEvent::Line
-            });
-        }
-    }
-}
-
-async fn write(
-    reader: &mut BufReader<Box<dyn AsyncStream + Send + 'static>>,
-    response: Response,
-) -> Result<()> {
+async fn write(reader: &mut ImapReader, response: Response) -> Result<()> {
     reader
         .get_mut()
         .write_all(response.encode().as_bytes())

@@ -21,6 +21,7 @@ use tokio::sync::{Semaphore, watch};
 use tokio::time::timeout;
 
 use crate::RawStream;
+use crate::input::trailing_literal_marker;
 use crate::listener::accept_connection_from;
 use crate::tls::TlsContext;
 
@@ -88,10 +89,14 @@ pub(crate) async fn run_listener(
     }
 }
 
+const NON_SYNC_ONLY: &str = "literals must be non-synchronizing {n+}";
+
 #[derive(Debug)]
 enum ProtoError {
     /// Malformed command; the session continues.
     Syntax(&'static str),
+    /// It cannot be told where the next command begins; the session ends.
+    Lost(&'static str),
     /// A literal or line over the limits; the session ends.
     TooLarge,
     Closed,
@@ -189,9 +194,7 @@ fn tokenize(line: &[u8]) -> Result<(Vec<Arg>, Option<usize>), ProtoError> {
                 let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
                 let tail = &rest[digits..];
                 if digits == 0 || tail != b"+}" {
-                    return Err(ProtoError::Syntax(
-                        "literals must be non-synchronizing {n+}",
-                    ));
+                    return Err(ProtoError::Syntax(NON_SYNC_ONLY));
                 }
                 let size: usize = std::str::from_utf8(&rest[..digits])
                     .ok()
@@ -216,26 +219,43 @@ fn tokenize(line: &[u8]) -> Result<(Vec<Arg>, Option<usize>), ProtoError> {
     Ok((args, None))
 }
 
-/// All tokens of the next command, reading any literals it carries.
+/// All tokens of the next command, reading any literals it carries. Those of
+/// a malformed one come as well, and are read before it is refused: they are
+/// data, not commands.
 async fn read_tokens(reader: &mut Stream) -> Result<Vec<Arg>, ProtoError> {
     let mut all = Vec::new();
-    let mut literal_budget = MAX_SCRIPT_BYTES + 1024;
+    let mut malformed = None;
+    let mut budget = MAX_SCRIPT_BYTES + 2 * MAX_LINE_BYTES;
     loop {
         let line = read_line(reader).await?;
-        let (mut args, literal) = tokenize(&line)?;
-        all.append(&mut args);
-        let Some(size) = literal else {
-            return Ok(all);
-        };
-        if size > literal_budget {
-            return Err(ProtoError::TooLarge);
+        match tokenize(&line) {
+            Ok((mut args, _)) if malformed.is_none() => all.append(&mut args),
+            Ok(_) => {}
+            Err(ProtoError::Syntax(message)) => malformed = malformed.or(Some(message)),
+            Err(error) => return Err(error),
         }
-        literal_budget -= size;
-        let mut data = vec![0u8; size];
+        let Some(literal) = trailing_literal_marker(&line) else {
+            return match malformed {
+                Some(message) => Err(ProtoError::Syntax(message)),
+                None => Ok(all),
+            };
+        };
+        if !literal.non_sync {
+            // Nothing invites the client to send it, so it may come or not.
+            return Err(ProtoError::Lost(NON_SYNC_ONLY));
+        }
+        budget = budget
+            .checked_sub(line.len())
+            .and_then(|left| left.checked_sub(literal.size))
+            .ok_or(ProtoError::TooLarge)?;
+        let mut data = vec![0u8; literal.size];
         reader.read_exact(&mut data).await?;
+        if malformed.is_some() {
+            continue;
+        }
         all.push(Arg::Str(data));
         if all.len() > MAX_ARGS {
-            return Err(ProtoError::Syntax("too many arguments"));
+            malformed = Some("too many arguments");
         }
     }
 }
@@ -285,54 +305,64 @@ pub(crate) async fn serve(
         user: None,
         access: None,
     };
-    session.send_capabilities("rMail ManageSieve ready").await?;
-    loop {
-        let idle = if session.user.is_some() {
-            AUTHENTICATED_TIMEOUT
-        } else {
-            UNAUTHENTICATED_TIMEOUT
-        };
-        let tokens = match timeout(idle, read_tokens(&mut session.reader)).await {
-            Err(_) => {
-                session.send("BYE \"Idle timeout\"\r\n").await?;
-                return Ok(());
-            }
-            Ok(Ok(tokens)) => tokens,
-            Ok(Err(ProtoError::Syntax(message))) => {
-                session.send(&format!("NO {}\r\n", quote(message))).await?;
-                continue;
-            }
-            Ok(Err(ProtoError::TooLarge)) => {
-                session
-                    .send("BYE (QUOTA/MAXSIZE) \"Command too large\"\r\n")
-                    .await?;
-                return Ok(());
-            }
-            Ok(Err(ProtoError::Closed)) => return Ok(()),
-            Ok(Err(ProtoError::Io(error))) => return Err(error.into()),
-        };
-        let Some(first) = tokens.first() else {
-            session.send("NO \"Empty command\"\r\n").await?;
-            continue;
-        };
-        if let Some(access) = &mut session.access
-            && access.ended(Path::new(&session.db_path)).await
-        {
-            session
-                .send("BYE \"Signed out: the account or its password has changed\"\r\n")
-                .await?;
-            return Ok(());
-        }
-        let name = first.text().unwrap_or_default().to_ascii_uppercase();
-        let args = &tokens[1..];
-        match session.dispatch(&name, args).await? {
-            Flow::Continue => {}
-            Flow::Close => return Ok(()),
-        }
+    if session.run().await? {
+        rmail_common::net::close(&mut session.reader).await;
     }
+    Ok(())
 }
 
 impl Session {
+    /// Returns whether the client may still be sending something.
+    async fn run(&mut self) -> Result<bool> {
+        self.send_capabilities("rMail ManageSieve ready").await?;
+        loop {
+            let idle = if self.user.is_some() {
+                AUTHENTICATED_TIMEOUT
+            } else {
+                UNAUTHENTICATED_TIMEOUT
+            };
+            let tokens = match timeout(idle, read_tokens(&mut self.reader)).await {
+                Err(_) => {
+                    self.send("BYE \"Idle timeout\"\r\n").await?;
+                    return Ok(true);
+                }
+                Ok(Ok(tokens)) => tokens,
+                Ok(Err(ProtoError::Syntax(message))) => {
+                    self.send(&format!("NO {}\r\n", quote(message))).await?;
+                    continue;
+                }
+                Ok(Err(ProtoError::Lost(message))) => {
+                    self.send(&format!("BYE {}\r\n", quote(message))).await?;
+                    return Ok(true);
+                }
+                Ok(Err(ProtoError::TooLarge)) => {
+                    self.send("BYE (QUOTA/MAXSIZE) \"Command too large\"\r\n")
+                        .await?;
+                    return Ok(true);
+                }
+                Ok(Err(ProtoError::Closed)) => return Ok(true),
+                Ok(Err(ProtoError::Io(error))) => return Err(error.into()),
+            };
+            let Some(first) = tokens.first() else {
+                self.send("NO \"Empty command\"\r\n").await?;
+                continue;
+            };
+            if let Some(access) = &mut self.access
+                && access.ended(Path::new(&self.db_path)).await
+            {
+                self.send("BYE \"Signed out: the account or its password has changed\"\r\n")
+                    .await?;
+                return Ok(true);
+            }
+            let name = first.text().unwrap_or_default().to_ascii_uppercase();
+            let args = &tokens[1..];
+            match self.dispatch(&name, args).await? {
+                Flow::Continue => {}
+                Flow::Close => return Ok(name != "LOGOUT"),
+            }
+        }
+    }
+
     async fn send(&mut self, text: &str) -> Result<()> {
         self.reader.get_mut().write_all(text.as_bytes()).await?;
         self.reader.get_mut().flush().await?;
@@ -483,6 +513,10 @@ impl Session {
                         return Ok(Flow::Close);
                     }
                     // Unread literal bytes would otherwise be parsed as commands.
+                    Ok(Err(ProtoError::Lost(message))) => {
+                        self.send(&format!("BYE {}\r\n", quote(message))).await?;
+                        return Ok(Flow::Close);
+                    }
                     Ok(Err(ProtoError::TooLarge)) => {
                         self.send("BYE (QUOTA/MAXSIZE) \"Command too large\"\r\n")
                             .await?;
@@ -1155,6 +1189,63 @@ mod tests {
         assert!(out.contains("NO \"unterminated string\""), "{out}");
         assert!(out.contains("OK (TAG \"t1\") \"Done\""), "{out}");
         assert!(out.contains("OK \"Done\""), "{out}");
+    }
+
+    #[tokio::test]
+    async fn literals_of_malformed_commands_are_not_commands() {
+        let (_td, db) = setup();
+        let data = "NOOP \"smuggled\"\r\n";
+        let literal = format!("{{{}+}}\r\n{data}", data.len());
+        for command in [
+            format!("PUTSCRIPT \"a\\b\" {literal}"),
+            format!("PUTSCRIPT \"abc {literal}"),
+            format!("PUTSCRIPT {{x}} {literal}"),
+            format!("PUTSCRIPT {literal} \"abc {literal}"),
+            format!("PUTSCRIPT{} {literal}", " x".repeat(MAX_ARGS + 1)),
+            format!("PUTSCRIPT{}", format!(" {literal}").repeat(MAX_ARGS + 3)),
+            format!("NOSUCH {literal}"),
+            format!("AUTHENTICATE \"NOSUCH\" {literal}"),
+            format!("AUTHENTICATE \"PLAIN\"\r\n\"abc {literal}"),
+        ] {
+            let session = format!("{command}\r\nNOOP \"next\"\r\nLOGOUT\r\n");
+            let out = run_with(&db, LOOPBACK, &session).await;
+            assert!(!out.contains("smuggled"), "{command}: {out}");
+            assert!(out.contains("NO \""), "{command}: {out}");
+            assert!(out.contains("OK (TAG \"next\")"), "{command}: {out}");
+        }
+        // Whether the data of this one comes cannot be known, and that of
+        // these is too much to read.
+        for command in [
+            format!("NOOP {{{}}}\r\n{data}", data.len()),
+            format!("NOOP \"abc {{{}+}}\r\n{data}", MAX_SCRIPT_BYTES * 2),
+            format!("NOOP {{99999999999999999999999+}}\r\n{data}"),
+        ] {
+            let out = run_with(&db, LOOPBACK, &format!("{command}\r\n")).await;
+            assert!(out.contains("BYE "), "{command}: {out}");
+            assert!(!out.contains("smuggled"), "{command}: {out}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_last_answer_arrives() {
+        let (_td, db) = setup();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let task = tokio::spawn(serve(Box::new(server), None, None, db));
+        let mut data = b"PUTSCRIPT \"a\" {99999999+}\r\n".to_vec();
+        data.resize(200_000, b'x');
+        for _ in 0..2 {
+            client.write_all(&data).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        let mut answers = String::new();
+        client.read_to_string(&mut answers).await.unwrap();
+        assert!(answers.contains("\r\nBYE "), "{answers}");
+        drop(client);
+        task.await.unwrap().unwrap();
     }
 
     async fn read_until(reader: &mut (impl AsyncBufReadExt + Unpin), marker: &str) -> String {

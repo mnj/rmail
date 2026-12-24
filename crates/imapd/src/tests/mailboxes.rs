@@ -1376,7 +1376,7 @@ async fn imap4rev2_switches_mailbox_wire_format_append_and_search_rules() {
         .get_mut()
         .write_all(
             format!(
-                "A008 APPEND \"旅行 & Stuff\" UTF8 (~{{{}}})\r\n",
+                "A008 APPEND \"旅行 & Stuff\" UTF8 (~{{{}}}\r\n",
                 utf8_message.len()
             )
             .as_bytes(),
@@ -1388,7 +1388,7 @@ async fn imap4rev2_switches_mailbox_wire_format_append_and_search_rules() {
     assert!(continuation.contains("+ Ready"));
     reader
         .get_mut()
-        .write_all(utf8_message)
+        .write_all(&[utf8_message, b")\r\n"].concat())
         .await
         .expect("utf8 message");
     reader.get_mut().flush().await.expect("flush");

@@ -4,7 +4,25 @@ use socket2::{Domain, Protocol, Socket, Type};
 use std::future::Future;
 use std::net::SocketAddr;
 use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+
+/// How long, and how much, [`close`] still reads.
+const CLOSING_TIME: Duration = Duration::from_secs(10);
+const CLOSING_BYTES: u64 = 64 * 1024 * 1024;
+
+/// End a connection so that the last answer arrives. A socket that is closed
+/// with unread data resets the connection, and the answer is lost with it; so
+/// what the client still sends is dropped until it is done, within limits.
+pub async fn close(stream: &mut (impl AsyncRead + AsyncWrite + Unpin)) {
+    let closed = async {
+        stream.shutdown().await?;
+        let mut rest = stream.take(CLOSING_BYTES);
+        tokio::io::copy(&mut rest, &mut tokio::io::sink()).await
+    };
+    // Gone already, or it does not stop: there is nothing more to do for it.
+    let _ = tokio::time::timeout(CLOSING_TIME, closed).await;
+}
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct TcpListenerConfig {
@@ -131,8 +149,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::{
-        ACCEPT_RETRY_MAX, Duration, TcpListenerConfig, bind_tcp_listener,
-        bind_tcp_listener_with_config, retry_accept,
+        ACCEPT_RETRY_MAX, AsyncWriteExt, CLOSING_TIME, Duration, TcpListenerConfig,
+        bind_tcp_listener, bind_tcp_listener_with_config, close, retry_accept,
     };
 
     /// True when the host has no usable IPv6 (common in containers). The OS
@@ -142,6 +160,31 @@ mod tests {
         text.contains("Cannot assign requested address")
             || text.contains("Address family not supported")
             || text.contains("Network is unreachable")
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_does_not_stop_is_left_after_a_while() {
+        let (mut client, mut server) = tokio::io::duplex(1024);
+        let sending = tokio::spawn(async move {
+            while client.write_all(b"more").await.is_ok() {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        });
+        let begun = tokio::time::Instant::now();
+        close(&mut server).await;
+        assert_eq!(begun.elapsed(), CLOSING_TIME);
+        drop(server);
+        sending.await.unwrap();
+
+        // Without a break, only so much is read.
+        let (mut client, mut server) = tokio::io::duplex(1 << 20);
+        let data = vec![0; 1 << 20];
+        let sending = tokio::spawn(async move { while client.write_all(&data).await.is_ok() {} });
+        let begun = tokio::time::Instant::now();
+        close(&mut server).await;
+        assert!(begun.elapsed() < CLOSING_TIME);
+        drop(server);
+        sending.await.unwrap();
     }
 
     #[tokio::test]

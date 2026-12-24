@@ -20,20 +20,20 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, anyhow};
 use rmail_common::access::Access;
 use rmail_common::auth::ChannelBindings;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
 use crate::input::{
-    BoundedLine, CommandLiteralError, read_bounded_line, read_textual_command_literals,
+    BoundedLine, CommandLiteralError, Settled, read_bounded_line, read_textual_command_literals,
     trailing_literal_marker,
 };
 use crate::mailbox::{self, SelectedMailbox};
 use crate::transport::{self, AsyncStream, RawStream, SwitchableStream};
 use crate::{
-    MAX_AUTHENTICATED_LINE_BYTES, MAX_PREAUTH_LINE_BYTES, auth as sasl, commands, parser, response,
-    state, tls,
+    MAX_ANNOTATION_LITERAL_BYTES, MAX_LINE_BYTES, MAX_LITERAL_BYTES, auth as sasl, commands,
+    parser, response, state, tls,
 };
 
-pub(crate) type ImapReader = BufReader<Box<dyn AsyncStream + Send + 'static>>;
+pub(crate) use crate::input::ImapReader;
 
 /// Sent before closing an inactive session (RFC 3501 §5.4).
 pub(crate) const AUTOLOGOUT_BYE: &[u8] = b"* BYE Autologout; idle for too long\r\n";
@@ -232,7 +232,7 @@ async fn run_session(
         None => ChannelBindings::default(),
     };
     let stream: Box<dyn AsyncStream + Send + 'static> = Box::new(SwitchableStream::new(stream));
-    let mut reader = BufReader::new(stream);
+    let mut reader = ImapReader::new(stream);
     let mut session = Session {
         mail_root,
         tls_ctx,
@@ -261,19 +261,14 @@ async fn run_session(
     }
 
     loop {
-        let line_limit = if session.state.authenticated_mailbox.is_some() {
-            MAX_AUTHENTICATED_LINE_BYTES
-        } else {
-            MAX_PREAUTH_LINE_BYTES
-        };
         let timeouts = session.auth_policy.timeouts();
         let autologout = if session.state.authenticated_mailbox.is_some() {
             timeouts.authenticated
         } else {
             timeouts.unauthenticated
         };
-        let read =
-            tokio::time::timeout(autologout, session.next_command(&mut reader, line_limit)).await;
+        reader.patience = autologout;
+        let read = tokio::time::timeout(autologout, session.next_command(&mut reader)).await;
         let line = match read {
             Ok(result) => match result? {
                 Line::Command(line) => line,
@@ -425,9 +420,12 @@ async fn run_session(
 
         match session.dispatch(&mut reader, &call).await? {
             Flow::Continue => session.report_context_updates(&mut reader).await?,
+            // It said goodbye, so nothing more comes.
+            Flow::Close if matches!(call.command, parser::Command::Logout) => return Ok(()),
             Flow::Close => break,
         }
     }
+    rmail_common::net::close(&mut *reader).await;
     Ok(())
 }
 
@@ -591,7 +589,18 @@ impl Session {
 
     /// Read the next command line. With NOTIFY active, changes are reported
     /// while the client is quiet.
-    async fn next_command(&mut self, reader: &mut ImapReader, line_limit: usize) -> Result<Line> {
+    async fn next_command(&mut self, reader: &mut ImapReader) -> Result<Line> {
+        // Whatever became of the last command, its data is not a command.
+        let bye: &[u8] = match reader.settle(self.literal_limit()).await? {
+            Settled::Clean => b"",
+            Settled::TooLarge => b"* BYE The refused command has too much data to go on\r\n",
+            Settled::TooSlow => b"* BYE The data of the refused command takes too long\r\n",
+        };
+        if !bye.is_empty() {
+            imap_log!("info", "session_closed", { "peer": self.peer_label(), "encrypted": self.encrypted, "reason": "refused_data" });
+            write(reader, bye).await?;
+            return Ok(Line::End);
+        }
         while self.notify.is_some() {
             let input = tokio::time::timeout(commands::notify::POLL_INTERVAL, reader.fill_buf());
             if input.await.is_ok() {
@@ -603,12 +612,20 @@ impl Session {
             }
             self.poll_notifications(reader).await?;
         }
-        self.read_command(reader, line_limit).await
+        self.read_command(reader).await
+    }
+
+    /// What the literals of one command may add up to.
+    fn literal_limit(&self) -> usize {
+        match self.state.authenticated_mailbox {
+            Some(_) => rmail_common::message_size::max_stored_bytes(),
+            None => MAX_LITERAL_BYTES,
+        }
     }
 
     /// Read one command line and any textual literals it announces.
-    async fn read_command(&self, reader: &mut ImapReader, line_limit: usize) -> Result<Line> {
-        let line = match read_bounded_line(reader, line_limit).await {
+    async fn read_command(&self, reader: &mut ImapReader) -> Result<Line> {
+        let line = match read_bounded_line(reader, MAX_LINE_BYTES).await {
             Ok(BoundedLine::Line(line)) => line,
             Ok(BoundedLine::Eof) => {
                 imap_log!("info", "session_closed", { "peer": self.peer_label(), "encrypted": self.encrypted, "reason": "client_eof" });
@@ -632,27 +649,30 @@ impl Session {
         if streams_own_literals(&line) || trailing_literal_marker(&line).is_none() {
             return Ok(Line::Command(line));
         }
-        let rejection: &[u8] = match read_textual_command_literals(reader, line, line_limit).await {
+        // Messages may be larger, but these stay in memory.
+        let mut words = line.split(u8::is_ascii_whitespace);
+        let sets_metadata = words.nth(1).is_some_and(|name| {
+            self.state.authenticated_mailbox.is_some() && name.eq_ignore_ascii_case(b"SETMETADATA")
+        });
+        let limit = match sets_metadata {
+            true => MAX_ANNOTATION_LITERAL_BYTES,
+            false => MAX_LITERAL_BYTES,
+        };
+        // A client waits for the answer to its own command.
+        let tag = line.split(u8::is_ascii_whitespace).next();
+        let tag = tag.and_then(|tag| std::str::from_utf8(tag).ok());
+        let tag = tag.filter(|tag| parser::valid_tag(tag) && tag.len() <= 1024);
+        let tag = tag.unwrap_or("*").to_string();
+        let literals = read_textual_command_literals(reader, line, MAX_LINE_BYTES, limit).await;
+        let rejection = match literals {
             Ok(line) => return Ok(Line::Command(line)),
             Err(CommandLiteralError::Eof) => return Ok(Line::End),
             Err(CommandLiteralError::Io) => return Err(anyhow!("command literal read error")),
-            Err(CommandLiteralError::NonSyncLiteral8) => {
-                write(
-                    reader,
-                    b"* BYE Non-synchronizing literal8 desynchronized command stream\r\n",
-                )
-                .await?;
-                return Ok(Line::End);
-            }
-            Err(CommandLiteralError::TooLarge) => b"* BAD Command literal too large\r\n",
-            Err(CommandLiteralError::Literal8) => {
-                b"* BAD Literal8 is not valid for this command\r\n"
-            }
-            Err(CommandLiteralError::InvalidUtf8) => {
-                b"* BAD Textual command literal is not valid UTF-8\r\n"
-            }
+            Err(CommandLiteralError::TooLarge) => "Command literal too large",
+            Err(CommandLiteralError::Literal8) => "Literal8 is not valid for this command",
+            Err(CommandLiteralError::InvalidUtf8) => "Textual command literal is not valid UTF-8",
         };
-        write(reader, rejection).await?;
+        write(reader, format!("{tag} BAD {rejection}\r\n").as_bytes()).await?;
         Ok(Line::Skip)
     }
 
@@ -1002,9 +1022,9 @@ mod progress_tests {
     #[tokio::test(start_paused = true)]
     async fn long_commands_report_progress_until_they_finish() {
         let (server, mut client) = tokio::io::duplex(4096);
-        let mut reader: ImapReader = BufReader::new(Box::new(
-            crate::transport::SwitchableStream::new(Box::new(server)),
-        ));
+        let mut reader = ImapReader::new(Box::new(crate::transport::SwitchableStream::new(
+            Box::new(server),
+        )));
         let output = with_progress(&mut reader, "A1", async {
             tokio::time::sleep(std::time::Duration::from_secs(25)).await;
             7

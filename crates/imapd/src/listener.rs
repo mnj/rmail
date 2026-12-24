@@ -16,7 +16,7 @@ use tokio::time::timeout;
 use crate::session::{process_stream_with_policy, process_tls_stream};
 use crate::{auth, tls};
 
-const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
+pub(crate) const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub(crate) static CONNECTION_ATTEMPTS: Lazy<Mutex<HashMap<IpAddr, VecDeque<Instant>>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
