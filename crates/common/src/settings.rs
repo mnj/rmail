@@ -2367,6 +2367,24 @@ pub fn update_in(tx: &Transaction, changes: &BTreeMap<String, Value>) -> Result<
         return revision(tx);
     }
     let mut stored = load_all(tx)?;
+    let writes = apply(&mut stored, changes)?;
+    build_config(&placeholder_bootstrap(), &stored)?;
+    write_in(tx, &writes)
+}
+
+/// The configuration as it would be with `changes`, which are not stored.
+pub fn config_with(conn: &Connection, changes: &BTreeMap<String, Value>) -> Result<Config> {
+    let mut stored = load_all(conn)?;
+    apply(&mut stored, changes)?;
+    build_config(&placeholder_bootstrap(), &stored)
+}
+
+/// Make `changes` to the settings in `stored`, each after a look at whether it
+/// may be. Returns what there is to write, `None` for what goes away.
+fn apply(
+    stored: &mut BTreeMap<String, Value>,
+    changes: &BTreeMap<String, Value>,
+) -> Result<BTreeMap<String, Option<Value>>> {
     let mut writes = BTreeMap::new();
     for (key, value) in changes {
         if is_bootstrap(key) {
@@ -2401,9 +2419,7 @@ pub fn update_in(tx: &Transaction, changes: &BTreeMap<String, Value>) -> Result<
             writes.insert(key, None);
         }
     }
-    let bootstrap = placeholder_bootstrap();
-    build_config(&bootstrap, &stored)?;
-    write_in(tx, &writes)
+    Ok(writes)
 }
 
 /// How much a setting matters to an ordinary installation.

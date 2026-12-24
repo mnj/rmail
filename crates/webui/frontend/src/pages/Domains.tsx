@@ -62,15 +62,15 @@ function KeyRows({ keys, onChanged }: { keys: DkimKey[]; onChanged: () => void }
 
   return (
     <div className="tableScroll">
-      <table>
+      <table className="cardTable">
         <thead><tr><th>Selector</th><th>Algorithm</th><th>Created</th><th>ARC</th><th><span className="visuallyHidden">Actions</span></th></tr></thead>
         <tbody>
           {keys.map((key) => (
             <tr key={key.selector}>
-              <td className="nowrap"><strong>{key.selector}</strong></td>
+              <td className="nowrap cardTitle"><strong>{key.selector}</strong></td>
               <td><span className="pill">{key.algorithm === 'rsa' ? 'RSA' : 'Ed25519'}</span></td>
-              <td className="nowrap">{formatRelative(key.created_at)}</td>
-              <td>
+              <td className="nowrap" data-label="Created">{formatRelative(key.created_at)}</td>
+              <td data-label="ARC">
                 {key.arc
                   ? <span className="pill ok"><ShieldCheck size={13} /> Seals forwards</span>
                   : key.algorithm === 'rsa' ? <span className="muted">—</span> : <span className="muted">RSA only</span>}

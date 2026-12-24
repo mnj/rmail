@@ -317,6 +317,9 @@ export type SettingsView = {
       restart_available?: boolean;
     };
 
+/** Two services that would want the same address; the keys are of their settings. */
+export type Clash = { setting: string; other: string; address: string; other_address: string };
+
 export type CertificateInfo = { subject: string; names: string[]; issuer: string; not_before: number; not_after: number; serial: string; self_signed: boolean };
 export type AcmeRun = { trigger: string; dry_run: boolean; started_at: number; finished_at: number | null; ok: boolean | null; error: string | null; names: string[]; log: { at: number; message: string }[] };
 export type Certificates = {

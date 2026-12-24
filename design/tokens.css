@@ -1,11 +1,11 @@
-/* The design in names: every colour, size and duration the other files use.
-   Nothing in here is about webmail, so that the admin console can take it
-   over as it is.
+/* The design in names: every colour, size and duration that webmail and the
+   admin console use. Both builds take it from here, so nothing in it is about
+   one of the two.
 
    Colours are named for their job. Light and dark have the same names;
-   prefs.ts sets data-theme on <html> to one of the two, also when it follows
-   the system. contrast.test.ts holds them to 4.5:1 for text and 3:1 for the
-   edges of controls and the focus ring. */
+   each app sets data-theme on <html> to one of the two, also when it follows
+   the system. The contrast.test.ts of each holds them to 4.5:1 for text and
+   3:1 for the edges of controls, marks and the focus ring. */
 :root {
   color-scheme: light;
 
@@ -53,6 +53,10 @@
   --danger-line: #ecc0c3;
   --danger: #c41e3d;
   --danger-hover: #a31531;
+  /* A state as an icon, a dot or a bar, on what is read and on its own tint. */
+  --ok-mark: #3f7f45;
+  --warn-mark: #9a6b00;
+  --danger-mark: #c41e3d;
 
   --notice-bg: #2c2a26;
   --notice-ink: #f7f5ef;
@@ -131,6 +135,9 @@
   --danger-line: #67363c;
   --danger: #cb2a48;
   --danger-hover: #b01f3b;
+  --ok-mark: #74b56e;
+  --warn-mark: #e0b040;
+  --danger-mark: #f27a90;
   --notice-bg: #3b3935;
   --notice-ink: #f7f5ef;
   --notice-action: #f0b8a0;
@@ -139,6 +146,10 @@
   --shadow-menu: 0 0 0 1px rgb(255 255 255 / .06), 0 6px 20px rgb(0 0 0 / .5);
   --shadow-dialog: 0 0 0 1px rgb(255 255 255 / .06), 0 18px 48px rgb(0 0 0 / .6);
 }
+
+/* Until the app has started and says which: the system's own, so that nobody
+   who likes it dark is shown a white page first. */
+:root:not([data-theme]) { color-scheme: light dark; --canvas: Canvas; }
 
 @media (pointer: coarse) {
   :root { --control: 44px; --control-small: 44px; }

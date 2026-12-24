@@ -259,7 +259,7 @@ export function FeedbackProvider({ children }: { children: React.ReactNode }) {
       {pending && (
         <Modal title={pending.title} onClose={() => close(false)} footer={<>
           <button className="button" data-autofocus={pending.danger || undefined} onClick={() => close(false)}>Cancel</button>
-          <button className={`button ${pending.danger ? 'dangerSolid' : 'primary'}`} data-autofocus={!pending.danger || undefined} onClick={() => close(true)}>{pending.confirmLabel || 'Confirm'}</button>
+          <button className={`button ${pending.danger ? 'dangerSolid' : 'primary'}`} data-autofocus={!pending.danger || undefined} onClick={() => close(true)}>{pending.danger && <AlertTriangle size={16} aria-hidden="true" />}{pending.confirmLabel || 'Confirm'}</button>
         </>}>
           <div className="confirmBody">{pending.message}</div>
         </Modal>

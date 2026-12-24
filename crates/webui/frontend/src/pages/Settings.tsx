@@ -1,6 +1,6 @@
-import { useMemo, useState } from 'react';
-import { RefreshCw, RotateCcw, Save, Search } from 'lucide-react';
-import { api, Setting, SettingsView } from '../api';
+import { useEffect, useMemo, useState } from 'react';
+import { AlertTriangle, RefreshCw, RotateCcw, Save, Search } from 'lucide-react';
+import { api, Clash, Setting, SettingsView } from '../api';
 import { Action, Empty, ErrorBanner, invalidate, Toggle, useFeedback, useResource, useUnsavedChanges } from '../ui';
 
 /** Draft edits keyed by setting key. `null` means "reset to default". */
@@ -25,14 +25,14 @@ function describe(value: unknown): string {
 
 /** Ids that tie a setting's label and help text to its control, wherever the two are laid out. */
 export function settingIds(setting: Setting) {
-  return { label: `setting-label-${setting.key}`, help: `setting-help-${setting.key}` };
+  return { label: `setting-label-${setting.key}`, help: `setting-help-${setting.key}`, warning: `setting-warning-${setting.key}` };
 }
 
 /** The control alone; the page renders the label and help with the ids from `settingIds`. */
-export function SettingControl({ setting, value, onChange, labels }: { setting: Setting; value: unknown; onChange: (value: unknown) => void; labels?: Record<string, string> }) {
+export function SettingControl({ setting, value, onChange, labels, warned }: { setting: Setting; value: unknown; onChange: (value: unknown) => void; labels?: Record<string, string>; warned?: boolean }) {
   const kind = setting.kind;
   const ids = settingIds(setting);
-  const named = { 'aria-labelledby': ids.label, 'aria-describedby': ids.help };
+  const named = { 'aria-labelledby': ids.label, 'aria-describedby': warned ? `${ids.warning} ${ids.help}` : ids.help };
   const effective = value ?? setting.default;
   switch (kind.type) {
     case 'bool':
@@ -168,6 +168,40 @@ export function RestartNotice({ view, onRestarted }: { view: SettingsView; onRes
   );
 }
 
+/** What services would be in each other's way if these drafts were saved, as the server sees it. */
+function useClashes(drafts: Drafts): Clash[] {
+  const [clashes, setClashes] = useState<Clash[]>([]);
+  const changes = JSON.stringify(Object.fromEntries(Object.entries(drafts).filter(([key]) => /^global\.(listeners|tcp_listener)\./.test(key))));
+  useEffect(() => {
+    let current = true;
+    const show = (found: Clash[]) => { if (current) setClashes(found); };
+    // Once the typing stops; half an address is no answer to anything.
+    const timer = window.setTimeout(() => api<Clash[]>('/api/settings/clashes', 'POST', { changes: JSON.parse(changes) }).then(show, () => show([])), 300);
+    return () => { current = false; window.clearTimeout(timer); };
+  }, [changes]);
+  return clashes;
+}
+
+function ClashWarning({ clashes, id, labelOf }: { clashes: Clash[]; id: string; labelOf: (key: string) => string }) {
+  if (!clashes.length) return null;
+  return (
+    <div className="fieldWarning" id={id} role="status">
+      <AlertTriangle size={14} aria-hidden="true" />
+      <div>
+        {clashes.map(({ setting, address, other, other_address }) => (
+          <div key={`${address} ${other} ${other_address}`}>
+            {setting === other
+              ? <>{address} and {other_address} take the same connections, so {labelOf(setting)} would not start with both.</>
+              : address === other_address
+                ? <>{labelOf(setting)} and {labelOf(other)} would both use {address}, and one of them would not start.</>
+                : <>{labelOf(setting)} on {address} and {labelOf(other)} on {other_address} take the same connections, and one of them would not start.</>}
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
 export function SettingsPage() {
   const { run, confirm, notify } = useFeedback();
   const resource = useResource(() => api<SettingsView>('/api/settings'), [], undefined, 'settings');
@@ -181,6 +215,8 @@ export function SettingsPage() {
   // Certificate settings have their own page.
   const settings = view ? view.settings.filter((setting) => setting.group !== 'acme') : [];
   const dirtyKeys = Object.keys(drafts);
+  const clashes = useClashes(drafts);
+  const labelOf = (key: string) => settings.find((setting) => setting.key === key)?.label ?? key;
   useUnsavedChanges(dirtyKeys.length);
 
   const visible = useMemo(() => {
@@ -266,6 +302,7 @@ export function SettingsPage() {
                     {rows.map((setting) => {
                       const draft = setting.key in drafts;
                       const current = valueOf(setting);
+                      const clashing = clashes.filter((clash) => clash.setting === setting.key);
                       const custom = draft ? drafts[setting.key] !== null : setting.is_set;
                       return (
                         <div className={`settingRow ${draft ? 'dirty' : ''}`} key={setting.key}>
@@ -278,7 +315,8 @@ export function SettingsPage() {
                             <small><code>{setting.key}</code> · {setting.services.length ? `applies to ${setting.services.join(', ')} on restart` : 'applies immediately'}{setting.kind.type !== 'secret' && setting.default !== null && setting.default !== undefined ? ` · default ${describe(setting.default)}` : ''}</small>
                           </div>
                           <div className="settingControl">
-                            <SettingControl setting={setting} value={current === null ? undefined : current} onChange={(value) => change(setting, value)} />
+                            <SettingControl setting={setting} value={current === null ? undefined : current} onChange={(value) => change(setting, value)} warned={clashing.length > 0} />
+                            <ClashWarning clashes={clashing} id={settingIds(setting).warning} labelOf={labelOf} />
                             {custom && !draft && <button className="linkButton" onClick={() => reset(setting)}><RotateCcw size={13} /> {setting.kind.type === 'secret' ? 'Clear' : 'Reset to default'}</button>}
                             {draft && <button className="linkButton" onClick={() => setDrafts((all) => { const next = { ...all }; delete next[setting.key]; return next; })}>Undo</button>}
                           </div>

@@ -2923,6 +2923,7 @@ mod tests {
         // Creating the account is all there is, whoever asks.
         for (method, path) in [
             ("GET", "/api/settings"),
+            ("POST", "/api/settings/clashes"),
             ("GET", "/api/accounts"),
             ("POST", "/api/accounts"),
             ("POST", "/api/admin/credentials"),
@@ -2987,6 +2988,42 @@ mod tests {
         assert!(
             !settings.contains("argon2"),
             "admin hash leaked: {settings}"
+        );
+
+        // Two services on one address: said, but nothing is stored or refused.
+        let ask = async |body: &str| {
+            send_to_state(
+                state.clone(),
+                "t",
+                format!(
+                    "POST /api/settings/clashes HTTP/1.1\r\nX-Rmail-Admin: 1\r\nCookie: {cookie}\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                ),
+            )
+            .await
+        };
+        let none = ask(r#"{"changes":{}}"#).await;
+        assert!(none.starts_with("HTTP/1.1 200"), "{none}");
+        assert!(none.ends_with("\r\n\r\n[]"), "{none}");
+        let both = ask(r#"{"changes":{"global.listeners.http":["127.0.0.1:80"],"global.listeners.webmail":["0.0.0.0:80"]}}"#).await;
+        assert!(both.starts_with("HTTP/1.1 200"), "{both}");
+        assert!(
+            both.contains(r#""setting":"global.listeners.webmail""#),
+            "{both}"
+        );
+        assert!(
+            both.contains(r#""other":"global.listeners.webmail""#),
+            "{both}"
+        );
+        let half = ask(r#"{"changes":{"global.listeners.http":["127.0.0"]}}"#).await;
+        assert!(half.starts_with("HTTP/1.1 422"), "{half}");
+        assert_eq!(
+            rmail_common::settings::get(
+                &rmail_common::settings::open(&db).unwrap(),
+                "global.listeners.webmail"
+            )
+            .unwrap(),
+            None
         );
 
         let body = r#"{"changes":{"security.smtp_max_recipients":0}}"#;

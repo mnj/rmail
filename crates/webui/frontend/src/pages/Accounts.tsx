@@ -209,13 +209,13 @@ function SharingPanel() {
       <ErrorBanner error={shares.error} />
       {shares.data && shares.data.length > 0 && (
         <div className="tableScroll">
-          <table>
+          <table className="cardTable">
             <thead><tr><th>Folder</th><th>Shared with</th><th>Access</th><th><span className="visuallyHidden">Actions</span></th></tr></thead>
             <tbody>
               {shares.data.map((share) => (
                 <tr key={`${share.owner} ${share.mailbox_id} ${share.grantee}`}>
-                  <td><strong>{share.folder === 'INBOX' ? 'Inbox' : share.folder}</strong><small>{share.owner}</small></td>
-                  <td>{share.grantee}</td>
+                  <td className="cardTitle"><strong>{share.folder === 'INBOX' ? 'Inbox' : share.folder}</strong><small>{share.owner}</small></td>
+                  <td data-label="Shared with">{share.grantee}</td>
                   <td><span className="pill" title={`RFC 4314 rights: ${share.rights}`}>{describeRights(share.rights)}</span></td>
                   <td className="rowActions"><IconButton danger label={`Stop sharing ${share.folder} with ${share.grantee}`} onClick={() => revoke(share)}><Trash2 size={15} /></IconButton></td>
                 </tr>
@@ -337,14 +337,14 @@ function RetentionPanel() {
       <ErrorBanner error={policy.error} />
       {policy.data && policy.data.domains.length > 0 && (
         <div className="tableScroll">
-          <table>
+          <table className="cardTable">
             <thead><tr><th>Domain</th>{retentionFields.map((f) => <th key={f.key}>{f.label}</th>)}<th /></tr></thead>
             <tbody>
               {policy.data.domains.map((saved) => (
                 <tr key={saved.domain}>
                   <td><strong>{saved.domain}</strong></td>
                   {retentionFields.map((f) => (
-                    <td key={f.key}><input aria-label={`${f.label} days for ${saved.domain}`} type="number" min={1} max={36500} placeholder="Keep" style={{ width: '6.5em' }}
+                    <td key={f.key} data-label={f.label}><input aria-label={`${f.label} days for ${saved.domain}`} type="number" min={1} max={36500} placeholder="Keep" style={{ width: '6.5em' }}
                       value={value(saved.domain, f.key, saved[f.key])}
                       onChange={(event) => setDrafts((all) => ({ ...all, [saved.domain]: { ...all[saved.domain], [f.key]: event.target.value } }))} /></td>
                   ))}
@@ -376,7 +376,7 @@ function JournalPanel() {
       <ErrorBanner error={policy.error} />
       {policy.data && policy.data.domains.length > 0 && (
         <div className="tableScroll">
-          <table>
+          <table className="cardTable">
             <thead><tr><th>Domain</th><th>Archive mailbox</th><th /></tr></thead>
             <tbody>
               {policy.data.domains.map(({ domain, archive }) => (
@@ -413,13 +413,13 @@ function DavSharingPanel() {
       <ErrorBanner error={shares.error} />
       {shares.data && shares.data.length > 0 && (
         <div className="tableScroll">
-          <table>
+          <table className="cardTable">
             <thead><tr><th>Collection</th><th>Shared with</th><th>Access</th><th><span className="visuallyHidden">Actions</span></th></tr></thead>
             <tbody>
               {shares.data.map((share) => (
                 <tr key={`${share.owner} ${share.collection_id} ${share.grantee}`}>
-                  <td><strong>{share.name}</strong><small>{davKind[share.kind]} of {share.owner}</small></td>
-                  <td>{share.grantee}</td>
+                  <td className="cardTitle"><strong>{share.name}</strong><small>{davKind[share.kind]} of {share.owner}</small></td>
+                  <td data-label="Shared with">{share.grantee}</td>
                   <td><span className="pill">{share.access === 'read' ? 'Read only' : 'Read and change'}</span></td>
                   <td className="rowActions"><IconButton danger label={`Stop sharing ${share.name} with ${share.grantee}`} onClick={() => revoke(share)}><Trash2 size={15} /></IconButton></td>
                 </tr>

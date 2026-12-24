@@ -251,13 +251,13 @@ export function RoutingPage() {
           </>}
         >
           <div className="tableScroll">
-            <table>
+            <table className="cardTable">
               <thead><tr><th>Alias</th><th>Delivers to</th><th><span className="visuallyHidden">Actions</span></th></tr></thead>
               <tbody>
                 {!data && !routing.error && <SkeletonRows rows={3} cols={3} />}
                 {aliases.map((row) => (
                   <tr key={row.address}>
-                    <td className="nowrap"><strong>{row.address}</strong></td>
+                    <td className="nowrap cardTitle"><strong>{row.address}</strong></td>
                     <td><div className="tagList">{row.targets.map((target) => <Target key={target} address={target} local={local} />)}</div></td>
                     <td className="rowActions">
                       <IconButton label={`Edit ${row.address}`} onClick={() => setAliasEdit({ mode: 'edit', address: row.address, targets: row.targets })}><Pencil size={15} /></IconButton>
@@ -277,13 +277,13 @@ export function RoutingPage() {
           actions={<button className="button" onClick={() => setCatchallEdit({ mode: 'create' })}><Plus size={16} />New catchall</button>}
         >
           <div className="tableScroll">
-          <table>
+          <table className="cardTable">
             <thead><tr><th>Domain</th><th>Delivers to</th><th><span className="visuallyHidden">Actions</span></th></tr></thead>
             <tbody>
               {!data && !routing.error && <SkeletonRows rows={1} cols={3} />}
               {data?.catchalls.map((row) => (
                 <tr key={row.domain}>
-                  <td className="nowrap"><strong>@{row.domain}</strong></td>
+                  <td className="nowrap cardTitle"><strong>@{row.domain}</strong></td>
                   <td><Target address={row.target} local={local} /></td>
                   <td className="rowActions">
                     <IconButton label={`Edit catchall for ${row.domain}`} onClick={() => setCatchallEdit({ mode: 'edit', domain: row.domain, target: row.target })}><Pencil size={15} /></IconButton>
@@ -302,13 +302,13 @@ export function RoutingPage() {
           actions={<button className="button" onClick={() => setRouteEdit({ mode: 'create' })}><Plus size={16} />New route</button>}
         >
           <div className="tableScroll">
-          <table>
+          <table className="cardTable">
             <thead><tr><th>Recipient domain</th><th>Route</th><th><span className="visuallyHidden">Actions</span></th></tr></thead>
             <tbody>
               {!data && !routing.error && <SkeletonRows rows={1} cols={3} />}
               {data?.routes.map((route) => (
                 <tr key={route.domain}>
-                  <td className="nowrap"><strong>{route.domain === '*' ? 'All other domains' : route.domain}</strong></td>
+                  <td className="nowrap cardTitle"><strong>{route.domain === '*' ? 'All other domains' : route.domain}</strong></td>
                   <td>{route.action === 'relay'
                     ? <>Relay <code>{route.host}:{route.port}</code>{route.implicit_tls ? ' · implicit TLS' : ''}{route.username ? <> · as <code>{route.username}</code></> : ''}{route.auth_failure && <> <span className="pill error" title={route.auth_failure.error}>Login refused {formatRelative(route.auth_failure.since)}</span></>}</>
                     : <>Refuse: <code>{route.reply}</code></>}</td>
