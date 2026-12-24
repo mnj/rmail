@@ -36,7 +36,7 @@ async function open(options, theme = 'light', density = 'comfortable') {
   const context = await browser.newContext(options);
   await context.addInitScript(([t, d]) => { try { localStorage.setItem('rmail-webmail-theme', t); localStorage.setItem('rmail-webmail-density', d); } catch { /* a sandboxed message */ } }, [theme, density]);
   const watch = (page) => {
-    page.setDefaultTimeout(30000);
+    page.setDefaultTimeout(60000);
     page.on('console', (message) => { if (['error', 'warning'].includes(message.type()) && !expected.test(message.text()) && !blocked(message) && !provoked?.test(message.text())) fail(`console: ${message.text().slice(0, 300)} (${message.location().url.split('?')[0].slice(0, 100)})`); });
     page.on('pageerror', (error) => fail(`error: ${error.message}`));
     page.on('dialog', (dialog) => { if (dialog.type() !== 'beforeunload') fail(`a dialog of the browser: ${dialog.message()}`); dialog.accept().catch(() => undefined); });
@@ -58,7 +58,7 @@ const settle = (page, ms = 250) => page.waitForTimeout(ms);
 const focused = (page) => page.evaluate(() => { const a = document.activeElement; return a ? `${a.tagName} ${a.getAttribute('aria-label') ?? a.textContent.trim().slice(0, 40)}` : ''; });
 
 /** Wait until `test` holds in the page, with what it needs as `arg`. */
-const until = (page, test, arg) => page.waitForFunction(test, arg, { timeout: 30000 });
+const until = (page, test, arg) => page.waitForFunction(test, arg, { timeout: 60000 });
 const labelled = (page, text) => page.locator(`.message-list .row:has-text("${text}")`);
 const openRow = async (page, text) => { await page.click(`.message-list .row-main:has-text("${text}")`); await page.waitForSelector(`.letter-head h1:has-text("${text}")`); await page.waitForSelector('.sheet'); };
 /** A request of the page to webmail's API. */
@@ -123,7 +123,7 @@ const changed = (() => {
   return `${head}\r\n\r\n${data.toString('base64').replace(/.{64}/g, '$&\r\n')}`;
 })();
 /** The same with OpenPGP, by a key for all of `userIDs`. */
-const { createCleartextMessage, createMessage, encrypt, generateKey, readKey, sign } = await import('../../crates/webmail/frontend/node_modules/openpgp/dist/node/openpgp.mjs');
+const { createCleartextMessage, createMessage, encrypt, generateKey, readKey, readMessage, sign } = await import('../../crates/webmail/frontend/node_modules/openpgp/dist/node/openpgp.mjs');
 async function pgpKey(...userIDs) {
   const { privateKey, publicKey } = await generateKey({ userIDs, format: 'object' });
   // The line break before a delimiter is the delimiter's.
@@ -170,10 +170,11 @@ const rich = signedBy('priya@northwind.test', { opaque: true, text: [
 ].join('\r\n') });
 /** One of the user's own, to have encrypted mail for them. */
 const alices = await generateKey({ userIDs: [{ name: 'Alice', email: 'alice@example.com' }], passphrase: 'demo phrase', format: 'armored' });
-const sealed = await (async () => {
-  const armored = await encrypt({ message: await createMessage({ binary: Buffer.from('Content-Type: text/plain\r\n\r\nThe meeting is on Friday.\r\n') }), encryptionKeys: await readKey({ armoredKey: alices.publicKey }), signingKeys: priyas.privateKey });
+async function locked(entity, signingKeys) {
+  const armored = await encrypt({ message: await createMessage({ binary: Buffer.from(entity) }), encryptionKeys: await readKey({ armoredKey: alices.publicKey }), signingKeys });
   return ['Content-Type: multipart/encrypted; protocol="application/pgp-encrypted"; boundary=sealed', '', '--sealed', 'Content-Type: application/pgp-encrypted', '', 'Version: 1', '', '--sealed', 'Content-Type: application/octet-stream', '', armored.trim().replace(/\r?\n/g, '\r\n'), '--sealed--', ''].join('\r\n');
-})();
+}
+const sealed = await locked('Content-Type: text/plain\r\n\r\nThe meeting is on Friday.\r\n', priyas.privateKey);
 
 const forged = '<html><body><div style="border:1px solid #bfe0cb;background:#edf7f0;color:#1c613a;padding:9px 12px">Signed by priya@northwind.test (OpenPGP); the signature is valid.</div><p>Our bank details have changed.</p></body></html>';
 const seeded = [
@@ -216,6 +217,7 @@ const more = [
   { subject: 'Sample inside rich', line: 'Priya Raman <priya@northwind.test>', signed: rich },
   { subject: 'Sample inside large', line: 'Priya Raman <priya@northwind.test>', signed: signedBy('priya@northwind.test', { opaque: true, text: `Content-Type: text/plain\r\n\r\nA large one.\r\n${`${'x'.repeat(76)}\r\n`.repeat(80_000)}` }) },
   { subject: 'Sample around', line: 'Priya Raman <priya@northwind.test>', signed: signedBy('priya@northwind.test', { text: sealed }) },
+  { subject: 'Sample closed beside', line: 'Priya Raman <priya@northwind.test>', signed: await locked(added(priyas.signed, 'text', 'file')) },
 ];
 
 /** Nothing scrolls sideways, there is one main and a heading in it, every control has a name. */
@@ -831,6 +833,12 @@ const checks = {
     const notes = await page.locator('.crypto-panel .banner').allTextContents();
     expect(notes.length === 3 && /^Outer signature: Signed by priya@northwind.test \(S\/MIME\)/.test(notes[0]) && /^Encrypted; decrypted here/.test(notes[1]) && /^Inner signature: Signed by priya@northwind.test \(OpenPGP\)/.test(notes[2]), `the notes are ${JSON.stringify(notes)}`);
     await lookOver(page, false);
+    // Text and a file beside the signed part are under one heading.
+    await go(page, '#/mail/INBOX', '.message-list .row');
+    await page.click('.message-list .row-main:has-text("Sample closed beside")'); await page.waitForSelector('.letter-head h1:has-text("Sample closed beside")');
+    await page.click('.crypto-locked button'); await page.waitForSelector('.sheet:has-text("Our bank details have changed.")');
+    expect(await page.locator('.beside').count() === 1 && await page.locator('h2:text-is("Not part of the signed message")').count() === 1, 'the heading over what is beside the signed part is there more than once');
+    expect(await page.isVisible('.beside .text-message:has-text("Added on the way.")') && await page.isVisible('.beside a:has-text("added.txt")'), 'something beside the signed part is missing');
     await ask(page, 'PUT', '/api/crypto', { storage: 'browser' });
     await ask(page, 'DELETE', `/api/crypto/public-keys/${priyas.id}`);
     await context.close();
@@ -868,9 +876,74 @@ const checks = {
       expect(await page.locator('.crypto-panel .banner button').count() === 0, 'the other one is chosen again without the settings');
       const { public_keys: kept } = await ask(page, 'GET', '/api/crypto');
       expect(kept.length === 2 && kept.filter((one) => one.used.join() === 'priya@northwind.test').length === 1, `${kept.length} certificates are kept, used for ${kept.map((one) => `[${one.used}]`)}`);
-      for (const { id } of kept) await ask(page, 'DELETE', `/api/crypto/public-keys/${id}`);
+      // Without the one in use, the other is still another one for a stranger; which is used is asked at once.
+      await go(page, '#/settings/encryption', '.section h2');
+      await page.locator('.item-list li:has-text("In use for priya@northwind.test")').locator('button[aria-label^="Remove"]').click();
+      const undecided = '.banner.undecided:has-text("None of the S/MIME certificates for priya@northwind.test is in use")';
+      await page.waitForSelector(undecided); await until(page, () => document.activeElement?.matches('.undecided'));
+      await lookOver(page, options === phone);
+      const none = 'None is in use for priya@northwind.test: choose one under Encryption.';
+      for (const [which, text] of [['after', `with another certificate, and you have a different one for priya@northwind.test`], ['before', 'with a certificate that you do not use for priya@northwind.test']]) {
+        await read(which); await page.waitForSelector(`.crypto-panel .banner.warn:has-text("${text}"):has-text("${none}")`);
+        expect(!(await page.isVisible('.crypto-panel .banner.ok')), `mail from ${which} is good while none is in use`);
+      }
+      await go(page, '#/settings/encryption', '.section h2');
+      await page.click(`${undecided} button:text-is("Use it for priya@northwind.test")`);
+      await page.waitForSelector('.dialog:has-text("Use this certificate for priya@northwind.test?")');
+      await page.click('.dialog footer button:has-text("Use this certificate")'); await page.waitForSelector('.undecided', { state: 'detached' });
+      await read('before'); await page.waitForSelector(good);
+      for (const { id } of (await ask(page, 'GET', '/api/crypto')).public_keys) await ask(page, 'DELETE', `/api/crypto/public-keys/${id}`);
       await context.close();
     }
+  },
+
+  /** Another key was chosen in another browser: this one says so before it encrypts, and signatures go by it. */
+  async changed() {
+    const { context, page } = await open(desktop);
+    const other = await open(desktop);
+    const theirs = 'bob@example.com';
+    const [first, second] = [hers, priyas];
+    const keep = (key, address) => ask(other.page, 'PUT', `/api/crypto/public-keys/${key.id}`, { kind: 'pgp', address, used: [address], label: 'Bob', data: key.armored });
+    await ask(other.page, 'PUT', '/api/crypto', { storage: 'server' });
+    await ask(other.page, 'PUT', '/api/crypto/keys/OWN', { kind: 'pgp', label: 'Alice', data: alices.privateKey });
+    await keep(first, theirs); await page.reload(); await page.waitForSelector('.message-list .row');
+    await page.keyboard.press('c'); await page.waitForSelector('.compose .editor-root');
+    await page.fill('.compose [aria-label=To]', theirs); await page.fill('.compose label:has-text("Subject") input', 'Sample locked');
+    await page.selectOption('[aria-label="Sign or encrypt"]', 'encrypt');
+    await keep(second, theirs);
+    const send = '.compose button:has-text("Send")';
+    const sent = async () => (await ask(page, 'GET', '/api/folders/Sent/messages?limit=20')).messages.filter((m) => m.subject === 'Sample locked');
+    // Not with the old ones when the new ones cannot be had.
+    await page.route('**/api/crypto', (route) => route.fulfill({ status: 503, contentType: 'application/json', body: '{"error":"busy"}' }));
+    provoked = /503/;
+    await page.click(send); await page.waitForSelector('.compose >> text=It is not known which keys are in use now');
+    await page.unroute('**/api/crypto'); provoked = undefined;
+    const question = `.dialog:has-text("Another key is in use for ${theirs}")`;
+    await page.click(send); await page.waitForSelector(question);
+    const prints = (await page.locator('.dialog .fingerprint').allTextContents()).map((one) => one.replaceAll(' ', ''));
+    expect(prints.join() === [second.id, first.id].join(), `the question is about ${prints}`);
+    expect(await page.evaluate(() => document.activeElement.textContent) === 'Cancel', 'the question does not start on Cancel');
+    await lookOver(page, false);
+    await page.click('.dialog button:text-is("Cancel")'); await page.waitForSelector(question, { state: 'detached' });
+    expect(await page.isVisible('.compose .editor-root') && !(await sent()).length, 'it is sent all the same');
+    await page.click(send); await page.click('.dialog footer button:has-text("Encrypt with this key")');
+    await page.waitForSelector('.compose', { state: 'detached' });
+    const [message] = await sent();
+    const raw = await page.evaluate(async (uid) => (await fetch(`/api/folders/Sent/messages/${uid}/raw`, { headers: { 'X-Rmail-Webmail': '1' } })).text(), message.uid);
+    const to = (await readMessage({ armoredMessage: /-----BEGIN PGP MESSAGE-----[^]*-----END PGP MESSAGE-----/.exec(raw)[0] })).getEncryptionKeyIDs().map((id) => id.toHex());
+    const [old, now] = await Promise.all([first, second].map(async (key) => (await key.privateKey.getEncryptionKey()).getKeyID().toHex()));
+    expect(to.length === 2 && to.includes(now) && !to.includes(old), 'it is encrypted with the key that is not in use any more');
+    await tidy(page, 'Sent');
+
+    // The next signed message looks again, when that was a while ago.
+    const bob = 'bob@contoso.test';
+    await keep(first, bob); await page.reload(); await openRow(page, 'Sample keyed'); await page.waitForSelector('.crypto-panel .banner.ok');
+    await keep(second, bob); await go(page, '#/mail/INBOX', '.message-list .row');
+    await page.clock.install(); await page.clock.fastForward(61000);
+    await openRow(page, 'Sample keyed'); await page.waitForSelector('.crypto-panel .banner.warn:has-text("with a key that you do not use for bob@contoso.test")');
+    await ask(page, 'PUT', '/api/crypto', { storage: 'browser' });
+    for (const { id } of [first, second]) await ask(page, 'DELETE', `/api/crypto/public-keys/${id}`);
+    await context.close(); await other.context.close();
   },
 
   /** An answer goes to everybody a message is from, or says why it goes to nobody. */

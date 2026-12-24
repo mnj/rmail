@@ -1838,7 +1838,11 @@ under **Encryption** in webmail. Nothing needs enabling.
   whatever dates it gives itself. Mail to the address is encrypted with that one, and only its
   signatures count as the address's. The others stay in the list under **Encryption**, which shows
   what each one is used for and can put it to use again. When the one in use is deleted, none is in
-  use until another is chosen. For databases from before this rule it is the one added last. A
+  use until another is chosen, which webmail asks for there. While any is kept for an address, in use
+  or not, somebody else's never counts as the address's. Before it encrypts, webmail loads the keys
+  again: when another one is in use than when the message was begun, it asks first, and when they
+  cannot be loaded, nothing is sent. Opening a signed message
+  loads them again as well when that was more than a minute ago, and the note follows. For databases from before this rule it is the one added last. A
   certificate that is only good for signatures can be kept, but mail to its owner cannot be encrypted
   while it is in use. Where there is no key to encrypt with, the message says whose is missing.
   Signing with S/MIME uses the certificate for the From address.
