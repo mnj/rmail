@@ -747,6 +747,10 @@ fn retry_backoff_seconds(attempts: u32, enhanced_status: Option<&str>, longest: 
     delay.min(longest)
 }
 
+/// How soon to try again when a mailbox or database of this server was in use
+/// by somebody else, which is a matter of moments.
+const LOCAL_BUSY_SECONDS: i64 = 15;
+
 /// When a message whose control record has no usable arrival time was queued: its
 /// file's modification time. Without this, a lost or damaged record would
 /// read as a message from 1970 and expire at once.
@@ -961,6 +965,8 @@ async fn process_claim(
     // Set while the message waits for something on this server to be put
     // right; until then it is not given up.
     let mut undecided = false;
+    // Set when a database of this server was only in use just now.
+    let mut busy_here = false;
     let outcome = match (outcome, queued) {
         (Err(failure), Some((queued, body_offset)))
             if !return_deadline_passed
@@ -988,7 +994,10 @@ async fn process_claim(
                 }
                 Ok(local::Filed::NotHere) => Err(failure),
                 Ok(local::Filed::Waiting { reason, full }) => {
-                    undecided = !full;
+                    // Its sender hears of it when its time is over. Nobody
+                    // hears of a report that is given up.
+                    undecided = !full && null_sender;
+                    busy_here = rmail_common::sqlite_pool::is_busy(&reason);
                     // Without the reason itself, which names files here.
                     let mut said = if full {
                         "the mailbox is full"
@@ -1003,6 +1012,7 @@ async fn process_claim(
                 }
                 Err(error) => {
                     undecided = true;
+                    busy_here = rmail_common::sqlite_pool::is_busy(&error);
                     rmail_common::structured_log!(
                         "error", "outbound", "local_lookup_failed",
                         {
@@ -1113,11 +1123,15 @@ async fn process_claim(
                 failed_dir.join(&fname)
             } else {
                 let mut next_try = now
-                    + retry_backoff_seconds(
-                        control.attempts,
-                        control.last_enhanced_status.as_deref(),
-                        policy.max_retry_interval_seconds(),
-                    );
+                    + if busy_here {
+                        LOCAL_BUSY_SECONDS
+                    } else {
+                        retry_backoff_seconds(
+                            control.attempts,
+                            control.last_enhanced_status.as_deref(),
+                            policy.max_retry_interval_seconds(),
+                        )
+                    };
                 // The last attempt is made when the message expires, not up
                 // to a whole interval later.
                 if !undecided {
@@ -5089,7 +5103,8 @@ mod tests {
     }
 
     /// Whether the recipient is here could not be found out, or the mailbox
-    /// not be written: the message stays, however old.
+    /// not be written: the message stays, however old, unless there is
+    /// somebody to tell.
     #[tokio::test]
     async fn mail_is_not_given_up_while_its_mailbox_cannot_be_used() {
         accounts("stuck.test", &["ann"], &[]).await;
@@ -5101,7 +5116,71 @@ mod tests {
         };
         let claimed = Claimed::run_in(to, &old_sidecar(9, 90 * 24 * 3600), blocked).await;
         let control = claimed.control("maildrop/queue").expect("still queued");
-        assert!(control.next_try.unwrap() > Utc::now().timestamp());
+        assert!(control.next_try.unwrap() > Utc::now().timestamp() + LOCAL_BUSY_SECONDS);
+
+        let headers = format!("X-RMail-Envelope-From: sender@example.test\r\n{to}");
+        let claimed = Claimed::run_in(&headers, &old_sidecar(9, 2 * 3600), blocked).await;
+        assert!(claimed.control("maildrop/queue").is_some());
+        assert!(claimed.reports().is_empty());
+        let claimed = Claimed::run_in(&headers, &old_sidecar(9, 90 * 24 * 3600), blocked).await;
+        assert!(claimed.control("failed").is_some());
+        let reports = claimed.reports();
+        assert_eq!(reports.len(), 1);
+        assert!(
+            reports[0].contains("the mailbox cannot be written at the moment"),
+            "{reports:?}"
+        );
+    }
+
+    /// Somebody else is writing to the mailbox. That is over in a moment.
+    #[tokio::test]
+    async fn a_mailbox_in_use_is_tried_again_soon() {
+        accounts("inuse.test", &["ann"], &[]).await;
+        route_to_loopback("inuse.test", closed_port().await).await;
+        let mut writer = None;
+        let to = "X-RMail-Envelope-To: ann@inuse.test\r\n";
+        let claimed = Claimed::run_in(to, &old_sidecar(9, 2 * 3600), |base| {
+            rmail_common::imap_state::init_account(base, "inuse.test", "ann").unwrap();
+            let path = rmail_common::imap_state::state_db_path(base, "inuse.test", "ann");
+            let conn = rusqlite::Connection::open(path).unwrap();
+            conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+            writer = Some(conn);
+        })
+        .await;
+        drop(writer);
+        let control = claimed.control("maildrop/queue").expect("still queued");
+        let wait = control.next_try.unwrap() - Utc::now().timestamp();
+        assert!(wait <= LOCAL_BUSY_SECONDS, "{wait}");
+        let control = serde_json::to_string(&control).unwrap();
+        let claimed = Claimed::run(to, &control).await;
+        assert!(claimed.control("sent").is_some());
+        assert_eq!(claimed.inbox("ann@inuse.test"), 1);
+    }
+
+    /// A stranger's message for somebody with filter rules, which nothing but
+    /// smtpd can run: its sender hears that it failed.
+    #[tokio::test]
+    async fn mail_that_rules_would_have_to_see_fails_as_before() {
+        accounts("rules.test", &["ann"], &[]).await;
+        rmail_common::db::save_active_sieve_script(
+            route_database(),
+            "ann@rules.test",
+            "all",
+            "discard;",
+            false,
+        )
+        .unwrap();
+        route_to_loopback("rules.test", closed_port().await).await;
+        let to = "X-RMail-Envelope-To: ann@rules.test\r\n";
+        let from = "X-RMail-Envelope-From: sender@example.test\r\n";
+        let old = old_sidecar(9, 90 * 24 * 3600);
+        let claimed = Claimed::run(&format!("{from}{to}"), &old).await;
+        assert!(claimed.control("failed").is_some());
+        assert_eq!(claimed.inbox("ann@rules.test"), 0);
+        assert_eq!(claimed.reports().len(), 1);
+        let claimed = Claimed::run(&format!("{OWN}{to}"), &old).await;
+        assert!(claimed.control("sent").is_some());
+        assert_eq!(claimed.inbox("ann@rules.test"), 1);
     }
 
     #[test]

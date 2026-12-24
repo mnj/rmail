@@ -892,14 +892,17 @@ then returned to its sender. These settings (**Settings → Outbound queue**, or
 A queued message for a mailbox of this server (a bounce to one of your users, say) goes out by the
 domain's MX records too, and comes back in through the filter rules. When it finds no server that
 way, because the domain has no MX record or this host cannot reach its own public address for an
-hour, it is filed in the mailbox's inbox directly (`filed_locally` in the log; check the domain's DNS
-when you see this). What a server answered stands, with one exception: nobody would hear that a
+hour, it is filed in the mailbox's inbox directly (`filed_locally` in the log; check the domain's
+DNS when you see this). What a server answered stands, with one exception: nobody would hear that a
 report written by this server was refused, so it is filed when another server refuses it. When this
-server refuses it, by the recipient's own rules for example, it is not. A message that cannot be
-filed waits, for a full mailbox until it is too old, and for one that cannot be read or written until
-that is put right. Of several mailboxes behind one address only those that do not have it yet are
-tried again. A report for forwarded mail goes on to the original sender, and one to an account that
-is gone to the domain's `postmaster`. A `reject` route for the domain stops all of this.
+server refuses it, by the recipient's own rules for example, it is not. Only this server's own
+reports are filed for someone with filter rules; other mail for them is returned to its sender when
+it is too old, since rules run only on mail that comes in over SMTP. A message that cannot be filed
+is tried again, and returned when it is too old; one without a sender waits until the mailbox can be
+written, but not for a full one. Of several mailboxes behind one address only those that do not have
+it yet are tried again. A report for forwarded mail goes on to the original sender, and one to an
+account that is gone to the domain's `postmaster`. A `reject` route for the domain stops all of
+this.
 
 A refusal by the recipient's server, or a recipient domain that does not exist, returns the message
 at once. DNS timeouts and server failures never do. Messages queued by earlier versions follow the

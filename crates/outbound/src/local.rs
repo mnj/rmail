@@ -6,7 +6,8 @@
 //! comes back in, which runs the account's filter rules. Where DNS does not
 //! lead back here, because the domain has no MX record or this host cannot
 //! reach its own public address, it would fail, and a failed report is one
-//! nobody hears of. Such a message is filed right here instead.
+//! nobody hears of. Such a message is filed right here instead, but for mail
+//! that filter rules would have to see first: only smtpd runs those.
 
 use std::path::Path;
 
@@ -16,7 +17,7 @@ use rmail_common::outbound::{QueueOptions, queue_outbound_with_options};
 use rmail_common::recipient::{Leads, Srs, hosted_here, leads_to};
 use rmail_common::tracking::new_tracking_id;
 use rmail_common::transport::{self, RouteAction};
-use rmail_common::{imap_state, srs, trace_headers};
+use rmail_common::{db, imap_state, srs, trace_headers};
 
 /// How long a message for one of this server's mailboxes is tried the usual
 /// way. Its server is this one, so there is no outage of days to wait for.
@@ -45,9 +46,9 @@ pub(crate) enum Filed {
     /// Some mailboxes do not have it yet, for this reason.
     Waiting {
         reason: anyhow::Error,
-        /// They have no room for it. That can last, so the message is given
-        /// up when its time is over; anything else is for the administrator
-        /// to put right, and the message waits for that.
+        /// They have no room for it. That can last, so even a message nobody
+        /// hears of is given up when its time is over; anything else is for
+        /// the administrator to put right.
         full: bool,
     },
 }
@@ -55,7 +56,16 @@ pub(crate) enum Filed {
 /// Who gets `message`. Nobody hears when one without a sender fails, so it
 /// goes to whoever it can. The others go to all or none: their sender hears
 /// that they failed, which is wrong once some have them.
-fn recipients(db_path: &Path, srs: &Srs, message: &Message) -> anyhow::Result<Leads> {
+///
+/// Only a report of this server's own is filed past somebody's filter rules,
+/// which might refuse the message or pass it on. Those of the accounts in
+/// `have` do not matter any more.
+fn recipients(
+    db_path: &Path,
+    srs: &Srs,
+    message: &Message,
+    have: &[String],
+) -> anyhow::Result<Leads> {
     let to = rmail_common::domain::canonicalize_mailbox_address(&message.to)?;
     let (local, domain) = to.rsplit_once('@').context("invalid recipient address")?;
     // An administrator said that this mail is not to be delivered.
@@ -65,6 +75,17 @@ fn recipients(db_path: &Path, srs: &Srs, message: &Message) -> anyhow::Result<Le
         return Ok(Leads::default());
     }
     let mut found = leads_to(db_path, srs, &to)?;
+    if !message.own_report {
+        for mailbox in &found.mailboxes {
+            if !have.contains(&mailbox.address)
+                && db::get_active_sieve_script(db_path, &mailbox.address)
+                    .with_context(|| format!("reading the filter rules of {}", mailbox.address))?
+                    .is_some()
+            {
+                return Ok(Leads::default());
+            }
+        }
+    }
     if message.from.is_some() {
         return Ok(if found.elsewhere.is_empty() {
             found
@@ -111,7 +132,8 @@ pub(crate) fn file(
     let Leads {
         mut mailboxes,
         mut elsewhere,
-    } = recipients(db_path, srs, message).context("looking up the recipient on this server")?;
+    } = recipients(db_path, srs, message, have)
+        .context("looking up the recipient on this server")?;
     if mailboxes.is_empty() && elsewhere.is_empty() {
         return Ok(Filed::NotHere);
     }
@@ -190,8 +212,6 @@ fn send_on(mail_root: &Path, message: &Message, address: &str) -> anyhow::Result
 
 #[cfg(test)]
 mod tests {
-    use rmail_common::db;
-
     use super::*;
 
     struct Server {
@@ -409,6 +429,59 @@ mod tests {
             [1, 1, 1]
         );
         assert_eq!(server.sent_on(), ["x@far.test"]);
+    }
+
+    #[test]
+    fn mail_is_not_filed_past_somebodys_rules() {
+        let server = Server::new();
+        let rule = |address: &str, script: &str| {
+            db::save_active_sieve_script(&server.db, address, "all", script, false).unwrap();
+        };
+        rule("ann@here.test", "require \"reject\"; reject \"no\";");
+        rule("bob@here.test", "redirect \"ann@here.test\";");
+        server.alias("both@here.test", &["root@here.test", "bob@here.test"]);
+        server.alias("root2@here.test", &["root@here.test"]);
+        for to in ["ann@here.test", "bob@here.test", "both@here.test"] {
+            assert!(!server.file(Some("x@far.test"), to), "{to}");
+            // Without a sender, and not known to be a report of ours.
+            let mut stranger = server.message(None, to);
+            stranger.own_report = false;
+            let filed = server.file_for(&stranger, &mut Vec::new());
+            assert!(matches!(filed, Filed::NotHere), "{to}: {filed:?}");
+        }
+        assert_eq!(
+            ["ann", "bob", "root"].map(|local| server.mail(local)),
+            [0, 0, 0]
+        );
+        // Our own reports, and mail for those without rules.
+        assert!(server.file(None, "both@here.test"));
+        assert!(server.file(Some("x@far.test"), "root2@here.test"));
+        assert_eq!((server.mail("bob"), server.mail("root")), (1, 2));
+        // Who has it already may have rules by now.
+        let message = server.message(Some("x@far.test"), "both@here.test");
+        let mut have = vec!["bob@here.test".to_string()];
+        assert!(matches!(server.file_for(&message, &mut have), Filed::Done));
+        assert_eq!((server.mail("bob"), server.mail("root")), (1, 3));
+        // Rules that are switched off do not count.
+        db::set_active_sieve_script(&server.db, "ann@here.test", None).unwrap();
+        assert!(server.file(Some("x@far.test"), "ann@here.test"));
+        assert_eq!(server.mail("ann"), 1);
+
+        // It cannot be told whether there are any: neither filed nor failed.
+        let conn = rusqlite::Connection::open(&server.db).unwrap();
+        conn.execute_batch("ALTER TABLE sieve_scripts RENAME TO away")
+            .unwrap();
+        let message = server.message(Some("x@far.test"), "ann@here.test");
+        let unread = file(
+            &server.db,
+            &server.root,
+            &server.srs,
+            &message,
+            &mut Vec::new(),
+        );
+        assert!(unread.is_err());
+        assert!(server.file(None, "ann@here.test"));
+        assert_eq!(server.mail("ann"), 2);
     }
 
     #[test]

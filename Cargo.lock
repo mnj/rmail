@@ -3247,6 +3247,7 @@ dependencies = [
  "reqwest",
  "rmail_common",
  "rmail_queue_manager",
+ "rusqlite",
  "serde_json",
  "tempfile",
  "tokio",
