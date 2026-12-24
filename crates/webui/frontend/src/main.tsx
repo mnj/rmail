@@ -15,6 +15,7 @@ import { OrganizationPage } from './pages/Organization';
 import { ObservabilityPage } from './pages/Observability';
 import { SetupGuidePage } from './pages/SetupGuide';
 import { AdminCredentialsForm, SystemPage } from './pages/System';
+import '../../../../design/tokens.css';
 import './style.css';
 
 export type Page = 'overview' | 'setup' | 'accounts' | 'routing' | 'domains' | 'delivery' | 'messages' | 'organization' | 'settings' | 'certificates' | 'observability' | 'system';
@@ -59,17 +60,22 @@ function storedTheme(): Theme {
   }
 }
 
+const prefersDark = window.matchMedia('(prefers-color-scheme: dark)');
+
+/** The style sheets only know light and dark, so that no colour is written down twice. */
 function applyTheme(theme: Theme) {
-  if (theme === 'system') document.documentElement.removeAttribute('data-theme');
-  else document.documentElement.setAttribute('data-theme', theme);
+  document.documentElement.dataset.theme = theme === 'system' ? (prefersDark.matches ? 'dark' : 'light') : theme;
 }
 
-applyTheme(storedTheme());
+let theme = storedTheme();
+prefersDark.addEventListener('change', () => applyTheme(theme));
+applyTheme(theme);
 
 function ThemeSwitch() {
-  const [theme, setTheme] = useState<Theme>(storedTheme);
+  const [chosen, setChosen] = useState<Theme>(theme);
   const choose = (next: Theme) => {
-    setTheme(next);
+    theme = next;
+    setChosen(next);
     applyTheme(next);
     try {
       if (next === 'system') localStorage.removeItem(themeKey);
@@ -86,7 +92,7 @@ function ThemeSwitch() {
   return (
     <div className="themeSwitch" role="group" aria-label="Theme">
       {options.map(({ id, label, icon: Icon }) => (
-        <button key={id} type="button" aria-pressed={theme === id} aria-label={label} title={label} onClick={() => choose(id)}><Icon size={15} /></button>
+        <button key={id} type="button" aria-pressed={chosen === id} aria-label={label} title={label} onClick={() => choose(id)}><Icon size={15} /></button>
       ))}
     </div>
   );
@@ -119,7 +125,7 @@ function AuthScreen({ children, title, subtitle }: { children: React.ReactNode; 
   return (
     <main className="authShell">
       <div className="authCard">
-        <div className="brand dark"><div className="logo">rM</div><div><strong>rMail</strong><span>Admin console</span></div></div>
+        <div className="brand"><div className="logo">rM</div><div><strong>rMail</strong><span>Admin console</span></div></div>
         <h1>{title}</h1>
         <p>{subtitle}</p>
         {children}

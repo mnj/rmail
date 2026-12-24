@@ -122,6 +122,7 @@ demo instance on loopback ports, fills it with sample data and captures both app
 - crates/queue-manager, crates/queuectl — outbound spool management
 - crates/webui — admin console (`rmail_web`) and its React/Vite frontend
 - crates/webmail — user-facing webmail server and React/Vite SPA
+- design — the colours, sizes and favicon webmail and the admin console share, and the contrast helpers of their tests
 - crates/classifier — `rmail_classifier`, optional folder suggestions from local GGUF models (llama.cpp in-process) or hosted providers (OpenRouter, OpenAI, Anthropic, TypeSafe Jev), with per-user consent
 - crates/ctl — `rmail_ctl` CLI for accounts, settings, certificates and services
 - crates/bench — live performance workloads
@@ -161,6 +162,7 @@ Both frontends (webmail and admin console) use Bun:
 cd crates/webmail/frontend   # or crates/webui/frontend
 bun install
 bun run typecheck
+bun test
 bun run build
 ```
 
