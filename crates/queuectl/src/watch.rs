@@ -362,6 +362,16 @@ struct ReverseDns {
     results: mpsc::Receiver<(IpAddr, Option<String>)>,
 }
 
+/// The name of an address, when a name server has one within two seconds.
+async fn host_name(resolver: &TokioAsyncResolver, ip: IpAddr) -> Option<String> {
+    let lookup = tokio::time::timeout(Duration::from_secs(2), resolver.reverse_lookup(ip))
+        .await
+        .ok()?
+        .ok()?;
+    let name = lookup.iter().next()?;
+    Some(name.to_utf8().trim_end_matches('.').to_string())
+}
+
 impl ReverseDns {
     fn start() -> Self {
         let (request_tx, request_rx) = mpsc::channel();
@@ -374,19 +384,9 @@ impl ReverseDns {
             runtime.block_on(async move {
                 let resolver = TokioAsyncResolver::tokio_from_system_conf().ok();
                 while let Ok(ip) = request_rx.recv() {
-                    let hostname = if let Some(resolver) = &resolver {
-                        tokio::time::timeout(Duration::from_secs(2), resolver.reverse_lookup(ip))
-                            .await
-                            .ok()
-                            .and_then(Result::ok)
-                            .and_then(|lookup| {
-                                lookup
-                                    .iter()
-                                    .next()
-                                    .map(|name| name.to_utf8().trim_end_matches('.').to_string())
-                            })
-                    } else {
-                        None
+                    let hostname = match &resolver {
+                        Some(resolver) => host_name(resolver, ip).await,
+                        None => None,
                     };
                     let _ = result_tx.send((ip, hostname));
                 }
@@ -435,6 +435,36 @@ fn human_bytes(bytes: u64) -> String {
 mod tests {
     use super::*;
     use ratatui::{Terminal, backend::TestBackend};
+
+    #[tokio::test]
+    async fn addresses_get_the_names_their_name_server_has() {
+        use rmail_common::dns::stub::{Reply, Stub, kind};
+        use trust_dns_resolver::config::{NameServerConfigGroup, ResolverConfig, ResolverOpts};
+        let stub = Stub::start(|name, record_type| {
+            assert_eq!(record_type, kind::PTR);
+            let named = |name: &str| Some(Reply::records(kind::PTR, [Reply::name(name)]));
+            match name {
+                "8.2.0.192.in-addr.arpa." => named("mail.xn--bcher-kva.test"),
+                name if name.ends_with(".8.b.d.0.1.0.0.2.ip6.arpa.") => named("six.test"),
+                "9.2.0.192.in-addr.arpa." => Some(Reply::code(Reply::NXDOMAIN)),
+                _ => None,
+            }
+        })
+        .await;
+        let (ip, port) = (stub.address.ip(), stub.address.port());
+        let servers = NameServerConfigGroup::from_ips_clear(&[ip], port, true);
+        let config = ResolverConfig::from_parts(None, vec![], servers);
+        let resolver = TokioAsyncResolver::tokio(config, ResolverOpts::default()).unwrap();
+        for (ip, name) in [
+            ("192.0.2.8", Some("mail.bücher.test")),
+            ("2001:db8::1", Some("six.test")),
+            ("192.0.2.9", None),
+            ("192.0.2.10", None),
+        ] {
+            let found = host_name(&resolver, ip.parse().unwrap()).await;
+            assert_eq!(found.as_deref(), name, "{ip}");
+        }
+    }
 
     fn event(connection: &str, phase: &str, timestamp_ms: i64) -> TrackingEvent {
         let mut event = TrackingEvent::new("smtpd", connection, "inbound", "command", phase);

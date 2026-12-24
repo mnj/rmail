@@ -21,6 +21,8 @@ use trust_dns_resolver::error::{ResolveError, ResolveErrorKind};
 use trust_dns_resolver::proto::op::{Query, ResponseCode};
 use trust_dns_resolver::proto::rr::{Name, RecordType};
 mod dane;
+#[cfg(test)]
+mod dns_tests;
 mod hybrid;
 mod local;
 
@@ -3118,7 +3120,7 @@ where
 
 async fn mta_sts_dns_id(resolver: &TokioAsyncResolver, domain: &str) -> Option<String> {
     let lookup = resolver
-        .txt_lookup(format!("_mta-sts.{domain}"))
+        .txt_lookup(format!("_mta-sts.{domain}."))
         .await
         .ok()?;
     let records = lookup
@@ -3205,7 +3207,7 @@ struct TlsReportTargets {
 
 async fn tls_report_recipients(resolver: &TokioAsyncResolver, domain: &str) -> TlsReportTargets {
     let started = Instant::now();
-    let lookup_result = resolver.txt_lookup(format!("_smtp._tls.{domain}")).await;
+    let lookup_result = resolver.txt_lookup(format!("_smtp._tls.{domain}.")).await;
     rmail_common::metrics::observe_dns_duration(started.elapsed());
     let Ok(lookup) = lookup_result else {
         return TlsReportTargets::default();

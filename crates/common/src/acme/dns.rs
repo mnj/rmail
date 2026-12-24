@@ -690,6 +690,18 @@ fn system_resolver() -> Result<TokioAsyncResolver> {
     TokioAsyncResolver::tokio(config, options).context("creating DNS resolver")
 }
 
+/// A resolver that asks one name server, known by these addresses.
+fn resolver_at(ips: &[IpAddr], port: u16, recursion: bool) -> Result<TokioAsyncResolver> {
+    let group = NameServerConfigGroup::from_ips_clear(ips, port, true);
+    let mut options = ResolverOpts::default();
+    options.cache_size = 0;
+    options.recursion_desired = recursion;
+    options.timeout = Duration::from_secs(5);
+    options.attempts = 1;
+    TokioAsyncResolver::tokio(ResolverConfig::from_parts(None, vec![], group), options)
+        .context("creating a resolver for a name server")
+}
+
 fn same_name(a: &str, b: &str) -> bool {
     a.trim_end_matches('.')
         .eq_ignore_ascii_case(b.trim_end_matches('.'))
@@ -698,7 +710,10 @@ fn same_name(a: &str, b: &str) -> bool {
 /// The closest enclosing zone of `name`: the nearest ancestor (or the name
 /// itself) that has an SOA record of its own.
 pub(super) async fn find_zone(name: &str) -> Result<String> {
-    let resolver = system_resolver()?;
+    find_zone_with(&system_resolver()?, name).await
+}
+
+async fn find_zone_with(resolver: &TokioAsyncResolver, name: &str) -> Result<String> {
     let name = name.trim_end_matches('.');
     let labels = name.split('.').collect::<Vec<_>>();
     for start in 0..labels.len().saturating_sub(1) {
@@ -716,8 +731,12 @@ pub(super) async fn find_zone(name: &str) -> Result<String> {
     bail!("could not find the DNS zone for {name}; set acme.dns.zone")
 }
 
-async fn authoritative_resolvers(zone: &str) -> Result<Vec<(String, TokioAsyncResolver)>> {
-    let resolver = system_resolver()?;
+/// A resolver for each name server of `zone`, which they answer at `port`.
+async fn authoritative_resolvers(
+    resolver: &TokioAsyncResolver,
+    zone: &str,
+    port: u16,
+) -> Result<Vec<(String, TokioAsyncResolver)>> {
     let servers = resolver
         .ns_lookup(format!("{zone}."))
         .await
@@ -732,15 +751,7 @@ async fn authoritative_resolvers(zone: &str) -> Result<Vec<(String, TokioAsyncRe
         if ips.is_empty() {
             continue;
         }
-        let group = NameServerConfigGroup::from_ips_clear(&ips, 53, true);
-        let mut options = ResolverOpts::default();
-        options.cache_size = 0;
-        options.recursion_desired = false;
-        options.timeout = Duration::from_secs(5);
-        options.attempts = 1;
-        let authoritative =
-            TokioAsyncResolver::tokio(ResolverConfig::from_parts(None, vec![], group), options)
-                .context("creating authoritative resolver")?;
+        let authoritative = resolver_at(&ips, port, false)?;
         out.push((host.trim_end_matches('.').to_string(), authoritative));
     }
     if out.is_empty() {
@@ -773,7 +784,8 @@ pub(super) async fn wait_for_propagation(
 ) -> Result<(), String> {
     let deadline = Instant::now() + timeout;
     let mut note = None;
-    let servers = match authoritative_resolvers(zone).await {
+    let servers = match async { authoritative_resolvers(&system_resolver()?, zone, 53).await }.await
+    {
         Ok(servers) => servers,
         Err(error) => {
             // Fall back to the system resolver (for example split-horizon DNS).
@@ -829,6 +841,70 @@ mod tests {
             "_acme-challenge"
         );
         assert_eq!(relative_name("example.com", "example.com"), "");
+    }
+
+    /// Zones are found, and records seen, at a stub that is both the system's
+    /// resolver and the zone's name server.
+    #[tokio::test]
+    async fn zones_and_their_records_are_found_at_the_right_servers() {
+        use crate::dns::stub::{Reply, Stub, kind};
+        let stub = Stub::start(|name, record_type| {
+            Some(match (name, record_type) {
+                ("example.test.", kind::SOA) => Reply::records(kind::SOA, [Reply::soa(60)]),
+                // An alias into another zone, whose SOA record is not its own.
+                ("alias.example.test.", kind::SOA) => Reply {
+                    answers: vec![
+                        (String::new(), kind::CNAME, 60, Reply::name("other.test")),
+                        ("other.test".into(), kind::SOA, 60, Reply::soa(60)),
+                    ],
+                    ..Reply::default()
+                },
+                ("example.test.", kind::NS) => {
+                    Reply::records(kind::NS, ["ns1.test", "ns2.test"].map(Reply::name))
+                }
+                ("ns1.test.", kind::A) => Reply::records(kind::A, [vec![127, 0, 0, 1]]),
+                ("_acme-challenge.example.test.", kind::TXT) => Reply::records(
+                    kind::TXT,
+                    [Reply::txt(&["one"]), Reply::txt(&["in ", "parts"])],
+                ),
+                ("broken.test.", _) => Reply::code(Reply::SERVFAIL),
+                // With the SOA record of the zone beside it, as is usual.
+                _ => Reply {
+                    negative_ttl: Some(60),
+                    ..Reply::code(Reply::NXDOMAIN)
+                },
+            })
+        })
+        .await;
+        let resolver = resolver_at(&[stub.address.ip()], stub.address.port(), true).unwrap();
+        for name in [
+            "_acme-challenge.www.example.test",
+            "alias.example.test.",
+            "example.test",
+        ] {
+            let zone = find_zone_with(&resolver, name).await.unwrap();
+            assert_eq!(zone, "example.test", "{name}");
+        }
+        for name in ["www.gone.test", "broken.test"] {
+            assert!(find_zone_with(&resolver, name).await.is_err(), "{name}");
+        }
+
+        let port = stub.address.port();
+        let servers = authoritative_resolvers(&resolver, "example.test", port)
+            .await
+            .unwrap();
+        // The other one has no address.
+        let names = servers.iter().map(|(name, _)| name.as_str());
+        assert_eq!(names.collect::<Vec<_>>(), ["ns1.test"]);
+        let mut seen = txt_values(&servers[0].1, "_acme-challenge.example.test").await;
+        seen.sort();
+        assert_eq!(seen, ["in parts", "one"]);
+        assert!(txt_values(&servers[0].1, "gone.test").await.is_empty());
+        assert!(
+            authoritative_resolvers(&resolver, "gone.test", port)
+                .await
+                .is_err()
+        );
     }
 
     /// Worked example from the AWS Signature Version 4 documentation

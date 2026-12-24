@@ -8,6 +8,9 @@ use mail_auth::hickory_resolver::net::NetError;
 use mail_auth::hickory_resolver::net::runtime::TokioRuntimeProvider;
 use tokio_rustls::rustls;
 
+#[cfg(any(test, feature = "test-support"))]
+pub mod stub;
+
 /// A resolver that asks the servers in `config`.
 ///
 /// They are asked without encryption, so it does without the machine's root
