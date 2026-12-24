@@ -932,6 +932,7 @@ mod tests {
         ),
         ("backup_state", "when the server's data was last copied"),
         ("settings", "the server's"),
+        ("setup_guide", "the server's"),
         ("settings_changes", "the server's"),
         ("settings_meta", "the server's"),
         ("service_state", "the server's"),

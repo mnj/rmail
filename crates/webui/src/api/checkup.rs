@@ -6,6 +6,7 @@
 //! while asking, so any number of requests wait for one round of lookups, and
 //! asking again on purpose starts a new one only every [`AGAIN_AFTER`].
 
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -58,6 +59,11 @@ impl Cache {
 
 #[cfg(test)]
 impl Cache {
+    /// Whether DNS was asked.
+    pub(crate) async fn has_names(&self) -> bool {
+        self.names.lock().await.is_some()
+    }
+
     /// As if these had just been looked up.
     pub(crate) async fn put(&self, probes: Probes) {
         *self.ports.lock().await = Some((Instant::now(), Arc::new(probes.ports.clone())));
@@ -92,7 +98,14 @@ pub(super) async fn local(state: &Shared) -> Result<Arc<Local>, ApiError> {
     }
     let stopping = state.checkup.stopping.clone();
     let memory = state.checkup.memory.clone();
-    let local = blocking(move || Local::gather_until(&path, &stopping, &memory))
+    let read = move || {
+        let local = Local::gather_until(&path, &stopping, &memory)?;
+        if let Err(error) = local.keep() {
+            web_log!("warn", "mail_seen_not_kept", { "error": format!("{error:#}") });
+        }
+        Ok(local)
+    };
+    let local = blocking(read)
         .await
         .map_err(|err| ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}")))?;
     let local = Arc::new(local);
@@ -113,7 +126,42 @@ pub(super) async fn names(state: &Shared, local: &Local, again: bool) -> Arc<Pro
     }
     let names = Arc::new(checkup::look_up(&SystemDns, local, &Options::default()).await);
     *cache = Some((Instant::now(), names.clone()));
+    let (found, mail_root) = (names.clone(), state.mail_root.clone());
+    if let Err(error) = blocking(move || found.save_names(&mail_root)).await {
+        web_log!("warn", "dns_answers_not_kept", { "error": format!("{error:#}") });
+    }
     names
+}
+
+/// What is known of the server's names without asking for any, be it from
+/// before a restart. [`Probes::at`] says how old it is.
+pub(super) async fn known(state: &Shared, local: &Arc<Local>) -> Probes {
+    let ports = (*ports(state, local, false).await).clone();
+    match &*state.checkup.names.lock().await {
+        Some((_, names)) => names.that_apply(local, ports),
+        None => {
+            let about = local.clone();
+            match blocking(move || Ok(Probes::load_names(&about))).await {
+                Ok(Some(names)) => names.that_apply(local, ports),
+                _ => Probes::without_names(local, ports),
+            }
+        }
+    }
+}
+
+/// Ask DNS about the names, and try the ports, again.
+pub(super) async fn ask(state: &Shared, local: &Local) {
+    tokio::join!(names(state, local, true), ports(state, local, true));
+}
+
+/// Try the ports again.
+pub(super) async fn ask_itself(state: &Shared, local: &Local) {
+    ports(state, local, true).await;
+}
+
+/// Read the server's own state again the next time it is needed.
+pub(super) async fn forget_local(state: &Shared) {
+    *state.checkup.local.lock().await = None;
 }
 
 async fn ports(state: &Shared, local: &Local, again: bool) -> Arc<Ports> {
@@ -191,15 +239,15 @@ async fn restore(State(state): State<Shared>, body: Bytes) -> Response {
 /// Change the list of dismissed advice and answer with the new report.
 async fn change(
     state: &Shared,
-    change: impl FnOnce(&std::path::Path) -> anyhow::Result<()> + Send + 'static,
+    change: impl FnOnce(&Path) -> anyhow::Result<()> + Send + 'static,
 ) -> Response {
     let db = match require_db(state) {
         Ok(db) => db,
         Err(err) => return err.into_response(),
     };
-    if let Err(err) = blocking(move || change(std::path::Path::new(&db))).await {
+    if let Err(err) = blocking(move || change(Path::new(&db))).await {
         return ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}")).into_response();
     }
-    *state.checkup.local.lock().await = None;
+    forget_local(state).await;
     respond(state, false).await
 }

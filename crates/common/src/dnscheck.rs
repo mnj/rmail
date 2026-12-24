@@ -14,7 +14,7 @@ use std::net::IpAddr;
 use std::time::Duration;
 
 use futures_util::future::join_all;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::discovery::DnsRecord;
 
@@ -26,7 +26,7 @@ const DMARC_PARENT_LIMIT: usize = 3;
 
 /// The answer to one DNS question. "No such record" and "could not find out"
 /// are kept apart: only the first means the admin has something to publish.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Lookup<T> {
     Found(Vec<T>),
     Missing,
@@ -120,7 +120,7 @@ pub async fn dns_provider(dns: &impl Dns, domain: &str) -> Option<Provider> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Status {
     Ok,
@@ -878,8 +878,8 @@ pub async fn check_domain(
     .await
 }
 
-/// What to say about `records` when time ran out before they were looked up.
-pub fn unanswered(records: &[DnsRecord]) -> Vec<RecordCheck> {
+/// What to say about `records` that have no answer, and `why` they have none.
+pub fn unanswered(records: &[DnsRecord], why: &str) -> Vec<RecordCheck> {
     records
         .iter()
         .map(|record| RecordCheck {
@@ -889,7 +889,7 @@ pub fn unanswered(records: &[DnsRecord]) -> Vec<RecordCheck> {
             need: Role::of(record).need(),
             status: Status::Unknown,
             published: Vec::new(),
-            detail: Some("DNS gave no answer in time.".to_string()),
+            detail: Some(why.to_string()),
         })
         .collect()
 }

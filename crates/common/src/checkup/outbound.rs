@@ -2,13 +2,13 @@
 //!
 //! The test connects to mail servers of large providers and asks blocklists,
 //! which the check itself must not do. `rmail_web` makes it every half hour
-//! and leaves the outcome in `<mail_root>/run/`, like a heartbeat: a file
-//! that says how things are and that nothing depends on.
+//! once there is a domain, or when it is told to, and leaves the outcome where
+//! the check finds it.
 
 use std::net::IpAddr;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 use crate::deliverability::{Deliverability, Listed, Port25, Reach};
@@ -32,12 +32,7 @@ pub struct Observed {
     pub addresses: Vec<IpAddr>,
 }
 
-/// Far more than an observation takes.
-const MAX_BYTES: u64 = 64 * 1024;
-
-fn path(mail_root: &Path) -> PathBuf {
-    mail_root.join("run").join("deliverability.json")
-}
+const NAME: &str = "deliverability";
 
 impl Observed {
     pub fn new(at: i64, outcome: &Deliverability) -> Self {
@@ -54,25 +49,12 @@ impl Observed {
     }
 
     pub fn save(&self, mail_root: &Path) -> Result<()> {
-        let path = path(mail_root);
-        std::fs::create_dir_all(path.parent().expect("it is in a directory"))?;
-        // Written aside and renamed, so a reader never finds half of it.
-        let temporary = path.with_extension("tmp");
-        std::fs::write(&temporary, serde_json::to_vec(self)?)
-            .and_then(|()| std::fs::rename(&temporary, &path))
-            .with_context(|| format!("writing {}", path.display()))
+        super::kept::save(mail_root, NAME, self)
     }
 
     /// The last one, unless there is none that can be read.
     pub fn load(mail_root: &Path) -> Option<Self> {
-        use std::io::Read;
-        let mut text = Vec::new();
-        std::fs::File::open(path(mail_root))
-            .ok()?
-            .take(MAX_BYTES)
-            .read_to_end(&mut text)
-            .ok()?;
-        serde_json::from_slice(&text).ok()
+        super::kept::load(mail_root, NAME)
     }
 }
 

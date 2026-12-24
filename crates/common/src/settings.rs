@@ -14,7 +14,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail};
 pub use rusqlite::Connection;
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::Serialize;
 use serde_json::{Map, Value};
 
@@ -1993,6 +1993,12 @@ pub fn get_string(conn: &Connection, key: &str) -> Result<Option<String>> {
 /// `None` deletes a key. Used for reserved and internal keys.
 pub fn write_raw(conn: &mut Connection, changes: &BTreeMap<String, Option<Value>>) -> Result<u64> {
     let tx = conn.transaction()?;
+    let revision = write_in(&tx, changes)?;
+    tx.commit()?;
+    Ok(revision)
+}
+
+fn write_in(tx: &Transaction, changes: &BTreeMap<String, Option<Value>>) -> Result<u64> {
     let now = now();
     tx.execute(
         "INSERT INTO settings_meta(id, revision) VALUES (1, 1)
@@ -2022,7 +2028,6 @@ pub fn write_raw(conn: &mut Connection, changes: &BTreeMap<String, Option<Value>
             params![revision, key],
         )?;
     }
-    tx.commit()?;
     Ok(revision as u64)
 }
 
@@ -2348,10 +2353,20 @@ pub fn normalize(spec: &SettingSpec, value: &Value) -> Result<Option<Value>> {
 /// Apply user edits: validate every value, check the resulting configuration
 /// as a whole, then store it atomically. Returns the new revision.
 pub fn update(conn: &mut Connection, changes: &BTreeMap<String, Value>) -> Result<u64> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let revision = update_in(&tx, changes)?;
+    tx.commit()?;
+    Ok(revision)
+}
+
+/// [`update`] as part of a transaction, for a change that was worked out from
+/// what the settings are and must not be made to others. The transaction has
+/// to be an immediate one.
+pub fn update_in(tx: &Transaction, changes: &BTreeMap<String, Value>) -> Result<u64> {
     if changes.is_empty() {
-        return revision(conn);
+        return revision(tx);
     }
-    let mut stored = load_all(conn)?;
+    let mut stored = load_all(tx)?;
     let mut writes = BTreeMap::new();
     for (key, value) in changes {
         if is_bootstrap(key) {
@@ -2388,7 +2403,7 @@ pub fn update(conn: &mut Connection, changes: &BTreeMap<String, Value>) -> Resul
     }
     let bootstrap = placeholder_bootstrap();
     build_config(&bootstrap, &stored)?;
-    write_raw(conn, &writes)
+    write_in(tx, &writes)
 }
 
 /// How much a setting matters to an ordinary installation.

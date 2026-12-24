@@ -1,7 +1,7 @@
 import { useRef, useState } from 'react';
 import { AlertTriangle, CheckCircle2, HelpCircle, Lightbulb, OctagonAlert, RefreshCw } from 'lucide-react';
 import { api, Check, CheckResult, Checkup } from '../api';
-import { CopyButton, Empty, ErrorBanner, formatDate, formatRelative, invalidate, Panel, plural, useFeedback, useResource } from '../ui';
+import { Action, CopyButton, Empty, ErrorBanner, formatDate, formatRelative, invalidate, Panel, plural, useFeedback, useResource } from '../ui';
 import type { Page } from '../main';
 
 type Navigate = (page: Page, query?: Record<string, string>) => void;
@@ -22,12 +22,13 @@ const pageLabels: Partial<Record<Page, string>> = {
   settings: 'Open Settings',
   certificates: 'Open Certificates',
   system: 'Open System',
+  setup: 'Open the setup guide',
 };
 
 /** A server with many domains can have a long list; the start is enough to begin with. */
 const SHOWN = 10;
 
-function Row({ check, busy, navigate, onChange }: { check: Check; busy: boolean; navigate: Navigate; onChange: (action: 'dismiss' | 'restore', check: Check) => void }) {
+export function Row({ check, busy, navigate, onChange }: { check: Check; busy: boolean; navigate: Navigate; onChange: (action: 'dismiss' | 'restore', check: Check) => void }) {
   const { icon: Icon, label, tone } = looks[check.result];
   const fix = check.fix;
   const go = fix?.page && (
@@ -36,9 +37,9 @@ function Row({ check, busy, navigate, onChange }: { check: Check; busy: boolean;
     </button>
   );
   const choice = check.dismissed
-    ? <button type="button" className="linkButton" disabled={busy} onClick={() => onChange('restore', check)}>Show again<span className="visuallyHidden">: {check.title}</span></button>
+    ? <Action className="linkButton" off={busy} onClick={() => onChange('restore', check)}>Show again<span className="visuallyHidden">: {check.title}</span></Action>
     : check.result === 'advice'
-      ? <button type="button" className="linkButton" disabled={busy} onClick={() => onChange('dismiss', check)}>Dismiss<span className="visuallyHidden">: {check.title}</span></button>
+      ? <Action className="linkButton" off={busy} onClick={() => onChange('dismiss', check)}>Dismiss<span className="visuallyHidden">: {check.title}</span></Action>
       : null;
   return (
     <li className={tone}>

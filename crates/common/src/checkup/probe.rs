@@ -7,12 +7,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::StreamExt;
 use futures_util::future::join_all;
 use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
+use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::time::{Instant, timeout, timeout_at};
@@ -26,7 +28,7 @@ use tokio_rustls::rustls::{ClientConfig, DigitallySignedStruct, Error, Signature
 use crate::config::Global;
 use crate::deliverability::{self, Reverse};
 use crate::discovery::MtaStsMode;
-use crate::dnscheck::{self, Dns, Host, Lookup, RecordCheck};
+use crate::dnscheck::{self, Dns, Host, Lookup, RecordCheck, Status};
 
 use super::local::{Fact, Local, unix_now};
 use super::spf;
@@ -52,7 +54,7 @@ pub struct Options {
     pub domain: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Policy {
     Served(String),
     /// Something answered, but not in a way other servers accept.
@@ -69,6 +71,19 @@ pub struct DomainProbe {
     pub policy: Option<Policy>,
     /// The SPF records that the domain's own ones refer to, by name.
     pub included: BTreeMap<String, String>,
+}
+
+impl DomainProbe {
+    /// Whether these are the records suggested for `domain` now.
+    fn is_about(&self, domain: &super::local::Domain) -> bool {
+        self.records
+            .iter()
+            .map(|record| (&record.name, record.kind, &record.value))
+            .eq(domain
+                .records
+                .iter()
+                .map(|record| (&record.name, record.kind, &record.value)))
+    }
 }
 
 /// How a listener takes connections.
@@ -108,6 +123,8 @@ pub enum Answer {
 pub struct Probes {
     /// Unix seconds.
     pub at: i64,
+    /// Whether DNS was asked about the server at all.
+    pub asked: bool,
     pub host: Host,
     /// By domain; one that was not asked about is not in here.
     pub domains: BTreeMap<String, DomainProbe>,
@@ -118,27 +135,166 @@ pub struct Probes {
 }
 
 impl Probes {
+    /// Only `ports`, as DNS has not been asked.
+    pub fn without_names(local: &Local, ports: Ports) -> Self {
+        Self {
+            at: unix_now(),
+            asked: false,
+            host: Host {
+                name: host_name(local),
+                addresses: Lookup::Failed(super::NOT_ASKED.to_string()),
+                seen_from: Vec::new(),
+            },
+            domains: BTreeMap::new(),
+            reverse: Vec::new(),
+            ports,
+        }
+    }
+
+    /// What of these answers is still about this server: a domain that was
+    /// added since, or a new name of the server, takes nothing from the rest.
+    pub fn that_apply(&self, local: &Local, ports: Ports) -> Self {
+        if self.host.name != host_name(local) {
+            return Self::without_names(local, ports);
+        }
+        let mut kept = self.clone();
+        kept.domains.retain(|name, probe| {
+            local
+                .domains
+                .iter()
+                .flatten()
+                .any(|domain| domain.name == *name && probe.is_about(domain))
+        });
+        if !matches!(local.smarthost, Ok(None)) {
+            kept.reverse.clear();
+        }
+        kept.ports = ports;
+        kept
+    }
+
     /// Whether what DNS said is about the names this server uses now.
     pub fn names_apply(&self, local: &Local) -> bool {
         let same_domains = local.domains.as_ref().is_ok_and(|domains| {
             domains.len() == self.domains.len()
                 && domains.iter().all(|domain| {
-                    self.domains.get(&domain.name).is_some_and(|probe| {
-                        probe
-                            .records
-                            .iter()
-                            .map(|record| (&record.name, record.kind, &record.value))
-                            .eq(domain
-                                .records
-                                .iter()
-                                .map(|record| (&record.name, record.kind, &record.value)))
-                    })
+                    self.domains
+                        .get(&domain.name)
+                        .is_some_and(|probe| probe.is_about(domain))
                 })
         });
         same_domains
             && self.host.name == host_name(local)
             // Reverse DNS is only looked up without a relay.
             && (self.reverse.is_empty() || matches!(local.smarthost, Ok(None)))
+    }
+}
+
+/// What DNS said, as it is kept for after a restart.
+#[derive(Serialize, Deserialize)]
+struct KeptNames {
+    at: i64,
+    host: String,
+    addresses: Lookup<IpAddr>,
+    seen_from: Vec<IpAddr>,
+    reverse: Vec<(IpAddr, Reverse)>,
+    domains: BTreeMap<String, KeptDomain>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct KeptDomain {
+    records: Vec<KeptRecord>,
+    policy: Option<Policy>,
+    included: BTreeMap<String, String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct KeptRecord {
+    name: String,
+    kind: String,
+    value: String,
+    status: Status,
+    published: Vec<String>,
+    detail: Option<String>,
+}
+
+const NAMES: &str = "names";
+
+impl Probes {
+    /// Keep what DNS said for after a restart.
+    pub fn save_names(&self, mail_root: &Path) -> anyhow::Result<()> {
+        let record = |record: &RecordCheck| KeptRecord {
+            name: record.name.clone(),
+            kind: record.kind.to_string(),
+            value: record.value.clone(),
+            status: record.status,
+            published: record.published.clone(),
+            detail: record.detail.clone(),
+        };
+        let domain = |probe: &DomainProbe| KeptDomain {
+            records: probe.records.iter().map(record).collect(),
+            policy: probe.policy.clone(),
+            included: probe.included.clone(),
+        };
+        let names = KeptNames {
+            at: self.at,
+            host: self.host.name.clone(),
+            addresses: self.host.addresses.clone(),
+            seen_from: self.host.seen_from.clone(),
+            reverse: self.reverse.clone(),
+            domains: self
+                .domains
+                .iter()
+                .map(|(name, probe)| (name.clone(), domain(probe)))
+                .collect(),
+        };
+        super::kept::save(mail_root, NAMES, &names)
+    }
+
+    /// What DNS said before the restart, if that is known, and as far as it
+    /// is about the domains of `local`. [`Probes::at`] says when it was.
+    pub fn load_names(local: &Local) -> Option<Self> {
+        let kept: KeptNames = super::kept::load(Path::new(&local.config.global.mail_root), NAMES)?;
+        let domains = local
+            .domains
+            .iter()
+            .flatten()
+            .filter_map(|domain| {
+                let kept = kept.domains.get(&domain.name)?;
+                if kept.records.len() != domain.records.len() {
+                    return None;
+                }
+                let mut records = dnscheck::unanswered(&domain.records, "");
+                for (record, kept) in records.iter_mut().zip(&kept.records) {
+                    if (&*record.name, record.kind, &*record.value)
+                        != (&*kept.name, &*kept.kind, &*kept.value)
+                    {
+                        return None;
+                    }
+                    record.status = kept.status;
+                    record.published.clone_from(&kept.published);
+                    record.detail.clone_from(&kept.detail);
+                }
+                let probe = DomainProbe {
+                    records,
+                    policy: kept.policy.clone(),
+                    included: kept.included.clone(),
+                };
+                Some((domain.name.clone(), probe))
+            })
+            .collect();
+        Some(Self {
+            // A clock that was wrong must not make it look new for years.
+            at: kept.at.min(local.now),
+            asked: true,
+            host: Host {
+                name: kept.host,
+                addresses: kept.addresses,
+                seen_from: kept.seen_from,
+            },
+            domains,
+            reverse: kept.reverse,
+            ports: Ports::default(),
+        })
     }
 }
 
@@ -166,9 +322,12 @@ impl Ports {
 }
 
 fn host_name(local: &Local) -> String {
-    local
-        .config
-        .global
+    server_name(&local.config.global)
+}
+
+/// The name of this server, as names are compared.
+pub(super) fn server_name(global: &Global) -> String {
+    global
         .server_hostname()
         .trim_end_matches('.')
         .to_ascii_lowercase()
@@ -303,7 +462,7 @@ async fn look_up_domain(
     let look = dnscheck::check_domain(dns, &domain.name, host, &domain.records);
     let records = timeout_at(deadline, look)
         .await
-        .unwrap_or_else(|_| dnscheck::unanswered(&domain.records));
+        .unwrap_or_else(|_| dnscheck::unanswered(&domain.records, "DNS gave no answer in time."));
     let policy = if local.config.security.mta_sts_mode == MtaStsMode::None {
         None
     } else {
@@ -421,6 +580,7 @@ pub(super) async fn look_up_with(
     let (domains, reverse) = tokio::join!(domains, reverse);
     Probes {
         at: unix_now(),
+        asked: true,
         host,
         domains,
         reverse,

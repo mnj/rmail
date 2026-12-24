@@ -1,8 +1,8 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { Activity, FolderTree, Gauge, Globe, History, LockKeyhole, LogOut, Menu, Monitor, Moon, Network, Send, Server, SlidersHorizontal, Sun, Users, X } from 'lucide-react';
-import { api, ApiError, DnsChecks, errorMessage, failingRequired, onUnauthorized, QueueSummary, Service, Session, SettingsView, stoppedServices } from './api';
-import { confirmLeave, FeedbackProvider, Field, ignoreHeldEnter, openPath, useResource } from './ui';
+import { Activity, FolderTree, Gauge, Globe, History, ListChecks, LockKeyhole, LogOut, Menu, Monitor, Moon, Network, Send, Server, SlidersHorizontal, Sun, Users, X } from 'lucide-react';
+import { api, ApiError, DnsChecks, errorMessage, failingRequired, onUnauthorized, QueueSummary, Service, Session, SettingsView, SetupGuide, stoppedServices } from './api';
+import { confirmLeave, FeedbackProvider, Field, ignoreHeldEnter, openPath, Resource, useResource } from './ui';
 import { OverviewPage } from './pages/Overview';
 import { AccountsPage } from './pages/Accounts';
 import { RoutingPage } from './pages/Routing';
@@ -13,13 +13,15 @@ import { SettingsPage } from './pages/Settings';
 import { CertificatesPage } from './pages/Certificates';
 import { OrganizationPage } from './pages/Organization';
 import { ObservabilityPage } from './pages/Observability';
+import { SetupGuidePage } from './pages/SetupGuide';
 import { AdminCredentialsForm, SystemPage } from './pages/System';
 import './style.css';
 
-export type Page = 'overview' | 'accounts' | 'routing' | 'domains' | 'delivery' | 'messages' | 'organization' | 'settings' | 'certificates' | 'observability' | 'system';
+export type Page = 'overview' | 'setup' | 'accounts' | 'routing' | 'domains' | 'delivery' | 'messages' | 'organization' | 'settings' | 'certificates' | 'observability' | 'system';
 
 const pageMeta: Record<Page, { path: string; label: string; description: string; icon: React.ElementType }> = {
   overview: { path: '/', label: 'Overview', description: 'Health, storage and delivery at a glance.', icon: Gauge },
+  setup: { path: '/setup', label: 'Set up', description: 'From a new installation to a safe server that sends and receives, one step at a time.', icon: ListChecks },
   accounts: { path: '/accounts', label: 'Mailboxes', description: 'Create mailboxes, reset passwords and manage quotas.', icon: Users },
   routing: { path: '/routing', label: 'Routing', description: 'Aliases, catchalls and outbound delivery routes.', icon: Network },
   domains: { path: '/domains', label: 'Domains & DNS', description: 'DKIM signing keys and the DNS records to publish for each domain.', icon: Globe },
@@ -33,7 +35,7 @@ const pageMeta: Record<Page, { path: string; label: string; description: string;
 };
 
 const navGroups: { label: string; pages: Page[] }[] = [
-  { label: 'Workspace', pages: ['overview'] },
+  { label: 'Workspace', pages: ['overview', 'setup'] },
   { label: 'Mail', pages: ['accounts', 'routing', 'domains', 'delivery', 'messages', 'organization'] },
   { label: 'Server', pages: ['settings', 'certificates', 'observability', 'system'] },
 ];
@@ -91,10 +93,13 @@ function ThemeSwitch() {
 }
 
 /** Counts shown next to sidebar entries so problems are visible from any page. */
-function useNavBadges(): Partial<Record<Page, { count: number; tone: 'warn' | 'error'; label: string }>> {
+function useNavBadges(guide: Resource<SetupGuide>): Partial<Record<Page, { count: number; tone: 'warn' | 'error'; label: string }>> {
   const queue = useResource(() => api<QueueSummary>('/api/queue/summary'), [], 60000, 'queue');
   const settings = useResource(() => api<SettingsView>('/api/settings'), [], 60000, 'settings');
-  const dns = useResource(() => api<DnsChecks>('/api/dns-checks'), [], 300000, 'dns-checks');
+  // This asks other servers. A server that is still being set up only does so
+  // when the guide is told to, and not knowing is no reason to.
+  const mayAsk = !guide.error && guide.data?.offered === false;
+  const dns = useResource(() => (mayAsk ? api<DnsChecks>('/api/dns-checks') : Promise.resolve(null)), [mayAsk], 300000, 'dns-checks');
   const services = useResource(() => api<Service[]>('/api/services'), [], 60000, 'services');
   const badges: ReturnType<typeof useNavBadges> = {};
   const stopped = stoppedServices(services.data || []);
@@ -104,6 +109,8 @@ function useNavBadges(): Partial<Record<Page, { count: number; tone: 'warn' | 'e
   const restarts = view ? view.services.filter((service) => service.restart_required).length : 0;
   if (restarts) badges.settings = { count: restarts, tone: 'warn', label: `${restarts} service${restarts === 1 ? '' : 's'} need a restart` };
   const failing = (dns.data?.domains || []).reduce((count, domain) => count + failingRequired(domain.records).length, 0);
+  const steps = guide.data?.offered ? guide.data.steps.filter((step) => step.state !== 'done' && step.state !== 'skipped').length : 0;
+  if (steps) badges.setup = { count: steps, tone: 'warn', label: `${steps} step${steps === 1 ? '' : 's'} left` };
   if (failing) badges.domains = { count: failing, tone: 'error', label: `${failing} required DNS record${failing === 1 ? '' : 's'} missing or wrong` };
   return badges;
 }
@@ -176,11 +183,17 @@ function SetupScreen({ session, onDone }: { session: Session; onDone: (session: 
   );
 }
 
-function Console({ session, setSession }: { session: Session; setSession: (session: Session | null) => void }) {
-  const [page, setPage] = useState<Page>(() => pageFromPath(window.location.pathname));
+/** `fresh`: the admin account was made just now, so the guide is where to go on. */
+function Console({ session, setSession, fresh }: { session: Session; setSession: (session: Session | null) => void; fresh: boolean }) {
+  const [page, setPage] = useState<Page>(() => {
+    if (fresh) window.history.replaceState({}, '', pageMeta.setup.path);
+    return pageFromPath(window.location.pathname);
+  });
   const [mobileNav, setMobileNav] = useState(false);
 
-  const badges = useNavBadges();
+  // Often enough to see what somebody else did, or that a message came in.
+  const guide = useResource(() => api<SetupGuide>('/api/setup-guide'), [], page === 'setup' ? 10000 : 300000, 'setup-guide');
+  const badges = useNavBadges(guide);
   const pageRef = React.useRef(page);
   pageRef.current = page;
 
@@ -262,7 +275,8 @@ function Console({ session, setSession }: { session: Session; setSession: (sessi
           <button className="menuButton" onClick={() => setMobileNav(true)} aria-label="Open navigation"><Menu size={20} /></button>
           <div className="pageTitle"><h1>{meta.label}</h1><p>{meta.description}</p></div>
         </header>
-        {page === 'overview' && <OverviewPage navigate={navigate} />}
+        {page === 'overview' && <OverviewPage navigate={navigate} guide={guide.data} />}
+        {page === 'setup' && <SetupGuidePage guide={guide} navigate={navigate} />}
         {page === 'accounts' && <AccountsPage />}
         {page === 'routing' && <RoutingPage />}
         {page === 'domains' && <DomainsPage />}
@@ -281,6 +295,7 @@ function Console({ session, setSession }: { session: Session; setSession: (sessi
 function App() {
   const [session, setSession] = useState<Session | null | undefined>(undefined);
   const [error, setError] = useState('');
+  const [fresh, setFresh] = useState(false);
 
   const loadSession = useCallback(() => {
     api<Session>('/api/session').then(setSession).catch((err) => setError(errorMessage(err)));
@@ -294,8 +309,8 @@ function App() {
   if (error) return <AuthScreen title="Admin console unavailable" subtitle={error}><button className="button" onClick={() => { setError(''); loadSession(); }}>Retry</button></AuthScreen>;
   if (session === undefined) return <div className="bootSplash">Loading…</div>;
   if (session === null || (!session.authenticated && !session.setup_required)) return <LoginScreen onLogin={setSession} />;
-  if (session.setup_required) return <SetupScreen session={session} onDone={setSession} />;
-  return <Console session={session} setSession={(next) => (next ? setSession(next) : setSession({ ...session, authenticated: false, user: null }))} />;
+  if (session.setup_required) return <SetupScreen session={session} onDone={(next) => { setFresh(true); setSession(next); }} />;
+  return <Console fresh={fresh} session={session} setSession={(next) => (next ? setSession(next) : setSession({ ...session, authenticated: false, user: null }))} />;
 }
 
 document.addEventListener('keydown', ignoreHeldEnter, true);

@@ -43,7 +43,9 @@ export function invalidate(topic: string) {
   topics.get(topic)?.forEach((reload) => reload());
 }
 
-export function useResource<T>(load: () => Promise<T>, deps: React.DependencyList, refreshMs?: number, topic?: string) {
+export type Resource<T> = { data: T | null; error: string; loading: boolean; reload: () => Promise<void>; setData: (value: T | null) => void };
+
+export function useResource<T>(load: () => Promise<T>, deps: React.DependencyList, refreshMs?: number, topic?: string): Resource<T> {
   const [data, setLoaded] = useState<T | null>(null);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(true);
@@ -331,6 +333,20 @@ export function IconButton({ label, children, danger, className, ...props }: { l
   return <button type="button" {...props} className={`iconButton ${danger ? 'danger' : ''} ${className || ''}`} aria-label={label} title={label}>{children}</button>;
 }
 
+/**
+ * A button that can be `off` and still keep the focus. `disabled` drops it,
+ * so that whoever pressed it with the keyboard is back at the top of the page
+ * as soon as the work begins.
+ */
+export function Action({ off, onClick, type = 'button', ...props }: { off?: boolean } & Omit<React.ButtonHTMLAttributes<HTMLButtonElement>, 'disabled'>) {
+  const press = (event: React.MouseEvent<HTMLButtonElement>) => {
+    // Also keeps a form from being sent, by a click or by Enter in a field.
+    if (off) event.preventDefault();
+    else onClick?.(event);
+  };
+  return <button {...props} type={type} aria-disabled={off || undefined} onClick={press} />;
+}
+
 /** Copy text, also over plain HTTP where the clipboard API does not exist. */
 async function copyText(text: string): Promise<boolean> {
   try {
@@ -382,15 +398,20 @@ export function Toggle({ checked, onChange, label, describedBy, disabled }: { ch
   );
 }
 
-/** Labelled form control. The label names the control; the hint describes it. */
-export function Field({ label, hint, children }: { label: string; hint?: React.ReactNode; children: React.ReactElement<{ id?: string; 'aria-describedby'?: string }> }) {
+/** Labelled form control. The label names the control; the hint describes it, and `error` says what is wrong with what is in it. */
+export function Field({ label, hint, error, children }: { label: string; hint?: React.ReactNode; error?: string; children: React.ReactElement<{ id?: string; 'aria-describedby'?: string; 'aria-invalid'?: boolean }> }) {
   const id = useId();
   // Composite controls (an input plus buttons) label themselves.
   const composite = children.type === 'div';
   return (
     <div className="field">
       <label className="fieldLabel" htmlFor={composite ? undefined : id}>{label}</label>
-      {composite ? children : React.cloneElement(children, { id, 'aria-describedby': hint ? `${id}-hint` : undefined })}
+      {composite ? children : React.cloneElement(children, {
+        id,
+        'aria-describedby': [error && `${id}-error`, hint && `${id}-hint`].filter(Boolean).join(' ') || undefined,
+        'aria-invalid': error ? true : undefined,
+      })}
+      {error && <small className="fieldError" id={`${id}-error`} role="alert">{error}</small>}
       {hint && <small className="fieldHint" id={`${id}-hint`}>{hint}</small>}
     </div>
   );

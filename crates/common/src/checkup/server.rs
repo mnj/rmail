@@ -17,14 +17,14 @@ use crate::terminal::printable;
 use super::access::{self, Need, Reach, ServiceUser, Step};
 use super::chain::Chain;
 use super::deadline::{Deadline, LOCKED, TOO_LONG, is_only_time};
-use super::domains::{covers, or_unread};
+use super::domains::{covers, or_unread, unread};
 use super::local::{
-    CertificateFile, Cut, Disk, FAILED_DAYS, FEEDBACK_DAYS, Fact, Files, INBOUND_DAYS, Local,
-    UNUSED_DAYS,
+    CertificateFile, Cut, DELIVERED_DAYS, Disk, FAILED_DAYS, FEEDBACK_DAYS, Fact, Files,
+    INBOUND_DAYS, Last, Local, UNUSED_DAYS,
 };
 use super::outbound::Finding;
 use super::probe::{Answer, Listener, Probes, Speaks, listeners};
-use super::{Check, Fix, Outcome, SKIPPED, ago, between, days, listed, plural};
+use super::{Check, EARLIER, Fix, NOT_ASKED, Outcome, SKIPPED, ago, between, days, listed, plural};
 
 const DAY: i64 = 86_400;
 const MIB: u64 = 1024 * 1024;
@@ -48,6 +48,8 @@ pub(super) fn checks(local: &Local, probes: Option<&Probes>) -> Vec<Check> {
         services(local, probes),
         receiving(local, probes),
         inbound(local),
+        received(local),
+        delivered(local),
         submission(local, probes),
         reading(local, probes),
     ];
@@ -89,7 +91,7 @@ pub(super) fn checks(local: &Local, probes: Option<&Probes>) -> Vec<Check> {
 
 /// Whether something noted at `then` still says how things are.
 pub(super) fn is_recent(now: i64, then: i64) -> bool {
-    now - then < DAY
+    now.saturating_sub(then) < DAY
 }
 
 pub(super) fn restart(services: &[&str]) -> String {
@@ -123,7 +125,17 @@ fn data_readable(local: &Local) -> Check {
         ("the DMARC reports", local.dmarc_reports.as_ref().err()),
         ("the complaints", local.unrecorded_feedback.as_ref().err()),
         ("the dismissed advice", local.dismissed.as_ref().err()),
-        (HISTORY, local.inbound.as_ref().err()),
+        // One record tells all of these.
+        (
+            HISTORY,
+            local
+                .inbound
+                .as_ref()
+                .err()
+                .or(local.received.as_ref().err())
+                .or(local.delivered.as_ref().err()),
+        ),
+        ("the notes of the setup guide", local.guide.as_ref().err()),
         ("the queue", local.queue.as_ref().err()),
         ("the mail folders", local.files.as_ref().err()),
     ];
@@ -413,7 +425,7 @@ struct Port {
     kinds: &'static [&'static str],
 }
 
-fn is_local_only(address: SocketAddr) -> bool {
+pub(super) fn is_local_only(address: SocketAddr) -> bool {
     address.ip().is_loopback()
 }
 
@@ -482,7 +494,8 @@ fn answering(local: &Local, probes: Option<&Probes>, port: &Port) -> Check {
         return check(
             Outcome::NotChecked,
             "Ports that are encrypted from the start only work with a certificate that can be used; see \"Certificate\" and its private key.".to_string(),
-        );
+        )
+        .what(super::ELSEWHERE);
     }
     let failed = failed.into_iter().map(|(_, text)| text).collect::<Vec<_>>();
     check(
@@ -497,7 +510,7 @@ fn answering(local: &Local, probes: Option<&Probes>, port: &Port) -> Check {
     )
 }
 
-fn configured(local: &Local, kinds: &[&str]) -> Vec<Listener> {
+pub(super) fn configured(local: &Local, kinds: &[&str]) -> Vec<Listener> {
     listeners(&local.config.global)
         .into_iter()
         .filter(|listener| kinds.contains(&listener.kind))
@@ -511,13 +524,14 @@ fn from_outside(listeners: &[Listener]) -> bool {
 }
 
 /// The setting that says where listeners of `kind` listen.
-fn listener_setting(kind: &str) -> &'static str {
+pub(super) fn listener_setting(kind: &str) -> &'static str {
     match kind {
         "smtp" => "global.listeners.smtp",
         "submission" => "global.listeners.submission",
         "smtps" => "global.listeners.smtps",
         "imap" => "global.listeners.imap",
         "imaps" => "global.listeners.imaps",
+        "pop3s" => "global.listeners.pop3s",
         "webmail" => "global.listeners.webmail",
         "http" => "global.listeners.http",
         other => unreachable!("no advice is given about {other}"),
@@ -564,27 +578,7 @@ fn listen(
         .map(|other| other.name)
         .collect::<Vec<_>>();
     let wants = |v4: bool| examples.is_empty() || examples.iter().any(|ip| ip.is_ipv4() == v4);
-    // `[::]` is every IPv6 address, and with this setting off every IPv4 one
-    // as well; then a second listener for those could not start.
-    let one_for_both = local.ipv6 && !local.config.global.tcp_listener.ipv6_only;
-    let mut addresses = Vec::new();
-    if one_for_both {
-        addresses.push(format!("[::]:{port}"));
-    } else {
-        if wants(true) {
-            addresses.push(format!("0.0.0.0:{port}"));
-        }
-        if wants(false) && local.ipv6 {
-            addresses.push(format!("[::]:{port}"));
-        }
-    }
-    for listener in configured(local, &[kind]) {
-        let address = listener.address;
-        let included = address.port() == port && (one_for_both || wants(address.is_ipv4()));
-        if !included {
-            addresses.push(address.to_string());
-        }
-    }
+    let addresses = everywhere(local, kind, port, wants);
     let value = format!(
         "[{}]",
         addresses
@@ -609,6 +603,38 @@ fn listen(
     }
     .command_if(set(key, &value))
     .command(restart(&[service]))
+}
+
+/// `port` of every address in the families that are wanted, and where else
+/// listeners of `kind` are now.
+pub(super) fn everywhere(
+    local: &Local,
+    kind: &str,
+    port: u16,
+    wants: impl Fn(bool) -> bool,
+) -> Vec<String> {
+    // `[::]` is every IPv6 address, and with this setting off every IPv4 one
+    // as well; then a second listener for those could not start.
+    let one_for_both = local.ipv6 && !local.config.global.tcp_listener.ipv6_only;
+    let mut addresses = Vec::new();
+    if one_for_both {
+        addresses.push(format!("[::]:{port}"));
+    } else {
+        if wants(true) {
+            addresses.push(format!("0.0.0.0:{port}"));
+        }
+        if wants(false) && local.ipv6 {
+            addresses.push(format!("[::]:{port}"));
+        }
+    }
+    for listener in configured(local, &[kind]) {
+        let address = listener.address;
+        let included = address.port() == port && (one_for_both || wants(address.is_ipv4()));
+        if !included {
+            addresses.push(address.to_string());
+        }
+    }
+    addresses
 }
 
 /// The public addresses DNS gives for this server's name, one per family,
@@ -749,7 +775,7 @@ fn inbound(local: &Local) -> Check {
             title,
             Outcome::Ok,
             format!(
-                "A server on the internet connected {}, so mail can come in.",
+                "A server on the internet connected {}, so the port can be reached.",
                 ago(local.now, *at)
             ),
         ),
@@ -797,6 +823,98 @@ fn inbound(local: &Local) -> Check {
                     .command_with("nc -w 10 {} 25", &[&host]),
             )
         }
+    }
+}
+
+/// Whether mail really comes in: a connection may be no more than somebody
+/// trying the port.
+fn received(local: &Local) -> Check {
+    let (id, title) = ("inbound_received", "Mail from other servers");
+    let fix = Fix::new("Write to an address of this server from an account at another provider.")
+        .page("setup");
+    let past = Past {
+        found: &local.received,
+        days: INBOUND_DAYS,
+        happened: "message from another server arrived",
+        not: "No message from another server has arrived",
+        normal: "That is normal for a new server.",
+    };
+    past.check(local, id, title, fix)
+}
+
+/// Whether mail really leaves: another server took some.
+fn delivered(local: &Local) -> Check {
+    let (id, title) = ("outbound_delivered", "Mail to other servers");
+    let fix = Fix::new("Send a message to an address at another provider: in webmail, or from the last step of the setup guide, which also shows what the other server answers.")
+        .page("setup");
+    let past = Past {
+        found: &local.delivered,
+        days: DELIVERED_DAYS,
+        happened: "message from this server was taken by another one",
+        not: "No other server has taken a message from this one",
+        normal: "That is normal while nobody writes to anyone outside.",
+    };
+    past.check(local, id, title, fix)
+}
+
+/// Something the record of connections may tell, in words.
+struct Past<'a> {
+    found: &'a Fact<Last>,
+    /// How long it proves that things work now.
+    days: i64,
+    happened: &'a str,
+    not: &'a str,
+    /// Why it is no sign of trouble that it did not.
+    normal: &'a str,
+}
+
+impl Past<'_> {
+    fn check(&self, local: &Local, id: &str, title: &str, fix: Fix) -> Check {
+        let last = match self.found {
+            Ok(last) => last,
+            Err(error) if error == TOO_LONG => {
+                let detail = "There was not enough time to read the record of connections.";
+                return Check::new(id, title, Outcome::NotChecked, detail).fix(fix);
+            }
+            Err(error) => return unread(id, title, "record of connections", error),
+        };
+        if let Some(at) = last.at {
+            let ago = ago(local.now, at);
+            return if local.now.saturating_sub(at) <= self.days * DAY {
+                Check::new(
+                    id,
+                    title,
+                    Outcome::Ok,
+                    format!("A {} {ago}.", self.happened),
+                )
+            } else {
+                let detail = format!("The last {} {ago}, as far as is known.", self.happened);
+                Check::new(id, title, Outcome::NotChecked, detail)
+                    .what(EARLIER)
+                    .fix(fix)
+            };
+        }
+        let (not, normal) = (self.not, self.normal);
+        let length = |from: i64| between(from, local.now);
+        // Not having looked far enough is not the same as there being none.
+        let detail = match (last.from, last.begins) {
+            (Some(from), _) if local.now - from < 60 => {
+                "There was only enough time to read the end of the record of connections.".into()
+            }
+            (Some(from), _) => format!(
+                "{not} in the last {}. There was not enough time to look further back.",
+                length(from)
+            ),
+            (None, Some(begins)) if local.now - begins < 60 => {
+                "The record of connections has only just begun.".into()
+            }
+            (None, Some(begins)) => format!(
+                "{not} in the last {}, and the record of connections does not go back further. {normal}",
+                length(begins)
+            ),
+            (None, None) => format!("{not} in the last {} days. {normal}", self.days),
+        };
+        Check::new(id, title, Outcome::NotChecked, detail).fix(fix)
     }
 }
 
@@ -1506,7 +1624,10 @@ fn certificate_renewal(local: &Local) -> Option<Check> {
             Outcome::Warning,
             format!(
                 "The last {} to get a certificate failed{}. It is tried again by itself, but usually something has to be corrected first.",
-                plural(u64::from(renewal.failures), "attempt"),
+                match renewal.failures {
+                    1 => "attempt".to_string(),
+                    more => plural(u64::from(more), "attempt"),
+                },
                 renewal
                     .error
                     .as_ref()
@@ -1615,6 +1736,9 @@ fn resolver(probes: Option<&Probes>) -> Check {
     let Some(probes) = probes else {
         return Check::new(id, title, Outcome::NotChecked, SKIPPED);
     };
+    if !probes.asked {
+        return Check::new(id, title, Outcome::NotChecked, NOT_ASKED);
+    }
     let records = || probes.domains.values().flat_map(|domain| &domain.records);
     let answered = !matches!(probes.host.addresses, Lookup::Failed(_))
         || records().any(|record| record.status != Status::Unknown);
@@ -1670,6 +1794,9 @@ fn host_name(local: &Local, probes: Option<&Probes>) -> Check {
     let Some(probes) = probes else {
         return Check::new(id, title, Outcome::NotChecked, SKIPPED);
     };
+    if !probes.asked {
+        return Check::new(id, title, Outcome::NotChecked, NOT_ASKED);
+    }
     match &probes.host.addresses {
         Lookup::Found(addresses)
             if addresses
@@ -1730,6 +1857,9 @@ fn reverse_dns(local: &Local, probes: Option<&Probes>) -> Check {
     let Some(probes) = probes else {
         return Check::new(id, title, Outcome::NotChecked, SKIPPED);
     };
+    if !probes.asked {
+        return Check::new(id, title, Outcome::NotChecked, NOT_ASKED);
+    }
     let of = |wanted: &[Status]| {
         probes
             .reverse
@@ -1801,20 +1931,25 @@ fn outbound(local: &Local) -> Vec<Check> {
             if relayed {
                 return Check::new(id, title, Outcome::Ok, RELAYED);
             }
-            let Some(seen) = local
-                .outbound
-                .as_ref()
-                .filter(|seen| is_recent(local.now, seen.at))
-            else {
-                return Check::new(
+            let again = |check: Check| {
+                check.fix(
+                    Fix::new("Open the Delivery page of the console and test again.")
+                        .page("delivery"),
+                )
+            };
+            // It leaves others alone until there is mail to deliver.
+            let asked = if matches!(&local.domains, Ok(domains) if domains.is_empty()) {
+                "The admin console does when it is told to, and every half hour once there is a domain"
+            } else {
+                "The admin console tests it every half hour while it runs"
+            };
+            let Some(seen) = &local.outbound else {
+                return again(Check::new(
                     id,
                     title,
                     Outcome::NotChecked,
-                    "This takes asking servers of others, which this check does not do. The admin console tests it every half hour while it runs, and has no result from the last day.",
-                )
-                .fix(
-                    Fix::new("Open the Delivery page of the console and test again.").page("delivery"),
-                );
+                    format!("This takes asking servers of others, which this check does not do. {asked}, and has no result yet."),
+                ));
             };
             let finding = if id == "blocklists" {
                 &seen.blocklists
@@ -1822,6 +1957,21 @@ fn outbound(local: &Local) -> Vec<Check> {
                 &seen.port25
             };
             let when = ago(local.now, seen.at);
+            if !is_recent(local.now, seen.at) {
+                let (said, what) = match finding {
+                    Finding::Good(detail) => (detail.as_deref().unwrap_or(good), EARLIER),
+                    Finding::Bad(detail) | Finding::Unknown(detail) => (detail.as_str(), ""),
+                };
+                return again(
+                    Check::new(
+                        id,
+                        title,
+                        Outcome::NotChecked,
+                        format!("This was last tested {when}, and may be different by now. The result was: {said} {asked}."),
+                    )
+                    .what(what),
+                );
+            }
             match finding {
                 Finding::Good(detail) => Check::new(
                     id,
@@ -2085,6 +2235,23 @@ fn backup(local: &Local) -> Check {
         .fix(fix());
     };
     let reason = match judge_backup(local.now, outcome) {
+        // One made by hand is no promise of more.
+        Ok(at) if !backups.nightly => {
+            return Check::new(
+                id,
+                title,
+                Outcome::Advice,
+                format!(
+                    "The last one was made {}, in {}, but the nightly backup is not on. Mail that comes after it would be lost with the disk. If something else makes one regularly, dismiss this.",
+                    ago(local.now, at),
+                    outcome.place
+                ),
+            )
+            .fix(
+                Fix::new("Turn on the nightly backup. The last seven are kept on this machine, so there has to be room for them.")
+                    .command("sudo systemctl enable --now rmail_backup.timer"),
+            );
+        }
         Ok(at) => {
             return Check::new(
                 id,
@@ -2112,8 +2279,8 @@ fn backup(local: &Local) -> Check {
                 .command("sudo journalctl -u rmail_backup -n 50"),
         );
     }
-    // One made by hand is no promise of more. Whoever backs up in another way
-    // is told no more than without any, and has dismissed the same.
+    // Whoever backs up in another way is told no more than without any, and has
+    // dismissed the same.
     Check::new(
         id,
         title,

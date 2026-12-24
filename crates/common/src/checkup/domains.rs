@@ -14,6 +14,8 @@ use super::{Check, Fix, Outcome, SKIPPED, listed, plural, server};
 const MTA_STS: &str = "insisting on encryption (MTA-STS)";
 const TLS_RPT: &str = "reports about encryption (TLS-RPT)";
 const AUTOCONFIG: &str = "automatic setup of mail apps";
+/// The check that says which domains there are.
+pub(super) const DOMAINS: &str = "domains";
 const POSTMASTER: &str = "postmaster and abuse addresses";
 
 /// Fewer reported messages than this say too little to advise on.
@@ -42,7 +44,7 @@ pub(super) fn checks(local: &Local, probes: Option<&Probes>) -> Vec<Check> {
         Ok(domains) if domains.is_empty() => {
             return vec![
                 Check::new(
-                    "domains",
+                    DOMAINS,
                     "Mail domains",
                     Outcome::Advice,
                     "This server does not handle mail for any domain yet.",
@@ -53,7 +55,7 @@ pub(super) fn checks(local: &Local, probes: Option<&Probes>) -> Vec<Check> {
         Ok(domains) => domains,
         Err(error) => {
             return vec![Check::new(
-                "domains",
+                DOMAINS,
                 "Mail domains",
                 Outcome::NotChecked,
                 format!("The list of domains could not be read: {error}"),
@@ -94,6 +96,20 @@ pub(super) fn checks(local: &Local, probes: Option<&Probes>) -> Vec<Check> {
             one_domain(local, domain, host, &with_others, probe.ok_or(missing))
         })
         .chain(encryption)
+        .chain([Check::new(
+            DOMAINS,
+            "Mail domains",
+            Outcome::Ok,
+            format!(
+                "This server handles mail for {}.",
+                listed(
+                    &domains
+                        .iter()
+                        .map(|it| it.name.as_str())
+                        .collect::<Vec<_>>()
+                )
+            ),
+        )])
         .collect()
 }
 
@@ -254,6 +270,7 @@ fn one_domain(
             Outcome::Warning,
             "Mail from the domain is not signed. The large mailbox providers expect a signature and put mail without one in the spam folder more often.",
         )
+        .what(super::NO_KEY)
         .fix(
             Fix::new("Create a signing key for the domain, then add the record it shows at your DNS provider. If DNS already has a key by that name, choose another name than \"rmail\": it belongs to a server that signs with it.")
                 .page("domains")
@@ -586,6 +603,7 @@ fn spf(
                 "The record is there. Your mail leaves through {relay}, and only its operator knows whether the record allows all of its addresses."
             ),
         )
+        .what(super::ELSEWHERE)
         .fix(
             Fix::new("Compare the record with what the operator of the relay asks for, usually an \"include:\" of theirs.")
                 .page("domains"),
@@ -957,7 +975,7 @@ fn role_addresses(local: &Local, name: &str) -> Check {
                 .iter()
                 .any(|(domain, _)| domain.eq_ignore_ascii_case(name))
     };
-    let missing = ["postmaster", "abuse"]
+    let missing = crate::db::ROLES
         .into_iter()
         .filter(|role| !exists(role))
         .map(|role| format!("{role}@{name}"))

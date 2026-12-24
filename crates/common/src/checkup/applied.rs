@@ -863,6 +863,9 @@ const OTHERS: &[(&str, bool, Change)] = &[
         }
     }),
     ("inbound_reachable", false, |it| it.local.inbound = Ok(None)),
+    ("backup", true, |it| {
+        it.local.backups.as_mut().unwrap().nightly = false;
+    }),
     ("service_write_access", true, |it| {
         it.local.services.as_mut().unwrap()[0].read_only = Some(vec!["/srv/my mail".into()]);
     }),

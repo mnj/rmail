@@ -356,8 +356,24 @@ struct RunLock {
     _file: fs::File,
 }
 
+/// How long a run waits for the lock: `run_in_progress` holds it for a moment
+/// each time a page asks, and a request must not be lost to that.
+const LOCK_PATIENCE: Duration = Duration::from_secs(1);
+
 impl RunLock {
-    fn acquire(path: &Path) -> Result<Option<Self>> {
+    /// The lock for a run, or `None` when another run holds it.
+    async fn acquire(path: &Path) -> Result<Option<Self>> {
+        let deadline = tokio::time::Instant::now() + LOCK_PATIENCE;
+        loop {
+            let lock = Self::try_lock(path, libc::LOCK_EX)?;
+            if lock.is_some() || tokio::time::Instant::now() >= deadline {
+                return Ok(lock);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    fn try_lock(path: &Path, kind: libc::c_int) -> Result<Option<Self>> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
         }
@@ -371,7 +387,7 @@ impl RunLock {
         {
             use std::os::fd::AsRawFd;
             // SAFETY: flock on a descriptor we own; released when it closes.
-            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            if unsafe { libc::flock(file.as_raw_fd(), kind | libc::LOCK_NB) } != 0 {
                 return Ok(None);
             }
         }
@@ -379,13 +395,14 @@ impl RunLock {
     }
 }
 
-/// Whether a run (in any process) currently holds the lock.
+/// Whether a run (in any process) currently holds the lock. Asks with a shared
+/// lock, so that two pages asking at once do not take each other for a run.
 pub fn run_in_progress(config: &Config) -> bool {
     let path = lock_path(config);
     if !path.exists() {
         return false;
     }
-    matches!(RunLock::acquire(&path), Ok(None))
+    matches!(RunLock::try_lock(&path, libc::LOCK_SH), Ok(None))
 }
 
 // ---------------------------------------------------------------------------
@@ -454,7 +471,7 @@ pub struct RunOutcome {
 /// run can be active at a time across all processes.
 pub async fn run(config: &Config, options: RunOptions) -> Result<RunOutcome> {
     let db_path = config.global.db_path.clone();
-    let Some(_lock) = RunLock::acquire(&lock_path(config))? else {
+    let Some(_lock) = RunLock::acquire(&lock_path(config)).await? else {
         bail!("another certificate request is already running");
     };
     let names = certificate_names(config).unwrap_or_default();
@@ -477,7 +494,9 @@ pub async fn run(config: &Config, options: RunOptions) -> Result<RunOutcome> {
     } else {
         format!("Requesting a certificate for {}", names.join(", "))
     });
-    let result = issue(config, &db_path, &options, &mut progress).await;
+    let result = issue(config, &db_path, &options, &mut progress)
+        .await
+        .map_err(in_plain_words);
     progress.record.finished_at = Some(now());
     progress.record.ok = Some(result.is_ok());
     match &result {
@@ -530,6 +549,25 @@ pub async fn run(config: &Config, options: RunOptions) -> Result<RunOutcome> {
         }
     }
     result
+}
+
+/// An authority that is broken, or an address where there is none, answers
+/// with something else than the protocol's JSON. Where in it a parser gave up
+/// tells nobody anything.
+fn in_plain_words(error: anyhow::Error) -> anyhow::Error {
+    let garbled = error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<instant_acme::Error>(),
+            Some(instant_acme::Error::Json(_))
+        )
+    });
+    if !garbled {
+        return error;
+    }
+    acme_log!("warn", "acme_answer_not_understood", { "error": format!("{error:#}") });
+    anyhow::anyhow!(
+        "the certificate authority gave an answer that makes no sense. That is usually trouble on its side that passes; try again in an hour or so, and if it stays, check which authority is chosen in the settings"
+    )
 }
 
 pub fn format_time(timestamp: i64) -> String {
@@ -1484,6 +1522,43 @@ mod tests {
             "[global]\nmail_root = \"mail\"\ndb_path = \"rmail.db\"\nhostname = \"mail.example.com\"\n{extra}"
         ))
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_run_is_not_lost_to_somebody_asking_whether_one_is_running() {
+        let td = tempfile::tempdir().unwrap();
+        let mut config = config("");
+        config.global.mail_root = td.path().display().to_string();
+        let path = lock_path(&config);
+        assert!(!run_in_progress(&config));
+
+        // Somebody asks while the run starts, and a second page does as well.
+        let asking = RunLock::try_lock(&path, libc::LOCK_SH).unwrap().unwrap();
+        assert!(!run_in_progress(&config));
+        let done = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            drop(asking);
+        });
+        let run = RunLock::acquire(&path).await.unwrap();
+        assert!(run.is_some(), "the run waits for the answer");
+        done.await.unwrap();
+
+        // A real run is seen, and keeps a second one out.
+        assert!(run_in_progress(&config));
+        assert!(RunLock::acquire(&path).await.unwrap().is_none());
+        drop(run);
+        assert!(!run_in_progress(&config));
+    }
+
+    #[test]
+    fn a_broken_authority_is_described_without_a_parser() {
+        let json = serde_json::from_str::<u8>("<html>").unwrap_err();
+        let error = anyhow::Error::from(instant_acme::Error::Json(json)).context("the account");
+        let plain = format!("{:#}", in_plain_words(error));
+        assert!(plain.contains("makes no sense"), "{plain}");
+        assert!(!plain.contains("line 1") && !plain.contains("JSON"));
+        let other = anyhow::Error::from(instant_acme::Error::Str("refused"));
+        assert!(format!("{:#}", in_plain_words(other)).contains("refused"));
     }
 
     #[test]
