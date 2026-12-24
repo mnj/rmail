@@ -38,6 +38,8 @@ function run(command, args) {
     cwd: root,
     encoding: "utf8",
     maxBuffer: 64 << 20,
+    // The toolchain action of the release build asks for colours everywhere.
+    env: { ...process.env, CARGO_TERM_COLOR: "never" },
   });
   if (error || status !== 0) throw new Error(`${command} ${args[0]}: ${error ?? stderr}`);
   return stdout;

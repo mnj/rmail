@@ -22,6 +22,7 @@ use trust_dns_resolver::proto::op::{Query, ResponseCode};
 use trust_dns_resolver::proto::rr::{Name, RecordType};
 mod dane;
 mod hybrid;
+mod local;
 
 use hybrid::KeyExchange;
 
@@ -49,6 +50,8 @@ static HELO_NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 static DANE_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// The settings database, which holds the delivery routes.
 static DB_PATH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+/// To know return addresses of forwarded mail, as smtpd does.
+static SRS: std::sync::OnceLock<rmail_common::recipient::Srs> = std::sync::OnceLock::new();
 
 fn helo_name() -> &'static str {
     HELO_NAME.get_or_init(rmail_common::config::system_hostname)
@@ -146,6 +149,8 @@ struct QueuedMessage {
     /// The sender was not authenticated when the message was accepted, so
     /// reports about it never return the body.
     unverified_sender: bool,
+    /// This server wrote the message, to report on another.
+    own_report: bool,
 }
 
 /// Envelope parameters passed on to next hops that advertise them.
@@ -216,6 +221,8 @@ struct TlsUnusable {
     reason: String,
     /// The hybrid key exchange may be the reason ([`hybrid::HelloRefused`]).
     hello_refused: bool,
+    /// Our own server refused the message without TLS.
+    refused_by_us: bool,
 }
 
 impl TlsUnusable {
@@ -223,6 +230,7 @@ impl TlsUnusable {
         Self {
             reason,
             hello_refused: false,
+            refused_by_us: false,
         }
     }
 }
@@ -242,7 +250,13 @@ impl Error for TlsUnusable {}
 fn blame_tls(error: anyhow::Error, tls_failure: &str, without: &str) -> anyhow::Error {
     match error.downcast_ref::<SmtpReplyError>() {
         Some(reply) if reply.is_permanent() && !reply.concerns_the_message() => {
-            TlsUnusable::new(format!("{tls_failure}; without {without}: {reply}")).into()
+            let reason = format!("{tls_failure}; without {without}: {reply}");
+            let refused_by_us = reply.from_us;
+            TlsUnusable {
+                refused_by_us,
+                ..TlsUnusable::new(reason)
+            }
+            .into()
         }
         _ => error,
     }
@@ -382,6 +396,13 @@ async fn run() -> anyhow::Result<()> {
             // DSNs and TLS reports are DKIM-signed like any queued mail.
             rmail_common::dkim::use_database(&cfg.global.db_path);
             let _ = DB_PATH.set(PathBuf::from(&cfg.global.db_path));
+            let srs_key = rmail_common::settings::open(&cfg.global.db_path)
+                .and_then(|mut conn| rmail_common::settings::internal_secret(&mut conn, "srs_key"))
+                .context("loading the SRS key")?;
+            let _ = SRS.set(rmail_common::recipient::Srs {
+                domain: cfg.security.srs_domain.clone(),
+                key: srs_key.into_bytes(),
+            });
             // Scheduled messages are released through the submission
             // service, as their senders' own submissions.
             submission_address = rmail_common::local_submit::local_submission_address(
@@ -726,6 +747,10 @@ fn retry_backoff_seconds(attempts: u32, enhanced_status: Option<&str>, longest: 
     delay.min(longest)
 }
 
+/// How soon to try again when a mailbox or database of this server was in use
+/// by somebody else, which is a matter of moments.
+const LOCAL_BUSY_SECONDS: i64 = 15;
+
 /// When a message whose control record has no usable arrival time was queued: its
 /// file's modification time. Without this, a lost or damaged record would
 /// read as a message from 1970 and expire at once.
@@ -898,7 +923,22 @@ async fn process_claim(
     };
     let note = format!("attempt {} for {fname}", control.attempts);
     emit("attempting", Outcome::Waiting, Some(note), None, attempt);
+    let own_report = inspected.as_ref().is_ok_and(|message| message.own_report);
+    let queued = inspected.as_ref().ok().map(|message| {
+        let queued = local::Message {
+            from: message.envelope_from.clone(),
+            to: message.envelope_to.clone(),
+            body: Vec::new(),
+            own_report,
+            require_tls: message.require_tls,
+            tracking_id: control.tracking_id.clone(),
+        };
+        (queued, message.body_offset)
+    });
+    // Sent to the address, it would reach those who have it once more.
+    let partly_filed = !control.filed_for.is_empty();
     let outcome = match inspected {
+        Ok(_) if partly_filed => Err(anyhow::anyhow!(local::NOT_TO_ALL)),
         Ok(message) => {
             process_file(
                 &inflight_eml,
@@ -911,6 +951,85 @@ async fn process_claim(
         }
         Err(error) => Err(error),
     };
+    let now = Utc::now().timestamp();
+    // RFC 2852 section 4.1.3: past a BY;R deadline no further attempts are
+    // made and the failure DSN says 5.4.7.
+    let return_deadline_passed = deliver_by.is_some_and(|by| {
+        by.mode == rmail_common::outbound::DeliverByMode::Return && now >= by.deadline
+    });
+    // RFC 5321 section 4.5.4.1: what counts is how long the message has been
+    // tried, not how often.
+    let age = now.saturating_sub(control.queued_since());
+    let lifetime = policy.lifetime_seconds(null_sender);
+    let expires_at = control.queued_since().saturating_add(lifetime);
+    // Set while the message waits for something on this server to be put
+    // right; until then it is not given up.
+    let mut undecided = false;
+    // Set when a database of this server was only in use just now.
+    let mut busy_here = false;
+    let outcome = match (outcome, queued) {
+        (Err(failure), Some((queued, body_offset)))
+            if !return_deadline_passed
+                && (partly_filed || went_astray(&failure, own_report, age, now >= expires_at)) =>
+        {
+            let (filed_for, filed) = file_locally(
+                &base,
+                &inflight_eml,
+                body_offset,
+                queued,
+                &control.filed_for,
+            )
+            .await;
+            control.filed_for = filed_for;
+            match filed {
+                Ok(local::Filed::Done) => Ok(Handoff {
+                    remote_mta: helo_name().to_string(),
+                    dsn: false,
+                    deliver_by_relayed: false,
+                    filed: true,
+                }),
+                // What the address stands for has changed.
+                Ok(local::Filed::NotHere) if partly_filed => {
+                    Err(permanent_delivery_error(local::NOT_TO_ALL, None))
+                }
+                Ok(local::Filed::NotHere) => Err(failure),
+                Ok(local::Filed::Waiting { reason, full }) => {
+                    // Its sender hears of it when its time is over. Nobody
+                    // hears of a report that is given up.
+                    undecided = !full && null_sender;
+                    busy_here = rmail_common::sqlite_pool::is_busy(&reason);
+                    // Without the reason itself, which names files here.
+                    let mut said = if full {
+                        "the mailbox is full"
+                    } else {
+                        "the mailbox cannot be written at the moment"
+                    }
+                    .to_string();
+                    if !control.filed_for.is_empty() {
+                        said = format!("{}; {said}", local::NOT_TO_ALL);
+                    }
+                    Err(reason.context(said))
+                }
+                Err(error) => {
+                    undecided = true;
+                    busy_here = rmail_common::sqlite_pool::is_busy(&error);
+                    rmail_common::structured_log!(
+                        "error", "outbound", "local_lookup_failed",
+                        {
+                            "connection_id": connection_id,
+                            "message_id": tracking_message_id,
+                            "spool_file": fname,
+                            "error": format!("{error:#}")
+                        }
+                    );
+                    Err(anyhow::anyhow!(
+                        "{failure}; whether the recipient is on this server cannot be looked up at the moment"
+                    ))
+                }
+            }
+        }
+        (outcome, _) => outcome,
+    };
     match outcome {
         Ok(handoff) => {
             let facts = Facts {
@@ -922,17 +1041,17 @@ async fn process_claim(
             // RFC 3461 §6.2.3: a DSN-capable next hop now owns success
             // reports. RFC 2852 asks for a relayed DSN when the deadline
             // stops being tracked or a trace was requested.
+            let kind = if handoff.filed {
+                DeliveryNotificationKind::Delivered
+            } else {
+                DeliveryNotificationKind::Relayed {
+                    remote_mta: &handoff.remote_mta,
+                    deliver_by: handoff.deliver_by_relayed,
+                }
+            };
             if (!handoff.dsn || handoff.deliver_by_relayed)
-                && let Err(error) = queue_delivery_notification(
-                    &base,
-                    &inflight_eml,
-                    &control,
-                    DeliveryNotificationKind::Relayed {
-                        remote_mta: &handoff.remote_mta,
-                        deliver_by: handoff.deliver_by_relayed,
-                    },
-                )
-                .await
+                && let Err(error) =
+                    queue_delivery_notification(&base, &inflight_eml, &control, kind).await
             {
                 rmail_common::structured_log!(
                     "error", "outbound", "success_dsn_queue_failed",
@@ -964,31 +1083,21 @@ async fn process_claim(
             let policy_failure = failure
                 .chain()
                 .find_map(|cause| cause.downcast_ref::<PermanentDeliveryError>());
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs() as i64;
-            // RFC 2852 section 4.1.3: past a BY;R deadline no further
-            // attempts are made and the failure DSN says 5.4.7.
-            let return_deadline_passed = deliver_by.is_some_and(|by| {
-                by.mode == rmail_common::outbound::DeliverByMode::Return && now >= by.deadline
-            });
             let permanent = is_definitive(&failure) || return_deadline_passed;
             control.last_smtp_code = smtp_failure.map(|failure| failure.code);
             control.last_enhanced_status = smtp_failure
                 .and_then(|failure| failure.enhanced_status.clone())
-                .or_else(|| policy_failure.and_then(|failure| failure.enhanced_status.clone()));
+                .or_else(|| policy_failure.and_then(|failure| failure.enhanced_status.clone()))
+                .or_else(|| {
+                    let full = failure.is::<rmail_common::imap_state::StorageQuotaExceeded>();
+                    full.then(|| "4.2.2".to_string())
+                });
             let mut error_message = failure.to_string();
             if return_deadline_passed && policy_failure.is_none() {
                 control.last_enhanced_status = Some("5.4.7".to_string());
                 error_message = format!("delivery time expired (DELIVERBY); {error_message}");
             }
-            // RFC 5321 section 4.5.4.1: what counts is how long the message
-            // has been tried, not how often.
-            let age = now.saturating_sub(control.queued_since());
-            let lifetime = policy.lifetime_seconds(null_sender);
-            let expires_at = control.queued_since().saturating_add(lifetime);
-            let terminal = permanent || now >= expires_at;
+            let terminal = permanent || (now >= expires_at && !undecided);
             if terminal && !permanent {
                 error_message = format!(
                     "not delivered within {} hours; {error_message}",
@@ -1014,14 +1123,20 @@ async fn process_claim(
                 failed_dir.join(&fname)
             } else {
                 let mut next_try = now
-                    + retry_backoff_seconds(
-                        control.attempts,
-                        control.last_enhanced_status.as_deref(),
-                        policy.max_retry_interval_seconds(),
-                    );
+                    + if busy_here {
+                        LOCAL_BUSY_SECONDS
+                    } else {
+                        retry_backoff_seconds(
+                            control.attempts,
+                            control.last_enhanced_status.as_deref(),
+                            policy.max_retry_interval_seconds(),
+                        )
+                    };
                 // The last attempt is made when the message expires, not up
                 // to a whole interval later.
-                next_try = next_try.min(expires_at);
+                if !undecided {
+                    next_try = next_try.min(expires_at);
+                }
                 // Try again when a DELIVERBY deadline falls before the next
                 // retry, so its DSN goes out on time.
                 if let Some(by) = deliver_by.filter(|by| by.deadline > now) {
@@ -1148,6 +1263,66 @@ async fn process_claim(
     }
 }
 
+/// Whether to look for the recipient on this server ([`local`]) after an
+/// attempt failed: it did so on the way to a server, rather than at one, and
+/// for long enough. What a server answered stands, since the sender hears of
+/// it. Nobody hears of an `own_report` that is given up, so for one of those
+/// the answer of another server does not count: it is not the one that has
+/// the mailbox. Our own refuses for the recipient, by their rules.
+fn went_astray(failure: &anyhow::Error, own_report: bool, age: i64, expired: bool) -> bool {
+    let refused_by_us = failure.chain().any(|cause| {
+        cause
+            .downcast_ref::<SmtpReplyError>()
+            .is_some_and(|reply| reply.from_us)
+            || cause
+                .downcast_ref::<TlsUnusable>()
+                .is_some_and(|failure| failure.refused_by_us)
+    });
+    if refused_by_us {
+        return false;
+    }
+    let reply = failure
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<SmtpReplyError>());
+    if let Some(reply) = reply {
+        return own_report && (reply.is_permanent() || expired);
+    }
+    expired || is_definitive(failure) || (age >= local::PATIENCE && !ends_attempt(failure))
+}
+
+/// File a message that found no server in the mailboxes its recipient stands
+/// for, if they are on this server ([`local::file`]). Also returns who has it
+/// now: those in `have`, and whom it reached.
+async fn file_locally(
+    base: &Path,
+    eml: &Path,
+    body_offset: u64,
+    mut message: local::Message,
+    have: &[String],
+) -> (Vec<String>, anyhow::Result<local::Filed>) {
+    let have = have.to_vec();
+    let Some(db_path) = DB_PATH.get() else {
+        return (have, Ok(local::Filed::NotHere));
+    };
+    let read = async {
+        let mut body = open_message_body(eml, body_offset).await?;
+        body.read_to_end(&mut message.body).await?;
+        anyhow::Ok(())
+    };
+    if let Err(error) = read.await {
+        return (have, Err(error));
+    }
+    let mail_root = base.to_path_buf();
+    let mut reached = have.clone();
+    tokio::task::spawn_blocking(move || {
+        let srs = SRS.get().cloned().unwrap_or_default();
+        let filed = local::file(db_path, &mail_root, &srs, &message, &mut reached);
+        (reached, filed)
+    })
+    .await
+    .unwrap_or_else(|error| (have, Err(error.into())))
+}
+
 async fn process_file(
     path: &Path,
     message: QueuedMessage,
@@ -1178,8 +1353,15 @@ async fn inspect_queued_message(path: &Path) -> anyhow::Result<QueuedMessage> {
     if body_offset > file_len {
         anyhow::bail!("queued message metadata extends beyond the file");
     }
-    let (envelope_from, envelope_to, require_tls, dsn, relay, unverified_sender) =
-        parse_queue_metadata(&metadata)?;
+    let QueueMetadata {
+        envelope_from,
+        envelope_to,
+        require_tls,
+        dsn,
+        relay,
+        unverified_sender,
+        own_report,
+    } = parse_queue_metadata(&metadata)?;
     let body_len = file_len - body_offset;
     let requirements =
         scan_message_requirements(path, body_offset, envelope_from.as_deref(), &envelope_to)
@@ -1194,6 +1376,7 @@ async fn inspect_queued_message(path: &Path) -> anyhow::Result<QueuedMessage> {
         dsn,
         relay,
         unverified_sender,
+        own_report,
     })
 }
 
@@ -1231,16 +1414,18 @@ async fn read_queue_metadata(reader: &mut BufReader<File>) -> anyhow::Result<Vec
     }
 }
 
-fn parse_queue_metadata(
-    metadata: &[u8],
-) -> anyhow::Result<(
-    Option<String>,
-    String,
-    bool,
-    rmail_common::outbound::DsnOptions,
-    RelayParameters,
-    bool,
-)> {
+/// What the lines before a queued message say, see [`QueuedMessage`].
+struct QueueMetadata {
+    envelope_from: Option<String>,
+    envelope_to: String,
+    require_tls: bool,
+    dsn: rmail_common::outbound::DsnOptions,
+    relay: RelayParameters,
+    unverified_sender: bool,
+    own_report: bool,
+}
+
+fn parse_queue_metadata(metadata: &[u8]) -> anyhow::Result<QueueMetadata> {
     let metadata =
         std::str::from_utf8(metadata).context("queued message metadata is not valid UTF-8")?;
     let mut envelope_from = None;
@@ -1249,6 +1434,7 @@ fn parse_queue_metadata(
     let mut dsn = rmail_common::outbound::DsnOptions::default();
     let mut relay = RelayParameters::default();
     let mut unverified_sender = false;
+    let mut own_report = false;
     for raw_line in metadata.split('\n') {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         if line.is_empty() {
@@ -1285,6 +1471,11 @@ fn parse_queue_metadata(
                 anyhow::bail!("invalid or duplicate unverified-sender queue metadata");
             }
             unverified_sender = true;
+        } else if let Some(value) = line.strip_prefix("X-RMail-Own-Report:") {
+            if own_report || !value.trim().eq_ignore_ascii_case("yes") {
+                anyhow::bail!("invalid or duplicate own-report queue metadata");
+            }
+            own_report = true;
         } else if let Some(value) = line.strip_prefix("X-RMail-DSN-Envelope-ID:") {
             if dsn.envelope_id.is_some() {
                 anyhow::bail!("duplicate DSN envelope ID queue metadata");
@@ -1361,14 +1552,15 @@ fn parse_queue_metadata(
     }
     let envelope_to = envelope_to
         .ok_or_else(|| anyhow::anyhow!("no envelope recipient found in queued message"))?;
-    Ok((
+    Ok(QueueMetadata {
         envelope_from,
         envelope_to,
         require_tls,
         dsn,
         relay,
         unverified_sender,
-    ))
+        own_report,
+    })
 }
 
 struct MessageAnalyzer {
@@ -1504,6 +1696,8 @@ enum DeliveryNotificationKind<'a> {
         /// DELIVERBY, or the T trace modifier) rather than by NOTIFY.
         deliver_by: bool,
     },
+    /// Filed in its mailbox right here.
+    Delivered,
     Delay,
     /// RFC 2852 BY;N: the deadline passed; delivery attempts go on.
     DeadlinePassed,
@@ -1517,6 +1711,8 @@ struct Handoff {
     dsn: bool,
     /// RFC 2852 section 4.1.4 asks for a relayed DSN for this hand-off.
     deliver_by_relayed: bool,
+    /// There was none: the message is in its mailbox ([`local::file`]).
+    filed: bool,
 }
 
 async fn queue_delivery_notification(
@@ -1539,7 +1735,10 @@ async fn queue_delivery_notification(
                 deliver_by: true, ..
             },
         ) => true,
-        (Some(notify), DeliveryNotificationKind::Relayed { .. }) => notify.success,
+        (
+            Some(notify),
+            DeliveryNotificationKind::Relayed { .. } | DeliveryNotificationKind::Delivered,
+        ) => notify.success,
         (
             Some(notify),
             DeliveryNotificationKind::Delay | DeliveryNotificationKind::DeadlinePassed,
@@ -1552,7 +1751,9 @@ async fn queue_delivery_notification(
         // NOTIFY was given. With days of retries the sender should hear of a
         // delay, but only a verified one: anyone can forge the others.
         (None, DeliveryNotificationKind::Delay) => !message.unverified_sender,
-        (None, DeliveryNotificationKind::Relayed { .. }) => false,
+        (None, DeliveryNotificationKind::Relayed { .. } | DeliveryNotificationKind::Delivered) => {
+            false
+        }
     };
     if !requested {
         return Ok(());
@@ -1662,7 +1863,7 @@ fn build_failure_notification(
     let boundary = format!("rmail-dsn-{}-{nonce}", std::process::id());
     let message_id = rmail_common::outbound::new_message_id(&reporting_mta);
     let status = match kind {
-        DeliveryNotificationKind::Relayed { .. } => "2.0.0",
+        DeliveryNotificationKind::Relayed { .. } | DeliveryNotificationKind::Delivered => "2.0.0",
         DeliveryNotificationKind::Delay => {
             control.last_enhanced_status.as_deref().unwrap_or("4.4.7")
         }
@@ -1678,12 +1879,17 @@ fn build_failure_notification(
             })
         }
     };
+    // Why earlier attempts failed says nothing about a message that arrived.
+    let failed_before = !matches!(kind, DeliveryNotificationKind::Delivered);
     let diagnostic = control
         .last_error
         .as_deref()
+        .filter(|_| failed_before)
         .map(sanitize_header_value)
         .unwrap_or_else(|| match kind {
-            DeliveryNotificationKind::Relayed { .. } => "250 message accepted".to_string(),
+            DeliveryNotificationKind::Relayed { .. } | DeliveryNotificationKind::Delivered => {
+                "250 message accepted".to_string()
+            }
             DeliveryNotificationKind::Delay | DeliveryNotificationKind::DeadlinePassed => {
                 "delivery is still being retried".to_string()
             }
@@ -1703,6 +1909,11 @@ fn build_failure_notification(
             "Delivery Status Notification (Relayed)",
             "relayed",
             "was relayed to a server that does not send delivery notifications; no further notification will follow.",
+        ),
+        DeliveryNotificationKind::Delivered => (
+            "Delivery Status Notification (Success)",
+            "delivered",
+            "was successful.",
         ),
         DeliveryNotificationKind::Delay => (
             "Delivery Status Notification (Delay)",
@@ -1934,6 +2145,8 @@ struct SmtpReplyError {
     code: u16,
     enhanced_status: Option<String>,
     response: String,
+    /// This server's own smtpd said so.
+    from_us: bool,
 }
 
 impl SmtpReplyError {
@@ -1943,6 +2156,7 @@ impl SmtpReplyError {
             code,
             enhanced_status: parse_enhanced_status(&response),
             response,
+            from_us: false,
         }
     }
 
@@ -2654,6 +2868,8 @@ fn deliver_by_parameter(
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct SmtpCapabilities {
+    /// The server has our own name: mail for a mailbox of ours came home.
+    is_us: bool,
     eight_bit_mime: bool,
     smtp_utf8: bool,
     starttls: bool,
@@ -2673,7 +2889,13 @@ struct SmtpCapabilities {
 }
 
 fn parse_ehlo_capabilities(response: &str) -> SmtpCapabilities {
-    let mut capabilities = SmtpCapabilities::default();
+    let mut capabilities = SmtpCapabilities {
+        is_us: response
+            .get(4..)
+            .and_then(|greeting| greeting.split_ascii_whitespace().next())
+            .is_some_and(|name| name.eq_ignore_ascii_case(helo_name())),
+        ..Default::default()
+    };
     for line in response.lines() {
         if line.len() < 4 || !line.as_bytes().starts_with(b"250") {
             continue;
@@ -3662,11 +3884,15 @@ async fn attempt_delivery(
                         .relay
                         .deliver_by
                         .is_some_and(|by| by.trace || capabilities.deliver_by.is_none()),
+                    filed: false,
                 };
                 connections.recycle(key, connection).await;
                 return Ok(handoff);
             }
-            Err(error) => {
+            Err(mut error) => {
+                if let Some(reply) = error.downcast_mut::<SmtpReplyError>() {
+                    reply.from_us = capabilities.is_us;
+                }
                 let error = match &connection.tls_failure {
                     Some(tls_failure) => blame_tls(error, tls_failure, "TLS"),
                     None => error,
@@ -3952,8 +4178,8 @@ async fn open_smtp_session(
             let handshake = dane::connect(inner, host, requirement, key_exchange).await;
             rmail_common::metrics::observe_tls_handshake_duration(started.elapsed());
             let (tls_stream, auth) = handshake.map_err(|error| TlsUnusable {
-                reason: format!("STARTTLS: {error:#}"),
                 hello_refused: error.is::<hybrid::HelloRefused>(),
+                ..TlsUnusable::new(format!("STARTTLS: {error:#}"))
             })?;
             reader = BufReader::new(Box::new(tls_stream));
             tls = auth;
@@ -4315,6 +4541,53 @@ mod tests {
         listener.local_addr().unwrap().port()
     }
 
+    /// Mark of a report this server queued itself.
+    const OWN: &str = "X-RMail-Own-Report: yes\r\n";
+
+    /// Mailboxes at `domain`, and what `all` at that domain stands for.
+    async fn accounts(domain: &str, mailboxes: &[&str], all: &[&str]) {
+        let _turn = ROUTE_WRITES.lock().await;
+        let address = |local: &str| match local.contains('@') {
+            true => local.to_string(),
+            false => format!("{local}@{domain}"),
+        };
+        for local in mailboxes {
+            rmail_common::db::add_mailbox(route_database(), &address(local), None, None, None)
+                .unwrap();
+        }
+        if !all.is_empty() {
+            let targets: Vec<_> = all.iter().map(|local| address(local)).collect();
+            let targets: Vec<_> = targets.iter().map(String::as_str).collect();
+            rmail_common::db::add_alias(route_database(), &address("all"), &targets).unwrap();
+        }
+    }
+
+    /// A server called `name` that answers RCPT with `reply`, for one session.
+    async fn refusing_server(name: &str, reply: &'static str) -> u16 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let name = name.to_string();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let mut say = format!("220 {name} ready\r\n");
+            let mut line = String::new();
+            loop {
+                stream.get_mut().write_all(say.as_bytes()).await.unwrap();
+                line.clear();
+                if stream.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    break;
+                }
+                say = match line.get(..4) {
+                    Some("EHLO") => format!("250-{name} Hello\r\n250 8BITMIME\r\n"),
+                    Some("RCPT") => format!("{reply}\r\n"),
+                    _ => "250 2.0.0 OK\r\n".to_string(),
+                };
+            }
+        });
+        port
+    }
+
     struct Claimed {
         _dir: tempfile::TempDir,
         base: PathBuf,
@@ -4325,8 +4598,14 @@ mod tests {
         /// Run one delivery attempt for a message with these spool headers
         /// and this control sidecar.
         async fn run(headers: &str, control: &str) -> Self {
+            Self::run_in(headers, control, |_| {}).await
+        }
+
+        /// As [`run`](Self::run), in a mail root `prepare` has been at.
+        async fn run_in(headers: &str, control: &str, prepare: impl FnOnce(&Path)) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let base = dir.path().to_path_buf();
+            prepare(&base);
             let maildrop = base.join("outbound").join("maildrop");
             let (queue, inflight) = (maildrop.join("queue"), maildrop.join("inflight"));
             let (sent, failed) = (base.join("outbound/sent"), base.join("outbound/failed"));
@@ -4367,6 +4646,13 @@ mod tests {
                 let json = rmail_common::outbound::control_path_for_eml(&eml);
                 serde_json::from_str(&std::fs::read_to_string(json).unwrap()).unwrap()
             })
+        }
+
+        /// Messages in the inbox of an account of this mail root.
+        fn inbox(&self, address: &str) -> usize {
+            let (local, domain) = address.split_once('@').unwrap();
+            rmail_common::imap_state::load_folder(&self.base, domain, local, "INBOX")
+                .map_or(0, |(_, messages)| messages.len())
         }
 
         /// Reports queued by the attempt.
@@ -4681,6 +4967,251 @@ mod tests {
         let claimed = Claimed::run(to, &old_sidecar(10, 48 * HOUR)).await;
         assert!(claimed.control("failed").is_some());
         assert!(claimed.reports().is_empty());
+    }
+
+    /// Mail that finds no way to a server, for a mailbox that is here.
+    #[tokio::test]
+    async fn mail_for_a_mailbox_of_this_server_does_not_fail() {
+        const HOUR: i64 = 3600;
+        accounts("astray.test", &["ann", "full"], &[]).await;
+        let user = |local: &str| format!("{local}@astray.test");
+        rmail_common::db::set_mailbox_quota(route_database(), &user("full"), Some(1)).unwrap();
+        let from = "X-RMail-Envelope-From: sender@example.test\r\n";
+        let to = |local: &str| format!("X-RMail-Envelope-To: {}\r\n", user(local));
+
+        // For a while its server may just be restarting.
+        route_to_loopback("astray.test", closed_port().await).await;
+        let claimed = Claimed::run(&to("ann"), &old_sidecar(1, HOUR / 2)).await;
+        assert!(claimed.control("maildrop/queue").is_some());
+        assert_eq!(claimed.inbox(&user("ann")), 0);
+        // A report, and mail with a sender.
+        for headers in [to("ann"), format!("{from}{}", to("ann"))] {
+            let claimed = Claimed::run(&headers, &old_sidecar(3, HOUR + 1)).await;
+            assert!(claimed.control("sent").is_some());
+            assert_eq!(claimed.inbox(&user("ann")), 1);
+            assert!(claimed.reports().is_empty());
+        }
+        // Mail for others fails as before, when its time is over.
+        let headers = format!("{from}{}", to("nobody"));
+        let claimed = Claimed::run(&headers, &old_sidecar(3, HOUR + 1)).await;
+        assert!(claimed.control("maildrop/queue").is_some());
+        let claimed = Claimed::run(&headers, &old_sidecar(3, 90 * 24 * HOUR)).await;
+        assert!(claimed.control("failed").is_some());
+        assert_eq!(claimed.reports().len(), 1);
+
+        // Who asked to hear of it hears that it arrived, not that it went to
+        // a server that sends no reports.
+        let headers = format!("{from}X-RMail-DSN-Notify: SUCCESS\r\n{}", to("ann"));
+        let claimed = Claimed::run(&headers, &old_sidecar(3, HOUR + 1)).await;
+        let reports = claimed.reports();
+        assert_eq!(reports.len(), 1);
+        assert!(reports[0].contains("Action: delivered\r\n"), "{reports:?}");
+        assert!(!reports[0].contains("relayed"), "{reports:?}");
+
+        // A full mailbox may have room again before the message's time is
+        // over. Then its sender hears of it.
+        let headers = format!("{from}{}", to("full"));
+        let claimed = Claimed::run(&headers, &old_sidecar(3, HOUR + 1)).await;
+        let control = claimed.control("maildrop/queue").expect("it waits");
+        assert_eq!(control.last_enhanced_status.as_deref(), Some("4.2.2"));
+        assert!(claimed.reports().is_empty());
+        let claimed = Claimed::run(&headers, &old_sidecar(3, 90 * 24 * HOUR)).await;
+        assert!(claimed.control("failed").is_some());
+        let reports = claimed.reports();
+        assert_eq!(reports.len(), 1);
+        assert!(reports[0].contains("the mailbox is full"), "{reports:?}");
+
+        // An administrator stopped the domain's mail.
+        {
+            let _turn = ROUTE_WRITES.lock().await;
+            rmail_common::transport::set_route(
+                route_database(),
+                "astray.test",
+                rmail_common::transport::RouteAction::Reject {
+                    reply: "550 5.1.2 closed".into(),
+                },
+            )
+            .unwrap();
+        }
+        for headers in [
+            format!("{OWN}{}", to("ann")),
+            format!("{from}{}", to("ann")),
+        ] {
+            let claimed = Claimed::run(&headers, &old_sidecar(3, HOUR + 1)).await;
+            assert!(claimed.control("failed").is_some());
+            assert_eq!(claimed.inbox(&user("ann")), 0);
+        }
+    }
+
+    /// Another server at the address this one's mail leads to refuses what
+    /// it does not know. Only for a report nobody would hear of that.
+    #[tokio::test]
+    async fn a_refusal_is_the_senders_to_hear() {
+        accounts("refused.test", &["ann"], &[]).await;
+        let to = "X-RMail-Envelope-To: ann@refused.test\r\n";
+        let refusal = "550 5.1.1 Unknown";
+        let run = async |name: &str, headers: String| {
+            route_to_loopback("refused.test", refusing_server(name, refusal).await).await;
+            let claimed = Claimed::run(&headers, &old_sidecar(0, 0)).await;
+            let filed = claimed.inbox("ann@refused.test") == 1;
+            assert_eq!(claimed.control("sent").is_some(), filed);
+            assert_eq!(claimed.control("failed").is_some(), !filed);
+            filed
+        };
+        assert!(run("mx.else.test", format!("{OWN}{to}")).await);
+        // Without a sender, but not known to be a report of ours.
+        assert!(!run("mx.else.test", to.to_string()).await);
+        let from = "X-RMail-Envelope-From: sender@example.test\r\n";
+        assert!(!run("mx.else.test", format!("{from}{to}")).await);
+        // Our own server refuses for the recipient.
+        assert!(!run(helo_name(), format!("{OWN}{to}")).await);
+    }
+
+    /// One of several mailboxes behind an address cannot be written.
+    #[tokio::test]
+    async fn the_rest_of_an_alias_is_not_forgotten() {
+        accounts("part.test", &["ann", "bob"], &["ann", "bob"]).await;
+        route_to_loopback("part.test", closed_port().await).await;
+        let headers =
+            "X-RMail-Envelope-From: sender@example.test\r\nX-RMail-Envelope-To: all@part.test\r\n";
+        let blocked = |base: &Path| {
+            std::fs::create_dir_all(base.join("part.test")).unwrap();
+            std::fs::write(base.join("part.test/bob"), b"").unwrap();
+        };
+        let claimed = Claimed::run_in(headers, &old_sidecar(3, 2 * 3600), blocked).await;
+        assert_eq!(claimed.inbox("ann@part.test"), 1);
+        let control = claimed.control("maildrop/queue").expect("still queued");
+        assert_eq!(control.filed_for, ["ann@part.test"]);
+        // Not a word about files here.
+        let said = control.last_error.as_deref().unwrap();
+        assert!(!said.contains("part.test"), "{said}");
+        // Its server can be reached again, and would give it to both.
+        let port = refusing_server(helo_name(), "250 2.1.5 OK").await;
+        route_to_loopback("part.test", port).await;
+        let control = serde_json::to_string(&control).unwrap();
+        let claimed = Claimed::run(headers, &control).await;
+        assert!(claimed.control("sent").is_some());
+        assert_eq!(claimed.inbox("ann@part.test"), 0);
+        assert_eq!(claimed.inbox("bob@part.test"), 1);
+
+        // The address stands for somebody else now.
+        accounts("part.test", &[], &["x@far.test"]).await;
+        let claimed = Claimed::run(headers, &control).await;
+        let control = claimed.control("failed").expect("some have it");
+        assert_eq!(control.last_error.as_deref(), Some(local::NOT_TO_ALL));
+        assert_eq!(claimed.reports().len(), 1);
+    }
+
+    /// Whether the recipient is here could not be found out, or the mailbox
+    /// not be written: the message stays, however old, unless there is
+    /// somebody to tell.
+    #[tokio::test]
+    async fn mail_is_not_given_up_while_its_mailbox_cannot_be_used() {
+        accounts("stuck.test", &["ann"], &[]).await;
+        route_to_loopback("stuck.test", closed_port().await).await;
+        let to = "X-RMail-Envelope-To: ann@stuck.test\r\n";
+        let blocked = |base: &Path| {
+            // The account's directory cannot be made.
+            std::fs::write(base.join("stuck.test"), b"").unwrap();
+        };
+        let claimed = Claimed::run_in(to, &old_sidecar(9, 90 * 24 * 3600), blocked).await;
+        let control = claimed.control("maildrop/queue").expect("still queued");
+        assert!(control.next_try.unwrap() > Utc::now().timestamp() + LOCAL_BUSY_SECONDS);
+
+        let headers = format!("X-RMail-Envelope-From: sender@example.test\r\n{to}");
+        let claimed = Claimed::run_in(&headers, &old_sidecar(9, 2 * 3600), blocked).await;
+        assert!(claimed.control("maildrop/queue").is_some());
+        assert!(claimed.reports().is_empty());
+        let claimed = Claimed::run_in(&headers, &old_sidecar(9, 90 * 24 * 3600), blocked).await;
+        assert!(claimed.control("failed").is_some());
+        let reports = claimed.reports();
+        assert_eq!(reports.len(), 1);
+        assert!(
+            reports[0].contains("the mailbox cannot be written at the moment"),
+            "{reports:?}"
+        );
+    }
+
+    /// Somebody else is writing to the mailbox. That is over in a moment.
+    #[tokio::test]
+    async fn a_mailbox_in_use_is_tried_again_soon() {
+        accounts("inuse.test", &["ann"], &[]).await;
+        route_to_loopback("inuse.test", closed_port().await).await;
+        let mut writer = None;
+        let to = "X-RMail-Envelope-To: ann@inuse.test\r\n";
+        let claimed = Claimed::run_in(to, &old_sidecar(9, 2 * 3600), |base| {
+            rmail_common::imap_state::init_account(base, "inuse.test", "ann").unwrap();
+            let path = rmail_common::imap_state::state_db_path(base, "inuse.test", "ann");
+            let conn = rusqlite::Connection::open(path).unwrap();
+            conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+            writer = Some(conn);
+        })
+        .await;
+        drop(writer);
+        let control = claimed.control("maildrop/queue").expect("still queued");
+        let wait = control.next_try.unwrap() - Utc::now().timestamp();
+        assert!(wait <= LOCAL_BUSY_SECONDS, "{wait}");
+        let control = serde_json::to_string(&control).unwrap();
+        let claimed = Claimed::run(to, &control).await;
+        assert!(claimed.control("sent").is_some());
+        assert_eq!(claimed.inbox("ann@inuse.test"), 1);
+    }
+
+    /// A stranger's message for somebody with filter rules, which nothing but
+    /// smtpd can run: its sender hears that it failed.
+    #[tokio::test]
+    async fn mail_that_rules_would_have_to_see_fails_as_before() {
+        accounts("rules.test", &["ann"], &[]).await;
+        rmail_common::db::save_active_sieve_script(
+            route_database(),
+            "ann@rules.test",
+            "all",
+            "discard;",
+            false,
+        )
+        .unwrap();
+        route_to_loopback("rules.test", closed_port().await).await;
+        let to = "X-RMail-Envelope-To: ann@rules.test\r\n";
+        let from = "X-RMail-Envelope-From: sender@example.test\r\n";
+        let old = old_sidecar(9, 90 * 24 * 3600);
+        let claimed = Claimed::run(&format!("{from}{to}"), &old).await;
+        assert!(claimed.control("failed").is_some());
+        assert_eq!(claimed.inbox("ann@rules.test"), 0);
+        assert_eq!(claimed.reports().len(), 1);
+        let claimed = Claimed::run(&format!("{OWN}{to}"), &old).await;
+        assert!(claimed.control("sent").is_some());
+        assert_eq!(claimed.inbox("ann@rules.test"), 1);
+    }
+
+    #[test]
+    fn a_servers_answer_stands() {
+        const PATIENCE: i64 = local::PATIENCE;
+        let refused = |code| rejected("RCPT", code, format!("{code} 5.1.1 no"));
+        let lost = || anyhow::anyhow!("connection refused");
+        assert!(!went_astray(&refused(550), false, i64::MAX, true));
+        assert!(!went_astray(&refused(451), false, i64::MAX, true));
+        // Unless it is not our own and nobody would hear of it.
+        assert!(went_astray(&refused(550), true, 0, false));
+        assert!(!went_astray(&refused(451), true, PATIENCE, false));
+        assert!(went_astray(&refused(451), true, PATIENCE, true));
+        for code in [550, 451] {
+            let mut ours = refused(code);
+            ours.downcast_mut::<SmtpReplyError>().unwrap().from_us = true;
+            assert!(!went_astray(&ours, true, i64::MAX, true));
+        }
+        let mut ours = rejected("DATA", 550, "550 5.7.1 no".into());
+        ours.downcast_mut::<SmtpReplyError>().unwrap().from_us = true;
+        let ours = blame_tls(ours, "bad certificate", "TLS");
+        assert!(!is_definitive(&ours));
+        assert!(!went_astray(&ours, true, i64::MAX, true));
+
+        assert!(!went_astray(&lost(), false, PATIENCE - 1, false));
+        assert!(went_astray(&lost(), false, PATIENCE, false));
+        let nowhere = permanent_delivery_error("no such domain", None);
+        assert!(went_astray(&nowhere, false, 0, false));
+        // It may have been delivered.
+        let unknown = anyhow::Error::from(OutcomeUnknown(lost()));
+        assert!(!went_astray(&unknown, false, PATIENCE, false));
     }
 
     #[tokio::test]
@@ -5170,6 +5701,7 @@ mod tests {
     #[test]
     fn mail_command_handles_null_sender_and_required_content_extensions() {
         let all = SmtpCapabilities {
+            is_us: false,
             eight_bit_mime: true,
             smtp_utf8: true,
             starttls: false,
@@ -5492,6 +6024,7 @@ mod tests {
             None,
             "user@example.test",
             &SmtpCapabilities {
+                is_us: false,
                 eight_bit_mime: true,
                 smtp_utf8: true,
                 starttls: false,
@@ -5650,6 +6183,7 @@ mod tests {
             "user@example.test",
             &body,
             &SmtpCapabilities {
+                is_us: false,
                 eight_bit_mime: true,
                 smtp_utf8: true,
                 starttls: false,
@@ -6870,18 +7404,19 @@ mod tests {
 
     #[tokio::test]
     async fn reports_about_unverified_senders_return_headers_only() {
-        let (.., unverified) = parse_queue_metadata(
+        let found = parse_queue_metadata(
             b"X-RMail-Envelope-From: forged@example.net\r\nX-RMail-Unverified-Sender: yes\r\nX-RMail-Envelope-To: user@example.test\r\n\r\n",
         )
         .unwrap();
-        assert!(unverified);
+        assert!(found.unverified_sender && !found.own_report);
         // Messages queued before the marker existed carry none.
-        let (.., unverified) =
+        let found =
             parse_queue_metadata(b"X-RMail-Envelope-To: user@example.test\r\n\r\n").unwrap();
-        assert!(!unverified);
+        assert!(!found.unverified_sender && !found.own_report);
         for invalid in [
             b"X-RMail-Unverified-Sender: no\r\nX-RMail-Envelope-To: user@example.test\r\n\r\n".as_slice(),
             b"X-RMail-Unverified-Sender: yes\r\nX-RMail-Unverified-Sender: yes\r\nX-RMail-Envelope-To: user@example.test\r\n\r\n",
+            b"X-RMail-Own-Report: no\r\nX-RMail-Envelope-To: user@example.test\r\n\r\n",
         ] {
             assert!(parse_queue_metadata(invalid).is_err());
         }
@@ -6916,7 +7451,7 @@ mod tests {
 
     #[test]
     fn queue_metadata_carries_priority_and_deadline() {
-        let (_, _, _, _, relay, _) = parse_queue_metadata(
+        let QueueMetadata { relay, .. } = parse_queue_metadata(
             b"X-RMail-MT-Priority: -4\r\nX-RMail-Deliver-By: 1700000000;RT\r\nX-RMail-Envelope-To: user@example.test\r\n\r\n",
         )
         .unwrap();

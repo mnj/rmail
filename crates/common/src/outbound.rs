@@ -28,6 +28,10 @@ pub struct QueueControl {
     /// starts its time to live again.
     #[serde(default)]
     pub requeued_at: Option<i64>,
+    /// Whom the outbound worker gave the message to itself, when the address
+    /// stands for several mailboxes of this server and others still wait.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub filed_for: Vec<String>,
 }
 
 impl QueueControl {
@@ -56,6 +60,7 @@ impl QueueControl {
             deliver_by_notified: false,
             created_at: ts,
             requeued_at: None,
+            filed_for: Vec::new(),
         }
     }
 
@@ -320,8 +325,12 @@ pub fn queue_outbound_with_options(
     envelope_from: Option<&str>,
     options: QueueOptions,
 ) -> anyhow::Result<PathBuf> {
-    let sign = crate::mail_auth::sign_outbound;
-    enqueue(maildir_root, recipient, data, envelope_from, options, sign)
+    let origin = Origin {
+        envelope_from,
+        own_report: false,
+        sign: crate::mail_auth::sign_outbound,
+    };
+    enqueue(maildir_root, recipient, data, options, origin)
 }
 
 /// Queue a report that this server wrote. It gets a null envelope sender, so
@@ -334,12 +343,30 @@ pub fn queue_generated(
     data: &[u8],
     options: QueueOptions,
 ) -> anyhow::Result<PathBuf> {
-    enqueue(maildir_root, recipient, data, None, options, |data, _| {
-        crate::mail_auth::sign_generated(data)
-    })
+    let origin = Origin::own_report(|data, _| crate::mail_auth::sign_generated(data));
+    enqueue(maildir_root, recipient, data, options, origin)
 }
 
 type Sign = for<'a> fn(&'a [u8], Option<&str>) -> anyhow::Result<Cow<'a, [u8]>>;
+
+/// Whom a queued message is from.
+struct Origin<'a> {
+    envelope_from: Option<&'a str>,
+    /// This server wrote it. The queue entry says so, as neither the text nor
+    /// the lack of a sender proves it.
+    own_report: bool,
+    sign: Sign,
+}
+
+impl Origin<'_> {
+    fn own_report(sign: Sign) -> Self {
+        Self {
+            envelope_from: None,
+            own_report: true,
+            sign,
+        }
+    }
+}
 
 /// Like [`queue_generated`], for a bounce: it goes out unsigned when signing
 /// fails. It is written once, and without it nobody would hear of the
@@ -350,7 +377,7 @@ pub fn queue_bounce(
     data: &[u8],
     options: QueueOptions,
 ) -> anyhow::Result<PathBuf> {
-    enqueue(maildir_root, recipient, data, None, options, |data, _| {
+    let origin = Origin::own_report(|data, _| {
         Ok(
             crate::mail_auth::sign_generated(data).unwrap_or_else(|error| {
                 crate::structured_log!(
@@ -360,19 +387,20 @@ pub fn queue_bounce(
                 Cow::Borrowed(data)
             }),
         )
-    })
+    });
+    enqueue(maildir_root, recipient, data, options, origin)
 }
 
 fn enqueue(
     maildir_root: &Path,
     recipient: &str,
     data: &[u8],
-    envelope_from: Option<&str>,
     options: QueueOptions,
-    sign: Sign,
+    origin: Origin<'_>,
 ) -> anyhow::Result<PathBuf> {
     let recipient = crate::domain::canonicalize_mailbox_address(recipient)?;
-    let envelope_from = envelope_from
+    let envelope_from = origin
+        .envelope_from
         .map(crate::domain::canonicalize_mailbox_address)
         .transpose()?;
     if recipient.contains(['\r', '\n'])
@@ -382,7 +410,7 @@ fn enqueue(
     {
         anyhow::bail!("envelope addresses must not contain line breaks");
     }
-    let data = sign(data, envelope_from.as_deref())?;
+    let data = (origin.sign)(data, envelope_from.as_deref())?;
     let outbound_dir = maildir_root.join("outbound").join("maildrop");
     let tmp_dir = outbound_dir.join("tmp");
     let queue_dir = outbound_dir.join("queue");
@@ -410,6 +438,9 @@ fn enqueue(
     }
     if options.require_tls {
         write!(f, "X-RMail-Require-TLS: yes\r\n")?;
+    }
+    if origin.own_report {
+        write!(f, "X-RMail-Own-Report: yes\r\n")?;
     }
     if options.unverified_sender {
         write!(f, "X-RMail-Unverified-Sender: yes\r\n")?;
@@ -693,6 +724,7 @@ mod tests {
         let report = std::fs::read_to_string(report).unwrap();
         assert!(report.contains("d=generated.test"), "{report}");
         assert!(!report.contains("X-RMail-Envelope-From"), "{report}");
+        assert!(report.contains("X-RMail-Own-Report: yes\r\n"), "{report}");
 
         // A client that sends with MAIL FROM:<> chose the From header itself.
         let submitted =
@@ -700,11 +732,13 @@ mod tests {
                 .unwrap();
         let submitted = std::fs::read_to_string(submitted).unwrap();
         assert!(!submitted.contains("DKIM-Signature"), "{submitted}");
+        assert!(!submitted.contains("X-RMail-Own-Report"), "{submitted}");
 
         // A key that cannot be used costs a bounce its signature, no more.
         let bounce = super::queue_bounce(temp.path(), "a@example.test", message, options());
         let bounce = std::fs::read_to_string(bounce.unwrap()).unwrap();
         assert!(bounce.contains("d=generated.test"), "{bounce}");
+        assert!(bounce.contains("X-RMail-Own-Report: yes\r\n"), "{bounce}");
         rusqlite::Connection::open(&db)
             .unwrap()
             .execute("UPDATE dkim_keys SET private_key = 'damaged'", [])
