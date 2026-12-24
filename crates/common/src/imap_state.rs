@@ -2925,26 +2925,25 @@ fn publish_staged_in_tx(
     Ok((folder.uidvalidity, uids, guards))
 }
 
-/// [`replace_message`] within `mailbox`, by a message in memory, if `uid` is
-/// still there. Otherwise somebody replaced or deleted it meanwhile, and
-/// nothing is stored: `None`.
+/// [`replace_message`] within its mailbox, by a message in memory, if the one
+/// message of `listed` is still there. Otherwise somebody replaced or deleted
+/// it meanwhile, and nothing is stored: `None`.
 pub fn replace_data(
     maildir_root: &Path,
     domain: &str,
     localpart: &str,
-    mailbox: &str,
-    uid: u64,
+    listed: Listed<'_>,
     data: &[u8],
     flags: &[String],
 ) -> Result<Option<ReplaceOutcome>> {
     let (staged, guard) = stage(maildir_root, domain, localpart, data, flags.to_vec(), None)?;
+    let destination = listed.mailbox;
     let replaced = replace(
         maildir_root,
         domain,
         localpart,
-        mailbox,
-        uid,
-        mailbox,
+        listed,
+        destination,
         staged,
         true,
     )?;
@@ -2976,12 +2975,16 @@ pub fn replace_message(
     destination: &str,
     staged: StagedAppend,
 ) -> Result<ReplaceOutcome> {
+    let listed = Listed {
+        mailbox: source_mailbox,
+        uidvalidity: None,
+        uids: &[source_uid],
+    };
     let replaced = replace(
         maildir_root,
         domain,
         localpart,
-        source_mailbox,
-        source_uid,
+        listed,
         destination,
         staged,
         false,
@@ -2991,33 +2994,32 @@ pub fn replace_message(
 
 /// [`replace_message`]; with `only_existing`, nothing is stored and `None`
 /// returned when the source is gone.
-#[allow(clippy::too_many_arguments)]
 fn replace(
     maildir_root: &Path,
     domain: &str,
     localpart: &str,
-    source_mailbox: &str,
-    source_uid: u64,
+    listed: Listed<'_>,
     destination: &str,
     staged: StagedAppend,
     only_existing: bool,
 ) -> Result<Option<ReplaceOutcome>> {
     let staged = vec![staged];
     let metadata = validate_staged_appends(maildir_root, domain, localpart, &staged)?;
-    let source = normalize_mailbox_name(source_mailbox)?;
+    let source = normalize_mailbox_name(listed.mailbox)?;
     let destination = normalize_mailbox_name(destination)?;
     // REPLACE expunges the original: not while on legal hold.
     if held(&*open_account(maildir_root, domain, localpart)?)? {
         return Err(LegalHold.into());
     }
     let mut conn = open_account(maildir_root, domain, localpart)?;
-    ensure_folder(&conn, maildir_root, domain, localpart, &source)?;
+    ensure_listed(&conn, maildir_root, domain, localpart, &source, &listed)?;
     if folder_id(&conn, &destination)?.is_some() {
         reconcile_folder(&conn, maildir_root, domain, localpart, &destination)?;
     }
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    listed_folder_id(&tx, &source, &listed)?;
     let (expunged, tombstones) =
-        expunge_uids_in_tx(&tx, maildir_root, domain, localpart, &source, &[source_uid])?;
+        expunge_uids_in_tx(&tx, maildir_root, domain, localpart, &source, listed.uids)?;
     if only_existing && expunged.is_empty() {
         return Ok(None);
     }

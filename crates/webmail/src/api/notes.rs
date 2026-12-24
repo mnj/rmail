@@ -161,5 +161,38 @@ mod tests {
         assert_eq!(status, 204);
         let (status, _) = call("PUT", format!("/api/notes/{id}"), json!({"text": "x"})).await;
         assert_eq!(status, 404);
+
+        // Two from elsewhere without an identifier: a page still open from
+        // before their folder was part of the name changes neither.
+        for folder in ["Notes/Home", "Notes/Work"] {
+            rmail_common::imap_state::create_folder(
+                &state.mail_root,
+                "example.test",
+                "user",
+                folder,
+            )
+            .unwrap();
+            let raw = format!("Subject: {folder}\r\n\r\nText");
+            rmail_common::imap_state::append_message(
+                &state.mail_root,
+                "example.test",
+                "user",
+                folder,
+                raw.as_bytes(),
+                Vec::new(),
+            )
+            .unwrap();
+        }
+        let (status, _) = call("PUT", "/api/notes/m1".into(), json!({"text": "x"})).await;
+        assert_eq!(status, 404);
+        let (status, _) = call("DELETE", "/api/notes/m1".into(), Value::Null).await;
+        assert_eq!(status, 404);
+        let (_, list) = call("GET", "/api/notes".into(), Value::Null).await;
+        assert_eq!(list["notes"].as_array().unwrap().len(), 2);
+        let id = list["notes"][0]["id"].as_str().unwrap().to_string();
+        let (status, _) = call("DELETE", format!("/api/notes/{id}"), Value::Null).await;
+        assert_eq!(status, 204);
+        let (_, list) = call("GET", "/api/notes".into(), Value::Null).await;
+        assert_eq!(list["notes"].as_array().unwrap().len(), 1);
     }
 }
