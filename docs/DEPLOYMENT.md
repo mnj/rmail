@@ -1960,7 +1960,11 @@ under **Encryption** in webmail. Nothing needs enabling.
 - A draft is stored unencrypted until the message is sent, also that of a message to be encrypted;
   webmail says so beside the choice. The draft goes away when the message is sent. While the mailbox
   is busy that is tried again for about half an hour, as is keeping the copy in Sent, and the user is
-  told what is still open.
+  told what is still open. What the classifier does in the background (search by meaning,
+  learning folders, labels) leaves out a draft that is to be encrypted, in whichever folder it is.
+  When another program has saved drafts while webmail knows of one to be encrypted, it cannot be
+  told for sure which one that became, and all of those are left out for as long as that is open. Text that went to a hosted model before the choice was made, or before an update
+  that brought this, cannot be taken back.
 - The choice is in the draft's header (`X-Rmail-Draft-Protection`), which stays in the account: the
   submission service, JMAP and ActiveSync take it off before a message goes out. They refuse a draft
   that is to be signed or encrypted and is not (SMTP `554 5.7.1`, JMAP `forbiddenToSend`, ActiveSync

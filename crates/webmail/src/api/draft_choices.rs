@@ -16,7 +16,7 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use rmail_common::draft_protection::{Choice, Noted, Security, noted};
+use rmail_common::draft_protection::{self, Choice, Noted, Security, noted};
 use rmail_common::imap_state::{Folder, Message};
 use rmail_common::sqlite_pool::SqliteConnection;
 use rmail_common::{folder_view, mime};
@@ -172,7 +172,7 @@ enum Source {
     Guess = 2,
     /// It was sent like that, and no other program changes it any more. But a
     /// window can still have it as it was before.
-    Sent = 3,
+    Sent = draft_protection::KEPT_AS_SENT as isize,
 }
 
 struct Kept {
@@ -242,7 +242,7 @@ fn kept(drafts: Drafts) -> anyhow::Result<Vec<Kept>> {
             source: match row.get(7)? {
                 0 => Source::Itself,
                 1 => Source::Likeness,
-                3 => Source::Sent,
+                draft_protection::KEPT_AS_SENT => Source::Sent,
                 _ => Source::Guess,
             },
             asked: row.get(8)?,

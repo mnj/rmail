@@ -1072,6 +1072,30 @@ async fn a_window_is_told_that_its_draft_was_sent_encrypted() {
     }
 }
 
+/// The classifier asks this before it gives a draft that says nothing to a model.
+#[tokio::test(flavor = "multi_thread")]
+async fn it_is_known_that_a_draft_to_encrypt_may_have_lost_its_choice() {
+    let (mailbox, mut received) = sending().await;
+    let may_be_lost = || draft_protection::may_be_lost(&mailbox.state().mail_root, D, L).unwrap();
+    assert!(!may_be_lost());
+    let sign = json!({ "security": "sign", "technology": "pgp" });
+    mailbox.save("Planes", sign, None).await;
+    assert!(!may_be_lost());
+    let old = mailbox.save("Boats", encrypt(), None).await;
+    assert!(may_be_lost());
+    let new = mailbox.store(REWRITTEN[0]);
+    mailbox.remove(old);
+    assert!(may_be_lost());
+    mailbox.settled(new).await;
+    assert!(may_be_lost());
+    let message = to_bob(json!({
+        "protection": encrypt(), "entity": ENCRYPTED, "draft_uid": new,
+    }));
+    parse(&mailbox.ask("POST", "/api/send", message).await);
+    received.recv().await.unwrap();
+    assert!(!may_be_lost());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn what_cannot_be_read_is_asked() {
     for damage in [

@@ -156,6 +156,49 @@ impl Noted {
     }
 }
 
+impl Noted {
+    /// Nobody but the recipients is to read it, as far as anybody knows.
+    pub fn may_encrypt(self) -> bool {
+        !matches!(
+            self,
+            Noted::Choice(Choice {
+                security: Security::None | Security::Sign,
+                ..
+            })
+        )
+    }
+}
+
+/// Whether webmail keeps in mind (`draft_choices`) that a draft is to be
+/// encrypted, which another program may have changed since: then one that says
+/// nothing itself may be that one. Which one it is takes a guess, and that is
+/// for asking the author, not for giving the text away.
+pub fn may_be_lost(root: &std::path::Path, domain: &str, local: &str) -> anyhow::Result<bool> {
+    let conn = crate::imap_state::open_account(root, domain, local)?;
+    let there = "SELECT EXISTS (SELECT 1 FROM sqlite_master
+        WHERE type = 'table' AND name = 'draft_choices')";
+    if !conn.query_row(there, [], |row| row.get::<_, bool>(0))? {
+        return Ok(false);
+    }
+    // Nothing comes after one that was sent.
+    let mut statement =
+        conn.prepare("SELECT DISTINCT choice FROM draft_choices WHERE source != ?1")?;
+    let choices = statement.query_map([KEPT_AS_SENT], |row| row.get::<_, String>(0))?;
+    for choice in choices {
+        if choice?
+            .parse()
+            .map_or(Noted::Unclear, Noted::Choice)
+            .may_encrypt()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// `draft_choices.source` of a draft that was sent.
+pub const KEPT_AS_SENT: i64 = 3;
+
 /// Of the message as a whole: a text can quote an armored block.
 pub fn is_encrypted(message: &[u8]) -> bool {
     matches!(
