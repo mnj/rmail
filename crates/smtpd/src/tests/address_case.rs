@@ -24,14 +24,19 @@ fn server() -> Server {
 
 impl Server {
     /// A mailbox as no program here makes one.
-    fn old_mailbox(&self, address: &str, password: &str) {
+    fn old_mailbox(&self, address: &str) {
         rmail_common::sqlite_pool::connection(&self.db_path)
             .unwrap()
             .execute(
-                "INSERT INTO mailboxes (address, password_hash) VALUES (?1, ?2)",
-                [address, &format!("plain:{password}")],
+                "INSERT INTO mailboxes (address, password_hash) VALUES (?1, 'plain:other')",
+                [address],
             )
             .unwrap();
+    }
+
+    /// One made by our programs.
+    fn mailbox(&self, address: &str) {
+        db::add_mailbox(&self.db_path, address, Some("plain:password"), None, None).unwrap();
     }
 
     fn alias(&self, address: &str, targets: &[&str]) {
@@ -106,10 +111,19 @@ impl Server {
     }
 }
 
-fn plain(user: &str, password: &str) -> String {
-    let response = BASE64_ENGINE.encode(format!("\0{user}\0{password}"));
-    format!("AUTH PLAIN {response}\r\n")
-}
+/// Accounts of the tests that submit: the limits on submission are the
+/// process's, and count an account's messages.
+const CAPS: &str = "caps@example.test";
+const TWIN: &str = "twin@example.test";
+const OTHER_TWIN: &str = "Twin@example.test";
+
+/// Signing in as `CAPS@example.test`.
+const AUTH_CAPS: &str = "AUTH PLAIN AENBUFNAZXhhbXBsZS50ZXN0AHBhc3N3b3Jk\r\n";
+/// Each twin with its own password, and with the other's.
+const AUTH_TWIN: &str = "AUTH PLAIN AHR3aW5AZXhhbXBsZS50ZXN0AHBhc3N3b3Jk\r\n";
+const AUTH_OTHER_TWIN: &str = "AUTH PLAIN AFR3aW5AZXhhbXBsZS50ZXN0AG90aGVy\r\n";
+const WRONG_TWIN: &str = "AUTH PLAIN AHR3aW5AZXhhbXBsZS50ZXN0AG90aGVy\r\n";
+const WRONG_OTHER_TWIN: &str = "AUTH PLAIN AFR3aW5AZXhhbXBsZS50ZXN0AHBhc3N3b3Jk\r\n";
 
 #[tokio::test]
 async fn capitals_reach_the_mailbox_over_smtp_and_lmtp() {
@@ -203,28 +217,21 @@ async fn bounces_of_forwarded_mail_find_the_sender_in_any_case() {
 #[tokio::test]
 async fn submission_takes_the_users_address_in_any_case() {
     let server = server();
-    server.alias("sales@example.test", &["User@example.test"]);
-    for from in ["User@example.test", "SALES@example.test"] {
+    server.mailbox(CAPS);
+    server.alias("sales@example.test", &["Caps@example.test"]);
+    for from in ["Caps@example.test", "SALES@example.test"] {
+        let to = ["Postmaster@example.test", "Bob.Smith@far.test"];
         let said = server
-            .send(
-                SmtpService::Submission,
-                &plain("USER@example.test", "password"),
-                from,
-                &["Postmaster@example.test", "Bob.Smith@far.test"],
-            )
+            .send(SmtpService::Submission, AUTH_CAPS, from, &to)
             .await;
         assert!(said.contains("235 2.7.0"), "{said}");
         assert!(!said.contains("\r\n55"), "{said}");
     }
     assert_eq!(server.inbox("postmaster@example.test"), 2);
     assert_eq!(queued_for(&server.td, "Bob.Smith@far.test").len(), 2);
+    let (from, to) = ("Postmaster@example.test", ["x@far.test"]);
     let said = server
-        .send(
-            SmtpService::Submission,
-            &plain(USER, "password"),
-            "Postmaster@example.test",
-            &["x@far.test"],
-        )
+        .send(SmtpService::Submission, AUTH_CAPS, from, &to)
         .await;
     assert!(said.contains("553 5.7.1"), "{said}");
 }
@@ -232,53 +239,45 @@ async fn submission_takes_the_users_address_in_any_case() {
 #[tokio::test]
 async fn accounts_that_differ_in_case_only_stay_apart() {
     let server = server();
-    server.old_mailbox("User@example.test", "other");
-    db::put_sieve_script(&server.db_path, USER, "main", "redirect \"x@far.test\";").unwrap();
-    db::set_active_sieve_script(&server.db_path, USER, Some("main")).unwrap();
+    server.mailbox(TWIN);
+    server.old_mailbox(OTHER_TWIN);
+    db::put_sieve_script(&server.db_path, TWIN, "main", "redirect \"x@far.test\";").unwrap();
+    db::set_active_sieve_script(&server.db_path, TWIN, Some("main")).unwrap();
     // As it is written, else the one in lower case.
-    for to in ["User@example.test", "USER@example.test"] {
+    for to in [OTHER_TWIN, "TWIN@example.test"] {
         server
             .send(SmtpService::Mta, "", "x@sender.test", &[to])
             .await;
     }
-    assert_eq!(server.inbox("User@example.test"), 1);
+    assert_eq!(server.inbox(OTHER_TWIN), 1);
     // The filter is of the one account only.
     assert_eq!(queued_for(&server.td, "x@far.test").len(), 1);
     // In one transaction they are two recipients.
-    let both = ["User@example.test", USER];
+    let both = [OTHER_TWIN, TWIN];
     server
         .send(SmtpService::Mta, "", "x@sender.test", &both)
         .await;
-    assert_eq!(server.inbox("User@example.test"), 2);
+    assert_eq!(server.inbox(OTHER_TWIN), 2);
     assert_eq!(queued_for(&server.td, "x@far.test").len(), 2);
 
     // Neither signs in with the other's password, nor sends as the other.
-    for (user, password, other) in [
-        (USER, "password", "User@example.test"),
-        ("User@example.test", "other", USER),
+    for (own, sign_in, wrong, other) in [
+        (TWIN, AUTH_TWIN, WRONG_TWIN, OTHER_TWIN),
+        (OTHER_TWIN, AUTH_OTHER_TWIN, WRONG_OTHER_TWIN, TWIN),
     ] {
-        let send = |from: &'static str| {
-            let server = &server;
-            async move {
-                server
-                    .send(
-                        SmtpService::Submission,
-                        &plain(user, password),
-                        from,
-                        &["y@far.test"],
-                    )
-                    .await
-            }
-        };
-        let own = if other == USER {
-            "User@example.test"
-        } else {
-            USER
-        };
-        assert!(!send(own).await.contains("\r\n55"), "{user}");
-        assert!(send(other).await.contains("553 5.7.1"), "{user}");
-        let wrong = plain(other, password);
-        let said = server.run(SmtpService::Submission, &wrong).await.concat();
+        let to = ["y@far.test"];
+        let said = server
+            .send(SmtpService::Submission, sign_in, own, &to)
+            .await;
+        assert!(
+            said.contains("235 2.7.0") && !said.contains("\r\n55"),
+            "{said}"
+        );
+        let said = server
+            .send(SmtpService::Submission, sign_in, other, &to)
+            .await;
+        assert!(said.contains("553 5.7.1"), "{said}");
+        let said = server.run(SmtpService::Submission, wrong).await.concat();
         assert!(said.contains("535 5.7.8"), "{said}");
     }
 }
@@ -286,7 +285,7 @@ async fn accounts_that_differ_in_case_only_stay_apart() {
 #[tokio::test]
 async fn an_old_row_with_capitals_keeps_its_directory() {
     let server = server();
-    server.old_mailbox("Old@example.test", "password");
+    server.old_mailbox("Old@example.test");
     server.alias("info@example.test", &["old@example.test"]);
     for to in ["old@example.test", "OLD@example.test", "Info@example.test"] {
         server
