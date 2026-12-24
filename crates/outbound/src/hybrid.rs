@@ -107,12 +107,8 @@ fn supported_groups(record: &[u8]) -> Option<Vec<u16>> {
         extensions = after;
         let mut content = counted(&mut extensions, 2)?;
         if kind == [0, 10] {
-            let groups = counted(&mut content, 2)?.chunks_exact(2);
-            return Some(
-                groups
-                    .map(|id| u16::from_be_bytes([id[0], id[1]]))
-                    .collect(),
-            );
+            let (groups, _) = counted(&mut content, 2)?.as_chunks();
+            return Some(groups.iter().map(|id| u16::from_be_bytes(*id)).collect());
         }
     }
     None
