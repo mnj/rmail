@@ -808,6 +808,10 @@ select the claim (`username`, `sub`, or `email`) that contains the local mailbox
 tokens are redacted from diagnostics. Adding `OAUTHBEARER` or `XOAUTH2` to an IMAP or SMTP SASL
 mechanism list without valid OAuth settings is a startup error.
 
+Give the final address of every service that gets a token, a key or mail: introspection, DNS and AI
+providers, off-site backups and Rspamd. A redirect from one of them is not followed; the error names
+the address it led to.
+
 ## Delivery routes and smarthost
 
 Outbound mail goes to each recipient domain's MX hosts unless a delivery route says otherwise.

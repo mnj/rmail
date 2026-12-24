@@ -265,7 +265,8 @@ pub(crate) async fn authenticate(
                 auth::normalize_login_name(&identity).unwrap_or_default()
             }
             rmail_common::oauth::OAuthValidation::Rejected => return Err(reject(attempt)),
-            rmail_common::oauth::OAuthValidation::Unavailable(_) => {
+            rmail_common::oauth::OAuthValidation::Unavailable(error) => {
+                webmail_log!("error", "oauth_introspection_failed", { "error": error });
                 return Err(Box::new(
                     (StatusCode::SERVICE_UNAVAILABLE, "token check unavailable").into_response(),
                 ));

@@ -77,6 +77,8 @@ impl Api {
         Ok(Self {
             client: reqwest::blocking::Client::builder()
                 .timeout(TIMEOUT)
+                // The key and the mail are for the provider alone.
+                .redirect(reqwest::redirect::Policy::none())
                 .user_agent(concat!("rmail_classifier/", env!("CARGO_PKG_VERSION")))
                 .build()?,
             base: base.trim_end_matches('/').to_string(),
@@ -96,6 +98,11 @@ impl Api {
             Err(error) => return Sent::Transport(anyhow!("{url}: {error}")),
         };
         let status = response.status();
+        if let Some(why) =
+            rmail_common::redirects::refused(response.url(), status, response.headers())
+        {
+            return Sent::Failed(anyhow!("{url}: {why}"), Some(status.as_u16()));
+        }
         if status.is_success() {
             return match response.json::<Value>() {
                 Ok(value) => Sent::Done(value),
@@ -181,6 +188,11 @@ impl Api {
             .send()
             .with_context(|| url.clone())?;
         let status = response.status();
+        if let Some(why) =
+            rmail_common::redirects::refused(response.url(), status, response.headers())
+        {
+            bail!("{url}: {why}");
+        }
         let text = response.text().with_context(|| format!("{url}: reading"))?;
         if !status.is_success() {
             bail!("{url}: HTTP {status}: {}", error_message(&text));
@@ -1116,13 +1128,31 @@ mod tests {
                 let mut stream = stream;
                 write!(
                     stream,
-                    "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 {status} X\r\nlocation: {host}/elsewhere\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                     body.len()
                 )
                 .unwrap();
             }
         });
         (base, rx)
+    }
+
+    #[test]
+    fn the_key_and_the_mail_are_not_sent_on() {
+        // The second answer would be given to whoever follows.
+        let (base, requests) = serve_paths(vec![(307, "{}".into()), (200, "{}".into())]);
+        let api = Api::new(&base, "sk-test").unwrap();
+        let error = format!("{:#}", api.post("/v1/embeddings", &json!({})).unwrap_err());
+        assert!(error.contains("which is not followed"), "{error}");
+        assert_eq!(requests.recv().unwrap().0, "POST /v1/embeddings");
+        assert!(requests.try_recv().is_err());
+
+        let (base, requests) = serve_paths(vec![(302, "{}".into()), (200, "{}".into())]);
+        let api = Api::new(&base, "sk-test").unwrap();
+        let error = format!("{:#}", api.get_text("/v1/files/1").unwrap_err());
+        assert!(error.contains("which is not followed"), "{error}");
+        assert_eq!(requests.recv().unwrap().0, "GET /v1/files/1");
+        assert!(requests.try_recv().is_err());
     }
 
     #[test]

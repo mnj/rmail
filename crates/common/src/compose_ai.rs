@@ -444,6 +444,8 @@ fn client() -> &'static reqwest::Client {
         reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(5))
             .pool_idle_timeout(Duration::from_secs(60))
+            // The key and what the user writes are for the provider alone.
+            .redirect(reqwest::redirect::Policy::none())
             .user_agent(concat!("rMail-webmail/", env!("CARGO_PKG_VERSION")))
             .build()
             .unwrap_or_default()
@@ -591,6 +593,20 @@ mod tests {
             "",
             "",
         )
+    }
+
+    #[tokio::test]
+    async fn the_key_and_the_text_are_not_sent_on_to_another_address() {
+        let (base_url, reached) = crate::redirects::tests::redirecting(308).await;
+        let config = ComposeAiConfig {
+            base_url,
+            api_key: Some(crate::config::SecretString("sk-test".into())),
+            model: "m".into(),
+            ..ComposeAiConfig::default()
+        };
+        let error = complete(&config, &continuation("Dear ")).await.unwrap_err();
+        assert!(matches!(error, Error::Status(308, _)), "{error:?}");
+        assert_eq!(reached.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     #[test]

@@ -69,6 +69,8 @@ impl OAuthValidator {
         validate_config(&config)?;
         let client = reqwest::Client::builder()
             .timeout(Duration::from_millis(config.timeout_ms))
+            // The request has the user's token and our secret in it.
+            .redirect(reqwest::redirect::Policy::none())
             .build()?;
         Ok(Self { client, config })
     }
@@ -95,6 +97,11 @@ impl OAuthValidator {
                 ));
             }
         };
+        if let Some(why) =
+            crate::redirects::refused(response.url(), response.status(), response.headers())
+        {
+            return OAuthValidation::Unavailable(format!("token introspection: {why}"));
+        }
         if !response.status().is_success() {
             return OAuthValidation::Unavailable(format!(
                 "token introspection returned HTTP {}",
@@ -319,6 +326,26 @@ mod tests {
             audience: Some("rmail".to_string()),
             timeout_ms: 1_000,
             allow_insecure_http: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_token_is_not_sent_on_to_another_address() {
+        for status in [301, 302, 303, 307, 308] {
+            let (address, reached) = crate::redirects::tests::redirecting(status).await;
+            let validator = OAuthValidator::new(OAuthConfig {
+                introspection_url: address,
+                allow_insecure_http: true,
+                ..config()
+            })
+            .unwrap();
+            let OAuthValidation::Unavailable(why) = validator.validate("token-1", None).await
+            else {
+                panic!("a redirect is no answer");
+            };
+            assert!(why.contains("is a redirect to http://127.0.0.1:"), "{why}");
+            assert!(!why.contains("SECRET"), "{why}");
+            assert_eq!(reached.load(std::sync::atomic::Ordering::SeqCst), 0);
         }
     }
 
