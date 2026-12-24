@@ -62,6 +62,7 @@ pub mod outbound;
 pub mod part_delivered;
 pub mod privileges;
 pub mod proxy;
+pub mod recipient;
 pub mod redirects;
 pub mod relay_form;
 mod replace_dir;

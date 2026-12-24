@@ -1,9 +1,12 @@
 //! RCPT TO: resolving a recipient to local mailboxes, alias or catchall
 //! targets, or an authenticated relay destination.
 
+use std::path::Path;
+
 use anyhow::Result;
 use rmail_common::db;
 use rmail_common::outbound::{DsnNotify, DsnOptions};
+use rmail_common::recipient::{self, Srs, Whose};
 
 use super::delivery::OVER_QUOTA;
 use super::{Flow, RecipientGroup, Session, SmtpReader, reply, session_log};
@@ -45,13 +48,6 @@ fn combined_notify(one: Option<DsnNotify>, other: Option<DsnNotify>) -> Option<D
         delay: one.delay || other.delay,
         never: one.never && other.never,
     })
-}
-
-/// Every address of `domain` lives on this server. A domain with its own
-/// transport route is split: the server the route names has the rest.
-fn hosted_here(db_path: &str, domain: &str) -> Result<bool> {
-    Ok(db::is_local_domain(db_path, domain)?
-        && rmail_common::transport::get_route(std::path::Path::new(db_path), domain)?.is_none())
 }
 
 /// Outcome of resolving one RCPT address.
@@ -170,64 +166,36 @@ impl Session {
         let taken = self.tx.rcpts.len().max(self.tx.groups.len());
         let room = self.max_recipients.saturating_sub(taken);
 
-        let mailbox = self
-            .lookup(address, "mailbox", {
-                let db_path = db_path.clone();
-                let address = address.to_string();
-                move || {
-                    if address.contains('@') {
-                        db::get_mailbox(db_path, &address)
-                    } else {
-                        db::find_mailbox_by_localpart(db_path, &address)
-                    }
-                }
-            })
-            .await;
-        match mailbox {
-            Err(()) => return Decision::Reject(TEMPORARY_ERROR),
-            Ok(Some(_)) if room == 0 => return Decision::Reject(TOO_MANY_RECIPIENTS),
-            Ok(Some(mailbox)) => {
-                return Decision::Accept {
-                    targets: vec![mailbox.address],
-                    forwarded: false,
-                };
-            }
-            Ok(None) => {}
-        }
-
-        let Some((_, domain)) = address.split_once('@') else {
-            return Decision::Reject(b"550 5.1.3 Bad destination address\r\n");
+        let srs = Srs {
+            domain: self.security.srs_domain.clone(),
+            key: crate::srs_key().to_vec(),
         };
-
-        // A bounce to an address SRS rewrote goes back to the original sender.
-        let srs_domain = self.security.srs_domain.trim();
-        if !srs_domain.is_empty()
-            && domain.eq_ignore_ascii_case(srs_domain)
-            && let Some((local, _)) = address.rsplit_once('@')
-            && rmail_common::srs::is_srs(local)
-        {
-            return match rmail_common::srs::reverse(local, crate::srs_key()) {
-                Ok(_) if room == 0 => Decision::Reject(TOO_MANY_RECIPIENTS),
-                Ok(original) => self.forward_to(address, vec![original]).await,
-                Err(error) => {
-                    session_log!(self, "info", "srs_rejected", { "rcpt": address, "reason": format!("{error:#}") });
-                    Decision::Reject(b"550 5.1.1 Invalid or expired return address\r\n")
-                }
-            };
-        }
-
-        let alias = self
-            .lookup(address, "alias", {
+        let whose = self
+            .lookup(address, "recipient", {
                 let db_path = db_path.clone();
                 let address = address.to_string();
-                move || db::get_alias_targets(&db_path, &address)
+                move || recipient::whose(Path::new(&db_path), &srs, &address)
             })
             .await;
-        match alias {
-            Err(()) => return Decision::Reject(TEMPORARY_ERROR),
-            Ok(Some(targets)) => {
+        let lmtp = self.service == SmtpService::Lmtp;
+        match whose {
+            Err(()) => Decision::Reject(TEMPORARY_ERROR),
+            Ok(Whose::Mailbox(_)) if room == 0 => Decision::Reject(TOO_MANY_RECIPIENTS),
+            Ok(Whose::Mailbox(mailbox)) => Decision::Accept {
+                targets: vec![mailbox.address],
+                forwarded: false,
+            },
+            Ok(_) if !address.contains('@') => {
+                Decision::Reject(b"550 5.1.3 Bad destination address\r\n")
+            }
+            Ok(Whose::ReturnAddress(_)) if room == 0 => Decision::Reject(TOO_MANY_RECIPIENTS),
+            Ok(Whose::ReturnAddress(original)) => self.forward_to(address, vec![original]).await,
+            Ok(Whose::ForgedReturn(error)) => {
+                session_log!(self, "info", "srs_rejected", { "rcpt": address, "reason": format!("{error:#}") });
+                Decision::Reject(b"550 5.1.1 Invalid or expired return address\r\n")
+            }
+            Ok(Whose::Alias(targets)) => {
                 session_log!(self, "info", "rcpt_alias", { "rcpt": address, "targets": targets });
-                let lmtp = self.service == SmtpService::Lmtp;
                 if lmtp && targets.len() == 1 {
                     match self.is_mailbox(address, &targets[0]).await {
                         Err(()) => return Decision::Reject(TEMPORARY_ERROR),
@@ -239,7 +207,7 @@ impl Session {
                         }
                     }
                 }
-                return if lmtp && targets.len() != 1 {
+                if lmtp && targets.len() != 1 {
                     Decision::Reject(b"550 5.1.1 LMTP alias must resolve to one local mailbox\r\n")
                 } else if targets.is_empty() {
                     Decision::Reject(b"550 5.1.1 Alias has no targets\r\n")
@@ -247,23 +215,11 @@ impl Session {
                     Decision::Reject(TOO_MANY_RECIPIENTS)
                 } else {
                     self.forward_to(address, targets).await
-                };
+                }
             }
-            Ok(None) => {}
-        }
-
-        let relay_db = db_path.clone();
-        let catchall = self
-            .lookup(address, "catchall", {
-                let domain = domain.to_string();
-                move || db::get_catchall(db_path, &domain)
-            })
-            .await;
-        match catchall {
-            Err(()) => Decision::Reject(TEMPORARY_ERROR),
-            Ok(Some(target)) => {
+            Ok(Whose::Catchall(target)) => {
                 session_log!(self, "info", "rcpt_catchall", { "rcpt": address, "target": target });
-                if self.service == SmtpService::Lmtp {
+                if lmtp {
                     match self.is_mailbox(address, &target).await {
                         Err(()) => return Decision::Reject(TEMPORARY_ERROR),
                         Ok(true) => {}
@@ -281,11 +237,12 @@ impl Session {
                 }
             }
             // Not local: relay only for authenticated clients.
-            Ok(None) if self.authenticated_user.is_some() => {
+            Ok(Whose::Nobodys) if self.authenticated_user.is_some() => {
                 let hosted = self
                     .lookup(address, "domain", {
+                        let domain = address.rsplit_once('@').map_or("", |(_, domain)| domain);
                         let domain = domain.to_string();
-                        move || hosted_here(&relay_db, &domain)
+                        move || recipient::hosted_here(Path::new(&db_path), &domain)
                     })
                     .await;
                 match hosted {
@@ -299,7 +256,7 @@ impl Session {
                     },
                 }
             }
-            Ok(None) => Decision::Reject(b"550 5.1.1 No such user\r\n"),
+            Ok(Whose::Nobodys) => Decision::Reject(b"550 5.1.1 No such user\r\n"),
         }
     }
 

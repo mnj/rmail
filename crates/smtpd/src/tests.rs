@@ -1304,7 +1304,8 @@ async fn local_delivery_honors_requested_success_dsn_with_null_reverse_path() {
         })
         .expect("success DSN queued");
     let dsn = std::fs::read_to_string(dsn_path).unwrap();
-    assert!(dsn.starts_with("X-RMail-Envelope-To: user@example.test\r\n\r\n"));
+    let envelope = "X-RMail-Own-Report: yes\r\nX-RMail-Envelope-To: user@example.test\r\n\r\n";
+    assert!(dsn.starts_with(envelope), "{dsn}");
     assert!(dsn.contains("Subject: Delivery Status Notification (Success)\r\n"));
     assert!(dsn.contains("Original-Envelope-Id: job 7\r\n"));
     assert!(dsn.contains("Original-Recipient: rfc822; alias@example.test\r\n"));
