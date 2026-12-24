@@ -975,6 +975,22 @@ impl Session {
         }
     }
 
+    /// Whether the transaction's sender is one of the user's addresses.
+    async fn sender_is_own(&self) -> Result<bool> {
+        let (Some(_), Some(sender)) = (&self.authenticated_user, self.tx.mail_from.clone()) else {
+            return Ok(false);
+        };
+        let own = self.sender_addresses.clone();
+        let Some(db_path) = self.db_path.clone() else {
+            return Ok(rmail_common::domain::canonicalize_mailbox_address(&sender)
+                .is_ok_and(|sender| own.iter().any(|own| own.eq_ignore_ascii_case(&sender))));
+        };
+        tokio::task::spawn_blocking(move || {
+            rmail_common::db::is_own_address(db_path, &own, &sender)
+        })
+        .await?
+    }
+
     /// The reply for a sender address that is not among the user's own.
     pub(super) fn sender_refusal(&self, definite: &'static str) -> &'static str {
         if self.aliases_unread {
@@ -1163,14 +1179,16 @@ impl Session {
         self.tx.mail_from = parsed.sender;
         if self.submitting() {
             self.read_aliases().await;
+            let sender_matches_identity = match self.sender_is_own().await {
+                Ok(own) => own,
+                Err(error) => {
+                    session_log!(self, "error", "sender_lookup_failed", { "error": format!("{error:#}") });
+                    self.tx.mail_from = None;
+                    self.tx.active = false;
+                    return reply(reader, b"451 4.3.0 Temporary local error\r\n").await;
+                }
+            };
             let user = self.authenticated_user.as_deref();
-            let sender_matches_identity = self.tx.mail_from.as_deref().is_some_and(|sender| {
-                user.is_some()
-                    && self.sender_addresses.iter().any(|own| {
-                        rmail_common::domain::canonicalize_mailbox_address(sender)
-                            .is_ok_and(|sender| sender.eq_ignore_ascii_case(own))
-                    })
-            });
             if !sender_matches_identity {
                 self.tx.mail_from = None;
                 self.tx.active = false;

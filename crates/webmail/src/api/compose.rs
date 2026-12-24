@@ -719,7 +719,7 @@ fn is_theirs(root: &std::path::Path, id: &str, session: &Session) -> bool {
     hold::get(root, id)
         .ok()
         .flatten()
-        .is_some_and(|held| held.user.eq_ignore_ascii_case(&session.address))
+        .is_some_and(|held| held.user == session.address)
 }
 
 /// Do not send a message again that may have been sent.

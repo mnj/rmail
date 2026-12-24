@@ -85,8 +85,10 @@ fn open(db_path: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
-fn canonical(address: &str) -> Result<String> {
-    crate::domain::canonicalize_mailbox_address(address)
+/// The account's address as it is stored, which grants are filed under.
+fn canonical(db_path: &Path, address: &str) -> Result<String> {
+    let address = crate::domain::canonicalize_mailbox_address(address)?;
+    Ok(crate::db::mailbox_address(db_path, &address)?.unwrap_or(address))
 }
 
 fn select(db_path: &Path, filter: &str, values: &[&dyn rusqlite::ToSql]) -> Result<Vec<Grant>> {
@@ -109,8 +111,8 @@ pub fn set_access(
     grantee: &str,
     access: Option<Access>,
 ) -> Result<()> {
-    let owner = canonical(owner)?;
-    let grantee = canonical(grantee).context("the sharee must be an account address")?;
+    let owner = canonical(db_path, owner)?;
+    let grantee = canonical(db_path, grantee).context("the sharee must be an account address")?;
     if grantee == owner {
         bail!("the owner always has full access");
     }
@@ -133,7 +135,11 @@ pub fn set_access(
 pub fn delete(db_path: &Path, owner: &str, collection_id: i64, grantee: &str) -> Result<bool> {
     Ok(open(db_path)?.execute(
         "DELETE FROM dav_shares WHERE owner = ?1 AND collection_id = ?2 AND grantee = ?3",
-        params![canonical(owner)?, collection_id, canonical(grantee)?],
+        params![
+            canonical(db_path, owner)?,
+            collection_id,
+            canonical(db_path, grantee)?
+        ],
     )? > 0)
 }
 
@@ -150,7 +156,11 @@ pub fn grant(
                 "SELECT {COLUMNS} FROM dav_shares
                  WHERE owner = ?1 AND collection_id = ?2 AND grantee = ?3"
             ),
-            params![canonical(owner)?, collection_id, canonical(account)?],
+            params![
+                canonical(db_path, owner)?,
+                collection_id,
+                canonical(db_path, account)?
+            ],
             row_to_grant,
         )
         .optional()?)
@@ -161,18 +171,22 @@ pub fn grants_on(db_path: &Path, owner: &str, collection_id: i64) -> Result<Vec<
     select(
         db_path,
         "WHERE owner = ?1 AND collection_id = ?2",
-        &[&canonical(owner)?, &collection_id],
+        &[&canonical(db_path, owner)?, &collection_id],
     )
 }
 
 /// Every grant `owner` has made.
 pub fn granted_by(db_path: &Path, owner: &str) -> Result<Vec<Grant>> {
-    select(db_path, "WHERE owner = ?1", &[&canonical(owner)?])
+    select(db_path, "WHERE owner = ?1", &[&canonical(db_path, owner)?])
 }
 
 /// Every collection other accounts share with `account`.
 pub fn shared_with(db_path: &Path, account: &str) -> Result<Vec<Grant>> {
-    select(db_path, "WHERE grantee = ?1", &[&canonical(account)?])
+    select(
+        db_path,
+        "WHERE grantee = ?1",
+        &[&canonical(db_path, account)?],
+    )
 }
 
 /// Every grant on the server.
@@ -244,7 +258,7 @@ pub fn with_collections(mail_root: &Path, grants: Vec<Grant>) -> Result<Vec<(Gra
 
 /// The account's own collections of `kind` (see `store::collections`).
 pub fn own_collections(mail_root: &Path, account: &str, kind: Kind) -> Result<Vec<Collection>> {
-    let account = canonical(account)?;
+    let account = crate::domain::canonicalize_mailbox_address(account)?;
     let (local, domain) = owner_parts(&account).context("invalid address")?;
     let conn = crate::jmap::store::open(mail_root, domain, local)?;
     store::collections(&conn, kind)
@@ -254,7 +268,7 @@ pub fn own_collections(mail_root: &Path, account: &str, kind: Kind) -> Result<Ve
 pub fn forget_collection(db_path: &Path, owner: &str, collection_id: i64) -> Result<()> {
     open(db_path)?.execute(
         "DELETE FROM dav_shares WHERE owner = ?1 AND collection_id = ?2",
-        params![canonical(owner)?, collection_id],
+        params![canonical(db_path, owner)?, collection_id],
     )?;
     Ok(())
 }

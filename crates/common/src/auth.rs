@@ -96,7 +96,8 @@ pub async fn lookup_mailbox(
         anyhow::bail!("authentication database is not configured");
     };
     // A name SASLprep rejects cannot match any account.
-    let Ok(user) = normalize_login_name(user) else {
+    // Its case is kept: it tells old accounts apart that differ in nothing else.
+    let Ok(user) = saslprep(user) else {
         return Ok(None);
     };
     let db_path = db_path.clone();
@@ -720,7 +721,8 @@ pub fn saslprep(input: &str) -> Result<String, SaslprepError> {
     Ok(normalized)
 }
 
-/// The SASLprep'd, lower-cased form used to look up an account.
+/// The SASLprep'd, lower-cased form used to compare names and to count
+/// attempts at them. [`lookup_mailbox`] takes a name as it was given.
 pub fn normalize_login_name(input: &str) -> Result<String, SaslprepError> {
     saslprep(input).map(|prepared| prepared.to_ascii_lowercase())
 }

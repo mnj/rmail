@@ -513,7 +513,7 @@ pub struct Resolved {
 /// Checked before touching storage, which would otherwise create an
 /// account directory for any name in a URL.
 fn existing_account(db_path: &Path, address: &str) -> Result<Option<String>> {
-    Ok(crate::db::get_mailbox(db_path, address)?.map(|mailbox| mailbox.address))
+    crate::db::mailbox_address(db_path, address)
 }
 
 /// Resolve `mailbox` in `user`'s namespace: one of the user's own
@@ -576,7 +576,7 @@ pub fn generate(
     }
     let db_path = db_path.ok_or(Refusal::Unavailable)?;
     let user = crate::domain::canonicalize_mailbox_address(user).map_err(|_| Refusal::Invalid)?;
-    if url.user != user {
+    if !same_account(db_path, &url.user, &user)? {
         return Err(Refusal::NotAuthorized);
     }
     match &url.access {
@@ -617,16 +617,19 @@ pub fn generate(
 /// Whether the access identifier admits the requester. The submission
 /// server acts only for the user a `submit+` URL names (RFC 4468 section
 /// 5); IMAP sessions are never the submission server.
-fn admits(access: &Access, requester: Requester<'_>) -> bool {
-    let same = |target: &str, user: &str| {
-        crate::domain::canonicalize_mailbox_address(user).is_ok_and(|user| user == target)
-    };
+fn admits(db_path: &Path, access: &Access, requester: Requester<'_>) -> Result<bool, Refusal> {
     match (access, requester) {
-        (Access::Submit(target), Requester::Submit(user)) => same(target, user),
-        (Access::User(target), Requester::Imap(user)) => same(target, user),
-        (Access::AuthUser, _) => true,
-        _ => false,
+        (Access::Submit(target), Requester::Submit(user))
+        | (Access::User(target), Requester::Imap(user)) => same_account(db_path, target, user),
+        (Access::AuthUser, _) => Ok(true),
+        _ => Ok(false),
     }
+}
+
+/// Whether a URL that names `address` means the signed-in account `user`.
+fn same_account(db_path: &Path, address: &str, user: &str) -> Result<bool, Refusal> {
+    let user = crate::domain::canonicalize_mailbox_address(user).map_err(|_| Refusal::Invalid)?;
+    crate::db::is_own_address(db_path, &[user], address).map_err(|_| Refusal::Unavailable)
 }
 
 /// Resolve an authorized URL for `requester` and return its content, at
@@ -649,10 +652,10 @@ pub fn fetch(
     if !is_server_host(&url.host) {
         return Err(Refusal::Untrusted);
     }
-    if !admits(&url.access, requester) {
+    let db_path = db_path.ok_or(Refusal::Unavailable)?;
+    if !admits(db_path, &url.access, requester)? {
         return Err(Refusal::NotAuthorized);
     }
-    let db_path = db_path.ok_or(Refusal::Unavailable)?;
 
     // Look up the key; a URL whose mailbox cannot be identified is still
     // checked against a throwaway key, so timing does not tell the cases
@@ -816,11 +819,20 @@ mod tests {
 
     #[test]
     fn access_identifiers_admit_only_their_requesters() {
+        let td = tempfile::tempdir().unwrap();
+        let db = td.path().join("config.db");
+        crate::db::init_db(&db).unwrap();
         let alice = "alice@example.test";
+        crate::db::add_mailbox(&db, alice, None, None, None).unwrap();
+        let admits = |access: &Access, requester: Requester<'_>| {
+            super::admits(&db, access, requester).unwrap()
+        };
         let submit = Access::Submit(alice.into());
         assert!(admits(&submit, Requester::Submit("alice@EXAMPLE.test")));
         assert!(!admits(&submit, Requester::Submit("bob@example.test")));
         assert!(!admits(&submit, Requester::Imap(alice)));
+        let capitals = Access::Submit("Alice@example.test".into());
+        assert!(admits(&capitals, Requester::Submit(alice)));
         let user = Access::User(alice.into());
         assert!(admits(&user, Requester::Imap(alice)));
         assert!(!admits(&user, Requester::Submit(alice)));

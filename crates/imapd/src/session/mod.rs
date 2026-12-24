@@ -542,7 +542,7 @@ impl Session {
             .selected
             .as_ref()
             .map(|selected| format!("{}@{}", selected.local, selected.domain))
-            .filter(|owner| !owner.eq_ignore_ascii_case(self.address()));
+            .filter(|owner| owner != self.address());
         self.access.owner = match owner {
             Some(owner) => sasl::lookup_mailbox(self.db_path.as_ref(), &owner)
                 .await

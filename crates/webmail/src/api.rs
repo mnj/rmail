@@ -426,7 +426,7 @@ impl Session {
         }
         // Use the stored account, not the cookie's text, for everything after.
         let (localpart, domain) =
-            split_address(&mailbox.address.to_ascii_lowercase()).ok_or(StatusCode::UNAUTHORIZED)?;
+            split_address(&mailbox.address).ok_or(StatusCode::UNAUTHORIZED)?;
         Ok(Session {
             address: format!("{localpart}@{domain}"),
             domain,
@@ -566,7 +566,7 @@ async fn login(
         return (StatusCode::BAD_REQUEST, "invalid json").into_response();
     };
     // A name SASLprep rejects is empty here and fails the split below.
-    let address = auth::normalize_login_name(input.address.trim()).unwrap_or_default();
+    let address = auth::saslprep(input.address.trim()).unwrap_or_default();
     let known_device = device_token(&headers).is_some_and(|token| {
         websession::verify(&state.session_secret, token).is_some_and(|device| {
             device.binding == DEVICE_BINDING && device.subject.eq_ignore_ascii_case(&address)
@@ -585,7 +585,7 @@ async fn login(
         rmail_common::metrics::inc_auth_failures();
         (StatusCode::UNAUTHORIZED, "invalid login").into_response()
     };
-    let Some((localpart, domain)) = split_address(&address) else {
+    if split_address(&address).is_none() {
         auth::burn_password_verification(input.password).await;
         return reject(attempt);
     };
@@ -626,8 +626,12 @@ async fn login(
         }
     }
     attempt.succeed();
-    let mail_root = state.mail_root.clone();
-    let _ = blocking(move || imap_state::init_account(&mail_root, &domain, &localpart)).await;
+    // The stored address, whatever was typed: it names the directory.
+    let address = mailbox.address.clone();
+    if let Some((localpart, domain)) = split_address(&address) {
+        let mail_root = state.mail_root.clone();
+        let _ = blocking(move || imap_state::init_account(&mail_root, &domain, &localpart)).await;
+    }
     let session = match session_response(&state, address.clone()).await {
         Ok(session) => session,
         Err(error) => return internal_error(error),
@@ -2421,6 +2425,13 @@ pub(crate) mod tests {
         .await;
         assert_eq!(ok.status, 200);
         assert!(ok.headers.iter().any(|(k, _)| k == "Set-Cookie"));
+
+        let typed = br#"{"address":"User@Example.test","password":"secret"}"#;
+        let ok = route(req("POST", "/api/login", typed, None), &state).await;
+        assert_eq!(ok.status, 200);
+        let session: serde_json::Value = serde_json::from_slice(&ok.body).unwrap();
+        assert_eq!(session["address"], "user@example.test");
+        assert!(!state.mail_root.join("example.test/User").exists());
     }
 
     #[tokio::test]

@@ -81,9 +81,9 @@ impl Access {
         }
     }
 
-    /// The account's address, in lower case.
+    /// The account's address, as it is stored.
     pub fn address(&self) -> String {
-        self.address.to_ascii_lowercase()
+        self.address.clone()
     }
 
     /// Whether the connection has to end. A database that cannot be read

@@ -347,3 +347,54 @@ async fn a_session_in_a_shared_mailbox_ends_with_the_owners_account() {
     let selected = elsewhere.run("SELECT INBOX").await;
     assert!(selected.ends_with("OK [READ-WRITE]"), "{selected}");
 }
+
+#[tokio::test]
+async fn accounts_are_named_in_any_case() {
+    let server = server();
+    let mut owner = Client::login(&server, "Owner@Example.test").await;
+    let set = owner.run("SETACL Projects Friend@example.test lr").await;
+    assert!(set.ends_with("OK"), "{set}");
+    // Not another entry for the same account.
+    let set = owner.run("SETACL Projects FRIEND@example.test lrs").await;
+    assert!(set.ends_with("OK"), "{set}");
+    let acl = owner.run("GETACL Projects").await;
+    assert!(acl.contains("friend@example.test lrs"), "{acl}");
+    assert!(
+        !acl.contains("Friend@") && !acl.contains("FRIEND@"),
+        "{acl}"
+    );
+    let own = owner.run("SETACL Projects OWNER@example.test lr").await;
+    assert!(own.contains("NO"), "{own}");
+
+    let mut friend = Client::login(&server, "FRIEND@example.test").await;
+    let opened = friend
+        .run("SELECT \"Other Users/Owner@example.test/Projects\"")
+        .await;
+    assert!(opened.contains("* 1 EXISTS"), "{opened}");
+    let mut names: Vec<_> = std::fs::read_dir(server.mail_root.join("example.test"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["owner"]);
+}
+
+#[tokio::test]
+async fn accounts_that_differ_in_case_only_have_their_own_mail() {
+    let server = server();
+    rmail_common::sqlite_pool::connection(&server.db_path)
+        .unwrap()
+        .execute(
+            "INSERT INTO mailboxes (address, password_hash) VALUES (?1, 'plain:password')",
+            ["Owner@example.test"],
+        )
+        .unwrap();
+    let mut other = Client::login(&server, "Owner@example.test").await;
+    let listed = other.run("SELECT Projects").await;
+    assert!(listed.contains("NO"), "{listed}");
+    for name in [OWNER, "OWNER@example.test"] {
+        let mut owner = Client::login(&server, name).await;
+        let opened = owner.run("SELECT Projects").await;
+        assert!(opened.contains("* 1 EXISTS"), "{opened}");
+    }
+}

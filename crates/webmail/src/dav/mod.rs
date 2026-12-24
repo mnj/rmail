@@ -273,14 +273,14 @@ impl Dav {
         let Ok(address) = rmail_common::domain::canonicalize_mailbox_address(address) else {
             return Ok(None);
         };
+        // Grants go with a removed account; checking anyway keeps a stale
+        // one from creating storage for a name that is gone.
+        let Some(address) = db::mailbox_address(&self.app.db_path, &address)? else {
+            return Ok(None);
+        };
         let Some((localpart, domain)) = address.split_once('@') else {
             return Ok(None);
         };
-        // Grants go with a removed account; checking anyway keeps a stale
-        // one from creating storage for a name that is gone.
-        if !db::mailbox_exists(&self.app.db_path, &address)? {
-            return Ok(None);
-        }
         Ok(Some(User {
             localpart: localpart.to_string(),
             domain: domain.to_string(),

@@ -75,13 +75,14 @@ fn open(db: &Path) -> Result<crate::sqlite_pool::SqliteConnection> {
     Ok(conn)
 }
 
-fn key(address: &str) -> Result<String> {
-    Ok(crate::domain::canonicalize_mailbox_address(address)?.to_ascii_lowercase())
+fn key(db: &Path, address: &str) -> Result<String> {
+    crate::domain::canonicalize_mailbox_address(address)?;
+    crate::db::account_key_at(db, address)
 }
 
 /// Mark a mailbox as a resource, or with `None` as a person again.
 pub fn set(db: &Path, address: &str, kind: Option<ResourceKind>) -> Result<()> {
-    let address = key(address)?;
+    let address = key(db, address)?;
     if kind.is_some() && !crate::db::mailbox_exists(db, &address)? {
         bail!("no mailbox {address}");
     }
@@ -98,9 +99,10 @@ pub fn set(db: &Path, address: &str, kind: Option<ResourceKind>) -> Result<()> {
 }
 
 pub fn kind_of(db: &Path, address: &str) -> Result<Option<ResourceKind>> {
-    let Ok(address) = key(address) else {
+    if crate::domain::canonicalize_mailbox_address(address).is_err() {
         return Ok(None);
-    };
+    }
+    let address = key(db, address)?;
     let conn = open(db)?;
     let kind: Option<String> = conn
         .query_row(
@@ -115,13 +117,13 @@ pub fn kind_of(db: &Path, address: &str) -> Result<Option<ResourceKind>> {
 /// Give a resource an approver (a local mailbox), or with `None` let it
 /// answer bookings itself again.
 pub fn set_approver(db: &Path, address: &str, approver: Option<&str>) -> Result<()> {
-    let address = key(address)?;
+    let address = key(db, address)?;
     if kind_of(db, &address)?.is_none() {
         bail!("{address} is not a room or equipment");
     }
     let approver = match approver {
         Some(approver) => {
-            let approver = key(approver)?;
+            let approver = key(db, approver)?;
             if approver == address {
                 bail!("a resource cannot approve its own bookings");
             }
@@ -141,9 +143,10 @@ pub fn set_approver(db: &Path, address: &str, approver: Option<&str>) -> Result<
 
 /// Who approves a resource's bookings, if anyone.
 pub fn approver_of(db: &Path, address: &str) -> Result<Option<String>> {
-    let Ok(address) = key(address) else {
+    if crate::domain::canonicalize_mailbox_address(address).is_err() {
         return Ok(None);
-    };
+    }
+    let address = key(db, address)?;
     Ok(open(db)?
         .query_row(
             "SELECT approver FROM resources WHERE address = ?1",

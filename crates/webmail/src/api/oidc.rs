@@ -217,7 +217,7 @@ async fn callback(
         webmail_log!("info", "oidc_no_mailbox", { "email": identity.email, "ip": peer.ip().map(|ip| ip.to_string()) });
         return failed(&state, "no_mailbox");
     };
-    let address = mailbox.address.to_ascii_lowercase();
+    let address = mailbox.address.clone();
     if let Some((localpart, domain)) = address.split_once('@') {
         let (root, domain, localpart) = (
             state.mail_root.clone(),

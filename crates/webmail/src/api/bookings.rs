@@ -113,14 +113,18 @@ fn booking(state: &AppState, resource: &str, uid: &str) -> anyhow::Result<Option
 pub(crate) fn card(state: &AppState, session: &Session, message: &[u8]) -> Option<Booking> {
     let (resource, uid) = booking_header(message)?;
     let approver = rmail_common::resources::approver_of(&state.db_path, &resource).ok()??;
-    if !approver.eq_ignore_ascii_case(&session.address) {
+    if approver != session.address {
         return None;
     }
-    booking(state, &approver_resource(&resource), &uid).ok()?
+    let resource = stored_resource(state, &resource).ok()?;
+    booking(state, &resource, &uid).ok()?
 }
 
-fn approver_resource(resource: &str) -> String {
-    resource.trim().to_ascii_lowercase()
+/// The address a resource is stored under.
+fn stored_resource(state: &AppState, resource: &str) -> anyhow::Result<String> {
+    let resource = resource.trim();
+    let stored = rmail_common::db::mailbox_address(&state.db_path, resource)?;
+    Ok(stored.unwrap_or_else(|| resource.to_ascii_lowercase()))
 }
 
 #[derive(Deserialize)]
@@ -141,9 +145,9 @@ async fn answer(State(state): State<Shared>, headers: HeaderMap, body: Bytes) ->
     };
     let result = blocking(
         move || -> anyhow::Result<Result<Booking, (StatusCode, &str)>> {
-            let resource = approver_resource(&input.resource);
+            let resource = stored_resource(&state, &input.resource)?;
             let approver = rmail_common::resources::approver_of(&state.db_path, &resource)?;
-            if !approver.is_some_and(|a| a.eq_ignore_ascii_case(&session.address)) {
+            if approver.as_deref() != Some(session.address.as_str()) {
                 return Ok(Err((
                     StatusCode::FORBIDDEN,
                     "You don't approve bookings of this resource.",

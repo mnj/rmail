@@ -559,7 +559,7 @@ impl Session {
             };
         match authenticate_password(Some(&self.db_path), &authcid, &password).await {
             PasswordAuthResult::Success(mailbox) => {
-                let address = mailbox.address.to_ascii_lowercase();
+                let address = mailbox.address.clone();
                 if !authzid.is_empty()
                     && !authzid.eq_ignore_ascii_case(&authcid)
                     && !authzid.eq_ignore_ascii_case(&address)

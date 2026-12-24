@@ -101,7 +101,7 @@ pub fn locked_for(
     account: &(impl Holder + ?Sized),
     check: Check,
 ) -> Result<Option<i64>> {
-    let account = account.key()?;
+    let account = account.key(db)?;
     let conn = open(db)?;
     let until: Option<i64> = conn
         .query_row(
@@ -117,7 +117,7 @@ pub fn locked_for(
 /// the same moment count too: the seconds left when `check` is locked, or
 /// `None` to go ahead. After [`MAX_FAILURES`] without a pass it is locked.
 pub fn reserve(db: &Path, account: &(impl Holder + ?Sized), check: Check) -> Result<Option<i64>> {
-    let account = account.key()?;
+    let account = account.key(db)?;
     let mut conn = open(db)?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let (failures, until): (i64, i64) = tx
@@ -149,7 +149,7 @@ pub fn reserve(db: &Path, account: &(impl Holder + ?Sized), check: Check) -> Res
 
 /// A passed check clears the count.
 pub fn record_success(db: &Path, account: &(impl Holder + ?Sized), check: Check) -> Result<()> {
-    let account = account.key()?;
+    let account = account.key(db)?;
     let conn = open(db)?;
     conn.execute(
         "DELETE FROM sign_in_failures WHERE account = ?1 AND kind = ?2",
@@ -175,19 +175,20 @@ fn open(path: &Path) -> Result<crate::sqlite_pool::SqliteConnection> {
 /// or the admin console's [`Admin`]. They are different types, so no text
 /// someone sends as an address ever means the administrator.
 pub trait Holder {
-    /// What the rows are filed under.
-    fn key(&self) -> Result<String>;
+    /// What the rows in the database `db` are filed under.
+    fn key(&self, db: &Path) -> Result<String>;
 }
 
 impl Holder for str {
-    fn key(&self) -> Result<String> {
-        Ok(crate::domain::canonicalize_mailbox_address(self)?.to_ascii_lowercase())
+    fn key(&self, db: &Path) -> Result<String> {
+        crate::domain::canonicalize_mailbox_address(self)?;
+        crate::db::account_key_at(db, self)
     }
 }
 
 impl Holder for String {
-    fn key(&self) -> Result<String> {
-        self.as_str().key()
+    fn key(&self, db: &Path) -> Result<String> {
+        self.as_str().key(db)
     }
 }
 
@@ -199,7 +200,7 @@ pub struct Admin;
 pub(crate) const ADMIN_KEY: &str = "admin console";
 
 impl Holder for Admin {
-    fn key(&self) -> Result<String> {
+    fn key(&self, _: &Path) -> Result<String> {
         Ok(ADMIN_KEY.to_string())
     }
 }
@@ -335,7 +336,7 @@ pub struct Status {
 }
 
 pub fn status(db: &Path, account: &(impl Holder + ?Sized)) -> Result<Status> {
-    let account = account.key()?;
+    let account = account.key(db)?;
     let conn = open(db)?;
     let row: Option<(bool, i64)> = conn
         .query_row(
@@ -356,12 +357,13 @@ pub fn status(db: &Path, account: &(impl Holder + ?Sized)) -> Result<Status> {
     })
 }
 
-/// The enabled TOTP secret (base32), if 2FA is on.
+/// The enabled TOTP secret (base32), if 2FA is on. `account` is as it is
+/// stored, here and in the functions that take a connection.
 pub fn enabled_secret(conn: &Connection, account: &str) -> Result<Option<String>> {
     Ok(conn
         .query_row(
             "SELECT secret FROM two_factor WHERE account = ?1 AND enabled = 1",
-            params![account.to_ascii_lowercase()],
+            params![account],
             |row| row.get(0),
         )
         .optional()?)
@@ -369,13 +371,13 @@ pub fn enabled_secret(conn: &Connection, account: &str) -> Result<Option<String>
 
 /// [`enabled_secret`] for the database at `db`.
 pub fn secret_of(db: &Path, account: &(impl Holder + ?Sized)) -> Result<Option<String>> {
-    enabled_secret(&*open(db)?, &account.key()?)
+    enabled_secret(&*open(db)?, &account.key(db)?)
 }
 
 /// Start turning 2FA on: a new secret (base32) that is not enabled until a
 /// code from it is confirmed. Refused while 2FA is on.
 pub fn begin(db: &Path, account: &(impl Holder + ?Sized)) -> Result<String> {
-    let account = account.key()?;
+    let account = account.key(db)?;
     let conn = open(db)?;
     if enabled_secret(&conn, &account)?.is_some() {
         bail!("two-factor sign-in is already on");
@@ -397,7 +399,7 @@ pub fn confirm(
     account: &(impl Holder + ?Sized),
     code: &str,
 ) -> Result<Option<Vec<String>>> {
-    let account = account.key()?;
+    let account = account.key(db)?;
     let mut conn = open(db)?;
     let tx = conn.transaction()?;
     let Some(secret): Option<String> = tx
@@ -460,7 +462,7 @@ pub fn verify(db: &Path, account: &(impl Holder + ?Sized), code: &str) -> Result
 }
 
 fn verify_code(db: &Path, account: &(impl Holder + ?Sized), code: &str) -> Result<bool> {
-    let account = account.key()?;
+    let account = account.key(db)?;
     let mut conn = open(db)?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let row: Option<(String, i64)> = tx
@@ -498,7 +500,7 @@ pub fn regenerate_recovery_codes(
     db: &Path,
     account: &(impl Holder + ?Sized),
 ) -> Result<Vec<String>> {
-    let account = account.key()?;
+    let account = account.key(db)?;
     let mut conn = open(db)?;
     let tx = conn.transaction()?;
     let codes = replace_recovery_codes(&tx, &account)?;
@@ -508,7 +510,7 @@ pub fn regenerate_recovery_codes(
 
 /// Turn 2FA off (the user, after a code and their password, or an admin).
 pub fn disable(db: &Path, account: &(impl Holder + ?Sized)) -> Result<bool> {
-    let account = account.key()?;
+    let account = account.key(db)?;
     let conn = open(db)?;
     let removed = conn.execute(
         "DELETE FROM two_factor WHERE account = ?1",
@@ -561,7 +563,7 @@ pub fn create_app_password(
     account: &(impl Holder + ?Sized),
     name: &str,
 ) -> Result<(AppPassword, String)> {
-    let account = account.key()?;
+    let account = account.key(db)?;
     let name = name.trim();
     if name.is_empty() || name.chars().count() > 100 || name.contains(['\r', '\n']) {
         bail!("give the app password a short name");
@@ -598,7 +600,7 @@ pub fn create_app_password(
 }
 
 pub fn app_passwords(db: &Path, account: &(impl Holder + ?Sized)) -> Result<Vec<AppPassword>> {
-    let account = account.key()?;
+    let account = account.key(db)?;
     let conn = open(db)?;
     let mut stmt = conn.prepare(
         "SELECT id, name, created_at, last_used_at FROM app_passwords WHERE account = ?1 ORDER BY created_at, id",
@@ -615,7 +617,7 @@ pub fn app_passwords(db: &Path, account: &(impl Holder + ?Sized)) -> Result<Vec<
 }
 
 pub fn revoke_app_password(db: &Path, account: &(impl Holder + ?Sized), id: i64) -> Result<bool> {
-    let account = account.key()?;
+    let account = account.key(db)?;
     let mut conn = open(db)?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let removed = tx.execute(
@@ -631,7 +633,7 @@ pub fn revoke_app_password(db: &Path, account: &(impl Holder + ?Sized), id: i64)
 
 /// Remove all of the account's app passwords; how many there were.
 pub fn revoke_app_passwords(db: &Path, account: &(impl Holder + ?Sized)) -> Result<usize> {
-    let account = account.key()?;
+    let account = account.key(db)?;
     let mut conn = open(db)?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let removed = tx.execute(
@@ -651,7 +653,7 @@ pub(crate) fn note_revocation(conn: &Connection, account: &str) -> Result<()> {
     conn.execute(
         "INSERT INTO access_revocations (account, count) VALUES (?1, 1)
          ON CONFLICT(account) DO UPDATE SET count = count + 1",
-        params![account.to_ascii_lowercase()],
+        params![account],
     )?;
     Ok(())
 }
@@ -662,7 +664,7 @@ pub(crate) fn revocations(conn: &Connection, account: &str) -> Result<i64> {
     let count = conn
         .query_row(
             "SELECT count FROM access_revocations WHERE account = ?1",
-            params![account.to_ascii_lowercase()],
+            params![account],
             |row| row.get(0),
         )
         .optional();
@@ -692,7 +694,7 @@ pub fn check_app_password(
     if normalized.len() != 16 || !normalized.bytes().all(|b| b.is_ascii_lowercase()) {
         return Ok(false);
     }
-    let account = account.key()?;
+    let account = account.key(db)?;
     let digest = digest(&normalized);
     let conn = open(db)?;
     let known = conn
@@ -733,7 +735,7 @@ pub fn protocol_password(
         return Ok(ProtocolPassword::AppPassword);
     }
     let conn = open(db)?;
-    Ok(if enabled_secret(&conn, &account.key()?)?.is_some() {
+    Ok(if enabled_secret(&conn, &account.key(db)?)?.is_some() {
         ProtocolPassword::Refused
     } else {
         ProtocolPassword::CheckMain
@@ -773,7 +775,7 @@ pub fn required_domains(db: &Path) -> Result<Vec<String>> {
 /// Whether `account` must set up 2FA before using webmail: its domain
 /// requires it and it is not on yet.
 pub fn setup_required(db: &Path, account: &(impl Holder + ?Sized)) -> Result<bool> {
-    let account = account.key()?;
+    let account = account.key(db)?;
     let Some((_, domain)) = account.rsplit_once('@') else {
         return Ok(false);
     };

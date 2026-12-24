@@ -52,7 +52,11 @@ fn seen_at(path: &Path, account: &str, handle: &str, id: &str, now: i64) -> Resu
     let found = conn
         .query_row(
             "SELECT 1 FROM sieve_duplicate WHERE account = ?1 AND tracked = ?2 AND expires_at > ?3",
-            params![account.to_ascii_lowercase(), tracked(handle, id), now],
+            params![
+                crate::db::account_key(&conn, account)?,
+                tracked(handle, id),
+                now
+            ],
             |_| Ok(()),
         )
         .optional()?;
@@ -71,19 +75,13 @@ fn remember_at(path: &Path, account: &str, ids: &[TrackedId], now: i64) -> Resul
     if ids.is_empty() {
         return Ok(());
     }
-    let account = account.to_ascii_lowercase();
     let mut conn = crate::sqlite_pool::connection(path)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     // A delivery that outlived its account must leave nothing for the next
     // one with the address.
-    let exists: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM mailboxes WHERE lower(address) = ?1)",
-        params![account],
-        |row| row.get(0),
-    )?;
-    if !exists {
+    let Some(account) = crate::db::mailbox_spelling(&tx, account)? else {
         return Ok(());
-    }
+    };
     tx.execute(
         "DELETE FROM sieve_duplicate WHERE account = ?1 AND expires_at <= ?2",
         params![account, now],

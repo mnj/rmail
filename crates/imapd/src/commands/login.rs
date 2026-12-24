@@ -52,7 +52,7 @@ pub(crate) async fn handle(
             if let Some(peer) = peer {
                 auth::reset_auth_failures(peer.ip());
             }
-            let address = mailbox.address.to_ascii_lowercase();
+            let address = mailbox.address.clone();
             rmail_common::structured_log!("info", "imapd", "login_succeeded", { "peer": peer.map(|address| address.to_string()), "mailbox": address });
             Outcome {
                 response: Response::new().status(

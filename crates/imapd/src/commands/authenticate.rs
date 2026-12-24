@@ -276,7 +276,7 @@ pub(crate) async fn handle_scram(
         );
     }
     let mailbox = match user.as_deref() {
-        Some(user) => match auth::lookup_mailbox(db_path, user).await {
+        Some(_) => match auth::lookup_mailbox(db_path, &client_first.username).await {
             Ok(mailbox) => mailbox,
             Err(error) => {
                 rmail_common::structured_log!("error", "imapd", "scram_mailbox_lookup_failed", { "peer": peer.map(|address| address.to_string()), "error": error.to_string() });

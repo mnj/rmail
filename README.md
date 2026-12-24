@@ -226,6 +226,8 @@ Greylisting (RFC 6647 practice, persisted to SQLite) and rspamd greylist verdict
 senders with `451 4.7.1`; it is not an RFC requirement and has no compliance figure.
 
 Without authentication, port 25 accepts mail only for local mailboxes, aliases and catchalls.
+The part before the `@` of an address of this server has no case, for mail and for signing in; that
+of an address elsewhere is passed on as it was written.
 A client that authenticates there is held to the submission rules (its own envelope sender,
 From alignment when required, and the sending caps).
 

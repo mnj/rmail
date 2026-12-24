@@ -94,7 +94,7 @@ fn have_at(
     )?;
     let mut found = Vec::new();
     for account in accounts {
-        let row = params![account.to_ascii_lowercase(), message, now];
+        let row = params![account, message, now];
         if query.query_row(row, |_| Ok(())).optional()?.is_some() {
             found.push(account.clone());
         }
@@ -130,7 +130,7 @@ fn remember_at(
         tx.execute(
             "INSERT OR REPLACE INTO part_delivered (account, message, expires_at)
              VALUES (?1, ?2, ?3)",
-            params![account.to_ascii_lowercase(), message, now + KEPT_SECS],
+            params![account, message, now + KEPT_SECS],
         )?;
     }
     tx.execute(
@@ -150,7 +150,7 @@ pub fn forget(path: &Path, message: &Fingerprint, accounts: &[String]) -> Result
     for account in accounts {
         tx.execute(
             "DELETE FROM part_delivered WHERE account = ?1 AND message = ?2",
-            params![account.to_ascii_lowercase(), message],
+            params![account, message],
         )?;
     }
     tx.commit()?;
@@ -203,7 +203,7 @@ mod tests {
         let path = td.path().join("db");
         ensure_schema(&crate::sqlite_pool::connection(&path).unwrap()).unwrap();
         let accounts = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
-        let (a, both) = (accounts(&["A@x"]), accounts(&["a@x", "b@x"]));
+        let (a, both) = (accounts(&["a@x"]), accounts(&["a@x", "b@x"]));
         remember_at(&path, &[1; 32], &a, 1000, 9).unwrap();
         assert_eq!(
             have_at(&path, &[1; 32], &both, 1001).unwrap(),

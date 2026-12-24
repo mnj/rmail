@@ -1035,13 +1035,13 @@ async fn run(command: Commands, import: Option<String>) -> Result<u8> {
             config,
         } => {
             let cfg = Config::load(config.unwrap_or_else(default_config_path))?;
-            let address = mailbox_address(&address)?;
+            let mut address = mailbox_address(&address)?;
             let db = Path::new(&cfg.global.db_path);
             // One that was interrupted can be finished.
-            if !rmail_common::db::mailbox_exists(db, &address)?
-                && !rmail_common::accounts::removal_unfinished(db, &address)?
-            {
-                anyhow::bail!("{address} has no mailbox");
+            if !rmail_common::accounts::removal_unfinished(db, &address)? {
+                // What is asked about below is what gets deleted.
+                address = rmail_common::db::mailbox_address(db, &address)?
+                    .with_context(|| format!("{address} has no mailbox"))?;
             }
             if !yes
                 && !confirm_deletion(
@@ -1116,7 +1116,8 @@ async fn run(command: Commands, import: Option<String>) -> Result<u8> {
             let mut removed = 0usize;
             match (address, all) {
                 (Some(address), false) => {
-                    let address = rmail_common::domain::canonicalize_mailbox_address(&address)?;
+                    let address = rmail_common::db::mailbox_address(&cfg.global.db_path, &address)?
+                        .unwrap_or(address);
                     let (local, domain) = address
                         .rsplit_once('@')
                         .ok_or_else(|| anyhow::anyhow!("not a mailbox address: {address}"))?;
@@ -1392,10 +1393,8 @@ async fn run(command: Commands, import: Option<String>) -> Result<u8> {
                 HoldAction::Off { address } => (address.clone(), Some(false)),
                 HoldAction::Show { address } => (address.clone(), None),
             };
-            let address = address.trim().to_ascii_lowercase();
-            if !rmail_common::db::mailbox_exists(db, &address)? {
-                anyhow::bail!("no mailbox {address}");
-            }
+            let address = rmail_common::db::mailbox_address(db, address.trim())?
+                .with_context(|| format!("no mailbox {address}"))?;
             let (local, domain) = address
                 .split_once('@')
                 .ok_or_else(|| anyhow::anyhow!("invalid address"))?;
@@ -1487,7 +1486,8 @@ async fn run(command: Commands, import: Option<String>) -> Result<u8> {
                     let out = std::path::Path::new(&file);
                     let summary = match &account {
                         Some(address) => {
-                            rmail_common::backup::create_account(&sources.mail_root, address, out)?
+                            let address = account_in_backup(&sources.db, address);
+                            rmail_common::backup::create_account(&sources.mail_root, &address, out)?
                         }
                         None => rmail_common::backup::create_full(&sources, out)?,
                     };
@@ -1566,10 +1566,13 @@ async fn run(command: Commands, import: Option<String>) -> Result<u8> {
                     let path = std::path::Path::new(&file);
                     let manifest = rmail_common::backup::read_manifest(path)?;
                     let summary = if manifest.kind == "account" {
+                        let address = as_address
+                            .or(manifest.account)
+                            .map(|address| account_in_backup(&sources.db, &address));
                         rmail_common::backup::restore_account(
                             path,
                             &sources.mail_root,
-                            as_address.as_deref(),
+                            address.as_deref(),
                             force,
                         )?
                     } else {
@@ -1730,10 +1733,8 @@ fn run_share(
     use rmail_common::dav::{share, store};
     use rmail_common::{acl, imap_state};
     let account = |address: &str| -> Result<(String, String)> {
-        let address = rmail_common::domain::canonicalize_mailbox_address(address)?;
-        if !rmail_common::db::mailbox_exists(db_path, &address)? {
-            anyhow::bail!("no mailbox {address}");
-        }
+        let address = rmail_common::db::mailbox_address(db_path, address)?
+            .with_context(|| format!("no mailbox {address}"))?;
         let (local, domain) = address.split_once('@').context("invalid address")?;
         Ok((local.to_string(), domain.to_string()))
     };
@@ -1860,10 +1861,8 @@ fn share_collection(
     access: &str,
 ) -> Result<()> {
     use rmail_common::dav::share;
-    let owner = rmail_common::domain::canonicalize_mailbox_address(owner)?;
-    if !rmail_common::db::mailbox_exists(db_path, &owner)? {
-        anyhow::bail!("no mailbox {owner}");
-    }
+    let owner = rmail_common::db::mailbox_address(db_path, owner)?
+        .with_context(|| format!("no mailbox {owner}"))?;
     let collection = share::own_collections(mail_root, &owner, kind)?
         .into_iter()
         .find(|collection| collection.name == name)
@@ -2206,8 +2205,7 @@ async fn run_acme(action: AcmeAction, cfg: &Config) -> Result<()> {
 /// The address as mailboxes are stored: canonical domain, lower case.
 fn mailbox_address(address: &str) -> Result<String> {
     let address = rmail_common::domain::canonicalize_mailbox_address(address.trim())
-        .with_context(|| format!("invalid address {address:?}"))?
-        .to_ascii_lowercase();
+        .with_context(|| format!("invalid address {address:?}"))?;
     let valid = address.split_once('@').is_some_and(|(local, domain)| {
         !local.is_empty() && !domain.is_empty() && !address.contains(['/', '\\'])
     });
@@ -2261,7 +2259,8 @@ fn add_mailbox(
     maildir_path: Option<String>,
     quota_mib: Option<u64>,
 ) -> Result<()> {
-    let address = mailbox_address(address)?;
+    // As it is stored, for the directory below.
+    let address = mailbox_address(address)?.to_ascii_lowercase();
     let (local, domain) = address.split_once('@').expect("validated address");
     let quota_bytes = quota_bytes(quota_mib.unwrap_or(0))?;
     let mail_root = Path::new(&cfg.global.mail_root);
@@ -2283,13 +2282,23 @@ fn add_mailbox(
     Ok(())
 }
 
-/// The canonical form of an address that has a mailbox.
+/// The address whose directory a backup of one account is about. It need not
+/// have a mailbox, and there need not be a database.
+fn account_in_backup(db: &Path, address: &str) -> String {
+    let stored = db
+        .is_file()
+        .then(|| rmail_common::db::mailbox_address(db, address.trim()).ok())
+        .flatten()
+        .flatten();
+    stored.unwrap_or_else(|| address.trim().to_ascii_lowercase())
+}
+
+/// The address of a mailbox as it is stored.
 fn existing_mailbox(cfg: &Config, address: &str) -> Result<String> {
     let address = mailbox_address(address)?;
-    if !rmail_common::db::mailbox_exists(&cfg.global.db_path, &address)? {
-        anyhow::bail!("{address} has no mailbox; create it with `rmail_ctl add-mailbox`");
-    }
-    Ok(address)
+    rmail_common::db::mailbox_address(&cfg.global.db_path, &address)?.with_context(|| {
+        format!("{address} has no mailbox; create it with `rmail_ctl add-mailbox`")
+    })
 }
 
 /// Returns how many app passwords stopped working.
@@ -2299,7 +2308,7 @@ fn set_mailbox_password(
     password: &str,
     keep_app_passwords: bool,
 ) -> Result<usize> {
-    let address = mailbox_address(address)?;
+    let address = existing_mailbox(cfg, address)?;
     let change = rmail_common::db::MailboxChange {
         password: Some(store_password(password)?),
         quota_bytes: None,
@@ -2319,7 +2328,7 @@ fn set_mailbox_password(
 }
 
 fn set_mailbox_quota(cfg: &Config, address: &str, quota_mib: u64) -> Result<()> {
-    let address = mailbox_address(address)?;
+    let address = existing_mailbox(cfg, address)?;
     let quota_bytes = quota_bytes(quota_mib)?;
     let change = rmail_common::db::MailboxChange {
         password: None,

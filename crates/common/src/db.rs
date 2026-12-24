@@ -65,6 +65,157 @@ fn two_factor_secret(conn: &rusqlite::Connection, address: &str) -> Result<Optio
 use serde_json;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+// How our addresses are looked up.
+//
+// Whether case matters in a local part is for the server that has the address
+// to say (RFC 5321 section 2.4). Here it does not: people and address books
+// write names with capitals. That holds for ASCII letters, as in SQLite; any
+// other letter has to be written as it is stored. Rows are made in lower case,
+// but some may have capitals, and may even differ in nothing else. So the
+// address as written comes first, then its lower-case form, then the one row
+// that differs in case only. When several do, none is meant.
+//
+// What is found is the row's own spelling. That is the account's name from
+// there on: its directory and everything filed under it are called so.
+
+const MAILBOXES: &str = "mailboxes";
+const ALIASES: &str = "aliases";
+
+fn has_row(conn: &rusqlite::Connection, table: &str, address: &str) -> Result<bool> {
+    Ok(conn
+        .prepare_cached(&format!("SELECT 1 FROM {table} WHERE address = ?1"))?
+        .exists([address])?)
+}
+
+/// The addresses in `table` that have capitals. There are normally none, but
+/// telling takes a scan of its index.
+fn with_capitals(conn: &rusqlite::Connection, table: &str) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT address FROM {table} WHERE address <> lower(address)"
+    ))?;
+    let rows = stmt.query_map([], |row| row.get(0))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// How `address`, in canonical form, is spelled in `table`. `capitals` keeps
+/// [`with_capitals`] for the next address.
+fn spelling_in(
+    conn: &rusqlite::Connection,
+    table: &str,
+    address: &str,
+    capitals: &mut Option<Vec<String>>,
+) -> Result<Option<String>> {
+    // A mailbox and an alias may differ in case only as well. The one written
+    // out is meant.
+    let other = if table == ALIASES { MAILBOXES } else { ALIASES };
+    let lower = address.to_ascii_lowercase();
+    if has_row(conn, table, address)? {
+        return Ok(Some(address.to_string()));
+    }
+    if lower != address {
+        if has_row(conn, other, address)? {
+            return Ok(None);
+        }
+        if has_row(conn, table, &lower)? {
+            return Ok(Some(lower));
+        }
+    }
+    if has_row(conn, other, &lower)? {
+        return Ok(None);
+    }
+    if capitals.is_none() {
+        *capitals = Some(with_capitals(conn, table)?);
+    }
+    let mut alike = capitals
+        .iter()
+        .flatten()
+        .filter(|stored| stored.eq_ignore_ascii_case(address));
+    Ok(match (alike.next(), alike.next()) {
+        (Some(one), None) => Some(one.clone()),
+        _ => None,
+    })
+}
+
+/// How the mailbox `address` names is stored; `address` is in canonical form.
+pub(crate) fn mailbox_spelling(
+    conn: &rusqlite::Connection,
+    address: &str,
+) -> Result<Option<String>> {
+    spelling_in(conn, MAILBOXES, address, &mut None)
+}
+
+/// The address of the mailbox `address` names, as it is stored. Whatever is
+/// done for the account is done under this one.
+pub fn mailbox_address<P: AsRef<Path>>(path: P, address: &str) -> Result<Option<String>> {
+    let address = crate::domain::canonicalize_mailbox_address(address)?;
+    mailbox_spelling(&*Connection::open(path)?, &address)
+}
+
+/// `addresses` with those that name a mailbox here as they are stored. The
+/// others stay as they are: their case may matter where they go.
+pub fn as_stored<P: AsRef<Path>>(path: P, addresses: Vec<String>) -> Result<Vec<String>> {
+    let conn = Connection::open(path)?;
+    let mut capitals = None;
+    addresses
+        .into_iter()
+        .map(|given| {
+            let Ok(address) = crate::domain::canonicalize_mailbox_address(&given) else {
+                return Ok(given);
+            };
+            Ok(spelling_in(&conn, MAILBOXES, &address, &mut capitals)?.unwrap_or(given))
+        })
+        .collect()
+}
+
+/// What rows about `account` are filed under: the address of its mailbox, or
+/// in lower case what has none.
+pub(crate) fn account_key(conn: &rusqlite::Connection, account: &str) -> Result<String> {
+    let lower = account.to_ascii_lowercase();
+    let Ok(address) = crate::domain::canonicalize_mailbox_address(account) else {
+        return Ok(lower);
+    };
+    match mailbox_spelling(conn, &address) {
+        Ok(stored) => Ok(stored.unwrap_or_else(|| address.to_ascii_lowercase())),
+        Err(error) if error.to_string().contains("no such table") => Ok(lower),
+        Err(error) => Err(error),
+    }
+}
+
+/// [`account_key`] of the accounts database at `path`.
+pub(crate) fn account_key_at(path: &Path, account: &str) -> Result<String> {
+    account_key(&*Connection::open(path)?, account)
+}
+
+/// Whether `target`, which an alias delivers to, is the account `user`.
+fn is_account(conn: &rusqlite::Connection, target: &str, user: &str) -> Result<bool> {
+    if target == user || !target.eq_ignore_ascii_case(user) {
+        return Ok(target == user);
+    }
+    Ok(mailbox_spelling(conn, target)?.is_some_and(|stored| stored == user))
+}
+
+/// The row of `table` that a change to `address` is for: the one there is, or
+/// a new one in lower case, so that no two differ in case only.
+fn row_to_change(conn: &rusqlite::Connection, table: &str, address: &str) -> Result<String> {
+    if has_row(conn, table, address)? {
+        return Ok(address.to_string());
+    }
+    let lower = address.to_ascii_lowercase();
+    if has_row(conn, table, &lower)? {
+        return Ok(lower);
+    }
+    let mut alike = with_capitals(conn, table)?;
+    alike.retain(|stored| stored.eq_ignore_ascii_case(address));
+    match alike.len() {
+        0 => Ok(lower),
+        1 => Ok(alike.remove(0)),
+        _ => anyhow::bail!(
+            "{} differ in upper and lower case only; name the one that is meant",
+            alike.join(" and ")
+        ),
+    }
+}
+
 /// Make a database readable by its owner only: they hold password hashes,
 /// DKIM private keys, relay passwords, message text and connection
 /// metadata. Pooled connections and the tracking database apply it when
@@ -409,10 +560,10 @@ pub struct StoredPassword {
     pub scram: Option<String>,
 }
 
-/// Create a mailbox, unless the address already has one: then nothing is
-/// changed and the result is `false`. One statement, so two admins creating
-/// the same address cannot both succeed. Refused while the removal of an
-/// earlier mailbox of that address is not finished.
+/// Create a mailbox, unless the address already has one, in whatever case:
+/// then nothing is changed and the result is `false`. One transaction, so two
+/// admins creating the same address cannot both succeed. Refused while the
+/// removal of an earlier mailbox of that address is not finished.
 pub fn create_mailbox<P: AsRef<Path>>(
     path: P,
     address: &str,
@@ -420,11 +571,17 @@ pub fn create_mailbox<P: AsRef<Path>>(
     maildir: &str,
     quota_bytes: Option<u64>,
 ) -> Result<bool> {
-    let address = crate::domain::canonicalize_mailbox_address(address)?;
+    let address = crate::domain::canonicalize_mailbox_address(address)?.to_ascii_lowercase();
     let quota_bytes = quota_bytes.map(i64::try_from).transpose()?;
     let mut conn = Connection::open(path)?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     crate::accounts::refuse_unfinished(&tx, &address)?;
+    if with_capitals(&tx, MAILBOXES)?
+        .iter()
+        .any(|stored| stored.eq_ignore_ascii_case(&address))
+    {
+        return Ok(false);
+    }
     let created = tx.execute(
         "INSERT INTO mailboxes (address, password_hash, maildir, created_at, scram, quota_bytes)
          VALUES (?1, ?2, ?3, strftime('%s','now'), ?4, ?5)
@@ -464,6 +621,9 @@ pub fn update_mailbox<P: AsRef<Path>>(
         .map(i64::try_from)
         .transpose()?;
     let conn = Connection::open(path)?;
+    let Some(address) = mailbox_spelling(&conn, &address)? else {
+        return Ok(false);
+    };
     let updated = conn.execute(
         "UPDATE mailboxes SET
              password_hash = CASE WHEN ?2 THEN ?3 ELSE password_hash END,
@@ -495,6 +655,7 @@ pub fn add_mailbox<P: AsRef<Path>>(
     let address = crate::domain::canonicalize_mailbox_address(address)?;
     let mut conn = Connection::open(path)?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let address = row_to_change(&tx, MAILBOXES, &address)?;
     crate::accounts::refuse_unfinished(&tx, &address)?;
     tx.execute(
         "INSERT INTO mailboxes (address, password_hash, maildir, created_at, scram)
@@ -517,15 +678,25 @@ pub fn remove_mailbox<P: AsRef<Path>>(path: P, address: &str) -> Result<()> {
     let mut conn = Connection::open(path)?;
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let address = mailbox_spelling(&tx, &address)?.unwrap_or(address);
     crate::accounts::delete_rows(&tx, &address)?;
     tx.commit()?;
     Ok(())
 }
 
-/// Get mailbox by exact address
+/// The mailbox `address` names, in whatever case. Its own `address` is the
+/// one to go on with.
 pub fn get_mailbox<P: AsRef<Path>>(path: P, address: &str) -> Result<Option<Mailbox>> {
     let address = crate::domain::canonicalize_mailbox_address(address)?;
     let conn = Connection::open(path)?;
+    match mailbox_spelling(&conn, &address)? {
+        Some(stored) => mailbox_at(&conn, &stored),
+        None => Ok(None),
+    }
+}
+
+/// The mailbox stored as `address`.
+fn mailbox_at(conn: &rusqlite::Connection, address: &str) -> Result<Option<Mailbox>> {
     let mut stmt = conn.prepare(
         "SELECT address, password_hash, maildir, scram, quota_bytes FROM mailboxes WHERE address = ?1",
     )?;
@@ -539,8 +710,8 @@ pub fn get_mailbox<P: AsRef<Path>>(path: P, address: &str) -> Result<Option<Mail
             .get::<_, Option<i64>>(4)?
             .map(u64::try_from)
             .transpose()?;
-        let two_factor = two_factor_secret(&conn, &address)?;
-        let revocations = crate::two_factor::revocations(&conn, &address)?;
+        let two_factor = two_factor_secret(conn, &address)?;
+        let revocations = crate::two_factor::revocations(conn, &address)?;
         Ok(Some(Mailbox {
             scram: scram.filter(|_| two_factor.is_none()),
             address,
@@ -558,37 +729,23 @@ pub fn get_mailbox<P: AsRef<Path>>(path: P, address: &str) -> Result<Option<Mail
 /// Find unique mailbox by localpart (address like local@*) — returns None if ambiguous
 pub fn find_mailbox_by_localpart<P: AsRef<Path>>(path: P, local: &str) -> Result<Option<Mailbox>> {
     let conn = Connection::open(path)?;
-    let mut stmt = conn.prepare(
-        "SELECT address, password_hash, maildir, scram, quota_bytes FROM mailboxes WHERE address LIKE ?1",
-    )?;
-    let like = format!("{}@%", local);
-    let mut rows = stmt.query(params![like])?;
-    let mut found: Option<Mailbox> = None;
-    while let Some(row) = rows.next()? {
-        if found.is_some() {
-            return Ok(None);
-        } // ambiguous
-        let address: String = row.get(0)?;
-        let password_hash: Option<String> = row.get(1)?;
-        let maildir: Option<String> = row.get(2)?;
-        let scram: Option<String> = row.get(3)?;
-        let quota_bytes = row
-            .get::<_, Option<i64>>(4)?
-            .map(u64::try_from)
-            .transpose()?;
-        let two_factor = two_factor_secret(&conn, &address)?;
-        let revocations = crate::two_factor::revocations(&conn, &address)?;
-        found = Some(Mailbox {
-            scram: scram.filter(|_| two_factor.is_none()),
-            address,
-            password_hash,
-            maildir,
-            quota_bytes,
-            two_factor,
-            revocations,
-        });
+    let mut stmt =
+        conn.prepare("SELECT address FROM mailboxes WHERE address LIKE ?1 ESCAPE '!'")?;
+    // The name is not a pattern: a `_` in it is only that.
+    let name = local
+        .replace('!', "!!")
+        .replace('%', "!%")
+        .replace('_', "!_");
+    let mut found = stmt
+        .query_map([format!("{name}@%")], |row| row.get(0))?
+        .collect::<rusqlite::Result<Vec<String>>>()?;
+    if found.len() > 1 {
+        found.retain(|address| address.starts_with(&format!("{local}@")));
     }
-    Ok(found)
+    match found.as_slice() {
+        [one] => mailbox_at(&conn, one),
+        _ => Ok(None),
+    }
 }
 
 /// Check if mailbox exists
@@ -636,6 +793,7 @@ pub fn set_mailbox_quota<P: AsRef<Path>>(
     let address = crate::domain::canonicalize_mailbox_address(address)?;
     let quota_bytes = quota_bytes.map(i64::try_from).transpose()?;
     let conn = Connection::open(path)?;
+    let address = mailbox_spelling(&conn, &address)?.unwrap_or(address);
     let changed = conn.execute(
         "UPDATE mailboxes SET quota_bytes = ?1 WHERE address = ?2",
         params![quota_bytes, address],
@@ -652,19 +810,12 @@ fn unix_now() -> i64 {
         .map_or(0, |d| d.as_secs() as i64)
 }
 
-/// Refuse to store filters or replies for an address without a mailbox: a session that
-/// outlived its account must not leave them for the next one. Run in the
-/// transaction that stores them.
-fn require_mailbox(tx: &rusqlite::Transaction<'_>, account: &str) -> Result<()> {
-    let exists: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM mailboxes WHERE lower(address) = lower(?1))",
-        params![account],
-        |row| row.get(0),
-    )?;
-    if !exists {
-        anyhow::bail!("{account} has no mailbox");
-    }
-    Ok(())
+/// What filters and replies of `account` are filed under. Refused for an
+/// address without a mailbox: a session that outlived its account must not
+/// leave them for the next one. Run in the transaction that stores them.
+fn require_mailbox(tx: &rusqlite::Transaction<'_>, account: &str) -> Result<String> {
+    let address = crate::domain::canonicalize_mailbox_address(account)?;
+    mailbox_spelling(tx, &address)?.with_context(|| format!("{account} has no mailbox"))
 }
 
 /// Store (create or replace) a script. Replacing keeps its active flag.
@@ -676,11 +827,11 @@ pub fn put_sieve_script<P: AsRef<Path>>(
 ) -> Result<()> {
     let mut conn = Connection::open(path)?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    require_mailbox(&tx, account)?;
+    let account = require_mailbox(&tx, account)?;
     tx.execute(
         "INSERT INTO sieve_scripts (account, name, content, active, updated_at) VALUES (?1, ?2, ?3, 0, ?4)
          ON CONFLICT(account, name) DO UPDATE SET content = excluded.content, updated_at = excluded.updated_at",
-        params![account.to_ascii_lowercase(), name, content, unix_now()],
+        params![account, name, content, unix_now()],
     )?;
     tx.commit()?;
     Ok(())
@@ -694,7 +845,7 @@ pub fn get_sieve_script<P: AsRef<Path>>(
     let conn = Connection::open(path)?;
     let mut stmt =
         conn.prepare("SELECT content FROM sieve_scripts WHERE account = ?1 AND name = ?2")?;
-    let mut rows = stmt.query(params![account.to_ascii_lowercase(), name])?;
+    let mut rows = stmt.query(params![account_key(&conn, account)?, name])?;
     Ok(rows.next()?.map(|row| row.get(0)).transpose()?)
 }
 
@@ -703,7 +854,7 @@ pub fn list_sieve_scripts<P: AsRef<Path>>(path: P, account: &str) -> Result<Vec<
     let conn = Connection::open(path)?;
     let mut stmt =
         conn.prepare("SELECT name, active FROM sieve_scripts WHERE account = ?1 ORDER BY name")?;
-    let rows = stmt.query_map(params![account.to_ascii_lowercase()], |row| {
+    let rows = stmt.query_map(params![account_key(&conn, account)?], |row| {
         Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? != 0))
     })?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -713,7 +864,7 @@ pub fn get_active_sieve_script<P: AsRef<Path>>(path: P, account: &str) -> Result
     let conn = Connection::open(path)?;
     let mut stmt = conn
         .prepare("SELECT content FROM sieve_scripts WHERE account = ?1 AND active = 1 LIMIT 1")?;
-    let mut rows = stmt.query(params![account.to_ascii_lowercase()])?;
+    let mut rows = stmt.query(params![account_key(&conn, account)?])?;
     Ok(rows.next()?.map(|row| row.get(0)).transpose()?)
 }
 
@@ -726,8 +877,7 @@ pub fn set_active_sieve_script<P: AsRef<Path>>(
 ) -> Result<bool> {
     let mut conn = Connection::open(path)?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    require_mailbox(&tx, account)?;
-    let account = account.to_ascii_lowercase();
+    let account = require_mailbox(&tx, account)?;
     if let Some(name) = name {
         let exists: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM sieve_scripts WHERE account = ?1 AND name = ?2)",
@@ -765,8 +915,7 @@ pub fn save_active_sieve_script<P: AsRef<Path>>(
 ) -> Result<Option<String>> {
     let mut conn = Connection::open(path)?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    require_mailbox(&tx, account)?;
-    let account = account.to_ascii_lowercase();
+    let account = require_mailbox(&tx, account)?;
     let exists = |tx: &rusqlite::Transaction, name: &str| -> rusqlite::Result<bool> {
         tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM sieve_scripts WHERE account = ?1 AND name = ?2)",
@@ -811,7 +960,7 @@ pub fn rename_sieve_script<P: AsRef<Path>>(
     let conn = Connection::open(path)?;
     let changed = conn.execute(
         "UPDATE sieve_scripts SET name = ?3, updated_at = ?4 WHERE account = ?1 AND name = ?2",
-        params![account.to_ascii_lowercase(), from, to, unix_now()],
+        params![account_key(&conn, account)?, from, to, unix_now()],
     )?;
     Ok(changed == 1)
 }
@@ -821,7 +970,7 @@ pub fn delete_sieve_script<P: AsRef<Path>>(path: P, account: &str, name: &str) -
     let conn = Connection::open(path)?;
     let changed = conn.execute(
         "DELETE FROM sieve_scripts WHERE account = ?1 AND name = ?2 AND active = 0",
-        params![account.to_ascii_lowercase(), name],
+        params![account_key(&conn, account)?, name],
     )?;
     Ok(changed == 1)
 }
@@ -858,7 +1007,7 @@ pub fn get_vacation_response<P: AsRef<Path>>(path: P, account: &str) -> Result<V
         .query_row(
             "SELECT enabled, from_date, to_date, subject, text_body, html_body, contacts_only
              FROM vacation_responses WHERE account = ?1",
-            params![account.to_ascii_lowercase()],
+            params![account_key(&conn, account)?],
             |row| {
                 Ok(VacationResponse {
                     enabled: row.get::<_, i64>(0)? != 0,
@@ -882,7 +1031,7 @@ pub fn set_vacation_response<P: AsRef<Path>>(
 ) -> Result<()> {
     let mut conn = Connection::open(path)?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    require_mailbox(&tx, account)?;
+    let account = require_mailbox(&tx, account)?;
     tx.execute(
         "INSERT INTO vacation_responses (account, enabled, from_date, to_date, subject, text_body, html_body, contacts_only)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
@@ -891,7 +1040,7 @@ pub fn set_vacation_response<P: AsRef<Path>>(
              subject = excluded.subject, text_body = excluded.text_body,
              html_body = excluded.html_body, contacts_only = excluded.contacts_only",
         params![
-            account.to_ascii_lowercase(),
+            account,
             i64::from(response.enabled),
             response.from_date,
             response.to_date,
@@ -921,7 +1070,7 @@ pub fn vacation_claim_reply<P: AsRef<Path>>(
          ON CONFLICT(account, sender, reply_key) DO UPDATE SET sent_at = excluded.sent_at
          WHERE sieve_vacation.sent_at <= ?5",
         params![
-            account.to_ascii_lowercase(),
+            account_key(&conn, account)?,
             sender.to_ascii_lowercase(),
             reply_key,
             now,
@@ -1101,9 +1250,12 @@ pub fn add_alias<P: AsRef<Path>>(path: P, address: &str, targets: &[&str]) -> Re
         .iter()
         .map(|target| crate::domain::canonicalize_mailbox_address(target))
         .collect::<anyhow::Result<Vec<_>>>()?;
-    let conn = Connection::open(path)?;
     let targets_json = serde_json::to_string(&targets)?;
-    conn.execute("INSERT OR REPLACE INTO aliases (address, targets, created_at) VALUES (?1, ?2, strftime('%s','now'))", params![address, targets_json])?;
+    let mut conn = Connection::open(path)?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let address = row_to_change(&tx, ALIASES, &address)?;
+    tx.execute("INSERT OR REPLACE INTO aliases (address, targets, created_at) VALUES (?1, ?2, strftime('%s','now'))", params![address, targets_json])?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -1121,21 +1273,20 @@ pub fn add_role_addresses<P: AsRef<Path>>(
     let mailbox = crate::domain::canonicalize_mailbox_address(mailbox)?;
     let mut conn = Connection::open(path)?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let exists = |address: &str| {
+    let taken = |address: &str| {
         tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM mailboxes WHERE address = ?1),
-                    EXISTS(SELECT 1 FROM aliases WHERE address = ?1)",
+            "SELECT EXISTS(SELECT 1 FROM mailboxes WHERE address = ?1 COLLATE NOCASE)
+                 OR EXISTS(SELECT 1 FROM aliases WHERE address = ?1 COLLATE NOCASE)",
             [address],
-            |row| Ok((row.get::<_, bool>(0)?, row.get::<_, bool>(1)?)),
+            |row| row.get::<_, bool>(0),
         )
     };
-    if !exists(&mailbox)?.0 {
-        anyhow::bail!("there is no mailbox {mailbox}");
-    }
+    let mailbox = mailbox_spelling(&tx, &mailbox)?
+        .with_context(|| format!("there is no mailbox {mailbox}"))?;
     let mut added = Vec::new();
     for role in ROLES {
         let address = crate::domain::canonicalize_mailbox_address(&format!("{role}@{domain}"))?;
-        if exists(&address)? == (false, false) {
+        if !taken(&address)? {
             tx.execute(
                 "INSERT INTO aliases (address, targets, created_at)
                  VALUES (?1, ?2, strftime('%s','now'))",
@@ -1148,10 +1299,14 @@ pub fn add_role_addresses<P: AsRef<Path>>(
     Ok(added)
 }
 
-/// Get alias targets for an exact address, or None if no alias exists.
+/// Where the alias `address` names, in whatever case, delivers to, or None if
+/// no alias exists.
 pub fn get_alias_targets<P: AsRef<Path>>(path: P, address: &str) -> Result<Option<Vec<String>>> {
     let address = crate::domain::canonicalize_mailbox_address(address)?;
     let conn = Connection::open(path)?;
+    let Some(address) = spelling_in(&conn, ALIASES, &address, &mut None)? else {
+        return Ok(None);
+    };
     let mut stmt = conn.prepare("SELECT targets FROM aliases WHERE address = ?1")?;
     let mut rows = stmt.query(params![address])?;
     if let Some(row) = rows.next()? {
@@ -1167,42 +1322,70 @@ pub fn get_alias_targets<P: AsRef<Path>>(path: P, address: &str) -> Result<Optio
 /// The addresses `user` may send as: their own, then every alias that
 /// delivers to them (alone or with others), as webmail identities allow.
 pub fn sender_addresses<P: AsRef<Path>>(path: P, user: &str) -> Result<Vec<String>> {
-    let user = crate::domain::canonicalize_mailbox_address(user)?;
-    let mut out = vec![user.clone()];
-    for (address, targets) in list_aliases(path)? {
-        if targets
-            .iter()
-            .any(|target| target.eq_ignore_ascii_case(&user))
-            && !address.eq_ignore_ascii_case(&user)
-        {
-            out.push(address);
-        }
-    }
-    Ok(out)
+    addresses_of(path, user, |_| true)
 }
 
 /// The account's own address followed by the aliases that deliver only to
 /// it: the addresses it can be invited at and answer from in calendars. An
 /// alias with several targets is a group, not another name for one person.
 pub fn calendar_addresses<P: AsRef<Path>>(path: P, account: &str) -> Result<Vec<String>> {
+    addresses_of(path, account, |targets| targets.len() == 1)
+}
+
+/// The account's own address and its aliases, of those whose targets `count`.
+fn addresses_of<P: AsRef<Path>>(
+    path: P,
+    account: &str,
+    count: impl Fn(&[String]) -> bool,
+) -> Result<Vec<String>> {
     let account = crate::domain::canonicalize_mailbox_address(account)?;
+    let aliases = list_aliases(&path)?;
+    let conn = Connection::open(path)?;
+    let account = mailbox_spelling(&conn, &account)?.unwrap_or(account);
     let mut out = vec![account.clone()];
-    for (address, targets) in list_aliases(path)? {
-        if let [target] = targets.as_slice()
-            && target.eq_ignore_ascii_case(&account)
-            && !address.eq_ignore_ascii_case(&account)
-        {
-            out.push(address);
+    for (address, targets) in aliases {
+        if !count(&targets) || address.eq_ignore_ascii_case(&account) {
+            continue;
+        }
+        for target in &targets {
+            if is_account(&conn, target, &account)? {
+                out.push(address);
+                break;
+            }
         }
     }
     Ok(out)
 }
 
+/// Whether `address` is one of `own`, an account's addresses as
+/// [`sender_addresses`] gives them. Case does not matter, unless it is what
+/// tells another account's address from it.
+pub fn is_own_address<P: AsRef<Path>>(path: P, own: &[String], address: &str) -> Result<bool> {
+    let Ok(address) = crate::domain::canonicalize_mailbox_address(address) else {
+        return Ok(false);
+    };
+    if own.contains(&address) {
+        return Ok(true);
+    }
+    if !own.iter().any(|own| own.eq_ignore_ascii_case(&address)) {
+        return Ok(false);
+    }
+    let conn = Connection::open(path)?;
+    let stored = match mailbox_spelling(&conn, &address)? {
+        Some(mailbox) => Some(mailbox),
+        None => spelling_in(&conn, ALIASES, &address, &mut None)?,
+    };
+    Ok(stored.is_some_and(|stored| own.contains(&stored)))
+}
+
 /// Remove an alias mapping
 pub fn remove_alias<P: AsRef<Path>>(path: P, address: &str) -> Result<()> {
     let address = crate::domain::canonicalize_mailbox_address(address)?;
-    let conn = Connection::open(path)?;
-    conn.execute("DELETE FROM aliases WHERE address = ?1", params![address])?;
+    let mut conn = Connection::open(path)?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let address = row_to_change(&tx, ALIASES, &address)?;
+    tx.execute("DELETE FROM aliases WHERE address = ?1", params![address])?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -1616,10 +1799,7 @@ fn add_column_if_missing(path: &Path, table: &str, column: &str, definition: &st
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        MailboxChange, StoredPassword, add_alias, add_mailbox, create_mailbox, get_alias_targets,
-        get_catchall, get_mailbox, init_db, set_catchall, set_mailbox_quota, update_mailbox,
-    };
+    use super::*;
     use rusqlite::Connection;
     use tempfile::tempdir;
 
@@ -1739,6 +1919,7 @@ mod tests {
         let td = tempdir().expect("tempdir");
         let db = td.path().join("aliases.db");
         init_db(&db).expect("init db");
+        add_mailbox(&db, "bob@example.com", None, None, None).unwrap();
         add_alias(&db, "Sales@Example.com", &["bob@example.com"]).unwrap();
         add_alias(
             &db,
@@ -1749,7 +1930,7 @@ mod tests {
         add_alias(&db, "other@example.com", &["eve@example.com"]).unwrap();
         assert_eq!(
             super::calendar_addresses(&db, "Bob@Example.com").unwrap(),
-            ["Bob@example.com", "Sales@example.com"],
+            ["bob@example.com", "sales@example.com"],
             "groups and other people's aliases are left out"
         );
         assert_eq!(
@@ -1758,7 +1939,7 @@ mod tests {
         );
         assert_eq!(
             super::sender_addresses(&db, "bob@example.com").unwrap(),
-            ["bob@example.com", "Sales@example.com", "team@example.com"],
+            ["bob@example.com", "sales@example.com", "team@example.com"],
             "every alias reaching the user may be sent as"
         );
     }
@@ -1965,6 +2146,182 @@ mod tests {
         );
     }
 
+    /// A row as no program here makes one.
+    fn old_row(db: &std::path::Path, table: &str, address: &str, value: &str) {
+        let column = if table == "aliases" {
+            "targets"
+        } else {
+            "maildir"
+        };
+        crate::sqlite_pool::connection(db)
+            .unwrap()
+            .execute(
+                &format!("INSERT INTO {table} (address, {column}) VALUES (?1, ?2)"),
+                [address, value],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn addresses_here_are_found_in_any_case() {
+        let td = tempdir().unwrap();
+        let db = td.path().join("test.db");
+        init_db(&db).unwrap();
+        // Made in lower case, whatever was typed.
+        add_mailbox(&db, "Bob@Here.test", None, None, None).unwrap();
+        add_mailbox(&db, "b_b@here.test", None, None, None).unwrap();
+        add_alias(
+            &db,
+            "Sales@here.test",
+            &["Bob@here.test", "Al.Far@Far.test"],
+        )
+        .unwrap();
+        for given in [
+            "bob@here.test",
+            "Bob@here.test",
+            "BOB@HERE.TEST",
+            "bOb",
+            "BOB",
+        ] {
+            let found = match given.contains('@') {
+                true => get_mailbox(&db, given),
+                false => find_mailbox_by_localpart(&db, given),
+            };
+            assert_eq!(found.unwrap().unwrap().address, "bob@here.test", "{given}");
+        }
+        // A name is no pattern.
+        assert!(find_mailbox_by_localpart(&db, "b%").unwrap().is_none());
+        assert!(find_mailbox_by_localpart(&db, "_ob").unwrap().is_none());
+        assert_eq!(
+            find_mailbox_by_localpart(&db, "B_B")
+                .unwrap()
+                .unwrap()
+                .address,
+            "b_b@here.test"
+        );
+        // Another server's part of an address is kept.
+        assert_eq!(
+            get_alias_targets(&db, "SALES@here.test").unwrap().unwrap(),
+            ["Bob@here.test", "Al.Far@far.test"]
+        );
+        let given = vec!["BOB@here.test".into(), "Al.Far@far.test".into(), "x".into()];
+        assert_eq!(
+            as_stored(&db, given).unwrap(),
+            ["bob@here.test", "Al.Far@far.test", "x"]
+        );
+        let own = sender_addresses(&db, "BOB@here.test").unwrap();
+        assert_eq!(own, ["bob@here.test", "sales@here.test"]);
+        assert!(is_own_address(&db, &own, "SALES@here.test").unwrap());
+        assert!(!is_own_address(&db, &own, "b_b@here.test").unwrap());
+        // Only ASCII letters have two forms here.
+        add_mailbox(&db, "Jörg@here.test", None, None, None).unwrap();
+        assert!(mailbox_exists(&db, "JöRG@here.test").unwrap());
+        assert!(!mailbox_exists(&db, "JÖRG@here.test").unwrap());
+    }
+
+    #[test]
+    fn a_second_address_in_other_case_is_not_made() {
+        let td = tempdir().unwrap();
+        let db = td.path().join("test.db");
+        init_db(&db).unwrap();
+        let create = |address: &str| {
+            create_mailbox(&db, address, &StoredPassword::default(), "m", None).unwrap()
+        };
+        assert!(create("bob@here.test"));
+        assert!(!create("BOB@here.test"));
+        old_row(&db, "mailboxes", "Ann@here.test", "");
+        assert!(!create("ann@here.test"));
+        old_row(&db, "aliases", "Info@here.test", "[]");
+        add_alias(&db, "info@here.test", &["bob@here.test"]).unwrap();
+        old_row(&db, "aliases", "Abuse@here.test", "[]");
+        assert_eq!(
+            add_role_addresses(&db, "here.test", "Bob@here.test").unwrap(),
+            ["postmaster@here.test"]
+        );
+        let bob = || vec!["bob@here.test".to_string()];
+        assert_eq!(
+            list_aliases(&db).unwrap(),
+            [
+                ("Abuse@here.test".to_string(), vec![]),
+                ("Info@here.test".to_string(), bob()),
+                ("postmaster@here.test".to_string(), bob()),
+            ]
+        );
+        remove_alias(&db, "INFO@here.test").unwrap();
+        assert_eq!(get_alias_targets(&db, "Info@here.test").unwrap(), None);
+    }
+
+    #[test]
+    fn of_rows_that_differ_in_case_only_the_one_written_out_is_meant() {
+        let td = tempdir().unwrap();
+        let db = td.path().join("test.db");
+        init_db(&db).unwrap();
+        for address in [
+            "bob@here.test",
+            "Bob@here.test",
+            "Eve@here.test",
+            "EVE@here.test",
+        ] {
+            old_row(&db, "mailboxes", address, "");
+        }
+        let named = |address: &str| mailbox_address(&db, address).unwrap();
+        for (given, stored) in [
+            ("bob@here.test", Some("bob@here.test")),
+            ("Bob@here.test", Some("Bob@here.test")),
+            ("BOB@here.test", Some("bob@here.test")),
+            ("EVE@here.test", Some("EVE@here.test")),
+            // Either could be meant, so neither is.
+            ("eve@here.test", None),
+        ] {
+            assert_eq!(named(given).as_deref(), stored, "{given}");
+        }
+        assert!(add_mailbox(&db, "eve@here.test", None, None, None).is_err());
+        assert_eq!(
+            find_mailbox_by_localpart(&db, "Bob")
+                .unwrap()
+                .unwrap()
+                .address,
+            "Bob@here.test"
+        );
+        // An alias written out comes before a mailbox in another case.
+        old_row(&db, "aliases", "BOB@here.test", r#"["EVE@here.test"]"#);
+        assert_eq!(named("BOB@here.test"), None);
+        assert!(get_alias_targets(&db, "BOB@here.test").unwrap().is_some());
+        assert_eq!(get_alias_targets(&db, "bob@here.test").unwrap(), None);
+        // What delivers to one is no address of the other.
+        add_alias(&db, "team@here.test", &["Bob@here.test"]).unwrap();
+        assert_eq!(
+            sender_addresses(&db, "bob@here.test").unwrap(),
+            ["bob@here.test"]
+        );
+        let own = sender_addresses(&db, "Bob@here.test").unwrap();
+        assert_eq!(own, ["Bob@here.test", "team@here.test"]);
+        assert!(!is_own_address(&db, &own, "bob@here.test").unwrap());
+        // Nor are filters, replies and changes.
+        let reply = VacationResponse {
+            enabled: true,
+            ..Default::default()
+        };
+        set_vacation_response(&db, "Bob@here.test", &reply).unwrap();
+        assert!(get_vacation_response(&db, "Bob@here.test").unwrap().enabled);
+        assert!(!get_vacation_response(&db, "bob@here.test").unwrap().enabled);
+        set_mailbox_quota(&db, "Bob@here.test", Some(7)).unwrap();
+        assert_eq!(
+            get_mailbox(&db, "bob@here.test")
+                .unwrap()
+                .unwrap()
+                .quota_bytes,
+            None
+        );
+        remove_mailbox(&db, "Bob@here.test").unwrap();
+        let left: Vec<_> = list_mailboxes(&db)
+            .unwrap()
+            .into_iter()
+            .map(|m| m.address)
+            .collect();
+        assert_eq!(left, ["EVE@here.test", "Eve@here.test", "bob@here.test"]);
+    }
+
     #[test]
     fn identity_boundaries_canonicalize_idn_domains() {
         let td = tempdir().expect("tempdir");
@@ -1976,7 +2333,7 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .address,
-            "User@xn--bcher-kva.example"
+            "user@xn--bcher-kva.example"
         );
         add_alias(&db_path, "team@BÜCHER.example", &["User@BÜCHER.example"]).unwrap();
         assert_eq!(

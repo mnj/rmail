@@ -75,8 +75,13 @@ pub(crate) fn resolve(
             rights: Rights::ALL,
         });
     };
-    let owner = rmail_common::domain::canonicalize_mailbox_address(owner)
+    let mut owner = rmail_common::domain::canonicalize_mailbox_address(owner)
         .unwrap_or_else(|_| owner.to_string());
+    if let Some(db_path) = db_path
+        && let Ok(Some(stored)) = rmail_common::db::mailbox_address(db_path, &owner)
+    {
+        owner = stored;
+    }
     let (local, domain) = mailbox::address_parts(&owner).unwrap_or_default();
     let mut target = Target {
         domain,

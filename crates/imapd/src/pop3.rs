@@ -553,7 +553,7 @@ impl Session {
         if let Some(ip) = ip {
             crate::auth::reset_auth_failures(ip);
         }
-        let address = mailbox.address.to_ascii_lowercase();
+        let address = mailbox.address.clone();
         let Some((local, domain)) = address
             .rsplit_once('@')
             .map(|(l, d)| (l.to_string(), d.to_string()))

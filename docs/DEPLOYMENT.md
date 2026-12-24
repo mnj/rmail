@@ -850,6 +850,13 @@ at their next retry, or at once with **Retry now** on the **Delivery** page.
 
 ### Domains shared with another server
 
+Capitals in an address of this server make no difference (`Bob@example.com` is `bob@example.com`),
+neither to mail nor to signing in, and a new mailbox or alias cannot differ from another in capitals
+only. This is so for the letters A to Z; others, such as `é`, have to be written as in the mailbox.
+Should the database have two addresses that differ in capitals only, each is reached by writing it
+exactly, and the one in lower case in any other way. The part before the `@` of addresses on other
+servers, as in the targets of an alias, is passed on unchanged.
+
 A domain counts as hosted here as soon as it has one mailbox, alias or catchall. Mail that signed-in
 users send to any other address in it is refused with `550 5.1.1 No such user`. While mailboxes are
 moving here one by one, or when a domain is split for good, tell rMail where the others are:
