@@ -810,7 +810,7 @@ struct Save {
     etag: Option<String>,
 }
 
-fn uuid() -> String {
+pub(crate) fn uuid() -> String {
     let bytes: [u8; 16] = rand::random();
     let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
     format!(

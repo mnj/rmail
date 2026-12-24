@@ -34,7 +34,7 @@ mod feedback;
 mod messages;
 mod organization;
 mod queue;
-mod security;
+pub(crate) mod security;
 pub(crate) mod services;
 mod setup_guide;
 
@@ -206,6 +206,18 @@ where
 /// JSON error body the frontend can show verbatim.
 fn error(status: StatusCode, message: impl AsRef<str>) -> Response {
     (status, Json(json!({"error": message.as_ref()}))).into_response()
+}
+
+/// The accounts database cannot be read: whether it is worth another try.
+fn unavailable(err: &anyhow::Error) -> Response {
+    error(StatusCode::SERVICE_UNAVAILABLE, why_unavailable(err))
+}
+
+fn why_unavailable(err: &anyhow::Error) -> String {
+    match rmail_common::sqlite_pool::is_busy(err) {
+        true => "The server is busy. Try again in a moment.".to_string(),
+        false => err.to_string(),
+    }
 }
 
 fn ok() -> Response {
@@ -449,7 +461,7 @@ async fn authenticate(
 ) -> std::result::Result<SignIn, Box<Response>> {
     let admin = admin_account(state)
         .await
-        .map_err(|err| error(StatusCode::SERVICE_UNAVAILABLE, err.to_string()))?;
+        .map_err(|err| unavailable(&err))?;
     // Until there is an admin account, creating it (`setup`) is all there is.
     let Some(admin) = admin else {
         return Err(Box::new(error(
@@ -657,7 +669,7 @@ async fn fallback(method: Method, uri: axum::http::Uri, headers: HeaderMap) -> R
 async fn session_info(State(state): State<Shared>, headers: HeaderMap) -> Response {
     let admin = match admin_account(&state).await {
         Ok(admin) => admin,
-        Err(err) => return error(StatusCode::SERVICE_UNAVAILABLE, err.to_string()),
+        Err(err) => return unavailable(&err),
     };
     let setup_required = admin.is_none();
     // Only the cookie counts here; Basic credentials are checked on use.
@@ -668,7 +680,7 @@ async fn session_info(State(state): State<Shared>, headers: HeaderMap) -> Respon
     // submitting it; it describes rules, not credentials.
     let policy = match password_policy(&state).await {
         Ok(policy) => policy,
-        Err(err) => return error(StatusCode::SERVICE_UNAVAILABLE, err.to_string()),
+        Err(err) => return unavailable(&err),
     };
     Json(json!({
         "authenticated": user.is_some(),
@@ -716,7 +728,7 @@ async fn login(
     };
     let admin = match admin_account(&state).await {
         Ok(admin) => admin,
-        Err(err) => return error(StatusCode::SERVICE_UNAVAILABLE, err.to_string()),
+        Err(err) => return unavailable(&err),
     };
     let Some(admin) = admin else {
         return error(
@@ -740,7 +752,11 @@ async fn login(
             )
                 .into_response();
         };
-        if !security::code_passes(&state, code).await {
+        let passes = match security::code_passes(&state, code).await {
+            Ok(passes) => passes,
+            Err(err) => return unavailable(&err),
+        };
+        if !passes {
             attempt.fail();
             web_log!("warn", "admin_login_failed", { "peer": peer.label(), "reason": "code" });
             return (
@@ -1708,7 +1724,7 @@ async fn setup(
     match admin_account(&state).await {
         Ok(None) => {}
         Ok(Some(_)) => return error(StatusCode::CONFLICT, "an admin account exists already"),
-        Err(err) => return error(StatusCode::SERVICE_UNAVAILABLE, err.to_string()),
+        Err(err) => return unavailable(&err),
     }
     let username = match check_new_credentials(&state, &input.username, &input.password).await {
         Ok(username) => username,

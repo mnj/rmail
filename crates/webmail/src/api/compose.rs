@@ -427,6 +427,9 @@ async fn send(app: State<Shared>, headers: HeaderMap, body: Body) -> Response {
     )
     .await
     {
+        if crate::submit::is_busy(&error) {
+            return busy::response();
+        }
         return match error.downcast_ref::<crate::submit::Refused>() {
             Some(refused) => rejected(StatusCode::UNPROCESSABLE_ENTITY, refused.to_string()),
             None => rejected(StatusCode::BAD_GATEWAY, format!("{error:#}")),

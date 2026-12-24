@@ -406,6 +406,8 @@ pub(crate) async fn handle(
                 line = line.with_code("OVERQUOTA");
             } else if message.contains("does not exist") {
                 line = line.with_code("TRYCREATE");
+            } else if rmail_common::sqlite_pool::is_busy(&error) {
+                line = line.with_code("UNAVAILABLE");
             }
             write_response(reader, Response::new().status(line)).await?;
             Ok(failure())

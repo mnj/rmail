@@ -11,11 +11,12 @@ use rmail_common::jmap::{
     mime::{self, HeaderForm},
     store,
 };
-use rusqlite::params;
+use rusqlite::{Transaction, TransactionBehavior, params};
 use serde_json::{Map, Value, json};
 
 use super::email::{self, visible_emails};
 use super::identity::{identities, own_account};
+use super::set::{self, Attempt, Outcome};
 use super::{
     Account, Ctx, MethodError, MethodResult, changes_response, check_if_in_state, current_state,
     ids_arg, new_id, project, properties_arg, query, set_error, set_error_properties, utc_date,
@@ -460,6 +461,9 @@ fn submit(ctx: &mut Ctx, account: &Account, object: &Map<String, Value>) -> Resu
         &message,
     ));
     if let Err(error) = sent {
+        if crate::submit::is_busy(&error) {
+            return Err(super::server_fail(MethodError::busy()));
+        }
         let text = format!("{error:#}");
         return Err(if text.contains("recipients refused") {
             set_error("invalidRecipients", text)
@@ -491,6 +495,7 @@ fn submit(ctx: &mut Ctx, account: &Account, object: &Map<String, Value>) -> Resu
 
 fn record_submission(ctx: &Ctx, account: &Account, record: &Record) -> Result<(), MethodError> {
     let conn = ctx.open(account)?;
+    let conn = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
     conn.execute(
         "INSERT INTO jmap_submissions(id, identity_id, email_id, thread_id, envelope, send_at,
              delivery_status, undo_status, hold_id)
@@ -508,6 +513,7 @@ fn record_submission(ctx: &Ctx, account: &Account, record: &Record) -> Result<()
         ],
     )?;
     store::log_change(&conn, "EmailSubmission", &record.id, true, false)?;
+    conn.commit()?;
     Ok(())
 }
 
@@ -525,140 +531,67 @@ fn withdraw(mail_root: &std::path::Path, record: &Record) -> bool {
 pub(crate) fn set(ctx: &mut Ctx, args: Map<String, Value>) -> MethodResult {
     let account = own_account(ctx, &args)?;
     let old_state = check_if_in_state(ctx, &account, &args)?;
-    let mut created = Map::new();
-    let mut not_created = Map::new();
-    // Creation id -> email id, for onSuccessUpdateEmail/DestroyEmail.
+    // Only checked here: they may name what this call creates.
+    ids_arg(ctx, &args, "destroy")?;
+    let mut outcome = Outcome::default();
+    // Creation id -> submission and email id, for
+    // onSuccessUpdateEmail/DestroyEmail.
     let mut sent = Vec::new();
-    for (creation_id, object) in args
-        .get("create")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default()
-    {
-        let Some(object) = object.as_object() else {
-            not_created.insert(creation_id, set_error("invalidProperties", "not an object"));
-            continue;
-        };
-        match submit(ctx, &account, object) {
-            Ok(record) => {
-                if let Err(error) = record_submission(ctx, &account, &record) {
-                    webmail_log!("error", "jmap_submission_not_recorded", {
-                        "user": ctx.user.address,
-                        "submission": record.id,
-                        "error": format!("{error:?}"),
-                    });
-                    if withdraw(&ctx.app.mail_root, &record) {
-                        not_created.insert(creation_id, super::server_fail(error));
-                        continue;
-                    }
+    for (creation_id, value) in set::objects_arg(&args, "create") {
+        outcome.create(ctx, creation_id.clone(), |ctx| {
+            let record = submit(ctx, &account, set::object(&value)?)?;
+            crate::busy::hooks::step("submitted");
+            if let Err(error) = record_submission(ctx, &account, &record) {
+                webmail_log!("error", "jmap_submission_not_recorded", {
+                    "user": ctx.user.address,
+                    "submission": record.id,
+                    "error": format!("{error:?}"),
+                });
+                if withdraw(&ctx.app.mail_root, &record) {
+                    return Err(error.into());
                 }
-                ctx.created_ids
-                    .insert(creation_id.clone(), record.id.clone());
-                sent.push((
-                    creation_id.clone(),
-                    record.id.clone(),
-                    record.email_id.clone(),
-                ));
-                created.insert(
-                    creation_id,
-                    json!({"id": record.id, "threadId": record.thread_id, "sendAt": utc_date(record.send_at), "undoStatus": record.undo_status}),
-                );
+                ctx.busy |= error.is_busy();
             }
-            Err(error) => {
-                not_created.insert(creation_id, error);
-            }
-        }
-    }
-    let mut updated = Map::new();
-    let mut not_updated = Map::new();
-    let existing = records(ctx, &account)?;
-    for (id, patch) in args
-        .get("update")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default()
-    {
-        let id = ctx.resolve_id(&id).unwrap_or(id);
-        let Some(record) = existing.iter().find(|record| record.id == id) else {
-            not_updated.insert(id, set_error("notFound", "no such submission"));
-            continue;
-        };
-        let cancel = patch.as_object().is_some_and(|patch| {
-            patch.len() == 1 && patch.get("undoStatus").and_then(Value::as_str) == Some("canceled")
+            let created = json!({
+                "id": record.id,
+                "threadId": record.thread_id,
+                "sendAt": utc_date(record.send_at),
+                "undoStatus": record.undo_status,
+            });
+            sent.push((creation_id, record.id, record.email_id));
+            Ok(created)
         });
-        if !cancel {
-            not_updated.insert(
-                id,
-                set_error_properties(
-                    "invalidProperties",
-                    "only undoStatus can be set, to canceled",
-                    &["undoStatus"],
-                ),
-            );
-            continue;
-        }
-        // Cancelling works only while the message is still held. The record
-        // says `canceled` before the hold goes, so a failure in between can
-        // never leave a cancelled message looking sent.
-        let Some(hold_id) = record
-            .hold_id
-            .as_deref()
-            .filter(|_| record.undo_status == "pending")
-        else {
-            not_updated.insert(id, set_error("cannotUnsend", "the message has been sent"));
-            continue;
-        };
-        let conn = ctx.open(&account)?;
-        conn.execute(
-            "UPDATE jmap_submissions SET undo_status = 'canceled' WHERE id = ?1",
-            params![id],
-        )?;
-        if !rmail_common::hold::take_back(&ctx.app.mail_root, hold_id).unwrap_or(false) {
-            // Released meanwhile, to some at least: it was sent after all.
-            conn.execute(
-                "UPDATE jmap_submissions SET undo_status = 'final' WHERE id = ?1",
-                params![id],
-            )?;
-            not_updated.insert(id, set_error("cannotUnsend", "the message has been sent"));
-            continue;
-        }
-        store::log_change(&conn, "EmailSubmission", &id, false, false)?;
-        updated.insert(id, Value::Null);
     }
-    let mut destroyed = Vec::new();
-    let mut not_destroyed = Map::new();
-    {
-        let conn = ctx.open(&account)?;
-        for id in ids_arg(ctx, &args, "destroy")?.unwrap_or_default() {
-            if conn.execute("DELETE FROM jmap_submissions WHERE id = ?1", params![id])? == 0 {
-                not_destroyed.insert(id, set_error("notFound", "no such submission"));
-            } else {
-                store::log_change(&conn, "EmailSubmission", &id, false, true)?;
-                destroyed.push(id);
-            }
-        }
+    let mut existing = None;
+    for (id, value) in set::objects_arg(&args, "update") {
+        let id = ctx.resolve_id(&id).unwrap_or(id);
+        outcome.update(ctx, id, |ctx, id| {
+            let records = match &existing {
+                Some(records) => records,
+                None => existing.insert(records(ctx, &account)?),
+            };
+            let record = records
+                .iter()
+                .find(|record| record.id == id)
+                .ok_or_else(|| set_error("notFound", "no such submission"))?;
+            cancel(ctx, &account, record, &value)
+        });
     }
-    let new_state = current_state(ctx, &account)?;
-    let null_if_empty = |map: Map<String, Value>| {
-        if map.is_empty() {
-            Value::Null
-        } else {
-            Value::Object(map)
-        }
-    };
+    for id in ids_arg(ctx, &args, "destroy")?.unwrap_or_default() {
+        outcome.destroy(ctx, id, |ctx, id| {
+            let conn = ctx.open(&account)?;
+            set::whole(&conn, |conn| {
+                if conn.execute("DELETE FROM jmap_submissions WHERE id = ?1", params![id])? == 0 {
+                    return Err(set_error("notFound", "no such submission").into());
+                }
+                set::log(conn, "EmailSubmission", id, false, true)
+            })
+        });
+    }
+    let new_state = set::state_after(ctx, &account, &old_state);
     let mut responses = vec![(
         "EmailSubmission/set".to_string(),
-        json!({
-            "accountId": account.id,
-            "oldState": old_state,
-            "newState": new_state,
-            "created": null_if_empty(created),
-            "updated": null_if_empty(updated),
-            "destroyed": if destroyed.is_empty() { Value::Null } else { json!(destroyed) },
-            "notCreated": null_if_empty(not_created),
-            "notUpdated": null_if_empty(not_updated),
-            "notDestroyed": null_if_empty(not_destroyed),
-        }),
+        outcome.response(&account, &old_state, &new_state),
     )];
     // The implicit Email/set (RFC 8621 section 7.5): keys and ids may be
     // `#creationId` of a submission, meaning that submission's email.
@@ -691,11 +624,55 @@ pub(crate) fn set(ctx: &mut Ctx, args: Map<String, Value>) -> MethodResult {
         }
     }
     if !update.is_empty() || !destroy.is_empty() {
-        let state = current_state(ctx, &account)?;
-        let response = email::set_inner(ctx, &account, Map::new(), update, destroy, state)?;
-        responses.push(("Email/set".to_string(), response));
+        // Tried even when the mailbox was busy above: a message that was sent
+        // and stays a draft looks as if it were still to be sent.
+        ctx.busy = false;
+        let implicit = current_state(ctx, &account)
+            .and_then(|state| email::set_inner(ctx, &account, Map::new(), update, destroy, state));
+        responses.push(email::implicit_response(ctx, implicit));
     }
     Ok(responses)
+}
+
+/// Apply an update to a submission: the only one there is cancels it.
+fn cancel(ctx: &Ctx, account: &Account, record: &Record, patch: &Value) -> Attempt<()> {
+    let cancels = patch.as_object().is_some_and(|patch| {
+        patch.len() == 1 && patch.get("undoStatus").and_then(Value::as_str) == Some("canceled")
+    });
+    if !cancels {
+        return Err(set_error_properties(
+            "invalidProperties",
+            "only undoStatus can be set, to canceled",
+            &["undoStatus"],
+        )
+        .into());
+    }
+    let too_late = || set_error("cannotUnsend", "the message has been sent");
+    // Cancelling works only while the message is still held.
+    let hold_id = record
+        .hold_id
+        .as_deref()
+        .filter(|_| record.undo_status == "pending")
+        .ok_or_else(too_late)?;
+    let conn = ctx.open(account)?;
+    // The record is written before the hold goes and saved after it, in one
+    // transaction: nobody else can keep it from being saved then, and one
+    // that was released meanwhile is not recorded as cancelled.
+    let transaction = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
+    transaction.execute(
+        "UPDATE jmap_submissions SET undo_status = 'canceled' WHERE id = ?1",
+        params![record.id],
+    )?;
+    set::log(&transaction, "EmailSubmission", &record.id, false, false)?;
+    if !rmail_common::hold::take_back(&ctx.app.mail_root, hold_id).unwrap_or(false) {
+        // Released, to some at least: it was sent after all.
+        return Err(too_late().into());
+    }
+    if let Err(error) = transaction.commit() {
+        // It is not sent any more, whatever the record says.
+        super::log_internal(format!("cancelled submission {}: {error}", record.id));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -46,11 +46,14 @@ pub(crate) mod identity;
 mod mailbox;
 mod push;
 mod query;
+mod set;
 mod snippet;
 mod submission;
 mod thread;
 mod vacation;
 
+#[cfg(test)]
+mod busy_tests;
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -826,6 +829,8 @@ pub(crate) struct Ctx {
     pub created_ids: HashMap<String, String>,
     pub using: HashSet<String>,
     synced: HashSet<String>,
+    /// A database was in use for longer than this request waits for one.
+    pub busy: bool,
 }
 
 impl Ctx {
@@ -837,6 +842,7 @@ impl Ctx {
             created_ids: HashMap::new(),
             using: HashSet::new(),
             synced: HashSet::new(),
+            busy: false,
         }
     }
 
@@ -858,12 +864,14 @@ impl Ctx {
             .find(|account| account.id == id)
             .cloned()
             .ok_or_else(|| MethodError::new("accountNotFound"))?;
-        if self.synced.insert(account.id.clone()) {
+        if !self.synced.contains(&account.id) {
+            busy::hooks::step("sync");
             rmail_common::jmap::store::sync_account(
                 &self.app.mail_root,
                 &account.domain,
                 &account.localpart,
             )?;
+            self.synced.insert(account.id.clone());
         }
         Ok(account)
     }
@@ -872,6 +880,10 @@ impl Ctx {
         &self,
         account: &Account,
     ) -> Result<rmail_common::sqlite_pool::SqliteConnection, MethodError> {
+        busy::hooks::step("open");
+        if busy::hooks::unreadable() {
+            return Err(MethodError::busy());
+        }
         Ok(rmail_common::jmap::store::open(
             &self.app.mail_root,
             &account.domain,
@@ -1088,7 +1100,6 @@ pub(crate) fn process(ctx: &mut Ctx, request: &Value) -> Result<Value, (&'static
         }
     }
     let mut responses: Vec<(String, Value, String)> = Vec::new();
-    let mut busy = false;
     for call in calls {
         let Some(
             [
@@ -1105,7 +1116,7 @@ pub(crate) fn process(ctx: &mut Ctx, request: &Value) -> Result<Value, (&'static
         };
         // One call has waited for the database already. If each did, the
         // client would have given up on the request before the answer.
-        let outcome = match busy {
+        let outcome = match ctx.busy {
             true => Err(MethodError::busy()),
             false => resolve_references(args.clone(), &responses)
                 .and_then(|args| call_method(ctx, name, args)),
@@ -1117,7 +1128,7 @@ pub(crate) fn process(ctx: &mut Ctx, request: &Value) -> Result<Value, (&'static
                 }
             }
             Err(error) => {
-                busy |= error.is_busy();
+                ctx.busy |= error.is_busy();
                 responses.push(("error".to_string(), error.to_json(), call_id.clone()));
             }
         }

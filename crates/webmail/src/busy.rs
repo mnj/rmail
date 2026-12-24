@@ -58,3 +58,49 @@ pub(crate) async fn retry_after(request: Request, next: Next) -> Response {
     }
     response
 }
+
+/// Where a database may become busy in the middle of a request, for the tests
+/// that lock it there.
+#[cfg(not(test))]
+pub(crate) mod hooks {
+    pub(crate) fn step(_name: &'static str) {}
+
+    pub(crate) fn unreadable() -> bool {
+        false
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod hooks {
+    use std::cell::{Cell, RefCell};
+
+    type Hook = Box<dyn FnMut(&'static str)>;
+
+    thread_local! {
+        static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
+        static UNREADABLE: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(crate) fn step(name: &'static str) {
+        HOOK.with_borrow_mut(|hook| {
+            if let Some(hook) = hook {
+                hook(name);
+            }
+        });
+    }
+
+    /// Whether to act as if the mailbox could not be read either, which a lock
+    /// does only while SQLite recovers or replaces its log.
+    pub(crate) fn unreadable() -> bool {
+        UNREADABLE.get()
+    }
+
+    pub(crate) fn set_unreadable(unreadable: bool) {
+        UNREADABLE.set(unreadable);
+    }
+
+    /// Call `hook` at each step of what this thread does.
+    pub(crate) fn on_step(hook: Option<Hook>) {
+        HOOK.set(hook);
+    }
+}

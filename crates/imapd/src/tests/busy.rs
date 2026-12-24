@@ -18,6 +18,13 @@ fn hold(fixture: &Fixture) -> Connection {
     connection
 }
 
+/// Keep others from writing only: what a command looks up first is found.
+fn hold_writes(fixture: &Fixture) -> Connection {
+    let held = hold(fixture);
+    held.execute_batch("ROLLBACK; BEGIN IMMEDIATE").unwrap();
+    held
+}
+
 /// The last line `command` is answered with, whatever it is.
 async fn answer(session: &mut Fixture, command: &str) -> String {
     let lines = session.command_bytes(command, "B1 ").await;
@@ -133,4 +140,32 @@ async fn waiting_clients_hear_of_changes_once_the_mailbox_can_be_read() {
     idle.command("DONE", "I1 OK").await;
     idle.finish().await;
     notified.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn messages_that_could_not_be_stored_are_to_be_sent_again() {
+    let mut session = authenticated_session(1).await;
+    let message = "From: a@b.test\r\nSubject: kept\r\n\r\nbody\r\n";
+    let size = message.len();
+    let commands = [
+        format!("B1 APPEND INBOX {{{size}+}}\r\n{message}"),
+        format!("B1 APPEND INBOX {{{size}+}}\r\n{message} {{{size}+}}\r\n{message}"),
+        format!("B1 APPEND INBOX CATENATE (TEXT {{{size}+}}\r\n{message})"),
+    ];
+    let held = hold_writes(&session);
+    for command in &commands {
+        let answer = answer(&mut session, command).await;
+        assert!(answer.starts_with("B1 NO [UNAVAILABLE]"), "{answer}");
+    }
+    drop(held);
+    let mut wanted = 1;
+    for (command, more) in commands.iter().zip([1, 2, 1]) {
+        let answer = answer(&mut session, command).await;
+        assert!(answer.starts_with("B1 OK"), "{answer}");
+        wanted += more;
+        let found = session.command("F1 STATUS INBOX (MESSAGES)", "F1 OK").await;
+        let count = format!("(MESSAGES {wanted})");
+        assert!(found[0].contains(&count), "{found:?}, wanted {count}");
+    }
+    session.finish().await;
 }

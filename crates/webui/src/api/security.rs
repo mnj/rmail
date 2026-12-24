@@ -48,7 +48,7 @@ pub(super) async fn confirmed(
     password: &str,
 ) -> std::result::Result<Admin, Refusal> {
     let unavailable =
-        |err: anyhow::Error| refuse(StatusCode::SERVICE_UNAVAILABLE, &err.to_string());
+        |err: anyhow::Error| refuse(StatusCode::SERVICE_UNAVAILABLE, &why_unavailable(&err));
     let admin = admin_account(state)
         .await
         .map_err(unavailable)?
@@ -79,13 +79,16 @@ pub(super) async fn confirmed(
 }
 
 /// Whether `code` passes; each passes once.
-pub(super) async fn code_passes(state: &AdminState, code: String) -> bool {
+/// Fails when a database is busy: nobody knows then whether the code is
+/// right.
+pub(crate) async fn code_passes(state: &AdminState, code: String) -> Result<bool> {
     let Some(db) = state.db_path.clone() else {
-        return false;
+        return Ok(false);
     };
-    blocking(move || two_factor::verify(Path::new(&db), ADMIN, &code))
-        .await
-        .unwrap_or(false)
+    match blocking(move || two_factor::verify(Path::new(&db), ADMIN, &code)).await {
+        Err(err) if !rmail_common::sqlite_pool::is_busy(&err) => Ok(false),
+        passes => passes,
+    }
 }
 
 async fn status(State(state): State<Shared>) -> Response {
@@ -215,7 +218,8 @@ async fn password_and_code(
     session_only(sign_in)?;
     let input: Confirmation = parse(body).map_err(|err| Box::new(err.into_response()))?;
     confirmed(state, sign_in, &input.password).await?;
-    if !code_passes(state, input.code).await {
+    let passes = code_passes(state, input.code).await;
+    if !passes.map_err(|err| Box::new(unavailable(&err)))? {
         return Err(refuse(StatusCode::BAD_REQUEST, "that code is not right"));
     }
     require_db(state).map_err(|err| Box::new(err.into_response()))

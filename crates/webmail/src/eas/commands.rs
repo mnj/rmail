@@ -1654,6 +1654,9 @@ fn send(
     ));
     if let Err(error) = sent {
         webmail_log!("warn", "activesync_send_failed", { "address": user, "error": format!("{error:#}") });
+        if rmail_common::local_submit::is_busy(&error) {
+            return Err(rmail_common::sqlite_pool::Busy.into());
+        }
         return Ok(failure("120"));
     }
     if let Some(sending) = sending

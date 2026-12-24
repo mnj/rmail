@@ -91,28 +91,23 @@ pub enum PasswordAuthResult {
 pub async fn lookup_mailbox(
     db_path: Option<&String>,
     user: &str,
-) -> Result<Option<Mailbox>, String> {
+) -> anyhow::Result<Option<Mailbox>> {
     let Some(db_path) = db_path else {
-        return Err("authentication database is not configured".to_string());
+        anyhow::bail!("authentication database is not configured");
     };
     // A name SASLprep rejects cannot match any account.
     let Ok(user) = normalize_login_name(user) else {
         return Ok(None);
     };
     let db_path = db_path.clone();
-    let result = tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         if user.contains('@') {
             crate::db::get_mailbox(db_path, &user)
         } else {
             crate::db::find_mailbox_by_localpart(db_path, &user)
         }
     })
-    .await;
-    match result {
-        Ok(Ok(mailbox)) => Ok(mailbox),
-        Ok(Err(error)) => Err(error.to_string()),
-        Err(error) => Err(error.to_string()),
-    }
+    .await?
 }
 
 pub async fn authenticate_password(
@@ -126,10 +121,10 @@ pub async fn authenticate_password(
             burn_password_verification(password.to_string()).await;
             return PasswordAuthResult::Rejected;
         }
-        Err(message) => {
+        Err(error) => {
             return PasswordAuthResult::Unavailable {
                 mailbox: None,
-                message,
+                message: error.to_string(),
             };
         }
     };

@@ -3,10 +3,10 @@
 //! (`rmail_smtpd`), with Sieve vacation's rules for whom to answer.
 
 use rmail_common::db::{self, VacationResponse};
-use rmail_common::jmap::store;
 use serde_json::{Map, Value, json};
 
 use super::identity::own_account;
+use super::set::{self, Outcome};
 use super::{
     Ctx, MethodResult, check_if_in_state, current_state, ids_arg, parse_utc_date, project,
     properties_arg, set_error, set_error_properties, utc_date,
@@ -99,74 +99,40 @@ fn apply(response: &mut VacationResponse, patch: &Map<String, Value>) -> Result<
 pub(crate) fn set(ctx: &mut Ctx, args: Map<String, Value>) -> MethodResult {
     let account = own_account(ctx, &args)?;
     let old_state = check_if_in_state(ctx, &account, &args)?;
-    let mut not_created = Map::new();
-    if let Some(create) = args.get("create").and_then(Value::as_object) {
-        for creation_id in create.keys() {
-            not_created.insert(
-                creation_id.clone(),
-                set_error("singleton", "the vacation response always exists"),
-            );
-        }
+    let destroy = ids_arg(ctx, &args, "destroy")?.unwrap_or_default();
+    let mut outcome = Outcome::default();
+    for (creation_id, _) in set::objects_arg(&args, "create") {
+        outcome.not_created.insert(
+            creation_id,
+            set_error("singleton", "the vacation response always exists"),
+        );
     }
-    let mut not_destroyed = Map::new();
-    for id in ids_arg(ctx, &args, "destroy")?.unwrap_or_default() {
-        not_destroyed.insert(
+    for id in destroy {
+        outcome.not_destroyed.insert(
             id,
             set_error("singleton", "the vacation response cannot be destroyed"),
         );
     }
-    let mut updated = Map::new();
-    let mut not_updated = Map::new();
-    for (id, patch) in args
-        .get("update")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default()
-    {
-        if id != SINGLETON {
-            not_updated.insert(id, set_error("notFound", "the only id is singleton"));
-            continue;
-        }
-        let Some(patch) = patch.as_object() else {
-            not_updated.insert(id, set_error("invalidPatch", "not an object"));
-            continue;
-        };
-        let mut response = db::get_vacation_response(&ctx.app.db_path, &account.owner)?;
-        match apply(&mut response, patch) {
-            Ok(()) => {
-                // The change is logged first: if saving then fails, clients
-                // only fetch an unchanged object, while the other order
-                // could leave a saved change no client hears about.
-                let conn = ctx.open(&account)?;
-                store::log_change(&conn, "VacationResponse", SINGLETON, false, false)?;
-                db::set_vacation_response(&ctx.app.db_path, &account.owner, &response)?;
-                updated.insert(id, Value::Null);
+    for (id, value) in set::objects_arg(&args, "update") {
+        outcome.update(ctx, id, |ctx, id| {
+            if id != SINGLETON {
+                return Err(set_error("notFound", "the only id is singleton").into());
             }
-            Err(error) => {
-                not_updated.insert(id, error);
-            }
-        }
+            let patch = set::patch(&value)?;
+            let mut response = db::get_vacation_response(&ctx.app.db_path, &account.owner)?;
+            apply(&mut response, patch)?;
+            // The change is logged first: if saving then fails, clients
+            // only fetch an unchanged object, while the other order
+            // could leave a saved change no client hears about.
+            let conn = ctx.open(&account)?;
+            set::log(&conn, "VacationResponse", SINGLETON, false, false)?;
+            db::set_vacation_response(&ctx.app.db_path, &account.owner, &response)?;
+            Ok(())
+        });
     }
-    let new_state = current_state(ctx, &account)?;
-    let null_if_empty = |map: Map<String, Value>| {
-        if map.is_empty() {
-            Value::Null
-        } else {
-            Value::Object(map)
-        }
-    };
+    let new_state = set::state_after(ctx, &account, &old_state);
     Ok(vec![(
         "VacationResponse/set".to_string(),
-        json!({
-            "accountId": account.id,
-            "oldState": old_state,
-            "newState": new_state,
-            "created": Value::Null,
-            "updated": null_if_empty(updated),
-            "destroyed": Value::Null,
-            "notCreated": null_if_empty(not_created),
-            "notUpdated": null_if_empty(not_updated),
-            "notDestroyed": null_if_empty(not_destroyed),
-        }),
+        outcome.response(&account, &old_state, &new_state),
     )])
 }

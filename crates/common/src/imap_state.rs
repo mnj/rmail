@@ -432,12 +432,23 @@ const MAILBOX_ID_PREFIX: &str = "F";
 /// Prefix of generated EMAILID values.
 const EMAIL_ID_PREFIX: &str = "M";
 
+/// An ID as the triggers of [`ensure_object_ids`] make them.
+fn new_object_id(prefix: &str) -> String {
+    format!("{prefix}{:024x}", rand::random::<u128>() >> 32)
+}
+
+/// The MAILBOXID for a folder about to be made ([`NewFolder`]).
+pub fn new_mailbox_id() -> String {
+    new_object_id(MAILBOX_ID_PREFIX)
+}
+
 /// Give every folder and message a permanent RFC 8474 object ID.
 ///
 /// Row ids are not usable for this: SQLite reuses the largest rowid after a
 /// delete, and a copied message gets a new row. The IDs are 96 random bits,
 /// so they are never reused. Rows inserted without an ID get one from the
-/// triggers; COPY and MOVE insert the source message's EMAILID explicitly.
+/// triggers; COPY and MOVE insert the source message's EMAILID explicitly, and
+/// JMAP the IDs it reports.
 fn ensure_object_ids(conn: &Connection) -> Result<()> {
     const OBJECT_ID_SCHEMA_VERSION: i64 = 2;
     if schema_version(conn)? >= OBJECT_ID_SCHEMA_VERSION {
@@ -770,7 +781,34 @@ pub fn create_folder_with_special_use(
     mailbox: &str,
     special_use: Option<&str>,
 ) -> Result<()> {
-    let special_use = match special_use {
+    let new = NewFolder {
+        special_use,
+        subscribed: true,
+        mailbox_id: None,
+    };
+    create_folder_as(maildir_root, domain, localpart, mailbox, new)
+}
+
+/// How [`create_folder_as`] makes a mailbox.
+#[derive(Debug, Clone, Copy)]
+pub struct NewFolder<'a> {
+    /// As for [`create_folder_with_special_use`].
+    pub special_use: Option<&'a str>,
+    pub subscribed: bool,
+    /// Its MAILBOXID, from [`new_mailbox_id`], for a caller that must know it
+    /// whether or not it can read the mailbox afterwards.
+    pub mailbox_id: Option<&'a str>,
+}
+
+/// Create a mailbox with all of `new`, or on an error none.
+pub fn create_folder_as(
+    maildir_root: &Path,
+    domain: &str,
+    localpart: &str,
+    mailbox: &str,
+    new: NewFolder<'_>,
+) -> Result<()> {
+    let special_use = match new.special_use {
         Some(requested) => Some(
             *CREATABLE_SPECIAL_USES
                 .iter()
@@ -792,19 +830,23 @@ pub fn create_folder_with_special_use(
     let guard = FileMutationGuard::created_directory(directory);
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute(
-        "INSERT INTO folders(name, path, special_use, subscribed, uidvalidity, uidnext, highest_modseq)
-         VALUES(?1, ?2, ?3, 1, ?4, 1, 1)",
+        "INSERT INTO folders(name, path, special_use, subscribed, uidvalidity, uidnext, highest_modseq, mailbox_id)
+         VALUES(?1, ?2, ?3, ?4, ?5, 1, 1, ?6)",
         params![
             name,
             folder_path(&name)?,
             special_use,
-            new_uidvalidity() as i64
+            i64::from(new.subscribed),
+            new_uidvalidity() as i64,
+            new.mailbox_id
         ],
     )?;
-    tx.execute(
-        "INSERT OR IGNORE INTO subscriptions(name) VALUES(?1)",
-        params![name],
-    )?;
+    // A name may be subscribed to without a mailbox.
+    let subscribe = match new.subscribed {
+        true => "INSERT OR IGNORE INTO subscriptions(name) VALUES(?1)",
+        false => "DELETE FROM subscriptions WHERE name = ?1",
+    };
+    tx.execute(subscribe, params![name])?;
     tx.commit()?;
     guard.commit();
     Ok(())
@@ -2445,6 +2487,35 @@ pub fn deliver_message_to(
     )
 }
 
+/// Store an email in each of `mailboxes`, or on an error in none. Returns its
+/// EMAILID, which the copies share, as those a COPY makes do.
+pub fn append_email(
+    maildir_root: &Path,
+    domain: &str,
+    localpart: &str,
+    mailboxes: &[String],
+    data: &[u8],
+    flags: &[String],
+    internal_date: Option<(i64, i32)>,
+) -> Result<String> {
+    let copies = mailboxes
+        .iter()
+        .map(|mailbox| (mailbox.clone(), flags.to_vec()))
+        .collect();
+    let id = new_object_id(EMAIL_ID_PREFIX);
+    append_copies(
+        maildir_root,
+        domain,
+        localpart,
+        copies,
+        data,
+        internal_date,
+        false,
+        Some(&id),
+    )?;
+    Ok(id)
+}
+
 /// Deliver a message to several folders of the account, each with its flags:
 /// to all of them, or on an error to none. Returns the UIDs in their order.
 pub fn deliver_copies(
@@ -2454,7 +2525,16 @@ pub fn deliver_copies(
     copies: Vec<(String, Vec<String>)>,
     data: &[u8],
 ) -> Result<Vec<u64>> {
-    let stored = append_copies(maildir_root, domain, localpart, copies, data, None, true)?;
+    let stored = append_copies(
+        maildir_root,
+        domain,
+        localpart,
+        copies,
+        data,
+        None,
+        true,
+        None,
+    )?;
     Ok(stored.into_iter().map(|(_, uid)| uid).collect())
 }
 
@@ -2543,12 +2623,14 @@ fn append_message_internal(
         data,
         internal_date,
         recent,
+        None,
     )?;
     Ok(stored[0])
 }
 
 /// Store `data` once for each mailbox and flags in `copies`, in one
-/// transaction. Returns UIDVALIDITY and UID of each.
+/// transaction, all with `email_id` if there is one. Returns UIDVALIDITY and
+/// UID of each.
 fn append_copies(
     maildir_root: &Path,
     domain: &str,
@@ -2557,6 +2639,7 @@ fn append_copies(
     data: &[u8],
     internal_date: Option<(i64, i32)>,
     recent: bool,
+    email_id: Option<&str>,
 ) -> Result<Vec<(u64, u64)>> {
     let names = copies
         .iter()
@@ -2580,20 +2663,12 @@ fn append_copies(
     let mut staging_guards = Vec::with_capacity(names.len());
     let mut batches = Vec::with_capacity(names.len());
     for (name, (_, flags)) in names.into_iter().zip(copies) {
-        let path = append_staging_path(maildir_root, domain, localpart)?;
-        staging_guards.push(FileMutationGuard::copied(path.clone()));
-        let mut file = fs::File::create(&path)?;
-        file.write_all(data)?;
-        file.sync_all()?;
-        let staged = StagedAppend {
-            path,
-            flags,
-            internal_date,
-        };
+        let (staged, guard) = stage(maildir_root, domain, localpart, data, flags, internal_date)?;
+        staging_guards.push(guard);
         batches.push((name, vec![staged]));
     }
     hooks::at("append:synced");
-    let published = publish_staged(maildir_root, domain, localpart, batches, recent)?;
+    let published = publish_staged(maildir_root, domain, localpart, batches, recent, email_id)?;
     for guard in staging_guards {
         guard.commit();
     }
@@ -2601,6 +2676,28 @@ fn append_copies(
         .into_iter()
         .map(|(uidvalidity, uids)| (uidvalidity, uids[0]))
         .collect())
+}
+
+/// Write `data` to a staging file, which the guard removes unless committed.
+fn stage(
+    maildir_root: &Path,
+    domain: &str,
+    localpart: &str,
+    data: &[u8],
+    flags: Vec<String>,
+    internal_date: Option<(i64, i32)>,
+) -> Result<(StagedAppend, FileMutationGuard)> {
+    let path = append_staging_path(maildir_root, domain, localpart)?;
+    let guard = FileMutationGuard::copied(path.clone());
+    let mut file = fs::File::create(&path)?;
+    file.write_all(data)?;
+    file.sync_all()?;
+    let staged = StagedAppend {
+        path,
+        flags,
+        internal_date,
+    };
+    Ok((staged, guard))
 }
 
 /// Allocate a unique path for streaming an IMAP APPEND literal without holding
@@ -2663,17 +2760,19 @@ pub fn publish_staged_appends(
 ) -> Result<(u64, Vec<u64>)> {
     let name = normalize_mailbox_name(mailbox)?;
     let batches = vec![(name, staged)];
-    let mut published = publish_staged(maildir_root, domain, localpart, batches, false)?;
+    let mut published = publish_staged(maildir_root, domain, localpart, batches, false, None)?;
     Ok(published.remove(0))
 }
 
-/// Publish each batch in its mailbox: all of them, or none.
+/// Publish each batch in its mailbox: all of them, or none. With `email_id`,
+/// they are copies of one email.
 fn publish_staged(
     maildir_root: &Path,
     domain: &str,
     localpart: &str,
     batches: Vec<(String, Vec<StagedAppend>)>,
     recent: bool,
+    email_id: Option<&str>,
 ) -> Result<Vec<(u64, Vec<u64>)>> {
     // Before the account is opened, which would make a new one in place of
     // one that was removed meanwhile, staged files and all.
@@ -2702,6 +2801,7 @@ fn publish_staged(
             staged,
             metadata,
             recent,
+            email_id,
         )?;
         published.push((uidvalidity, uids));
         guards.extend(placed);
@@ -2760,6 +2860,7 @@ fn publish_staged_in_tx(
     staged: Vec<StagedAppend>,
     metadata: &[fs::Metadata],
     recent: bool,
+    email_id: Option<&str>,
 ) -> Result<(u64, Vec<u64>, Vec<FileMutationGuard>)> {
     if folder_id(tx, name)?.is_none() {
         anyhow::bail!("destination mailbox does not exist");
@@ -2797,8 +2898,8 @@ fn publish_staged_in_tx(
         guards.push(FileMutationGuard::copied(new_path));
         let modseq = next_modseq(tx, folder_id)?;
         tx.execute(
-            "INSERT INTO messages(folder_id, filename, subdir, uid, flags, size, internaldate, internaldate_tz, save_date, modseq, recent)
-             VALUES(?1, ?2, 'new', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            "INSERT INTO messages(folder_id, filename, subdir, uid, flags, size, internaldate, internaldate_tz, save_date, modseq, recent, email_id)
+             VALUES(?1, ?2, 'new', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 folder_id,
                 filename,
@@ -2809,7 +2910,8 @@ fn publish_staged_in_tx(
                 internaldate_tz,
                 now.as_secs() as i64,
                 modseq as i64,
-                i64::from(recent)
+                i64::from(recent),
+                email_id
             ],
         )?;
         uids.push(uid);
@@ -2821,6 +2923,30 @@ fn publish_staged_in_tx(
     )?;
     change.record(tx)?;
     Ok((folder.uidvalidity, uids, guards))
+}
+
+/// [`replace_message`] within `mailbox`, by a message in memory.
+pub fn replace_data(
+    maildir_root: &Path,
+    domain: &str,
+    localpart: &str,
+    mailbox: &str,
+    uid: u64,
+    data: &[u8],
+    flags: &[String],
+) -> Result<ReplaceOutcome> {
+    let (staged, guard) = stage(maildir_root, domain, localpart, data, flags.to_vec(), None)?;
+    let replaced = replace_message(
+        maildir_root,
+        domain,
+        localpart,
+        mailbox,
+        uid,
+        mailbox,
+        staged,
+    )?;
+    guard.commit();
+    Ok(replaced)
 }
 
 /// Outcome of [`replace_message`].
@@ -2870,6 +2996,7 @@ pub fn replace_message(
         staged,
         &metadata,
         false,
+        None,
     )?;
     tx.commit()?;
     for guard in guards {

@@ -6,6 +6,7 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use axum::body::Body;
@@ -17,9 +18,11 @@ use rmail_common::http::Peer;
 use rmail_common::{classifier_store, imap_state};
 use rusqlite::Connection;
 use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use crate::api::AppState;
 use crate::api::tests::{TestResponse, req, route, state};
+use crate::busy::hooks;
 use crate::eas::wbxml::{self, Element};
 
 const D: &str = "example.test";
@@ -458,6 +461,163 @@ async fn jmap_apps_are_told_to_try_again() {
         }
     }
     assert_eq!(route(get(&blob), &mailbox.state).await.status, 200);
+}
+
+/// The submission service at `address`, which refuses what it gets at `stage`
+/// with `reply` for as long as `busy` is set.
+async fn sometimes_busy(
+    address: std::net::SocketAddr,
+    stage: &'static str,
+    reply: &'static str,
+    busy: Arc<AtomicBool>,
+) -> std::net::SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let own = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut client, _)) = listener.accept().await {
+            let mut service = tokio::net::TcpStream::connect(address).await.unwrap();
+            if !busy.load(Ordering::SeqCst) {
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut service).await;
+                continue;
+            }
+            let greeting = match stage {
+                "" => reply,
+                _ => "220 test",
+            };
+            let (read, mut write) = client.split();
+            write
+                .write_all(format!("{greeting}\r\n").as_bytes())
+                .await
+                .unwrap();
+            let mut lines = BufReader::new(read).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let answer = match line.split(' ').next().unwrap() {
+                    word if word == stage => reply,
+                    "DATA" => "354 go",
+                    "AUTH" => "235 ok",
+                    "EHLO" | "MAIL" | "RCPT" | "RSET" => "250 ok",
+                    _ => continue,
+                };
+                if write
+                    .write_all(format!("{answer}\r\n").as_bytes())
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }
+    });
+    own
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_busy_submission_service_sends_nothing_and_says_so() {
+    for (stage, reply) in [
+        ("", "421 4.3.2 Too many concurrent sessions"),
+        ("AUTH", rmail_common::local_submit::BUSY_ACCOUNTS),
+        ("RCPT", "451 4.3.0 Recipient database unavailable"),
+        (".", "451 4.3.0 Temporary delivery failure"),
+    ] {
+        let mut mailbox = Mailbox::new();
+        let root = mailbox.state.mail_root.clone();
+        let (address, mut received) = crate::jmap::tests::fake_submission(root).await;
+        let busy = Arc::new(AtomicBool::new(true));
+        let address = sometimes_busy(address, stage, reply, busy.clone()).await;
+        Arc::get_mut(&mut mailbox.state).unwrap().submission = Some(address);
+        let state = &mailbox.state;
+        let answer = |answer: &TestResponse| -> Value {
+            let body: Value = serde_json::from_slice(&answer.body).unwrap();
+            body["methodResponses"].clone()
+        };
+        let jmap = |calls: Value| {
+            let body = json!({
+                "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail",
+                    "urn:ietf:params:jmap:submission"],
+                "methodCalls": calls,
+            });
+            let body = body.to_string().into_bytes();
+            mailbox.app("POST", "/jmap/api/", "application/json", body)
+        };
+        let draft = b"From: user@example.test\r\nTo: a@b.test\r\nSubject: jmap\r\n\r\nHi\r\n";
+        let drafts = ["Drafts".to_string()];
+        let email =
+            imap_state::append_email(&state.mail_root, D, L, &drafts, draft, &[], None).unwrap();
+        let identities = answer(&route(jmap(json!([["Identity/get", {}, "0"]])), state).await);
+        let submit = json!([["EmailSubmission/set", {"create": {"s": {
+            "identityId": identities[0][1]["list"][0]["id"], "emailId": email,
+        }}}, "0"]]);
+        let web = json!({"to": ["a@b.test"], "subject": "web", "text": "Hi"});
+        let phone = Element::new("ComposeMail:SendMail")
+            .with(Element::text("ComposeMail:ClientId", "1"))
+            .with(Element::new("ComposeMail:SaveInSentItems"))
+            .with(Element {
+                opaque: Some(b"To: a@b.test\r\nSubject: phone\r\n\r\nHi\r\n".to_vec()),
+                ..Element::new("ComposeMail:MIME")
+            });
+        for wanted in [503, 200] {
+            busy.store(wanted == 503, Ordering::SeqCst);
+            let cases: Vec<Case> = vec![
+                (
+                    "webmail",
+                    mailbox.api("POST", "/api/send", web.clone()),
+                    wanted,
+                ),
+                ("phone", mailbox.phone("SendMail", &phone), wanted),
+                ("app", jmap(submit.clone()), 200),
+            ];
+            let answers = all_answer(state, cases).await;
+            let app = answer(&answers[2]);
+            if wanted == 503 {
+                let refused = &app[0][1]["notCreated"]["s"];
+                assert_eq!(refused["type"], "serverUnavailable", "{stage}: {app}");
+                let webmail = String::from_utf8_lossy(&answers[0].body);
+                assert_eq!(webmail, crate::busy::MESSAGE);
+                assert!(received.try_recv().is_err(), "{stage}: sent");
+            } else {
+                assert!(app[0][1]["created"]["s"]["id"].is_string(), "{app}");
+            }
+        }
+        let mut sent = Vec::new();
+        for _ in 0..3 {
+            let (_, data) = received.recv().await.unwrap();
+            let subject = data.lines().find_map(|line| line.strip_prefix("Subject: "));
+            sent.push(subject.unwrap().to_string());
+        }
+        sent.sort();
+        assert_eq!(sent, ["jmap", "phone", "web"], "{stage}");
+        assert!(received.try_recv().is_err(), "{stage}: sent again");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_note_that_was_saved_is_not_reported_as_unsaved() {
+    let mailbox = Mailbox::new();
+    let root = mailbox.state.mail_root.clone();
+    let index = mailbox.index();
+    // Saved on a thread of its own, where the hook is.
+    let save = move |id: Option<String>, text: &'static str| {
+        let (root, index) = (root.clone(), index.clone());
+        std::thread::spawn(move || {
+            let held = Arc::new(std::sync::Mutex::new(None));
+            let holder = held.clone();
+            hooks::on_step(Some(Box::new(move |_| {
+                *holder.lock().unwrap() = Some(hold_writes(&index));
+            })));
+            let saved = crate::notes::save(&root, USER, D, L, id.as_deref(), text);
+            assert!(held.lock().unwrap().take().is_some());
+            hooks::on_step(None);
+            let listed = crate::notes::list(&root, D, L).unwrap();
+            (saved.unwrap(), listed)
+        })
+        .join()
+        .unwrap()
+    };
+    let (first, listed) = save(None, "Milk\nand eggs");
+    assert_eq!(listed, std::slice::from_ref(&first));
+    let (second, listed) = save(Some(first.id.clone()), "Milk\nand bread");
+    assert_eq!(second.id, first.id);
+    assert_eq!(listed, [second], "the old version went with it");
 }
 
 #[tokio::test(flavor = "multi_thread")]
