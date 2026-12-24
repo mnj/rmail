@@ -236,14 +236,23 @@ pub fn strip_forged(data: Vec<u8>, authserv_id: &str) -> Vec<u8> {
                 })
             })
     };
-    if !fields(&data).any(forged) {
+    drop_fields(data, forged)
+}
+
+/// The message without its `name` fields.
+pub(crate) fn without(data: Vec<u8>, name: &str) -> Vec<u8> {
+    drop_fields(data, |field| value_of(field, name).is_some())
+}
+
+fn drop_fields(data: Vec<u8>, unwanted: impl Fn(&[u8]) -> bool) -> Vec<u8> {
+    if !fields(&data).any(&unwanted) {
         return data;
     }
     let mut kept = Vec::with_capacity(data.len());
     let mut headers = 0;
     for field in fields(&data) {
         headers += field.len();
-        if !forged(field) {
+        if !unwanted(field) {
             kept.extend_from_slice(field);
         }
     }

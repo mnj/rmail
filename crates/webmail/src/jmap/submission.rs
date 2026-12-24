@@ -393,7 +393,9 @@ fn submit(ctx: &mut Ctx, account: &Account, object: &Map<String, Value>) -> Resu
         ));
     }
     let release_at = release_time(object.get("envelope"))?;
-    let message = crate::outgoing::without_bcc(&data);
+    let message = rmail_common::draft_protection::for_sending(data)
+        .map_err(|error| set_error("forbiddenToSend", error.to_string()))?;
+    let message = crate::outgoing::without_private(&message);
     let mail_root = ctx.mail_root();
     let user = ctx.user.address.clone();
     let id = new_id("S");

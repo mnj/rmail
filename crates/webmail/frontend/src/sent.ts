@@ -1,0 +1,16 @@
+// What the user has to know about a message that went out, when the mailbox
+// did not follow.
+import type { SendResult } from './types';
+
+/** What is not as it should be in Sent and Drafts, if anything. The message itself is out, or waits to be sent. */
+export function leftBehind({ scheduled, saved_copy, draft_left, tidied_later }: SendResult, encrypted: boolean): string | undefined {
+  if (saved_copy && !draft_left) return undefined;
+  const out = scheduled ? 'The message is waiting to be sent' : 'The message was sent';
+  const draft = encrypted ? 'its unencrypted draft is' : 'its draft is';
+  if (tidied_later) {
+    const open = [!saved_copy && 'it is not in Sent yet', draft_left && `${draft} still in Drafts`].filter(Boolean).join(', and ');
+    return `${out}, but the mailbox is busy: ${open}. That is tried again for half an hour; do not send it twice.`;
+  }
+  const left = [!saved_copy && 'no copy could be kept in Sent', draft_left && `${draft} still in Drafts`].filter(Boolean).join(', and ');
+  return `${out}, but ${left}.${draft_left ? (encrypted ? ' Delete the draft yourself.' : ' That is all there is of it now.') : ''}`;
+}

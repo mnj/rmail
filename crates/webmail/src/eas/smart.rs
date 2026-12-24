@@ -15,7 +15,7 @@ use rmail_common::jmap::mime::{self as parts, BodyPart};
 use rmail_common::mime;
 
 use super::oof::html_of;
-use crate::outgoing::{fields, is_field, with_crlf, without_bcc};
+use crate::outgoing::{fields, is_field, with_crlf, without_private};
 
 /// The most of an original that is quoted; the rest is cut off, as the
 /// message it is in has a size limit too.
@@ -267,7 +267,7 @@ fn as_text_at(message: &[u8], depth: usize) -> String {
 /// The device's message with the original attached, but for whom it was
 /// secretly sent to: that is for its sender alone.
 pub(super) fn forward(message: &[u8], original: &[u8]) -> Vec<u8> {
-    let original = &without_bcc(original)[..];
+    let original = &without_private(original)[..];
     let (all, rest) = fields(message);
     let (entity, top): (Vec<&[u8]>, Vec<&[u8]>) = all
         .into_iter()

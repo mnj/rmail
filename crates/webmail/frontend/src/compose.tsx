@@ -3,7 +3,9 @@ import { flushSync } from 'react-dom';
 import { CalendarClock, ChevronDown, Link2, Lock, Minus, Paperclip, PenSquare, Send, Sparkles, Trash2, Type, X } from 'lucide-react';
 import { FileListing, Linked, uploadAsLink } from './filelinks';
 import { Crypto } from './crypto/hook';
-import { Security, Technology, protect, technologies } from './crypto/compose';
+import { Chosen, Technology, encrypts, protect, technologies } from './crypto/compose';
+import { cleanHtml, fetchRaw } from './crypto/content';
+import { changedNote, isSealed, openDraft, protectionOf, uploadsOf } from './crypto/draft';
 import { REWRITE_STYLES, RewriteStyle, assist, attachTextareaGhost, ghostTextPlugin, insertIntoTextarea } from './assist';
 import { EditorHandle, EditorPlugin, RichEditor, escapeHtml, textToHtml } from './editor';
 import {
@@ -11,6 +13,7 @@ import {
 } from './types';
 import { Stored, Upload, filesAfterSave } from './draftfiles';
 import { answerTo } from './mail/sender';
+import { leftBehind } from './sent';
 import { useBack } from './ui';
 
 /** Until the server's own limit is known. */
@@ -35,6 +38,8 @@ export type ComposeSeed = {
   format?: Format;
   in_reply_to?: string; references?: string;
   stored?: Stored[];
+  /** Files that are nowhere on the server as they are. */
+  uploads?: Upload[];
   source?: { folder: string; uid: number; kind: 'reply' | 'forward' };
   /** The saved draft this continues, its folder and the UIDVALIDITY of that. */
   draft_uid?: number;
@@ -42,6 +47,9 @@ export type ComposeSeed = {
   draft_folder?: string;
   /** What to say about it at the start. */
   note?: string;
+  /** How a draft is to be protected, and what to say about that. */
+  security?: Chosen; technology?: Technology | null;
+  changed?: string;
 };
 
 /**
@@ -50,10 +58,13 @@ export type ComposeSeed = {
  */
 export type Typed = {
   to: string; cc: string; bcc: string; subject: string; format: Format; text: string; html: string;
-  identityId: string; security: Security; technology: Technology | null;
+  identityId: string; security: Chosen; technology: Technology | null;
   uploads: Upload[]; stored: Stored[]; links: Linked[];
   draft: { uid?: number; uidvalidity?: number; folder?: string }; drafts: Set<string>;
 };
+
+/** A message being written whose window goes with the session, and whose it is. */
+export type Writing = { address: string; seed: ComposeSeed; typed: Typed };
 
 const prefixed = (subject: string, prefix: 'Re' | 'Fwd') =>
   new RegExp(`^${prefix}:`, 'i').test(subject.trim()) ? subject.trim() : `${prefix}: ${subject.trim()}`;
@@ -101,15 +112,26 @@ export async function forwardSeed(api: Api, message: MessageDetail, folder: stri
   };
 }
 
-/** Continue editing a saved draft, in the format it was saved in. */
-export async function draftSeed(api: Api, message: MessageDetail, folder: string): Promise<ComposeSeed> {
+/** Continue editing a saved draft, in the format it was saved in and to be protected as was chosen. */
+export async function draftSeed(api: Api, message: MessageDetail, folder: string, crypto: Crypto): Promise<ComposeSeed> {
+  const seed: ComposeSeed = {
+    to: message.to, cc: message.cc, bcc: message.bcc, subject: message.subject,
+    in_reply_to: message.in_reply_to || undefined, references: message.references || undefined,
+    draft_uid: message.uid, draft_uidvalidity: message.uidvalidity, draft_folder: folder,
+    changed: changedNote(message),
+  };
+  if (isSealed(message)) {
+    const { shown, signed } = await openDraft(crypto, message, () => fetchRaw(folder, message.uid));
+    return {
+      ...seed, ...protectionOf(message, signed),
+      text: shown.text, html: shown.html ? cleanHtml(shown) : undefined, format: shown.html ? 'html' : 'text', uploads: uploadsOf(shown),
+    };
+  }
   const html = message.html_body ? await sourceHtml(api, folder, message.uid, true) : null;
   return {
-    to: message.to, cc: message.cc, bcc: message.bcc, subject: message.subject, text: message.text_body,
-    html: html ?? undefined, format: html ? 'html' : 'text',
-    in_reply_to: message.in_reply_to || undefined, references: message.references || undefined,
+    ...seed, ...protectionOf(message),
+    text: message.text_body, html: html ?? undefined, format: html ? 'html' : 'text',
     stored: message.attachments.map((a) => ({ folder, uid: message.uid, index: a.index, filename: a.filename, size: a.size })),
-    draft_uid: message.uid, draft_uidvalidity: message.uidvalidity, draft_folder: folder,
   };
 }
 
@@ -267,8 +289,8 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
   typed?: Typed;
   prefs: ComposePrefs; identities: Identity[];
   onClose: (note?: string) => void;
-  /** Sent, or saved; `replaced` is the draft that is gone with it. */
-  onSent: (result?: SendResult, replaced?: number) => void;
+  /** Sent, or saved; `replaced` is the draft that is gone with it, `problem` what did not go with it. */
+  onSent: (result?: SendResult, replaced?: number, problem?: string) => void;
   /** Put aside: only a bar shows, and everything is kept. */
   minimized: boolean; onMinimize: (minimized: boolean) => void;
   /** It covers the screen (a phone), so Back puts it aside. */
@@ -281,9 +303,10 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
   /** Whose keys were in use when this was begun: with others nothing is encrypted without a word. */
   const seenKeys = useRef(crypto?.state?.publicKeys);
   seenKeys.current ??= crypto?.state?.publicKeys;
-  const [security, setSecurity] = useState<Security>(typed?.security ?? 'none');
-  const [technology, setTechnology] = useState<Technology | null>(typed?.technology ?? null);
-  const tech: Technology | undefined = technology && kinds.includes(technology) ? technology : kinds[0];
+  const [security, setSecurity] = useState<Chosen>(typed?.security ?? seed.security ?? 'none');
+  /** The kind of key it was chosen with; another one is only used when the user says so. */
+  const [technology, setTechnology] = useState<Technology | null>(typed ? typed.technology : seed.technology ?? null);
+  const gone = kinds.length > 0 && technology !== null && !kinds.includes(technology);
   const defaultIdentity = identities.find((i) => i.email.toLowerCase() === from.toLowerCase()) || identities[0];
   const [identityId, setIdentityId] = useState(typed?.identityId ?? (defaultIdentity?.id || ''));
   const identity = identities.find((i) => i.id === identityId);
@@ -301,7 +324,7 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
     return signatureText(defaultIdentity) + (seed.text || '');
   });
   const initialHtml = useRef(typed ? typed.html : isDraft ? seed.html || textToHtml(seed.text || '') : `<div><br></div>${signatureHtml(defaultIdentity)}${seed.html || ''}`);
-  const [uploads, setUploads] = useState<Upload[]>(typed?.uploads ?? []);
+  const [uploads, setUploads] = useState<Upload[]>(typed?.uploads ?? seed.uploads ?? []);
   // Files too large to attach, sent as download links instead.
   const [linkSettings, setLinkSettings] = useState<FileListing | null>(null);
   const [links, setLinks] = useState<Linked[]>(typed?.links ?? []);
@@ -314,6 +337,7 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
   const draftUid = draft.uid;
   const [busy, setBusy] = useState<'send' | 'draft' | null>(null);
   const noteId = useId();
+  const draftNoteId = useId();
   const [error, setError] = useState('');
   const [savedAt, setSavedAt] = useState<Date | null>(null);
   const [laterOpen, setLaterOpen] = useState(false);
@@ -432,6 +456,7 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
     attachments: uploads.map(({ filename, content_type, data }) => ({ filename, content_type, data })),
     stored_attachments: stored.map(({ folder, uid, index }) => ({ folder, uid, index })),
     source: seed.source, draft_uid: draftUid, draft_uidvalidity: draft.uidvalidity,
+    protection: { security, technology },
   });
 
   const maxBytes = prefs.max_attachment_bytes ?? DEFAULT_MAX_BYTES;
@@ -496,11 +521,12 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
     setLaterOpen(false);
     try {
       const timing = sendAt ? { send_at: Math.floor(sendAt.getTime() / 1000) } : prefs.undo_seconds > 0 ? { delay: prefs.undo_seconds } : {};
-      const entity = security === 'none' ? undefined : await protect(crypto, payload(), security, tech, seenKeys);
+      const entity = security === 'none' ? undefined : await protect(crypto, payload(), security, technology, seenKeys);
       const result = await api<SendResult>('/api/send', { method: 'POST', body: JSON.stringify({ ...payload(), ...timing, ...(entity ? { entity } : {}) }) });
       savedRevision.current = revision.current;
-      onSent(result, draftUid);
-      onClose(result.scheduled ? undefined : 'Message sent');
+      const problem = leftBehind(result, encrypts(security));
+      onSent(result, draftUid, problem);
+      onClose(result.scheduled || problem ? undefined : 'Message sent');
     } catch (err) {
       if ((err as Error).message !== 'cancelled') setError((err as Error).message);
     } finally {
@@ -782,6 +808,7 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
       )}
       {dragging && <div className="drop-hint" aria-hidden="true"><Paperclip size={18} />Drop files to attach (images dropped in the text are placed inline)</div>}
       {error && <p className="error compose-error" role="alert">{error}</p>}
+      {(seed.changed || encrypts(security)) && <p className="draft-note" id={draftNoteId}>{seed.changed} {encrypts(security) && 'The draft is kept unencrypted until you send.'}</p>}
       <footer>
         <span className="send-group menu-anchor">
           <button className="primary" disabled={busy !== null || linking !== null} onClick={() => send()} title={`Send (${mod}Enter)`}><Send size={14} />{busy === 'send' ? 'Sending…' : 'Send'}</button>
@@ -814,24 +841,32 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
         {(kinds.length > 0 || security !== 'none') && (
           <span className={`compose-security ${security !== 'none' ? 'on' : ''}`}>
             <Lock size={14} aria-hidden="true" />
-            <select aria-label="Sign or encrypt" value={security} onChange={(e) => setSecurity(e.target.value as Security)}>
+            <select aria-label="Sign or encrypt" value={security} aria-describedby={seed.changed || encrypts(security) ? draftNoteId : undefined} onChange={(e) => {
+              setSecurity(e.target.value as Chosen);
+              setTechnology(technology ?? kinds[0] ?? null);
+              touch();
+            }}>
+              {security === 'ask' && <option value="ask" disabled>Choose…</option>}
               <option value="none">Not signed</option>
               <option value="sign">Sign</option>
               <option value="encrypt">Encrypt</option>
               <option value="sign-encrypt">Sign and encrypt</option>
             </select>
-            {kinds.length > 1 && security !== 'none' && (
-              <select aria-label="With" value={tech} onChange={(e) => setTechnology(e.target.value as Technology)}>
-                <option value="pgp">OpenPGP</option>
-                <option value="smime">S/MIME</option>
+            {(kinds.length > 1 || gone) && security !== 'none' && security !== 'ask' && (
+              <select aria-label="With" value={technology ?? ''} onChange={(e) => { setTechnology(e.target.value as Technology); touch(); }}>
+                {!technology && <option value="" disabled>Choose…</option>}
+                {([['pgp', 'OpenPGP'], ['smime', 'S/MIME']] as const).filter(([kind]) => kinds.includes(kind) || kind === technology).map(([kind, name]) => (
+                  <option key={kind} value={kind} disabled={!kinds.includes(kind)}>{name}{kinds.includes(kind) ? '' : ' (no key)'}</option>
+                ))}
               </select>
             )}
           </span>
         )}
-        <span className="spacer" />
-        <span className="save-state muted small">{busy === 'draft' ? 'Saving…' : savedAt ? `Saved ${savedAt.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })}` : ''}</span>
-        <button className="secondary" disabled={busy !== null || linking !== null} onClick={() => saveDraft(false)} title={`Save draft (${mod}S)`}>Save draft</button>
-        <button className="icon" aria-label="Discard" title="Discard" onClick={discard}><Trash2 size={16} /></button>
+        <span className="compose-end">
+          <span className="save-state muted small">{busy === 'draft' ? 'Saving…' : savedAt ? `Saved ${savedAt.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })}` : ''}</span>
+          <button className="secondary" disabled={busy !== null || linking !== null} onClick={() => saveDraft(false)} title={`Save draft (${mod}S)`}>Save draft</button>
+          <button className="icon" aria-label="Discard" title="Discard" onClick={discard}><Trash2 size={16} /></button>
+        </span>
       </footer>
     </div>
   </>;

@@ -9,7 +9,7 @@
 
 use std::path::Path;
 
-use rmail_common::{classifier_store, imap_state};
+use rmail_common::{classifier_store, draft_protection, imap_state};
 
 /// Where the header section ends: the end of its last line.
 fn head_end(message: &[u8]) -> usize {
@@ -55,13 +55,16 @@ pub(crate) fn is_field(field: &[u8], name: &str) -> bool {
         })
 }
 
-/// The message without its Bcc fields (nor those of a resent message),
-/// which recipients must not see.
-pub(crate) fn without_bcc(message: &[u8]) -> Vec<u8> {
+/// The message without the fields that are for its author alone: Bcc (also
+/// that of a resent message), and how a draft is to be protected.
+pub(crate) fn without_private(message: &[u8]) -> Vec<u8> {
     let (fields, rest) = fields(message);
     let mut out = Vec::with_capacity(message.len());
     for field in fields {
-        if !is_field(field, "Bcc") && !is_field(field, "Resent-Bcc") {
+        if !["Bcc", "Resent-Bcc", draft_protection::HEADER]
+            .iter()
+            .any(|private| is_field(field, private))
+        {
             out.extend_from_slice(field);
         }
     }
@@ -157,15 +160,15 @@ mod tests {
         // Latin-1 in the header and the body, and a folded Bcc.
         let message = b"From: a@x.test\r\nSubject: K\xF8b\r\nBCC: one@x.test,\r\n two@x.test\r\nX-Bcc: kept\r\n\r\nBcc: in the text \xE6\xF8\xE5\x00\r\n\r\nend";
         assert_eq!(
-            without_bcc(message),
+            without_private(message),
             b"From: a@x.test\r\nSubject: K\xF8b\r\nX-Bcc: kept\r\n\r\nBcc: in the text \xE6\xF8\xE5\x00\r\n\r\nend"
         );
-        assert_eq!(without_bcc(b"Bcc: a@x.test\n\nhi\n"), b"\nhi\n");
-        assert_eq!(without_bcc(b"To: a\nBcc: b"), b"To: a\n");
-        assert_eq!(without_bcc(b""), b"");
+        assert_eq!(without_private(b"Bcc: a@x.test\n\nhi\n"), b"\nhi\n");
+        assert_eq!(without_private(b"To: a\nBcc: b"), b"To: a\n");
+        assert_eq!(without_private(b""), b"");
         // Without headers, and mixed line ends.
-        assert_eq!(without_bcc(b"\r\nBcc: x\r\n"), b"\r\nBcc: x\r\n");
-        assert_eq!(without_bcc(b"Bcc : a\r\nTo: b\n\r\nx"), b"To: b\n\r\nx");
+        assert_eq!(without_private(b"\r\nBcc: x\r\n"), b"\r\nBcc: x\r\n");
+        assert_eq!(without_private(b"Bcc : a\r\nTo: b\n\r\nx"), b"To: b\n\r\nx");
     }
 
     #[test]

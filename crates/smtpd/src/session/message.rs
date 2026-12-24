@@ -4,6 +4,7 @@
 use anyhow::Result;
 use bytes::Bytes;
 use rmail_common::config::ScannerFailureAction;
+use rmail_common::draft_protection;
 use rmail_common::mail_auth::AuthenticationResults;
 use rmail_common::message_trace::{Facts, Outcome};
 use rmail_common::metrics;
@@ -23,6 +24,9 @@ use crate::protocol::{self, Announced, MailBody};
 use crate::{MAX_DATA_LINE_BYTES, SmtpService};
 
 const NO_MEMORY: &str = "452 4.3.1 Too many large messages are being received, try again later";
+
+/// A mail app sent a draft that webmail was to sign or encrypt.
+const NOT_PROTECTED: &str = "554 5.7.1 This draft is to be signed or encrypted, as chosen in webmail: send it from there, or choose \"Not signed\" there first";
 
 /// How the client sends (part of) the message.
 pub(super) enum Chunk<'a> {
@@ -472,6 +476,9 @@ impl Session {
             return Err("554 5.6.0 Message has more than one From header field");
         }
         data = trace_headers::strip_forged(data, crate::server_hostname());
+        if self.submitting() {
+            data = draft_protection::for_sending(data).map_err(|_| NOT_PROTECTED)?;
+        }
         // RFC 6409 section 8. The message is signed when it is queued, so
         // what is added here is covered.
         if self.submitting() {

@@ -4614,6 +4614,52 @@ async fn burl_refuses_urls_the_client_may_not_send() {
     assert!(inbox_messages(&mail_root).is_empty());
 }
 
+/// A mail app may send a draft that was written in webmail.
+#[tokio::test]
+async fn a_draft_is_submitted_as_webmail_was_to_protect_it() {
+    // Not user@, whose messages of a minute the other tests need.
+    let auth = "AUTH PLAIN AHBvc3RtYXN0ZXJAZXhhbXBsZS50ZXN0AHBhc3N3b3Jk\r\n";
+    let encrypted = "Content-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=b\r\n\r\n--b--\r\n";
+    let plain = "\r\nHello.\r\n";
+    for (choice, body, sent) in [
+        ("encrypt; pgp", plain, false),
+        ("sign", plain, false),
+        ("later", plain, false),
+        ("encrypt; pgp", encrypted, true),
+        ("none", plain, true),
+    ] {
+        let (td, mail_root, db_path) = setup_mailbox();
+        let message = format!(
+            "From: postmaster@example.test\r\nSubject: Boats\r\nx-rmail-draft-protection:\r\n {choice}\r\n{body}"
+        );
+        let transaction = "MAIL FROM:<postmaster@example.test>\r\nRCPT TO:<user@example.test>\r\n";
+        let input = format!(
+            "EHLO c\r\n{auth}{transaction}DATA\r\n{message}.\r\n{transaction}BDAT {} LAST\r\n{message}QUIT\r\n",
+            message.len()
+        );
+        let (responses, _td) = submit(
+            input,
+            SecurityConfig::default(),
+            td,
+            mail_root.clone(),
+            db_path,
+        )
+        .await;
+        let refused = responses
+            .iter()
+            .filter(|line| line.starts_with("554 5.7.1 This draft is to be signed or encrypted"))
+            .count();
+        assert_eq!(refused, if sent { 0 } else { 2 }, "{choice}: {responses:?}");
+        let delivered = inbox_messages(&mail_root);
+        assert_eq!(delivered.len(), 2 - refused, "{choice}: {responses:?}");
+        for message in delivered {
+            let message = String::from_utf8_lossy(&message).to_ascii_lowercase();
+            assert!(message.contains("subject: boats"), "{message}");
+            assert!(!message.contains("x-rmail-draft"), "{message}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn burl_needs_an_authenticated_submission_session() {
     let (td, mail_root, db_path) = setup_drafts();

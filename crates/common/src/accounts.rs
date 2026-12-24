@@ -1003,6 +1003,7 @@ mod tests {
         ("common/src/classifier_store.rs", "account"),
         ("common/src/search_index.rs", "account"),
         ("webmail/src/api/crypto.rs", "account"),
+        ("webmail/src/api/draft_choices.rs", "account"),
         ("webmail/src/webdav.rs", "account"),
         ("webmail/src/eas/state.rs", "account"),
         // Message tracking has a retention time of its own.

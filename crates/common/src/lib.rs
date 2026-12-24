@@ -34,6 +34,7 @@ pub mod dns;
 pub mod dnsbl;
 pub mod dnscheck;
 pub mod domain;
+pub mod draft_protection;
 pub mod etrn;
 pub mod feedback;
 pub mod folder_sync;

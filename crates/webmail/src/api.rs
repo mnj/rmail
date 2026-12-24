@@ -31,12 +31,14 @@ use rmail_common::mime::{
 
 use rmail_common::signed::{Beside, unseal};
 
+mod after_sending;
 pub(crate) mod assist;
 mod bookings;
 mod calendars;
 mod compose;
 pub(crate) mod contacts;
 mod crypto;
+mod draft_choices;
 pub(crate) mod events;
 mod files;
 pub(crate) mod invitations;
@@ -800,6 +802,9 @@ struct MessageDetail {
     /// What the message holds that no signature covers.
     #[serde(skip_serializing_if = "Option::is_none")]
     beside: Option<Beside>,
+    /// How a draft is to be protected when it is sent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    draft_protection: Option<draft_choices::DraftProtection>,
 }
 
 #[derive(Deserialize)]
@@ -1700,6 +1705,18 @@ async fn message_detail(
         let decoration =
             organize::decoration(&state.mail_root, &session.domain, &session.localpart, None);
         let labels = labels_for(&decoration.labels, &message.flags);
+        let is_draft = info.special_use.as_deref() == Some("\\Drafts") && !location.shared;
+        let draft_protection = if is_draft {
+            let drafts = draft_choices::Drafts {
+                root: &state.mail_root,
+                domain: &session.domain,
+                local: &session.localpart,
+                folder: &folder,
+            };
+            draft_choices::of_draft(drafts, uid, &bytes)?
+        } else {
+            draft_choices::said_in(&bytes)
+        };
         Ok(MessageDetail {
             uidvalidity: info.uidvalidity,
             uid: message.uid,
@@ -1723,6 +1740,7 @@ async fn message_detail(
             booking,
             protection,
             beside: unsealed.beside(),
+            draft_protection,
             signed_digest: unsealed.digest,
             signed_block: unsealed.block,
             has_remote_content: parsed.html_body.as_deref().is_some_and(has_remote_content),
@@ -1964,15 +1982,29 @@ async fn bulk(
             }
             _ => None,
         };
-        if let Some(target) = &destination {
+        let moved = if let Some(target) = &destination {
             if !folders.iter().any(|f| &f.name == target) {
                 imap_state::create_folder(root, domain, local, target)?;
             }
-            let moved = transfer(root, domain, local, input.listed(&folder), target)?;
-            return Ok(Ok(Some(moved)));
-        }
-        if input.action == "delete" {
-            let moved = delete_or_trash(root, domain, local, input.listed(&folder))?;
+            let listed = input.listed(&folder);
+            Some(transfer(root, domain, local, listed, target)?)
+        } else if input.action == "delete" {
+            let listed = input.listed(&folder);
+            Some(delete_or_trash(root, domain, local, listed)?)
+        } else {
+            None
+        };
+        if let Some(moved) = moved {
+            if special("\\Drafts", "Drafts").as_deref() == Some(&folder[..]) {
+                // Gone by the user's hand, not changed by another program.
+                let drafts = draft_choices::Drafts {
+                    root,
+                    domain,
+                    local,
+                    folder: &folder,
+                };
+                let _ = draft_choices::forget_deleted(drafts, &moved.done);
+            }
             return Ok(Ok(Some(moved)));
         }
         set_flags(root, domain, local, &folder, &input)?;

@@ -3,7 +3,7 @@
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { KeyRound } from 'lucide-react';
-import { useBusyTurn } from '../connection';
+import { retryDelay, useBusyTurn, useOffline } from '../connection';
 import { Api } from '../types';
 import { Modal } from '../ui';
 import * as keys from './keys';
@@ -58,10 +58,13 @@ export function useCrypto(api: Api, address: string): [Crypto, React.ReactNode] 
   const [asking, setAsking] = useState<{ key: keys.OwnKey; resolve: (ok: boolean) => void } | null>(null);
   const queue = useRef(Promise.resolve(true));
   const loads = useRef({ asked: 0, got: 0, at: 0 });
+  /** How often in a row they could not be loaded. */
+  const [failed, setFailed] = useState(0);
   const latest = useCallback(async () => {
     const mine = (loads.current.asked += 1);
     loads.current.at = Date.now();
-    const next = await keys.load(api, address);
+    const next = await keys.load(api, address).catch((err) => { setFailed((n) => n + 1); throw err; });
+    setFailed(0);
     // An answer that was overtaken says less than what is there; the same again changes nothing.
     if (mine > loads.current.got) {
       loads.current.got = mine;
@@ -79,6 +82,14 @@ export function useCrypto(api: Api, address: string): [Crypto, React.ReactNode] 
   // The mailbox may have been too busy to say which keys there are.
   const turn = useBusyTurn();
   useEffect(() => { if (turn) latest().catch(() => undefined); }, [latest, turn]);
+  // Or not be reached: while nobody knows which there are, that is asked again.
+  const offline = useOffline();
+  const unknown = state === null;
+  useEffect(() => {
+    if (!unknown || !failed || offline) return;
+    const timer = window.setTimeout(() => { latest().catch(() => undefined); }, retryDelay(failed));
+    return () => window.clearTimeout(timer);
+  }, [latest, unknown, failed, offline]);
   const ask = useCallback<keys.AskPassphrase>((key) => {
     // One prompt at a time.
     const next = queue.current.then(() => keys.isUnlocked(key.id) || new Promise<boolean>((resolve) => setAsking({ key, resolve })));

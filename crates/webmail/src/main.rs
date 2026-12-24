@@ -26,6 +26,8 @@ mod busy_tests;
 #[cfg(test)]
 mod connection_tests;
 mod dav;
+#[cfg(test)]
+mod draft_tests;
 mod eas;
 mod jmap;
 mod message_body;

@@ -4,54 +4,22 @@
 // "valid signature" of its own, but not there.
 
 import { ReactNode, useEffect, useMemo, useRef, useState } from 'react';
-import DOMPurify from 'dompurify';
 import { Download, Info, Lock, ShieldAlert, ShieldCheck, ShieldQuestion, Unlock } from 'lucide-react';
 import { MessageFrame, TextMessage } from '../mail/frame';
 import { MessageDetail, formatSize } from '../types';
 import { Banner } from '../ui';
+import { CONTENT_CSP, cleanHtml, fetchRaw } from './content';
 import { details } from './details';
 import { Crypto } from './hook';
 import { keep } from './keep';
 import * as keys from './keys';
-import { MAX_LAYERS, Shown, bytesToBinary } from './mime';
+import { MAX_LAYERS, Shown } from './mime';
 import { Layer, Opened, open } from './open';
 import { UnreadLines } from './unread';
 
 const ENCRYPTED = new Set(['pgp-encrypted', 'smime-encrypted', 'pgp-inline']);
 /** Content inside its signature takes as long to read as it is large: from here on only when asked. */
 const LARGE = 5 * 1024 * 1024;
-
-// No decrypted content may load anything (EFAIL-style exfiltration, read
-// receipts): a strict policy in the document, and the attributes and
-// elements that would load removed besides.
-const DOCUMENT_CSP = "default-src 'none'; img-src data: blob:; style-src 'unsafe-inline'; font-src data:; media-src 'none'; form-action 'none'";
-const purifier = DOMPurify(window);
-purifier.addHook('uponSanitizeAttribute', (_node, data) => {
-  // Nothing decrypted loads from elsewhere (no tracking, nothing leaks).
-  if ((data.attrName === 'src' || data.attrName === 'background') && !/^(data:|blob:)/i.test(data.attrValue)) data.keepAttr = false;
-  if (data.attrName === 'style' && /url\s*\(/i.test(data.attrValue)) data.keepAttr = false;
-});
-
-function htmlDocument(html: string, shown: Shown): string {
-  let body = html;
-  for (const attachment of shown.attachments) {
-    if (!attachment.contentId) continue;
-    const url = `data:${attachment.mimeType};base64,${btoa(bytesToBinary(attachment.content))}`;
-    body = body.split(`cid:${attachment.contentId}`).join(url);
-  }
-  const clean = purifier.sanitize(body, {
-    WHOLE_DOCUMENT: false,
-    FORBID_TAGS: ['form', 'input', 'button', 'textarea', 'select', 'iframe', 'object', 'embed', 'meta', 'link', 'base', 'script', 'style', 'video', 'audio', 'source', 'picture'],
-    FORBID_ATTR: ['srcset', 'poster', 'background', 'ping', 'formaction'],
-  });
-  return `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${DOCUMENT_CSP}"><base target="_blank"><style>body{font-family:system-ui,sans-serif;margin:0;padding:0 2px;overflow-wrap:anywhere}img{max-width:100%;height:auto}</style></head><body>${clean}</body></html>`;
-}
-
-async function fetchRaw(folder: string, uid: number): Promise<string> {
-  const res = await fetch(`/api/folders/${encodeURIComponent(folder)}/messages/${uid}/raw`, { credentials: 'same-origin', headers: { 'X-Rmail-Webmail': '1' } });
-  if (!res.ok) throw new Error('The message could not be loaded.');
-  return bytesToBinary(new Uint8Array(await res.arrayBuffer()));
-}
 
 /** The layers with the name of each, where there are several of a kind to tell apart. */
 function named(layers: Layer[], waits: boolean): { layer: Layer; name: string }[] {
@@ -120,9 +88,11 @@ function AttachmentLinks({ shown }: { shown: Shown }) {
   );
 }
 
+const htmlDocument = (shown: Shown) => `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${CONTENT_CSP}"><base target="_blank"><style>body{font-family:system-ui,sans-serif;margin:0;padding:0 2px;overflow-wrap:anywhere}img{max-width:100%;height:auto}</style></head><body>${cleanHtml(shown)}</body></html>`;
+
 /** Cleaned once: the frame loads again when its text changes. */
 function DecryptedFrame({ shown }: { shown: Shown }) {
-  const html = useMemo(() => htmlDocument(shown.html!, shown), [shown]);
+  const html = useMemo(() => htmlDocument(shown), [shown]);
   return <MessageFrame html={html} title="Decrypted message" />;
 }
 

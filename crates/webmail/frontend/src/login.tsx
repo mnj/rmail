@@ -37,7 +37,7 @@ export function restorePlace() {
   } catch { /* storage unavailable */ }
 }
 
-export function Login({ api, onSession }: { api: Api; onSession: (session: Session) => void }) {
+export function Login({ api, onSession, note }: { api: Api; onSession: (session: Session) => void; note?: string }) {
   const [address, setAddress] = useState('');
   const [password, setPassword] = useState('');
   const [code, setCode] = useState('');
@@ -81,6 +81,7 @@ export function Login({ api, onSession }: { api: Api; onSession: (session: Sessi
     <main className="login-shell">
       <form className="login-panel" onSubmit={login}>
         <div className="brand"><div className="logo" aria-hidden="true">rM</div><h1>rMail</h1></div>
+        {note && <p className="hint" role="status">{note}</p>}
         <label className="field"><span>Mailbox</span><input value={address} onChange={(e) => setAddress(e.target.value)} type="email" placeholder="you@example.com" autoComplete="username" autoFocus required readOnly={needCode} /></label>
         <label className="field"><span>Password</span><input value={password} onChange={(e) => setPassword(e.target.value)} type="password" autoComplete="current-password" disabled={needCode} required /></label>
         {needCode && (

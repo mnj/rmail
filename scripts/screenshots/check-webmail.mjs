@@ -123,7 +123,7 @@ const changed = (() => {
   return `${head}\r\n\r\n${data.toString('base64').replace(/.{64}/g, '$&\r\n')}`;
 })();
 /** The same with OpenPGP, by a key for all of `userIDs`. */
-const { createCleartextMessage, createMessage, encrypt, generateKey, readKey, readMessage, sign } = await import('../../crates/webmail/frontend/node_modules/openpgp/dist/node/openpgp.mjs');
+const { createCleartextMessage, createMessage, decrypt, encrypt, generateKey, readKey, readMessage, sign } = await import('../../crates/webmail/frontend/node_modules/openpgp/dist/node/openpgp.mjs');
 async function pgpKey(...userIDs) {
   const { privateKey, publicKey } = await generateKey({ userIDs, format: 'object' });
   // The line break before a delimiter is the delimiter's.
@@ -956,6 +956,119 @@ const checks = {
     await ask(page, 'PUT', '/api/crypto', { storage: 'browser' });
     for (const { id } of [first, second]) await ask(page, 'DELETE', `/api/crypto/public-keys/${id}`);
     await context.close(); await other.context.close();
+  },
+
+  /** A draft that is to be signed and encrypted stays that, whatever happens to it: what counts is what its recipient gets. */
+  async guarded() {
+    const { context, page } = await open(desktop);
+    const code = 'The code is 4711.';
+    const bob = await pgpKey({ name: 'Bob', email: 'bob@example.com' });
+    await ask(page, 'PUT', '/api/crypto', { storage: 'server' });
+    await ask(page, 'PUT', '/api/crypto/keys/OWN', { kind: 'pgp', label: 'Alice', data: alices.privateKey });
+    await ask(page, 'PUT', `/api/crypto/public-keys/${bob.id}`, { kind: 'pgp', address: 'bob@example.com', used: ['bob@example.com'], label: 'Bob', data: bob.armored });
+    const settings = await ask(page, 'GET', '/api/compose/settings');
+    await ask(page, 'PUT', '/api/compose/settings', { ...settings, undo_seconds: 10 });
+    await page.reload(); await page.waitForSelector('.message-list .row');
+    const security = '.compose [aria-label="Sign or encrypt"]';
+    const note = '.compose .draft-note:has-text("The draft is kept unencrypted until you send.")';
+    const drafts = async (page) => (await ask(page, 'GET', '/api/folders/Drafts/messages?limit=100')).messages.filter((m) => m.subject === 'Sample guarded');
+    const edit = async (page) => {
+      await go(page, '#/mail/Drafts', '.list-head h1:has-text("Drafts")'); await openRow(page, 'Sample guarded');
+      await page.click('.reader-actions button:has-text("Edit draft")'); await page.waitForSelector('.compose .editor-root');
+    };
+    const intact = async (page, when) => {
+      expect(await page.inputValue(security) === 'sign-encrypt', `${when}, it is to be sent as ${await page.inputValue(security)}`);
+      expect((await page.textContent('.compose .editor-root')).includes(code) && await page.isVisible('.compose >> text=boat.txt'), `${when}, something of it is missing`);
+      expect(await page.isVisible(note), `${when}, it is not said that the draft can be read`);
+    };
+    const close = async (page) => { await page.click('.compose button[aria-label^=Close]'); await page.waitForSelector('.compose', { state: 'detached' }); };
+
+    await page.keyboard.press('c'); await page.waitForSelector('.compose .editor-root');
+    expect(!(await page.isVisible('.compose .draft-note')), 'a message like any other has a note about its draft');
+    await page.fill('.compose [aria-label=To]', 'bob@example.com'); await page.fill('.compose label:has-text("Subject") input', 'Sample guarded');
+    await page.click('.compose .editor-root'); await page.keyboard.type(code);
+    await page.setInputFiles('.compose input[type=file]:not([accept])', { name: 'boat.txt', mimeType: 'text/plain', buffer: Buffer.from('A boat.') });
+    await page.selectOption(security, 'sign-encrypt'); await page.waitForSelector(note);
+    await lookOver(page, false);
+    await close(page);
+
+    // On another computer, which does not get the keys at first.
+    const other = await open(desktop);
+    await other.page.route('**/api/crypto', (route) => route.abort()); provoked = /ERR_FAILED/;
+    await other.page.reload(); await other.page.waitForSelector('.message-list .row');
+    await edit(other.page); await intact(other.page, 'without the keys');
+    await other.page.click('.compose button:has-text("Send")'); await other.page.waitForSelector('.compose >> text=Your keys could not be loaded yet. Nothing was sent');
+    await other.page.unroute('**/api/crypto'); provoked = null;
+    await close(other.page);
+    // Another program writes the draft anew, as they do.
+    const [before] = await drafts(page);
+    await go(other.page, '#/mail/INBOX', '.list-head h1:has-text("Inbox")');
+    const login = { Authorization: `Basic ${Buffer.from(`alice@example.com:${password}`).toString('base64')}`, 'Content-Type': 'application/json' };
+    const changed = await page.evaluate(async ([login, text]) => {
+      const session = await (await fetch('/jmap/session', { headers: login })).json();
+      const accountId = Object.keys(session.accounts)[0];
+      const call = async (name, args) => (await (await fetch('/jmap/api/', { method: 'POST', headers: login, body: JSON.stringify({ using: ['urn:ietf:params:jmap:core', 'urn:ietf:params:jmap:mail'], methodCalls: [[name, { accountId, ...args }, '0']] }) })).json()).methodResponses[0][1];
+      const { ids } = await call('Email/query', { filter: { subject: 'Sample guarded', hasKeyword: '$draft' } });
+      const [old] = (await call('Email/get', { ids, properties: ['mailboxIds', 'to', 'subject', 'attachments'] })).list;
+      const now = { mailboxIds: old.mailboxIds, keywords: { $draft: true }, from: [{ email: 'alice@example.com' }], to: old.to, subject: old.subject, bodyValues: { a: { value: `<p>${text} Changed.</p>` } }, htmlBody: [{ partId: 'a', type: 'text/html' }], attachments: old.attachments.map(({ blobId, name, type }) => ({ blobId, name, type })) };
+      return call('Email/set', { create: { now }, destroy: ids });
+    }, [login, code]);
+    expect(changed.created?.now && changed.destroyed?.length === 1, `the draft is not written anew: ${JSON.stringify(changed)}`);
+    const [after] = await drafts(page);
+    expect(after && after.uid !== before.uid, 'the draft is still the one before');
+    await other.page.reload(); await other.page.waitForSelector('.message-list .row');
+    await edit(other.page); await intact(other.page, 'after another program');
+    await other.page.waitForSelector('.compose .draft-note:has-text("Another program changed this draft. It was to be signed and encrypted")');
+    // Sent, taken back before it is out, and sent again.
+    await other.page.click('.compose button:has-text("Send")');
+    await other.page.fill('.dialog input[type=password]', 'demo phrase'); await other.page.click('.dialog button:text-is("Unlock")');
+    await other.page.click('.toast-action:has-text("Undo")'); await other.page.waitForSelector('.compose .editor-root');
+    await intact(other.page, 'after Undo');
+    await other.page.click('.compose .editor-root'); await other.page.keyboard.press('Control+End'); await other.page.keyboard.type(' Twice.');
+    await other.page.click('.compose button:has-text("Send")'); await other.page.waitForSelector('.compose', { state: 'detached' });
+    expect(!(await drafts(page)).length, 'its draft is still there');
+
+    const recipient = await browser.newContext(desktop);
+    const inbox = await recipient.newPage();
+    await inbox.goto(webmail);
+    await inbox.fill('input[autocomplete=username]', 'bob@example.com'); await inbox.fill('input[type=password]', password); await inbox.click('button[type=submit]');
+    await inbox.waitForSelector('.list-head h1:has-text("Inbox")');
+    const got = async () => (await ask(inbox, 'GET', '/api/folders/INBOX/messages?limit=50')).messages.filter((m) => m.subject === 'Sample guarded');
+    for (let i = 0; i < 60 && !(await got()).length; i++) await settle(inbox, 1000);
+    const all = await got();
+    expect(all.length === 1, `Bob got it ${all.length} times`);
+    const raw = await inbox.evaluate(async (uid) => (await fetch(`/api/folders/INBOX/messages/${uid}/raw`, { headers: { 'X-Rmail-Webmail': '1' } })).text(), all[0].uid);
+    expect(!raw.includes('4711') && !/X-Rmail-Draft/i.test(raw), `what is sent says too much: ${raw.slice(0, 2000)}`);
+    const { data, signatures } = await decrypt({ message: await readMessage({ armoredMessage: /-----BEGIN PGP MESSAGE-----[^]*-----END PGP MESSAGE-----/.exec(raw)[0] }), decryptionKeys: bob.privateKey, verificationKeys: await readKey({ armoredKey: alices.publicKey }) });
+    expect(signatures.length === 1 && await signatures[0].verified.catch(() => false), 'it is not signed');
+    expect(data.includes(code) && data.includes('Changed.') && data.includes('Twice.') && data.includes('boat.txt'), `Bob reads ${data}`);
+    await tidy(inbox, 'INBOX'); await tidy(page, 'Sent');
+    await ask(page, 'PUT', '/api/compose/settings', settings);
+    await ask(page, 'DELETE', '/api/crypto/keys/OWN');
+    await ask(page, 'PUT', '/api/crypto', { storage: 'browser' });
+    await ask(page, 'DELETE', `/api/crypto/public-keys/${bob.id}`);
+    await recipient.close(); await other.context.close(); await context.close();
+  },
+
+  /** What is being written when the session ends by itself is there again for the same person only. */
+  async sessionEnds() {
+    const { context, page } = await open(desktop);
+    const begin = async () => {
+      await page.keyboard.press('c'); await page.waitForSelector('.compose .editor-root');
+      await page.fill('.compose label:has-text("Subject") input', 'Sample session');
+      await page.click('.compose .editor-root'); await page.keyboard.type('Half a sentence');
+      await context.clearCookies();
+      // Unless saving the draft has found out already.
+      await page.evaluate(() => document.querySelector('button[aria-label=Refresh]')?.click()); await page.waitForSelector('.login-panel >> text=The message you were writing is kept in this page');
+    };
+    const signIn = async (who) => { await page.fill('input[autocomplete=username]', who); await page.fill('input[type=password]', password); await page.click('button[type=submit]'); await page.waitForSelector('.list-head h1:has-text("Inbox")'); await settle(page); };
+    await begin(); await signIn('alice@example.com');
+    await page.waitForSelector('.compose .editor-root');
+    expect(await page.inputValue('.compose label:has-text("Subject") input') === 'Sample session' && (await page.textContent('.compose .editor-root')).includes('Half a sentence'), 'what was typed is lost');
+    await page.click('.compose button[aria-label=Discard]'); await page.waitForSelector('.compose', { state: 'detached' });
+    await begin(); await signIn('bob@example.com');
+    expect(!(await page.isVisible('.compose')), 'somebody else gets the message');
+    await context.close();
   },
 
   /** An answer goes to everybody a message is from, or says why it goes to nobody. */

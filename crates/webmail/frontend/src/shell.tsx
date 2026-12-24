@@ -1,8 +1,8 @@
 // Everything once signed in: the apps and which is in front, the message
 // being written, and what the views share. Mail itself is in mail/.
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { folderPath, isPassing, isShownElsewhere } from './api';
-import { ComposeHandle, ComposeSeed, ComposeWindow, Typed, draftSeed, forwardSeed, replySeed } from './compose';
+import { ComposeHandle, ComposeSeed, ComposeWindow, Typed, Writing, draftSeed, forwardSeed, replySeed } from './compose';
 import { useBusyTurn, useOffline } from './connection';
 import type { ContactSeed } from './contacts';
 import { useCrypto } from './crypto/hook';
@@ -59,11 +59,17 @@ function useSettings(api: Api, offline: boolean, canSend: boolean) {
   return { prefs, identities, vacation, setVacation, organize, loadCompose, loadOrganize };
 }
 
-export function Shell({ api, address, canSend, files, onLogout }: { api: Api; address: string; canSend: boolean; files: boolean; onLogout: () => void }) {
+export function Shell({ api, address, canSend, files, onLogout, resume, leaving }: {
+  api: Api; address: string; canSend: boolean; files: boolean; onLogout: () => void;
+  /** What was being written here when the session ended, to go on with. */
+  resume?: Writing;
+  /** Where to ask for that. */
+  leaving: React.RefObject<(() => Writing | null) | null>;
+}) {
   const route = useRoute();
   const offline = useOffline();
   const notices = useNotices();
-  const { flash, fail, dismiss } = notices;
+  const { flash, tell, fail, dismiss } = notices;
   const mail = useMail({ api, offline, notices });
   const [crypto, cryptoPrompt] = useCrypto(api, address);
   const { prefs, identities, vacation, setVacation, organize, loadCompose, loadOrganize } = useSettings(api, offline, canSend);
@@ -80,11 +86,16 @@ export function Shell({ api, address, canSend, files, onLogout }: { api: Api; ad
 
   // -- Writing ---------------------------------------------------------------
 
-  const [compose, setCompose] = useState<{ seed: ComposeSeed; id: number } | null>(null);
+  const [compose, setCompose] = useState<{ seed: ComposeSeed; id: number } | null>(resume ? { seed: resume.seed, id: 0 } : null);
   const [minimized, setMinimized] = useState(false);
   const writing = useRef<ComposeHandle>(null);
   /** What was typed in a window that then failed, and which one that was. */
-  const kept = useRef<{ id: number; typed: Typed } | null>(null);
+  const kept = useRef<{ id: number; typed: Typed } | null>(resume ? { id: 0, typed: resume.typed } : null);
+  // Taken back together with the window: another request that ends the session after that has nothing to say.
+  useLayoutEffect(() => {
+    leaving.current = () => (compose && writing.current ? { address, seed: compose.seed, typed: writing.current.typed() } : null);
+    return () => { leaving.current = null; };
+  }, [leaving, address, compose]);
   const composeCount = useRef(0);
   /** What had the focus before the window opened, to give it back. */
   const opener = useRef<Element | null>(null);
@@ -142,7 +153,7 @@ export function Shell({ api, address, canSend, files, onLogout }: { api: Api; ad
     if (alreadyWriting(draftFolder, uid)) return;
     try {
       const detail = await api<MessageDetail>(`${folderPath(draftFolder)}/messages/${uid}`);
-      await startCompose(draftSeed(api, detail, draftFolder));
+      await startCompose(draftSeed(api, detail, draftFolder, crypto));
     } catch (err) {
       fail(err, 'The draft could not be opened');
     }
@@ -150,11 +161,14 @@ export function Shell({ api, address, canSend, files, onLogout }: { api: Api; ad
   }
 
   /** After sending: offer to undo a message that waits (undo send, or send later). */
-  function sent(result?: SendResult, replaced?: number) {
-    mail.draftGone(replaced);
+  function sent(result?: SendResult, replaced?: number, problem?: string) {
+    if (!result?.draft_left) mail.draftGone(replaced);
     mail.mailWritten();
     const scheduled = result?.scheduled;
-    if (!scheduled) return;
+    if (!scheduled) {
+      if (problem) tell(problem);
+      return;
+    }
     const undo = async () => {
       dismiss();
       try {
@@ -165,7 +179,8 @@ export function Shell({ api, address, canSend, files, onLogout }: { api: Api; ad
       }
     };
     const wait = scheduled.send_at - Date.now() / 1000;
-    if (wait <= 120) flash('Sending…', { label: 'Undo', run: undo }, Math.max(3, Math.ceil(wait)));
+    if (problem) tell(problem, { label: 'Undo', run: undo });
+    else if (wait <= 120) flash('Sending…', { label: 'Undo', run: undo }, Math.max(3, Math.ceil(wait)));
     else flash(`Scheduled for ${formatFullDate(scheduled.send_at)}`, { label: 'Undo', run: undo }, 8);
   }
 
@@ -219,7 +234,7 @@ export function Shell({ api, address, canSend, files, onLogout }: { api: Api; ad
         <MailView api={api} mail={mail} address={address} own={ownAddresses(address, identities, mail.folders)} canSend={canSend} offline={offline} hidden={route.view !== 'mail'} composing={compose !== null && !minimized}
           crypto={crypto} organize={organize} awayNote={vacationNote(vacation)} onAway={() => toSettings('away')} onAssistSettings={() => toSettings('organize')}
           onCompose={write} onAnswer={answer}
-          onEditDraft={() => { if (mail.selected && !alreadyWriting(mail.selected.folder, mail.selected.uid)) startCompose(draftSeed(api, mail.selected, mail.selected.folder)); }}
+          onEditDraft={() => { if (mail.selected && !alreadyWriting(mail.selected.folder, mail.selected.uid)) startCompose(draftSeed(api, mail.selected, mail.selected.folder, crypto)); }}
           onSaveContact={(seed) => { setContactSeed(seed); nav().go({ view: 'contacts' }); }} />
         {route.view !== 'mail' && <Part key={route.view} title={viewTitles[route.view]}>{page()}</Part>}
       </main>

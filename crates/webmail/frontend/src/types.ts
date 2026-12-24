@@ -36,6 +36,8 @@ export type MessageDetail = {
   signed_block?: string;
   /** What is in the message besides, for which no signature is. */
   beside?: { text: string; attachments: Attachment[] };
+  /** How a draft is to be protected when it is sent; `ask` when something was chosen, but not known what. */
+  draft_protection?: { security: 'none' | 'sign' | 'encrypt' | 'sign-encrypt' | 'ask'; technology: 'pgp' | 'smime' | null; /** By another program, since it was chosen. */ changed_elsewhere: boolean };
 };
 export type InvitationPerson = { address: string; name: string };
 export type InvitationAttendee = InvitationPerson & { status: string };
@@ -81,7 +83,11 @@ export type ComposePrefs = {
 };
 export type Contact = { name: string; email: string; source: 'contacts' | 'recent' };
 export type Scheduled = { id: string; send_at: number; recipients: string[]; subject: string; problem: string | null; cancellable: boolean; stoppable: boolean };
-export type SendResult = { message_id: string; saved_copy: boolean; scheduled: Scheduled | null };
+export type SendResult = {
+  message_id: string; scheduled: Scheduled | null;
+  /** Whether it is in Sent, whether the draft it was is still there, and whether the server goes on trying to put that right. */
+  saved_copy: boolean; draft_left: boolean; tidied_later: boolean;
+};
 
 /** `Name <address>`, or the address alone. */
 export const formatAddress = (name: string, email: string) =>
