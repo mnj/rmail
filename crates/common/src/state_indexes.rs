@@ -295,13 +295,19 @@ fn finish_within(conn: &Connection, first: Duration, last: Duration) -> Result<b
         while !exists(conn, step.index)? {
             read_ahead(conn, step.table)?;
             if step.index == EMAIL_INDEX && exists(conn, OLD_EMAIL_INDEX)? {
+                hooks::at("schema:old-index");
                 // Dropping an index reads it.
-                read_slowly(
+                let read = read_slowly(
                     conn,
                     "SELECT email_id AS key FROM messages INDEXED BY idx_messages_email_id
                      WHERE email_id > ?1 ORDER BY email_id",
                     Value::Text(String::new()),
-                )?;
+                );
+                match read {
+                    // Another process took this step meanwhile.
+                    Err(_) if !exists(conn, OLD_EMAIL_INDEX)? => continue,
+                    read => read?,
+                }
             }
             let tx = begin(conn)?;
             if within(conn, limit, || step.make(&tx))?.is_some() {

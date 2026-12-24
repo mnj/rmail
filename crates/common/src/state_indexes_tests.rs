@@ -88,6 +88,43 @@ fn fill(root: &Path, count: i64) {
         .unwrap();
 }
 
+/// Work on the indexes of one account, and have another process finish them
+/// when it gets to `point`.
+fn overtaken_at(point: &'static str) -> Result<bool> {
+    let td = tempfile::tempdir().unwrap();
+    imap_state::init_account(td.path(), D, L).unwrap();
+    make_version_5(td.path());
+    fill(td.path(), 5_000);
+    let conn = crate::sqlite_pool::connection(&state_db_path(td.path(), D, L)).unwrap();
+    imap_state::prepare_account(&conn, td.path(), D, L).unwrap();
+    let other = db(td.path());
+    assert!(exists(&other, OLD_EMAIL_INDEX).unwrap());
+    let overtaken = std::rc::Rc::new(std::cell::Cell::new(false));
+    let (done, mut reached) = (overtaken.clone(), false);
+    hooks::set(move |at| {
+        // Not when the table is read, which comes before.
+        reached |= at == "schema:old-index";
+        if reached && at == point && !done.replace(true) {
+            assert!(!exists(&other, EMAIL_INDEX).unwrap());
+            assert!(finish(&other).unwrap());
+        }
+    });
+    let result = finish(&conn);
+    hooks::clear();
+    assert!(overtaken.get(), "never got there");
+    assert!(complete(&conn).unwrap());
+    result
+}
+
+/// Several processes open an account after an upgrade, and the first one to
+/// finish drops an index that the others are about to read, or read.
+#[test]
+fn an_old_index_that_another_process_drops_is_not_missed() {
+    for point in ["schema:old-index", "schema:read"] {
+        assert!(overtaken_at(point).unwrap(), "{point}");
+    }
+}
+
 /// Everything lists are made of.
 fn lists(root: &Path) -> String {
     let conn = open(root);
