@@ -484,20 +484,26 @@ pub(crate) fn split_multipart<'a>(body: &'a [u8], boundary: &[u8]) -> Vec<&'a [u
     parts
 }
 
+/// The fields by name in lower case, the last of each name as in
+/// [`crate::mime_section::header_bytes`].
 pub(crate) fn parse_headers(head: &[u8]) -> HashMap<String, String> {
-    let mut out = HashMap::new();
-    for field in crate::mime_section::header_fields(head) {
-        let name = String::from_utf8_lossy(field.name).to_ascii_lowercase();
-        out.entry(name).or_insert_with_key(|name| {
-            let value = unfolded(&String::from_utf8_lossy(field.value));
-            if ADDRESS_HEADERS.contains(&name.as_str()) {
+    let last: HashMap<String, &[u8]> = crate::mime_section::header_fields(head)
+        .map(|field| {
+            let name = String::from_utf8_lossy(field.name).to_ascii_lowercase();
+            (name, field.value)
+        })
+        .collect();
+    last.into_iter()
+        .map(|(name, value)| {
+            let value = unfolded(&String::from_utf8_lossy(value));
+            let value = if ADDRESS_HEADERS.contains(&name.as_str()) {
                 decode_addresses(&value)
             } else {
                 decode_rfc2047_words(&value)
-            }
-        });
-    }
-    out
+            };
+            (name, value)
+        })
+        .collect()
 }
 
 const ADDRESS_HEADERS: &[&str] = &["from", "sender", "reply-to", "to", "cc", "bcc"];

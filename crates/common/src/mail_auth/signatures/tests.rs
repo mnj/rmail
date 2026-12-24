@@ -128,6 +128,25 @@ mod second {
         [own.as_bytes(), value.as_bytes(), b"\r\n", message].concat()
     }
 
+    /// `message` with a signature whose tags are `tags`, where `BH` stands for
+    /// the hash of the body. The tag `b` comes last. What `names` lists is
+    /// signed, whatever the tags say.
+    pub fn sign_tags(
+        key: &PKey<Private>,
+        digest: MessageDigest,
+        tags: &str,
+        names: &str,
+        message: &[u8],
+    ) -> Vec<u8> {
+        let (fields, body) = split(message);
+        let hash = openssl::hash::hash(digest, &self::body(true, body)).unwrap();
+        let own = format!("DKIM-Signature: {tags}; b=").replace("BH", &BASE64.encode(hash));
+        let covered = covered(true, &fields, names, &own);
+        let mut signer = Signer::new(digest, key).unwrap();
+        let value = BASE64.encode(signer.sign_oneshot_to_vec(&covered).unwrap());
+        [own.as_bytes(), value.as_bytes(), b"\r\n", message].concat()
+    }
+
     /// Whether the signature in the first field of `message` is right.
     pub fn verify(key: &PKey<Private>, message: &[u8]) -> bool {
         let (fields, body) = split(message);
@@ -572,4 +591,394 @@ fn other_key_records_are_left_alone() {
     ] {
         assert_eq!(with_usual_key(record), None, "{record:?}");
     }
+}
+
+const ALL_FIELDS: &str = "from:subject:to:date:reply-to:content-type:content-transfer-encoding";
+const PLAIN: &str = "From: a@sender.test\r\nTo: b@us.test\r\nSubject: hi\r\n\
+     Date: Mon, 1 Jun 2026 10:00:00 +0000\r\nReply-To: a@sender.test\r\n\
+     Content-Type: text/plain\r\nContent-Transfer-Encoding: 8bit\r\n\r\ntext\r\n";
+
+/// `message` signed by sender.test, with the fields in `names`.
+fn signed_for(key: &PKey<Private>, names: &str, message: &str) -> String {
+    let tags =
+        format!("v=1; a=rsa-sha256; c=relaxed/relaxed; d=sender.test; s=k1; h={names}; bh=BH");
+    let signed = second::sign_tags(
+        key,
+        MessageDigest::sha256(),
+        &tags,
+        names,
+        message.as_bytes(),
+    );
+    String::from_utf8(signed).unwrap()
+}
+
+/// The DKIM and DMARC results of `message`. SPF is never aligned, and the
+/// policy of sender.test is to reject.
+async fn results(resolver: &MessageAuthenticator, message: &str) -> (String, String) {
+    let results = analyze(resolver, message.as_bytes(), "a@other.test").await;
+    (results.dkim.unwrap(), results.dmarc.unwrap())
+}
+
+fn both(dkim: &str, dmarc: &str) -> (String, String) {
+    (dkim.to_string(), dmarc.to_string())
+}
+
+/// RFC 6376 sections 5.4 and 6.1.1.
+#[tokio::test]
+async fn a_signature_without_the_from_field_does_not_count() {
+    let (key, ours) = rsa_key(1024);
+    let resolver = publish(ours.dns_record).await;
+    let without = signed_for(&key, "subject:to:date", PLAIN);
+    assert_eq!(
+        results(&resolver, &without).await,
+        both("permerror", "reject")
+    );
+    // The others are looked at all the same, in whatever order they come.
+    for message in [
+        signed_for(&key, "from:to", &without),
+        signed_for(&key, "subject:to", &signed_for(&key, "From", PLAIN)),
+    ] {
+        assert_eq!(results(&resolver, &message).await, both("pass", "pass"));
+        let all = analyze(&resolver, message.as_bytes(), "a@other.test").await;
+        let mut each: Vec<_> = all.dkim_signatures.iter().map(|s| &s.result).collect();
+        each.sort();
+        assert_eq!(each, ["pass", "permerror"]);
+    }
+}
+
+/// RFC 6376 section 8.15.
+#[tokio::test]
+async fn a_signature_covers_every_field_there_may_be_one_of() {
+    let (key, ours) = rsa_key(1024);
+    let resolver = publish(ours.dns_record).await;
+    let signed = signed_for(&key, ALL_FIELDS, PLAIN);
+    assert_eq!(results(&resolver, &signed).await, both("pass", "pass"));
+    let (head, body) = signed.split_once("\r\n\r\n").unwrap();
+    for field in [
+        "From: c@sender.test",
+        "From: c@other.test",
+        "Subject: other",
+        "SUBJECT : other",
+        "Subject:",
+        "Subject: hi there",
+        "Date: Tue, 2 Jun 2026 10:00:00 +0000",
+        "Reply-To: c@other.test",
+        "Content-Type: text/html",
+        "content-transfer-encoding: base64",
+    ] {
+        for message in [
+            format!("{field}\r\n{signed}"),
+            format!("{head}\r\n{field}\r\n\r\n{body}"),
+        ] {
+            let (dkim, dmarc) = results(&resolver, &message).await;
+            assert_ne!(dkim, "pass", "{message}");
+            assert_eq!(dmarc, "reject", "{message}");
+        }
+    }
+    // Covered as often as it is there, both are what the signer sent.
+    let two = format!("Subject: other\r\n{PLAIN}");
+    let signed = signed_for(&key, "from:subject:subject", &two);
+    assert_eq!(results(&resolver, &signed).await, both("pass", "pass"));
+    let three = format!("Subject: third\r\n{signed}");
+    assert_eq!(results(&resolver, &three).await, both("neutral", "reject"));
+}
+
+#[tokio::test]
+async fn repeated_fields_of_ordinary_mail_do_no_harm() {
+    let (key, ours) = rsa_key(1024);
+    let resolver = publish(ours.dns_record).await;
+    // Signers name each field they sign, once or once more than it is there,
+    // and some sign little.
+    let oversigned = format!("{ALL_FIELDS}:{ALL_FIELDS}:cc:sender:message-id:mime-version");
+    let more = format!("{ALL_FIELDS}:cc:sender:message-id:mime-version:references:in-reply-to");
+    for names in [ALL_FIELDS, "From", "from:to:date", &oversigned, &more] {
+        let signed = signed_for(&key, names, PLAIN);
+        for added in [
+            "",
+            "Received: from a.test by b.test; Mon, 1 Jun 2026 10:00:01 +0000\r\n",
+            "List-Id: <list.other.test>\r\nList-Unsubscribe: <mailto:l@other.test>\r\n",
+            "Return-Path: <a@other.test>\r\nX-Spam-Status: No\r\n",
+        ] {
+            let message = format!("{added}{signed}");
+            assert_eq!(results(&resolver, &message).await, both("pass", "pass"));
+        }
+    }
+    // Written twice by the sender, of which a signer may cover the last only.
+    for field in [
+        "To: Bee <b@us.test>",
+        "Cc: c@us.test\r\nCc: d@us.test",
+        "Sender: x@sender.test\r\nSender: y@sender.test",
+        "MIME-Version: 1.0\r\nMIME-Version: 1.0 (other)",
+        "Message-ID: <1@sender.test>\r\nMessage-ID: <2@sender.test>",
+        "References: <1@sender.test>\r\nReferences: <2@sender.test>",
+        "In-Reply-To: <1@sender.test>\r\nIn-Reply-To: <2@sender.test>",
+        "Subject: hi",
+        "subject:   hi ",
+        "Content-Type: text/plain",
+    ] {
+        let message = format!("{field}\r\n{PLAIN}");
+        let signed = signed_for(&key, &more, &message);
+        assert_eq!(
+            results(&resolver, &signed).await,
+            both("pass", "pass"),
+            "{field}"
+        );
+    }
+    // A field that the signature does not name is none of its business.
+    for field in ["Subject: hi", "Content-Type: text/plain; charset=utf-8"] {
+        let signed = signed_for(&key, "from:to", PLAIN);
+        let message = format!("{field}\r\n{signed}");
+        assert_eq!(results(&resolver, &message).await, both("pass", "pass"));
+    }
+}
+
+#[test]
+fn a_signature_has_to_cover_what_readers_find() {
+    let needed = |data: &str| {
+        let message = parse(data.as_bytes()).unwrap();
+        // That of Subject.
+        Coverage::needed(data.as_bytes(), &message).0[1]
+    };
+    assert_eq!(needed("From: a@b.test\r\n\r\nSubject: x\r\n"), 0);
+    assert_eq!(needed("Subject: x\r\n\r\n"), 1);
+    assert_eq!(needed("Subject: x\r\nSubject:\r\n x\r\n\r\n"), 1);
+    assert_eq!(needed("Subject: x\r\nsubject: y\r\n\r\n"), 2);
+    // mail-auth finds a field only by its name as it is.
+    assert_eq!(needed("Subject: x\r\nsubject : y\r\n\r\n"), usize::MAX);
+    assert_eq!(needed("Subject : y\r\n\r\n"), usize::MAX);
+    assert_eq!(needed("Subject: x\r\nsubject : x\r\n\r\n"), 1);
+    assert_eq!(needed("X: x\rSubject: x\r\nSubject: x\r\n\r\n"), usize::MAX);
+    assert_eq!(needed("Subject: x\r\nSubject: y\r\nSubject: x\r\n\r\n"), 3);
+    // For mail-auth the header ends at a line without a colon.
+    let unclear = "Subject: x\r\nno field\r\nSubject: y\r\n\r\n";
+    assert_eq!(needed(unclear), usize::MAX);
+    let hidden = "From: a@b.test\r\nno field\r\nSubject: y\r\n\r\n";
+    assert_eq!(needed(hidden), usize::MAX);
+    assert_eq!(needed(&unclear.replace('y', "x")), 1);
+}
+
+/// RFC 7489 section 6.6.1.
+#[tokio::test]
+async fn a_message_with_two_from_fields_never_passes_dmarc() {
+    use crate::mail_auth::AuthenticationScope;
+    let (key, ours) = rsa_key(1024);
+    let resolver = publish(ours.dns_record).await;
+    let two = format!("From: c@sender.test\r\n{PLAIN}");
+    // Even when the sender signed both of them, or wrote the same twice.
+    for message in [
+        signed_for(&key, "from:from", &two),
+        signed_for(&key, "from", &format!("From: a@sender.test\r\n{PLAIN}")),
+        signed_for(&key, "from:from", &format!("From:\r\n{PLAIN}")),
+    ] {
+        let results = analyze(&resolver, message.as_bytes(), "a@sender.test").await;
+        assert_eq!(results.dkim.as_deref(), Some("pass"), "{message}");
+        assert_eq!(results.dmarc.as_deref(), Some("permerror"), "{message}");
+        for scope in [AuthenticationScope::Direct, AuthenticationScope::HandedOver] {
+            let header = results.header("mail.example.com", scope, None, None);
+            assert!(header.contains("dmarc=permerror"), "{header}");
+        }
+    }
+    // A failure stays one.
+    let message = signed_for(&key, "from", &two);
+    assert_eq!(
+        results(&resolver, &message).await,
+        both("neutral", "reject")
+    );
+    // One field with two authors in the same domain is one that DMARC knows.
+    let authors = PLAIN.replace("From: a@sender.test", "From: a@sender.test, c@sender.test");
+    let message = signed_for(&key, "from", &authors);
+    assert_eq!(results(&resolver, &message).await, both("pass", "pass"));
+}
+
+/// What SMTP puts before each message that arrives.
+const RECEIVED: &str = "Received: from a.test by b.test; Mon, 1 Jun 2026 10:00:01 +0000\r\n";
+
+/// How a field may be written so that some reader, here or elsewhere, takes
+/// it for the one called `name`. The value is not the signed one.
+fn ways_to_write(name: &str) -> Vec<String> {
+    let (head, tail) = name.split_at(name.len() - 2);
+    let mut ways = vec![
+        format!("{name}: other"),
+        format!("{}:other", name.to_uppercase()),
+        format!("x\r\n{name}: other"),
+        format!("x\n{name}: other"),
+        format!("From x@other.test Mon Jan  1 2026\r\n{name}: other"),
+        format!("From x@other.test Mon Jan  1 10:00:00 2026\r\n{name}: other"),
+        format!(": x\r\n{name}: other"),
+        format!("X-Other: x\r{name}: other"),
+        format!("X-Other: x\r\r{name} : other"),
+        format!("{name}\r\n : other"),
+        format!("{name}\n : other"),
+        format!("{name}{}: other", " ".repeat(2000)),
+        format!("{}: other", name.replace('S', "\u{17f}")),
+    ];
+    for blank in [
+        " ", "\t", " \t ", "\0", "\r", "\u{b}", "\u{c}", "\u{7f}", "\u{85}", "\u{a0}", "\u{200b}",
+        "\u{feff}",
+    ] {
+        ways.push(format!("{name}{blank}: other"));
+        // After a space or a tab it is more of the line before.
+        if !blank.starts_with([' ', '\t']) {
+            ways.push(format!("{blank}{name}: other"));
+        }
+        ways.push(format!("{head}{blank}{tail}: other"));
+    }
+    ways
+}
+
+/// The value of the last field called `name` for a reader that takes more for
+/// a field than any here: every line end counts, blanks of any kind do not,
+/// and neither does a line that is no field.
+fn read_elsewhere(message: &str, name: &str) -> Option<String> {
+    let message = message.replace("\r\n", "\n").replace('\r', "\n");
+    let head = message.split("\n\n").next().unwrap();
+    let head = head.replace("\n ", " ").replace("\n\t", " ");
+    let fields = head.split('\n').filter_map(|line| line.split_once(':'));
+    let invisible = |c: char| c.is_whitespace() || c.is_control() || "\u{200b}\u{feff}".contains(c);
+    fields
+        .filter(|(field, _)| field.replace(invisible, "").eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.trim().to_string())
+        .next_back()
+}
+
+/// What is counted has to be what is checked: a signature that names a field
+/// covers it in whatever way it is written, or does not count.
+#[tokio::test]
+async fn a_field_written_in_another_way_is_covered_or_the_signature_does_not_count() {
+    let (key, ours) = rsa_key(1024);
+    let resolver = publish(ours.dns_record).await;
+    let mut wrong = Vec::new();
+    for name in SINGLE_FIELDS {
+        let line = PLAIN
+            .split_inclusive("\r\n")
+            .find(|line| line.starts_with(name));
+        let without = PLAIN.replacen(line.unwrap(), "", 1);
+        let mut messages = vec![
+            ("signed", signed_for(&key, ALL_FIELDS, PLAIN)),
+            (
+                "signed once more",
+                signed_for(&key, &format!("{ALL_FIELDS}:{ALL_FIELDS}"), PLAIN),
+            ),
+            (
+                "signed often",
+                signed_for(&key, &[ALL_FIELDS; 5].join(":"), PLAIN),
+            ),
+        ];
+        // Named although it is not there. A message has to have a From.
+        if name != "From" {
+            messages.push(("absent", signed_for(&key, ALL_FIELDS, &without)));
+        }
+        for (what, signed) in messages {
+            assert_eq!(results(&resolver, &signed).await, both("pass", "pass"));
+            let (head, body) = signed.split_once("\r\n\r\n").unwrap();
+            for field in ways_to_write(name) {
+                for message in [
+                    format!("{field}\r\n{signed}"),
+                    format!("{field}\n{signed}"),
+                    format!("{head}\r\n{field}\r\n\r\n{body}"),
+                    signed.replacen("\r\nTo:", &format!("\r\n{field}\r\nTo:"), 1),
+                ] {
+                    let (dkim, dmarc) = results(&resolver, &(RECEIVED.to_owned() + &message)).await;
+                    if dkim == "pass" || !["reject", "quarantine"].contains(&&*dmarc) {
+                        wrong.push(format!("{what} {name} {field:?}: {dkim} {dmarc}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Whatever is added or changed, a message that passes shows what was signed.
+#[tokio::test]
+async fn readers_show_what_was_signed_in_all_that_passes() {
+    use crate::{mime_section, trace_headers};
+    let (key, ours) = rsa_key(1024);
+    let resolver = publish(ours.dns_record).await;
+    let mut random = StdRng::seed_from_u64(815);
+    let more = format!("{ALL_FIELDS}:{ALL_FIELDS}");
+    let mut passed = 0;
+    for round in 0..4_000 {
+        // Each message lacks some fields, though never the From.
+        let sent: String = PLAIN
+            .split_inclusive("\r\n")
+            .filter(|line| !line.contains(": ") || line.starts_with("From") || random.gen_bool(0.7))
+            .collect();
+        let names = [ALL_FIELDS, &more][round % 2];
+        let mut message = signed_for(&key, names, &sent);
+        for _ in 0..random.gen_range(0..3) {
+            let name = SINGLE_FIELDS[random.gen_range(0..SINGLE_FIELDS.len())];
+            let mut ways = ways_to_write(name);
+            ways.extend(["X: y".into(), format!("X-{name}: y"), " y".into()]);
+            ways.push(format!(" {name}: y"));
+            let field = &ways[random.gen_range(0..ways.len())];
+            let ends: Vec<_> = message
+                .match_indices('\n')
+                .map(|(at, _)| at + 1)
+                .chain([0])
+                .collect();
+            message.insert_str(
+                ends[random.gen_range(0..ends.len())],
+                &format!("{field}{}", ["\r\n", "\n"][random.gen_range(0..2)]),
+            );
+        }
+        message.insert_str(0, RECEIVED);
+        let (dkim, dmarc) = results(&resolver, &message).await;
+        if dkim != "pass" {
+            // The latter if nobody can tell who wrote it.
+            assert!(["reject", "quarantine"].contains(&&*dmarc), "{message:?}");
+            continue;
+        }
+        passed += 1;
+        let data = message.as_bytes();
+        for name in SINGLE_FIELDS {
+            let signed = mime_section::header_text(sent.as_bytes(), name);
+            assert_eq!(mime_section::header_text(data, name), signed, "{message:?}");
+            let traced = trace_headers::values(data, name).last();
+            let traced = traced.map(|value| String::from_utf8_lossy(value).trim().to_string());
+            assert_eq!(traced, signed, "{message:?}");
+            let decoded = crate::mime::parse_headers(data).remove(&name.to_lowercase());
+            assert_eq!(decoded, signed, "{message:?}");
+            assert_eq!(read_elsewhere(&message, name), signed, "{message:?}");
+        }
+    }
+    assert!(passed > 1_000, "{passed}");
+}
+
+/// Fields that a signature does not name, or that are in no place where a
+/// reader looks for them, leave its result as it is.
+#[tokio::test]
+async fn oddly_written_fields_nobody_signed_change_nothing() {
+    let (key, ours) = rsa_key(1024);
+    let resolver = publish(ours.dns_record).await;
+    let odd = PLAIN.replace("Subject:", "Subject :");
+    for message in [
+        signed_for(&key, "from:to:date", &odd),
+        signed_for(&key, "from:to", &PLAIN.replace("Date:", "Date\t:")),
+        format!(
+            "X-Subject : x\r\nTo : c\r\n{}",
+            signed_for(&key, ALL_FIELDS, PLAIN)
+        ),
+        signed_for(
+            &key,
+            ALL_FIELDS,
+            &format!("{PLAIN}Subject : in the body\r\n"),
+        ),
+        signed_for(
+            &key,
+            ALL_FIELDS,
+            &format!("X-Note: a\r\n Subject: b\r\n{PLAIN}"),
+        ),
+        // The same words are no difference.
+        format!("Subject : hi\r\n{}", signed_for(&key, ALL_FIELDS, PLAIN)),
+    ] {
+        assert_eq!(
+            results(&resolver, &message).await,
+            both("pass", "pass"),
+            "{message}"
+        );
+    }
+    // mail-auth does not find what the signer did, as before.
+    let signed = signed_for(&key, "from:subject", &odd);
+    assert_eq!(results(&resolver, &signed).await.1, "reject");
 }

@@ -163,11 +163,17 @@ pub fn parsed_header(data: &[u8]) -> &[u8] {
     &data[..memchr::memrchr(b'\n', data).map_or(data.len(), |index| index + 1)]
 }
 
-/// The unfolded value of the first field called `name` in the header block
-/// `data` starts with, byte for byte up to [`MAX_PARSED_HEADER`].
+/// The unfolded value of the field called `name` in the header block `data`
+/// starts with, byte for byte up to [`MAX_PARSED_HEADER`].
+///
+/// A field that is there more than once, against the rules, counts as its
+/// last one, here and in all other readers: signatures cover fields from the
+/// last one up (RFC 6376 section 5.4.2), and JMAP takes the last one too
+/// (RFC 8621 section 4.1.3).
 pub fn header_bytes(data: &[u8], name: &str) -> Option<Vec<u8>> {
     header_fields(data)
-        .find(|field| field.is(name))
+        .filter(|field| field.is(name))
+        .last()
         .map(|field| unfold(parsed_header(field.value)))
 }
 
@@ -176,10 +182,11 @@ pub fn header_value(data: &[u8], name: &str) -> Option<String> {
     header_bytes(data, name).map(|value| String::from_utf8_lossy(&value).into_owned())
 }
 
-/// The first field called `name` as people read it ([`HeaderField::text`]).
+/// [`header_bytes`] as people read it ([`HeaderField::text`]).
 pub fn header_text(data: &[u8], name: &str) -> Option<String> {
     header_fields(data)
-        .find(|field| field.is(name))
+        .filter(|field| field.is(name))
+        .last()
         .map(|field| field.text())
 }
 
@@ -759,6 +766,38 @@ mod tests {
         assert_eq!(header_bytes(header, "L1").unwrap(), b"\xe9");
         assert_eq!(header_value(header, "broken line"), None);
         assert_eq!(header_fields(header).count(), 3);
+    }
+
+    #[test]
+    fn every_reader_takes_the_last_of_repeated_fields() {
+        use crate::jmap::mime::{HeaderForm, header_property, parse_header_fields};
+        let message = b"From: a@x.test\r\nSubject: one\r\nContent-Type: text/html\r\n\
+            Message-ID: <1@x.test>\r\nFrom: b@x.test\r\nsubject : two\r\n\
+            Content-Type: text/plain\r\nMessage-ID: <2@x.test>\r\n\r\nSubject: three\r\n";
+        for (name, last) in [
+            ("From", "b@x.test"),
+            ("Subject", "two"),
+            ("Message-ID", "<2@x.test>"),
+        ] {
+            assert_eq!(header_text(message, name).unwrap(), last);
+            assert_eq!(header_value(message, name).unwrap(), last);
+            let fields = parse_header_fields(split_header_body(message).0);
+            assert_eq!(
+                header_property(&fields, name, HeaderForm::Text, false),
+                last
+            );
+        }
+        let parsed = crate::mime::parse_message(message);
+        assert_eq!(
+            (&*parsed.from, &*parsed.subject, &*parsed.message_id),
+            ("b@x.test", "two", "<2@x.test>")
+        );
+        assert_eq!(
+            crate::message_trace::header_id(message).unwrap(),
+            "<2@x.test>"
+        );
+        assert!(parse_mime_tree(message).content.is("TEXT", "PLAIN"));
+        assert_eq!(crate::jmap::mime::parse(message).content_type, "text/plain");
     }
 
     #[test]

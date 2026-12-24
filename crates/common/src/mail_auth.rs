@@ -104,7 +104,7 @@ impl AuthenticationResults {
         }
         let dmarc = self.dmarc.as_deref().unwrap_or("none");
         // Handed over, a failure may only mean that SPF could not be tested.
-        if direct || dmarc == "pass" {
+        if direct || matches!(dmarc, "pass" | "permerror") {
             let from = self
                 .dmarc_from
                 .as_deref()
@@ -369,7 +369,7 @@ async fn analyze_with(
 
     let keys = OnceCell::new();
     let started = std::time::Instant::now();
-    let dkim_output = signatures::verify_dkim(resolver, &message, &keys).await;
+    let dkim_output = signatures::verify_dkim(resolver, data, &message, &keys).await;
     crate::metrics::observe_dns_duration(started.elapsed());
     let started = std::time::Instant::now();
     let arc_output = resolver.verify_arc(&message).await;
@@ -457,6 +457,14 @@ async fn analyze_with(
         && strictness(result) < strictness(("quarantine", false))
     {
         result = ("quarantine", false);
+    }
+    // DMARC is about messages with one From field (RFC 7489 section 6.6.1).
+    // With more there is no telling which author a reader shows, so none of
+    // them passes. SMTP refuses such mail; LMTP files it as junk.
+    if crate::trace_headers::from_count(data) > 1
+        && strictness(result) < strictness(("permerror", false))
+    {
+        result = ("permerror", false);
     }
     let (disposition, dmarc_undecided) = result;
     let dmarc = Some(disposition.to_string());
@@ -871,7 +879,8 @@ fn dkim_signature(key: &crate::dkim::DkimKey, data: &[u8]) -> Result<String> {
 
 /// Add an ARC set when a message is being forwarded by a local alias or
 /// catchall. An absent ARC signer leaves the message untouched. A failed ARC
-/// chain is deliberately not extended.
+/// chain is deliberately not extended, and a message with more than one From
+/// field has no author whose results could be recorded.
 ///
 /// `data` is the message as it arrived, whose results the set records;
 /// `outgoing` is what is sent on, which the set signs. They differ when
@@ -891,6 +900,9 @@ pub async fn seal_forwarded<'a>(
     let Some(arc_key) = crate::dkim::arc_key(db_path)? else {
         return Ok(Cow::Borrowed(outgoing));
     };
+    if crate::trace_headers::from_count(data) > 1 {
+        return Ok(Cow::Borrowed(outgoing));
+    }
     let message = signatures::parse(data)
         .ok_or_else(|| anyhow!("message does not contain valid RFC 5322 headers"))?;
     let resolver = authenticator()?;
@@ -901,7 +913,7 @@ pub async fn seal_forwarded<'a>(
         return Ok(Cow::Borrowed(outgoing));
     }
     let keys = OnceCell::new();
-    let dkim_output = signatures::verify_dkim(resolver, &message, &keys).await;
+    let dkim_output = signatures::verify_dkim(resolver, data, &message, &keys).await;
     let sender = mail_from.filter(|value| !value.is_empty()).unwrap_or("");
     let spf_output = resolver
         .verify_spf(SpfParameters::verify_mail_from(
@@ -1303,6 +1315,24 @@ GMot/L2x0IYyMLAz6oLWh2hm7zwtb0CgOrPo1ke44hFYnfc=
             "{text}"
         );
         assert!(text.ends_with(std::str::from_utf8(message).unwrap()));
+    }
+
+    #[tokio::test]
+    async fn a_message_with_two_from_fields_is_not_sealed() {
+        let (_dir, db) = configure_arc();
+        let message = b"From: a@localhost\r\nFrom: b@localhost\r\n\r\nbody\r\n";
+        let sealed = seal_forwarded(
+            Some(&db),
+            message,
+            message,
+            "127.0.0.1".parse().unwrap(),
+            "localhost",
+            "localhost",
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(&*sealed, message);
     }
 
     #[tokio::test]

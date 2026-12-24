@@ -98,7 +98,7 @@ impl Vacation {
             Some(subject) => subject.clone(),
             None => format!(
                 "Auto: {}",
-                header_text(msg.first_header("subject").unwrap_or(""))
+                header_text(msg.shown_header("subject").unwrap_or(""))
             ),
         }
         .chars()
@@ -122,7 +122,7 @@ impl Vacation {
             clean(message_id)
         );
         // Longer ones are no message IDs, and would only be sent back.
-        if let Some(original) = msg.first_header("message-id").filter(|id| id.len() < 900) {
+        if let Some(original) = msg.shown_header("message-id").filter(|id| id.len() < 900) {
             out.push_str(&format!(
                 "In-Reply-To: {}\r\nReferences: {}\r\n",
                 clean(original),

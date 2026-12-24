@@ -72,17 +72,57 @@ pub(crate) fn values<'a>(data: &'a [u8], name: &'a str) -> impl Iterator<Item = 
     fields(data).filter_map(move |field| value_of(field, name))
 }
 
-/// The values of the fields that `mail_auth` or this server's own readers
-/// take for `From`: the former overlooks white space anywhere in a name.
-pub(crate) fn from_values(data: &[u8]) -> impl Iterator<Item = &[u8]> {
-    fields(data).filter_map(|field| {
-        let colon = field.iter().position(|byte| *byte == b':')?;
-        let name = field[..colon]
-            .iter()
-            .filter(|byte| !byte.is_ascii_whitespace())
-            .map(u8::to_ascii_lowercase);
-        name.eq(*b"from").then(|| &field[colon + 1..])
+/// A field that some reader, here or elsewhere, may find.
+pub(crate) struct Readable<'a> {
+    /// See [`plain_name`].
+    pub name: String,
+    pub value: &'a [u8],
+    /// It follows a CR alone, which only some take for the end of a line.
+    pub after_cr: bool,
+}
+
+/// Every field any reader may find, so there may be more than each one shows.
+///
+/// They differ on whether anything may stand before the colon, whether a name
+/// may be folded, whether a line without a colon ends the header, and whether
+/// a CR alone ends a line.
+pub(crate) fn readable(data: &[u8]) -> impl Iterator<Item = Readable<'_>> {
+    fn read(line: &[u8], after_cr: bool) -> Option<Readable<'_>> {
+        let colon = memchr::memchr(b':', line)?;
+        Some(Readable {
+            name: plain_name(&line[..colon]),
+            value: &line[colon + 1..],
+            after_cr,
+        })
+    }
+    fields(data).flat_map(|field| {
+        let more = field
+            .split(|byte| *byte == b'\r')
+            .skip(1)
+            .filter(|line| !line.starts_with(b"\n"));
+        std::iter::once(read(field, false))
+            .chain(more.map(|line| read(line, true)))
+            .flatten()
     })
+}
+
+/// A name of a field in lower case and with only what can be seen in ASCII:
+/// no white space of any kind, no control characters and nothing invisible.
+fn plain_name(name: &[u8]) -> String {
+    String::from_utf8_lossy(name)
+        .chars()
+        // Some letters outside ASCII have a capital in it.
+        .flat_map(char::to_uppercase)
+        .filter(char::is_ascii_graphic)
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+/// The values of the fields that a reader may take for `From`.
+pub(crate) fn from_values(data: &[u8]) -> impl Iterator<Item = &[u8]> {
+    readable(data)
+        .filter(|field| field.name == "from")
+        .map(|field| field.value)
 }
 
 /// How many `From` headers a reader may see.
@@ -277,6 +317,12 @@ mod tests {
             ("Fr om: a\r\nno field\r\nFrom: b", 2),
             ("From: a\r\n From: b", 1),
             ("X-From: a\r\nFrom-Us: b\r\n: c\r\nFrom", 0),
+            // What no parser here takes for it, but others may.
+            ("From\0: a", 1),
+            ("From\u{a0}\u{b}: a", 1),
+            ("Fr\u{200b}om\r\n : a", 1),
+            ("X: a\rFrom: b\r\nY: c\r\r\n", 1),
+            ("X: a\r\n From: b\r", 0),
         ] {
             let data = format!("{head}\r\n\r\nFrom: in the body\r\n");
             assert_eq!(from_count(data.as_bytes()), from, "{head:?}");

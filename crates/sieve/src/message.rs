@@ -170,6 +170,13 @@ impl<'a> Message<'a> {
         self.fields(name).next().map(|field| field.value.as_str())
     }
 
+    /// The one that mail readers show, should there be more than one
+    /// ([`mime_section::header_bytes`]). Tests go by their own rules: RFC 5260
+    /// and RFC 7352 name the first.
+    pub fn shown_header(&self, name: &str) -> Option<&str> {
+        self.fields(name).last().map(|field| field.value.as_str())
+    }
+
     /// The body's parts, and whether this call was the one that read them.
     pub(crate) fn parts(&self) -> (&Body<'a>, bool) {
         let known = self.parts.get().is_some();

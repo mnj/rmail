@@ -398,6 +398,18 @@ fn vacation_reply_message_shape() {
     ))
     .unwrap();
     assert!(r.contains("Subject: Auto: hi\r\n"));
+    // Of repeated fields the reply names those that mail readers show.
+    let twice = b"Subject: one\r\nMessage-ID: <1@x.test>\r\nSubject: two\r\nMessage-ID: <2@x.test>\r\n\r\nb";
+    let r = String::from_utf8(default_subject.build_reply(
+        &Message::new(twice, "a@x.test", "b@e.test"),
+        "b@e.test",
+        "a@x.test",
+        "d",
+        "<m>",
+    ))
+    .unwrap();
+    assert!(r.contains("Subject: Auto: two\r\n"), "{r}");
+    assert!(r.contains("In-Reply-To: <2@x.test>\r\n"), "{r}");
     // Header injection through :subject is neutralized.
     let evil = Vacation {
         subject: Some("x\r\nBcc: z@z.test".into()),
