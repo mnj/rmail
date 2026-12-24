@@ -19,6 +19,7 @@
 //!   home's members, and `current-user-privilege-set` tells them whether
 //!   they may write.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -257,9 +258,35 @@ pub(crate) struct Dav {
     pub user: User,
     pub conn: SqliteConnection,
     pub app: Arc<AppState>,
+    /// The databases of the accounts that share with the user, as far as the
+    /// request needed them: a move names two collections, often of one owner.
+    sharers: RefCell<HashMap<String, Rc<SqliteConnection>>>,
 }
 
 impl Dav {
+    pub fn new(user: User, app: Arc<AppState>) -> anyhow::Result<Self> {
+        let conn = rmail_common::jmap::store::open(&app.mail_root, &user.domain, &user.localpart)?;
+        Ok(Self {
+            user,
+            conn,
+            app,
+            sharers: RefCell::default(),
+        })
+    }
+
+    /// The database of `owner`, who shares something with the user.
+    fn sharer(&self, owner: &User) -> anyhow::Result<Rc<SqliteConnection>> {
+        if let Some(conn) = self.sharers.borrow().get(&owner.address) {
+            return Ok(conn.clone());
+        }
+        let conn =
+            rmail_common::jmap::store::open(&self.app.mail_root, &owner.domain, &owner.localpart)?;
+        let conn = Rc::new(conn);
+        let mut sharers = self.sharers.borrow_mut();
+        sharers.insert(owner.address.clone(), conn.clone());
+        Ok(conn)
+    }
+
     /// The database holding a collection and its objects.
     pub fn conn_of<'a>(&'a self, place: &'a Place) -> &'a Connection {
         match &place.share {
@@ -302,12 +329,8 @@ impl Dav {
             if !owners.contains_key(&grant.owner) {
                 let opened = match self.account(&grant.owner)? {
                     Some(user) => {
-                        let conn = rmail_common::jmap::store::open(
-                            &self.app.mail_root,
-                            &user.domain,
-                            &user.localpart,
-                        )?;
-                        Some((user, Rc::new(conn)))
+                        let conn = self.sharer(&user)?;
+                        Some((user, conn))
                     }
                     None => None,
                 };
@@ -497,14 +520,7 @@ async fn handle(
     };
     let app = state.clone();
     let outcome = tokio::task::spawn_blocking(move || {
-        let state = app;
-        let conn =
-            rmail_common::jmap::store::open(&state.mail_root, &user.domain, &user.localpart)?;
-        let dav = Dav {
-            user,
-            conn,
-            app: state,
-        };
+        let dav = Dav::new(user, app)?;
         let target = dav.resolve(&segments)?;
         Ok::<_, anyhow::Error>(dispatch(&dav, &method, &headers, &body, target))
     })

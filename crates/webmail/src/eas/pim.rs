@@ -22,7 +22,6 @@ use super::commands::Account;
 use super::state::{self, Items};
 use super::wbxml::Element;
 use super::zone;
-use crate::api::Session;
 use crate::api::contacts::{self, Entry, Fields, PostalAddress};
 use crate::api::events;
 use crate::api::tasks;
@@ -604,9 +603,8 @@ fn store_task(
         }
     };
     let saved = tasks::save(
-        &account.state,
-        &session(account),
-        &format!("own:{}", collection.name),
+        conn,
+        &events::Place::own(&account.user, collection.clone()),
         name.as_deref(),
         &fields,
         existing.map(|o| o.etag.clone()),
@@ -617,14 +615,6 @@ fn store_task(
 
 // ---------------------------------------------------------------------------
 // Sync
-
-pub(super) fn session(account: &Account) -> Session {
-    Session {
-        address: account.user.address.clone(),
-        domain: account.user.domain.clone(),
-        localpart: account.user.localpart.clone(),
-    }
-}
 
 fn item_data(class: Class, object: &Object, me: &[String], version: u8) -> anyhow::Result<Element> {
     match class {
@@ -832,8 +822,8 @@ pub(super) fn sync_collection(
                         if class == Class::Events {
                             events::remove_event(
                                 &account.state,
-                                &session(account),
-                                &format!("own:{}", collection.name),
+                                &conn,
+                                &events::Place::own(&account.user, collection.clone()),
                                 &object.name,
                                 None,
                                 true,

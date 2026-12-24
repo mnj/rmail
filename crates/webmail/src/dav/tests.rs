@@ -1039,14 +1039,15 @@ async fn simultaneous_answers_both_reach_the_organizer() {
                 .unwrap();
                 let reply =
                     itip::attendee_reply(Some(&before), Some(&after), &attendee.address).unwrap();
-                let dav = super::Dav {
-                    user: attendee,
-                    conn,
-                    app: state,
-                };
                 barrier.wait();
-                super::schedule::deliver_local(&dav.app, &dav.user.address, &account(USER), &reply)
-                    .unwrap();
+                super::schedule::deliver_local(
+                    &state,
+                    &attendee.address,
+                    &account(USER),
+                    &reply,
+                    &super::schedule::Opened::new(&attendee, &conn),
+                )
+                .unwrap();
             })
         });
         for thread in threads {

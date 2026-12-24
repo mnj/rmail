@@ -24,9 +24,11 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use rmail_common::dav::itip::unescape;
-use rmail_common::dav::share::{self, Access};
+use rmail_common::dav::share::{self, Access, Grant};
 use rmail_common::dav::store::{self, Collection, Kind, PutError};
 use rmail_common::dav::text::{self, Component, Property};
+use rmail_common::sqlite_pool::SqliteConnection;
+use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
 use super::{AppState, Session, Shared, blocking, internal_error};
@@ -501,7 +503,6 @@ struct Place {
     displayname: String,
     owner: Option<String>,
     writable: bool,
-    conn: rmail_common::sqlite_pool::SqliteConnection,
     collection: Collection,
 }
 
@@ -512,53 +513,93 @@ fn display(collection: &Collection) -> String {
         .unwrap_or_else(|| collection.name.clone())
 }
 
-fn open_account(
-    mail_root: &Path,
-    address: &str,
-) -> anyhow::Result<rmail_common::sqlite_pool::SqliteConnection> {
+fn open_account(mail_root: &Path, address: &str) -> anyhow::Result<SqliteConnection> {
     let (local, domain) = address
         .split_once('@')
         .ok_or_else(|| anyhow::anyhow!("invalid address"))?;
     rmail_common::jmap::store::open(mail_root, domain, local)
 }
 
-fn places(state: &AppState, session: &Session) -> anyhow::Result<Vec<Place>> {
-    let mut found = Vec::new();
-    let conn = open_account(&state.mail_root, &session.address)?;
-    for collection in store::collections(&conn, Kind::AddressBook)? {
-        found.push(Place {
+impl Place {
+    fn own(collection: Collection) -> Self {
+        Self {
             id: format!("own:{}", collection.name),
             displayname: display(&collection),
             owner: None,
             // The directory is kept by the server.
             writable: !collection.managed,
-            conn: open_account(&state.mail_root, &session.address)?,
             collection,
-        });
+        }
     }
+
+    fn shared(grant: Grant, collection: Collection) -> Self {
+        Self {
+            id: format!("shared:{}:{}", grant.owner, collection.name),
+            displayname: grant.displayname.unwrap_or_else(|| display(&collection)),
+            writable: grant.access == Access::ReadWrite && !collection.managed,
+            owner: Some(grant.owner),
+            collection,
+        }
+    }
+}
+
+/// Visit the user's own address books and those shared with them, each with
+/// its owner's database. One is open at a time.
+fn each_place(
+    state: &AppState,
+    session: &Session,
+    visit: &mut dyn FnMut(Place, &Connection) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let conn = open_account(&state.mail_root, &session.address)?;
+    for collection in store::collections(&conn, Kind::AddressBook)? {
+        visit(Place::own(collection), &conn)?;
+    }
+    drop(conn);
     let grants = share::shared_with(&state.db_path, &session.address)?;
-    for (grant, collection) in share::with_collections(&state.mail_root, grants)? {
+    share::each_collection(&state.mail_root, grants, &mut |grant, collection, conn| {
+        if collection.kind == Kind::AddressBook {
+            visit(Place::shared(grant, collection), conn)?;
+        }
+        Ok(())
+    })
+}
+
+/// The address book with place id `id` if the user can see it, and its
+/// owner's database.
+fn find_place(
+    state: &AppState,
+    session: &Session,
+    id: &str,
+) -> anyhow::Result<Option<(Place, SqliteConnection)>> {
+    if let Some(name) = id.strip_prefix("own:") {
+        let conn = open_account(&state.mail_root, &session.address)?;
+        let found = store::collection(&conn, Kind::AddressBook, name)?;
+        return Ok(found.map(|collection| (Place::own(collection), conn)));
+    }
+    let mut grants = share::shared_with(&state.db_path, &session.address)?;
+    grants.retain(|grant| super::events::from_owner(id, &grant.owner));
+    let Some(first) = grants.first() else {
+        return Ok(None);
+    };
+    let conn = open_account(&state.mail_root, &first.owner)?;
+    for grant in grants {
+        let Some(collection) = store::collection_by_id(&conn, grant.collection_id)? else {
+            continue;
+        };
         if collection.kind != Kind::AddressBook {
             continue;
         }
-        found.push(Place {
-            id: format!("shared:{}:{}", grant.owner, collection.name),
-            displayname: grant
-                .displayname
-                .clone()
-                .unwrap_or_else(|| display(&collection)),
-            writable: grant.access == Access::ReadWrite && !collection.managed,
-            conn: open_account(&state.mail_root, &grant.owner)?,
-            owner: Some(grant.owner),
-            collection,
-        });
+        let place = Place::shared(grant, collection);
+        if place.id == id {
+            return Ok(Some((place, conn)));
+        }
     }
-    Ok(found)
+    Ok(None)
 }
 
-fn contacts_in(place: &Place) -> anyhow::Result<Vec<Contact>> {
+fn contacts_in(place: &Place, conn: &Connection) -> anyhow::Result<Vec<Contact>> {
     let mut out = Vec::new();
-    for object in store::objects(&place.conn, &place.collection)? {
+    for object in store::objects(conn, &place.collection)? {
         let Ok(card) = text::parse(&object.data) else {
             continue;
         };
@@ -576,8 +617,8 @@ fn contacts_in(place: &Place) -> anyhow::Result<Vec<Contact>> {
     Ok(out)
 }
 
-fn contact(place: &Place, name: &str) -> anyhow::Result<Option<Contact>> {
-    let Some(object) = store::object(&place.conn, &place.collection, name)? else {
+fn contact(place: &Place, conn: &Connection, name: &str) -> anyhow::Result<Option<Contact>> {
+    let Some(object) = store::object(conn, &place.collection, name)? else {
         return Ok(None);
     };
     let card = text::parse(&object.data)?;
@@ -604,24 +645,20 @@ async fn list(app: State<Shared>, headers: HeaderMap) -> Response {
         Err(status) => return status.into_response(),
     };
     let result = blocking(move || {
-        let places = places(&state, &session)?;
+        let mut books = Vec::new();
         let mut contacts = Vec::new();
-        for place in &places {
-            contacts.extend(contacts_in(place)?);
-        }
+        each_place(&state, &session, &mut |place, conn| {
+            contacts.extend(contacts_in(&place, conn)?);
+            books.push(Book {
+                id: place.id,
+                displayname: place.displayname,
+                owner: place.owner,
+                writable: place.writable,
+            });
+            Ok(())
+        })?;
         contacts.sort_by_key(|contact| display_name(&contact.fields).to_lowercase());
-        Ok(Listing {
-            books: places
-                .into_iter()
-                .map(|place| Book {
-                    id: place.id,
-                    displayname: place.displayname,
-                    owner: place.owner,
-                    writable: place.writable,
-                })
-                .collect(),
-            contacts,
-        })
+        Ok(Listing { books, contacts })
     })
     .await;
     match result {
@@ -653,10 +690,7 @@ fn save(
     name: Option<&str>,
     input: Save,
 ) -> anyhow::Result<Outcome> {
-    let Some(place) = places(state, session)?
-        .into_iter()
-        .find(|place| place.id == book)
-    else {
+    let Some((place, conn)) = find_place(state, session, book)? else {
         return Ok(Outcome::Refused(
             StatusCode::NOT_FOUND,
             "No such address book.",
@@ -676,7 +710,7 @@ fn save(
     };
     let creating = input.etag.is_none();
     let etag = input.etag.clone();
-    let stored = store::put_with(&place.conn, &place.collection, &name, &mut |current| {
+    let stored = store::put_with(&conn, &place.collection, &name, &mut |current| {
         match (current, &etag) {
             (None, None) => {}
             (Some(object), Some(etag)) if &object.etag == etag => {}
@@ -694,7 +728,7 @@ fn save(
         })
     })?;
     match stored {
-        Ok(_) => Ok(contact(&place, &name)?
+        Ok(_) => Ok(contact(&place, &conn, &name)?
             .map(|contact| Outcome::Saved(Box::new(contact)))
             .unwrap_or(Outcome::Refused(
                 StatusCode::NOT_FOUND,
@@ -793,10 +827,7 @@ async fn remove(
         return refused(StatusCode::BAD_REQUEST, "missing etag");
     };
     let result = blocking(move || {
-        let Some(place) = places(&state, &session)?
-            .into_iter()
-            .find(|place| place.id == book)
-        else {
+        let Some((place, conn)) = find_place(&state, &session, &book)? else {
             return Ok(Err((StatusCode::NOT_FOUND, "No such address book.")));
         };
         if !place.writable {
@@ -809,7 +840,7 @@ async fn remove(
         let precondition =
             |current: Option<&store::Object>| current.is_some_and(|object| object.etag == etag);
         Ok(
-            match store::delete(&place.conn, &place.collection, &name, &precondition)? {
+            match store::delete(&conn, &place.collection, &name, &precondition)? {
                 store::Deleted::Deleted(_) => Ok(()),
                 store::Deleted::NotFound => Err((StatusCode::NOT_FOUND, "The contact is gone.")),
                 store::Deleted::PreconditionFailed => Err((

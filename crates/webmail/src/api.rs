@@ -393,6 +393,14 @@ pub(crate) struct Session {
 }
 
 impl Session {
+    pub(crate) fn user(&self) -> crate::jmap::User {
+        crate::jmap::User {
+            address: self.address.clone(),
+            domain: self.domain.clone(),
+            localpart: self.localpart.clone(),
+        }
+    }
+
     /// The signed-in mailbox for a request, or 401 (503 when that cannot be
     /// told right now: a 401 signs the user out of webmail). Handlers call this
     /// rather than taking `Session` as a parameter: the account then comes

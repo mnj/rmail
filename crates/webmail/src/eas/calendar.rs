@@ -23,7 +23,7 @@ use rmail_common::dav::{itip, recur};
 use rusqlite::Connection;
 
 use super::commands::Account;
-use super::pim::{compact, parse_time, session};
+use super::pim::{compact, parse_time};
 use super::wbxml::Element;
 use super::zone::{self, Rules};
 use crate::api::events::{self, EventFields};
@@ -1452,8 +1452,8 @@ pub(super) fn store_event(
     } else {
         let saved = events::save_with(
             &account.state,
-            &session(account),
-            &format!("own:{}", collection.name),
+            conn,
+            &events::Place::own(&account.user, collection.clone()),
             existing.map(|object| object.name.as_str()),
             events::Change {
                 fields: incoming.fields.clone(),

@@ -71,8 +71,8 @@ fn booking(state: &AppState, resource: &str, uid: &str) -> anyhow::Result<Option
         return Ok(None);
     };
     let conn = rmail_common::jmap::store::open(&state.mail_root, &user.domain, &user.localpart)?;
-    let own = rmail_common::db::calendar_addresses(&state.db_path, resource)
-        .unwrap_or_else(|_| vec![resource.to_string()]);
+    let own = rmail_common::db::calendar_addresses(&state.db_path, resource);
+    let own = crate::busy::optional(own)?.unwrap_or_else(|| vec![resource.to_string()]);
     let Some((_, object)) = store::find_by_uid(&conn, uid)? else {
         return Ok(Some(Booking {
             resource: resource.to_string(),

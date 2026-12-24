@@ -14,10 +14,11 @@ use axum::{Json, Router};
 use rmail_common::dav::recur;
 use rmail_common::dav::store::{self, PutError};
 use rmail_common::dav::text::{self, Component, Property};
+use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use super::events::{Place, is_date, places_for, set_text, text_of, time_property};
+use super::events::{Place, each_place, find_place, is_date, set_text, text_of, time_property};
 use super::{AppState, Session, Shared, blocking, internal_error};
 
 pub(crate) fn routes() -> Router<Shared> {
@@ -187,9 +188,9 @@ pub(crate) fn check(fields: &TaskFields) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn tasks_in(place: &Place) -> anyhow::Result<Vec<Task>> {
+fn tasks_in(place: &Place, conn: &Connection) -> anyhow::Result<Vec<Task>> {
     let mut out = Vec::new();
-    for object in store::objects(&place.conn, &place.collection)? {
+    for object in store::objects(conn, &place.collection)? {
         if object.component.as_deref() != Some("VTODO") {
             continue;
         }
@@ -222,21 +223,20 @@ async fn list(State(state): State<Shared>, headers: HeaderMap) -> Response {
         Err(status) => return status.into_response(),
     };
     let result = blocking(move || {
-        let places = places_for(&state, &session, "VTODO")?;
+        let mut lists = Vec::new();
         let mut tasks = Vec::new();
-        for place in &places {
-            tasks.extend(tasks_in(place)?);
-        }
-        Ok(json!({
-            "lists": places.iter().map(|place| ListInfo {
-                id: place.id.clone(),
-                displayname: place.displayname.clone(),
-                color: place.color.clone(),
-                owner: place.shared.then(|| place.owner.address.clone()),
+        each_place(&state, &session, "VTODO", &mut |place, conn| {
+            tasks.extend(tasks_in(&place, conn)?);
+            lists.push(ListInfo {
+                id: place.id,
+                displayname: place.displayname,
+                color: place.color,
+                owner: place.shared.then_some(place.owner.address),
                 writable: place.writable,
-            }).collect::<Vec<_>>(),
-            "tasks": tasks,
-        }))
+            });
+            Ok(())
+        })?;
+        Ok(json!({ "lists": lists, "tasks": tasks }))
     })
     .await;
     match result {
@@ -255,12 +255,13 @@ struct Save {
 
 type Saved = Result<String, (StatusCode, &'static str)>;
 
-/// Store `fields` in `list` as a new task or over `name` when it is still
-/// at `etag`.
+const NO_LIST: (StatusCode, &str) = (StatusCode::NOT_FOUND, "No such task list.");
+
+/// Store `fields` in the list `place`, whose owner's database `conn` is, as a
+/// new task or over `name` when it is still at `etag`.
 pub(crate) fn save(
-    state: &AppState,
-    session: &Session,
-    list: &str,
+    conn: &Connection,
+    place: &Place,
     name: Option<&str>,
     fields: &TaskFields,
     etag: Option<String>,
@@ -269,12 +270,6 @@ pub(crate) fn save(
     if let Err(message) = check(fields) {
         return Ok(Err((StatusCode::BAD_REQUEST, message)));
     }
-    let Some(place) = places_for(state, session, "VTODO")?
-        .into_iter()
-        .find(|p| p.id == list)
-    else {
-        return Ok(Err((StatusCode::NOT_FOUND, "No such task list.")));
-    };
     if !place.writable {
         return Ok(Err((
             StatusCode::FORBIDDEN,
@@ -283,7 +278,7 @@ pub(crate) fn save(
     }
     let uid = uid.unwrap_or_else(super::contacts::uuid);
     let name = name.map_or_else(|| format!("{uid}.ics"), str::to_string);
-    let stored = store::put_with(&place.conn, &place.collection, &name, &mut |current| {
+    let stored = store::put_with(conn, &place.collection, &name, &mut |current| {
         match (current, &etag) {
             (None, None) => {}
             (Some(object), Some(etag)) if &object.etag == etag => {}
@@ -316,11 +311,8 @@ pub(crate) fn delete(
     name: &str,
     etag: Option<String>,
 ) -> anyhow::Result<Result<(), (StatusCode, &'static str)>> {
-    let Some(place) = places_for(state, session, "VTODO")?
-        .into_iter()
-        .find(|p| p.id == list)
-    else {
-        return Ok(Err((StatusCode::NOT_FOUND, "No such task list.")));
+    let Some((place, conn)) = find_place(state, session, "VTODO", list)? else {
+        return Ok(Err(NO_LIST));
     };
     if !place.writable {
         return Ok(Err((
@@ -329,7 +321,7 @@ pub(crate) fn delete(
         )));
     }
     Ok(
-        match store::delete(&place.conn, &place.collection, name, &|current| {
+        match store::delete(&conn, &place.collection, name, &|current| {
             etag.as_ref()
                 .is_none_or(|etag| current.is_some_and(|object| &object.etag == etag))
         })? {
@@ -358,10 +350,12 @@ async fn write(
         return refused(StatusCode::BAD_REQUEST, "invalid json");
     };
     let result = blocking(move || {
+        let Some((place, conn)) = find_place(&state, &session, "VTODO", &list)? else {
+            return Ok(Err(NO_LIST));
+        };
         save(
-            &state,
-            &session,
-            &list,
+            &conn,
+            &place,
             name.as_deref(),
             &input.fields,
             input.etag,

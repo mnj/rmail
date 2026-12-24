@@ -40,6 +40,7 @@ use rmail_common::dav::store::{
 };
 use rmail_common::dav::{recur, text};
 use rmail_common::db;
+use rmail_common::sqlite_pool::SqliteConnection;
 use rusqlite::Connection;
 
 use super::xml::{self, ROOT_NAMESPACES};
@@ -84,6 +85,42 @@ pub(crate) struct Outgoing {
     from: String,
     message: Message,
     routes: Vec<(String, Route)>,
+}
+
+/// The databases a change already has open, by account. Its messages use them
+/// again: they often come back to where it was made, as a room's answer does,
+/// and a change that waited for a second connection to a database while it held
+/// one could be waiting for others that do the same.
+#[derive(Clone, Copy)]
+pub(crate) struct Opened<'a> {
+    address: &'a str,
+    conn: &'a Connection,
+    outer: Option<&'a Opened<'a>>,
+}
+
+impl<'a> Opened<'a> {
+    pub fn new(owner: &'a User, conn: &'a Connection) -> Self {
+        Self {
+            address: &owner.address,
+            conn,
+            outer: None,
+        }
+    }
+
+    fn within(self, outer: Option<&'a Opened<'a>>) -> Self {
+        Self { outer, ..self }
+    }
+
+    fn of(&self, account: &User) -> Option<&'a Connection> {
+        if self.address == account.address {
+            return Some(self.conn);
+        }
+        self.outer.and_then(|outer| outer.of(account))
+    }
+}
+
+fn open(app: &App, account: &User) -> anyhow::Result<SqliteConnection> {
+    rmail_common::jmap::store::open(&app.mail_root, &account.domain, &account.localpart)
 }
 
 /// The calendar addresses of `user`, its own first.
@@ -178,15 +215,18 @@ fn route(app: &App, sender: &User, address: &str) -> anyhow::Result<Route> {
 }
 
 /// Send scheduling messages (a proposal, a declined proposal) as `owner`,
-/// from whichever of its addresses the event names.
+/// from whichever of its addresses the event names. `conn` is the owner's
+/// database.
 pub(crate) fn send(
     app: &App,
     owner: &User,
+    conn: &Connection,
     from: &str,
     messages: Vec<Message>,
 ) -> anyhow::Result<()> {
     let own = addresses(app, owner)?;
-    deliver(app, plan(app, owner, from, &own, messages)?);
+    let outgoing = plan(app, owner, from, &own, messages)?;
+    deliver(app, outgoing, &Opened::new(owner, conn));
     Ok(())
 }
 
@@ -426,7 +466,7 @@ fn prepare_delete(
 
 /// Send what a stored change implies. Failures are logged: the change is
 /// stored either way.
-fn deliver(app: &App, outgoing: Vec<Outgoing>) {
+fn deliver(app: &App, outgoing: Vec<Outgoing>, opened: &Opened<'_>) {
     for Outgoing {
         sender,
         from,
@@ -438,7 +478,7 @@ fn deliver(app: &App, outgoing: Vec<Outgoing>) {
         for (recipient, route) in routes {
             match route {
                 Route::Local(account) => {
-                    if let Err(error) = deliver_local(app, &from, &account, &message) {
+                    if let Err(error) = deliver_local(app, &from, &account, &message, opened) {
                         webmail_log!("warn", "scheduling_delivery_failed", {
                             "recipient": account.address,
                             "error": format!("{error:#}")
@@ -498,6 +538,21 @@ pub(crate) fn write(
     notify: Notify,
     step: &mut dyn FnMut(Option<&Object>) -> Result<String, PutError>,
 ) -> anyhow::Result<Result<Written, PutError>> {
+    let opened = Opened::new(owner, conn);
+    write_in(app, owner, &opened, collection, name, notify, step)
+}
+
+/// [`write`] in the first of the databases `opened`, which is the owner's.
+fn write_in(
+    app: &App,
+    owner: &User,
+    opened: &Opened<'_>,
+    collection: &Collection,
+    name: &str,
+    notify: Notify,
+    step: &mut dyn FnMut(Option<&Object>) -> Result<String, PutError>,
+) -> anyhow::Result<Result<Written, PutError>> {
+    let conn = opened.conn;
     let mut outgoing = Vec::new();
     let mut as_given = true;
     let mut failed = None;
@@ -531,7 +586,7 @@ pub(crate) fn write(
         return Err(error);
     }
     Ok(stored.map(|stored| {
-        deliver(app, outgoing);
+        deliver(app, outgoing, opened);
         Written { stored, as_given }
     }))
 }
@@ -566,7 +621,7 @@ pub(crate) fn delete(
     })?;
     let outgoing = outgoing.into_inner()?;
     if matches!(deleted, Deleted::Deleted(_)) {
-        deliver(app, outgoing);
+        deliver(app, outgoing, &Opened::new(owner, conn));
     }
     Ok(deleted)
 }
@@ -649,7 +704,9 @@ pub(crate) fn transfer(
     })?;
     Ok(match done {
         store::Transferred::Done { object, created } => {
-            deliver(app, outgoing);
+            let from = Opened::new(from.owner, from.at.conn);
+            let to = Opened::new(to.owner, to.at.conn).within(Some(&from));
+            deliver(app, outgoing, &to);
             Ok((*object, created))
         }
         store::Transferred::NotFound => Err(TransferError::NotFound),
@@ -690,6 +747,7 @@ pub(super) fn deliver_local(
     sender: &str,
     account: &User,
     message: &Message,
+    opened: &Opened<'_>,
 ) -> anyhow::Result<()> {
     // A room or piece of equipment answers for itself.
     let resource = message.method == Method::Request
@@ -704,9 +762,16 @@ pub(super) fn deliver_local(
     let _held = lock
         .as_ref()
         .map(|lock| lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
-    let conn =
-        rmail_common::jmap::store::open(&app.mail_root, &account.domain, &account.localpart)?;
-    store::inbox_add(&conn, &message.calendar.to_text())?;
+    let new;
+    let conn = match opened.of(account) {
+        Some(conn) => conn,
+        None => {
+            new = open(app, account)?;
+            &new
+        }
+    };
+    let opened = Opened::new(account, conn).within(Some(opened));
+    store::inbox_add(conn, &message.calendar.to_text())?;
     let Some(uid) = uid_of(&message.calendar) else {
         return Ok(());
     };
@@ -714,15 +779,15 @@ pub(super) fn deliver_local(
     // The lookup only picks where the copy is; the message is applied to
     // the version the write transaction holds, so concurrent replies or
     // the recipient's own edits are not lost.
-    let (collection, name) = match store::find_by_uid(&conn, &uid)? {
+    let (collection, name) = match store::find_by_uid(conn, &uid)? {
         Some((collection, object)) => (collection, object.name),
         None if message.method == Method::Request => (
-            store::default_calendar(&conn)?,
+            store::default_calendar(conn)?,
             format!("{}.ics", random_name()),
         ),
         None => return Ok(()),
     };
-    let stored = store::put_with(&conn, &collection, &name, &mut |current| {
+    let stored = store::put_with(conn, &collection, &name, &mut |current| {
         let copy = current.and_then(|object| text::parse(&object.data).ok());
         apply(message, copy.as_ref(), sender, &recipient).ok_or(store::PutError::PreconditionFailed)
     })?;
@@ -736,7 +801,7 @@ pub(super) fn deliver_local(
             // The invitation is stored whatever becomes of the answer.
             if resource
                 && let Err(error) =
-                    answer_as_resource(app, account, &collection, &name, before.as_ref())
+                    answer_as_resource(app, account, &opened, &collection, &name, before.as_ref())
             {
                 webmail_log!("warn", "resource_answer_failed", { "account": account.address, "error": format!("{error:#}") });
             }
@@ -759,16 +824,16 @@ const RESOURCE_HORIZON: i64 = 400 * 86_400;
 fn answer_as_resource(
     app: &App,
     resource: &User,
+    opened: &Opened<'_>,
     collection: &store::Collection,
     name: &str,
     before: Option<&text::Component>,
 ) -> anyhow::Result<()> {
-    let resource_dav = resource_dav(app, resource)?;
-    let Some(object) = store::object(&resource_dav.conn, collection, name)? else {
+    let Some(object) = store::object(opened.conn, collection, name)? else {
         return Ok(());
     };
     let calendar = text::parse(&object.data)?;
-    let clash = clashes(&resource_dav, resource, &calendar)?;
+    let clash = clashes(app, resource, opened.conn, &calendar)?;
     let approver = if clash {
         None
     } else {
@@ -784,7 +849,7 @@ fn answer_as_resource(
         (false, Some(_)) if !kept => "TENTATIVE",
         (false, _) => "ACCEPTED",
     };
-    if set_resource_answer(&resource_dav, resource, collection, name, partstat)?
+    if set_resource_answer(app, resource, opened, collection, name, partstat)?
         && partstat == "TENTATIVE"
         && let Some(approver) = approver
     {
@@ -796,16 +861,18 @@ fn answer_as_resource(
 /// Whether an occurrence (within [`RESOURCE_HORIZON`]) overlaps another
 /// of the resource's bookings.
 fn clashes(
-    resource_dav: &Dav,
+    app: &App,
     resource: &User,
+    conn: &Connection,
     calendar: &text::Component,
 ) -> anyhow::Result<bool> {
     let now = chrono::Utc::now().timestamp();
     let (from, until) = (now - 86_400, now + RESOURCE_HORIZON);
     let wanted = recur::occurrences(calendar, from, until);
     let taken = busy(
-        resource_dav,
+        app,
         resource,
+        conn,
         from,
         until,
         Counted::BesidesBooking(uid_of(calendar).as_deref()),
@@ -845,36 +912,22 @@ fn own_answer(calendar: &text::Component, own: &[String]) -> Option<String> {
         })
 }
 
-fn resource_dav(
-    app: &std::sync::Arc<crate::api::AppState>,
-    resource: &User,
-) -> anyhow::Result<Dav> {
-    Ok(Dav {
-        user: resource.clone(),
-        conn: rmail_common::jmap::store::open(
-            &app.mail_root,
-            &resource.domain,
-            &resource.localpart,
-        )?,
-        app: app.clone(),
-    })
-}
-
 /// Set the resource's own PARTSTAT on the event `name` and send the reply;
 /// false when the event is gone or does not invite the resource.
 fn set_resource_answer(
-    resource_dav: &Dav,
+    app: &App,
     resource: &User,
+    opened: &Opened<'_>,
     collection: &store::Collection,
     name: &str,
     partstat: &str,
 ) -> anyhow::Result<bool> {
-    let own = addresses(&resource_dav.app, resource)?;
+    let own = addresses(app, resource)?;
     let mut invited = false;
-    let written = write(
-        &resource_dav.app,
+    let written = write_in(
+        app,
         resource,
-        &resource_dav.conn,
+        opened,
         collection,
         name,
         Notify::Send,
@@ -995,16 +1048,17 @@ pub(crate) fn answer_booking(
 ) -> anyhow::Result<BookingAnswer> {
     let lock = resource_lock(&resource.address);
     let _held = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let resource_dav = resource_dav(app, resource)?;
-    let Some((collection, object)) = store::find_by_uid(&resource_dav.conn, uid)? else {
+    let conn = open(app, resource)?;
+    let Some((collection, object)) = store::find_by_uid(&conn, uid)? else {
         return Ok(BookingAnswer::Gone);
     };
-    if approve && clashes(&resource_dav, resource, &text::parse(&object.data)?)? {
+    if approve && clashes(app, resource, &conn, &text::parse(&object.data)?)? {
         return Ok(BookingAnswer::Clash);
     }
     let answered = set_resource_answer(
-        &resource_dav,
+        app,
         resource,
+        &Opened::new(resource, &conn),
         &collection,
         &object.name,
         if approve { "ACCEPTED" } else { "DECLINED" },
@@ -1268,26 +1322,16 @@ enum Counted<'a> {
     BesidesBooking(Option<&'a str>),
 }
 
-/// Busy periods of `account` between `start` and `end`: opaque, not
+/// Busy periods of `account`, whose database `conn` is, between `start` and `end`: opaque, not
 /// cancelled, not declined events; tentative ones apart.
 fn busy(
-    dav: &Dav,
+    app: &App,
     account: &User,
+    conn: &Connection,
     start: i64,
     end: i64,
     counted: Counted<'_>,
 ) -> anyhow::Result<Vec<(i64, i64, bool)>> {
-    let app = &dav.app;
-    let conn = if account.address == dav.user.address {
-        None
-    } else {
-        Some(rmail_common::jmap::store::open(
-            &app.mail_root,
-            &account.domain,
-            &account.localpart,
-        )?)
-    };
-    let conn = conn.as_deref().unwrap_or(&dav.conn);
     let own = addresses(app, account)?;
     let mut periods = Vec::new();
     let skip = match counted {
@@ -1393,7 +1437,14 @@ fn freebusy_reply(
         reply.properties.push(organizer.clone());
     }
     reply.properties.push(attendee.clone());
-    for (begin, finish, tentative) in busy(dav, account, start, end, Counted::Shown)? {
+    let other;
+    let conn = if account.address == dav.user.address {
+        &dav.conn
+    } else {
+        other = open(&dav.app, account)?;
+        &other
+    };
+    for (begin, finish, tentative) in busy(&dav.app, account, conn, start, end, Counted::Shown)? {
         let mut line = text::Property::new(
             "FREEBUSY",
             &format!("{}/{}", recur::utc_text(begin), recur::utc_text(finish)),
