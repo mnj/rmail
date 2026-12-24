@@ -360,7 +360,8 @@ pub fn parts_besides_text(bytes: &[u8]) -> Vec<Vec<u8>> {
     for part in parts {
         let content_type = part.content_type();
         if part.disposition() != "attachment" && part.filename().is_none() {
-            if content_type == "text/plain" && !std::mem::replace(&mut text, true) {
+            // One after the HTML is not another form of it, but more text.
+            if content_type == "text/plain" && !html && !std::mem::replace(&mut text, true) {
                 continue;
             }
             if content_type == "text/html" && !std::mem::replace(&mut html, true) {

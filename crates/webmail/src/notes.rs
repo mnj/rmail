@@ -884,6 +884,27 @@ mod tests {
     }
 
     #[test]
+    fn every_edit_keeps_a_text_without_a_name() {
+        let td = account();
+        let root = td.path();
+        imap_state::create_folder(root, D, "user", FOLDER).unwrap();
+        let part = |text: &str| format!("--o\r\nContent-Type: text/plain\r\n\r\n{text}\r\n");
+        let plain = format!(
+            "Subject: Plain\r\nX-Universally-Unique-Identifier: P-1\r\nMIME-Version: 1.0\r\n\
+             Content-Type: multipart/mixed; boundary=o\r\n\r\n{}{}--o--\r\n",
+            part("Plain"),
+            part("a second text"),
+        );
+        imap_state::append_message(root, D, "user", FOLDER, plain.as_bytes(), Vec::new()).unwrap();
+        for text in ["Once", "Twice", "Three times"] {
+            assert_eq!(change(root, "P-1", text).unwrap().text, text);
+            let raw = String::from_utf8(only_message(root)).unwrap();
+            assert_eq!(raw.matches("a second text").count(), 1, "{raw}");
+            assert!(!raw.contains("Plain"), "{raw}");
+        }
+    }
+
+    #[test]
     fn edits_at_once_leave_one_note() {
         let td = account();
         let root = td.path();
