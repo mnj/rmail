@@ -31,3 +31,18 @@ jobs:
           echo "$RUNNER_TEMP/cargo-audit" >> "$GITHUB_PATH"
       - run: bun test ./scripts/audit-versions.test.mjs
       - run: bun scripts/audit.mjs
+
+  # What the packages say about the libraries in them. Found here, before a
+  # merge: the release build stops for a licence that rMail does not ship.
+  licences:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      - run: bun install --frozen-lockfile --ignore-scripts
+        working-directory: crates/webui/frontend
+      - run: bun install --frozen-lockfile --ignore-scripts
+        working-directory: crates/webmail/frontend
+      - run: bun test ./scripts/licences.test.mjs
