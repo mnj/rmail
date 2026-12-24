@@ -1382,6 +1382,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ea9b43710d47761c90da994eeec7e1bee50095f2b4bcdfd42acd67ca5f814e47"
 dependencies = [
  "async-trait",
+ "aws-lc-rs",
  "bitflags 2.13.2",
  "bytes",
  "cfg-if",
@@ -1396,7 +1397,6 @@ dependencies = [
  "lru-cache",
  "parking_lot 0.12.5",
  "rand 0.10.4",
- "ring",
  "rustls",
  "rustls-pki-types",
  "rustls-platform-verifier",
@@ -1415,6 +1415,7 @@ version = "0.26.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "927c672dc4fd1e4b7cfcb7b751fe1d5766638080b8d243b78165ef660c2061e7"
 dependencies = [
+ "aws-lc-rs",
  "bitflags 2.13.2",
  "data-encoding",
  "idna 1.1.0",
@@ -2091,6 +2092,7 @@ version = "0.11.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5dc03ec0f6be1788623ee3d275940ca0053ced3154eb881ffe70edf2f43d3d41"
 dependencies = [
+ "aws-lc-rs",
  "flate2",
  "getrandom 0.2.17",
  "getrandom 0.4.4",
@@ -2098,7 +2100,6 @@ dependencies = [
  "hickory-resolver",
  "mail-builder",
  "mail-parser",
- "ring",
  "rustls-pki-types",
  "serde",
  "serde_json",
@@ -3448,7 +3449,6 @@ dependencies = [
  "aws-lc-rs",
  "log",
  "once_cell",
- "ring",
  "rustls-pki-types",
  "rustls-webpki",
  "subtle",

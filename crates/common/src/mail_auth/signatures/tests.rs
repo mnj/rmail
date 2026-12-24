@@ -519,8 +519,9 @@ async fn an_rsa_key_without_the_null_counts() {
         (1024, "", "", "pass"),
         (2048, "", "", "pass"),
         (4096, "", "", "pass"),
-        // Too short, as always.
+        // Too short (RFC 8301, section 3.2), if only by a bit.
         (512, "", "", "fail"),
+        (1023, "", "", "fail"),
         // The other tags of the record are still followed.
         (2048, " t=s;", " i=@sender.test;", "pass"),
         (2048, " t=s;", " i=@sub.sender.test;", "fail"),
