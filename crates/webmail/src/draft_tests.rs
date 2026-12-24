@@ -1094,6 +1094,25 @@ async fn it_is_known_that_a_draft_to_encrypt_may_have_lost_its_choice() {
     parse(&mailbox.ask("POST", "/api/send", message).await);
     received.recv().await.unwrap();
     assert!(!may_be_lost());
+    // One that was deleted elsewhere counts for a time, from when it is missed.
+    let age = || mailbox.sql("UPDATE draft_choices SET gone_at = gone_at - 31 * 86400");
+    let gone = mailbox.save("Boats", encrypt(), None).await;
+    assert!(may_be_lost());
+    age();
+    mailbox.remove(gone);
+    assert!(may_be_lost());
+    age();
+    assert!(!may_be_lost());
+    // One that is there counts for as long as it is, also one that was guessed.
+    mailbox.sql("DELETE FROM draft_choices");
+    let gone = mailbox.save("Boats", encrypt(), None).await;
+    mailbox.remove(gone);
+    let guessed = mailbox.store("Subject: Cars\r\n");
+    mailbox.settled(guessed).await;
+    age();
+    assert!(may_be_lost());
+    mailbox.remove(guessed);
+    assert!(!may_be_lost());
 }
 
 #[tokio::test(flavor = "multi_thread")]

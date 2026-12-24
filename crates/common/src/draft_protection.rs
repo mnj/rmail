@@ -172,29 +172,101 @@ impl Noted {
 /// Whether webmail keeps in mind (`draft_choices`) that a draft is to be
 /// encrypted, which another program may have changed since: then one that says
 /// nothing itself may be that one. Which one it is takes a guess, and that is
-/// for asking the author, not for giving the text away.
+/// for asking the author, not for giving the text away. One that is gone counts
+/// for [`GONE_SECONDS`] from when that was first seen, here or in webmail.
 pub fn may_be_lost(root: &std::path::Path, domain: &str, local: &str) -> anyhow::Result<bool> {
+    let kept = to_encrypt(root, domain, local)?;
+    if kept.is_empty() {
+        return Ok(false);
+    }
+    let there = drafts_there(root, domain, local, &kept)?;
+    let now = chrono::Utc::now().timestamp();
+    let (mut may_be, mut missed) = (false, Vec::new());
+    for one in &kept {
+        may_be |= there.contains(&one.id) || one.gone_at.is_none_or(|at| at > now - GONE_SECONDS);
+        if one.gone_at.is_none() && !there.contains(&one.id) {
+            missed.push(one.id);
+        }
+    }
+    if !missed.is_empty() {
+        let conn = crate::imap_state::open_account(root, domain, local)?;
+        for (uidvalidity, uid) in missed {
+            conn.execute(
+                "UPDATE draft_choices SET gone_at = ?3
+                 WHERE uidvalidity = ?1 AND uid = ?2 AND gone_at IS NULL",
+                rusqlite::params![uidvalidity as i64, uid as i64, now],
+            )?;
+        }
+    }
+    Ok(may_be)
+}
+
+struct Kept {
+    /// UIDVALIDITY of Drafts, and the UID.
+    id: (u64, u64),
+    gone_at: Option<i64>,
+}
+
+fn to_encrypt(root: &std::path::Path, domain: &str, local: &str) -> anyhow::Result<Vec<Kept>> {
     let conn = crate::imap_state::open_account(root, domain, local)?;
     let there = "SELECT EXISTS (SELECT 1 FROM sqlite_master
         WHERE type = 'table' AND name = 'draft_choices')";
     if !conn.query_row(there, [], |row| row.get::<_, bool>(0))? {
-        return Ok(false);
+        return Ok(Vec::new());
     }
     // Nothing comes after one that was sent.
-    let mut statement =
-        conn.prepare("SELECT DISTINCT choice FROM draft_choices WHERE source != ?1")?;
-    let choices = statement.query_map([KEPT_AS_SENT], |row| row.get::<_, String>(0))?;
-    for choice in choices {
-        if choice?
-            .parse()
-            .map_or(Noted::Unclear, Noted::Choice)
-            .may_encrypt()
-        {
-            return Ok(true);
+    let mut statement = conn.prepare(
+        "SELECT uidvalidity, uid, gone_at, choice FROM draft_choices WHERE source != ?1",
+    )?;
+    let rows = statement.query_map([KEPT_AS_SENT], |row| {
+        let id = (row.get::<_, i64>(0)? as u64, row.get::<_, i64>(1)? as u64);
+        let gone_at = row.get(2)?;
+        Ok((Kept { id, gone_at }, row.get::<_, String>(3)?))
+    })?;
+    let mut kept = Vec::new();
+    for row in rows {
+        let (one, choice) = row?;
+        let choice = choice.parse().map_or(Noted::Unclear, Noted::Choice);
+        if choice.may_encrypt() {
+            kept.push(one);
         }
     }
-    Ok(false)
+    Ok(kept)
 }
+
+/// Which of `kept` are in Drafts, and not marked as deleted, as some programs
+/// do with the one they replaced.
+fn drafts_there(
+    root: &std::path::Path,
+    domain: &str,
+    local: &str,
+    kept: &[Kept],
+) -> anyhow::Result<std::collections::HashSet<(u64, u64)>> {
+    let folders = crate::imap_state::list_folders(root, domain, local)?;
+    let drafts = folders
+        .iter()
+        .find(|folder| folder.special_use.as_deref() == Some("\\Drafts"))
+        .or_else(|| {
+            folders
+                .iter()
+                .find(|folder| folder.name.eq_ignore_ascii_case("Drafts"))
+        });
+    let Some(drafts) = drafts else {
+        return Ok(Default::default());
+    };
+    let uids: Vec<u64> = kept.iter().map(|one| one.id.1).collect();
+    let (folder, there) =
+        crate::folder_view::messages_by_uid(root, domain, local, &drafts.name, &uids)?;
+    Ok(there
+        .into_iter()
+        .filter(|message| !message.flags.iter().any(|flag| flag == "\\Deleted"))
+        .map(|message| (folder.uidvalidity, message.uid))
+        .collect())
+}
+
+/// For how long after a draft was first seen to be gone another one may be this
+/// one with nothing left to know it by.
+pub const GONE_SECONDS: i64 = 30 * 86_400;
 
 /// `draft_choices.source` of a draft that was sent.
 pub const KEPT_AS_SENT: i64 = 3;

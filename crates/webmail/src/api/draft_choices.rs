@@ -28,7 +28,7 @@ const MAX_GONE: usize = 200;
 
 /// For how long after a draft was first seen to be gone another one may be this
 /// one with nothing left to know it by, in seconds.
-const KEPT: i64 = 30 * 86_400;
+const KEPT: i64 = draft_protection::GONE_SECONDS;
 
 const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS draft_choices (

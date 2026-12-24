@@ -4,8 +4,10 @@
 //! (whatever client filed them), then classify new INBOX mail once learning
 //! has caught up. Watermarks in the account's store make every step resumable.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex, MutexGuard};
 
 use anyhow::{Context, Result};
 use rmail_common::classifier_store::{self as store, Example, Suggestion, Watermark};
@@ -161,13 +163,34 @@ impl Account<'_> {
             &conn,
             &searched.iter().map(|f| f.name.clone()).collect::<Vec<_>>(),
         )?;
+        let account = imap_state::account_maildir(self.mail_root, self.domain, self.localpart);
+        let mut held = held_back().remove(&account).unwrap_or_default();
+        held.retain(|(name, ..), _| searched.iter().any(|folder| folder.name == *name));
+        let indexed = self.index_folders(&conn, &searched, embedder.as_ref(), &mut held);
+        if !held.is_empty() {
+            held_back().insert(account, held);
+        }
+        indexed
+    }
+
+    fn index_folders(
+        &mut self,
+        conn: &rusqlite_conn::Conn,
+        searched: &[Folder],
+        embedder: &dyn crate::engine::Embedder,
+        held: &mut HeldBack,
+    ) -> Result<()> {
+        let mut may_be_lost = None;
         let mut budget = SEARCH_BUDGET;
-        for folder in &searched {
+        for folder in searched {
             let (info, messages) =
                 imap_state::load_folder(self.mail_root, self.domain, self.localpart, &folder.name)?;
-            let present = messages.iter().map(|m| m.uid).collect();
+            let present: HashSet<u64> = messages.iter().map(|m| m.uid).collect();
+            held.retain(|(name, uidvalidity, uid), _| {
+                *name != folder.name || (*uidvalidity == info.uidvalidity && present.contains(uid))
+            });
             store::prune_search(
-                &conn,
+                conn,
                 &folder.name,
                 info.uidvalidity,
                 embedder.model_id(),
@@ -177,7 +200,7 @@ impl Account<'_> {
                 continue;
             }
             let indexed =
-                store::search_indexed(&conn, &folder.name, info.uidvalidity, embedder.model_id())?;
+                store::search_indexed(conn, &folder.name, info.uidvalidity, embedder.model_id())?;
             let mut todo: Vec<&Message> = messages
                 .iter()
                 .filter(|m| !indexed.contains(&m.uid))
@@ -185,16 +208,36 @@ impl Account<'_> {
             todo.sort_by_key(|m| std::cmp::Reverse(m.uid));
             // Only embedded messages count against the budget, so unreadable
             // ones (tried again next cycle) cannot starve older mail; reads
-            // are bounded all the same.
+            // are bounded all the same. What is held back is read once.
             let mut reads = budget * 4;
             let mut candidates = todo.into_iter();
             while budget > 0 && reads > 0 {
                 let mut docs: Vec<(u64, String)> = Vec::new();
                 for message in candidates.by_ref() {
-                    reads -= 1;
-                    if let Some(doc) = self.read(folder, message) {
-                        docs.push((message.uid, doc.text));
+                    let key = (folder.name.clone(), info.uidvalidity, message.uid);
+                    let still = match held.get(&key) {
+                        Some(Held::SaysSo) => true,
+                        Some(Held::MayBe) => {
+                            is_draft(&info, message)
+                                && *may_be_lost.get_or_insert_with(|| self.may_be_lost())
+                        }
+                        None => false,
+                    };
+                    if still {
+                        continue;
                     }
+                    match self.read(&info, message) {
+                        Read::HeldBack(why) => {
+                            held.insert(key, why);
+                            continue;
+                        }
+                        Read::Document(doc) => {
+                            held.remove(&key);
+                            docs.push((message.uid, doc.text));
+                        }
+                        Read::Failed => {}
+                    }
+                    reads -= 1;
                     if docs.len() == EMBED_BATCH.min(budget) || reads == 0 {
                         break;
                     }
@@ -207,7 +250,7 @@ impl Account<'_> {
                 let vectors = embedder.embed(&texts)?;
                 for ((uid, _), vector) in docs.iter().zip(vectors) {
                     store::put_search_vector(
-                        &conn,
+                        conn,
                         &folder.name,
                         info.uidvalidity,
                         *uid,
@@ -268,7 +311,7 @@ impl Account<'_> {
         };
         let caught_up = pending.len() <= budget;
         for message in pending.into_iter().take(budget) {
-            if let Some(doc) = self.read(&inbox, message) {
+            if let Some(doc) = self.read(&inbox, message).document() {
                 if let Some((provider, batcher)) = &batch {
                     // Asked through the batch API; the answer is applied
                     // when it comes back (`crate::batch`).
@@ -428,7 +471,9 @@ impl Account<'_> {
         for batch in messages.chunks(EMBED_BATCH) {
             let docs: Vec<(u64, pipeline::Document)> = batch
                 .iter()
-                .filter_map(|m| self.read(folder, m).map(|doc| (m.uid, doc)))
+                // Drafts are not mail that somebody filed.
+                .filter(|m| !is_marked_draft(m))
+                .filter_map(|m| Some((m.uid, self.read(folder, m).document()?)))
                 .collect();
             if docs.is_empty() {
                 continue;
@@ -500,7 +545,7 @@ impl Account<'_> {
         let dismissals = store::dismissals(conn)?;
         let mut handled = mark.filter(|_| !first).map_or(0, |m| m.last_uid);
         for message in pending {
-            let Some(doc) = self.read(&inbox, message) else {
+            let Some(doc) = self.read(&inbox, message).document() else {
                 handled = handled.max(message.uid);
                 continue;
             };
@@ -621,35 +666,95 @@ impl Account<'_> {
     }
 
     /// What a model may get of a message, which can be a provider's.
-    fn read(&self, folder: &Folder, message: &Message) -> Option<pipeline::Document> {
+    fn read(&self, folder: &Folder, message: &Message) -> Read {
+        #[cfg(test)]
+        tests::READS.set(tests::READS.get() + 1);
         // Headers plus the start of the body are enough; skip huge attachments.
         let limit = (self.cfg.max_input_bytes * 32).max(64 * 1024);
-        let file = rmail_common::maildir::open_message_file(&message.path).ok()?;
         let mut raw = Vec::with_capacity(limit.min(1 << 20));
-        std::io::Read::read_to_end(&mut std::io::Read::take(file, limit as u64), &mut raw).ok()?;
-        if self.may_be_to_encrypt(folder, &raw) {
-            return None;
+        let read = rmail_common::maildir::open_message_file(&message.path)
+            .and_then(|file| std::io::Read::read_to_end(&mut file.take(limit as u64), &mut raw));
+        if read.is_err() {
+            return Read::Failed;
         }
-        Some(pipeline::document(&raw, self.cfg.max_input_bytes))
+        match self.may_be_to_encrypt(folder, message, &raw) {
+            Some(held) => Read::HeldBack(held),
+            None => Read::Document(pipeline::document(&raw, self.cfg.max_input_bytes)),
+        }
     }
 
     /// A draft can be read until it is sent, wherever its author has put it, but
     /// one to be encrypted is not for a provider. When in doubt it stays here.
-    fn may_be_to_encrypt(&self, folder: &Folder, raw: &[u8]) -> bool {
-        let is_in = |name: &str| folder.special_use.as_deref() == Some(name);
+    fn may_be_to_encrypt(&self, folder: &Folder, message: &Message, raw: &[u8]) -> Option<Held> {
         // Anybody can write the field into mail to somebody else.
-        if !is_in("\\Drafts") && trace_headers::has_header(raw, "Received") {
-            return false;
+        if !is_drafts(folder) && trace_headers::has_header(raw, "Received") {
+            return None;
         }
-        if let Some(noted) = draft_protection::noted(raw) {
-            return noted.may_encrypt();
+        match draft_protection::noted(raw) {
+            Some(noted) => noted.may_encrypt().then_some(Held::SaysSo),
+            None => (is_draft(folder, message) && self.may_be_lost()).then_some(Held::MayBe),
         }
-        // Neither what was sent nor what is delivered here was a draft of late.
-        if is_in("\\Sent") || folder.name.eq_ignore_ascii_case("INBOX") {
-            return false;
-        }
+    }
+
+    fn may_be_lost(&self) -> bool {
         draft_protection::may_be_lost(self.mail_root, self.domain, self.localpart).unwrap_or(true)
     }
+}
+
+/// What reading a message for a model came to.
+enum Read {
+    Document(pipeline::Document),
+    /// It is, or may be, a draft that is to be encrypted.
+    HeldBack(Held),
+    Failed,
+}
+
+impl Read {
+    fn document(self) -> Option<pipeline::Document> {
+        match self {
+            Read::Document(document) => Some(document),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Held {
+    /// By its own header, which never changes.
+    SaysSo,
+    /// For as long as it is not known what became of another one.
+    MayBe,
+}
+
+/// By folder, UIDVALIDITY and UID, why messages were held back from the search
+/// index, so that they are not read again in every cycle.
+type HeldBack = HashMap<(String, u64, u64), Held>;
+
+/// The same for each account, by its directory.
+static HELD_BACK: LazyLock<Mutex<HashMap<PathBuf, HeldBack>>> = LazyLock::new(Mutex::default);
+
+fn held_back() -> MutexGuard<'static, HashMap<PathBuf, HeldBack>> {
+    HELD_BACK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn is_drafts(folder: &Folder) -> bool {
+    match folder.special_use.as_deref() {
+        Some(special) => special == "\\Drafts",
+        None => folder.name.eq_ignore_ascii_case("Drafts"),
+    }
+}
+
+fn is_draft(folder: &Folder, message: &Message) -> bool {
+    is_drafts(folder) || is_marked_draft(message)
+}
+
+fn is_marked_draft(message: &Message) -> bool {
+    message
+        .flags
+        .iter()
+        .any(|flag| flag.eq_ignore_ascii_case("\\Draft"))
 }
 
 /// The store's pooled connection type.
@@ -1373,52 +1478,96 @@ mod tests {
         }
     }
 
+    thread_local! {
+        /// How many messages were read for a model.
+        pub static READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Store a message with these header fields in front. A folder with a `*`
+    /// means that it is marked as a draft.
+    fn store(root: &Path, folder: &str, head: &str, text: &str) -> u64 {
+        let mut message = head.as_bytes().to_vec();
+        message.extend(mail("alice@example.test", "Boats", text));
+        let flags = match folder.ends_with('*') {
+            true => vec!["\\Draft".to_string()],
+            false => Vec::new(),
+        };
+        let folder = folder.trim_end_matches('*');
+        let stored = imap_state::append_message(root, D, L, folder, &message, flags);
+        stored.unwrap().1
+    }
+
     /// The numbers of the messages of which the model was given anything, by
     /// all that is done in the background.
     fn given(root: &Path, messages: &[(&str, &str)]) -> Vec<usize> {
-        let model = Arc::new(Listening(
-            fake::BagOfWords { id: "bow".into() },
-            Default::default(),
-        ));
         for (n, (folder, head)) in messages.iter().enumerate() {
-            let mut message = head.as_bytes().to_vec();
-            message.extend(mail("alice@example.test", "Boats", &format!("code-{n}.")));
-            imap_state::append_message(root, D, L, folder, &message, vec![]).unwrap();
+            store(root, folder, head, &format!("code-{n}."));
         }
-        let models = Models {
-            embedder: Some(model.clone()),
-            ..Models::default()
-        };
-        for _ in 0..2 {
-            let report = run_cycle(root, &cfg(), &models);
-            assert!(report.errors.is_empty(), "{:?}", report.errors);
-        }
-        let texts = model.1.lock().unwrap().join("\n");
+        let texts = heard(root, 2).join("\n");
         (0..messages.len())
             .filter(|n| texts.contains(&format!("code-{n}.")))
             .collect()
     }
 
-    fn with_search(root: &Path) {
+    /// What the model is given in so many cycles.
+    fn heard(root: &Path, cycles: usize) -> Vec<String> {
+        let model = Arc::new(Listening(
+            fake::BagOfWords { id: "bow".into() },
+            Default::default(),
+        ));
+        let models = Models {
+            embedder: Some(model.clone()),
+            ..Models::default()
+        };
+        for _ in 0..cycles {
+            let report = run_cycle(root, &cfg(), &models);
+            assert!(report.errors.is_empty(), "{:?}", report.errors);
+        }
+        let texts = model.1.lock().unwrap();
+        texts.clone()
+    }
+
+    fn uses(root: &Path, folders: bool, search: bool) {
         imap_state::init_account(root, D, L).unwrap();
-        imap_state::create_folder(root, D, L, "Later").unwrap();
-        opt_in(root, &[]);
+        for folder in ["Later", "Notes"] {
+            imap_state::create_folder(root, D, L, folder).unwrap();
+        }
         let conn = store::open_or_create(root, D, L).unwrap();
         let mut prefs = store::prefs(&conn).unwrap();
-        prefs.search_enabled = true;
+        (prefs.enabled, prefs.search_enabled) = (folders, search);
         store::set_prefs(&conn, &prefs).unwrap();
     }
+
+    /// Webmail keeps these in mind: choice, source, and since when it is gone.
+    fn keep(root: &Path, rows: &str) {
+        let conn = rmail_common::jmap::store::open(root, D, L).unwrap();
+        conn.execute_batch(&format!(
+            "CREATE TABLE IF NOT EXISTS draft_choices
+                 (uidvalidity INTEGER, uid INTEGER, choice TEXT, source INTEGER, gone_at INTEGER);
+             DELETE FROM draft_choices;
+             INSERT INTO draft_choices SELECT 1, 1000 + row_number() OVER (), * FROM (VALUES {rows});"
+        ))
+        .unwrap();
+    }
+
+    fn days_ago(days: i64) -> i64 {
+        store::now() - days * 86_400
+    }
+
+    const RECEIVED: &str = "Received: from b.test; Thu, 24 Dec 2026 10:00:00 +0000\r\n";
+    const NONE: &str = "X-Rmail-Draft-Protection: none\r\n";
+    const ENCRYPT: &str = "X-Rmail-Draft-Protection: encrypt; pgp\r\n";
 
     #[test]
     fn a_draft_to_be_encrypted_is_not_given_to_a_model() {
         let td = tempfile::tempdir().unwrap();
-        with_search(td.path());
+        uses(td.path(), true, true);
         let mut messages = Vec::new();
         let heads = [
             "",
-            "X-Rmail-Draft-Protection: none\r\n",
+            NONE,
             "X-Rmail-Draft-Protection: sign; pgp\r\n",
-            "X-Rmail-Draft-Protection: encrypt; pgp\r\n",
+            ENCRYPT,
             "X-Rmail-Draft-Protection: sign-encrypt\r\n",
             "X-Rmail-Draft-Protection: later\r\n",
         ];
@@ -1426,48 +1575,139 @@ mod tests {
             messages.extend(heads.map(|head| (folder, head)));
         }
         // Not when it came from somebody else, who can write anything into it.
-        let forged = "Received: from b.test; Thu, 24 Dec 2026 10:00:00 +0000\r\n\
-                      X-Rmail-Draft-Protection: encrypt\r\n";
-        messages.push(("INBOX", forged));
-        messages.push(("Later", forged));
+        let forged = format!("{RECEIVED}{ENCRYPT}");
+        messages.push(("INBOX", &forged));
+        messages.push(("Later", &forged));
         // There it would be a draft all the same.
-        messages.push(("Drafts", forged));
+        messages.push(("Drafts", &forged));
         let wanted: Vec<usize> = (0..24).filter(|n| n % 6 < 3).chain([24, 25]).collect();
         assert_eq!(given(td.path(), &messages), wanted);
     }
 
     #[test]
     fn a_draft_that_may_have_been_one_to_encrypt_is_not_given_to_a_model() {
-        const RECEIVED: &str = "Received: from b.test; Thu, 24 Dec 2026 10:00:00 +0000\r\n";
-        const NONE: &str = "X-Rmail-Draft-Protection: none\r\n";
         let messages = [
             ("Drafts", ""),
-            ("Later", ""),
+            ("Archive*", ""),
+            ("INBOX*", ""),
+            // Everything else is as if there was no such draft: one that says
+            // what it is, a note, copies of what was sent, and received mail.
             ("Drafts", NONE),
-            ("Later", RECEIVED),
+            ("Notes", ""),
             ("Sent", ""),
+            ("Archive", ""),
+            ("Later", ""),
             ("INBOX", ""),
+            ("INBOX", RECEIVED),
+            ("Archive", RECEIVED),
+            ("Later", RECEIVED),
+            ("Archive*", RECEIVED),
         ];
+        let (recent, long) = (days_ago(29), days_ago(31));
         for (rows, all) in [
-            ("('sign; pgp', 0), ('none', 0), ('encrypt', 3)", true),
-            ("('sign; pgp', 0), ('encrypt; pgp', 0)", false),
-            ("('sign-encrypt', 1)", false),
-            ("('ask', 2)", false),
-            ("('of a later version', 0)", false),
+            (
+                "('sign; pgp', 0, NULL), ('none', 0, NULL), ('encrypt', 3, NULL)".to_string(),
+                true,
+            ),
+            (
+                "('sign; pgp', 0, NULL), ('encrypt; pgp', 0, NULL)".to_string(),
+                false,
+            ),
+            (format!("('sign-encrypt', 1, {recent})"), false),
+            (format!("('ask', 2, {recent})"), false),
+            ("('of a later version', 0, NULL)".to_string(), false),
+            (format!("('encrypt', 0, {long}), ('ask', 2, {long})"), true),
+            (
+                format!("('encrypt', 0, {long}), ('encrypt', 0, {recent})"),
+                false,
+            ),
             // It cannot be read.
-            ("(x'ff', 0)", false),
+            ("(x'ff', 0, NULL)".to_string(), false),
+            (
+                format!("('encrypt', 0, 'then'), ('encrypt', 0, {long})"),
+                false,
+            ),
         ] {
             let td = tempfile::tempdir().unwrap();
-            with_search(td.path());
-            let conn = rmail_common::jmap::store::open(td.path(), D, L).unwrap();
-            conn.execute_batch(&format!(
-                "CREATE TABLE draft_choices (choice TEXT NOT NULL, source INTEGER NOT NULL);
-                 INSERT INTO draft_choices VALUES {rows};"
-            ))
-            .unwrap();
-            let wanted: Vec<usize> = (if all { 0 } else { 2 }..6).collect();
+            uses(td.path(), false, true);
+            keep(td.path(), &rows);
+            let wanted: Vec<usize> = (if all { 0 } else { 3 }..messages.len()).collect();
             assert_eq!(given(td.path(), &messages), wanted, "{rows}");
         }
+    }
+
+    #[test]
+    fn a_draft_is_not_learned_from() {
+        let messages = [
+            ("Later*", ""),
+            ("Later", ENCRYPT),
+            ("Notes", ""),
+            ("Later", ""),
+            ("Later", RECEIVED),
+        ];
+        for kept in [true, false] {
+            let td = tempfile::tempdir().unwrap();
+            uses(td.path(), true, false);
+            if kept {
+                keep(td.path(), "('encrypt', 0, NULL)");
+            }
+            assert_eq!(given(td.path(), &messages), [2, 3, 4], "{kept}");
+        }
+    }
+
+    /// There were 1,100 newer messages that came with no `Received` above 300
+    /// that did, and none of them was ever indexed.
+    #[test]
+    fn what_is_held_back_is_not_in_the_way_of_the_rest() {
+        for (folder, rest) in [("Archive", 1400_usize), ("Archive*", 300)] {
+            let td = tempfile::tempdir().unwrap();
+            let root = td.path();
+            uses(root, false, true);
+            keep(root, "('encrypt', 0, NULL)");
+            for n in 0..300 {
+                store(root, "Archive", RECEIVED, &format!("old-{n}."));
+            }
+            for n in 0..1100 {
+                store(root, folder, "", &format!("new-{n}."));
+            }
+            // No more cycles than without them.
+            let cycles = rest.div_ceil(SEARCH_BUDGET);
+            READS.set(0);
+            assert_eq!(heard(root, cycles).len(), rest, "{folder}");
+            assert_eq!(READS.get(), 1400, "{folder}");
+            READS.set(0);
+            assert_eq!(heard(root, 3).len(), 0, "{folder}");
+            assert_eq!(READS.get(), 0, "{folder}");
+        }
+    }
+
+    #[test]
+    fn what_was_held_back_is_indexed_when_nothing_is_open_any_more() {
+        let td = tempfile::tempdir().unwrap();
+        let root = td.path();
+        uses(root, false, true);
+        keep(root, "('encrypt', 0, NULL)");
+        store(root, "Drafts", "", "phone.");
+        store(root, "Drafts", ENCRYPT, "secret.");
+        let marked = store(root, "Archive*", "", "marked.");
+        assert_eq!(heard(root, 2).len(), 0);
+        // It is no draft any more.
+        imap_state::set_uid_flags(root, D, L, "Archive", marked, vec![]).unwrap();
+        let texts = heard(root, 2).join("\n");
+        assert!(texts.contains("marked.") && !texts.contains("phone."));
+        // The time runs from when the draft was missed, and webmail, which only
+        // looks when there is something to do, need not have seen that.
+        let conn = rmail_common::jmap::store::open(root, D, L).unwrap();
+        let moved = conn.execute(
+            "UPDATE draft_choices SET gone_at = gone_at - 31 * 86400",
+            [],
+        );
+        assert_eq!(moved.unwrap(), 1);
+        let texts = heard(root, 2).join("\n");
+        assert!(
+            texts.contains("phone.") && !texts.contains("secret."),
+            "{texts}"
+        );
     }
 
     #[test]

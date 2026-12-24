@@ -1963,7 +1963,9 @@ under **Encryption** in webmail. Nothing needs enabling.
   told what is still open. What the classifier does in the background (search by meaning,
   learning folders, labels) leaves out a draft that is to be encrypted, in whichever folder it is.
   When another program has saved drafts while webmail knows of one to be encrypted, it cannot be
-  told for sure which one that became, and all of those are left out for as long as that is open. Text that went to a hosted model before the choice was made, or before an update
+  told for sure which one that became, and all of those are left out, until 30 days after that one
+  was missed. One that was changed elsewhere is read like other mail when nobody opened it in webmail
+  for that long, or when it was moved out of Drafts by a program that does not mark it as a draft. Text that went to a hosted model before the choice was made, or before an update
   that brought this, cannot be taken back.
 - The choice is in the draft's header (`X-Rmail-Draft-Protection`), which stays in the account: the
   submission service, JMAP and ActiveSync take it off before a message goes out. They refuse a draft
