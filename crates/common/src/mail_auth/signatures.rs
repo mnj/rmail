@@ -94,15 +94,22 @@ impl Coverage {
                 .filter(|word| !word.is_empty())
                 .collect()
         }
+        let readable: Vec<_> = crate::trace_headers::readable(data).collect();
         Self(SINGLE_FIELDS.map(|name| {
-            let read: Vec<_> = crate::mime_section::header_fields(data)
-                .filter(|field| field.is(name))
-                .map(|field| words(field.value))
-                .collect();
+            let read = readable
+                .iter()
+                .filter(|field| field.name.eq_ignore_ascii_case(name));
+            // Nobody checks such a one.
+            if read.clone().any(|field| field.after_cr) {
+                return usize::MAX;
+            }
+            let read: Vec<_> = read.map(|field| words(field.value)).collect();
+            // By the name as it is written, for that is how mail-auth finds
+            // what to hash. A blank before the colon hides a field from it.
             let checked: Vec<_> = message
                 .headers
                 .iter()
-                .filter(|(field, _)| field.trim_ascii().eq_ignore_ascii_case(name.as_bytes()))
+                .filter(|(field, _)| field.eq_ignore_ascii_case(name.as_bytes()))
                 .map(|(_, value)| words(value))
                 .collect();
             let same = |fields: &[Vec<&[u8]>]| fields.iter().all(|field| *field == fields[0]);
@@ -114,8 +121,8 @@ impl Coverage {
                     read.len()
                 }
             } else {
-                // Parsers differ on malformed headers. What is shown must be
-                // what was checked.
+                // A reader may find a field that was not checked. What it
+                // shows must be what was.
                 match (read.first(), checked.first()) {
                     (Some(a), Some(b)) if a == b && same(&read) && same(&checked) => 1,
                     _ => usize::MAX,
