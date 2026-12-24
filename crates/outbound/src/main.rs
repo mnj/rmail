@@ -1,7 +1,12 @@
 use anyhow::Context;
 use chrono::Utc;
+use hickory_resolver::config::{LookupIpStrategy, ResolverOpts};
+use hickory_resolver::net::NetError;
+use hickory_resolver::proto::op::Query;
+use hickory_resolver::proto::rr::{Name, RData, RecordType};
 use once_cell::sync::Lazy;
 use rmail_common::config::OutboundConfig;
+use rmail_common::dns::Resolver;
 use rmail_common::message_trace::{Facts, Link, Outcome};
 use rmail_common::tracking::{TrackingEvent, TrackingHub, new_tracking_id};
 use std::collections::HashMap;
@@ -16,11 +21,9 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufR
 use tokio::net::TcpStream;
 use tokio::sync::{Mutex, OnceCell};
 use tokio::task::JoinSet;
-use trust_dns_resolver::TokioAsyncResolver;
-use trust_dns_resolver::error::{ResolveError, ResolveErrorKind};
-use trust_dns_resolver::proto::op::{Query, ResponseCode};
-use trust_dns_resolver::proto::rr::{Name, RecordType};
 mod dane;
+#[cfg(test)]
+mod dns_tests;
 mod hybrid;
 mod local;
 
@@ -36,12 +39,12 @@ const BDAT_CHUNK_BYTES: usize = 64 * 1024;
 const DATA_BLOCK_BYTES: usize = 32 * 1024;
 const MAX_MTA_STS_POLICY_BYTES: usize = 64 * 1024;
 const MAX_MTA_STS_CACHE_ENTRIES: usize = 1_024;
-const DNS_CACHE_ENTRIES: usize = 4_096;
+const DNS_CACHE_ENTRIES: u64 = 4_096;
 const DNS_POSITIVE_MAX_TTL: Duration = Duration::from_secs(60 * 60);
 const DNS_NEGATIVE_MIN_TTL: Duration = Duration::from_secs(5);
 const DNS_NEGATIVE_MAX_TTL: Duration = Duration::from_secs(5 * 60);
 
-static OUTBOUND_RESOLVER: OnceCell<TokioAsyncResolver> = OnceCell::const_new();
+static OUTBOUND_RESOLVER: OnceCell<Resolver> = OnceCell::const_new();
 /// Name sent in EHLO/HELO: `global.hostname` or the system hostname
 /// (RFC 5321 section 4.1.1.1 requires the client's FQDN).
 static HELO_NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -97,14 +100,11 @@ struct CachedMtaStsPolicy {
 static MTA_STS_CACHE: Lazy<Mutex<HashMap<String, CachedMtaStsPolicy>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 
-fn configure_resolver_options(
-    mut options: trust_dns_resolver::config::ResolverOpts,
-    require_dnssec: bool,
-) -> trust_dns_resolver::config::ResolverOpts {
+fn configure_resolver_options(mut options: ResolverOpts, require_dnssec: bool) -> ResolverOpts {
     options.validate = require_dnssec;
     // For names that `host_addresses` leaves to the search list. The default
     // asks for AAAA only when there is no A record.
-    options.ip_strategy = trust_dns_resolver::config::LookupIpStrategy::Ipv4AndIpv6;
+    options.ip_strategy = LookupIpStrategy::Ipv4AndIpv6;
     options.cache_size = DNS_CACHE_ENTRIES;
     options.positive_max_ttl = Some(DNS_POSITIVE_MAX_TTL);
     options.negative_min_ttl = Some(DNS_NEGATIVE_MIN_TTL);
@@ -112,7 +112,7 @@ fn configure_resolver_options(
     options
 }
 
-async fn outbound_resolver() -> anyhow::Result<&'static TokioAsyncResolver> {
+async fn outbound_resolver() -> anyhow::Result<&'static Resolver> {
     OUTBOUND_RESOLVER
         .get_or_try_init(|| async {
             let require_dnssec = std::env::var("RMAIL_REQUIRE_DNSSEC")
@@ -121,10 +121,8 @@ async fn outbound_resolver() -> anyhow::Result<&'static TokioAsyncResolver> {
                     value != "0" && value != "false"
                 })
                 .unwrap_or(false);
-            let (config, options) = trust_dns_resolver::system_conf::read_system_conf()
-                .context("reading system dns config")?;
-            TokioAsyncResolver::tokio(config, configure_resolver_options(options, require_dnssec))
-                .context("creating dns resolver")
+            Resolver::system(|options| configure_resolver_options(options, require_dnssec))
+                .context("reading the system DNS configuration")
         })
         .await
 }
@@ -3048,10 +3046,7 @@ fn mta_sts_matches_mx(policy: &MtaStsPolicy, host: &str) -> bool {
     })
 }
 
-async fn mta_sts_policy_for_domain(
-    resolver: &TokioAsyncResolver,
-    domain: &str,
-) -> Option<MtaStsPolicy> {
+async fn mta_sts_policy_for_domain(resolver: &Resolver, domain: &str) -> Option<MtaStsPolicy> {
     if let Some(cached) = cached_mta_sts_policy(domain).await {
         return Some(cached.policy);
     }
@@ -3116,23 +3111,27 @@ where
     }
 }
 
-async fn mta_sts_dns_id(resolver: &TokioAsyncResolver, domain: &str) -> Option<String> {
-    let lookup = resolver
-        .txt_lookup(format!("_mta-sts.{domain}"))
-        .await
-        .ok()?;
-    let records = lookup
+async fn mta_sts_dns_id(resolver: &Resolver, domain: &str) -> Option<String> {
+    let name = format!("_mta-sts.{domain}.");
+    parse_mta_sts_dns_id(&txt_records(resolver, &name).await.ok()?)
+}
+
+/// The TXT records of `name`, each with its parts joined.
+async fn txt_records(resolver: &Resolver, name: &str) -> Result<Vec<String>, NetError> {
+    let records = resolver.lookup(name, RecordType::TXT).await?;
+    Ok(records
         .iter()
-        .map(|record| {
-            record
-                .txt_data()
-                .iter()
+        .filter_map(|record| match &record.data {
+            RData::TXT(txt) => Some(txt.txt_data.iter()),
+            _ => None,
+        })
+        .map(|parts| {
+            parts
                 .flat_map(|part| part.iter().copied())
                 .map(char::from)
-                .collect::<String>()
+                .collect()
         })
-        .collect::<Vec<_>>();
-    parse_mta_sts_dns_id(&records)
+        .collect())
 }
 
 async fn fetch_mta_sts_policy(domain: &str) -> Option<MtaStsPolicy> {
@@ -3203,9 +3202,9 @@ struct TlsReportTargets {
     https: Vec<String>,
 }
 
-async fn tls_report_recipients(resolver: &TokioAsyncResolver, domain: &str) -> TlsReportTargets {
+async fn tls_report_recipients(resolver: &Resolver, domain: &str) -> TlsReportTargets {
     let started = Instant::now();
-    let lookup_result = resolver.txt_lookup(format!("_smtp._tls.{domain}")).await;
+    let lookup_result = txt_records(resolver, &format!("_smtp._tls.{domain}.")).await;
     rmail_common::metrics::observe_dns_duration(started.elapsed());
     let Ok(lookup) = lookup_result else {
         return TlsReportTargets::default();
@@ -3213,13 +3212,7 @@ async fn tls_report_recipients(resolver: &TokioAsyncResolver, domain: &str) -> T
     let mut https = Vec::new();
     let valid_records = lookup
         .iter()
-        .filter_map(|record| {
-            let value = record
-                .txt_data()
-                .iter()
-                .flat_map(|part| part.iter().copied())
-                .map(char::from)
-                .collect::<String>();
+        .filter_map(|value| {
             let mut valid_version = false;
             let mut recipients = Vec::new();
             for field in value.split(';').map(str::trim) {
@@ -3432,38 +3425,31 @@ async fn send_due_tls_reports(base: &Path, db_path: &Path, hostname: &str) {
 }
 
 /// The hosts that take mail for `domain`, best preference first.
-async fn mx_targets(resolver: &TokioAsyncResolver, domain: &str) -> anyhow::Result<Vec<Target>> {
+async fn mx_targets(resolver: &Resolver, domain: &str) -> anyhow::Result<Vec<Target>> {
     // Fully qualified, so the answer is about this name and never about one
     // with a local search domain appended.
     let name = format!("{}.", domain.trim_end_matches('.'));
     let started = Instant::now();
-    let mx_result = resolver.mx_lookup(name).await;
+    let mx_result = resolver.lookup(&name, RecordType::MX).await;
     rmail_common::metrics::observe_dns_duration(started.elapsed());
     let mut mxs: Vec<(u16, String)> = match mx_result {
         Ok(mx) => mx
             .iter()
-            .map(|r| (r.preference(), r.exchange().to_utf8()))
+            .filter_map(|record| match &record.data {
+                RData::MX(mx) => Some((mx.preference, mx.exchange.to_utf8())),
+                _ => None,
+            })
             .collect(),
-        // The resolver reports every answer without records this way, SERVFAIL
-        // and REFUSED included; only the response code tells them apart.
-        Err(error) => match error.kind() {
-            // RFC 5321 implicit-MX fallback applies only when MX records are
-            // absent, never when DNS itself is unavailable or fails validation.
-            ResolveErrorKind::NoRecordsFound {
-                response_code: ResponseCode::NoError,
-                ..
-            } => Vec::new(),
-            ResolveErrorKind::NoRecordsFound {
-                response_code: ResponseCode::NXDomain,
-                ..
-            } => {
-                return Err(permanent_delivery_error(
-                    format!("recipient domain {domain} does not exist"),
-                    Some("5.1.2"),
-                ));
-            }
-            _ => return Err(error).context("resolving recipient MX records"),
-        },
+        Err(error) if error.is_nx_domain() => {
+            return Err(permanent_delivery_error(
+                format!("recipient domain {domain} does not exist"),
+                Some("5.1.2"),
+            ));
+        }
+        // RFC 5321 implicit-MX fallback applies only when MX records are
+        // absent, never when DNS itself is unavailable or fails validation.
+        Err(error) if error.is_no_records_found() => Vec::new(),
+        Err(error) => return Err(error).context("resolving recipient MX records"),
     };
     mxs.sort_by_key(|(preference, _)| *preference);
     if mxs.iter().any(|(_, host)| host == ".") {
@@ -3591,7 +3577,7 @@ async fn deliver_to_remote(
 
 /// One message on its way to the hosts that take its recipient's mail.
 struct Delivery<'a> {
-    resolver: &'a TokioAsyncResolver,
+    resolver: &'a Resolver,
     message_path: &'a Path,
     message: &'a QueuedMessage,
     envelope_from: Option<&'a str>,
@@ -3981,7 +3967,7 @@ async fn smtp_noop(
 /// fallback out.
 #[allow(clippy::too_many_arguments)]
 async fn establish_smtp_connection(
-    resolver: &TokioAsyncResolver,
+    resolver: &Resolver,
     host: &str,
     port: u16,
     implicit_tls: bool,
@@ -4080,7 +4066,7 @@ fn log_plaintext_fallback(host: &str, tracking_id: &str, failure: &str) {
 
 #[allow(clippy::too_many_arguments)]
 async fn open_smtp_session(
-    resolver: &TokioAsyncResolver,
+    resolver: &Resolver,
     host: &str,
     port: u16,
     implicit_tls: bool,
@@ -4294,11 +4280,9 @@ const ADDRESS_LOOKUP_GRACE: Duration = Duration::from_secs(1);
 /// AAAA questions, and waiting for them must not cost the A record that is
 /// already there. Fails only when no family has an address and one of them
 /// could not be looked up; a host without addresses gives an empty list.
-async fn host_addresses(
-    resolver: &TokioAsyncResolver,
-    host: &str,
-) -> anyhow::Result<Vec<std::net::IpAddr>> {
-    static HOSTS_FILE: Lazy<trust_dns_resolver::Hosts> = Lazy::new(trust_dns_resolver::Hosts::new);
+async fn host_addresses(resolver: &Resolver, host: &str) -> anyhow::Result<Vec<std::net::IpAddr>> {
+    static HOSTS_FILE: Lazy<hickory_resolver::Hosts> =
+        Lazy::new(|| hickory_resolver::Hosts::from_system().unwrap_or_default());
 
     if let Ok(address) = host.parse() {
         return Ok(vec![address]);
@@ -4308,9 +4292,9 @@ async fn host_addresses(
             .into_iter()
             .filter_map(|family| HOSTS_FILE.lookup_static_host(&Query::query(name.clone(), family)))
             .flat_map(|found| {
-                found
-                    .iter()
-                    .filter_map(|record| record.to_ip_addr())
+                let records = found.answers().iter();
+                records
+                    .filter_map(|record| record.data.ip_addr())
                     .collect::<Vec<_>>()
             })
             .collect::<Vec<_>>();
@@ -4322,14 +4306,13 @@ async fn host_addresses(
     // Fully qualified: with a search list, a host without an AAAA record
     // would get the address of a namesake in a local domain.
     let name = format!("{}.", host.trim_end_matches('.'));
-    let ipv4 = family_addresses(async {
-        let found = resolver.ipv4_lookup(name.clone()).await?;
-        Ok(found.iter().map(|ip| std::net::IpAddr::V4(*ip)).collect())
-    });
-    let ipv6 = family_addresses(async {
-        let found = resolver.ipv6_lookup(name.clone()).await?;
-        Ok(found.iter().map(|ip| std::net::IpAddr::V6(*ip)).collect())
-    });
+    let addresses = async |family| {
+        let records = resolver.lookup(&name, family).await?;
+        let found = records.iter().filter_map(|record| record.data.ip_addr());
+        Ok(found.collect())
+    };
+    let ipv4 = family_addresses(addresses(RecordType::A));
+    let ipv6 = family_addresses(addresses(RecordType::AAAA));
     tokio::pin!(ipv4, ipv6);
     let wait_after = |found: &anyhow::Result<Vec<_>>| match found {
         Ok(addresses) if !addresses.is_empty() => ADDRESS_LOOKUP_GRACE,
@@ -4355,7 +4338,7 @@ async fn host_addresses(
                 return Ok(addresses);
             }
             // Perhaps a short name for a relay in a local search domain.
-            family_addresses(async { Ok(resolver.lookup_ip(host).await?.iter().collect()) })
+            family_addresses(resolver.lookup_ip(host))
                 .await
                 .map_err(failed)
         }
@@ -4367,23 +4350,18 @@ async fn host_addresses(
 /// The outcome of one address lookup within its time limit; a name that has
 /// no such record gives an empty list.
 async fn family_addresses(
-    lookup: impl Future<Output = Result<Vec<std::net::IpAddr>, ResolveError>>,
+    lookup: impl Future<Output = Result<Vec<std::net::IpAddr>, NetError>>,
 ) -> anyhow::Result<Vec<std::net::IpAddr>> {
     match tokio::time::timeout(ADDRESS_LOOKUP_LIMIT, lookup).await {
         Ok(Ok(addresses)) => Ok(addresses),
-        Ok(Err(error)) => match error.kind() {
-            ResolveErrorKind::NoRecordsFound {
-                response_code: ResponseCode::NoError | ResponseCode::NXDomain,
-                ..
-            } => Ok(Vec::new()),
-            _ => Err(error.into()),
-        },
+        Ok(Err(error)) if error.is_no_records_found() => Ok(Vec::new()),
+        Ok(Err(error)) => Err(error.into()),
         Err(_) => anyhow::bail!("timed out"),
     }
 }
 
 async fn connect_host_with_fallback(
-    resolver: &TokioAsyncResolver,
+    resolver: &Resolver,
     host: &str,
     port: u16,
 ) -> anyhow::Result<TcpStream> {
@@ -4432,14 +4410,10 @@ mod tests {
 
     #[test]
     fn outbound_dns_cache_is_bounded_and_clamps_ttls() {
-        let options =
-            configure_resolver_options(trust_dns_resolver::config::ResolverOpts::default(), true);
+        let options = configure_resolver_options(ResolverOpts::default(), true);
 
         assert!(options.validate);
-        assert_eq!(
-            options.ip_strategy,
-            trust_dns_resolver::config::LookupIpStrategy::Ipv4AndIpv6
-        );
+        assert_eq!(options.ip_strategy, LookupIpStrategy::Ipv4AndIpv6);
         assert_eq!(options.cache_size, DNS_CACHE_ENTRIES);
         assert_eq!(options.positive_max_ttl, Some(DNS_POSITIVE_MAX_TTL));
         assert_eq!(options.negative_min_ttl, Some(DNS_NEGATIVE_MIN_TTL));
@@ -5279,18 +5253,20 @@ mod tests {
     /// data of the records found, or nothing at all.
     async fn loopback_dns(
         answer: impl Fn(&str, u16) -> Option<(u8, Vec<Vec<u8>>)> + Send + 'static,
-    ) -> TokioAsyncResolver {
-        let mut options = trust_dns_resolver::config::ResolverOpts::default();
+    ) -> Resolver {
+        let mut options = ResolverOpts::default();
         options.timeout = Duration::from_millis(200);
         options.attempts = 1;
         loopback_dns_with(options, answer).await
     }
 
     async fn loopback_dns_with(
-        options: trust_dns_resolver::config::ResolverOpts,
+        options: ResolverOpts,
         answer: impl Fn(&str, u16) -> Option<(u8, Vec<Vec<u8>>)> + Send + 'static,
-    ) -> TokioAsyncResolver {
-        use trust_dns_resolver::config::{NameServerConfigGroup, ResolverConfig};
+    ) -> Resolver {
+        use hickory_resolver::config::{
+            ConnectionConfig, NameServerConfig, ResolveHosts, ResolverConfig,
+        };
         let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let port = socket.local_addr().unwrap().port();
         tokio::spawn(async move {
@@ -5325,14 +5301,15 @@ mod tests {
                 let _ = socket.send_to(&reply, peer).await;
             }
         });
-        let servers =
-            NameServerConfigGroup::from_ips_clear(&["127.0.0.1".parse().unwrap()], port, true);
+        let mut connection = ConnectionConfig::udp();
+        connection.port = port;
+        let address = "127.0.0.1".parse().unwrap();
+        let servers = vec![NameServerConfig::new(address, true, vec![connection])];
         // A search domain in which every name exists, as with a wildcard.
         let search = vec!["search.test.".parse().unwrap()];
         let mut options = configure_resolver_options(options, false);
-        options.use_hosts_file = false;
-        TokioAsyncResolver::tokio(ResolverConfig::from_parts(None, search, servers), options)
-            .unwrap()
+        options.use_hosts_file = ResolveHosts::Never;
+        Resolver::new(ResolverConfig::from_parts(None, search, servers), options).unwrap()
     }
 
     #[tokio::test]

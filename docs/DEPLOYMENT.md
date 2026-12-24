@@ -1119,6 +1119,24 @@ Optional outbound-worker tuning in `/etc/default/rmail`:
 - `RMAIL_PER_DEST_LIMIT` — maximum simultaneous deliveries for one recipient domain (default: `5`)
 - `RMAIL_IDLE_CONNECTIONS_PER_DEST` — reusable idle SMTP sessions retained for one MX host (default: `2`)
 - `RMAIL_MAX_IDLE_CONNECTIONS` — total reusable idle SMTP sessions (default: outbound concurrency)
+- `RMAIL_REQUIRE_DNSSEC` — check DNSSEC for every DNS answer about a recipient's domain (default:
+  `false`). Unsigned domains still get their mail; an answer that cannot be shown to be genuine or
+  unsigned makes mail wait. The name servers in `/etc/resolv.conf` must pass DNSSEC records on,
+  otherwise all mail waits. DANE does not need this
+
+When a name server gives no usable answer, mail waits. With several in `/etc/resolv.conf`, an answer
+with records from any of them counts, and mail is returned for a domain that does not exist only when
+none of them knows it and none fails. One that answers nothing at all for five seconds is waited for
+once; after that it is still asked, but gets one second until it answers again, and five where mail
+would go elsewhere or be returned without it. One that answers, but never a certain kind of question,
+costs all its time (about 15 seconds) whenever the others have no such record: leave it out. When one
+always fails, mail to a domain that does not exist waits until it expires
+(`outbound.message_lifetime_hours`) instead of coming back at once. Restart `rmail_outbound` after a
+change to that file.
+
+While a name server is silent, and until its first answer after that, an MTA-STS policy whose DNS
+record only this server knows can be missed. Policies that were fetched before stay in force until
+their `max_age` ends or `rmail_outbound` restarts.
 
 SQLite access uses shared, path-keyed connection pools. Each database is limited to eight open
 connections with a five-second acquisition/busy timeout. Idle connections are retired after five

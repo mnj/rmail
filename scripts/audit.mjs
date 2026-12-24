@@ -12,10 +12,7 @@ import { appendFileSync, readFileSync } from "node:fs";
 import { withinReach } from "./audit-versions.mjs";
 
 /** Advisories with a fix that rMail cannot take yet, and why. */
-const ACCEPTED = {
-  "RUSTSEC-2024-0421":
-    "idna 0.2 only converts names for trust-dns lookups, and who can send a false one controls the DNS answer anyway; it goes when outbound, queuectl and the ACME check move to hickory-resolver",
-};
+const ACCEPTED = {};
 
 const FRONTENDS = ["crates/webui/frontend", "crates/webmail/frontend"];
 const root = new URL("..", import.meta.url).pathname;

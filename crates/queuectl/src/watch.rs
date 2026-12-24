@@ -8,6 +8,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Borders, Cell, Paragraph, Row, Table, TableState},
 };
+use rmail_common::dns::Resolver;
 use rmail_common::terminal::printable;
 use rmail_common::tracking::{
     TrackingEvent, recent_events, service_socket_path, watcher_directory,
@@ -18,7 +19,6 @@ use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::Duration;
-use trust_dns_resolver::TokioAsyncResolver;
 
 const MAX_EVENTS: usize = 10_000;
 
@@ -372,21 +372,17 @@ impl ReverseDns {
                 .build()
                 .expect("DNS runtime");
             runtime.block_on(async move {
-                let resolver = TokioAsyncResolver::tokio_from_system_conf().ok();
+                let resolver = Resolver::system(|options| options).ok();
                 while let Ok(ip) = request_rx.recv() {
-                    let hostname = if let Some(resolver) = &resolver {
-                        tokio::time::timeout(Duration::from_secs(2), resolver.reverse_lookup(ip))
-                            .await
-                            .ok()
-                            .and_then(Result::ok)
-                            .and_then(|lookup| {
-                                lookup
-                                    .iter()
-                                    .next()
-                                    .map(|name| name.to_utf8().trim_end_matches('.').to_string())
-                            })
-                    } else {
-                        None
+                    let hostname = match &resolver {
+                        Some(resolver) => {
+                            let name = resolver.host_name(ip);
+                            tokio::time::timeout(Duration::from_secs(2), name)
+                                .await
+                                .ok()
+                                .flatten()
+                        }
+                        None => None,
                     };
                     let _ = result_tx.send((ip, hostname));
                 }
