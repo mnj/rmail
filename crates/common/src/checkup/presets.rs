@@ -6,7 +6,7 @@
 //! says nothing about. A port that something else uses is left alone, as the
 //! service would not start with it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 
 use serde::{Deserialize, Serialize};
@@ -251,17 +251,37 @@ pub struct Clash {
     pub other_address: SocketAddr,
 }
 
+/// How many addresses of one service are looked at. The settings take more, but
+/// nobody needs them, and every one is held against every other.
+const MAX_ADDRESSES: usize = 32;
+/// How many clashes between the same two services are named.
+const MAX_NAMED: usize = 4;
+
 /// Every pair of listeners that are in each other's way, whether they are new
-/// or not. Each is there twice, once for either setting.
+/// or not, within the limits above. Each is there twice, once for either
+/// setting.
 pub fn clashes(global: &Global) -> Vec<Clash> {
-    let listeners = listeners(global);
+    let mut seen = HashMap::new();
+    let listeners = listeners(global)
+        .into_iter()
+        .filter(|listener| {
+            let count = seen.entry(listener.kind).or_insert(0);
+            *count += 1;
+            *count <= MAX_ADDRESSES
+        })
+        .collect::<Vec<_>>();
     let key = |listener: &Listener| format!("global.listeners.{}", listener.kind);
+    let mut named = HashMap::<_, HashSet<_>>::new();
     let mut found = Vec::new();
     for (index, one) in listeners.iter().enumerate() {
         for (other_index, other) in listeners.iter().enumerate() {
             // Once is enough for a service that is in its own way.
             let again = other_index == index || (one.kind == other.kind && other_index < index);
-            if !again && in_the_way(global, one, other) {
+            if again || !in_the_way(global, one, other) {
+                continue;
+            }
+            let named = named.entry((one.kind, other.kind)).or_default();
+            if named.len() < MAX_NAMED && named.insert((one.address, other.address)) {
                 found.push(Clash {
                     setting: key(one),
                     other: key(other),
@@ -294,7 +314,8 @@ fn overlap(a: SocketAddr, b: SocketAddr, one_for_both: bool) -> bool {
         all.is_unspecified()
             && (all.is_ipv4() == other.is_ipv4() || (one_for_both && all.is_ipv6()))
     };
-    a.port() == b.port() && (x == y || covers(x, y) || covers(y, x))
+    // Port 0 stands for any that is free.
+    a.port() != 0 && a.port() == b.port() && (x == y || covers(x, y) || covers(y, x))
 }
 
 /// What each preset would do to the server as it is now.
@@ -587,6 +608,25 @@ mod tests {
         );
         own.tcp_listener.reuse_port = true;
         assert!(pairs(&own).is_empty());
+
+        // Port 0 is any that is free.
+        let free = set(
+            true,
+            &[("smtp", &["127.0.0.1:0"]), ("imap", &["127.0.0.1:0"])],
+        );
+        assert!(pairs(&free).is_empty());
+
+        // An address given twice is named once, and the answer stays short
+        // however many there are.
+        let same = vec!["127.0.0.1:2525"; 1000];
+        let many = pairs(&set(true, &[("smtp", &same), ("imap", &same)]));
+        assert_eq!(many.len(), 4, "{many:?}");
+        let ports = (0..1000)
+            .map(|port| format!("127.0.0.1:{}", 20000 + port))
+            .collect::<Vec<_>>();
+        let ports = ports.iter().map(String::as_str).collect::<Vec<_>>();
+        let many = pairs(&set(true, &[("smtp", &ports), ("imap", &ports)]));
+        assert_eq!(many.len(), 2 * MAX_NAMED, "{many:?}");
     }
 
     /// The addresses stay as they are, and one of them takes more than before.

@@ -548,8 +548,8 @@ div.logView pre { margin: 0; padding: 6px var(--s3); white-space: pre-wrap; word
   .setupSteps ol { display: flex; }
   .setupSteps li { flex: 0 0 200px; }
   /* Over the bar with unsaved changes. */
-  .sidebar { position: fixed; z-index: 40; left: 0; transform: translateX(-105%); width: 278px; transition: transform .2s ease; }
-  .sidebar.open { transform: translateX(0); }
+  .sidebar { position: fixed; z-index: 40; left: 0; transform: translateX(-105%); width: 278px; visibility: hidden; transition: transform .2s ease, visibility 0s .2s; }
+  .sidebar.open { transform: translateX(0); visibility: visible; transition-delay: 0s; }
   .closeNav { display: grid; place-items: center; position: absolute; top: var(--s3); right: var(--s3); width: var(--control); height: var(--control); color: var(--text-2); }
   .navScrim { display: block; position: fixed; inset: 0; z-index: 35; border: 0; background: var(--scrim); backdrop-filter: blur(2px); }
   .content { padding: 0 var(--s4) 30px; }
@@ -587,7 +587,7 @@ div.logView pre { margin: 0; padding: 6px var(--s3); white-space: pre-wrap; word
   .cardTable tr:last-child { border-bottom: 0; }
   .cardTable td, .cardTable td:first-child, .cardTable td.num { grid-column: 1 / -1; padding: 0; border: 0; width: auto; text-align: left; overflow-wrap: anywhere; }
   .routingPage .cardTable td:first-child { width: auto; }
-  .cardTable td.nowrap { white-space: normal; }
+  .cardTable td.nowrap, .cardTable .tag { white-space: normal; }
   .cardTable td:empty { display: none; }
   .cardTable td[data-label]::before { content: attr(data-label) ": "; color: var(--text-3); font-size: var(--type-label); }
   .cardTable td.cardTitle, .cardTable td.selectCell, .cardTable td.rowActions { grid-row: 1; grid-column: auto; }

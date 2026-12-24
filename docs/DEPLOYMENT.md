@@ -109,6 +109,10 @@ loopback. Port 143 (IMAP with STARTTLS) is not needed by current mail apps, whic
 and 993 open once there is a certificate (step 6). The packaged units may bind these low ports
 without running as root.
 
+Two services cannot take the same address and port. The console's **Settings** page warns while you
+type when they would, or when `[::]` would cover an IPv4 address that is in use. You can save all the
+same, because swapping two ports takes more than one step; just finish before you restart.
+
 If a service does not come up, `journalctl -u rmail_smtpd` (or the unit in question) says why.
 
 ### 5. Open the firewall

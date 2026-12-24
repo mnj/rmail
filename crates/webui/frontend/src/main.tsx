@@ -201,6 +201,8 @@ function Console({ session, setSession, fresh }: { session: Session; setSession:
   const guide = useResource(() => api<SetupGuide>('/api/setup-guide'), [], page === 'setup' ? 10000 : 300000, 'setup-guide');
   const badges = useNavBadges(guide);
   const pageRef = React.useRef(page);
+  const menuButton = React.useRef<HTMLButtonElement>(null);
+  const closeButton = React.useRef<HTMLButtonElement>(null);
   pageRef.current = page;
 
   useEffect(() => {
@@ -221,6 +223,13 @@ function Console({ session, setSession, fresh }: { session: Session; setSession:
   useEffect(() => {
     document.title = `${pageMeta[page].label} · rMail Admin`;
   }, [page]);
+
+  // The menu cannot hold the focus while it is closed, so it hands it back.
+  useEffect(() => {
+    if (!mobileNav) return;
+    closeButton.current?.focus();
+    return () => menuButton.current?.focus();
+  }, [mobileNav]);
 
   /** `query` tells the page what to show first, and stays in its address. */
   const navigate = useCallback(async (next: Page, query?: Record<string, string>) => {
@@ -249,7 +258,7 @@ function Console({ session, setSession, fresh }: { session: Session; setSession:
       {mobileNav && <button className="navScrim" aria-label="Close navigation" onClick={() => setMobileNav(false)} />}
       <aside className={`sidebar ${mobileNav ? 'open' : ''}`}>
         <div className="brand"><div className="logo">rM</div><div><strong>rMail</strong><span>Admin console</span></div></div>
-        <button className="closeNav" onClick={() => setMobileNav(false)} aria-label="Close navigation"><X size={20} /></button>
+        <button className="closeNav" ref={closeButton} onClick={() => setMobileNav(false)} aria-label="Close navigation"><X size={20} /></button>
         <nav>
           {navGroups.map((group) => (
             <div className="navGroup" key={group.label}>
@@ -278,7 +287,7 @@ function Console({ session, setSession, fresh }: { session: Session; setSession:
       </aside>
       <section className="content">
         <header className="topbar">
-          <button className="menuButton" onClick={() => setMobileNav(true)} aria-label="Open navigation"><Menu size={20} /></button>
+          <button className="menuButton" ref={menuButton} onClick={() => setMobileNav(true)} aria-label="Open navigation"><Menu size={20} /></button>
           <div className="pageTitle"><h1>{meta.label}</h1><p>{meta.description}</p></div>
         </header>
         {page === 'overview' && <OverviewPage navigate={navigate} guide={guide.data} />}

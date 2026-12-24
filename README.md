@@ -50,7 +50,8 @@ screenshots of every page, and a quick start.
   reports how SPF, DKIM and DMARC would come out at a receiver.
 - **Load balancers**: HAProxy PROXY protocol v1/v2 on the mail listeners.
 - **Admin console** for mailboxes, quotas, aliases, catchalls, the outbound queue, database-stored
-  settings, logs, Prometheus metrics and readiness checks. The queue shows sender, recipient, subject
+  settings, logs, Prometheus metrics and readiness checks. Settings warn when two services would
+  listen on the same address. The queue shows sender, recipient, subject
   and a plain-language reason for each stuck message, and the console says which services are running.
   Removing a mailbox or a domain ends its access, sharing and links and sets its data aside instead
   of destroying it. Two-factor sign-in with recovery codes, and app passwords for scripts and
