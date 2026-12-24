@@ -176,6 +176,8 @@ td.wrap { white-space: normal; overflow-wrap: anywhere; max-width: 420px; }
 .fieldLabel { font-size: var(--type-label); font-weight: var(--bold); color: var(--text-2); }
 .fieldHint { color: var(--text-3); font-size: var(--type-small); }
 /* Of something that can be saved all the same. */
+.fieldWarning { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 6px; margin: 0; color: var(--warn-ink); font-size: var(--type-label); overflow-wrap: anywhere; }
+.fieldWarning svg { margin-top: 2px; color: var(--warn-mark); }
 .fieldError { color: var(--danger-ink); font-size: var(--type-label); }
 [aria-invalid="true"] { border-color: var(--danger-mark); box-shadow: inset 0 0 0 1px var(--danger-mark); }
 .inputRow { display: flex; gap: var(--s2); align-items: center; }

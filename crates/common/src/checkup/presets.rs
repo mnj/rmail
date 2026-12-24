@@ -15,7 +15,7 @@ use serde_json::Value;
 use crate::config::Global;
 
 use super::local::Local;
-use super::probe::listeners;
+use super::probe::{Listener, listeners};
 use super::server::{configured, everywhere, is_local_only, listener_setting};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -174,7 +174,7 @@ fn taken(local: &Local, kind: &str, port: u16) -> Option<String> {
 /// Whichever of two services comes first gets an address, and if it is not the
 /// console, nobody can sign in to put it right.
 pub(super) fn conflict(before: &Global, after: &Global, others: &[SocketAddr]) -> Option<String> {
-    let one_for_both = !after.tcp_listener.ipv6_only;
+    let one_for_both = one_for_both(after);
     // Then `[::]` takes more than it did, without being new itself.
     let widened = one_for_both && before.tcp_listener.ipv6_only;
     let (was, is) = (listeners(before), listeners(after));
@@ -186,12 +186,10 @@ pub(super) fn conflict(before: &Global, after: &Global, others: &[SocketAddr]) -
     });
     for (index, new) in new {
         let address = new.address;
-        let clashing = is.iter().enumerate().filter(|(other, it)| {
-            *other != index
-                // With this on, a service may have two sockets for the same.
-                && !(it.kind == new.kind && after.tcp_listener.reuse_port)
-                && overlap(it.address, address, one_for_both)
-        });
+        let clashing = is
+            .iter()
+            .enumerate()
+            .filter(|(other, it)| *other != index && in_the_way(after, it, new));
         // Nothing is as bad as losing the console.
         let other = clashing
             .map(|(_, it)| it)
@@ -241,6 +239,50 @@ pub(super) fn conflict(before: &Global, after: &Global, others: &[SocketAddr]) -
         }
     }
     None
+}
+
+/// Two listeners that cannot both have the address they are set to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Clash {
+    /// Keys of the settings, which are the same when a service is in its own way.
+    pub setting: String,
+    pub other: String,
+    pub address: SocketAddr,
+    pub other_address: SocketAddr,
+}
+
+/// Every pair of listeners that are in each other's way, whether they are new
+/// or not. Each is there twice, once for either setting.
+pub fn clashes(global: &Global) -> Vec<Clash> {
+    let listeners = listeners(global);
+    let key = |listener: &Listener| format!("global.listeners.{}", listener.kind);
+    let mut found = Vec::new();
+    for (index, one) in listeners.iter().enumerate() {
+        for (other_index, other) in listeners.iter().enumerate() {
+            // Once is enough for a service that is in its own way.
+            let again = other_index == index || (one.kind == other.kind && other_index < index);
+            if !again && in_the_way(global, one, other) {
+                found.push(Clash {
+                    setting: key(one),
+                    other: key(other),
+                    address: one.address,
+                    other_address: other.address,
+                });
+            }
+        }
+    }
+    found
+}
+
+/// Whether a socket for `[::]` takes connections over IPv4 as well.
+fn one_for_both(global: &Global) -> bool {
+    !global.tcp_listener.ipv6_only
+}
+
+fn in_the_way(global: &Global, a: &Listener, b: &Listener) -> bool {
+    // With this on, a service may have two sockets for the same.
+    !(a.kind == b.kind && global.tcp_listener.reuse_port)
+        && overlap(a.address, b.address, one_for_both(global))
 }
 
 /// Whether two sockets cannot both take connections on these. With
@@ -501,6 +543,50 @@ mod tests {
             let found = conflict(&was, &is, &[]);
             assert_eq!(found.is_some(), refused, "{admin} {webmail}: {found:?}");
         }
+    }
+
+    #[test]
+    fn listeners_in_each_others_way_are_named_with_their_settings() {
+        let pairs = |global: &Global| {
+            clashes(global)
+                .into_iter()
+                .map(|it| {
+                    format!(
+                        "{} {} {} {}",
+                        it.setting, it.address, it.other, it.other_address
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let both = set(
+            false,
+            &[("admin", &["[::]:443"]), ("webmail", &["0.0.0.0:443"])],
+        );
+        assert_eq!(
+            pairs(&both),
+            [
+                "global.listeners.webmail 0.0.0.0:443 global.listeners.admin [::]:443",
+                "global.listeners.admin [::]:443 global.listeners.webmail 0.0.0.0:443",
+            ]
+        );
+        assert!(
+            pairs(&set(
+                true,
+                &[("admin", &["[::]:443"]), ("webmail", &["0.0.0.0:443"])]
+            ))
+            .is_empty()
+        );
+        // Where a service listens without being told counts as well.
+        assert!(!pairs(&set(true, &[("submission", &["127.0.0.1:2525"])])).is_empty());
+        assert!(pairs(&set(false, &[])).is_empty());
+
+        let mut own = set(false, &[("smtp", &["0.0.0.0:25", "[::]:25"])]);
+        assert_eq!(
+            pairs(&own),
+            ["global.listeners.smtp 0.0.0.0:25 global.listeners.smtp [::]:25"]
+        );
+        own.tcp_listener.reuse_port = true;
+        assert!(pairs(&own).is_empty());
     }
 
     /// The addresses stay as they are, and one of them takes more than before.

@@ -152,6 +152,7 @@ pub(crate) fn router(state: Shared) -> Router {
             post(save_transport).delete(delete_transport),
         )
         .route("/api/settings", get(settings).put(update_settings))
+        .route("/api/settings/clashes", post(settings_clashes))
         .route("/api/services", get(services::services))
         .route("/api/services/restart", post(restart_services))
         .route("/api/admin/credentials", post(change_credentials))
@@ -1531,15 +1532,37 @@ async fn settings(State(state): State<Shared>) -> Response {
     }
 }
 
+#[derive(Deserialize)]
+struct Changes {
+    changes: BTreeMap<String, Value>,
+}
+
+/// Which services would want the same address if these changes were saved. They
+/// can be saved all the same: a swap of two ports takes more than one step.
+async fn settings_clashes(State(state): State<Shared>, body: Bytes) -> Response {
+    let db = match require_db(&state) {
+        Ok(db) => db,
+        Err(err) => return err.into_response(),
+    };
+    let input: Changes = match parse(&body) {
+        Ok(input) => input,
+        Err(err) => return err.into_response(),
+    };
+    let result = blocking(move || {
+        let conn = rmail_common::settings::open(&db)?;
+        let config = rmail_common::settings::config_with(&conn, &input.changes)?;
+        Ok(rmail_common::checkup::presets::clashes(&config.global))
+    })
+    .await;
+    // Half an address, while it is being typed.
+    outcome(result, StatusCode::UNPROCESSABLE_ENTITY)
+}
+
 async fn update_settings(
     State(state): State<Shared>,
     Extension(peer): Extension<Peer>,
     body: Bytes,
 ) -> Response {
-    #[derive(Deserialize)]
-    struct Changes {
-        changes: BTreeMap<String, Value>,
-    }
     let db = match require_db(&state) {
         Ok(db) => db,
         Err(err) => return err.into_response(),
