@@ -171,10 +171,7 @@ async fn download(
     let dir = models_dir(&state);
     let task_state = state.clone();
     tokio::spawn(async move {
-        let client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(30))
-            .build();
-        let result = match client {
+        let result = match models::download_client() {
             Ok(client) => models::download(&client, &dir, &request, progress).await,
             Err(err) => Err(err.into()),
         };

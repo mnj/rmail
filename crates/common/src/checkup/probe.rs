@@ -810,7 +810,12 @@ pub async fn reach_clamav(endpoint: &str) -> anyhow::Result<()> {
 pub async fn reach_rspamd(url: &str) -> anyhow::Result<()> {
     timeout(
         Duration::from_secs(2),
-        reqwest::Client::new().get(url).send(),
+        reqwest::Client::builder()
+            // As the scanner does, which sends mail to this address.
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?
+            .get(url)
+            .send(),
     )
     .await
     .map_err(|_| anyhow::anyhow!("Rspamd probe timed out"))?

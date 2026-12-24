@@ -8,6 +8,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -257,6 +258,28 @@ pub fn loggable_url(url: &str) -> String {
     url.to_string()
 }
 
+/// The client to download with. Model hosts send on to their storage, which may
+/// be elsewhere, but never to where there is no encryption, and the address
+/// asked first, which can have a token in it, is not told there.
+pub fn download_client() -> reqwest::Result<reqwest::Client> {
+    download_client_builder().build()
+}
+
+fn download_client_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(30))
+        .referer(false)
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.url().scheme() != "https" {
+                attempt.error("a redirect to an address without https is not followed")
+            } else if attempt.previous().len() > 10 {
+                attempt.error("too many redirects")
+            } else {
+                attempt.follow()
+            }
+        }))
+}
+
 /// Stream `request.url` into the models directory, verify it, then publish it
 /// atomically with its sidecar. A failed or mismatched download leaves
 /// nothing behind.
@@ -355,6 +378,7 @@ fn hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 
     #[test]
     fn logged_urls_give_no_access() {
@@ -427,6 +451,91 @@ mod tests {
             }
         });
         format!("http://{addr}/m.gguf")
+    }
+
+    #[tokio::test]
+    async fn a_download_stays_encrypted_when_it_is_sent_on() {
+        let (url, reached) = crate::redirects::tests::redirecting(302).await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut request = DownloadRequest {
+            file: "m.gguf".into(),
+            url,
+            kind: ModelKind::Embedding,
+            sha256: None,
+            prefix: String::new(),
+        };
+        let client = download_client().unwrap();
+        let error = fetch_verified(&client, dir.path(), &request, Arc::default())
+            .await
+            .unwrap_err();
+        let error = format!("{error:#}");
+        assert!(error.contains("without https"), "{error}");
+        assert!(!error.contains("SECRET"), "{error}");
+        assert_eq!(reached.load(Ordering::SeqCst), 0);
+
+        // With https it goes on, and does not say where it comes from.
+        let (to, asked) =
+            serve_tls("200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nmodel".into()).await;
+        let (from, _) = serve_tls(format!(
+            "302 Found\r\nLocation: https://{to}/stored\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        ))
+        .await;
+        request.url = format!("https://me:pass@{from}/m.gguf?token=SECRET");
+        let client = download_client_builder()
+            .add_root_certificate(
+                reqwest::Certificate::from_der(&crate::test_support::localhost_cert_der()).unwrap(),
+            )
+            .build()
+            .unwrap();
+        let meta = fetch_verified(&client, dir.path(), &request, Arc::default())
+            .await
+            .unwrap();
+        assert_eq!(meta.sha256, hex(&Sha256::digest(b"model")));
+        let asked = asked.lock().unwrap().join("").to_ascii_lowercase();
+        assert!(asked.starts_with("get /stored http/1.1\r\n"), "{asked}");
+        assert!(!asked.contains("referer"), "{asked}");
+        assert!(!asked.contains("authorization"), "{asked}");
+    }
+
+    /// An address that gives `answer` with TLS, and the requests it got.
+    async fn serve_tls(answer: String) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let (cert, key) = crate::test_support::localhost_cert();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(
+            tokio_rustls::rustls::ServerConfig::builder_with_provider(Arc::new(
+                tokio_rustls::rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from_pem_file(cert).unwrap()],
+                PrivateKeyDer::from_pem_file(key).unwrap(),
+            )
+            .unwrap(),
+        ));
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = asked.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let Ok(mut stream) = acceptor.accept(stream).await else {
+                    continue;
+                };
+                let mut buffer = [0u8; 4096];
+                let read = tokio::io::AsyncReadExt::read(&mut stream, &mut buffer)
+                    .await
+                    .unwrap_or(0);
+                log.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buffer[..read]).into_owned());
+                let _ = stream
+                    .write_all(format!("HTTP/1.1 {answer}").as_bytes())
+                    .await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        (address, asked)
     }
 
     #[tokio::test]

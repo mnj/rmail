@@ -10,7 +10,15 @@ use std::sync::RwLock;
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use mail_auth::common::crypto::{CryptoError, Ed25519Key};
+use mail_auth::common::headers::Writable;
+use openssl::hash::MessageDigest;
+use openssl::pkey::{Id, PKey, Private};
+use openssl::rsa::Rsa;
+use openssl::sign::Signer;
 use rusqlite::{Connection, OptionalExtension, params};
+use rustls_pki_types::PrivateKeyDer;
+use rustls_pki_types::pem::PemObject;
 use serde::Serialize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -157,18 +165,24 @@ fn open(db_path: &Path) -> Result<Connection> {
 pub fn generate(algorithm: Algorithm) -> Result<String> {
     match algorithm {
         Algorithm::Rsa => {
-            use rsa::pkcs8::{EncodePrivateKey, LineEnding};
-            let key = rsa::RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048)
-                .context("generating an RSA key")?;
-            Ok(key.to_pkcs8_pem(LineEnding::LF)?.to_string())
+            let key = Rsa::generate(2048).context("generating an RSA key")?;
+            RsaKey(PKey::from_rsa(key)?).to_pem()
         }
         Algorithm::Ed25519 => {
-            let der = mail_auth::common::crypto::Ed25519Key::generate_pkcs8()
-                .map_err(|error| anyhow!("generating an Ed25519 key: {error}"))?;
+            let key = PKey::generate_ed25519().context("generating an Ed25519 key")?;
+            let mut der = ED25519_HEAD.to_vec();
+            der.extend_from_slice(&key.raw_private_key()?);
+            der.extend_from_slice(ED25519_PUBLIC);
+            der.extend_from_slice(&key.raw_public_key()?);
             Ok(pem("PRIVATE KEY", &der))
         }
     }
 }
+
+/// An Ed25519 key with its public key in PKCS#8 (RFC 5958, RFC 8410), up to
+/// the private key, and what is between the two.
+const ED25519_HEAD: &[u8; 16] = b"\x30\x51\x02\x01\x01\x30\x05\x06\x03\x2b\x65\x70\x04\x22\x04\x20";
+const ED25519_PUBLIC: &[u8] = b"\x81\x21\x00";
 
 fn pem(label: &str, der: &[u8]) -> String {
     let body = BASE64.encode(der);
@@ -181,47 +195,83 @@ fn pem(label: &str, der: &[u8]) -> String {
     out
 }
 
+/// An RSA key that signs with OpenSSL: how long that takes says nothing about
+/// the key, which matters as anybody can have mail signed and time it. Of the
+/// libraries at hand, ring does not sign with keys below 2048 bits, which
+/// imported ones may have.
+pub(crate) struct RsaKey(PKey<Private>);
+
+impl RsaKey {
+    fn from_der(der: &PrivateKeyDer<'_>) -> Result<Self> {
+        let key = match der {
+            PrivateKeyDer::Pkcs1(der) => {
+                PKey::from_rsa(Rsa::private_key_from_der(der.secret_pkcs1_der())?)?
+            }
+            PrivateKeyDer::Pkcs8(der) => PKey::private_key_from_pkcs8(der.secret_pkcs8_der())?,
+            _ => bail!("unsupported format"),
+        };
+        if key.id() != Id::RSA {
+            bail!("another kind of key");
+        }
+        Ok(Self(key))
+    }
+
+    fn to_pem(&self) -> Result<String> {
+        Ok(String::from_utf8(self.0.private_key_to_pem_pkcs8()?)?)
+    }
+}
+
+impl mail_auth::common::crypto::SigningKey for RsaKey {
+    type Hasher = mail_auth::common::crypto::Sha256;
+
+    fn sign(&self, input: impl Writable) -> mail_auth::Result<Vec<u8>> {
+        let mut data = Vec::with_capacity(1024);
+        input.write(&mut data);
+        Signer::new(MessageDigest::sha256(), &self.0)
+            .and_then(|mut signer| signer.sign_oneshot_to_vec(&data))
+            .map_err(|error| mail_auth::Error::Crypto(CryptoError::Library(error.to_string())))
+    }
+
+    fn algorithm(&self) -> mail_auth::common::crypto::Algorithm {
+        mail_auth::common::crypto::Algorithm::RsaSha256
+    }
+}
+
 /// A private key ready for signing.
 pub(crate) enum SigningKey {
-    Rsa(mail_auth::common::crypto::RsaKey<mail_auth::common::crypto::Sha256>),
-    Ed25519(mail_auth::common::crypto::Ed25519Key),
+    Rsa(RsaKey),
+    Ed25519(Ed25519Key),
+}
+
+fn key_der(pem: &str) -> Result<PrivateKeyDer<'static>> {
+    PrivateKeyDer::from_pem_slice(pem.as_bytes()).context("parsing the private key PEM")
 }
 
 /// Parse a PEM private key: Ed25519 (PKCS#8) or RSA (PKCS#1 or PKCS#8).
 pub(crate) fn parse_key(pem: &str) -> Result<SigningKey> {
-    use mail_auth::common::crypto::{Ed25519Key, RsaKey};
-    use rustls_pki_types::pem::PemObject;
-    let der = rustls_pki_types::PrivateKeyDer::from_pem_slice(pem.as_bytes())
-        .context("parsing the private key PEM")?;
-    if let rustls_pki_types::PrivateKeyDer::Pkcs8(pkcs8) = &der
-        && let Ok(key) = Ed25519Key::from_pkcs8_der(pkcs8.secret_pkcs8_der())
+    let der = key_der(pem)?;
+    if let PrivateKeyDer::Pkcs8(pkcs8) = &der
+        // Not every program writes the public key next to the private one.
+        && let Ok(key) = Ed25519Key::from_pkcs8_maybe_unchecked_der(pkcs8.secret_pkcs8_der())
     {
         return Ok(SigningKey::Ed25519(key));
     }
-    RsaKey::from_key_der(der)
+    RsaKey::from_der(&der)
         .map(SigningKey::Rsa)
         .map_err(|error| anyhow!("not an RSA or Ed25519 private key ({error})"))
 }
 
 /// The `v=DKIM1` TXT record for a PEM private key.
 pub fn dns_record(pem: &str) -> Result<String> {
-    use rsa::pkcs1::DecodeRsaPrivateKey;
-    use rsa::pkcs8::{DecodePrivateKey, EncodePublicKey};
     match parse_key(pem)? {
         SigningKey::Ed25519(key) => Ok(format!(
             "v=DKIM1; k=ed25519; p={}",
             BASE64.encode(key.public_key())
         )),
-        SigningKey::Rsa(_) => {
-            let key = rsa::RsaPrivateKey::from_pkcs8_pem(pem)
-                .or_else(|_| rsa::RsaPrivateKey::from_pkcs1_pem(pem))
-                .context("reading the RSA key")?;
-            let spki = key.to_public_key().to_public_key_der()?;
-            Ok(format!(
-                "v=DKIM1; k=rsa; p={}",
-                BASE64.encode(spki.as_bytes())
-            ))
-        }
+        SigningKey::Rsa(key) => Ok(format!(
+            "v=DKIM1; k=rsa; p={}",
+            BASE64.encode(key.0.public_key_to_der()?)
+        )),
     }
 }
 
@@ -296,7 +346,13 @@ pub fn add_key(
         None => generate(algorithm)?,
     };
     let algorithm = match parse_key(&pem)? {
-        SigningKey::Rsa(_) => Algorithm::Rsa,
+        SigningKey::Rsa(key) => {
+            // Signatures of a damaged key would fail everywhere.
+            if !key.0.rsa()?.check_key().unwrap_or(false) {
+                bail!("the parts of the RSA key do not belong together");
+            }
+            Algorithm::Rsa
+        }
         SigningKey::Ed25519(_) => Algorithm::Ed25519,
     };
     let conn = open(db_path)?;
@@ -445,5 +501,223 @@ mod tests {
         assert_eq!(arc_key(&path).unwrap().unwrap().selector, "b");
         set_arc_key(&path, None).unwrap();
         assert!(arc_key(&path).unwrap().is_none());
+    }
+
+    /// Published test keys: those of mail-auth's own tests, and RFC 8410's.
+    const PKCS1: &str = "-----BEGIN RSA PRIVATE KEY-----\n\
+         MIIEoAIBAAKCAQEAplSshLNG7gYj7LckWBQ5Gg1mrFGj2soo3VuMKSbvfR6tMrnj\n\
+         khKUSl3TWQyKdkuOOf4EzAyxhJdq/hWGvMdwfwH2q4UzjjcaRHDP54oBH6WHxyAn\n\
+         UUkJTFfJo2i8jFE/um09igLr5sEaKMiHgjQIdUScuQRGqKhqS9e4tPpTnfP4ayvM\n\
+         zVvD1ptUnaV4O9+GkpEwx/vLVXItMO2KNXXKADYBuWcY9g+Dlpp637radmLJjnvj\n\
+         bCJipWjuVzUEQvIvf3x1dZ4b899Bycp4uScmdz5brfxkhLaA9vchnmr+F7aAuwwK\n\
+         N5X2Ep6n5d1M0XjA02Z9Zi2W4NkZiNBBmb/f6QIDAQABAoIBAAPzPANNGv4L98jx\n\
+         +C3o/F/YbyE1sXmV9lP8I1nr1+FbETvEleQSHGL1aPpIVbZ6/gugXdP3E4qFqmUS\n\
+         ik1hQtRFWJVuDPwk5ghiPHxwIYLd+cRFHiHsT96isWzNJTiDinWpN/5XKkE5QfTe\n\
+         KaJc4tGJebEG1LhsgtUTxbTImCPxYvKUItDlApOusVvhARjqCnXunNEu5iDiADHH\n\
+         Wsv3eSPdWkdF5Jjgt/bI4I9XmagX3e1z6ZQiGvdBwCc8ccwkU6yTswXgWCPqyw/t\n\
+         lbTFqE19lEoHGTYYElKaHUo9hCmI3HZS69ShYKG7dMT9dVLhzRlNx7AzZcYWh8Mx\n\
+         Ptc8OY0CgYEA1LJe5EpfJ/XvzbiVtNiq07CGhlQj62DAH+XpyqtWHHrUNgMbnBZS\n\
+         29had9h2NyfIFDIZAKPGWRuSB6PSyDR6w5Sugh5nRoXshzaFr1pAHmo18s+QELjj\n\
+         XyccwivxRXurwmdDL5Bx0YCKII4LJyE3CBlJzq0/wOxvi+iKDRG+TIUCgYEAyDG8\n\
+         DXk+E6f9Vd4phaN3sLVDd228U/NNuEr+K74AFHwomgEv//KdK2i/EjFq0zGf31jE\n\
+         QMoVbnTDmmzVPfKRDlD3tk5XIz2TDzgGxOYBIWJLUiOlkXxckbLVJBR3NxKn561n\n\
+         id7vMR8ik+hAhEp9yZishZr+QrS/4AyHR3ahBRUCgYBYgoGKboh6kJVh/lYOE7vC\n\
+         q8rPS2RHJtPMclh/xhznbRWyBEkRAxkn8zhydtl6ykswXEibQ4veuOJj24BzX6NW\n\
+         kCCudQh1CHYNLlsjRWM5ROl+SXGiA85aYmRNSQv15ijrlR0YRfuXOu4/7dwmRGQq\n\
+         MpvMLbxCBCHHDtWj6qZOIQKBgF+3F7hBbaKsQP2bGLMicwlzwOwK9W4V9+TTRi7X\n\
+         yuYAbtEjHDX9Y5Prot8p7W9IXK3GnR51AEYtYZAl1NancR8tKyJo1lStDfDK0sG1\n\
+         TnkNrAF7tZ+XnBK1NB7qAg28x7aHO+e5RRdxUXDyLFaT3wxSCLpgXoy6KrsOgmdy\n\
+         mo35An9pYQ3Ik9ghh3PJsQ0r/TywuKIzmSvLJZfI/cuBOFkPDoWCleQGdzyQcxuc\n\
+         PSCtw8eXUj/Oc09qo5dRWXQkt5uW8sJB0k5fNnfCDqNReUXavDNXOHq31J5USy5R\n\
+         8ts1bmtZtK0oRci6A8PcgWChUvSfFUT5IrQM/x4rxabn8qIK\n\
+         -----END RSA PRIVATE KEY-----\n";
+    const PKCS8: &str = "-----BEGIN PRIVATE KEY-----\n\
+         MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQDXxo5+n7aZ0psn\n\
+         dNjs53za9Af657AuG3sVnvWEBf24OvwwWClJ5vN+cWA7V2yIuuVvd40RxX1N4HLX\n\
+         QewaUBVw+XlHanskcYA8WTVuMTI6XNY6hIAtU1ETSWAPke5sH6DyrAzxIoC2R+IH\n\
+         ejqwjtdWdQ0MNVudqY3BO6mAH+zYblRzytMmcols+aqYNgZeAYuEie+EiJiTT65v\n\
+         y0mG24k0ALF5XLPahxhoUK/xuhjjG/Y/InD8s6C4BksO29bStnyqhMToSGMtUyOT\n\
+         PTyh1XgrUB4dlfEnpfX9F/wU8a7ijrD38Qtg935c08Qg9YcwVXzpFHWRw/ZF/auq\n\
+         lcazbMaHAgMBAAECggEAOKmhncrfLsHJkLD0jjGz7eOLfO3+q/z3c5QMsSDJoemL\n\
+         dD6SiR+m7ZtkQ/EPRVCfE4h3eSU9ZIf+YFylXbuOBd7dZE2oDMfpfu+GQmuU3xKm\n\
+         BzPoXP62GbR5D12pGKetokxgEaqX1kZGKuSEKP05uzB9vqj8aAiwev/p4QWBMsw6\n\
+         2stumeWMuZortwL9PZpXgzpJPHXDnFdsn3OIINBMFYFdqda8RhL3rWWsbV5nL1oR\n\
+         Q2/SMPLc1dQ8ZQKdPmbVhdfnPitVKVEkn8xIiFPWNS3SfYIi+wQj0lWdJbvUUJ1i\n\
+         7BIXvnXeeVLyYhekTpE5ZnGeGI4A5lix4PN+GIao8QKBgQDtuPW8BaXWfPHb93Kl\n\
+         mWBQNHz0I71p8GL9/+xRpA9SMuUtYS0jJ1whNgcwoSI4cOKo1UsIMDPAPpTU47Ul\n\
+         0D+vXr/GyiONL6+IsXAf5xhaQnUWRWKs4G9obadyGkT8aH6y8W+ddKD1JWQKUf4t\n\
+         Bmpeim+Ck0I8POhDbNNfThTLwwKBgQDoXZ70Pb6HViZAbzf+rEznNycgG8IqtTSc\n\
+         V7YoSMZe17u0AQjE9XZizBrhpz47N6/JvyYTBIh6VPQe880FTnHdUjvbqn8bmLE7\n\
+         QEYwvgF5hmHVXlWXUsyKbfMH5Dp8Uy74FV2VTd1hJ7UMSke7LQT41Hgyaz32x7Lm\n\
+         r0P63fgh7QKBgQDMrnCGz6YWo8XrS4efJgxTgp4D57HzQVM6t9xV/xhiAghppj4j\n\
+         AoTE46wVJug8CJZgICZWiopEgJ3NH7KdOE1dRguBshIiQmi1HXIZRfUl4grGfj+T\n\
+         8jp6g8+k4xF68s4EbPVZcU4VRXh5mldrlRaJCFEy8HAbRaYGR/FHIget2QKBgGd/\n\
+         o9h4VBAmAD29DDzkdBCc0VGM66xoL/nfW6SP3cPK5bFksIpCJywUa3jNLHvl7ue2\n\
+         u3fHEh8jDeVnhI9zhGYnRcAvLhSVq4OPunPlffSqNZN7RDZ1y+Nw28pNDvvndUlN\n\
+         AvUIzK2EqTDDOTYW9Fr9EFisydnM01PLB0WLbwV1AoGAGmaWcbNfPyPnJU1nIHGG\n\
+         fPlEpGn+3Oxr1ja02FPwexk/bg6CRVIqP2x7RtR1cH9fOqiDOoIqyfKswuZkwVj3\n\
+         EMeos/WHHrw+UzXem+IswmwG9rnUBMlMRCkJ9GhXk98bqoWeJpMhlj1L+oBQ3Spj\n\
+         j8T1spkdY4jj3CvmzQ0ha0U=\n\
+         -----END PRIVATE KEY-----\n";
+    const ED25519: &str = "-----BEGIN PRIVATE KEY-----\n\
+         MC4CAQAwBQYDK2VwBCIEINTuctv5E1hK1bbY8fdp+K06/nwoy/HU++CXqI9EdVhC\n\
+         -----END PRIVATE KEY-----\n";
+
+    /// The record and the signature of `signed` for each, as rMail made them
+    /// with the library it had before.
+    const BEFORE: [(&str, &str, &str); 3] = [
+        (
+            PKCS1,
+            "v=DKIM1; k=rsa; p=MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAplSshLNG7g\
+             Yj7LckWBQ5Gg1mrFGj2soo3VuMKSbvfR6tMrnjkhKUSl3TWQyKdkuOOf4EzAyxhJdq/hWGvM\
+             dwfwH2q4UzjjcaRHDP54oBH6WHxyAnUUkJTFfJo2i8jFE/um09igLr5sEaKMiHgjQIdUScuQ\
+             RGqKhqS9e4tPpTnfP4ayvMzVvD1ptUnaV4O9+GkpEwx/vLVXItMO2KNXXKADYBuWcY9g+Dlp\
+             p637radmLJjnvjbCJipWjuVzUEQvIvf3x1dZ4b899Bycp4uScmdz5brfxkhLaA9vchnmr+F7\
+             aAuwwKN5X2Ep6n5d1M0XjA02Z9Zi2W4NkZiNBBmb/f6QIDAQAB",
+            "On7IICe948j/Ziy9/obNwE7MByIkALDULEgZtHMQBV676g958I20mErx2rAz0JYb12GDg+9n\
+             cuNG3k8+ISuWQd8szEn4DjhDz4UwQkXgH15TOF81pxNXhxLzrIUHuNVxE73lWB2+/teXsZ6b\
+             xalLRLQjF9CifEm9V/8KV1c1BvPY2RGoY5LotqK031ag848M5rAVEtg2Q/thixG+ulTXgtxy\
+             h2eO/H5z3VTZVIeOIKoE4sXcFNm5wyivk3tFq0S0UP0Wu9e9jyQT5WNeRmEIBRBxppIIHdv5\
+             LgoxMpzSYgjdeNmwcS1u+QrZRK+JWHyPJFASC0T7uBYgBMx5DWqQRg==",
+        ),
+        (
+            PKCS8,
+            "v=DKIM1; k=rsa; p=MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA18aOfp+2md\
+             KbJ3TY7Od82vQH+uewLht7FZ71hAX9uDr8MFgpSebzfnFgO1dsiLrlb3eNEcV9TeBy10HsGl\
+             AVcPl5R2p7JHGAPFk1bjEyOlzWOoSALVNRE0lgD5HubB+g8qwM8SKAtkfiB3o6sI7XVnUNDD\
+             VbnamNwTupgB/s2G5Uc8rTJnKJbPmqmDYGXgGLhInvhIiYk0+ub8tJhtuJNACxeVyz2ocYaF\
+             Cv8boY4xv2PyJw/LOguAZLDtvW0rZ8qoTE6EhjLVMjkz08odV4K1AeHZXxJ6X1/Rf8FPGu4o\
+             6w9/ELYPd+XNPEIPWHMFV86RR1kcP2Rf2rqpXGs2zGhwIDAQAB",
+            "ck10dz1cDtJwXkgd3kObGL3nruDHhnlY1kxc2jIECnQcjWlVfFC0mlN320IId7p8mDY1+3cQ\
+             IokGYQapTb/CxDnrypJSG0knWmSk5NW5bdVfP/Z8EHdffulAeoGqBZSkJLryCtkCTyGmiRiV\
+             f9HaeZs0c2SFuUUKFOmrUj8jNmSExgCzUx2dwbuycIWYPEW3aOQJ4MfsIaMIAB+QhCcOJErs\
+             0sac65d70ryrMv0fegY2a77CvGpVhKkH/h7YWxZmt+MPUea7nk/WiczAOWL2dHkh+N9NEEp1\
+             yuLPyugDuy3geC6f01A2ThgevnoduieUlu1oJnTH1l9D0LEh3A2KFQ==",
+        ),
+        (
+            ED25519,
+            "v=DKIM1; k=ed25519; p=Gb9ECWmEzf6FQbrBZ9w7lshQhqowtrbLDFw4rXAxZuE=",
+            "uOhK5FBqzESCvC1LdaExK/uZd7yJGymnJ0VoW8ttw5xv2QGyrtNqf7zWcDDaVo25QiiJjjnN\
+             hgJoJZs8tfgUCw==",
+        ),
+    ];
+
+    fn sign(pem: &str, data: &[u8]) -> Vec<u8> {
+        use mail_auth::common::crypto::SigningKey as _;
+        match parse_key(pem).unwrap() {
+            SigningKey::Rsa(key) => key.sign(data).unwrap(),
+            SigningKey::Ed25519(key) => key.sign(data).unwrap(),
+        }
+    }
+
+    #[test]
+    fn records_and_signatures_stay_as_they_were() {
+        for (pem, record, signature) in BEFORE {
+            assert_eq!(dns_record(pem).unwrap(), record);
+            assert_eq!(BASE64.encode(sign(pem, b"signed")), signature);
+        }
+    }
+
+    #[test]
+    fn new_keys_have_the_format_they_had() {
+        // An RSA key comes out of OpenSSL as it went in.
+        let key = RsaKey::from_der(&key_der(PKCS8).unwrap()).unwrap();
+        assert_eq!(key.to_pem().unwrap(), PKCS8);
+        let made = generate(Algorithm::Rsa).unwrap();
+        assert!(
+            made.starts_with("-----BEGIN PRIVATE KEY-----\nMII"),
+            "{made}"
+        );
+        assert!(made.ends_with("\n-----END PRIVATE KEY-----\n"), "{made}");
+        assert!(!made.contains('\r'));
+        let key = RsaKey::from_der(&key_der(&made).unwrap()).unwrap();
+        assert_eq!(
+            (key.0.bits(), key.0.rsa().unwrap().check_key().unwrap()),
+            (2048, true)
+        );
+
+        // RFC 5958 with the public key, as it was made before.
+        let made = generate(Algorithm::Ed25519).unwrap();
+        let der = key_der(&made).unwrap().secret_der().to_vec();
+        assert_eq!((der.len(), &der[..16]), (83, ED25519_HEAD.as_slice()));
+        assert_eq!(&der[48..51], ED25519_PUBLIC);
+        assert!(
+            dns_record(&made)
+                .unwrap()
+                .ends_with(&BASE64.encode(&der[51..]))
+        );
+    }
+
+    #[test]
+    fn keys_from_other_programs_are_read() {
+        // As stored by earlier versions, which this one was made by.
+        let stored = "-----BEGIN PRIVATE KEY-----\n\
+             MFECAQEwBQYDK2VwBCIEIPSCWFR04KpszkhTsCpwmjaM05wG4AtAZOk4mOwj909U\n\
+             gSEASVlKmzd719iubZSMWmGKB5ukirbcvCwEomytbS6ZOd8=\n\
+             -----END PRIVATE KEY-----\n";
+        assert_eq!(sign(stored, b"signed").len(), 64);
+        // With attributes and the public key (RFC 8410, 10.3).
+        let attributes = "-----BEGIN PRIVATE KEY-----\n\
+             MHICAQEwBQYDK2VwBCIEINTuctv5E1hK1bbY8fdp+K06/nwoy/HU++CXqI9EdVhC\n\
+             oB8wHQYKKoZIhvcNAQkJFDEPDA1DdXJkbGUgQ2hhaXJzgSEAGb9ECWmEzf6FQbrB\n\
+             Z9w7lshQhqowtrbLDFw4rXAxZuE=\n\
+             -----END PRIVATE KEY-----\n";
+        assert_eq!(dns_record(attributes).unwrap(), BEFORE[2].1);
+        assert_eq!(BASE64.encode(sign(attributes, b"signed")), BEFORE[2].2);
+        // Short, as many a key from years ago, and long.
+        for bits in [1024, 4096] {
+            let key = PKey::from_rsa(Rsa::generate(bits).unwrap()).unwrap();
+            for pem in [
+                key.rsa().unwrap().private_key_to_pem().unwrap(),
+                key.private_key_to_pem_pkcs8().unwrap(),
+            ] {
+                let signature = sign(std::str::from_utf8(&pem).unwrap(), b"signed");
+                let mut verifier =
+                    openssl::sign::Verifier::new(MessageDigest::sha256(), &key).unwrap();
+                assert!(verifier.verify_oneshot(&signature, b"signed").unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn what_cannot_sign_is_refused() {
+        let (_dir, path) = db();
+        let refused = |pem: &str| {
+            add_key(&path, "example.test", "s", Algorithm::Rsa, Some(pem))
+                .expect_err("no key to sign with")
+        };
+        let pem = |key: PKey<Private>| {
+            String::from_utf8(key.private_key_to_pem_pkcs8().unwrap()).unwrap()
+        };
+        let curve =
+            openssl::ec::EcGroup::from_curve_name(openssl::nid::Nid::X9_62_PRIME256V1).unwrap();
+        let ec = openssl::ec::EcKey::generate(&curve).unwrap();
+        refused(std::str::from_utf8(&ec.private_key_to_pem().unwrap()).unwrap());
+        refused(&pem(PKey::from_ec_key(ec).unwrap()));
+        refused(&pem(PKey::generate_x25519().unwrap()));
+        refused(&PKCS8.replace("MIIEvQIBADAN", "MIIEvQIBADAM"));
+        refused(&format!("{}-----END PRIVATE KEY-----\n", &PKCS8[..500]));
+        // Encrypted: nobody is asked for a password.
+        let locked = PKey::from_rsa(Rsa::generate(2048).unwrap())
+            .unwrap()
+            .private_key_to_pem_pkcs8_passphrase(openssl::symm::Cipher::aes_128_cbc(), b"secret")
+            .unwrap();
+        refused(std::str::from_utf8(&locked).unwrap());
+        // Parts of two keys.
+        let (one, two) = (Rsa::generate(2048).unwrap(), Rsa::generate(2048).unwrap());
+        let own = |number: &openssl::bn::BigNumRef| number.to_owned().unwrap();
+        let mixed = Rsa::from_private_components(
+            own(one.n()),
+            own(one.e()),
+            own(two.d()),
+            own(one.p().unwrap()),
+            own(one.q().unwrap()),
+            own(one.dmp1().unwrap()),
+            own(one.dmq1().unwrap()),
+            own(one.iqmp().unwrap()),
+        )
+        .unwrap();
+        refused(std::str::from_utf8(&mixed.private_key_to_pem().unwrap()).unwrap());
+        assert!(list_keys(&path).unwrap().is_empty());
     }
 }

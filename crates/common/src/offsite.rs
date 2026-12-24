@@ -64,6 +64,9 @@ fn client() -> Result<reqwest::Client> {
         // No limit on a whole request (a large backup downloads for a long
         // time); a connection that stalls for five minutes fails.
         .read_timeout(Duration::from_secs(5 * 60))
+        // A signature is only good for the address it was made for, and a
+        // backup is for nobody else.
+        .redirect(reqwest::redirect::Policy::none())
         .user_agent(concat!("rMail-backup/", env!("CARGO_PKG_VERSION")))
         .build()?)
 }
@@ -73,6 +76,9 @@ async fn check(response: reqwest::Response, what: &str) -> Result<reqwest::Respo
         return Ok(response);
     }
     let status = response.status();
+    if let Some(why) = crate::redirects::refused(response.url(), status, response.headers()) {
+        bail!("{what} failed: {why}");
+    }
     let body = response.text().await.unwrap_or_default();
     let detail: String = body.chars().take(400).collect();
     let detail = crate::terminal::printable(&detail);
@@ -1114,6 +1120,40 @@ mod tests {
             .await
             .unwrap_err();
         assert!(!format!("{error:#} {error:?}").contains("SECRET"));
+    }
+
+    #[tokio::test]
+    async fn a_backup_is_not_sent_on_to_another_address() {
+        let (endpoint, reached) = crate::redirects::tests::redirecting(307).await;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("rmail-20200101-000000.tar.zst");
+        std::fs::write(&file, b"a backup").unwrap();
+        let azure = Azure {
+            endpoint: endpoint.parse().unwrap(),
+            account: "account".into(),
+            container: "backups".into(),
+            prefix: String::new(),
+            key: None,
+            sas: Some("sv=2021&sig=SAS-SECRET".into()),
+            tier: String::new(),
+        };
+        for target in [
+            Target(Kind::Azure(azure)),
+            Target(Kind::S3(s3(&endpoint, true))),
+        ] {
+            let error = format!("{:#}", target.upload(&file).await.unwrap_err());
+            assert!(error.contains("which is not followed"), "{error}");
+            assert!(!error.contains("SECRET"), "{error}");
+            let back = dir.path().join("back");
+            assert!(
+                target
+                    .download("rmail-20200101-000000.tar.zst", &back)
+                    .await
+                    .is_err()
+            );
+            assert!(!back.exists());
+        }
+        assert_eq!(reached.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     /// Round trip against a live service, configured from the environment

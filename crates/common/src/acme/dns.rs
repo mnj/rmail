@@ -369,6 +369,8 @@ impl Provider {
 fn http_client() -> Result<reqwest::Client> {
     reqwest::Client::builder()
         .timeout(API_TIMEOUT)
+        // Every request has the provider's token or a signature in it.
+        .redirect(reqwest::redirect::Policy::none())
         .user_agent(concat!("rMail-ACME/", env!("CARGO_PKG_VERSION")))
         .build()
         .context("building HTTP client")
@@ -382,6 +384,9 @@ async fn api_json(request: reqwest::RequestBuilder) -> Result<Value> {
         .await
         .map_err(|error| anyhow!("DNS provider request failed: {}", error.without_url()))?;
     let status = response.status();
+    if let Some(why) = crate::redirects::refused(response.url(), status, response.headers()) {
+        bail!("DNS provider API: {why}");
+    }
     let text = response.text().await.unwrap_or_default();
     let body: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
     if !status.is_success() || body.get("success") == Some(&Value::Bool(false)) {
@@ -584,6 +589,9 @@ async fn route53_request(
         .await
         .map_err(|error| anyhow!("Route 53 request failed: {}", error.without_url()))?;
     let status = response.status();
+    if let Some(why) = crate::redirects::refused(response.url(), status, response.headers()) {
+        bail!("Route 53: {why}");
+    }
     let text = response.text().await.unwrap_or_default();
     if !status.is_success() {
         let message =
@@ -857,6 +865,48 @@ mod tests {
         assert_eq!(xml_value(xml, "Id").as_deref(), Some("/hostedzone/Z1"));
         assert_eq!(xml_value(xml, "Name").as_deref(), Some("example.com."));
         assert_eq!(xml_value(xml, "Missing"), None);
+    }
+
+    #[tokio::test]
+    async fn a_providers_token_is_not_sent_on_to_another_address() {
+        let (base, reached) = crate::redirects::tests::redirecting(307).await;
+        for provider in [
+            Provider::Cloudflare {
+                token: "secret".into(),
+                base: base.clone(),
+            },
+            Provider::DigitalOcean {
+                token: "secret".into(),
+                base: base.clone(),
+            },
+            Provider::Desec {
+                token: "secret".into(),
+                base: base.clone(),
+            },
+            Provider::Gandi {
+                token: "secret".into(),
+                base: base.clone(),
+            },
+            Provider::Route53 {
+                key_id: "id".into(),
+                secret: "secret".into(),
+                base: base.clone(),
+            },
+        ] {
+            let error = provider
+                .present(
+                    "example.com",
+                    "_acme-challenge.example.com",
+                    &["abc".to_string()],
+                )
+                .await
+                .expect_err("a redirect is no answer");
+            assert!(
+                format!("{error:#}").contains("which is not followed"),
+                "{error:#}"
+            );
+        }
+        assert_eq!(reached.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

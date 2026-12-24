@@ -176,7 +176,10 @@ async fn scan_rspamd(
     message: Bytes,
     envelope: &ScanEnvelope,
 ) -> Result<ScanVerdict> {
-    let client = reqwest::Client::new();
+    // The whole message goes to the scanner, and to no one else.
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
     let mut headers = reqwest::header::HeaderMap::new();
     headers.insert(
         reqwest::header::CONTENT_LENGTH,
@@ -210,6 +213,9 @@ async fn scan_rspamd(
         .body(message)
         .send()
         .await?;
+    if let Some(why) = crate::redirects::refused(resp.url(), resp.status(), resp.headers()) {
+        bail!("Rspamd: {why}");
+    }
     if !resp.status().is_success() {
         bail!("Rspamd returned {}", resp.status());
     }
@@ -525,5 +531,35 @@ mod tests {
             .expect("scan");
         assert_eq!(verdict.action, ScanAction::Defer);
         server.await.expect("server");
+    }
+
+    #[tokio::test]
+    async fn a_message_is_not_sent_on_to_another_address() {
+        let (address, reached) = crate::redirects::tests::redirecting(307).await;
+        let cfg = SecurityConfig {
+            rspamd_enabled: true,
+            rspamd_url: format!("{address}/checkv2"),
+            ..SecurityConfig::default()
+        };
+        let envelope = ScanEnvelope {
+            mail_from: Some("sender@example.test".to_string()),
+            rcpts: vec!["one@example.test".to_string()],
+            peer_ip: None,
+            helo: None,
+            hostname: None,
+            user: None,
+        };
+        let error = super::scan_rspamd(
+            &cfg,
+            Bytes::from_static(b"Subject: hi\r\n\r\nbody"),
+            &envelope,
+        )
+        .await
+        .expect_err("a redirect is no verdict");
+        assert!(
+            error.to_string().contains("which is not followed"),
+            "{error}"
+        );
+        assert_eq!(reached.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 }
