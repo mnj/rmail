@@ -716,7 +716,8 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
       editorRef.current.setHTML(doc.body.innerHTML);
     } else {
       const oldSig = signatureText(identity);
-      setText(oldSig && text.includes(oldSig) ? text.replace(oldSig, signatureText(next)) : text);
+      // By a function: in a text to put in, `$$` and `$&` mean something else.
+      setText(oldSig ? text.replace(oldSig, () => signatureText(next)) : text);
     }
     setIdentityId(id);
     touch();

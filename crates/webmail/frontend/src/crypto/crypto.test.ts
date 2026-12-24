@@ -177,7 +177,8 @@ describe('S/MIME as others make it', () => {
     const der = signed(rsa, binary);
     const [mine, hers] = [rsa, other].map((pem) => atob(pem.slice(pem.indexOf('CERTIFICATE-----') + 16, pem.indexOf('-----END CERT')).replace(/\s/g, '')));
     expect(der.includes(mine)).toBe(true);
-    if (mine.length === hers.length) expect(await verify(der.replaceAll(mine, hers), null)).toMatchObject({ status: 'invalid', note: 'The signature does not match.', emails: [] });
+    // By a function, as `$&` and the like mean something in a text to put in, and a certificate can have them.
+    if (mine.length === hers.length) expect(await verify(der.replaceAll(mine, () => hers), null)).toMatchObject({ status: 'invalid', note: 'The signature does not match.', emails: [] });
     // Cut short, or with something else than octets for the content.
     const at = der.indexOf(binary) - 2;
     expect(der[at]).toBe('\x04');
