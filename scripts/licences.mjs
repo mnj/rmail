@@ -7,6 +7,9 @@
 //                               with its licence and copyright notices
 //   rust-standard-library.html  the same for Rust's standard library, as the
 //                               toolchain brings it
+//   webmail.txt, webui.txt      the libraries of each web app alone, which go to
+//                               every browser: build-deb.sh puts them beside the
+//                               app, where a comment in its script says they are
 //
 // Exits with 1 when a library comes under a licence that is not in
 // licence-rules.mjs, or without any text that could be passed on.
@@ -25,7 +28,7 @@ const root = join(import.meta.dir, "..");
 /** Members of the workspace that no package contains. */
 const NOT_SHIPPED = ["rmail_bench"];
 
-const APPS = { webui: "admin console", webmail: "webmail" };
+export const APPS = { webui: "admin console", webmail: "webmail" };
 
 const read = (path) => readFileSync(path, "utf8").replace(/\r/g, "").replace(/[ \t]+$/gm, "");
 const byName = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
@@ -255,8 +258,22 @@ export function bundled(app) {
 
 const RULE = "=".repeat(78);
 
+const IN_PACKAGES = `rMail contains the libraries listed here, each under its own licence. After the
+list come the texts of the licences with the copyright notices, equal ones once,
+each with the libraries that it belongs to. Rust's standard library is in every
+program too: its notices are in rust-standard-library.html beside this file.`;
+
+/** The notices of the libraries that a web app takes to the browser. */
+export const noticesOf = (app, packages) =>
+  notices(
+    packages.filter(({ where }) => where === APPS[app]),
+    `rMail's ${APPS[app]} contains the libraries listed here, each under its own
+licence. After the list come the texts of the licences with the copyright
+notices, equal ones once, each with the libraries that it belongs to.`,
+  );
+
 /** The text of THIRD-PARTY-NOTICES for packages with a `where` each. */
-export function notices(packages) {
+export function notices(packages, about = IN_PACKAGES) {
   const entries = new Map();
   for (const { where, ...one } of packages) {
     for (const entry of describe(one)) {
@@ -280,14 +297,11 @@ export function notices(packages) {
     const choice = under.join(" AND ");
     return `${what}\n    ${licence}${choice === licence ? "" : `, used under ${choice}`}; in the ${[...where].sort(byName).join(", ")}`;
   });
-  const said = Object.keys(EXCEPTIONS)
-    .filter((name) => packages.some((one) => one.name === name))
-    .map((name) => EXCEPTIONS[name].say);
+  const said = Object.keys(EXCEPTIONS).flatMap((name) =>
+    packages.filter((one) => one.name === name).map(({ version }) => EXCEPTIONS[name].say(version)),
+  );
   return `${[
-    `rMail contains the libraries listed here, each under its own licence. After the
-list come the texts of the licences with the copyright notices, equal ones once,
-each with the libraries that it belongs to. Rust's standard library is in every
-program too: its notices are in rust-standard-library.html beside this file.`,
+    about,
     ...said,
     list.join("\n"),
     ...[...texts.values()].map(({ text, of }) => `${RULE}\n${[...of].join("\n")}\n${RULE}\n\n${text}`),
@@ -336,6 +350,7 @@ if (import.meta.main) {
     mkdirSync(out, { recursive: true });
     writeFileSync(join(out, "copyright"), copyright());
     writeFileSync(join(out, "THIRD-PARTY-NOTICES"), notices(packages));
+    for (const app of Object.keys(APPS)) writeFileSync(join(out, `${app}.txt`), noticesOf(app, packages));
     const std = join(run("rustc", ["--print", "sysroot"]).trim(), "share/doc/rust/COPYRIGHT-library.html");
     if (!existsSync(std)) throw new Error(`${std} is missing: build with a toolchain from rustup, which brings it`);
     copyFileSync(std, join(out, "rust-standard-library.html"));

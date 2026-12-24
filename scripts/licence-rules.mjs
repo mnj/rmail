@@ -27,17 +27,23 @@ export const ACCEPTED = [
 ];
 
 /** Packages under another licence that rMail ships all the same, each with the
- *  licence it had when that was accepted, and what is to be said about it. */
+ *  licence it had when that was accepted, and what is to be said about it. That
+ *  it is unchanged is so as long as nothing patches it: a test looks. */
 export const EXCEPTIONS = {
   openpgp: {
     licence: "LGPL-3.0+",
     standard: "GPL-3.0",
-    say: `The webmail uses OpenPGP.js, unmodified, for OpenPGP mail. The library and its
-use are covered by the GNU Lesser General Public License, version 3 or later;
-that licence and the GNU General Public License it builds on are below. The
-source of the library: https://github.com/openpgpjs/openpgpjs and the package
-"openpgp" on https://www.npmjs.com. The source of the webmail, from which it can
-be built with another version of the library: https://github.com/mnj/rmail`,
+    say: (version) => `The webmail uses OpenPGP.js ${version} for OpenPGP mail. The library and its use
+are covered by the GNU Lesser General Public License, version 3 or later; that
+licence and the GNU General Public License it builds on are below. rMail uses
+the library unchanged; the build of the webmail only packs it, as it does its own
+scripts. It is this one:
+    https://registry.npmjs.org/openpgp/-/openpgp-${version}.tgz
+The source of exactly that version:
+    https://github.com/openpgpjs/openpgpjs/tree/v${version}
+The source of the webmail, from which it can be built with another version of
+the library:
+    https://github.com/mnj/rmail`,
   },
 };
 

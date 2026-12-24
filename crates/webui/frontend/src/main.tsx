@@ -329,4 +329,5 @@ function App() {
 }
 
 document.addEventListener('keydown', ignoreHeldEnter, true);
+/*! rMail contains libraries by others: their notices are in /third-party-notices.txt */
 createRoot(document.getElementById('root')!).render(<FeedbackProvider><App /></FeedbackProvider>);

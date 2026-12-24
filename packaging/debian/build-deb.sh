@@ -44,6 +44,13 @@ cd "${ROOT_DIR}"
   bun run build
 )
 
+for app in webmail webui; do
+  if ! grep -rqF --include='*.js' /third-party-notices.txt "${ROOT_DIR}/crates/${app}/frontend/dist/assets"; then
+    echo "the scripts of ${app} no longer say where the notices of their libraries are: see its main.tsx" >&2
+    exit 1
+  fi
+done
+
 # Before the long part: a library that may not be shipped stops the build here.
 LICENCES="${ROOT_DIR}/target/debian/licences_${ARCH}"
 bun "${ROOT_DIR}/scripts/licences.mjs" "${LICENCES}" ${TARGET_TRIPLE:+"${TARGET_TRIPLE}"}
@@ -78,6 +85,9 @@ install -m 0755 "${RELEASE_DIR}/rmail_ctl" "${PKG_ROOT}/usr/bin/rmail_ctl"
 install -m 0755 "${RELEASE_DIR}/rmail_queuectl" "${PKG_ROOT}/usr/bin/rmail_queuectl"
 cp -a "${ROOT_DIR}/crates/webmail/frontend/dist/." "${PKG_ROOT}/usr/share/rmail/webmail/"
 cp -a "${ROOT_DIR}/crates/webui/frontend/dist/." "${PKG_ROOT}/usr/share/rmail/admin/"
+# Browsers get the libraries in the scripts, so their notices are there too.
+install -m 0644 "${LICENCES}/webmail.txt" "${PKG_ROOT}/usr/share/rmail/webmail/third-party-notices.txt"
+install -m 0644 "${LICENCES}/webui.txt" "${PKG_ROOT}/usr/share/rmail/admin/third-party-notices.txt"
 install -m 0644 "${ROOT_DIR}/packaging/systemd/rmail_smtpd.service" "${PKG_ROOT}/usr/lib/systemd/system/rmail_smtpd.service"
 install -m 0644 "${ROOT_DIR}/packaging/systemd/rmail_imapd.service" "${PKG_ROOT}/usr/lib/systemd/system/rmail_imapd.service"
 install -m 0644 "${ROOT_DIR}/packaging/systemd/rmail_web.service" "${PKG_ROOT}/usr/lib/systemd/system/rmail_web.service"

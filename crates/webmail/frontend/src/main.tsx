@@ -13,6 +13,7 @@ import './styles/touch.css';
 
 restorePlace();
 document.addEventListener('keydown', ignoreHeldEnter, true);
+/*! rMail contains libraries by others: their notices are in /third-party-notices.txt */
 createRoot(document.getElementById('root')!).render(
   // The last one: whatever fails outside the others does not leave an empty page, nor the same one after a reload.
   <Guard fallback={() => (

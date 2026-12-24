@@ -2,8 +2,8 @@ import { afterAll, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { INSIDE } from "./licence-rules.mjs";
-import { bundled, chosen, comments, copyright, crates, describe, notices, shipped } from "./licences.mjs";
+import { EXCEPTIONS, INSIDE } from "./licence-rules.mjs";
+import { APPS, bundled, chosen, comments, copyright, crates, describe, notices, noticesOf, shipped } from "./licences.mjs";
 
 const root = join(import.meta.dir, "..");
 const scratch = mkdtempSync(join(tmpdir(), "rmail-licences-"));
@@ -134,6 +134,28 @@ for (const target of ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]) 
     expect(notices(packages.toReversed())).toBe(text);
   }, 300_000);
 }
+
+test("each web app has the notices of its own libraries for the browsers", () => {
+  const packages = Object.keys(APPS).flatMap((app) => bundled(app).map((one) => ({ ...one, where: APPS[app] })));
+  const [webmail, webui] = ["webmail", "webui"].map((app) => noticesOf(app, [...packages, pack("MIT", { LICENSE: "x" }, { name: "tokio" })]));
+  for (const name of ["node-forge", "postal-mime", "squire-rte", "dompurify", "openpgp", "react-dom"]) {
+    expect(webmail).toContain(`\n${name} `);
+  }
+  expect(webui).toContain("\nreact-dom ");
+  for (const text of [webmail, webui]) expect(text).not.toMatch(/\ntokio |rust-standard-library/);
+  expect(webui).not.toMatch(/openpgp|GNU/i);
+
+  // Which version, where its source is, and that it is unchanged.
+  const { version } = packages.find(({ name }) => name === "openpgp");
+  expect(webmail).toContain(`OpenPGP.js ${version} for`);
+  expect(webmail).toContain(`openpgpjs/tree/v${version}\n`);
+  for (const app of Object.keys(APPS)) {
+    const manifest = JSON.parse(readFileSync(join(root, "crates", app, "frontend/package.json"), "utf8"));
+    for (const field of ["patchedDependencies", "overrides", "resolutions"]) expect([app, manifest[field]]).toEqual([app, undefined]);
+  }
+  const lock = readFileSync(join(root, "crates/webmail/frontend/bun.lock"), "utf8");
+  for (const name of Object.keys(EXCEPTIONS)) expect(lock).toMatch(new RegExp(`"${name}": \\["${name}@[\\d.]+", "", .*"sha512-`));
+});
 
 test("the work of others inside a library is all named", () => {
   const openpgp = bundled("webmail").find(({ name }) => name === "openpgp");
