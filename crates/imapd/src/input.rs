@@ -12,6 +12,7 @@ use std::ops::{Deref, DerefMut};
 use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::time::{Instant, timeout_at};
 
 use crate::MAX_LINE_BYTES;
 use crate::transport::AsyncStream;
@@ -45,8 +46,12 @@ pub(crate) enum Settled {
     TooSlow,
 }
 
-/// How long the client may take to send what is dropped.
+/// How long the client may pause in all while it sends what is dropped.
 const MAX_DROP_TIME: Duration = Duration::from_secs(5 * 60);
+
+/// What earns that time back, as when a message is received over SMTP: a large
+/// message on a slow line may take longer, one byte now and then may not.
+const MIN_BYTES_PER_SECOND: usize = 2 * 1024;
 
 /// The client's side of a connection.
 pub(crate) struct ImapReader {
@@ -116,21 +121,34 @@ impl ImapReader {
 
     /// Drop what still belongs to the last command, up to `limit` bytes in all.
     pub(crate) async fn settle(&mut self, limit: usize) -> std::io::Result<Settled> {
-        match tokio::time::timeout(MAX_DROP_TIME, self.drop_literals(limit)).await {
-            Ok(dropped) => dropped,
-            Err(_) => Ok(Settled::TooSlow),
+        match self.drop_literals(limit).await {
+            Err(error) if error.kind() == ErrorKind::TimedOut => Ok(Settled::TooSlow),
+            dropped => dropped,
         }
     }
 
     async fn drop_literals(&mut self, mut limit: usize) -> std::io::Result<Settled> {
+        let mut deadline = Instant::now() + MAX_DROP_TIME;
         while let Expected::Literal(size) = self.expected {
             if size > limit || limit == 0 {
                 return Ok(Settled::TooLarge);
             }
-            let mut data = (&mut self.stream).take(size as u64);
-            tokio::io::copy_buf(&mut data, &mut tokio::io::sink()).await?;
+            let mut left = size;
+            while left != 0 {
+                let available = timeout_at(deadline, self.stream.fill_buf()).await??.len();
+                let dropped = available.min(left);
+                if dropped == 0 {
+                    break;
+                }
+                self.stream.consume(dropped);
+                left -= dropped;
+                let earned = dropped as f64 / MIN_BYTES_PER_SECOND as f64;
+                deadline = (deadline + Duration::from_secs_f64(earned))
+                    .min(Instant::now() + MAX_DROP_TIME);
+            }
             // The rest of the line can announce another one.
-            let line = match read_bounded_line(self, MAX_LINE_BYTES).await? {
+            let line = timeout_at(deadline, read_bounded_line(self, MAX_LINE_BYTES)).await??;
+            let line = match line {
                 BoundedLine::Line(line) => line.len(),
                 BoundedLine::TooLong => MAX_LINE_BYTES,
                 BoundedLine::Eof => 0,
@@ -417,6 +435,30 @@ mod tests {
         assert_eq!(reader.settle(1000).await.unwrap(), Settled::TooSlow);
         assert_eq!(begun.elapsed().as_secs(), MAX_DROP_TIME.as_secs());
         client.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_line_has_time_to_send_what_is_dropped() {
+        let (mut client, mut reader) = connection();
+        const SIZE: usize = 3 << 20;
+        let announced = format!("X {{{SIZE}+}}\r\n");
+        client.write_all(announced.as_bytes()).await.unwrap();
+        line(&mut reader, 100).await.unwrap();
+        let begun = Instant::now();
+        let client = tokio::spawn(async move {
+            for _ in 0..SIZE / 4096 {
+                client.write_all(&[b'a'; 4096]).await.unwrap();
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            // The time earned is no more than a pause may take.
+            tokio::time::sleep(MAX_DROP_TIME - Duration::from_secs(5)).await;
+            client.write_all(b"\r\nNEXT\r\n").await.unwrap();
+            client
+        });
+        assert_eq!(reader.settle(SIZE).await.unwrap(), Settled::Clean);
+        assert!(begun.elapsed() > 3 * MAX_DROP_TIME, "{:?}", begun.elapsed());
+        assert_eq!(line(&mut reader, 100).await.unwrap(), b"NEXT\r\n");
+        client.await.unwrap();
     }
 
     #[tokio::test]

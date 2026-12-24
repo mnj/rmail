@@ -1761,9 +1761,10 @@ fn header_contains(data: &[u8], name: &str, needle: &str) -> bool {
 /// Whether the message contains `needle`, or its header does once unfolded
 /// and decoded.
 fn text_contains(data: &[u8], needle: &str) -> bool {
-    contains_unicode_casefold(data, needle)
+    let needle = normalized_casefold(needle);
+    normalized_casefold(&String::from_utf8_lossy(data)).contains(&needle)
         || normalized_casefold(&rmail_common::mime_section::decoded_header_lines(data))
-            .contains(&normalized_casefold(needle))
+            .contains(&needle)
 }
 
 pub(crate) fn search_matches(
