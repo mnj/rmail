@@ -694,6 +694,11 @@ needs, it takes `dpkg-deb` (`dpkg-dev` on Debian and Ubuntu, `dpkg` on Arch):
 The result is `target/debian/rmail_0.1.0_amd64.deb`. A third argument packages a specific Cargo
 target, for example `x86_64-unknown-linux-gnu`.
 
+Both packages carry the licences and copyright notices of rMail and of every library in it, in
+`/usr/share/doc/rmail`. `scripts/licences.mjs` collects them during the build, which stops when a
+library comes under a licence that is not in `scripts/licence-rules.mjs`. Both web apps serve the
+notices of what they send to browsers, without signing in, as `/third-party-notices.txt`.
+
 On installation the package creates the `rmail` user and its directories, enables the six services
 without starting them, and starts `rmail_restart.path`, which lets the console restart services.
 

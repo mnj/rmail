@@ -147,6 +147,7 @@ fn content_type(path: &Path) -> &'static str {
         "jpg" | "jpeg" => "image/jpeg",
         "ico" => "image/x-icon",
         "html" => "text/html; charset=utf-8",
+        "txt" => "text/plain; charset=utf-8",
         _ => "application/octet-stream",
     }
 }
@@ -262,6 +263,13 @@ mod tests {
     async fn client_routes_get_the_app_and_missing_assets_a_404() {
         let dir = site();
         fs::write(dir.path().join(".secret"), "no").unwrap();
+        fs::write(dir.path().join("notices.txt"), "©").unwrap();
+        let notices = get(dir.path(), "/notices.txt", &[]);
+        assert_eq!(
+            head(&notices, header::CONTENT_TYPE),
+            "text/plain; charset=utf-8"
+        );
+        assert_eq!(body(notices).await, "©");
         for path in ["/", "/mail/INBOX", "/../index.html", "/.secret", "/a//b"] {
             assert_eq!(body(get(dir.path(), path, &[])).await, "<p>app</p>");
         }

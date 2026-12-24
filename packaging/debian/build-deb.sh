@@ -44,6 +44,17 @@ cd "${ROOT_DIR}"
   bun run build
 )
 
+for app in webmail webui; do
+  if ! grep -rqF --include='*.js' /third-party-notices.txt "${ROOT_DIR}/crates/${app}/frontend/dist/assets"; then
+    echo "the scripts of ${app} no longer say where the notices of their libraries are: see its main.tsx" >&2
+    exit 1
+  fi
+done
+
+# Before the long part: a library that may not be shipped stops the build here.
+LICENCES="${ROOT_DIR}/target/debian/licences_${ARCH}"
+bun "${ROOT_DIR}/scripts/licences.mjs" "${LICENCES}" ${TARGET_TRIPLE:+"${TARGET_TRIPLE}"}
+
 if [[ -n "${TARGET_TRIPLE}" ]]; then
   cargo build --release --target "${TARGET_TRIPLE}"
   RELEASE_DIR="${ROOT_DIR}/target/${TARGET_TRIPLE}/release"
@@ -56,6 +67,7 @@ mkdir -p \
   "${PKG_ROOT}/DEBIAN" \
   "${PKG_ROOT}/usr/bin" \
   "${PKG_ROOT}/usr/lib/systemd/system" \
+  "${PKG_ROOT}/usr/share/doc/rmail" \
   "${PKG_ROOT}/usr/share/rmail/admin" \
   "${PKG_ROOT}/usr/share/rmail/webmail" \
   "${PKG_ROOT}/etc/rmail" \
@@ -73,6 +85,9 @@ install -m 0755 "${RELEASE_DIR}/rmail_ctl" "${PKG_ROOT}/usr/bin/rmail_ctl"
 install -m 0755 "${RELEASE_DIR}/rmail_queuectl" "${PKG_ROOT}/usr/bin/rmail_queuectl"
 cp -a "${ROOT_DIR}/crates/webmail/frontend/dist/." "${PKG_ROOT}/usr/share/rmail/webmail/"
 cp -a "${ROOT_DIR}/crates/webui/frontend/dist/." "${PKG_ROOT}/usr/share/rmail/admin/"
+# Browsers get the libraries in the scripts, so their notices are there too.
+install -m 0644 "${LICENCES}/webmail.txt" "${PKG_ROOT}/usr/share/rmail/webmail/third-party-notices.txt"
+install -m 0644 "${LICENCES}/webui.txt" "${PKG_ROOT}/usr/share/rmail/admin/third-party-notices.txt"
 install -m 0644 "${ROOT_DIR}/packaging/systemd/rmail_smtpd.service" "${PKG_ROOT}/usr/lib/systemd/system/rmail_smtpd.service"
 install -m 0644 "${ROOT_DIR}/packaging/systemd/rmail_imapd.service" "${PKG_ROOT}/usr/lib/systemd/system/rmail_imapd.service"
 install -m 0644 "${ROOT_DIR}/packaging/systemd/rmail_web.service" "${PKG_ROOT}/usr/lib/systemd/system/rmail_web.service"
@@ -85,6 +100,9 @@ install -m 0644 "${ROOT_DIR}/packaging/systemd/rmail_backup.service" "${PKG_ROOT
 install -m 0644 "${ROOT_DIR}/packaging/systemd/rmail_backup.timer" "${PKG_ROOT}/usr/lib/systemd/system/rmail_backup.timer"
 install -m 0644 "${ROOT_DIR}/packaging/systemd/rmail.env" "${PKG_ROOT}/etc/default/rmail"
 install -m 0644 "${ROOT_DIR}/config/example.toml" "${PKG_ROOT}/etc/rmail/config.toml"
+install -m 0644 "${LICENCES}/copyright" "${PKG_ROOT}/usr/share/doc/rmail/copyright"
+install -m 0644 "${LICENCES}/THIRD-PARTY-NOTICES" "${PKG_ROOT}/usr/share/doc/rmail/THIRD-PARTY-NOTICES"
+install -m 0644 "${LICENCES}/rust-standard-library.html" "${PKG_ROOT}/usr/share/doc/rmail/rust-standard-library.html"
 
 # rmail_classifier links llama.cpp, which needs the C++ runtime and OpenMP
 # (libgomp) at run time; minimal installs lack libgomp1.
