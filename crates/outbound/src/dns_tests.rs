@@ -6,6 +6,8 @@ use rmail_common::dns::stub::{Reply, Stub, kind};
 use std::net::IpAddr;
 
 const TIMEOUT: Duration = Duration::from_millis(300);
+/// Half of it is enough for an answer, however busy the machine.
+const LONG_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// A resolver that asks `servers` the way `outbound_resolver` does, and has a
 /// search domain.
@@ -17,8 +19,12 @@ fn resolver(servers: &[&Stub], attempts: usize) -> Resolver {
 }
 
 fn with_servers(servers: Vec<NameServerConfig>, attempts: usize) -> Resolver {
+    with_timeout(servers, attempts, TIMEOUT)
+}
+
+fn with_timeout(servers: Vec<NameServerConfig>, attempts: usize, timeout: Duration) -> Resolver {
     let mut options = ResolverOpts::default();
-    options.timeout = TIMEOUT;
+    options.timeout = timeout;
     options.attempts = attempts;
     options.use_hosts_file = ResolveHosts::Never;
     let search = vec!["search.test.".parse().unwrap()];
@@ -347,6 +353,16 @@ fn closed() -> NameServerConfig {
     rmail_common::dns::server(address.ip(), address.port())
 }
 
+async fn silent() -> Stub {
+    Stub::start(|_, _| None).await
+}
+
+/// How often a server was asked for records of a type.
+fn count(stub: &Stub, record_type: u16) -> usize {
+    let asked = stub.asked();
+    asked.iter().filter(|asked| asked.1 == record_type).count()
+}
+
 /// Has no records for any domain, and says so with an SOA record.
 async fn knows_nothing(code: u8) -> Stub {
     Stub::start(move |_, _| Some(absent(code, 60))).await
@@ -362,38 +378,157 @@ async fn an_undefined_code_is_a_failure_for_every_lookup() {
     assert!(resolver.lookup_ip("mail.test.").await.is_err());
 }
 
-/// Most domains lack a policy, so nearly every message meets this.
+/// Most domains lack a policy, so nearly every message meets this. How long
+/// a server is waited for shows in how often it is asked again.
 #[tokio::test]
 async fn a_server_that_is_gone_costs_one_wait_and_not_one_for_each_message() {
-    let silent = Stub::start(|_, _| None).await;
-    for code in [Reply::NXDOMAIN, 0] {
-        let good = knows_nothing(code).await;
-        for servers in [
-            vec![silent.server(), good.server()],
-            vec![good.server(), silent.server()],
-            vec![closed(), good.server()],
-            vec![good.server(), closed()],
-            vec![silent.server(), closed(), good.server()],
-            vec![silent.server(), silent.server(), good.server()],
-            vec![good.server(), closed(), silent.server()],
-        ] {
-            let count = servers.len();
-            let resolver = with_servers(servers, 1);
-            let started = Instant::now();
-            for message in 0..40 {
-                let domain = format!("d{message}.test");
-                assert_eq!(mta_sts_dns_id(&resolver, &domain).await, None);
-            }
-            // A wait for each would be 24 seconds.
-            let time = started.elapsed();
-            assert!(time < Duration::from_secs(12), "{count} {code}: {time:?}");
+    const TRIES: usize = 8;
+    const MESSAGES: usize = 6;
+    let look = async |code: u8, place: usize, others: Vec<NameServerConfig>| {
+        let (good, gone) = (knows_nothing(code).await, silent().await);
+        let mut servers = others;
+        servers.insert(0, good.server());
+        servers.insert(place, gone.server());
+        let resolver = with_servers(servers, TRIES);
+        for message in 0..MESSAGES {
+            let domain = format!("d{message}.test");
+            assert_eq!(mta_sts_dns_id(&resolver, &domain).await, None);
         }
+        let asked = count(&gone, kind::TXT);
+        // Each message asks it, but only the first asks it again and again.
+        assert!(asked >= MESSAGES, "{code} {place}: {asked}");
+        assert!(asked <= TRIES + 2 * MESSAGES, "{code} {place}: {asked}");
+        assert_eq!(count(&good, kind::TXT), MESSAGES);
+    };
+    let too = silent().await;
+    tokio::join!(
+        look(Reply::NXDOMAIN, 0, vec![]),
+        look(Reply::NXDOMAIN, 1, vec![]),
+        look(0, 0, vec![]),
+        look(0, 1, vec![closed()]),
+        look(Reply::NXDOMAIN, 2, vec![closed()]),
+        look(0, 0, vec![too.server()]),
+        look(Reply::NXDOMAIN, 1, vec![too.server()]),
+    );
+}
+
+/// The good one of two servers, for which names in slow.test take longer than
+/// anybody waits. That says nothing about the server, and anybody can have
+/// such a name.
+async fn slow_for_some(root: bool) -> Stub {
+    Stub::start(move |name, record_type| {
+        if name.ends_with(".slow.test.") || (name == "." && !root) {
+            return None;
+        }
+        Some(match record_type {
+            kind::MX if name.starts_with("gone") => absent(Reply::NXDOMAIN, 60),
+            kind::MX => mx("mail.test"),
+            kind::TXT if name.starts_with("_mta-sts.") => {
+                Reply::records(kind::TXT, [Reply::txt(&["v=STSv1; id=1"])])
+            }
+            _ => Reply::default(),
+        })
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_name_that_is_slow_does_not_make_its_server_a_silent_one() {
+    let look = async |code: u8, first: bool, root: bool| {
+        let (good, wrong) = (slow_for_some(root).await, knows_nothing(code).await);
+        let mut servers = vec![good.server(), wrong.server()];
+        if !first {
+            servers.reverse();
+        }
+        // Without the root it is taken for silent, and has less time.
+        let (timeout, messages) = if root {
+            (TIMEOUT, 6)
+        } else {
+            (LONG_TIMEOUT, 2)
+        };
+        let resolver = with_timeout(servers, 1, timeout);
+        for message in 0..messages {
+            // One after the other: nothing else is asked at the time.
+            let slow = format!("d{message}.slow.test");
+            let _ = hosts(&resolver, &slow).await;
+            assert_eq!(mta_sts_dns_id(&resolver, &slow).await, None);
+            let domain = format!("d{message}.test");
+            let policy = mta_sts_dns_id(&resolver, &domain).await;
+            assert_eq!(policy.as_deref(), Some("1"), "{code} {first} {root}");
+            let found = hosts(&resolver, &domain).await;
+            assert_eq!(found, Ok(vec!["mail.test".to_string()]), "{code} {first}");
+        }
+    };
+    tokio::join!(
+        look(Reply::NXDOMAIN, true, true),
+        look(Reply::NXDOMAIN, false, true),
+        look(Reply::NXDOMAIN, true, false),
+        look(0, true, true),
+        look(0, false, true),
+        look(0, false, false),
+    );
+}
+
+#[tokio::test]
+async fn many_slow_names_at_once_hide_nothing() {
+    for code in [Reply::NXDOMAIN, 0] {
+        let (good, wrong) = (slow_for_some(true).await, knows_nothing(code).await);
+        let resolver = Arc::new(resolver(&[&wrong, &good], 2));
+        let mut slow = tokio::task::JoinSet::new();
+        for number in 0..20 {
+            let resolver = resolver.clone();
+            slow.spawn(async move {
+                for again in 0..3 {
+                    let domain = format!("d{number}-{again}.slow.test");
+                    let _ = tokio::join!(
+                        hosts(&resolver, &domain),
+                        mta_sts_dns_id(&resolver, &domain)
+                    );
+                }
+            });
+        }
+        let mut message = 0;
+        while !slow.is_empty() {
+            let domain = format!("d{message}.test");
+            let policy = mta_sts_dns_id(&resolver, &domain).await;
+            assert_eq!(policy.as_deref(), Some("1"), "{code} {message}");
+            let found = hosts(&resolver, &domain).await;
+            assert_eq!(found, Ok(vec!["mail.test".to_string()]), "{code}");
+            message += 1;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            while slow.try_join_next().is_some() {}
+        }
+        assert!(message > 10, "{message}");
     }
+}
+
+/// "No records" and "no such name" are only final for a while when a server
+/// did not say so: the next one to ask gets what it knows.
+#[tokio::test]
+async fn what_only_some_servers_miss_is_soon_asked_again() {
+    let agree = [knows_nothing(0).await, knows_nothing(0).await];
+    let failing = Stub::start(|_, _| Some(Reply::code(Reply::SERVFAIL))).await;
+    let apart = [knows_nothing(0).await, failing];
+    let sure = resolver(&[&agree[0], &agree[1]], 1);
+    let doubtful = resolver(&[&apart[0], &apart[1]], 1);
+    let ask = async || {
+        assert_eq!(mta_sts_dns_id(&sure, "a.test").await, None);
+        assert_eq!(mta_sts_dns_id(&doubtful, "a.test").await, None);
+    };
+    ask().await;
+    ask().await;
+    assert_eq!(count(&agree[0], kind::TXT), 1);
+    assert_eq!(count(&apart[0], kind::TXT), 1);
+    // The answer allows a minute.
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    ask().await;
+    assert_eq!(count(&agree[0], kind::TXT), 1);
+    assert_eq!(count(&apart[0], kind::TXT), 2);
 }
 
 #[tokio::test]
 async fn messages_that_ask_the_same_at_once_ask_it_together() {
-    let silent = Stub::start(|_, _| None).await;
+    let silent = silent().await;
     let good = knows_nothing(0).await;
     let resolver = Arc::new(resolver(&[&good, &silent], 1));
     for _ in 0..3 {
@@ -405,7 +540,7 @@ async fn messages_that_ask_the_same_at_once_ask_it_together() {
         while let Some(found) = all.join_next().await {
             assert_eq!(found.unwrap(), Ok(vec!["a.test".to_string()]));
         }
-        assert_eq!(good.asked().len(), 1);
+        assert_eq!(count(&good, kind::MX), 1);
     }
 }
 
@@ -413,7 +548,7 @@ async fn messages_that_ask_the_same_at_once_ask_it_together() {
 /// list the one good server is.
 #[tokio::test]
 async fn servers_that_are_gone_do_not_make_the_first_mail_wait() {
-    let silent = Stub::start(|_, _| None).await;
+    let silent = silent().await;
     let good = Stub::start(|name, _| {
         Some(match name {
             "gone.test." => absent(Reply::NXDOMAIN, 60),
@@ -429,23 +564,23 @@ async fn servers_that_are_gone_do_not_make_the_first_mail_wait() {
             ("gone.test", Err("5.1.2")),
         ] {
             let expected = expected.map(|host| vec![host.to_string()]);
-            let before = good.asked().len();
+            let before = count(&good, kind::MX);
             let mut servers = vec![silent.server(), closed()];
             servers.insert(place, good.server());
             let found = hosts(&with_servers(servers, 1), domain).await;
             assert_eq!(found, expected.map_err(String::from), "{place}");
             // The first try, and not one after others had theirs.
-            assert_eq!(good.asked().len() - before, 1, "{place}");
+            assert_eq!(count(&good, kind::MX) - before, 1, "{place}");
         }
     }
 }
 
 #[tokio::test]
 async fn messages_to_many_domains_at_once_wait_once() {
-    let silent = Stub::start(|_, _| None).await;
+    let silent = silent().await;
     let good = knows_nothing(0).await;
     for servers in [[&good, &silent], [&silent, &good]] {
-        let before = good.asked().len();
+        let before = count(&good, kind::MX);
         let resolver = Arc::new(resolver(&servers, 1));
         let started = Instant::now();
         for _ in 0..3 {
@@ -458,7 +593,7 @@ async fn messages_to_many_domains_at_once_wait_once() {
                 let (found, domain) = found.unwrap();
                 assert_eq!(found, Ok(vec![domain]));
             }
-            assert_eq!(good.asked().len() - before, 100);
+            assert_eq!(count(&good, kind::MX) - before, 100);
         }
         // One after the other would be a minute.
         assert!(started.elapsed() < Duration::from_secs(12));
@@ -477,24 +612,18 @@ async fn a_server_that_is_back_is_heard_again() {
         back.load(Ordering::SeqCst).then_some(reply)
     })
     .await;
-    let resolver = resolver(&[&knows_nothing(Reply::NXDOMAIN).await, &knows], 1);
+    let wrong = knows_nothing(Reply::NXDOMAIN).await;
+    let resolver = with_timeout(vec![wrong.server(), knows.server()], 1, LONG_TIMEOUT);
     assert_eq!(mta_sts_dns_id(&resolver, "a.test").await, None);
     up.store(true, Ordering::SeqCst);
-    let started = Instant::now();
-    let mut asked = 0;
-    while mta_sts_dns_id(&resolver, &format!("d{asked}.test"))
-        .await
-        .is_none()
-    {
-        assert!(started.elapsed() < Duration::from_secs(30));
-        asked += 1;
-        tokio::time::sleep(Duration::from_millis(20)).await;
+    // The very next question, and a server that is there again gets its time.
+    for message in 0..5 {
+        let id = mta_sts_dns_id(&resolver, &format!("d{message}.test")).await;
+        assert_eq!(id.as_deref(), Some("1"), "{message}");
     }
     // What was thought not to be there is asked for again, too.
-    while mta_sts_dns_id(&resolver, "d0.test").await.is_none() {
-        assert!(started.elapsed() < Duration::from_secs(30));
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    assert!(mta_sts_dns_id(&resolver, "a.test").await.is_some());
 }
 
 /// Mail is only returned when every server had its time.
@@ -520,7 +649,7 @@ async fn a_server_that_was_silent_is_asked_before_mail_is_returned() {
 /// `options timeout:30 attempts:5`
 #[tokio::test]
 async fn long_times_in_the_configuration_do_not_hold_mail_up() {
-    let silent = Stub::start(|_, _| None).await;
+    let silent = silent().await;
     let good = Stub::start(|name, _| {
         Some(match name.starts_with("_mta-sts.") {
             true => absent(Reply::NXDOMAIN, 60),
