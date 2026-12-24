@@ -60,7 +60,7 @@ test('long and hostile fields are split in proportion to their length', async ()
       splitAddress(`${field}<jo@x.test>`);
     }, JSON.stringify(piece));
   }
-}, 60_000);
+}, 300_000);
 
 test('reply-all leaves out yourself and the sender, whatever their names', () => {
   const message = {

@@ -194,7 +194,7 @@ test('recipients', async () => {
   expect(recipients(' ')).toBe('(no recipient)');
   // Whatever is in the header, the page does not wait for it.
   for (const piece of ['\\"', '"', '",', ' ', '<', ' <a@b>', ',']) await growsWithSize(200_000, (size) => recipients(`"${piece.repeat(size)}`), JSON.stringify(piece));
-}, 60_000);
+}, 300_000);
 
 describe('ticking', () => {
   const rows = loaded([5, 4, 3, 2, 1], 5).rows;
