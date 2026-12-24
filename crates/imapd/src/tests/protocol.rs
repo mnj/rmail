@@ -568,7 +568,7 @@ async fn command_framing_rejects_invalid_tags_utf8_and_oversized_lines_then_reco
     input.extend_from_slice(b"bad+tag NOOP\r\n");
     input.extend_from_slice(b"A001\r\n");
     input.extend_from_slice(b"A002 NOOP \xff\r\n");
-    input.extend_from_slice(&vec![b'x'; crate::MAX_PREAUTH_LINE_BYTES + 1]);
+    input.extend_from_slice(&vec![b'x'; crate::MAX_LINE_BYTES + 1]);
     input.extend_from_slice(b"\r\nA003 NOOP trailing\r\nA004 NOOP\r\nA005 LOGOUT\r\n");
     reader.get_mut().write_all(&input).await.expect("commands");
     reader.get_mut().flush().await.expect("flush");

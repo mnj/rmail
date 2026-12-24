@@ -19,7 +19,7 @@ use crate::data::{
     received_header, valid_text_message_form,
 };
 use crate::limits::record_submission_message;
-use crate::protocol::{self, MailBody};
+use crate::protocol::{self, Announced, MailBody};
 use crate::{MAX_DATA_LINE_BYTES, SmtpService};
 
 const NO_MEMORY: &str = "452 4.3.1 Too many large messages are being received, try again later";
@@ -44,6 +44,11 @@ fn header_too_large(data: &[u8]) -> bool {
         || trace_headers::fields(data).nth(MAX_HEADER_FIELDS).is_some()
 }
 
+async fn chunk_timeout(reader: &mut SmtpReader) -> Result<Flow> {
+    let _ = send(reader, b"421 4.4.2 Timeout while reading BDAT chunk\r\n").await;
+    Ok(Flow::Close)
+}
+
 impl Session {
     /// DATA, or one BDAT or BURL chunk. BDAT and BURL chunks may be mixed;
     /// the message is complete after the one marked LAST.
@@ -60,12 +65,14 @@ impl Session {
             .await;
         }
         if self.tx.rcpts.is_empty() {
-            if let Chunk::Bdat(args) = chunk
-                && !self.discard_refused_chunk(reader, args).await?
-            {
-                return Ok(Flow::Close);
-            }
-            return reply(reader, b"503 5.5.1 RCPT required before DATA\r\n").await;
+            let refusal = b"503 5.5.1 RCPT required before DATA\r\n";
+            return match chunk {
+                Chunk::Bdat(args) => {
+                    self.refuse_line(reader, format!("BDAT {args}\r\n").as_bytes(), refusal)
+                        .await
+                }
+                _ => reply(reader, refusal).await,
+            };
         }
         let incoming = match chunk {
             Chunk::Data => {
@@ -258,34 +265,47 @@ impl Session {
         Ok(Flow::Continue)
     }
 
-    /// RFC 3030 section 4.2: the octets of a refused BDAT chunk are already
-    /// on the wire, so they are read past before the reply and never parsed
-    /// as commands. False when the client stopped sending; the session ends.
-    pub(super) async fn discard_refused_chunk(
+    /// Answer a command line that is refused. RFC 3030 section 4.2: the octets
+    /// of a refused BDAT chunk are already on the wire, so they are read past
+    /// before the reply and never parsed as commands. The session ends when
+    /// that is not possible: the client stopped sending, or the chunk has no
+    /// size or an absurd one.
+    pub(super) async fn refuse_line(
         &mut self,
         reader: &mut SmtpReader,
-        args: &str,
-    ) -> Result<bool> {
-        // Without a valid size there is no chunk to skip.
-        let Some(chunk) = protocol::parse_bdat_args(args) else {
-            return Ok(true);
-        };
-        if discard_chunk(reader, chunk.size).await? {
-            return Ok(true);
+        line: &[u8],
+        refusal: &[u8],
+    ) -> Result<Flow> {
+        match protocol::announced_chunk(line) {
+            Announced::Nothing => {}
+            Announced::Chunk(size) if self.can_discard(size) => {
+                if !discard_chunk(reader, size).await? {
+                    return chunk_timeout(reader).await;
+                }
+            }
+            Announced::Chunk(_) | Announced::Unknown => {
+                send(reader, refusal).await?;
+                return Ok(Flow::Close);
+            }
         }
-        let writer = reader.get_mut();
-        let _ = writer
-            .write_all(b"421 4.4.2 Timeout while reading BDAT chunk\r\n")
-            .await;
-        let _ = writer.flush().await;
-        Ok(false)
+        reply(reader, refusal).await
+    }
+
+    /// Whether a chunk is small enough to read past it. A client that did not
+    /// look at the size limit still gets a proper answer.
+    fn can_discard(&self, size: usize) -> bool {
+        size <= self.security.max_message_bytes.saturating_mul(4)
     }
 
     /// Read one BDAT chunk; the message is complete after the LAST chunk.
     async fn bdat_chunk(&mut self, reader: &mut SmtpReader, args: &str) -> Result<Intake> {
         let Some(chunk) = protocol::parse_bdat_args(args) else {
+            // Without this chunk the message would not be the client's.
+            self.abort_transaction();
+            let line = format!("BDAT {args}\r\n");
+            let refusal = b"501 5.5.2 Syntax: BDAT chunk-size [LAST]\r\n";
             return Ok(Intake::Handled(
-                reply(reader, b"501 5.5.2 Syntax: BDAT chunk-size [LAST]\r\n").await?,
+                self.refuse_line(reader, line.as_bytes(), refusal).await?,
             ));
         };
         self.tx.bdat_started = true;
@@ -295,6 +315,11 @@ impl Session {
             .len()
             .checked_add(chunk.size)
             .is_some_and(|total| total <= self.security.max_message_bytes);
+        if !retain && !self.can_discard(chunk.size) {
+            self.fail_message(reader, "552 5.3.4 Message size exceeds fixed maximum")
+                .await?;
+            return Ok(Intake::Handled(Flow::Close));
+        }
         let read = if retain {
             read_chunk(
                 reader,
@@ -310,12 +335,7 @@ impl Session {
             ChunkRead::Timeout
         };
         if matches!(read, ChunkRead::Timeout) {
-            let writer = reader.get_mut();
-            let _ = writer
-                .write_all(b"421 4.4.2 Timeout while reading BDAT chunk\r\n")
-                .await;
-            let _ = writer.flush().await;
-            return Ok(Intake::Handled(Flow::Close));
+            return Ok(Intake::Handled(chunk_timeout(reader).await?));
         };
         if !retain {
             // Oversized chunks are drained so the stream stays in sync.

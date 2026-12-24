@@ -1,3 +1,5 @@
+use crate::input::ImapReader;
+use crate::listener::TLS_HANDSHAKE_TIMEOUT;
 use crate::tls::TlsContext;
 use anyhow::{Result, anyhow};
 use async_compression::tokio::bufread::DeflateDecoder;
@@ -157,7 +159,7 @@ pub(crate) async fn enable_deflate(
 }
 
 pub(crate) enum StartTlsOutcome {
-    Rejected(BufReader<Box<dyn AsyncStream + Send + 'static>>),
+    Rejected(ImapReader),
     Upgraded(
         Box<dyn RawStream + Send + 'static>,
         rmail_common::auth::ChannelBindings,
@@ -165,7 +167,7 @@ pub(crate) enum StartTlsOutcome {
 }
 
 pub(crate) async fn start_tls(
-    mut reader: BufReader<Box<dyn AsyncStream + Send + 'static>>,
+    mut reader: ImapReader,
     tag: &str,
     tls_context: Option<Arc<TlsContext>>,
 ) -> Result<StartTlsOutcome> {
@@ -197,9 +199,12 @@ pub(crate) async fn start_tls(
         .await?;
     reader.get_mut().flush().await?;
     let started = std::time::Instant::now();
-    let handshake = tls_context.acceptor.accept(reader.into_inner()).await;
+    let handshake = tls_context.acceptor.accept(reader.into_stream());
+    let handshake = tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, handshake).await;
     rmail_common::metrics::observe_tls_handshake_duration(started.elapsed());
-    let stream = handshake.map_err(|error| anyhow!("TLS accept failed: {error}"))?;
+    let stream = handshake
+        .map_err(|_| anyhow!("TLS handshake timed out"))?
+        .map_err(|error| anyhow!("TLS accept failed: {error}"))?;
     let bindings = tls_context.channel_bindings(stream.get_ref().1);
     Ok(StartTlsOutcome::Upgraded(Box::new(stream), bindings))
 }

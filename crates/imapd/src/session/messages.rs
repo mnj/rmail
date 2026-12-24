@@ -288,13 +288,7 @@ impl Session {
         )
         .await?;
         let replaced = match outcome {
-            commands::replace::Outcome::Failed { close_connection } => {
-                return Ok(if close_connection {
-                    Flow::Close
-                } else {
-                    Flow::Continue
-                });
-            }
+            commands::replace::Outcome::Failed => return Ok(Flow::Continue),
             commands::replace::Outcome::Replaced(replaced) => replaced,
         };
         write(

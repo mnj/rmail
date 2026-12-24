@@ -208,9 +208,9 @@ async fn replace_supports_literal8_utf8_and_catenate() {
 
     let utf8 = "Subject: caf\u{e9}\r\n\r\nbody\r\n".as_bytes();
     // Same framing as APPEND's UTF8 data extension.
-    let mut bytes = format!("A1 REPLACE 1 Drafts UTF8 (~{{{}+}})\r\n", utf8.len()).into_bytes();
+    let mut bytes = format!("A1 REPLACE 1 Drafts UTF8 (~{{{}+}}\r\n", utf8.len()).into_bytes();
     bytes.extend_from_slice(utf8);
-    bytes.extend_from_slice(b"\r\n");
+    bytes.extend_from_slice(b")\r\n");
     session.send(&bytes).await;
     let lines = session.expect("A1 ").await;
     assert!(lines.last().unwrap().starts_with("A1 OK"), "{lines:?}");

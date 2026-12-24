@@ -320,6 +320,7 @@ pub(crate) async fn process_stream_with_bindings(
         send(&mut reader, greeting.as_bytes()).await?;
     }
 
+    let mut said_goodbye = false;
     let sign_in_by = tokio::time::Instant::now() + WEBMAIL_SIGN_IN_TIMEOUT;
     loop {
         let mut deadline = tokio::time::Instant::now() + COMMAND_IDLE_TIMEOUT;
@@ -343,9 +344,13 @@ pub(crate) async fn process_stream_with_bindings(
             }
             Ok(Err(error)) => return Err(error.into()),
             Ok(Ok(protocol::BoundedLine::Eof)) => break,
-            Ok(Ok(protocol::BoundedLine::TooLong)) => {
-                send(&mut reader, b"500 5.5.2 Line too long\r\n").await?;
-                continue;
+            Ok(Ok(protocol::BoundedLine::TooLong(start))) => {
+                let refused =
+                    session.refuse_line(&mut reader, &start, b"500 5.5.2 Line too long\r\n");
+                match refused.await? {
+                    Flow::Continue => continue,
+                    _ => break,
+                }
             }
             Ok(Ok(protocol::BoundedLine::Line(line))) => line,
         };
@@ -354,7 +359,10 @@ pub(crate) async fn process_stream_with_bindings(
         }
         match session.handle_command(&mut reader, &line).await? {
             Flow::Continue => {}
-            Flow::Close => break,
+            Flow::Close => {
+                said_goodbye = line.trim_ascii().eq_ignore_ascii_case(b"QUIT");
+                break;
+            }
             Flow::StartTls(acceptor) => {
                 // Stop tracking plaintext bytes; the TLS session reports its own.
                 reader.get_mut().disable();
@@ -398,6 +406,9 @@ pub(crate) async fn process_stream_with_bindings(
             }
         }
     }
+    if !said_goodbye {
+        rmail_common::net::close(&mut reader).await;
+    }
     session_log!(session, "info", "session_closed", { "encrypted": session.encrypted });
     emit_tracking(session.trace.event(
         peer,
@@ -432,10 +443,12 @@ pub(crate) fn parse_mail_from_arg(cmd: &str) -> Option<Option<String>> {
 impl Session {
     async fn handle_command(&mut self, reader: &mut SmtpReader, line: &[u8]) -> Result<Flow> {
         if !line.ends_with(b"\r\n") {
-            return reply(reader, b"500 5.5.2 Command line must end with CRLF\r\n").await;
+            let refusal = b"500 5.5.2 Command line must end with CRLF\r\n";
+            return self.refuse_line(reader, line, refusal).await;
         }
         let Ok(cmd) = std::str::from_utf8(line) else {
-            return reply(reader, b"500 5.5.2 Command is not valid UTF-8\r\n").await;
+            let refusal = b"500 5.5.2 Command is not valid UTF-8\r\n";
+            return self.refuse_line(reader, line, refusal).await;
         };
         let cmd = cmd.trim_end_matches(['\r', '\n']);
         if cmd.is_empty() {
@@ -447,7 +460,9 @@ impl Session {
             return Ok(Flow::Close);
         }
         if line.len() > protocol::command_line_limit(&command) {
-            return reply(reader, b"500 5.5.2 Line too long\r\n").await;
+            return self
+                .refuse_line(reader, line, b"500 5.5.2 Line too long\r\n")
+                .await;
         }
         self.record_command(&command, cmd);
         if self.webmail_only.is_some()
@@ -458,7 +473,7 @@ impl Session {
             return Ok(Flow::Close);
         }
         let step = self.envelope_step(&command);
-        let flow = self.run_command(reader, command).await?;
+        let flow = self.run_command(reader, command, line).await?;
         if let Some(step) = step {
             self.record_envelope(step);
         }
@@ -469,12 +484,11 @@ impl Session {
         &mut self,
         reader: &mut SmtpReader,
         command: SmtpCommand<'_>,
+        line: &[u8],
     ) -> Result<Flow> {
         if let Some(rejection) = self.policy_rejection(&command) {
-            if let SmtpCommand::Bdat(args) = command
-                && !self.discard_refused_chunk(reader, args).await?
-            {
-                return Ok(Flow::Close);
+            if let SmtpCommand::Bdat(_) = command {
+                return self.refuse_line(reader, line, rejection).await;
             }
             return reply(reader, rejection).await;
         }
@@ -515,11 +529,8 @@ impl Session {
             }
             SmtpCommand::StartTls => self.starttls(reader).await,
             SmtpCommand::BadSyntax => {
-                reply(
-                    reader,
-                    b"501 5.5.2 Syntax error in parameters or arguments\r\n",
-                )
-                .await
+                let refusal = b"501 5.5.2 Syntax error in parameters or arguments\r\n";
+                self.refuse_line(reader, line, refusal).await
             }
             SmtpCommand::Unknown => {
                 session_log!(self, "warn", "unknown_command", { "encrypted": self.encrypted });

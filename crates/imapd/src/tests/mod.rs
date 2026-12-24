@@ -11,6 +11,7 @@ mod compat;
 mod context;
 mod extensions;
 mod fetch;
+mod literals;
 mod mailboxes;
 mod metadata;
 mod notify;

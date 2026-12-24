@@ -320,6 +320,7 @@ async fn run_prepared_session_from(
             break;
         }
     }
+    drop(reader);
     server_task.await.expect("join").expect("server");
     (responses, td)
 }
@@ -584,6 +585,78 @@ async fn refused_bdat_chunks_are_discarded() {
         "{responses:?}"
     );
     assert!(responses.last().unwrap().starts_with("221 2.0.0 Bye"));
+}
+
+/// The same whatever is wrong with the line, as long as it says how much comes.
+#[tokio::test]
+async fn chunks_of_malformed_bdat_lines_are_discarded() {
+    let long = format!("BDAT 15 LAST{}\r\n", " ".repeat(600));
+    let longer = format!("BDAT 15 LAST{}\r\n", " ".repeat(20_000));
+    let lines: [&[u8]; 9] = [
+        b"BDAT 15 FIRST\r\n",
+        b"BDAT 15 LAST LAST\r\n",
+        b"bdat 15 \xff\r\n",
+        b"BDAT 15 LAST\n",
+        b" BDAT 15\r\n",
+        b"BDAT\t015 LAST x\r\n",
+        b"BDAT 15 \0\r\n",
+        long.as_bytes(),
+        longer.as_bytes(),
+    ];
+    for transaction in [
+        "",
+        "MAIL FROM:<>\r\nRCPT TO:<user@example.test>\r\nBDAT 3\r\na\r\n",
+    ] {
+        for line in lines {
+            let mut session = format!("EHLO localhost\r\n{transaction}").into_bytes();
+            session.extend_from_slice(line);
+            session.extend_from_slice(b"VRFY smuggled\r\nBDAT 0 LAST\r\nQUIT\r\n");
+            let (responses, _td) = run_session(session, 64 * 1024).await;
+            let line = String::from_utf8_lossy(&line[..line.len().min(20)]);
+            assert!(
+                !responses.iter().any(|line| line.starts_with("252 ")),
+                "{line}: {responses:?}"
+            );
+            assert!(responses.last().unwrap().starts_with("221 "), "{line}");
+        }
+    }
+}
+
+/// Where the chunk ends is not known, or too far away.
+#[tokio::test]
+async fn a_chunk_that_cannot_be_discarded_ends_the_session() {
+    for line in [
+        "BDAT",
+        "BDAT LAST",
+        "BDAT -1",
+        "BDAT 15LAST",
+        "BDAT 99999999999999999999999",
+        "BDAT 999999999999 LAST",
+    ] {
+        for transaction in ["", "MAIL FROM:<>\r\nRCPT TO:<user@example.test>\r\n"] {
+            let session =
+                format!("EHLO localhost\r\n{transaction}{line}\r\nVRFY smuggled\r\nQUIT\r\n");
+            let (responses, _td) = run_session(session.into_bytes(), 16 * 1024).await;
+            assert!(
+                responses.last().unwrap().starts_with('5'),
+                "{line}: {responses:?}"
+            );
+        }
+    }
+}
+
+/// A message that lost a chunk is not taken for a whole one.
+#[tokio::test]
+async fn a_malformed_chunk_ends_the_transaction() {
+    let session = "EHLO localhost\r\nMAIL FROM:<>\r\nRCPT TO:<user@example.test>\r\n\
+                   BDAT 6\r\nA: b\r\nBDAT 6 FIRST\r\nC: d\r\nBDAT 8 LAST\r\n\r\nbody\r\nQUIT\r\n";
+    let (responses, _td) = run_session(session.into(), 16 * 1024).await;
+    let answered = |start: &str| responses.iter().any(|line| line.starts_with(start));
+    assert!(answered("501 5.5.2 Syntax: BDAT"), "{responses:?}");
+    assert!(
+        answered("503 5.5.1 MAIL required before BDAT"),
+        "{responses:?}"
+    );
 }
 
 #[tokio::test]
@@ -2753,6 +2826,7 @@ async fn run_session_from(
             break;
         }
     }
+    drop(reader);
     server_task.await.expect("join").expect("server");
     (responses, td)
 }
@@ -4729,4 +4803,42 @@ async fn mail_sent_from_a_journaled_domain_is_journaled_as_outbound() {
         "{copy}"
     );
     assert!(copy.contains("X-Rmail-Journal-Recipient: <friend@remote.test>"));
+}
+
+/// A client that is still sending hears why it is refused.
+#[tokio::test]
+async fn the_last_answer_arrives() {
+    let (_td, mail_root, db_path) = setup_mailbox();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut client = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    let (server, _) = listener.accept().await.unwrap();
+    let task = tokio::spawn(super::session::process_stream_with_bindings(
+        Box::new(server),
+        mail_root.to_string_lossy().to_string(),
+        None,
+        Some(db_path.to_string_lossy().to_string()),
+        None,
+        false,
+        false,
+        true,
+        Arc::new(SecurityConfig::default()),
+        SmtpService::Mta,
+        None,
+        None,
+        None,
+        None,
+    ));
+    let mut data = b"EHLO localhost\r\nBDAT 99999999999999999999999 LAST\r\n".to_vec();
+    data.resize(200_000, b'x');
+    for _ in 0..2 {
+        client.write_all(&data).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    }
+    let mut answers = String::new();
+    client.read_to_string(&mut answers).await.unwrap();
+    assert!(answers.contains("\r\n503 5.5.1 "), "{answers}");
+    drop(client);
+    task.await.unwrap().unwrap();
 }

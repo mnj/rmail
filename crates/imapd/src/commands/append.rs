@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use rmail_common::turns::Turns;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::AsyncWriteExt;
 
 const APPEND_STREAM_CHUNK_BYTES: usize = 64 * 1024;
 
@@ -47,8 +47,10 @@ impl Utf8StreamValidator {
     }
 }
 
+/// Write the announced literal to a file. What is left of it after a failure
+/// is dropped before the next command.
 pub(crate) async fn stream_literal_to_stage(
-    reader: &mut BufReader<Box<dyn AsyncStream + Send + 'static>>,
+    reader: &mut ImapReader,
     path: &Path,
     length: usize,
     validate_utf8: bool,
@@ -62,39 +64,24 @@ pub(crate) async fn stream_literal_to_stage(
         .await
     {
         Ok(file) => file,
-        Err(create_error) => {
-            while remaining != 0 {
-                let chunk_len = remaining.min(buffer.len());
-                reader
-                    .read_exact(&mut buffer[..chunk_len])
-                    .await
-                    .map_err(LiteralStreamError::Io)?;
-                remaining -= chunk_len;
-            }
-            return Err(LiteralStreamError::Io(create_error));
-        }
+        Err(error) => return Err(LiteralStreamError::Io(error)),
     };
     let mut max_chunk = 0;
     let mut validator = Utf8StreamValidator::default();
-    let mut write_error = None;
     while remaining != 0 {
         let chunk_len = remaining.min(buffer.len());
-        if let Err(error) = reader.read_exact(&mut buffer[..chunk_len]).await {
-            return Err(LiteralStreamError::Io(error));
-        }
+        reader
+            .read_literal(&mut buffer[..chunk_len])
+            .await
+            .map_err(LiteralStreamError::Io)?;
         max_chunk = max_chunk.max(chunk_len);
         if validate_utf8 {
             validator.push(&buffer[..chunk_len]);
         }
-        if write_error.is_none()
-            && let Err(error) = file.write_all(&buffer[..chunk_len]).await
-        {
-            write_error = Some(error);
-        }
+        file.write_all(&buffer[..chunk_len])
+            .await
+            .map_err(LiteralStreamError::Io)?;
         remaining -= chunk_len;
-    }
-    if let Some(error) = write_error {
-        return Err(LiteralStreamError::Io(error));
     }
     file.sync_all().await.map_err(LiteralStreamError::Io)?;
     if validate_utf8 && !validator.is_valid() {
@@ -104,7 +91,7 @@ pub(crate) async fn stream_literal_to_stage(
 }
 
 use crate::{
-    AsyncStream, mailbox, parser,
+    ImapReader, mailbox, parser,
     response::{Response, Status, StatusLine},
     session::{SIGNED_OUT_BYE, SignIns},
 };
@@ -114,7 +101,7 @@ pub(crate) struct Outcome {
 }
 
 pub(crate) async fn handle(
-    reader: &mut BufReader<Box<dyn AsyncStream + Send + 'static>>,
+    reader: &mut ImapReader,
     tag: &str,
     raw_args: &str,
     mail_root: &str,
@@ -189,17 +176,6 @@ pub(crate) async fn handle(
                 return Ok(failure());
             }
         };
-    if !request.non_sync {
-        if let Some(refusal) = destination.refusal.clone() {
-            write_response(reader, refusal).await?;
-            return Ok(failure());
-        }
-        let continuation = Response::new()
-            .continuation("Ready for literal data")
-            .encode();
-        reader.get_mut().write_all(continuation.as_bytes()).await?;
-        reader.get_mut().flush().await?;
-    }
 
     enum Payload {
         Literal(parser::AppendRequest),
@@ -208,14 +184,11 @@ pub(crate) async fn handle(
     let mut current = Payload::Literal(request);
     let mut staged = Vec::new();
     loop {
-        let staged_path = create_append_stage(
-            mail_root,
-            &destination.target.domain,
-            &destination.target.local,
-        )
-        .await?;
-        let (request, inline_continuation) = match current {
+        let staged_path =
+            create_append_stage(mail_root, &destination.domain, &destination.local).await?;
+        let (request, rest) = match current {
             Payload::Literal(request) => {
+                reader.invite_literal().await?;
                 if let Err(error) =
                     stream_literal_to_stage(reader, &staged_path, request.literal_len, request.utf8)
                         .await
@@ -239,7 +212,8 @@ pub(crate) async fn handle(
                     write_response(reader, response).await?;
                     return Ok(failure());
                 }
-                (request, String::new())
+                let rest = read_append_continuation(reader, request.utf8).await;
+                (request, rest)
             }
             Payload::Catenate(request, parts) => {
                 match stream_catenate_parts(
@@ -253,13 +227,13 @@ pub(crate) async fn handle(
                 )
                 .await
                 {
-                    Ok(tail) => (request, tail),
+                    // This read the whole line already.
+                    Ok(rest) => (request, Ok(Some(rest).filter(|rest| !rest.is_empty()))),
                     Err(error) => {
                         let _ = tokio::fs::remove_file(&staged_path).await;
                         remove_staged_appends(&staged).await;
-                        let close_connection = matches!(error, CatenateError::TooBigDesynchronized);
                         write_response(reader, catenate_error_response(tag, error)).await?;
-                        return Ok(Outcome { close_connection });
+                        return Ok(failure());
                     }
                 }
             }
@@ -270,22 +244,18 @@ pub(crate) async fn handle(
             internal_date: bounded_internal_date(request.internal_date),
         });
 
-        let continuation = if inline_continuation.is_empty() {
-            match read_multiappend_continuation(reader).await {
-                Ok(Some(value)) => value,
-                Ok(None) => break,
-                Err(error) => {
-                    remove_staged_appends(&staged).await;
-                    write_response(
-                        reader,
-                        bad(tag, &format!("Invalid MULTIAPPEND arguments: {error}")),
-                    )
-                    .await?;
-                    return Ok(failure());
-                }
+        let continuation = match rest {
+            Ok(Some(value)) => value,
+            Ok(None) => break,
+            Err(error) => {
+                remove_staged_appends(&staged).await;
+                write_response(
+                    reader,
+                    bad(tag, &format!("Invalid MULTIAPPEND arguments: {error}")),
+                )
+                .await?;
+                return Ok(failure());
             }
-        } else {
-            inline_continuation
         };
         if let Some((prefix, parts)) = split_catenate_args(&continuation) {
             let request = match parser::parse_append_message_args(&format!("{prefix} {{0+}}")) {
@@ -329,21 +299,11 @@ pub(crate) async fn handle(
             .await?;
             return Ok(failure());
         }
-        if !next.non_sync {
-            if let Some(refusal) = destination.refusal.clone() {
-                remove_staged_appends(&staged).await;
-                write_response(reader, refusal).await?;
-                return Ok(failure());
-            }
-            let w = reader.get_mut();
-            w.write_all(b"+ Ready for literal data\r\n").await?;
-            w.flush().await?;
-        }
         current = Payload::Literal(next);
     }
 
     // RFC 9738 §3.1: MULTIAPPEND is atomic, so a batch over the limit is
-    // refused after its literals were read (keeping the stream in sync).
+    // refused as a whole.
     if let Some(code) = crate::commands::limit::exceeded(staged.len(), message_limit) {
         remove_staged_appends(&staged).await;
         write_response(
@@ -354,11 +314,6 @@ pub(crate) async fn handle(
             ),
         )
         .await?;
-        return Ok(failure());
-    }
-    if let Some(refusal) = destination.refusal {
-        remove_staged_appends(&staged).await;
-        write_response(reader, refusal).await?;
         return Ok(failure());
     }
     let root = mail_root.to_string();
@@ -372,8 +327,7 @@ pub(crate) async fn handle(
         .iter()
         .map(|item| item.path.clone())
         .collect::<Vec<_>>();
-    let target = destination.target;
-    let append = publish(root, target, staged).await?;
+    let append = publish(root, destination, staged).await?;
     for path in cleanup_paths {
         let _ = tokio::fs::remove_file(path).await;
     }
@@ -495,7 +449,7 @@ pub(crate) fn split_catenate_args(args: &str) -> Option<(&str, &str)> {
 /// Whether the sign-in ended while the client was sending the message, which
 /// can take as long as it likes.
 async fn signed_out(
-    reader: &mut BufReader<Box<dyn AsyncStream + Send + 'static>>,
+    reader: &mut ImapReader,
     access: &mut SignIns,
     db_path: Option<&str>,
 ) -> Result<bool> {
@@ -510,7 +464,7 @@ async fn signed_out(
 
 #[allow(clippy::too_many_arguments)]
 async fn handle_catenate(
-    reader: &mut BufReader<Box<dyn AsyncStream + Send + 'static>>,
+    reader: &mut ImapReader,
     tag: &str,
     prefix: &str,
     initial_parts: &str,
@@ -543,19 +497,13 @@ async fn handle_catenate(
             return Ok(failure());
         }
     };
-    let destination =
-        match resolve_destination(tag, mail_root, db_path, address, &mailbox_name).await {
-            Ok(destination) => destination,
-            Err(response) => {
-                write_response(reader, response).await?;
-                return Ok(failure());
-            }
-        };
-    if let Some(refusal) = destination.refusal {
-        write_response(reader, refusal).await?;
-        return Ok(failure());
-    }
-    let target = destination.target;
+    let target = match resolve_destination(tag, mail_root, db_path, address, &mailbox_name).await {
+        Ok(target) => target,
+        Err(response) => {
+            write_response(reader, response).await?;
+            return Ok(failure());
+        }
+    };
     let root = mail_root.to_string();
     let staged_path = create_append_stage(mail_root, &target.domain, &target.local).await?;
 
@@ -573,9 +521,8 @@ async fn handle_catenate(
         Ok(continuation) => continuation,
         Err(error) => {
             let _ = tokio::fs::remove_file(&staged_path).await;
-            let close_connection = matches!(error, CatenateError::TooBigDesynchronized);
             write_response(reader, catenate_error_response(tag, error)).await?;
-            return Ok(Outcome { close_connection });
+            return Ok(failure());
         }
     };
     let mut staged = vec![rmail_common::imap_state::StagedAppend {
@@ -584,22 +531,7 @@ async fn handle_catenate(
         internal_date: bounded_internal_date(request.internal_date),
     }];
 
-    loop {
-        if continuation.is_empty() {
-            continuation = match read_multiappend_continuation(reader).await {
-                Ok(Some(value)) => value,
-                Ok(None) => break,
-                Err(error) => {
-                    remove_staged_appends(&staged).await;
-                    write_response(
-                        reader,
-                        bad(tag, &format!("Invalid MULTIAPPEND arguments: {error}")),
-                    )
-                    .await?;
-                    return Ok(failure());
-                }
-            };
-        }
+    while !continuation.is_empty() {
         if let Some((next_prefix, next_parts)) = split_catenate_args(&continuation) {
             let next = match parser::parse_append_message_args(&format!("{next_prefix} {{0+}}")) {
                 Ok(request) if !request.utf8 => request,
@@ -625,9 +557,8 @@ async fn handle_catenate(
                 Err(error) => {
                     let _ = tokio::fs::remove_file(path).await;
                     remove_staged_appends(&staged).await;
-                    let close_connection = matches!(error, CatenateError::TooBigDesynchronized);
                     write_response(reader, catenate_error_response(tag, error)).await?;
-                    return Ok(Outcome { close_connection });
+                    return Ok(failure());
                 }
             }
             staged.push(rmail_common::imap_state::StagedAppend {
@@ -663,11 +594,7 @@ async fn handle_catenate(
             .await?;
             return Ok(failure());
         }
-        if !next.non_sync {
-            let w = reader.get_mut();
-            w.write_all(b"+ Ready for literal data\r\n").await?;
-            w.flush().await?;
-        }
+        reader.invite_literal().await?;
         let path = create_append_stage(mail_root, &target.domain, &target.local).await?;
         if let Err(error) =
             stream_literal_to_stage(reader, &path, next.literal_len, next.utf8).await
@@ -686,11 +613,22 @@ async fn handle_catenate(
             flags: next.flags,
             internal_date: bounded_internal_date(next.internal_date),
         });
-        continuation.clear();
+        continuation = match read_append_continuation(reader, next.utf8).await {
+            Ok(rest) => rest.unwrap_or_default(),
+            Err(error) => {
+                remove_staged_appends(&staged).await;
+                write_response(
+                    reader,
+                    bad(tag, &format!("Invalid MULTIAPPEND arguments: {error}")),
+                )
+                .await?;
+                return Ok(failure());
+            }
+        };
     }
 
     // RFC 9738 §3.1: MULTIAPPEND is atomic, so a batch over the limit is
-    // refused after its literals were read (keeping the stream in sync).
+    // refused as a whole.
     if let Some(code) = crate::commands::limit::exceeded(staged.len(), message_limit) {
         remove_staged_appends(&staged).await;
         write_response(
@@ -773,26 +711,31 @@ pub(crate) async fn create_append_stage(
     .await?
 }
 
-async fn read_multiappend_continuation(
-    reader: &mut BufReader<Box<dyn AsyncStream + Send + 'static>>,
+/// The rest of the line after a message's literal: the arguments of another
+/// message, or nothing. `UTF8 (...)` is closed there first.
+pub(crate) async fn read_append_continuation(
+    reader: &mut ImapReader,
+    utf8: bool,
 ) -> Result<Option<String>> {
-    if !reader
-        .buffer()
-        .first()
-        .is_some_and(|byte| matches!(byte, b' ' | b'\t'))
-    {
+    let line = match crate::input::read_next_line(reader, crate::MAX_LINE_BYTES).await? {
+        crate::BoundedLine::Line(line) => line,
+        crate::BoundedLine::TooLong => anyhow::bail!("too long"),
+        crate::BoundedLine::Eof => return Ok(None),
+    };
+    let mut rest = std::str::from_utf8(&line)?.trim_end();
+    if utf8 {
+        let Some(closed) = rest.strip_prefix(')') else {
+            anyhow::bail!("UTF8 is not closed");
+        };
+        rest = closed;
+    }
+    if rest.is_empty() {
         return Ok(None);
     }
-    let mut line = Vec::new();
-    reader.read_until(b'\n', &mut line).await?;
-    if line.len() > crate::MAX_AUTHENTICATED_LINE_BYTES {
-        anyhow::bail!("MULTIAPPEND arguments too long");
+    if !rest.starts_with([' ', '\t']) {
+        anyhow::bail!("no space before the next message");
     }
-    let line = std::str::from_utf8(&line)?
-        .trim_end_matches(['\r', '\n'])
-        .trim_start()
-        .to_string();
-    Ok(Some(line))
+    Ok(Some(rest.trim_start().to_string()))
 }
 
 pub(crate) fn catenate_error_response(tag: &str, error: CatenateError) -> Response {
@@ -801,7 +744,7 @@ pub(crate) fn catenate_error_response(tag: &str, error: CatenateError) -> Respon
             StatusLine::tagged(tag, Status::No, "CATENATE URL could not be resolved")
                 .with_code(format!("BADURL {}", quote_response_code(&url))),
         ),
-        CatenateError::TooBig | CatenateError::TooBigDesynchronized => Response::new().status(
+        CatenateError::TooBig => Response::new().status(
             StatusLine::tagged(tag, Status::No, "CATENATE result is too large").with_code("TOOBIG"),
         ),
         CatenateError::Syntax => bad(tag, "Invalid CATENATE arguments"),
@@ -813,13 +756,12 @@ pub(crate) fn catenate_error_response(tag: &str, error: CatenateError) -> Respon
 pub(crate) enum CatenateError {
     Syntax,
     TooBig,
-    TooBigDesynchronized,
     BadUrl(String),
     Io(std::io::Error),
 }
 
 pub(crate) async fn stream_catenate_parts(
-    reader: &mut BufReader<Box<dyn AsyncStream + Send + 'static>>,
+    reader: &mut ImapReader,
     initial_parts: &str,
     staged_path: &Path,
     mail_root: &str,
@@ -844,47 +786,34 @@ pub(crate) async fn stream_catenate_parts(
         }
         if atom_prefix(remaining, "URL") {
             let argument = remaining[3..].trim_start();
-            let (url, after) =
-                if let Some((length, non_sync)) = parse_catenate_literal_marker(argument) {
-                    if length > crate::MAX_AUTHENTICATED_LINE_BYTES {
-                        return Err(if non_sync {
-                            CatenateError::TooBigDesynchronized
-                        } else {
-                            CatenateError::TooBig
-                        });
+            let (url, after) = if let Some(length) = parse_catenate_literal_marker(argument) {
+                if length > crate::MAX_LINE_BYTES {
+                    return Err(CatenateError::TooBig);
+                }
+                reader.invite_literal().await.map_err(CatenateError::Io)?;
+                let mut bytes = vec![0; length];
+                reader
+                    .read_literal(&mut bytes)
+                    .await
+                    .map_err(CatenateError::Io)?;
+                let url = String::from_utf8(bytes).map_err(|_| CatenateError::Syntax)?;
+                let after = match crate::input::read_next_line(reader, crate::MAX_LINE_BYTES)
+                    .await
+                    .map_err(CatenateError::Io)?
+                {
+                    crate::BoundedLine::Line(line) => {
+                        String::from_utf8(line).map_err(|_| CatenateError::Syntax)?
                     }
-                    if !non_sync {
-                        reader
-                            .get_mut()
-                            .write_all(b"+ Ready for URL literal data\r\n")
-                            .await
-                            .map_err(CatenateError::Io)?;
-                        reader.get_mut().flush().await.map_err(CatenateError::Io)?;
+                    crate::BoundedLine::Eof | crate::BoundedLine::TooLong => {
+                        return Err(CatenateError::Syntax);
                     }
-                    let mut bytes = vec![0; length];
-                    reader
-                        .read_exact(&mut bytes)
-                        .await
-                        .map_err(CatenateError::Io)?;
-                    let url = String::from_utf8(bytes).map_err(|_| CatenateError::Syntax)?;
-                    let after =
-                        match crate::read_bounded_line(reader, crate::MAX_AUTHENTICATED_LINE_BYTES)
-                            .await
-                            .map_err(CatenateError::Io)?
-                        {
-                            crate::BoundedLine::Line(line) => {
-                                String::from_utf8(line).map_err(|_| CatenateError::Syntax)?
-                            }
-                            crate::BoundedLine::Eof | crate::BoundedLine::TooLong => {
-                                return Err(CatenateError::Syntax);
-                            }
-                        };
-                    (url, after)
-                } else if let Some((url, after)) = parse_catenate_astring(argument) {
-                    (url, after.to_string())
-                } else {
-                    return Err(CatenateError::Syntax);
                 };
+                (url, after)
+            } else if let Some((url, after)) = parse_catenate_astring(argument) {
+                (url, after.to_string())
+            } else {
+                return Err(CatenateError::Syntax);
+            };
             let bytes = resolve_catenate_url(mail_root, domain, local, selected_mailbox, &url)
                 .await
                 .map_err(|_| CatenateError::BadUrl(url.clone()))?;
@@ -901,24 +830,12 @@ pub(crate) async fn stream_catenate_parts(
         }
         if atom_prefix(remaining, "TEXT") {
             let marker_text = remaining[4..].trim_start();
-            let (length, non_sync) =
-                parse_catenate_literal_marker(marker_text).ok_or(CatenateError::Syntax)?;
+            let length = parse_catenate_literal_marker(marker_text).ok_or(CatenateError::Syntax)?;
             total = total.checked_add(length).ok_or(CatenateError::TooBig)?;
             if total > rmail_common::message_size::max_stored_bytes() {
-                return Err(if non_sync {
-                    CatenateError::TooBigDesynchronized
-                } else {
-                    CatenateError::TooBig
-                });
+                return Err(CatenateError::TooBig);
             }
-            if !non_sync {
-                reader
-                    .get_mut()
-                    .write_all(b"+ Ready for literal data\r\n")
-                    .await
-                    .map_err(CatenateError::Io)?;
-                reader.get_mut().flush().await.map_err(CatenateError::Io)?;
-            }
+            reader.invite_literal().await.map_err(CatenateError::Io)?;
             stream_literal_to_stage(reader, staged_path, length, false)
                 .await
                 .map_err(|error| match error {
@@ -926,7 +843,7 @@ pub(crate) async fn stream_catenate_parts(
                     LiteralStreamError::InvalidUtf8 => CatenateError::Syntax,
                 })?;
             parts += 1;
-            tail = match crate::read_bounded_line(reader, crate::MAX_AUTHENTICATED_LINE_BYTES)
+            tail = match crate::input::read_next_line(reader, crate::MAX_LINE_BYTES)
                 .await
                 .map_err(CatenateError::Io)?
             {
@@ -953,16 +870,14 @@ fn atom_prefix(value: &str, atom: &str) -> bool {
             .is_some_and(u8::is_ascii_whitespace)
 }
 
-fn parse_catenate_literal_marker(value: &str) -> Option<(usize, bool)> {
+fn parse_catenate_literal_marker(value: &str) -> Option<usize> {
     let value = value.trim();
     let inner = value.strip_prefix('{')?.strip_suffix('}')?;
-    let (digits, non_sync) = inner
-        .strip_suffix('+')
-        .map_or((inner, false), |digits| (digits, true));
+    let digits = inner.strip_suffix('+').unwrap_or(inner);
     if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
-    Some((digits.parse().ok()?, non_sync))
+    digits.parse().ok()
 }
 
 fn parse_catenate_astring(value: &str) -> Option<(String, &str)> {
@@ -1142,22 +1057,15 @@ fn bad(tag: &str, text: &str) -> Response {
     Response::new().status(StatusLine::tagged(tag, Status::Bad, text))
 }
 
-/// Where an APPEND goes, and the reply refusing it when the mailbox is
-/// missing (or hidden), cannot be looked up, or the user lacks the insert
-/// right. A refused APPEND with a non-synchronizing literal still reads the
-/// literal first: left where it is, the message would be read as commands.
-struct Destination {
-    target: crate::shared::Target,
-    refusal: Option<Response>,
-}
-
+/// Where an APPEND goes, or the reply refusing it when the mailbox is missing
+/// (or hidden), cannot be looked up, or the user lacks the insert right.
 async fn resolve_destination(
     tag: &str,
     mail_root: &str,
     db_path: Option<&str>,
     address: &str,
     mailbox_name: &str,
-) -> std::result::Result<Destination, Response> {
+) -> std::result::Result<crate::shared::Target, Response> {
     let root = mail_root.to_string();
     let db = db_path.map(str::to_string);
     let lookup_address = address.to_string();
@@ -1179,37 +1087,19 @@ async fn resolve_destination(
         anyhow::Ok((target, exists))
     })
     .await;
-    let refused = |error: anyhow::Error| {
-        let own = crate::shared::resolve(Path::new(mail_root), None, address, "INBOX");
-        Ok(Destination {
-            target: own.map_err(|error| unavailable(tag, error))?,
-            refusal: Some(unavailable(tag, error)),
-        })
-    };
-    let (mut target, exists) = match resolved {
+    let (target, exists) = match resolved {
         Ok(Ok(resolved)) => resolved,
-        Ok(Err(error)) => return refused(error),
-        Err(error) => return refused(error.into()),
+        Ok(Err(error)) => return Err(unavailable(tag, error)),
+        Err(error) => return Err(unavailable(tag, error)),
     };
-    let refusal =
-        if !exists || !target.visible() {
-            Some(missing_mailbox(tag))
-        } else if !target.rights.contains(rmail_common::acl::Rights::INSERT) {
-            Some(Response::new().status(
-                StatusLine::tagged(tag, Status::No, "Permission denied").with_code("NOPERM"),
-            ))
-        } else {
-            None
-        };
-    if refusal.is_some() {
-        // A refused APPEND may still read a non-synchronizing literal; it
-        // is staged in the user's own account, never under a name the
-        // client chose.
-        if let Ok((local, domain)) = mailbox::address_parts(address) {
-            (target.domain, target.local) = (domain, local);
-        }
+    if !exists || !target.visible() {
+        return Err(missing_mailbox(tag));
     }
-    Ok(Destination { target, refusal })
+    if !target.rights.contains(rmail_common::acl::Rights::INSERT) {
+        let refusal = StatusLine::tagged(tag, Status::No, "Permission denied");
+        return Err(Response::new().status(refusal.with_code("NOPERM")));
+    }
+    Ok(target)
 }
 
 /// Drop the flags the rights do not allow setting (RFC 4314 section 4).
@@ -1237,10 +1127,7 @@ fn unavailable(tag: &str, error: impl std::fmt::Display) -> Response {
     )
 }
 
-pub(crate) async fn write_response(
-    reader: &mut BufReader<Box<dyn AsyncStream + Send + 'static>>,
-    response: Response,
-) -> Result<()> {
+pub(crate) async fn write_response(reader: &mut ImapReader, response: Response) -> Result<()> {
     let response = response.encode();
     reader.get_mut().write_all(response.as_bytes()).await?;
     reader.get_mut().flush().await?;
@@ -1250,18 +1137,18 @@ pub(crate) async fn write_response(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
-    fn buffered_stream(bytes: Vec<u8>) -> BufReader<Box<dyn AsyncStream + Send + 'static>> {
-        let capacity = bytes.len().max(1);
-        let (mut writer, reader) = tokio::io::duplex(capacity);
-        tokio::spawn(async move {
-            writer.write_all(&bytes).await.unwrap();
-            writer.shutdown().await.unwrap();
-        });
-        BufReader::new(Box::new(crate::transport::SwitchableStream::new(Box::new(
-            reader,
-        ))))
+    /// A connection on which `literal` was announced, with a command after it.
+    async fn announced(literal: &[u8]) -> ImapReader {
+        let mut bytes = format!("A1 APPEND INBOX {{{}+}}\r\n", literal.len()).into_bytes();
+        bytes.extend_from_slice(literal);
+        bytes.extend_from_slice(b"\r\nA2 NOOP\r\n");
+        let (mut writer, reader) = tokio::io::duplex(bytes.len());
+        writer.write_all(&bytes).await.unwrap();
+        let stream = crate::transport::SwitchableStream::new(Box::new(reader));
+        let mut reader = ImapReader::new(Box::new(stream));
+        crate::read_bounded_line(&mut reader, 100).await.unwrap();
+        reader
     }
 
     /// Messages for one account queue, however many there are, and take none
@@ -1342,28 +1229,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn oversized_non_sync_catenate_is_marked_desynchronized_before_reading_payload() {
-        let mut reader = buffered_stream(Vec::new());
-        let temp = tempfile::tempdir().unwrap();
-        let stage = temp.path().join("stage");
-        let result = stream_catenate_parts(
-            &mut reader,
-            &format!(
-                "(TEXT {{{}+}}",
-                rmail_common::message_size::max_stored_bytes() + 1
-            ),
-            &stage,
-            temp.path().to_str().unwrap(),
-            "example.test",
-            "user",
-            None,
-        )
-        .await;
-        assert!(matches!(result, Err(CatenateError::TooBigDesynchronized)));
-        assert!(!stage.exists());
-    }
-
-    #[tokio::test]
     async fn streams_large_literal_byte_exactly_in_bounded_chunks() {
         let td = tempfile::tempdir().unwrap();
         let path = td.path().join("staged");
@@ -1371,7 +1236,7 @@ mod tests {
         literal.extend(std::iter::repeat_n(b'a', APPEND_STREAM_CHUNK_BYTES - 1));
         literal.extend_from_slice("€".as_bytes());
         literal.extend(std::iter::repeat_n(b'b', 2 * 1024 * 1024));
-        let mut reader = buffered_stream(literal.clone());
+        let mut reader = announced(&literal).await;
 
         let max_chunk = stream_literal_to_stage(&mut reader, &path, literal.len(), true)
             .await
@@ -1381,39 +1246,27 @@ mod tests {
         assert_eq!(tokio::fs::read(path).await.unwrap(), literal);
     }
 
+    /// Whatever goes wrong with a literal, the next command is read as one.
     #[tokio::test]
-    async fn drains_literal_after_invalid_utf8() {
+    async fn the_next_command_follows_a_literal_that_failed() {
         let td = tempfile::tempdir().unwrap();
-        let path = td.path().join("staged");
-        let literal = b"valid\xffremaining";
-        let mut input = literal.to_vec();
-        input.extend_from_slice(b"A2 NOOP\r\n");
-        let mut reader = buffered_stream(input);
-
-        assert!(matches!(
-            stream_literal_to_stage(&mut reader, &path, literal.len(), true).await,
-            Err(LiteralStreamError::InvalidUtf8)
-        ));
-        let mut command = String::new();
-        reader.read_line(&mut command).await.unwrap();
-        assert_eq!(command, "A2 NOOP\r\n");
-    }
-
-    #[tokio::test]
-    async fn drains_literal_when_staging_file_cannot_be_created() {
-        let td = tempfile::tempdir().unwrap();
-        let path = td.path().join("missing").join("staged");
-        let literal = b"message body";
-        let mut input = literal.to_vec();
-        input.extend_from_slice(b"A2 NOOP\r\n");
-        let mut reader = buffered_stream(input);
-
-        assert!(matches!(
-            stream_literal_to_stage(&mut reader, &path, literal.len(), false).await,
-            Err(LiteralStreamError::Io(_))
-        ));
-        let mut command = String::new();
-        reader.read_line(&mut command).await.unwrap();
-        assert_eq!(command, "A2 NOOP\r\n");
+        for (path, literal) in [
+            ("staged", &b"valid\xffremaining"[..]),
+            ("missing/staged", b"message body"),
+            // Every write to it fails.
+            ("/dev/full", &[b'a'; 3 * APPEND_STREAM_CHUNK_BYTES]),
+        ] {
+            let mut reader = announced(literal).await;
+            let path = td.path().join(path);
+            let result = stream_literal_to_stage(&mut reader, &path, literal.len(), true).await;
+            assert!(result.is_err(), "{path:?}");
+            let settled = reader.settle(1 << 20).await.unwrap();
+            assert_eq!(settled, crate::input::Settled::Clean);
+            let next = crate::read_bounded_line(&mut reader, 100).await.unwrap();
+            assert!(
+                matches!(&next, crate::BoundedLine::Line(line) if line == b"A2 NOOP\r\n"),
+                "{path:?}"
+            );
+        }
     }
 }

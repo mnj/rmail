@@ -12,25 +12,22 @@ use std::path::Path;
 
 use anyhow::Result;
 use rmail_common::acl::Rights;
-use tokio::io::{AsyncReadExt, BufReader};
 
 use super::append::{
-    CatenateError, LiteralStreamError, bounded_internal_date, catenate_error_response,
-    create_append_stage, split_catenate_args, stream_catenate_parts, stream_literal_to_stage,
+    LiteralStreamError, bounded_internal_date, catenate_error_response, create_append_stage,
+    read_append_continuation, split_catenate_args, stream_catenate_parts, stream_literal_to_stage,
     write_response,
 };
 use crate::{
-    AsyncStream,
+    ImapReader,
     mailbox::{self, SelectedMailbox},
     parser,
     response::{Response, Status, StatusLine},
 };
 
-type Reader = BufReader<Box<dyn AsyncStream + Send + 'static>>;
-
 pub(crate) enum Outcome {
     /// The command failed and its tagged response was sent.
-    Failed { close_connection: bool },
+    Failed,
     /// The new message is stored; the caller reports the rest.
     Replaced(Replaced),
 }
@@ -68,7 +65,7 @@ impl Payload {
 }
 
 pub(crate) async fn handle(
-    reader: &mut Reader,
+    reader: &mut ImapReader,
     tag: &str,
     name: &str,
     raw_args: &str,
@@ -83,35 +80,23 @@ pub(crate) async fn handle(
     let payload = match split_catenate_args(append_args) {
         Some((prefix, parts)) => match parser::parse_append_args(&format!("{prefix} {{0+}}")) {
             Ok(request) if !request.utf8 => Payload::Catenate(request, parts.to_string()),
-            _ => return reject(reader, None, bad(tag, "Invalid CATENATE arguments")).await,
+            _ => return reject(reader, bad(tag, "Invalid CATENATE arguments")).await,
         },
         None => match parser::parse_append_args(append_args) {
             Ok(request) => Payload::Literal(request),
             Err(parser::ParseError::InvalidDateTime) => {
-                return reject(
-                    reader,
-                    None,
-                    bad(tag, &format!("Invalid {name} internal date")),
-                )
-                .await;
+                return reject(reader, bad(tag, &format!("Invalid {name} internal date"))).await;
             }
             Err(_) => {
-                return reject(reader, None, bad(tag, &format!("Invalid {name} arguments"))).await;
+                return reject(reader, bad(tag, &format!("Invalid {name} arguments"))).await;
             }
         },
     };
     let request = payload.request();
-    let literal = match &payload {
-        Payload::Literal(request) => Some(request),
-        Payload::Catenate(..) => None,
-    };
 
     if let Payload::Literal(request) = &payload
         && request.literal_len > rmail_common::message_size::max_stored_bytes()
     {
-        // A synchronizing literal is simply refused. The data of an
-        // oversized non-synchronizing literal is already on its way and is
-        // not read, so the command stream cannot be trusted afterwards.
         write_response(
             reader,
             Response::new().status(
@@ -120,12 +105,10 @@ pub(crate) async fn handle(
             ),
         )
         .await?;
-        return Ok(Outcome::Failed {
-            close_connection: request.non_sync,
-        });
+        return Ok(Outcome::Failed);
     }
     if request.utf8 && !context.utf8_accept {
-        return reject(reader, literal, bad(tag, "UTF8=ACCEPT is not enabled")).await;
+        return reject(reader, bad(tag, "UTF8=ACCEPT is not enabled")).await;
     }
     let Some(source_uid) = resolve_message(message_id, context.selected, context.uid_mode) else {
         let response = if !valid_message_id(message_id) {
@@ -139,12 +122,11 @@ pub(crate) async fn handle(
         } else {
             bad(tag, "Invalid message sequence number")
         };
-        return reject(reader, literal, response).await;
+        return reject(reader, response).await;
     };
     if context.selected.read_only {
         return reject(
             reader,
-            literal,
             Response::new().status(
                 StatusLine::tagged(tag, Status::No, "Mailbox is read-only").with_code("READ-ONLY"),
             ),
@@ -154,7 +136,6 @@ pub(crate) async fn handle(
     if context.selected.is_expunged(source_uid) {
         return reject(
             reader,
-            literal,
             Response::new().status(
                 StatusLine::tagged(tag, Status::No, "The message to replace no longer exists")
                     .with_code("EXPUNGEISSUED"),
@@ -164,17 +145,17 @@ pub(crate) async fn handle(
     }
     let target = match mailbox::decode_wire_mailbox_name(&request.mailbox, context.utf8_accept) {
         Ok(target) => target,
-        Err(_) => return reject(reader, literal, bad(tag, "Invalid mailbox name")).await,
+        Err(_) => return reject(reader, bad(tag, "Invalid mailbox name")).await,
     };
     // CATENATE URLs name the user's own messages.
     let (local, domain) = match mailbox::address_parts(context.address) {
         Ok(parts) => parts,
-        Err(error) => return reject(reader, literal, unavailable(tag, name, error)).await,
+        Err(error) => return reject(reader, unavailable(tag, name, error)).await,
     };
     let destination = match resolve_target(&context, &target).await {
         Ok(Some(destination)) => destination,
-        Ok(None) => return reject(reader, literal, missing_mailbox(tag)).await,
-        Err(error) => return reject(reader, literal, unavailable(tag, name, error)).await,
+        Ok(None) => return reject(reader, missing_mailbox(tag)).await,
+        Err(error) => return reject(reader, unavailable(tag, name, error)).await,
     };
     let selected = context.selected;
     if destination.domain != selected.domain || destination.local != selected.local {
@@ -182,7 +163,7 @@ pub(crate) async fn handle(
             StatusLine::tagged(tag, Status::No, "Cannot replace into another account")
                 .with_code("CANNOT"),
         );
-        return reject(reader, literal, response).await;
+        return reject(reader, response).await;
     }
     if !destination.rights.contains(Rights::INSERT)
         || !selected
@@ -191,7 +172,7 @@ pub(crate) async fn handle(
     {
         let response = Response::new()
             .status(StatusLine::tagged(tag, Status::No, "Permission denied").with_code("NOPERM"));
-        return reject(reader, literal, response).await;
+        return reject(reader, response).await;
     }
 
     // Read the new message into a staging file.
@@ -199,13 +180,7 @@ pub(crate) async fn handle(
         create_append_stage(context.mail_root, &selected.domain, &selected.local).await?;
     let request = match payload {
         Payload::Literal(request) => {
-            if !request.non_sync {
-                write_response(
-                    reader,
-                    Response::new().continuation("Ready for literal data"),
-                )
-                .await?;
-            }
+            reader.invite_literal().await?;
             if let Err(error) =
                 stream_literal_to_stage(reader, &staged_path, request.literal_len, request.utf8)
                     .await
@@ -221,18 +196,16 @@ pub(crate) async fn handle(
                     }
                 };
                 write_response(reader, response).await?;
-                return Ok(failed());
+                return Ok(Outcome::Failed);
             }
-            if reader
-                .buffer()
-                .first()
-                .is_some_and(|byte| matches!(byte, b' ' | b'\t'))
-            {
-                // REPLACE takes exactly one message (no MULTIAPPEND).
+            // REPLACE takes exactly one message (no MULTIAPPEND).
+            if !matches!(
+                read_append_continuation(reader, request.utf8).await,
+                Ok(None)
+            ) {
                 let _ = tokio::fs::remove_file(&staged_path).await;
-                let _ = crate::read_bounded_line(reader, crate::MAX_AUTHENTICATED_LINE_BYTES).await;
                 write_response(reader, bad(tag, &format!("Invalid {name} arguments"))).await?;
-                return Ok(failed());
+                return Ok(Outcome::Failed);
             }
             request
         }
@@ -252,13 +225,12 @@ pub(crate) async fn handle(
                 Ok(_) => {
                     let _ = tokio::fs::remove_file(&staged_path).await;
                     write_response(reader, bad(tag, &format!("Invalid {name} arguments"))).await?;
-                    return Ok(failed());
+                    return Ok(Outcome::Failed);
                 }
                 Err(error) => {
                     let _ = tokio::fs::remove_file(&staged_path).await;
-                    let close_connection = matches!(error, CatenateError::TooBigDesynchronized);
                     write_response(reader, catenate_error_response(tag, error)).await?;
-                    return Ok(Outcome::Failed { close_connection });
+                    return Ok(Outcome::Failed);
                 }
             }
         }
@@ -316,7 +288,7 @@ pub(crate) async fn handle(
         unavailable(tag, name, error)
     };
     write_response(reader, response).await?;
-    Ok(failed())
+    Ok(Outcome::Failed)
 }
 
 /// The UID of the message a REPLACE names, if it is in the selected view.
@@ -389,31 +361,10 @@ async fn resolve_target(
     .await?
 }
 
-/// Send a failure before the message data was read. A synchronizing literal
-/// is never sent by the client without a continuation, but the data of a
-/// non-synchronizing one is already on its way and is skipped here.
-async fn reject(
-    reader: &mut Reader,
-    literal: Option<&parser::AppendRequest>,
-    response: Response,
-) -> Result<Outcome> {
-    if let Some(request) = literal.filter(|request| request.non_sync) {
-        let mut remaining = (&mut *reader).take(request.literal_len as u64);
-        let skipped = tokio::io::copy(&mut remaining, &mut tokio::io::sink()).await?;
-        if skipped != request.literal_len as u64 {
-            return Ok(Outcome::Failed {
-                close_connection: true,
-            });
-        }
-    }
+/// Send a failure; what was announced of the new message is dropped.
+async fn reject(reader: &mut ImapReader, response: Response) -> Result<Outcome> {
     write_response(reader, response).await?;
-    Ok(failed())
-}
-
-fn failed() -> Outcome {
-    Outcome::Failed {
-        close_connection: false,
-    }
+    Ok(Outcome::Failed)
 }
 
 fn bad(tag: &str, text: &str) -> Response {

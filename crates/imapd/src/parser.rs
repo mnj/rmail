@@ -6,11 +6,7 @@ pub(crate) enum ImapArg {
     String(String),
     Nil,
     List(Vec<ImapArg>),
-    LiteralSize {
-        size: usize,
-        non_sync: bool,
-        literal8: bool,
-    },
+    LiteralSize { size: usize, literal8: bool },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -164,18 +160,13 @@ impl<'a> ArgParser<'a> {
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
             .ok_or(ParseError::InvalidLiteral)?;
-        let non_sync = if self.peek() == Some(b'+') {
+        // Whether the client waits to be asked for the data is for the reader
+        // of the connection to know.
+        if self.peek() == Some(b'+') {
             self.pos += 1;
-            true
-        } else {
-            false
-        };
+        }
         self.expect(b'}')?;
-        Ok(ImapArg::LiteralSize {
-            size,
-            non_sync,
-            literal8,
-        })
+        Ok(ImapArg::LiteralSize { size, literal8 })
     }
 
     fn parse_atom(&mut self) -> Result<ImapArg, ParseError> {
@@ -1770,9 +1761,10 @@ fn header_contains(data: &[u8], name: &str, needle: &str) -> bool {
 /// Whether the message contains `needle`, or its header does once unfolded
 /// and decoded.
 fn text_contains(data: &[u8], needle: &str) -> bool {
-    contains_unicode_casefold(data, needle)
+    let needle = normalized_casefold(needle);
+    normalized_casefold(&String::from_utf8_lossy(data)).contains(&needle)
         || normalized_casefold(&rmail_common::mime_section::decoded_header_lines(data))
-            .contains(&normalized_casefold(needle))
+            .contains(&needle)
 }
 
 pub(crate) fn search_matches(
@@ -2351,8 +2343,7 @@ pub(crate) struct AppendRequest {
     pub(crate) flags: Vec<String>,
     pub(crate) internal_date: Option<AppendDate>,
     pub(crate) literal_len: usize,
-    pub(crate) non_sync: bool,
-    pub(crate) literal8: bool,
+    /// Given in `UTF8 (...)`, which has to be closed after the data.
     pub(crate) utf8: bool,
 }
 
@@ -2373,35 +2364,35 @@ fn parse_append_date(value: &str) -> Result<AppendDate, ParseError> {
     })
 }
 
+/// `UTF8 (~{n}` (RFC 6855 section 4) as the literal alone: the list that holds
+/// it is only closed after the data.
+fn without_utf8(args: &str) -> Option<String> {
+    let (before, literal) = args.rsplit_once('(')?;
+    let before = before.trim_end_matches([' ', '\t']);
+    let start = before.len().checked_sub("UTF8".len())?;
+    let named = before
+        .get(start..)
+        .is_some_and(|name| name.eq_ignore_ascii_case("UTF8"));
+    (named && literal.starts_with("~{") && before[..start].ends_with([' ', '\t']))
+        .then(|| format!("{}{literal}", &before[..start]))
+}
+
 pub(crate) fn parse_append_args(args: &str) -> Result<AppendRequest, ParseError> {
-    let parsed = parse_imap_args(args)?;
+    let in_utf8 = without_utf8(args);
+    let utf8 = in_utf8.is_some();
+    let parsed = parse_imap_args(in_utf8.as_deref().unwrap_or(args))?;
     let (mailbox_arg, tail) = parsed.split_first().ok_or(ParseError::UnexpectedEnd)?;
     let mailbox = mailbox_arg
         .as_text()
         .ok_or(ParseError::InvalidAtom)?
         .to_string();
-    let (literal_arg, optional, utf8) = match tail {
-        [optional @ .., ImapArg::Atom(name), ImapArg::List(items)]
-            if name.eq_ignore_ascii_case("UTF8") && items.len() == 1 =>
-        {
-            (&items[0], optional, true)
-        }
-        _ => {
-            let (literal, optional) = tail.split_last().ok_or(ParseError::UnexpectedEnd)?;
-            (literal, optional, false)
-        }
-    };
-    let (literal_len, non_sync, literal8) = match literal_arg {
-        ImapArg::LiteralSize {
-            size,
-            non_sync,
-            literal8,
-        } => (*size, *non_sync, *literal8),
-        _ => return Err(ParseError::InvalidLiteral),
-    };
-    if utf8 && !literal8 {
+    let (literal_arg, optional) = tail.split_last().ok_or(ParseError::UnexpectedEnd)?;
+    let ImapArg::LiteralSize {
+        size: literal_len, ..
+    } = *literal_arg
+    else {
         return Err(ParseError::InvalidLiteral);
-    }
+    };
 
     let mut flags = Vec::new();
     let mut saw_flags = false;
@@ -2431,8 +2422,6 @@ pub(crate) fn parse_append_args(args: &str) -> Result<AppendRequest, ParseError>
         flags,
         internal_date,
         literal_len,
-        non_sync,
-        literal8,
         utf8,
     })
 }
@@ -2868,12 +2857,10 @@ mod tests {
                 ]),
                 ImapArg::LiteralSize {
                     size: 12,
-                    non_sync: false,
                     literal8: false,
                 },
                 ImapArg::LiteralSize {
                     size: 4,
-                    non_sync: true,
                     literal8: true,
                 },
             ]
@@ -2932,8 +2919,6 @@ mod tests {
                 flags: vec!["\\SEEN".to_string()],
                 internal_date: None,
                 literal_len: 42,
-                non_sync: false,
-                literal8: false,
                 utf8: false,
             })
         );
@@ -2944,8 +2929,6 @@ mod tests {
                 flags: vec!["$LABEL".to_string()],
                 internal_date: None,
                 literal_len: 12,
-                non_sync: true,
-                literal8: false,
                 utf8: false,
             })
         );
@@ -2956,24 +2939,29 @@ mod tests {
                 flags: Vec::new(),
                 internal_date: None,
                 literal_len: 3,
-                non_sync: true,
-                literal8: true,
                 utf8: false,
             })
         );
         assert_eq!(
-            parse_append_args(r#"INBOX (\Seen) UTF8 (~{9})"#),
+            parse_append_args(r#"INBOX (\Seen) UTF8 (~{9}"#),
             Ok(AppendRequest {
                 mailbox: "INBOX".to_string(),
                 flags: vec!["\\SEEN".to_string()],
                 internal_date: None,
                 literal_len: 9,
-                non_sync: false,
-                literal8: true,
                 utf8: true,
             })
         );
-        assert!(parse_append_args(r#"INBOX UTF8 ({9})"#).is_err());
+        for invalid in [
+            "INBOX UTF8 ({9}",
+            "INBOX UTF8 (~{9})",
+            "INBOX (~{9}",
+            "UTF8 (~{9}",
+            "\"INBOX UTF8 (~{9}",
+            "INBOXUTF8 (~{9}",
+        ] {
+            assert!(parse_append_args(invalid).is_err(), "{invalid}");
+        }
         assert_eq!(
             parse_append_args(r#"Sent (\Seen) "17-Jul-1996 02:44:25 -0700" {42}"#),
             Ok(AppendRequest {
@@ -2984,8 +2972,6 @@ mod tests {
                     timezone_offset_minutes: -420,
                 }),
                 literal_len: 42,
-                non_sync: false,
-                literal8: false,
                 utf8: false,
             })
         );
@@ -3001,8 +2987,6 @@ mod tests {
                 flags: vec!["\\FLAGGED".to_string()],
                 internal_date: None,
                 literal_len: 7,
-                non_sync: true,
-                literal8: false,
                 utf8: false,
             }
         );

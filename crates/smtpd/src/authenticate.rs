@@ -489,7 +489,7 @@ async fn read_response<S: AsyncRead + AsyncWrite + Unpin>(
         Ok(Err(_)) | Ok(Ok(protocol::BoundedLine::Eof)) => {
             return Err(ExchangeError::Disconnected);
         }
-        Ok(Ok(protocol::BoundedLine::TooLong)) => return Err(ExchangeError::TooLong),
+        Ok(Ok(protocol::BoundedLine::TooLong(_))) => return Err(ExchangeError::TooLong),
         Ok(Ok(protocol::BoundedLine::Line(line))) => line,
     };
     let response = std::str::from_utf8(&line)

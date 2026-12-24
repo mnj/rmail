@@ -45,7 +45,7 @@ mod transport;
 use listener::{ListenerContext, run_listener};
 
 // Shared with the command modules.
-pub(crate) use input::{BoundedLine, read_bounded_line};
+pub(crate) use input::{BoundedLine, ImapReader, read_bounded_line};
 pub(crate) use session::{sync_selected_mailbox, unless_busy};
 pub(crate) use transport::{AsyncStream, RawStream};
 
@@ -62,9 +62,14 @@ fn parse_scram_attr<'a>(message: &'a str, key: &str) -> Option<&'a str> {
     auth::parse_scram_attr(message, key)
 }
 
-pub(crate) const MAX_PREAUTH_LINE_BYTES: usize = 8 * 1024;
-pub(crate) const MAX_AUTHENTICATED_LINE_BYTES: usize = 64 * 1024;
+/// Also before the client has signed in: AUTHENTICATE may come with a token.
+pub(crate) const MAX_LINE_BYTES: usize = 64 * 1024;
 pub(crate) const MAX_SASL_RESPONSE_BYTES: usize = 64 * 1024;
+/// All literals of a command together: as much as fits in a line. Before the
+/// client has signed in, no more is read past either.
+pub(crate) const MAX_LITERAL_BYTES: usize = 64 * 1024;
+/// The same for SETMETADATA, whose values may have 64 KiB each.
+pub(crate) const MAX_ANNOTATION_LITERAL_BYTES: usize = 1024 * 1024;
 
 #[tokio::main]
 async fn main() -> Result<()> {

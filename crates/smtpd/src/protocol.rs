@@ -327,6 +327,36 @@ pub(crate) fn parse_bdat_args(args: &str) -> Option<BdatArgs> {
     Some(BdatArgs { size, last })
 }
 
+/// What follows a command line without waiting for the server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Announced {
+    Nothing,
+    Chunk(usize),
+    /// BDAT without a size that can be read: nobody can tell where its chunk
+    /// ends.
+    Unknown,
+}
+
+/// The chunk that a line announces, whatever else is wrong with it. The start
+/// of the line is enough, as long as the size is whole.
+pub(crate) fn announced_chunk(line: &[u8]) -> Announced {
+    let word_end = |text: &[u8]| text.iter().position(u8::is_ascii_whitespace);
+    let text = line.trim_ascii_start();
+    if text.is_empty() && !line.ends_with(b"\n") {
+        return Announced::Unknown;
+    }
+    let (verb, rest) = text.split_at(word_end(text).unwrap_or(text.len()));
+    if !verb.eq_ignore_ascii_case(b"BDAT") {
+        return Announced::Nothing;
+    }
+    let rest = rest.trim_ascii_start();
+    word_end(rest)
+        .map(|end| &rest[..end])
+        .filter(|size| size.iter().all(u8::is_ascii_digit))
+        .and_then(|size| std::str::from_utf8(size).ok()?.parse().ok())
+        .map_or(Announced::Unknown, Announced::Chunk)
+}
+
 /// `BURL <absolute-URI> [LAST]` (RFC 4468 section 7).
 pub(crate) fn parse_burl_args(args: &str) -> Option<BurlArgs<'_>> {
     let mut parts = args.split_ascii_whitespace();
@@ -1241,13 +1271,46 @@ mod tests {
         assert!(!valid_helo_domain("bad..example"));
     }
 
+    #[test]
+    fn a_refused_line_still_tells_how_much_follows() {
+        for (line, announced) in [
+            ("BDAT 15 LAST\r\n", Announced::Chunk(15)),
+            (" bdat\t015 \0", Announced::Chunk(15)),
+            ("BDAT 15\n", Announced::Chunk(15)),
+            // Cut off, so there may be more digits or another verb.
+            ("BDAT 15", Announced::Unknown),
+            ("BDAT", Announced::Unknown),
+            ("   ", Announced::Unknown),
+            ("BDAT \r\n", Announced::Unknown),
+            ("BDAT +15\r\n", Announced::Unknown),
+            ("BDAT 99999999999999999999999\r\n", Announced::Unknown),
+            ("\r\n", Announced::Nothing),
+            ("DATA 15\r\n", Announced::Nothing),
+            ("BDATA 15\r\n", Announced::Nothing),
+            ("xxxxxxxx", Announced::Nothing),
+        ] {
+            assert_eq!(announced_chunk(line.as_bytes()), announced, "{line:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn only_the_start_of_an_overlong_line_is_kept() {
+        let input = format!("BDAT 15{}\r\n", " ".repeat(20_000));
+        let mut reader = tokio::io::BufReader::new(input.as_bytes());
+        let read = read_bounded_line(&mut reader, 16).await.unwrap();
+        assert_eq!(
+            read,
+            BoundedLine::TooLong(input.as_bytes()[..START_KEPT].to_vec())
+        );
+    }
+
     #[tokio::test]
     async fn bounded_reader_drains_an_overlong_line_and_preserves_the_next_command() {
         let input = format!("{}\r\nNOOP\r\n", "x".repeat(32));
         let mut reader = tokio::io::BufReader::new(input.as_bytes());
         assert_eq!(
             read_bounded_line(&mut reader, 16).await.unwrap(),
-            BoundedLine::TooLong
+            BoundedLine::TooLong(format!("{}\r\n", "x".repeat(32)).into_bytes())
         );
         assert_eq!(
             read_bounded_line(&mut reader, 16).await.unwrap(),
@@ -1398,8 +1461,12 @@ pub(crate) fn parse_auth_args(args: &str) -> Option<AuthArgs<'_>> {
 pub(crate) enum BoundedLine {
     Eof,
     Line(Vec<u8>),
-    TooLong,
+    /// With its start, which says what follows (see [`announced_chunk`]).
+    TooLong(Vec<u8>),
 }
+
+/// How much of a line that is too long is kept: more than a verb and a size.
+const START_KEPT: usize = 64;
 
 pub(crate) async fn read_bounded_line<R: AsyncBufRead + Unpin>(
     reader: &mut R,
@@ -1412,7 +1479,7 @@ pub(crate) async fn read_bounded_line<R: AsyncBufRead + Unpin>(
             let available = reader.fill_buf().await?;
             if available.is_empty() {
                 return if too_long {
-                    Ok(BoundedLine::TooLong)
+                    Ok(BoundedLine::TooLong(line))
                 } else if line.is_empty() {
                     Ok(BoundedLine::Eof)
                 } else {
@@ -1424,11 +1491,10 @@ pub(crate) async fn read_bounded_line<R: AsyncBufRead + Unpin>(
                 .position(|byte| *byte == b'\n')
                 .map_or(available.len(), |index| index + 1);
             if !too_long {
-                if line.len().saturating_add(consumed) > limit {
+                line.extend_from_slice(&available[..consumed]);
+                if line.len() > limit {
                     too_long = true;
-                    line.clear();
-                } else {
-                    line.extend_from_slice(&available[..consumed]);
+                    line.truncate(START_KEPT);
                 }
             }
             (consumed, available[..consumed].ends_with(b"\n"))
@@ -1436,7 +1502,7 @@ pub(crate) async fn read_bounded_line<R: AsyncBufRead + Unpin>(
         reader.consume(consumed);
         if newline {
             return if too_long {
-                Ok(BoundedLine::TooLong)
+                Ok(BoundedLine::TooLong(line))
             } else {
                 Ok(BoundedLine::Line(line))
             };

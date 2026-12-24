@@ -2,10 +2,11 @@ use std::net::SocketAddr;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_ENGINE;
-use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::io::AsyncWriteExt;
 
 use crate::{
-    AsyncStream, BoundedLine, MAX_SASL_RESPONSE_BYTES, auth, read_bounded_line,
+    BoundedLine, ImapReader, MAX_SASL_RESPONSE_BYTES, auth,
+    input::read_next_line,
     response::{Response, Status, StatusLine},
 };
 
@@ -16,7 +17,7 @@ pub(crate) struct Outcome {
 }
 
 pub(crate) async fn handle_password(
-    reader: &mut BufReader<Box<dyn AsyncStream + Send + 'static>>,
+    reader: &mut ImapReader,
     tag: &str,
     mechanism: &str,
     initial: Option<&str>,
@@ -112,7 +113,7 @@ pub(crate) async fn handle_password(
 }
 
 pub(crate) async fn handle_oauth(
-    reader: &mut BufReader<Box<dyn AsyncStream + Send + 'static>>,
+    reader: &mut ImapReader,
     tag: &str,
     mechanism: &str,
     initial: Option<&str>,
@@ -206,7 +207,7 @@ pub(crate) async fn handle_oauth(
 }
 
 async fn oauth_failure_exchange(
-    reader: &mut BufReader<Box<dyn AsyncStream + Send + 'static>>,
+    reader: &mut ImapReader,
     tag: &str,
     text: &str,
     code: &str,
@@ -223,7 +224,7 @@ async fn oauth_failure_exchange(
 }
 
 pub(crate) async fn handle_scram(
-    reader: &mut BufReader<Box<dyn AsyncStream + Send + 'static>>,
+    reader: &mut ImapReader,
     tag: &str,
     initial: Option<&str>,
     db_path: Option<&String>,
@@ -429,10 +430,7 @@ fn disconnected() -> Outcome {
     }
 }
 
-async fn write_continuation(
-    reader: &mut BufReader<Box<dyn AsyncStream + Send + 'static>>,
-    challenge: &str,
-) -> Result<(), ProtocolError> {
+async fn write_continuation(reader: &mut ImapReader, challenge: &str) -> Result<(), ProtocolError> {
     let response = Response::new().continuation(challenge).encode();
     reader
         .get_mut()
@@ -472,16 +470,17 @@ pub(crate) enum ProtocolError {
     Eof,
 }
 
-pub(crate) async fn read_response(
-    reader: &mut BufReader<Box<dyn AsyncStream + Send + 'static>>,
-) -> Result<String, ProtocolError> {
-    let line = match read_bounded_line(reader, MAX_SASL_RESPONSE_BYTES)
-        .await
-        .map_err(|_| ProtocolError::Eof)?
-    {
-        BoundedLine::Eof => return Err(ProtocolError::Eof),
-        BoundedLine::TooLong => return Err(ProtocolError::ResponseTooLarge),
-        BoundedLine::Line(line) => line,
+pub(crate) async fn read_response(reader: &mut ImapReader) -> Result<String, ProtocolError> {
+    let line = match read_next_line(reader, MAX_SASL_RESPONSE_BYTES).await {
+        Ok(BoundedLine::Line(line)) => line,
+        Ok(BoundedLine::TooLong) => return Err(ProtocolError::ResponseTooLarge),
+        Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
+            let writer = reader.get_mut();
+            let _ = writer.write_all(crate::session::AUTOLOGOUT_BYE).await;
+            let _ = writer.flush().await;
+            return Err(ProtocolError::Eof);
+        }
+        Ok(BoundedLine::Eof) | Err(_) => return Err(ProtocolError::Eof),
     };
     let line = std::str::from_utf8(&line)
         .map_err(|_| ProtocolError::InvalidResponse)?
@@ -494,7 +493,7 @@ pub(crate) async fn read_response(
 }
 
 pub(crate) async fn run_password_exchange(
-    reader: &mut BufReader<Box<dyn AsyncStream + Send + 'static>>,
+    reader: &mut ImapReader,
     exchange: &mut dyn rmail_common::auth::PasswordSaslExchange,
     initial: Option<&str>,
 ) -> Result<rmail_common::auth::SaslCredentials, ProtocolError> {
