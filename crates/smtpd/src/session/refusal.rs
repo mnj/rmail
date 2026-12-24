@@ -15,7 +15,7 @@ use rmail_common::outbound::{DsnOptions, QueueOptions, new_message_id};
 use rmail_common::tracking::new_tracking_id;
 use rmail_common::{relay_form, trace_headers};
 
-use super::delivery::{DeliveryReport, TEMPORARY_FAILURE};
+use super::delivery::{DeliveryReport, Served, TEMPORARY_FAILURE};
 use super::history::record_linked;
 use super::{Session, session_log};
 use crate::dsn::dsn_header_value;
@@ -95,6 +95,7 @@ impl Session {
         mail_root: &Path,
         data: &Bytes,
         stored: &Bytes,
+        served: &Served,
         report: &mut DeliveryReport,
     ) {
         // LMTP has a reply for each recipient.
@@ -110,7 +111,6 @@ impl Session {
             let Some((local, domain)) = rcpt.split_once('@') else {
                 continue;
             };
-            let quota = self.local_mailbox(rcpt).await.and_then(|m| m.quota_bytes);
             // From here on it is a delivery like others, which may fail.
             report.failed(rcpt, TEMPORARY_FAILURE);
             let started = Instant::now();
@@ -119,7 +119,7 @@ impl Session {
                     mail_root,
                     domain,
                     local,
-                    quota,
+                    served.quota(rcpt),
                     "INBOX",
                     stored,
                     Vec::new(),

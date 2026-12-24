@@ -1113,13 +1113,21 @@ JMAP `serverUnavailable`, IMAP `NO [UNAVAILABLE]` without ending the connection,
 mail classifier's database is in use, messages are shown at once, without their labels and
 suggestions (`labels_not_shown` in the log).
 
-When a message reaches some of its recipients and not others, its sender gets a report about the
-rest. A bounce, or mail whose sender domain disowns it, has nobody to tell: if the failure may
-pass, the client gets `451` (or `452` for a full mailbox) and keeps the message
-(`message_wanted_again` in the log). Those that have it already do not get it again when the client
-comes back within a day of its last try (`delivered_earlier`). This needs a `Message-ID` and a
-`Date`, which nearly all mail has: without them the same message cannot be told from a new one, and
-goes to everyone again until it was accepted.
+When a message from another server reaches some of its recipients and not others, and the failure
+may pass, the client gets `451` and keeps the message (`message_wanted_again` in the log). Those
+that have it already do not get it again when the client comes back within a day of its last try
+(`delivered_earlier`). A full mailbox can last, so the sender gets a report about it at once. A
+bounce, or mail whose sender domain disowns it, has nobody to tell: its client gets `452` for a full
+mailbox and keeps it as well. All this needs a `Message-ID` and a `Date`, which nearly all mail has.
+Without them the same message cannot be told from a new one: the sender gets a report, or, when
+there is nobody to tell, everyone gets the message again until it was accepted. A mail program that
+is signed in is not asked to send again, as it would send a new message: its user always gets the
+report.
+
+While the settings database cannot be read, nobody can say whose a message is. It is not sent on to
+other servers then, nor refused for good: the client gets `451` before anyone has the message, and
+sends it again. The same goes for the recipients' filter scripts and their domains' journal archives.
+
 Never copy a database over one that is in use: use `rmail_ctl backup restore`, which swaps it.
 
 Other programs may deliver into an account's Maildir (`tmp/`, then a rename into `new/`), move

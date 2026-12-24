@@ -2,6 +2,7 @@
 mod inbound;
 mod sieve;
 mod storing;
+mod unreadable;
 
 use super::{
     ConnectionTrace, ReplyTraceState, ReplyTrackingStream, SmtpService, TRACKING_TEST_EVENTS,

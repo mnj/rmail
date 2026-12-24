@@ -12,7 +12,7 @@ use crate::session::{ACCOUNT_RUNS, ACCOUNT_STORES};
 const PATIENCE: Duration = Duration::from_secs(60);
 
 struct Server {
-    _td: tempfile::TempDir,
+    td: tempfile::TempDir,
     mail_root: std::path::PathBuf,
     db: std::path::PathBuf,
     sessions: usize,
@@ -31,7 +31,7 @@ impl Server {
                 .unwrap();
         }
         Self {
-            _td: td,
+            td,
             mail_root,
             db,
             sessions: 1000,
@@ -251,36 +251,70 @@ async fn a_script_files_its_copies_in_one_turn() {
     assert!(finished(session).await);
 }
 
-/// A bounce reaches one recipient and not the other. Nobody can be told, so
-/// its client has to keep it, and who has it does not get it again.
+/// A message reaches one recipient and not the other, for a reason that
+/// passes. Its client keeps it, whether or not the sender could be told, and
+/// who has it does not get it again.
 #[tokio::test]
-async fn mail_without_a_sender_is_not_lost_for_some() {
+async fn mail_is_not_given_up_for_some() {
     let (first, second) = ("part-one@example.test", "part-two@example.test");
-    let mut server = Server::new(&[first, second]);
-    // One may wait, and that place is taken.
-    server.sessions = 4;
-    let turn = ACCOUNT_STORES.take(second, PATIENCE, 0).await.unwrap();
-    let waiting = tokio::spawn(ACCOUNT_STORES.take(second, PATIENCE, 1));
-    queued(second, 2).await;
-    let send = |from: &str| server.converse(SmtpService::Mta, from, &[first, second], 1);
-    for _ in 0..2 {
-        let replies = finished(send("")).await;
-        assert!(replies[0].starts_with("451 4.3.0"), "{replies:?}");
-        assert_eq!((server.stored(first), server.stored(second)), (1, 0));
+    for from in ["", "a@remote.test"] {
+        let mut server = Server::new(&[first, second]);
+        // One may wait, and that place is taken.
+        server.sessions = 4;
+        let turn = ACCOUNT_STORES.take(second, PATIENCE, 0).await.unwrap();
+        let waiting = tokio::spawn(ACCOUNT_STORES.take(second, PATIENCE, 1));
+        queued(second, 2).await;
+        let send = || server.converse(SmtpService::Mta, from, &[first, second], 1);
+        for _ in 0..2 {
+            let replies = finished(send()).await;
+            assert!(replies[0].starts_with("451 4.3.0"), "{replies:?}");
+            assert_eq!((server.stored(first), server.stored(second)), (1, 0));
+        }
+        drop(turn);
+        drop(finished(waiting).await);
+        let replies = finished(send()).await;
+        assert!(replies[0].starts_with("250 "), "{replies:?}");
+        assert_eq!((server.stored(first), server.stored(second)), (1, 1));
+        // Accepted for both: if it comes once more, it was sent once more.
+        let replies = finished(send()).await;
+        assert!(replies[0].starts_with("250 "), "{replies:?}");
+        assert_eq!((server.stored(first), server.stored(second)), (2, 2));
+        assert!(queued_messages(&server.td).is_empty());
     }
-    // The sender of this one gets a report.
-    let replies = finished(send("a@remote.test")).await;
-    assert!(replies[0].starts_with("250 "), "{replies:?}");
-    assert_eq!((server.stored(first), server.stored(second)), (2, 0));
-    drop(turn);
-    drop(finished(waiting).await);
-    let replies = finished(send("")).await;
-    assert!(replies[0].starts_with("250 "), "{replies:?}");
-    assert_eq!((server.stored(first), server.stored(second)), (2, 1));
-    // Accepted for both: if it comes once more, it was sent once more.
-    let replies = finished(send("")).await;
-    assert!(replies[0].starts_with("250 "), "{replies:?}");
-    assert_eq!((server.stored(first), server.stored(second)), (3, 2));
+}
+
+/// Unless who has the message would get it again: it cannot be told from a
+/// new one, or who has it cannot be noted. The sender hears of the failure.
+#[tokio::test]
+async fn a_report_is_better_than_the_message_twice() {
+    let (first, second) = ("twice-one@example.test", "twice-two@example.test");
+    for fields in ["Message-ID: <1@remote.test>\r\n", ""] {
+        let mut server = Server::new(&[first, second]);
+        server.sessions = 4;
+        if fields.is_empty() {
+            rmail_common::sqlite_pool::connection(&server.db)
+                .unwrap()
+                .execute_batch(
+                    "CREATE TRIGGER full BEFORE INSERT ON part_delivered
+                     BEGIN SELECT RAISE(FAIL, 'no room'); END",
+                )
+                .unwrap();
+        } else {
+            server.fields = fields;
+        }
+        let turn = ACCOUNT_STORES.take(second, PATIENCE, 0).await.unwrap();
+        let waiting = tokio::spawn(ACCOUNT_STORES.take(second, PATIENCE, 1));
+        queued(second, 2).await;
+        let from = "a@remote.test";
+        let session = server.converse(SmtpService::Mta, from, &[first, second], 1);
+        assert!(finished(session).await[0].starts_with("250 "));
+        assert_eq!((server.stored(first), server.stored(second)), (1, 0));
+        let reports = queued_messages(&server.td);
+        assert_eq!(reports.len(), 1, "{reports:?}");
+        assert!(reports[0].contains(second), "{reports:?}");
+        drop(turn);
+        drop(finished(waiting).await);
+    }
 }
 
 /// A notice without a Message-ID or a date may be the same every time. When
@@ -349,13 +383,14 @@ async fn messages_that_wait_are_let_go_on_shutdown() {
     sessions.push(server.converse(SmtpService::Lmtp, sender, &[busy, calm], 3));
     // One has the message; it is not lost for the other.
     let part = server.converse(SmtpService::Mta, "", &[calm, busy], 2);
-    queued(busy, 8).await;
+    let told = server.converse(SmtpService::Mta, sender, &[calm, busy], 2);
+    queued(busy, 9).await;
     let script = server.converse(SmtpService::Mta, sender, &[filtered], 2);
     while ACCOUNT_RUNS.queue(filtered) != 3 {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     server.shutdown.send_replace(true);
-    sessions.extend([part, script]);
+    sessions.extend([part, told, script]);
     for (index, session) in sessions.into_iter().enumerate() {
         let replies = finished(session).await;
         assert_eq!(replies.len(), if index == 5 { 2 } else { 1 }, "{replies:?}");
@@ -367,7 +402,7 @@ async fn messages_that_wait_are_let_go_on_shutdown() {
     drop((turn, runs));
     assert_eq!(
         [busy, filtered, calm].map(|to| server.stored(to)),
-        [0, 0, 1]
+        [0, 0, 2]
     );
 }
 
@@ -375,7 +410,9 @@ async fn messages_that_wait_are_let_go_on_shutdown() {
 #[tokio::test]
 async fn a_message_others_have_waits_on_during_shutdown() {
     let (calm, busy) = ("on-calm@example.test", "on-busy@example.test");
-    let server = Server::new(&[calm, busy]);
+    let mut server = Server::new(&[calm, busy]);
+    // It could not be told from a new one if it came again.
+    server.fields = "";
     let turn = ACCOUNT_STORES.take(busy, PATIENCE, 0).await.unwrap();
     let session = server.converse(SmtpService::Mta, "a@remote.test", &[calm, busy], 1);
     queued(busy, 2).await;

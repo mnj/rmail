@@ -2,8 +2,9 @@
 //! again.
 //!
 //! SMTP has one reply for all recipients. When one of them could not be
-//! reached and the sender cannot be told, the client is asked to keep the
-//! message; those it did reach should not get it a second time.
+//! reached, for a reason that may pass or with a sender that cannot be told,
+//! the client is asked to keep the message; those it did reach should not get
+//! it a second time.
 //!
 //! Mail that is lost is worse than mail that comes twice. So this is only for
 //! messages that are the same beyond doubt, it is forgotten once the message

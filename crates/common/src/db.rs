@@ -1,5 +1,5 @@
 use crate::sqlite_pool::SqliteConnection;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use rusqlite::params;
 use std::path::Path;
 
@@ -358,6 +358,7 @@ pub fn init_db<P: AsRef<Path>>(path: P) -> Result<()> {
     conn.execute_batch(crate::two_factor::SCHEMA)?;
     crate::sieve_duplicates::ensure_schema(&conn)?;
     crate::part_delivered::ensure_schema(&conn)?;
+    crate::journal::ensure_schema(&conn)?;
     Ok(())
 }
 
@@ -1155,8 +1156,9 @@ pub fn get_alias_targets<P: AsRef<Path>>(path: P, address: &str) -> Result<Optio
     let mut rows = stmt.query(params![address])?;
     if let Some(row) = rows.next()? {
         let targets_json: String = row.get(0)?;
-        let v: Vec<String> = serde_json::from_str(&targets_json).unwrap_or_default();
-        Ok(Some(v))
+        let targets = serde_json::from_str(&targets_json)
+            .with_context(|| format!("reading the targets of {address}"))?;
+        Ok(Some(targets))
     } else {
         Ok(None)
     }

@@ -155,12 +155,16 @@ impl Session {
 
         self.record_content(&data);
 
+        if self.submitting() {
+            self.read_aliases().await;
+        }
         if self.submitting()
             && self.security.submission_require_from_alignment
             && !(self.authenticated_user.is_some()
                 && rmail_common::mail_auth::submission_from_matches(&data, &self.sender_addresses))
         {
-            let status = "553 5.7.1 From address not owned by authenticated user";
+            let status =
+                self.sender_refusal("553 5.7.1 From address not owned by authenticated user");
             self.record_refusal(status);
             send(reader, format!("{status}\r\n").as_bytes()).await?;
             self.abort_transaction();

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use bytes::Bytes;
 use rmail_common::dav::imip::Verified;
 use rmail_common::mail_auth::{AuthenticationResults, AuthenticationScope};
@@ -48,6 +48,10 @@ pub(super) struct DeliveryReport {
     /// The sender cannot be told about a failure, and the client gets one
     /// reply for all recipients.
     untold: bool,
+    /// The client is a mail server, which keeps a message it is told to send
+    /// again. A person's mail program shows them an error, and what they send
+    /// then is another message.
+    resends: bool,
     /// How recipients that have the message are found when the client sends
     /// it again; `None` when it could be mistaken for another.
     fingerprint: Option<Fingerprint>,
@@ -69,6 +73,7 @@ impl DeliveryReport {
             filtering: Duration::ZERO,
             waiting: Duration::ZERO,
             untold: false,
+            resends: false,
             fingerprint: None,
             earlier: Vec::new(),
             again: None,
@@ -114,21 +119,39 @@ impl DeliveryReport {
         self.status.values().any(|status| *status == SHUTTING_DOWN)
     }
 
-    /// The reply that keeps the message with its client, when a recipient
-    /// that may be reached later would lose it because the sender cannot be
-    /// told. A full mailbox behind an alias that reached someone is no
-    /// reason: that can last.
+    /// The reply that keeps the message with its client, though some have it,
+    /// when a recipient that may be reached later would lose it.
+    ///
+    /// A sender that can be told gets no report about a failure that passes,
+    /// unless those who have the message would get it twice. They do hear of
+    /// a full mailbox at once, since that can last. When the sender cannot be
+    /// told it is kept for that as well, but not for one behind an alias that
+    /// reached someone.
     fn try_again(&self, groups: &[RecipientGroup]) -> Option<&'static str> {
-        if !self.untold || !self.any_accepted() {
+        if !self.any_accepted() {
             return None;
+        }
+        if !self.untold {
+            return self.passing_failure().filter(|_| self.comes_again());
         }
         let full = |group: &RecipientGroup| {
             self.group_status(group) == OVER_QUOTA && !self.partly_reached(group)
         };
+        self.passing_failure()
+            .or_else(|| groups.iter().any(full).then_some(OVER_QUOTA))
+    }
+
+    /// Whether the client keeps the message for those who failed, and those
+    /// who have it can be told apart when it comes again.
+    fn comes_again(&self) -> bool {
+        self.resends && self.fingerprint.is_some()
+    }
+
+    /// The status of a recipient that may well be reached soon.
+    fn passing_failure(&self) -> Option<&'static str> {
         [SHUTTING_DOWN, TEMPORARY_FAILURE]
             .into_iter()
             .find(|status| self.status.values().any(|found| found == status))
-            .or_else(|| groups.iter().any(full).then_some(OVER_QUOTA))
     }
 
     /// The status of the address a client gave: that of its first target
@@ -188,6 +211,64 @@ pub(crate) fn is_forwarded_recipient(
         .is_some_and(|generation| *generation == transaction_generation)
 }
 
+/// Whom of a message's recipients this server serves, by what rules, and
+/// where their domains' mail is archived. Read before anything is stored: a
+/// lookup that fails is no answer, and nobody has the message yet when the
+/// client is asked to come back.
+#[derive(Default)]
+pub(super) struct Served {
+    /// The storage quota of each local mailbox.
+    quotas: HashMap<String, Option<u64>>,
+    /// The active Sieve script of those that have one.
+    scripts: HashMap<String, String>,
+    /// The archive of each domain whose mail is journaled.
+    archives: HashMap<String, String>,
+}
+
+impl Served {
+    fn look_up(db_path: &Path, rcpts: &[String], sender: Option<&str>) -> Result<Self> {
+        let mut served = Self::default();
+        let mut domains: Vec<String> = sender.and_then(domain_of).into_iter().collect();
+        for rcpt in rcpts {
+            // Not an address: nobody's, whatever the database says.
+            if rmail_common::domain::canonicalize_mailbox_address(rcpt).is_err() {
+                continue;
+            }
+            if let Some(mailbox) = db::get_mailbox(db_path, rcpt)? {
+                served.quotas.insert(rcpt.clone(), mailbox.quota_bytes);
+                let script = db::get_active_sieve_script(db_path, rcpt)
+                    .with_context(|| format!("reading the filter rules of {rcpt}"))?;
+                if let Some(script) = script {
+                    served.scripts.insert(rcpt.clone(), script);
+                }
+                domains.extend(domain_of(rcpt));
+            }
+        }
+        domains.sort();
+        domains.dedup();
+        for domain in domains {
+            if let Some(archive) = rmail_common::journal::archive_of(db_path, &domain)? {
+                served.archives.insert(domain, archive);
+            }
+        }
+        Ok(served)
+    }
+
+    fn is_local(&self, rcpt: &str) -> bool {
+        self.quotas.contains_key(rcpt)
+    }
+
+    pub(super) fn quota(&self, rcpt: &str) -> Option<u64> {
+        self.quotas.get(rcpt).copied().flatten()
+    }
+}
+
+fn domain_of(address: &str) -> Option<String> {
+    address
+        .rsplit_once('@')
+        .map(|(_, domain)| domain.to_ascii_lowercase())
+}
+
 /// What running the account's Sieve script did with a message.
 struct SieveOutcome {
     /// The message was handled (stored, forwarded or discarded).
@@ -213,8 +294,16 @@ impl Session {
         let mail_root = PathBuf::from(&self.mail_root);
         // LMTP has a reply for each recipient.
         report.untold = self.service != SmtpService::Lmtp && !self.sender_can_be_told(auth);
+        report.resends = self.is_inbound();
+        let served = match self.look_up_served().await {
+            Ok(served) => served,
+            Err(error) => {
+                session_log!(self, "error", "recipient_lookup_failed", { "message_id": self.message_id, "error": format!("{error:#}") });
+                return report;
+            }
+        };
         // Nobody has it yet, so that the client can be told to come back.
-        if report.untold && !self.find_earlier(data, &mut report).await {
+        if (report.untold || report.resends) && !self.find_earlier(data, &mut report).await {
             return report;
         }
         for rcpt in &self.tx.rcpts {
@@ -230,14 +319,14 @@ impl Session {
             let Some((local, domain)) = rcpt.split_once('@') else {
                 continue;
             };
-            if let Some(mailbox) = self.local_mailbox(rcpt).await {
+            if served.is_local(rcpt) {
                 let delivered = self
                     .deliver_local(
                         &mail_root,
                         rcpt,
                         local,
                         domain,
-                        mailbox.quota_bytes,
+                        &served,
                         data,
                         &stored,
                         quarantine,
@@ -294,27 +383,35 @@ impl Session {
                 report.delivered(rcpt);
             }
         }
+        self.settle_refusals(&mail_root, data, &stored, &served, &mut report)
+            .await;
+        if report.any_accepted() {
+            self.journal(&mail_root, data, &served, &mut report).await;
+        }
+        report.again = report.try_again(&self.tx.groups);
+        if report.again.is_some() {
+            let mut reached = self.tx.rcpts.clone();
+            reached.retain(|rcpt| report.reached(rcpt));
+            if self.remember_reached(&report, &reached).await || report.untold {
+                session_log!(self, "warn", "message_wanted_again", { "message_id": self.message_id, "delivered": reached, "status": report.again });
+            } else {
+                // Better the report than the message twice.
+                report.again = None;
+            }
+        }
+        if report.again.is_some() || self.service == SmtpService::Lmtp {
+            return report;
+        }
         // The client is about to hear that the message was accepted, so it
         // does not come again and these are due. The sender is told about
         // the copy that failed.
-        if self.service != SmtpService::Lmtp
-            && report.any_accepted()
-            && report.try_again(&self.tx.groups).is_none()
-        {
+        if report.any_accepted() {
             for (rcpt, addresses) in std::mem::take(&mut report.postponed) {
                 self.sieve_redirect(&mail_root, &rcpt, &addresses, data)
                     .await;
             }
         }
-        self.settle_refusals(&mail_root, data, &stored, &mut report)
-            .await;
-        if report.any_accepted() {
-            self.journal(&mail_root, data, &mut report).await;
-        }
-        report.again = report.try_again(&self.tx.groups);
-        if report.again.is_some() {
-            self.remember_reached(&report).await;
-        } else if !report.earlier.is_empty() {
+        if !report.earlier.is_empty() {
             self.forget_earlier(&report).await;
         }
         report
@@ -374,23 +471,22 @@ impl Session {
         }
     }
 
-    /// The client will send the message again: note who has it. Should that
-    /// fail, they get it twice, which is better than someone not at all.
-    async fn remember_reached(&self, report: &DeliveryReport) {
-        let mut reached = self.tx.rcpts.clone();
-        reached.retain(|rcpt| report.reached(rcpt));
-        session_log!(self, "warn", "message_wanted_again", { "message_id": self.message_id, "delivered": reached, "status": report.again });
+    /// The client is to send the message again: note who has it. False when
+    /// that failed and they would get it twice.
+    async fn remember_reached(&self, report: &DeliveryReport, reached: &[String]) -> bool {
         let (Some(db_path), Some(message)) = (self.db_path.clone(), report.fingerprint) else {
-            return;
+            return false;
         };
+        let reached = reached.to_vec();
         let stored = tokio::task::spawn_blocking(move || {
             part_delivered::remember(Path::new(&db_path), &message, &reached)
         })
         .await
         .unwrap_or_else(|error| Err(error.into()));
-        if let Err(error) = stored {
+        if let Err(error) = &stored {
             session_log!(self, "error", "part_delivered_failed", { "message_id": self.message_id, "error": format!("{error:#}") });
         }
+        stored.is_ok()
     }
 
     /// `Return-Path` (RFC 5321 section 4.4) and `Authentication-Results`
@@ -560,22 +656,23 @@ impl Session {
     /// A journal copy for each domain whose mail is archived and that
     /// sent (authenticated sender) or received (local recipient) this
     /// message. Failures are logged; the delivery itself stands.
-    async fn journal(&self, mail_root: &Path, data: &Bytes, report: &mut DeliveryReport) {
-        let Some(db_path) = self.db_path.clone() else {
+    async fn journal(
+        &self,
+        mail_root: &Path,
+        data: &Bytes,
+        served: &Served,
+        report: &mut DeliveryReport,
+    ) {
+        if served.archives.is_empty() {
             return;
-        };
-        let domain_of = |address: &str| {
-            address
-                .rsplit_once('@')
-                .map(|(_, domain)| domain.to_ascii_lowercase())
-        };
+        }
         let sender_domain = self.authenticated_user.as_deref().and_then(domain_of);
         // Local recipients the message reached.
         let mut receiving: Vec<String> = Vec::new();
         for rcpt in &self.tx.rcpts {
             if report.reached(rcpt)
                 && !report.earlier.contains(rcpt)
-                && self.local_mailbox(rcpt).await.is_some()
+                && served.is_local(rcpt)
                 && let Some(domain) = domain_of(rcpt)
                 && !receiving.contains(&domain)
             {
@@ -588,25 +685,11 @@ impl Session {
         {
             domains.push(domain.clone());
         }
-        if domains.is_empty() {
-            return;
-        }
         let sender = self.tx.mail_from.clone().unwrap_or_default();
         let recipients = self.tx.rcpts.clone();
         for domain in domains {
-            let (db_path, of) = (db_path.clone(), domain.clone());
-            let archive = tokio::task::spawn_blocking(move || {
-                rmail_common::journal::archive_of(Path::new(&db_path), &of)
-            })
-            .await
-            .unwrap_or_else(|error| Err(error.into()));
-            let archive = match archive {
-                Ok(Some(archive)) => archive,
-                Ok(None) => continue,
-                Err(error) => {
-                    session_log!(self, "error", "journal_failed", { "message_id": self.message_id, "error": format!("{domain}: {error:#}") });
-                    continue;
-                }
+            let Some(archive) = served.archives.get(&domain).cloned() else {
+                continue;
             };
             // The archive already has the message when it was a recipient.
             if recipients.iter().any(|r| r.eq_ignore_ascii_case(&archive)) {
@@ -652,14 +735,15 @@ impl Session {
         }
     }
 
-    pub(super) async fn local_mailbox(&self, rcpt: &str) -> Option<rmail_common::db::Mailbox> {
-        let db_path = self.db_path.clone()?;
-        let rcpt = rcpt.to_string();
-        tokio::task::spawn_blocking(move || rmail_common::db::get_mailbox(&db_path, &rcpt))
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .flatten()
+    async fn look_up_served(&self) -> Result<Served> {
+        let Some(db_path) = self.db_path.clone() else {
+            return Ok(Served::default());
+        };
+        let (rcpts, sender) = (self.tx.rcpts.clone(), self.authenticated_user.clone());
+        tokio::task::spawn_blocking(move || {
+            Served::look_up(Path::new(&db_path), &rcpts, sender.as_deref())
+        })
+        .await?
     }
 
     /// Returns true when the message was stored. Mail kept in the account's
@@ -672,7 +756,7 @@ impl Session {
         rcpt: &str,
         local: &str,
         domain: &str,
-        quota_bytes: Option<u64>,
+        served: &Served,
         data: &Bytes,
         stored: &Bytes,
         quarantine: bool,
@@ -681,7 +765,9 @@ impl Session {
         report: &mut DeliveryReport,
     ) -> bool {
         let dmarc = &auth.dmarc;
+        let quota_bytes = served.quota(rcpt);
         if !quarantine
+            && let Some(script) = served.scripts.get(rcpt)
             && let Some(outcome) = self
                 .deliver_with_sieve(
                     mail_root,
@@ -689,6 +775,7 @@ impl Session {
                     local,
                     domain,
                     quota_bytes,
+                    script,
                     data,
                     stored,
                     auth,
@@ -881,10 +968,10 @@ impl Session {
         self.record("stored", facts, reason);
     }
 
-    /// Run the recipient's active Sieve script and carry out its actions.
-    /// `None` means there is no usable script and the caller should deliver
-    /// to INBOX as usual (also the fallback for scripts that fail to parse
-    /// or exceed limits, so mail is never lost to a broken filter).
+    /// Run the recipient's active Sieve script `source` and carry out its
+    /// actions. `None` means that it is of no use, because it fails to parse
+    /// or exceeds limits, and the caller should deliver to INBOX as usual, so
+    /// mail is never lost to a broken filter.
     async fn deliver_with_sieve(
         &self,
         mail_root: &Path,
@@ -892,6 +979,7 @@ impl Session {
         local: &str,
         domain: &str,
         quota_bytes: Option<u64>,
+        source: &str,
         data: &Bytes,
         filed: &Bytes,
         auth: &AuthenticationResults,
@@ -900,22 +988,14 @@ impl Session {
         let dmarc = &auth.dmarc;
         use rmail_sieve::Action;
 
-        let db_path = self.db_path.clone()?;
-        let account = rcpt.to_string();
-        let db = db_path.clone();
-        let source = tokio::task::spawn_blocking(move || {
-            rmail_common::db::get_active_sieve_script(&db_path, &account)
-        })
-        .await
-        .ok()?
-        .ok()??;
+        let db = self.db_path.clone()?;
         let mail_from = self.tx.mail_from.as_deref().unwrap_or("");
         let filter = Filter {
             db: db.clone(),
             mail_root: mail_root.to_path_buf(),
             domain: domain.to_string(),
             local: local.to_string(),
-            source,
+            source: source.to_string(),
             mail_from: mail_from.to_string(),
             rcpt: rcpt.to_string(),
             given: self
@@ -1309,7 +1389,10 @@ impl Session {
     async fn shut_down(&self, report: &DeliveryReport) {
         let mut shutdown = match &self.shutdown {
             Some(shutdown)
-                if self.service == SmtpService::Lmtp || report.untold || !report.any_accepted() =>
+                if self.service == SmtpService::Lmtp
+                    || report.untold
+                    || report.comes_again()
+                    || !report.any_accepted() =>
             {
                 shutdown.clone()
             }

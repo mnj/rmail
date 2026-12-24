@@ -19,9 +19,13 @@ const SCHEMA: &str = "
     );
 ";
 
+pub(crate) fn ensure_schema(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(SCHEMA)
+}
+
 fn open(db: &Path) -> Result<crate::sqlite_pool::SqliteConnection> {
     let conn = crate::sqlite_pool::connection(db)?;
-    conn.execute_batch(SCHEMA)?;
+    ensure_schema(&conn)?;
     Ok(conn)
 }
 
@@ -63,9 +67,12 @@ pub fn set(db: &Path, domain: &str, archive: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-/// Where `domain`'s mail is journaled, if it is.
+/// Where `domain`'s mail is journaled, if it is. The table is made when a
+/// service starts. One that is gone is an error: that nothing is archived is
+/// only said when it was read.
 pub fn archive_of(db: &Path, domain: &str) -> Result<Option<String>> {
-    Ok(open(db)?
+    let conn = crate::sqlite_pool::connection(db)?;
+    Ok(conn
         .query_row(
             "SELECT archive FROM journal_policies WHERE domain = ?1",
             params![clean_domain(domain).unwrap_or_else(|_| domain.trim().to_ascii_lowercase())],
@@ -182,5 +189,24 @@ mod tests {
             "no header injection"
         );
         assert!(text.ends_with("Subject: hi\r\n\r\nbody"));
+    }
+
+    /// A database from before there were archives gets the table when a
+    /// service starts. Without it nobody can say that nothing is archived.
+    #[test]
+    fn a_missing_table_is_not_a_missing_archive() {
+        let td = tempfile::tempdir().unwrap();
+        let db = td.path().join("accounts.sqlite");
+        crate::db::init_db(&db).unwrap();
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch("DROP TABLE journal_policies").unwrap();
+        for _ in 0..2 {
+            assert!(archive_of(&db, "example.test").is_err());
+        }
+        crate::db::init_db(&db).unwrap();
+        assert_eq!(archive_of(&db, "example.test").unwrap(), None);
+        // Every message asks, so it does not wait for whoever is writing.
+        conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+        assert_eq!(archive_of(&db, "example.test").unwrap(), None);
     }
 }
