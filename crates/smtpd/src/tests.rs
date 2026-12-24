@@ -2179,11 +2179,15 @@ async fn command_preflight_enforces_greeting_transaction_and_auth_order() {
 #[tokio::test]
 async fn starttls_rejects_pipelined_plaintext_without_losing_commands() {
     let (td, mail_root, db_path) = setup_mailbox();
-    let server_config = tokio_rustls::rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_cert_resolver(Arc::new(
-            tokio_rustls::rustls::server::ResolvesServerCertUsingSni::new(),
-        ));
+    let server_config = tokio_rustls::rustls::ServerConfig::builder_with_provider(Arc::new(
+        rmail_common::tls::provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_cert_resolver(Arc::new(
+        tokio_rustls::rustls::server::ResolvesServerCertUsingSni::new(),
+    ));
     let tls_context = Arc::new(super::tls::TlsContext {
         acceptor: tokio_rustls::TlsAcceptor::from(Arc::new(server_config)),
         server_end_point: Vec::new(),
@@ -2599,6 +2603,10 @@ async fn auth_scram_sha256_plus_accepts_tls_exporter_binding_on_tls13() {
         tls_stream.get_ref().1.protocol_version(),
         Some(ProtocolVersion::TLSv1_3)
     );
+    // The binding covers the hybrid key exchange like any other.
+    assert!(rmail_common::tls::is_hybrid(
+        tls_stream.get_ref().1.negotiated_key_exchange_group()
+    ));
     let mut exporter = [0u8; 32];
     tls_stream
         .get_ref()

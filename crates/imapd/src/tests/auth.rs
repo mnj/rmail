@@ -592,11 +592,15 @@ async fn authenticate_scram_sha256_plus_verifies_tls_server_endpoint_binding() {
     .expect("add mailbox");
 
     let server_end_point = vec![0x5a; 32];
-    let server_config = tokio_rustls::rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_cert_resolver(Arc::new(
-            tokio_rustls::rustls::server::ResolvesServerCertUsingSni::new(),
-        ));
+    let server_config = tokio_rustls::rustls::ServerConfig::builder_with_provider(Arc::new(
+        rmail_common::tls::provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_cert_resolver(Arc::new(
+        tokio_rustls::rustls::server::ResolvesServerCertUsingSni::new(),
+    ));
     let tls_context = Arc::new(crate::tls::TlsContext {
         acceptor: tokio_rustls::TlsAcceptor::from(Arc::new(server_config)),
         server_end_point: server_end_point.clone(),

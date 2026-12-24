@@ -22,7 +22,6 @@ use tokio_rustls::TlsConnector;
 use tokio_rustls::rustls::client::danger::{
     HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
 };
-use tokio_rustls::rustls::crypto::ring;
 use tokio_rustls::rustls::{ClientConfig, DigitallySignedStruct, Error, SignatureScheme};
 
 use crate::config::Global;
@@ -108,10 +107,19 @@ pub struct Listener {
     pub speaks: Speaks,
 }
 
+/// How a listener encrypts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Encryption {
+    /// The server's own certificate.
+    pub certificate: Vec<u8>,
+    /// The key exchange was the hybrid one ([`crate::tls::provider`]).
+    pub hybrid: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Answer {
-    /// It works; with the certificate it showed, if it did.
-    Fine(Option<Vec<u8>>),
+    /// It works; with how it encrypted, if it did.
+    Fine(Option<Encryption>),
     /// It works, but offers no encryption where it could.
     Unencrypted,
     Refused(String),
@@ -681,7 +689,7 @@ async fn read_line(stream: &mut BufReader<TcpStream>) -> anyhow::Result<String> 
     Ok(String::from_utf8_lossy(&line).trim_end().to_string())
 }
 
-/// The certificate an SMTP service shows after STARTTLS, if it offers that.
+/// How an SMTP service encrypts after STARTTLS, if it offers that.
 async fn starttls(stream: TcpStream, hostname: &str) -> anyhow::Result<Answer> {
     let mut stream = BufReader::new(stream);
     loop {
@@ -718,8 +726,8 @@ async fn starttls(stream: TcpStream, hostname: &str) -> anyhow::Result<Answer> {
     if !line.starts_with("220") {
         anyhow::bail!("it refused STARTTLS: {line:?}");
     }
-    let certificate = handshake(stream.into_inner(), hostname).await?;
-    Ok(Answer::Fine(Some(certificate)))
+    let encryption = handshake(stream.into_inner(), hostname).await?;
+    Ok(Answer::Fine(Some(encryption)))
 }
 
 /// Takes any certificate: this is about which one is shown. Nothing is sent
@@ -759,14 +767,14 @@ impl ServerCertVerifier for AnyCertificate {
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        ring::default_provider()
+        crate::tls::provider()
             .signature_verification_algorithms
             .supported_schemes()
     }
 }
 
-async fn handshake(stream: TcpStream, hostname: &str) -> anyhow::Result<Vec<u8>> {
-    let config = ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
+async fn handshake(stream: TcpStream, hostname: &str) -> anyhow::Result<Encryption> {
+    let config = ClientConfig::builder_with_provider(Arc::new(crate::tls::provider()))
         .with_safe_default_protocol_versions()?
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(AnyCertificate))
@@ -777,15 +785,17 @@ async fn handshake(stream: TcpStream, hostname: &str) -> anyhow::Result<Vec<u8>>
     let mut stream = TlsConnector::from(Arc::new(config))
         .connect(name, stream)
         .await?;
-    let certificate = stream
-        .get_ref()
-        .1
-        .peer_certificates()
-        .and_then(|chain| chain.first())
-        .map(|certificate| certificate.to_vec())
-        .unwrap_or_default();
+    let connection = stream.get_ref().1;
+    let encryption = Encryption {
+        certificate: connection
+            .peer_certificates()
+            .and_then(|chain| chain.first())
+            .map(|certificate| certificate.to_vec())
+            .unwrap_or_default(),
+        hybrid: crate::tls::is_hybrid(connection.negotiated_key_exchange_group()),
+    };
     let _ = stream.shutdown().await;
-    Ok(certificate)
+    Ok(encryption)
 }
 
 // ---------------------------------------------------------------------------
@@ -810,7 +820,7 @@ pub async fn reach_clamav(endpoint: &str) -> anyhow::Result<()> {
 pub async fn reach_rspamd(url: &str) -> anyhow::Result<()> {
     timeout(
         Duration::from_secs(2),
-        reqwest::Client::builder()
+        crate::tls::https_client()
             // As the scanner does, which sends mail to this address.
             .redirect(reqwest::redirect::Policy::none())
             .build()?
@@ -863,7 +873,7 @@ async fn policy(
 }
 
 async fn fetch(name: &str, addresses: &[SocketAddr], web: &Web) -> Policy {
-    let mut client = reqwest::Client::builder()
+    let mut client = crate::tls::https_client()
         // Neither a proxy nor a redirect counts for the servers that ask.
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())

@@ -74,8 +74,12 @@ impl Api {
         if key.trim().is_empty() {
             bail!("no API key is set");
         }
+        // Its own builder, but as `https_client`.
+        rmail_common::tls::install_provider();
+        #[allow(clippy::disallowed_methods)]
+        let client = reqwest::blocking::Client::builder();
         Ok(Self {
-            client: reqwest::blocking::Client::builder()
+            client: client
                 .timeout(TIMEOUT)
                 // The key and the mail are for the provider alone.
                 .redirect(reqwest::redirect::Policy::none())

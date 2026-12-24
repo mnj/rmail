@@ -27,6 +27,7 @@ mod local;
 pub mod outbound;
 pub mod presets;
 mod probe;
+pub mod sending;
 mod server;
 mod spf;
 

@@ -59,7 +59,7 @@ pub fn is_backup_name(name: &str) -> bool {
 }
 
 fn client() -> Result<reqwest::Client> {
-    Ok(reqwest::Client::builder()
+    Ok(crate::tls::https_client()
         .connect_timeout(Duration::from_secs(30))
         // No limit on a whole request (a large backup downloads for a long
         // time); a connection that stalls for five minutes fails.

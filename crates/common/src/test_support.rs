@@ -8,7 +8,7 @@ use std::sync::{Arc, OnceLock};
 use tokio_rustls::rustls::{
     ClientConfig, DigitallySignedStruct, Error, SignatureScheme,
     client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
-    crypto::{CryptoProvider, ring, verify_tls12_signature, verify_tls13_signature},
+    crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature},
 };
 
 use crate::discovery::DnsRecord;
@@ -50,7 +50,7 @@ pub fn localhost_cert_der() -> CertificateDer<'static> {
 /// A TLS client that trusts exactly [`localhost_cert`], stapled with exactly
 /// `ocsp` (empty for nothing).
 pub fn tls_client_config(ocsp: &[u8]) -> ClientConfig {
-    let provider = Arc::new(ring::default_provider());
+    let provider = Arc::new(crate::tls::provider());
     ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
         .expect("default TLS versions")

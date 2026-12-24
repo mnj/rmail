@@ -258,6 +258,11 @@ fn sample() -> Local {
         blocklists: Finding::Good(None),
         addresses: vec![IP.parse().unwrap()],
     });
+    local.sending = Some(sending::Library {
+        name: "OpenSSL 3.5.1".into(),
+        knows_hybrid: true,
+        offers_hybrid: true,
+    });
     local
 }
 
@@ -271,6 +276,14 @@ pub(super) fn zone(local: &Local) -> Zone {
 
 const POLICY: &str =
     "version: STSv1\r\nmode: enforce\r\nmx: mail.example.com\r\nmax_age: 604800\r\n";
+
+/// How a service encrypts that shows `certificate`.
+pub(super) fn encrypted(certificate: &[u8]) -> probe::Encryption {
+    probe::Encryption {
+        certificate: certificate.to_vec(),
+        hybrid: true,
+    }
+}
 
 /// What the network says about [`healthy`], with DNS as `zone` has it.
 pub(super) async fn probed(local: &Local, zone: &Zone) -> Probes {
@@ -306,9 +319,9 @@ pub(super) async fn probed(local: &Local, zone: &Zone) -> Probes {
     probes.ports.listeners = probe::listeners(&local.config.global)
         .into_iter()
         .map(|listener| {
-            let certificate = matches!(listener.speaks, probe::Speaks::Tls | probe::Speaks::Smtp)
-                .then(|| local.certificate.der.clone());
-            (listener, Answer::Fine(certificate))
+            let encryption = matches!(listener.speaks, probe::Speaks::Tls | probe::Speaks::Smtp)
+                .then(|| encrypted(&local.certificate.der));
+            (listener, Answer::Fine(encryption))
         })
         .collect();
     probes.ports.scanners = vec![("rspamd", Ok(()))];
@@ -394,6 +407,7 @@ async fn ids_do_not_change() {
             "host_name",
             "inbound_reachable",
             "inbound_received",
+            "later_decryption",
             "listener_imap",
             "listener_smtp",
             "listener_submission",
@@ -787,7 +801,7 @@ async fn the_certificate_is_judged_by_name_date_and_origin() {
             *answer = match listener.kind {
                 "smtps" | "imaps" => Answer::Wrong("it hung up".into()),
                 "smtp" => Answer::Unencrypted,
-                _ => Answer::Fine(Some(b"self-signed".to_vec())),
+                _ => Answer::Fine(Some(encrypted(b"self-signed"))),
             };
         }
     };
@@ -801,7 +815,7 @@ async fn the_certificate_is_judged_by_name_date_and_origin() {
         move |_: &mut Local, probes: &mut Probes| probes.ports.listeners[0].1 = answer
     };
     assert_eq!(
-        after(id, shows(Answer::Fine(Some(b"old".to_vec())))).await,
+        after(id, shows(Answer::Fine(Some(encrypted(b"old"))))).await,
         Some(Warning)
     );
     assert_eq!(after(id, shows(Answer::Unencrypted)).await, Some(Warning));
@@ -836,6 +850,50 @@ async fn the_certificate_is_judged_by_name_date_and_origin() {
         after(id, |local, _| local.renewal = Err("locked".into())).await,
         Some(NotChecked)
     );
+}
+
+/// It says how things are, and never that something has to be done.
+#[tokio::test]
+async fn later_decryption_is_told_and_never_held_against_the_server() {
+    let id = "later_decryption";
+    let library = |name: &str, knows_hybrid, offers_hybrid| {
+        Some(sending::Library {
+            name: name.into(),
+            knows_hybrid,
+            offers_hybrid,
+        })
+    };
+    let mut local = healthy();
+    let mut probes = probed(&local, &zone(&local)).await;
+    for (sending, says) in [
+        (library("OpenSSL 3.5.1", true, true), "same protection"),
+        (library("OpenSSL 3.5.1", true, false), "leave it out"),
+        (library("OpenSSL 3.0.13", false, false), "Debian 13"),
+        (None, "once the outbound service has started"),
+    ] {
+        local.sending = sending;
+        for hybrid in [true, false] {
+            for (_, answer) in &mut probes.ports.listeners {
+                if let Answer::Fine(Some(encryption)) = answer {
+                    encryption.hybrid = hybrid;
+                }
+            }
+            let report = evaluate(&local, Some(&probes));
+            assert_eq!(result(&report, id), Some(Outcome::Ok));
+            let detail = detail(&report, id);
+            assert!(detail.contains(says), "{detail}");
+            assert_eq!(detail.contains("do not do this"), !hybrid, "{detail}");
+            if let Some(library) = &local.sending {
+                assert!(detail.contains(&library.name), "{detail}");
+            }
+        }
+        let report = evaluate(&local, None);
+        assert_eq!(result(&report, id), Some(Outcome::NotChecked));
+        assert!(detail(&report, id).contains(says));
+    }
+    probes.ports.listeners.clear();
+    let report = evaluate(&local, Some(&probes));
+    assert_eq!(result(&report, id), Some(Outcome::NotChecked));
 }
 
 #[tokio::test]
@@ -3060,12 +3118,13 @@ fn only_files_are_read_and_written_in_run() {
         // SAFETY: the path is a string that ends with a zero byte.
         assert_eq!(unsafe { libc::mkfifo(text.as_ptr(), 0o600) }, 0);
     };
-    for name in ["mail", "names", "deliverability"] {
+    for name in ["mail", "names", "deliverability", "outbound_tls"] {
         pipe(&format!("{name}.json"));
         pipe(&format!("{name}.tmp"));
     }
     let local = server.gather();
     assert_eq!(local.outbound, None);
+    assert_eq!(local.sending, None);
     assert_eq!(local.received.unwrap().at, None);
     assert!(super::Probes::load_names(&server.gather()).is_none());
     let seen = healthy().outbound.unwrap();
@@ -3138,6 +3197,7 @@ async fn no_part_that_was_cut_short_is_in_order() {
         delivered: _,
         guide: _,
         outbound: _,
+        sending: _,
     } = healthy();
     type Part = (
         &'static str,
@@ -3914,6 +3974,10 @@ fn what_the_console_last_saw_is_kept_between_programs() {
     assert_eq!(Observed::load(dir.path()), Some(seen));
     std::fs::write(dir.path().join("run/deliverability.json"), "{").unwrap();
     assert_eq!(Observed::load(dir.path()), None);
+
+    let library = healthy().sending.unwrap();
+    library.save(dir.path()).unwrap();
+    assert_eq!(sending::Library::load(dir.path()), Some(library));
 }
 
 // ---------------------------------------------------------------------------
@@ -3997,7 +4061,7 @@ fn certified(name: &str) -> (tokio_rustls::TlsAcceptor, reqwest::Certificate, Ve
     use tokio_rustls::rustls;
     let made = rcgen::generate_simple_self_signed(vec![name.to_string()]).unwrap();
     let der = made.cert.der().to_vec();
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(crate::tls::provider());
     let config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .unwrap()
@@ -4178,6 +4242,10 @@ async fn the_certificate_a_port_shows_is_compared() {
         result(&evaluate(&local, Some(&probes)), id),
         Some(Outcome::Ok)
     );
+    let Answer::Fine(Some(encryption)) = &probes.ports.listeners[0].1 else {
+        panic!("{probes:?}");
+    };
+    assert!(encryption.hybrid);
 }
 
 /// Time is paused, so this takes none.

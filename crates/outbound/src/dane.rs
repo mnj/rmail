@@ -16,6 +16,7 @@
 //! DANE to apply. A resolver that does not validate never sets AD, so DANE
 //! never applies and nothing is deferred because of it.
 
+use crate::hybrid::{self, HelloRefused, KeyExchange, Watched};
 use anyhow::{Result, bail};
 use hickory_resolver::proto::op::{Edns, Message, Query, ResponseCode};
 use hickory_resolver::proto::rr::{Name, RData, Record, RecordType};
@@ -141,6 +142,10 @@ pub(crate) enum TlsAuth {
 static NAME_SERVERS: OnceCell<Vec<IpAddr>> = OnceCell::const_new();
 const DNS_TIMEOUT: Duration = Duration::from_secs(10);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long a server may stay silent before the hybrid key exchange is taken
+/// to be the reason. One that is only slow has all the time it had before on
+/// the second try.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 30 });
 
 async fn name_servers() -> Result<&'static [IpAddr]> {
     NAME_SERVERS
@@ -343,12 +348,14 @@ fn chain_anchored_at(
 }
 
 /// Run the client TLS handshake on `stream` and authenticate the peer as
-/// `requirement` demands.
+/// `requirement` demands. Fails with [`HelloRefused`] when the hybrid key
+/// exchange may be what the server does not get on with.
 pub(crate) async fn connect<S>(
     stream: S,
     host: &str,
     requirement: TlsRequirement<'_>,
-) -> Result<(SslStream<S>, TlsAuth)>
+    key_exchange: KeyExchange,
+) -> Result<(SslStream<Watched<S>>, TlsAuth)>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -357,12 +364,32 @@ where
     // Verification happens after the handshake so opportunistic sessions
     // still encrypt with self-signed or mismatched certificates.
     builder.set_verify(SslVerifyMode::NONE);
+    hybrid::restrict(&mut builder, key_exchange)?;
     let ssl = builder.build().configure()?.into_ssl(host)?;
+    let (stream, first) = Watched::new(stream);
     let mut tls = SslStream::new(ssl, stream)?;
-    tokio::time::timeout(HANDSHAKE_TIMEOUT, Pin::new(&mut tls).connect())
-        .await
-        .map_err(|_| anyhow::anyhow!("TLS handshake with {host} timed out"))?
-        .map_err(|error| anyhow::anyhow!("TLS handshake with {host} failed: {error}"))?;
+    let with_hybrid = hybrid::is_offered(key_exchange);
+    let handshake = async {
+        let mut handshake = std::pin::pin!(Pin::new(&mut tls).connect());
+        if with_hybrid {
+            match tokio::time::timeout(ANSWER_TIMEOUT, &mut handshake).await {
+                Err(_) if !first.is_refusal() => {}
+                ended => return ended,
+            }
+        }
+        tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake).await
+    };
+    let failure = match handshake.await {
+        Ok(Ok(())) => None,
+        Ok(Err(error)) => Some(format!("TLS handshake with {host} failed: {error}")),
+        Err(_) => Some(format!("TLS handshake with {host} timed out")),
+    };
+    if let Some(failure) = failure {
+        if with_hybrid && first.is_refusal() {
+            return Err(HelloRefused(failure).into());
+        }
+        bail!(failure);
+    }
 
     let pkix = tls.ssl().verify_result();
     let auth = match requirement {
@@ -403,7 +430,12 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_server_that_goes_silent_in_the_handshake_is_given_up_on() {
         let (client, _server) = tokio::io::duplex(64 * 1024);
-        let attempt = connect(client, "mx.example.test", TlsRequirement::Opportunistic);
+        let attempt = connect(
+            client,
+            "mx.example.test",
+            TlsRequirement::Opportunistic,
+            KeyExchange::Default,
+        );
         let error = tokio::time::timeout(2 * HANDSHAKE_TIMEOUT, attempt)
             .await
             .expect("the handshake has a time limit")
@@ -587,9 +619,14 @@ mod tests {
             let mut tls = SslStream::new(ssl, server).unwrap();
             Pin::new(&mut tls).accept().await.unwrap();
         });
-        let (_tls, auth) = connect(client, "mx.example.test", TlsRequirement::Opportunistic)
-            .await
-            .unwrap();
+        let (_tls, auth) = connect(
+            client,
+            "mx.example.test",
+            TlsRequirement::Opportunistic,
+            KeyExchange::Default,
+        )
+        .await
+        .unwrap();
         assert_eq!(auth, TlsAuth::Unauthenticated);
         server.await.unwrap();
 
@@ -606,9 +643,14 @@ mod tests {
             let _ = Pin::new(&mut tls).accept().await;
         });
         let records = [record(3, 1, &server_cert)];
-        let (_tls, auth) = connect(client, "mx.example.test", TlsRequirement::Dane(&records))
-            .await
-            .unwrap();
+        let (_tls, auth) = connect(
+            client,
+            "mx.example.test",
+            TlsRequirement::Dane(&records),
+            KeyExchange::Default,
+        )
+        .await
+        .unwrap();
         assert_eq!(auth, TlsAuth::Dane);
         server.await.unwrap();
     }
