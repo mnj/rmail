@@ -1947,8 +1947,12 @@ under **Encryption** in webmail. Nothing needs enabling.
 - Whether a message is to be signed or encrypted, and with which kind of key, is kept with its draft
   and holds until the message is sent or its author changes it: on another device, after an undone or
   cancelled sending, and after another program has edited the draft (webmail says so then). When it
-  is not known any more what was chosen, webmail asks before it sends. When the chosen kind of key is
-  gone, or the keys cannot be loaded, nothing is sent.
+  is not known any more what was chosen, webmail asks before it sends. What was chosen for a draft
+  that is gone is remembered for 30 days, to recognise it when it comes back changed. When the chosen
+  kind of key is gone, or the keys cannot be loaded, nothing is sent.
+- When a draft is open in two windows and one of them chooses more protection, the other one sends
+  nothing before its user has been told. A page that was loaded before an update that brought this
+  cannot send a draft that is to be signed or encrypted; it asks to be loaded again.
 - A draft is stored unencrypted until the message is sent, also that of a message to be encrypted;
   webmail says so beside the choice. The draft goes away when the message is sent. While the mailbox
   is busy that is tried again for about half an hour, as is keeping the copy in Sent, and the user is

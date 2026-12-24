@@ -166,6 +166,11 @@ mod tests {
         assert_eq!(without_private(b"Bcc: a@x.test\n\nhi\n"), b"\nhi\n");
         assert_eq!(without_private(b"To: a\nBcc: b"), b"To: a\n");
         assert_eq!(without_private(b""), b"");
+        // How a draft is to be protected is nobody else's business either.
+        assert_eq!(
+            without_private(b"x-rmail-draft-PROTECTION : encrypt;\r\n pgp\r\nTo: b\r\n\r\nX-Rmail-Draft-Protection: x"),
+            b"To: b\r\n\r\nX-Rmail-Draft-Protection: x"
+        );
         // Without headers, and mixed line ends.
         assert_eq!(without_private(b"\r\nBcc: x\r\n"), b"\r\nBcc: x\r\n");
         assert_eq!(without_private(b"Bcc : a\r\nTo: b\n\r\nx"), b"To: b\n\r\nx");

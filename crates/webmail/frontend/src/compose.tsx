@@ -5,11 +5,11 @@ import { FileListing, Linked, uploadAsLink } from './filelinks';
 import { Crypto } from './crypto/hook';
 import { Chosen, Technology, encrypts, protect, technologies } from './crypto/compose';
 import { cleanHtml, fetchRaw } from './crypto/content';
-import { changedNote, isSealed, openDraft, protectionOf, uploadsOf } from './crypto/draft';
+import { Protection, changedInWindow, changedNote, isSealed, openDraft, protectionOf, uploadsOf } from './crypto/draft';
 import { REWRITE_STYLES, RewriteStyle, assist, attachTextareaGhost, ghostTextPlugin, insertIntoTextarea } from './assist';
 import { EditorHandle, EditorPlugin, RichEditor, escapeHtml, textToHtml } from './editor';
 import {
-  Api, Attachment, ComposePrefs, Contact, Identity, MessageDetail, SendResult, addressList, addressParts, formatAddress, formatFullDate, formatSize, otherRecipients, splitAddress, trimLines,
+  Api, ApiError, Attachment, ComposePrefs, Contact, Identity, MessageDetail, SendResult, addressList, addressParts, formatAddress, formatFullDate, formatSize, otherRecipients, splitAddress, trimLines,
 } from './types';
 import { Stored, Upload, filesAfterSave } from './draftfiles';
 import { answerTo } from './mail/sender';
@@ -306,6 +306,17 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
   const [security, setSecurity] = useState<Chosen>(typed?.security ?? seed.security ?? 'none');
   /** The kind of key it was chosen with; another one is only used when the user says so. */
   const [technology, setTechnology] = useState<Technology | null>(typed ? typed.technology : seed.technology ?? null);
+  /** What there is to say about a draft that was changed elsewhere. */
+  const [changed, setChanged] = useState(seed.changed);
+  /** What was chosen in another window, once the user is told. */
+  const seen = useRef<Protection | undefined>(undefined);
+  /** Another window has saved the draft since, to be protected more than here: that counts until the user says otherwise. */
+  function takeOver(theirs: Protection) {
+    seen.current = theirs;
+    setSecurity(theirs.security);
+    setTechnology(theirs.technology);
+    setChanged(changedInWindow(theirs));
+  }
   const gone = kinds.length > 0 && technology !== null && !kinds.includes(technology);
   const defaultIdentity = identities.find((i) => i.email.toLowerCase() === from.toLowerCase()) || identities[0];
   const [identityId, setIdentityId] = useState(typed?.identityId ?? (defaultIdentity?.id || ''));
@@ -456,7 +467,7 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
     attachments: uploads.map(({ filename, content_type, data }) => ({ filename, content_type, data })),
     stored_attachments: stored.map(({ folder, uid, index }) => ({ folder, uid, index })),
     source: seed.source, draft_uid: draftUid, draft_uidvalidity: draft.uidvalidity,
-    protection: { security, technology },
+    protection: { security, technology }, seen_protection: seen.current,
   });
 
   const maxBytes = prefs.max_attachment_bytes ?? DEFAULT_MAX_BYTES;
@@ -528,6 +539,8 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
       onSent(result, draftUid, problem);
       onClose(result.scheduled || problem ? undefined : 'Message sent');
     } catch (err) {
+      const theirs = err instanceof ApiError && err.status === 409 ? err.more?.draft_protection : undefined;
+      if (theirs) takeOver(protectionOf({ draft_protection: theirs as MessageDetail['draft_protection'] }));
       if ((err as Error).message !== 'cancelled') setError((err as Error).message);
     } finally {
       setBusy(null);
@@ -561,8 +574,9 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
   async function storeDraft(away: boolean) {
     const at = revision.current;
     const sent = { stored, uploads };
-    const saved = await api<{ folder: string; uid: number }>('/api/drafts', { method: 'POST', body: JSON.stringify(payload()) });
+    const saved = await api<{ folder: string; uid: number; changed_elsewhere?: MessageDetail['draft_protection'] | null }>('/api/drafts', { method: 'POST', body: JSON.stringify(payload()) });
     drafts.add(`${saved.uid}/${saved.folder}`);
+    if (saved.changed_elsewhere) takeOver(protectionOf({ draft_protection: saved.changed_elsewhere }));
     onSent(undefined, draftUid);
     if (away && at === revision.current) {
       savedRevision.current = at;
@@ -808,7 +822,7 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
       )}
       {dragging && <div className="drop-hint" aria-hidden="true"><Paperclip size={18} />Drop files to attach (images dropped in the text are placed inline)</div>}
       {error && <p className="error compose-error" role="alert">{error}</p>}
-      {(seed.changed || encrypts(security)) && <p className="draft-note" id={draftNoteId}>{seed.changed} {encrypts(security) && 'The draft is kept unencrypted until you send.'}</p>}
+      {(changed || encrypts(security)) && <p className="draft-note" id={draftNoteId} role={seen.current && 'status'}>{changed} {encrypts(security) && 'The draft is kept unencrypted until you send.'}</p>}
       <footer>
         <span className="send-group menu-anchor">
           <button className="primary" disabled={busy !== null || linking !== null} onClick={() => send()} title={`Send (${mod}Enter)`}><Send size={14} />{busy === 'send' ? 'Sending…' : 'Send'}</button>
@@ -841,7 +855,7 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
         {(kinds.length > 0 || security !== 'none') && (
           <span className={`compose-security ${security !== 'none' ? 'on' : ''}`}>
             <Lock size={14} aria-hidden="true" />
-            <select aria-label="Sign or encrypt" value={security} aria-describedby={seed.changed || encrypts(security) ? draftNoteId : undefined} onChange={(e) => {
+            <select aria-label="Sign or encrypt" value={security} aria-describedby={changed || encrypts(security) ? draftNoteId : undefined} onChange={(e) => {
               setSecurity(e.target.value as Chosen);
               setTechnology(technology ?? kinds[0] ?? null);
               touch();

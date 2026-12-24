@@ -131,6 +131,31 @@ impl Choice {
     }
 }
 
+impl Noted {
+    /// Nothing is known to be missing from `message`, as it is to be sent.
+    pub fn is_done(&self, message: &[u8]) -> bool {
+        match self {
+            Noted::Choice(choice) => choice.is_done(message),
+            Noted::Unclear => is_signed(message) || is_encrypted(message),
+        }
+    }
+
+    /// Whether what is sent like this is protected as much as `other` says.
+    /// Nothing is sent while it is not clear.
+    pub fn covers(&self, other: Noted) -> bool {
+        let security = |noted| match noted {
+            Noted::Choice(choice) => Some(choice.security),
+            Noted::Unclear => None,
+        };
+        match (security(*self), security(other)) {
+            (None, _) | (_, Some(Security::None)) => true,
+            (Some(Security::None), _) => false,
+            (Some(Security::Sign), other) => matches!(other, None | Some(Security::Sign)),
+            (Some(Security::Encrypt | Security::SignEncrypt), _) => true,
+        }
+    }
+}
+
 /// Of the message as a whole: a text can quote an armored block.
 pub fn is_encrypted(message: &[u8]) -> bool {
     matches!(
@@ -192,12 +217,10 @@ impl std::error::Error for NotDone {}
 /// `message` as it may be sent: without the field, and only when what it says
 /// has been done.
 pub fn for_sending(message: Vec<u8>) -> Result<Vec<u8>, NotDone> {
-    let done = match noted(&message) {
-        None => return Ok(message),
-        Some(Noted::Choice(choice)) => choice.is_done(&message),
-        Some(Noted::Unclear) => is_signed(&message) || is_encrypted(&message),
+    let Some(noted) = noted(&message) else {
+        return Ok(message);
     };
-    if done {
+    if noted.is_done(&message) {
         Ok(without(message))
     } else {
         Err(NotDone)
@@ -244,6 +267,23 @@ mod tests {
                 technology: Some(Technology::Smime),
             }))
         );
+    }
+
+    #[test]
+    fn only_as_much_or_more_covers_a_choice() {
+        let noted = |name: &str| name.parse().map_or(Noted::Unclear, Noted::Choice);
+        for (one, covered) in [
+            ("none", &["none"][..]),
+            ("sign", &["none", "sign", "ask"]),
+            ("encrypt; pgp", &["none", "sign", "encrypt; smime", "ask"]),
+            ("sign-encrypt", &["none", "sign", "encrypt; smime", "ask"]),
+            ("ask", &["none", "sign", "encrypt; smime", "ask"]),
+        ] {
+            for other in ["none", "sign", "encrypt; smime", "ask"] {
+                let wanted = covered.contains(&other);
+                assert_eq!(noted(one).covers(noted(other)), wanted, "{one}, {other}");
+            }
+        }
     }
 
     #[test]

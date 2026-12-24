@@ -10,12 +10,14 @@ use std::path::Path;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
+use rmail_common::draft_protection::Noted;
 use rmail_common::imap_state::{self, Listed};
 use rmail_common::sqlite_pool::is_busy;
 use rmail_common::{compose_store, folder_view, maildir};
 
 use super::draft_choices::{self, Drafts};
 use super::{Session, Shared, blocking};
+use crate::busy;
 use crate::outgoing::{keep_copy, mark_source, special_folder};
 
 /// Seconds between the tries, together half an hour.
@@ -28,7 +30,50 @@ pub(super) struct OldDraft {
     pub uidvalidity: Option<u64>,
 }
 
+/// What was chosen for the draft that a window has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Chosen {
+    /// For that one, as it is there.
+    Here(Option<Noted>),
+    /// It is gone or was replaced: for the one that came after it.
+    Since(Option<Noted>),
+}
+
 impl OldDraft {
+    /// What was chosen for it, whatever the window says; `message` is what the
+    /// window makes of it. What cannot be known is unclear. A window that does
+    /// not say what it knows is `silent`.
+    pub(super) fn chosen(
+        &self,
+        drafts: Drafts,
+        message: &[u8],
+        silent: bool,
+    ) -> anyhow::Result<Chosen> {
+        let chosen = self.look_up(drafts, message, silent);
+        Ok(match busy::optional(chosen)? {
+            Some(Chosen::Since(None)) if silent => Chosen::Since(Some(Noted::Unclear)),
+            Some(chosen) => chosen,
+            None => Chosen::Since(Some(Noted::Unclear)),
+        })
+    }
+
+    fn look_up(&self, drafts: Drafts, message: &[u8], silent: bool) -> anyhow::Result<Chosen> {
+        let (root, domain, local) = (drafts.root, drafts.domain, drafts.local);
+        let (folder, there) =
+            folder_view::message_by_uid(root, domain, local, drafts.folder, self.uid)?;
+        let same = self
+            .uidvalidity
+            .is_none_or(|seen| seen == folder.uidvalidity);
+        if let Some(there) = there.filter(|there| same && !draft_choices::is_replaced(there)) {
+            let bytes = maildir::read_message_file(&there.path)?;
+            let chosen = draft_choices::chosen_for(drafts, self.uid, &bytes)?;
+            return Ok(Chosen::Here(chosen));
+        }
+        let id = (self.uidvalidity, self.uid);
+        let chosen = draft_choices::since(drafts, id, message, silent)?;
+        Ok(Chosen::Since(chosen))
+    }
+
     /// Delete it, with what is kept about it. It is no error when it is gone,
     /// or Drafts is another folder by now.
     pub(super) fn delete(&self, drafts: Drafts) -> anyhow::Result<()> {

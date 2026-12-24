@@ -1713,7 +1713,25 @@ async fn message_detail(
                 local: &session.localpart,
                 folder: &folder,
             };
-            draft_choices::of_draft(drafts, uid, &bytes)?
+            let of_draft = draft_choices::of_draft(drafts, uid, &bytes)?;
+            if of_draft
+                .as_ref()
+                .is_some_and(draft_choices::DraftProtection::is_found_out)
+            {
+                // Reading does not wait for whoever is writing.
+                let (state, session) = (state.clone(), session.clone());
+                let (folder, bytes) = (folder.clone(), bytes.clone());
+                tokio::task::spawn_blocking(move || {
+                    let drafts = draft_choices::Drafts {
+                        root: &state.mail_root,
+                        domain: &session.domain,
+                        local: &session.localpart,
+                        folder: &folder,
+                    };
+                    draft_choices::settle(drafts, uid, &bytes)
+                });
+            }
+            of_draft
         } else {
             draft_choices::said_in(&bytes)
         };

@@ -1,7 +1,7 @@
 import { beforeAll, describe, expect, test } from 'bun:test';
 import * as openpgp from 'openpgp';
 import type { MessageDetail } from '../types';
-import { changedNote, openDraft, protectionOf, uploadsOf } from './draft';
+import { changedInWindow, changedNote, openDraft, protectionOf, uploadsOf } from './draft';
 import type { Crypto } from './hook';
 import type { CryptoState } from './keys';
 import { pgpEncryptedEntity } from './mime';
@@ -35,7 +35,12 @@ test('that another program changed a draft is said', () => {
   expect(changedNote({})).toBeUndefined();
   expect(changedNote({ draft_protection: said('encrypt', 'pgp') })).toBeUndefined();
   expect(changedNote({ draft_protection: said('sign-encrypt', 'pgp', true) })).toContain('It was to be signed and encrypted');
-  expect(changedNote({ draft_protection: said('ask', null, true) })).toContain('Choose beside Send');
+  expect(changedNote({ draft_protection: said('ask', null, true) })).toContain('Choose how to protect it before you send it');
+});
+
+test('that another window changed a draft is said, with what was chosen there', () => {
+  expect(changedInWindow({ security: 'encrypt', technology: 'pgp' })).toContain('It was to be encrypted there, and that is chosen now');
+  expect(changedInWindow({ security: 'ask', technology: null })).toContain('Choose how to protect it before you send it');
 });
 
 describe('a message that was taken back', () => {
@@ -64,6 +69,18 @@ describe('a message that was taken back', () => {
     await expect(opening({})).rejects.toThrow('it needs your passphrase. It is still in Drafts.');
     await expect(opening({ state: null, latest: async () => { throw new Error('busy'); } })).rejects.toThrow('your keys could not be loaded. It is still in Drafts.');
     await expect(opening({ state: { storage: 'browser', keys: [], publicKeys: [] } })).rejects.toThrow('It is still in Drafts.');
+  });
+
+  test('is not opened when it would lose what stands beside the signed part', async () => {
+    const { unlock } = await import('./keys');
+    const signed = (beside: string) => ['Content-Type: multipart/signed; micalg=pgp-sha512; protocol="application/pgp-signature"; boundary=s', '',
+      '--s', 'Content-Type: text/plain', '', 'Hello', '--s', 'Content-Type: application/pgp-signature', '', '-----BEGIN PGP SIGNATURE-----', '', 'AAAA', '-----END PGP SIGNATURE-----', `${beside}--s--`, ''].join('\r\n');
+    const opening = async (beside: string) => {
+      const entity = pgpEncryptedEntity(await pgp.encrypt(signed(beside), [await pgp.publicOf(key)], null));
+      return openDraft(crypto({ ask: async (own) => { await unlock(own, 'phrase'); return true; } }), message, async () => `From: Al <al@y.test>\r\n${entity}`);
+    };
+    expect((await opening('')).shown.text.trim()).toBe('Hello');
+    await expect(opening('--s\r\nContent-Type: text/plain\r\n\r\nAdded.\r\n')).rejects.toThrow('it is not one that was written here. It is still in Drafts.');
   });
 
   test('is written on with all that was in it', async () => {

@@ -71,6 +71,35 @@ impl Mailbox {
         imap_state::delete_message_by_uid(root, D, L, "Drafts", uid).unwrap();
     }
 
+    /// What is kept in place of a draft that says nothing.
+    fn sql(&self, sql: &str) {
+        let conn = rusqlite::Connection::open(self.index()).unwrap();
+        conn.busy_timeout(Duration::from_secs(20)).unwrap();
+        conn.execute_batch(sql).unwrap();
+    }
+
+    fn kept(&self) -> i64 {
+        let conn = rusqlite::Connection::open(self.index()).unwrap();
+        conn.query_row("SELECT COUNT(*) FROM draft_choices", [], |row| row.get(0))
+            .unwrap()
+    }
+
+    /// What is found out about a draft is kept in the background.
+    async fn settled(&self, uid: u64) {
+        for _ in 0..200 {
+            let conn = rusqlite::Connection::open(self.index()).unwrap();
+            let sql = "SELECT EXISTS (SELECT 1 FROM draft_choices WHERE uid = ?1 AND asked = 1)";
+            if conn
+                .query_row(sql, [uid as i64], |row| row.get(0))
+                .unwrap_or(false)
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("{uid} is not settled");
+    }
+
     /// The messages in a folder, by UID.
     fn all(&self, folder: &str) -> Vec<(u64, Vec<u8>)> {
         let root = &self.state().mail_root;
@@ -184,7 +213,7 @@ async fn another_program_that_changes_a_draft_does_not_lose_it() {
         mailbox.remove(new);
         assert_eq!(mailbox.protection(newer).await, *wanted, "{headers}");
     }
-    // Two of them that differ.
+    // It comes from the one that was gone when it was found out, not from another.
     let mailbox = Mailbox::new();
     let one = mailbox.save("Boats", encrypt(), None).await;
     let two = mailbox
@@ -193,6 +222,17 @@ async fn another_program_that_changes_a_draft_does_not_lose_it() {
     let new = mailbox.store("Subject: Boats\r\n");
     mailbox.remove(one);
     assert_eq!(mailbox.protection(new).await, kept);
+    mailbox.settled(new).await;
+    mailbox.remove(two);
+    assert_eq!(mailbox.protection(new).await, kept);
+    // Two of them that differ.
+    let mailbox = Mailbox::new();
+    let one = mailbox.save("Boats", encrypt(), None).await;
+    let two = mailbox
+        .save("Boats", json!({ "security": "sign" }), None)
+        .await;
+    let new = mailbox.store("Subject: Boats\r\n");
+    mailbox.remove(one);
     mailbox.remove(two);
     assert_eq!(mailbox.protection(new).await, says("ask", None, true));
     // Once its author has decided, and after deleting one, that is over.
@@ -392,6 +432,8 @@ async fn a_message_that_is_taken_back_is_to_be_protected_as_before() {
         assert_eq!(opened["draft_protection"], wanted);
         assert_eq!(opened["bcc"], "hidden@b.test");
         mailbox.remove(uid);
+        // The next is not taken for this one.
+        mailbox.sql("DELETE FROM draft_choices");
     }
     assert!(received.try_recv().is_err(), "sent");
 }
@@ -465,4 +507,357 @@ async fn a_busy_mailbox_does_not_say_that_nothing_was_chosen() {
         mailbox.protection(new).await,
         says("encrypt", Some("pgp"), true)
     );
+}
+
+/// A message to Bob as the browser sends it, with more fields.
+fn to_bob(more: Value) -> Value {
+    let mut message = json!({ "to": ["bob@b.test"], "subject": "Boats", "text": "Hello." });
+    let fields = message.as_object_mut().unwrap();
+    fields.extend(more.as_object().unwrap().clone());
+    message
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_of_yesterday_does_not_send_a_draft_as_it_is() {
+    let (mailbox, mut received) = sending().await;
+    let refused = async |uid: u64| {
+        for more in [
+            json!({}),
+            json!({ "delay": 30 }),
+            json!({ "send_at": chrono::Utc::now().timestamp() + 600 }),
+        ] {
+            let mut message = to_bob(more);
+            message["draft_uid"] = uid.into();
+            let answer = mailbox.ask("POST", "/api/send", message).await;
+            let said = String::from_utf8_lossy(&answer.body).into_owned();
+            assert_eq!(answer.status, 422, "{said}");
+            assert!(said.contains("load the page again"), "{said}");
+        }
+        let scheduled = parse(&mailbox.ask("GET", "/api/scheduled", Value::Null).await);
+        assert_eq!(scheduled, json!([]));
+    };
+    for (security, entity) in [
+        ("encrypt", ENCRYPTED),
+        ("sign-encrypt", ENCRYPTED),
+        ("sign", SIGNED),
+        ("ask", ENCRYPTED),
+    ] {
+        let uid = mailbox
+            .save("Boats", json!({ "security": security }), None)
+            .await;
+        refused(uid).await;
+        assert!(mailbox.all("Drafts").iter().any(|(one, _)| *one == uid));
+        // Saved by that page it stays what it was.
+        let draft = to_bob(json!({ "draft_uid": uid }));
+        let saved = parse(&mailbox.ask("POST", "/api/drafts", draft).await);
+        let saved = saved["uid"].as_u64().unwrap();
+        assert_eq!(mailbox.protection(saved).await, says(security, None, false));
+        refused(saved).await;
+        // With the one that is gone it goes by the one that came after it.
+        refused(uid).await;
+        let draft = to_bob(json!({ "draft_uid": uid }));
+        let again = parse(&mailbox.ask("POST", "/api/drafts", draft).await);
+        let again = again["uid"].as_u64().unwrap();
+        assert_eq!(mailbox.protection(again).await, says(security, None, false));
+        mailbox.remove(saved);
+        // The page could sign and encrypt.
+        let sent = to_bob(json!({ "draft_uid": again, "entity": entity }));
+        parse(&mailbox.ask("POST", "/api/send", sent).await);
+        assert!(received.recv().await.unwrap().1.contains("AAAA"));
+        assert_eq!(mailbox.all("Drafts").len(), 0);
+        mailbox.sql("DELETE FROM draft_choices");
+    }
+    // One that another program wrote anew, and one that cannot be known.
+    let old = mailbox
+        .save("Boats", json!({ "security": "encrypt" }), None)
+        .await;
+    let new = mailbox.store("Subject: Boats\r\n");
+    mailbox.remove(old);
+    refused(new).await;
+    mailbox.sql("DROP TABLE draft_choices; CREATE TABLE draft_choices (other)");
+    assert_eq!(mailbox.protection(new).await, says("ask", None, true));
+    refused(new).await;
+    refused(new + 100).await;
+    mailbox.sql("DROP TABLE draft_choices");
+    refused(new + 100).await;
+    // Another draft that has the number now does not speak for it.
+    let other = mailbox
+        .save("Boats", json!({ "security": "none" }), None)
+        .await;
+    let message = to_bob(json!({ "draft_uid": other, "draft_uidvalidity": 1 }));
+    let answer = mailbox.ask("POST", "/api/send", message).await;
+    assert_eq!(answer.status, 422);
+    // Any other goes as before.
+    let none = mailbox
+        .save("Boats", json!({ "security": "none" }), None)
+        .await;
+    let before = mailbox.save("Boats", Value::Null, None).await;
+    for uid in [none, before, new] {
+        parse(
+            &mailbox
+                .ask("POST", "/api/send", to_bob(json!({ "draft_uid": uid })))
+                .await,
+        );
+        assert!(received.recv().await.unwrap().1.contains("Hello."));
+    }
+    assert!(received.try_recv().is_err(), "sent");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_window_is_told_what_another_one_chose() {
+    let (mailbox, mut received) = sending().await;
+    let none = || json!({ "security": "none", "technology": null });
+    let encrypt = || json!({ "security": "encrypt", "technology": "pgp" });
+    let first = mailbox.save("Boats", none(), None).await;
+    let second = mailbox.save("Boats", encrypt(), Some(first)).await;
+    let theirs = says("encrypt", Some("pgp"), true);
+
+    for more in [
+        json!({}),
+        json!({ "delay": 30 }),
+        json!({ "seen_protection": none() }),
+    ] {
+        let mut message = to_bob(more);
+        message["draft_uid"] = first.into();
+        message["protection"] = none();
+        let answer = mailbox.ask("POST", "/api/send", message).await;
+        assert_eq!(answer.status, 409);
+        let said: Value = serde_json::from_slice(&answer.body).unwrap();
+        assert_eq!(said["draft_protection"], theirs);
+        assert!(
+            said["error"]
+                .as_str()
+                .unwrap()
+                .contains("in another window"),
+            "{said}"
+        );
+    }
+    assert!(received.try_recv().is_err(), "sent");
+    // Saving loses neither text, and keeps the choice until the user has seen it.
+    let draft = |more: Value| {
+        let mut draft = to_bob(more);
+        draft["draft_uid"] = first.into();
+        draft["protection"] = none();
+        draft
+    };
+    let saved = parse(&mailbox.ask("POST", "/api/drafts", draft(json!({}))).await);
+    assert_eq!(saved["changed_elsewhere"], theirs);
+    let third = saved["uid"].as_u64().unwrap();
+    assert_eq!(
+        mailbox.protection(third).await,
+        says("encrypt", Some("pgp"), false)
+    );
+    assert_eq!(mailbox.all("Drafts").len(), 2);
+    let seen = draft(json!({ "seen_protection": encrypt() }));
+    let saved = parse(&mailbox.ask("POST", "/api/drafts", seen).await);
+    assert_eq!(saved["changed_elsewhere"], Value::Null);
+    let fourth = saved["uid"].as_u64().unwrap();
+    assert_eq!(mailbox.protection(fourth).await, says("none", None, false));
+    mailbox.remove(fourth);
+    mailbox.remove(third);
+
+    // What is not like it, what is as good, and what the user has decided.
+    let send = async |mut message: Value| {
+        message["draft_uid"] = first.into();
+        parse(&mailbox.ask("POST", "/api/send", message).await);
+    };
+    send(json!({ "to": ["ann@a.test"], "subject": "Trains", "text": "Hello.", "protection": none() })).await;
+    send(to_bob(
+        json!({ "protection": encrypt(), "entity": ENCRYPTED }),
+    ))
+    .await;
+    send(to_bob(
+        json!({ "protection": none(), "seen_protection": encrypt() }),
+    ))
+    .await;
+    for _ in 0..3 {
+        received.recv().await.unwrap();
+    }
+    assert!(
+        mailbox.all("Drafts").iter().any(|(uid, _)| *uid == second),
+        "the other's draft"
+    );
+    // In a folder of drafts that was made anew too.
+    let mut message = to_bob(json!({ "protection": none(), "draft_uidvalidity": 1 }));
+    message["draft_uid"] = (second + 50).into();
+    assert_eq!(mailbox.ask("POST", "/api/send", message).await.status, 409);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_kept_is_asked_about_once_and_not_for_ever() {
+    let encrypt = || json!({ "security": "encrypt", "technology": "pgp" });
+    let ask = says("ask", None, true);
+    let mailbox = Mailbox::new();
+    let gone = mailbox.save("Boats", encrypt(), None).await;
+    mailbox.remove(gone);
+    let one = mailbox.store("Subject: Trains\r\n");
+    assert_eq!(mailbox.protection(one).await, ask);
+    mailbox.settled(one).await;
+    // Not for the next, but for that one as long as it is there.
+    let two = mailbox.store("Subject: Planes\r\n");
+    assert_eq!(mailbox.protection(two).await, Value::Null);
+    assert_eq!(mailbox.protection(one).await, ask);
+    // And for what another program makes of it.
+    let changed = mailbox.store("To: ann@a.test\r\nSubject: Trains\r\n");
+    mailbox.remove(one);
+    assert_eq!(mailbox.protection(changed).await, ask);
+    mailbox.settled(changed).await;
+    // The one that it really is may still come.
+    let itself = mailbox.store("Subject: Boats\r\n");
+    let kept = says("encrypt", Some("pgp"), true);
+    assert_eq!(mailbox.protection(itself).await, kept);
+    mailbox.settled(itself).await;
+    let like_it = mailbox.store("Subject: Boats\r\n");
+    assert_eq!(mailbox.protection(like_it).await, Value::Null);
+
+    // After a month a draft that is gone does not come back, and one that is
+    // found out stays that.
+    mailbox.sql("UPDATE draft_choices SET kept_at = kept_at - 31 * 86400");
+    assert_eq!(mailbox.protection(itself).await, kept);
+    mailbox.remove(itself);
+    let late = mailbox.store("Subject: Boats\r\n");
+    assert_eq!(mailbox.protection(late).await, Value::Null);
+    let there = mailbox.save("Ships", encrypt(), None).await;
+    assert_eq!(mailbox.kept(), 2, "that one, and one that is there");
+    // The month begins when it is not there any more.
+    mailbox.sql("UPDATE draft_choices SET kept_at = kept_at - 31 * 86400");
+    mailbox.save("Cars", encrypt(), None).await;
+    let changed = mailbox.store("Subject: Ships\r\n");
+    mailbox.remove(there);
+    assert_eq!(mailbox.protection(changed).await, kept);
+
+    // A folder that was made anew has none of them.
+    let mailbox = Mailbox::new();
+    for subject in ["Boats", "Trains"] {
+        mailbox.save(subject, encrypt(), None).await;
+    }
+    mailbox.sql("UPDATE draft_choices SET uidvalidity = uidvalidity + 1");
+    let first = mailbox.store("Subject: Planes\r\n");
+    assert_eq!(mailbox.protection(first).await, ask);
+    mailbox.settled(first).await;
+    let next = mailbox.store("Subject: Cars\r\n");
+    assert_eq!(mailbox.protection(next).await, Value::Null);
+    let itself = mailbox.store("Subject: Boats\r\n");
+    assert_eq!(mailbox.protection(itself).await, kept);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_draft_that_is_only_marked_as_deleted_was_replaced() {
+    let (mailbox, mut received) = sending().await;
+    let none = || json!({ "security": "none" });
+    let encrypt = json!({ "security": "encrypt" });
+    let old = mailbox.save("Boats", encrypt.clone(), None).await;
+    let new = mailbox.store("Subject: Boats\r\n");
+    let mark = |uid| {
+        let flags = vec!["\\Draft".to_string(), "\\Deleted".to_string()];
+        imap_state::set_uid_flags(&mailbox.state.mail_root, D, L, "Drafts", uid, flags).unwrap();
+    };
+    assert_eq!(mailbox.protection(new).await, Value::Null);
+    mark(old);
+    assert_eq!(mailbox.protection(new).await, says("encrypt", None, true));
+    // The window that has the one that was replaced is told.
+    let first = mailbox.save("Trains", none(), None).await;
+    mailbox.save("Trains", encrypt, None).await;
+    let message = json!({ "to": ["ann@a.test"], "subject": "Trains", "text": "Hello.", "protection": none(), "draft_uid": first });
+    mark(first);
+    let answer = mailbox.ask("POST", "/api/send", message).await;
+    assert_eq!(answer.status, 409);
+    assert!(received.try_recv().is_err(), "sent");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_so_many_drafts_are_kept_in_mind() {
+    let mailbox = Mailbox::new();
+    let first = mailbox
+        .save("Boats", json!({ "security": "encrypt" }), None)
+        .await;
+    mailbox.sql(&format!(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 199)
+         INSERT INTO draft_choices SELECT uidvalidity, uid + 1000 + i, choice, '', '', 'x', '', kept_at, 0
+         FROM draft_choices, n WHERE uid = {first}"
+    ));
+    assert_eq!(mailbox.kept(), 200);
+    let last = mailbox
+        .save("Trains", json!({ "security": "encrypt" }), None)
+        .await;
+    assert_eq!(mailbox.kept(), 200);
+    // The oldest is gone, and says it itself.
+    let conn = rusqlite::Connection::open(mailbox.index()).unwrap();
+    let uids = |uid: u64| -> i64 {
+        let sql = "SELECT COUNT(*) FROM draft_choices WHERE uid = ?1";
+        conn.query_row(sql, [uid as i64], |row| row.get(0)).unwrap()
+    };
+    assert_eq!((uids(first), uids(last)), (0, 1));
+    assert_eq!(
+        mailbox.protection(first).await,
+        says("encrypt", None, false)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_draft_that_was_meant_is_deleted() {
+    let (mailbox, mut received) = sending().await;
+    let protection = json!({ "security": "encrypt" });
+    let uid = mailbox.save("Boats", protection.clone(), None).await;
+    let (folder, _) = imap_state::load_folder(&mailbox.state.mail_root, D, L, "Drafts").unwrap();
+    // The number of a folder that was there before.
+    let message = |uidvalidity: u64| {
+        to_bob(json!({
+            "protection": protection, "entity": ENCRYPTED, "draft_uid": uid, "draft_uidvalidity": uidvalidity,
+        }))
+    };
+    let other = message(folder.uidvalidity + 1);
+    parse(&mailbox.ask("POST", "/api/drafts", other.clone()).await);
+    assert!(mailbox.all("Drafts").iter().any(|(one, _)| *one == uid));
+    parse(&mailbox.ask("POST", "/api/send", other).await);
+    assert!(mailbox.all("Drafts").iter().any(|(one, _)| *one == uid));
+    parse(
+        &mailbox
+            .ask("POST", "/api/send", message(folder.uidvalidity))
+            .await,
+    );
+    assert!(mailbox.all("Drafts").iter().all(|(one, _)| *one != uid));
+    for _ in 0..2 {
+        received.recv().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_left_to_do_is_not_done_in_another_account() {
+    let (mailbox, mut received) = sending().await;
+    let protection = json!({ "security": "encrypt" });
+    let uid = mailbox.save("Boats", protection.clone(), None).await;
+    let held = hold_writes(&mailbox.index());
+    let message =
+        to_bob(json!({ "protection": protection, "entity": ENCRYPTED, "draft_uid": uid }));
+    let sent = parse(&mailbox.ask("POST", "/api/send", message).await);
+    assert_eq!(sent["tidied_later"], true);
+    received.recv().await.unwrap();
+    // One of the same name, with a draft of the same number.
+    without_log(&mailbox.index());
+    drop(held);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(mailbox.all("Drafts").len(), 1);
+    assert_eq!(mailbox.all("Sent").len(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_room_for_a_copy_only_a_readable_draft_of_an_encrypted_message_goes() {
+    for (security, entity, left) in [
+        ("none", None, 1),
+        ("sign", Some(SIGNED), 1),
+        ("encrypt", Some(ENCRYPTED), 0),
+    ] {
+        let (mailbox, mut received) = sending().await;
+        let protection = json!({ "security": security });
+        let uid = mailbox.save("Boats", protection.clone(), None).await;
+        imap_state::set_storage_quota(&mailbox.state.mail_root, D, L, Some(1)).unwrap();
+        let message =
+            to_bob(json!({ "protection": protection, "entity": entity, "draft_uid": uid }));
+        let sent = parse(&mailbox.ask("POST", "/api/send", message).await);
+        received.recv().await.unwrap();
+        assert_eq!(sent["saved_copy"], false, "{security}");
+        assert_eq!(sent["draft_left"], left == 1, "{security}");
+        assert_eq!(mailbox.all("Drafts").len(), left, "{security}");
+    }
 }

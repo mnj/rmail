@@ -1019,6 +1019,30 @@ const checks = {
     await other.page.reload(); await other.page.waitForSelector('.message-list .row');
     await edit(other.page); await intact(other.page, 'after another program');
     await other.page.waitForSelector('.compose .draft-note:has-text("Another program changed this draft. It was to be signed and encrypted")');
+    // A window that began with the draft before it was to be protected is told, once.
+    await page.keyboard.press('c'); await page.waitForSelector('.compose .editor-root');
+    await page.fill('.compose [aria-label=To]', 'bob@example.com'); await page.fill('.compose label:has-text("Subject") input', 'Sample windows');
+    await page.click('.compose .editor-root'); await page.keyboard.type(code); await close(page);
+    const third = await open(desktop);
+    for (const one of [page, third.page]) {
+      await go(one, '#/mail/INBOX', '.list-head h1:has-text("Inbox")'); await go(one, '#/mail/Drafts', '.list-head h1:has-text("Drafts")');
+      await openRow(one, 'Sample windows'); await one.click('.reader-actions button:has-text("Edit draft")'); await one.waitForSelector('.compose .editor-root');
+    }
+    await page.selectOption(security, 'encrypt'); await close(page);
+    const told = '.compose .draft-note:has-text("changed in another window. It was to be encrypted there, and that is chosen now")';
+    provoked = /status of 409/;
+    await third.page.click('.compose button:has-text("Send")'); await third.page.waitForSelector(told); provoked = null;
+    expect(await third.page.inputValue(security) === 'encrypt', 'what the other window chose is not chosen here');
+    expect((await third.page.textContent('.compose')).includes('Nothing was sent: this draft was changed in another window'), 'it is not said that nothing was sent');
+    await lookOver(third.page, false);
+    if (process.env.SHOTS) for (const [name, width, height] of [['wide', 1280, 860], ['phone', 390, 844]]) {
+      await third.page.setViewportSize({ width, height }); await settle(third.page, 300);
+      await third.page.screenshot({ path: `${process.env.SHOTS}/windows-${name}.png` });
+    }
+    // The user can decide against it.
+    await third.page.setViewportSize(desktop.viewport); await third.page.selectOption(security, 'none');
+    await third.page.click('.compose button:has-text("Send")'); await third.page.waitForSelector('.compose', { state: 'detached' });
+    await third.context.close();
     // Sent, taken back before it is out, and sent again.
     await other.page.click('.compose button:has-text("Send")');
     await other.page.fill('.dialog input[type=password]', 'demo phrase'); await other.page.click('.dialog button:text-is("Unlock")');

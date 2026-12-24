@@ -76,7 +76,7 @@ function usable(kinds: Technology[], chosen: Technology | null): Technology {
 
 /** The body to send for `payload`, signed and/or encrypted; fails when it cannot be, so that it is not sent as it is. */
 export async function protect(given: Crypto | undefined, payload: { bcc?: string[] }, security: Chosen, chosen: Technology | null, seen: Seen): Promise<string> {
-  if (security === 'ask') throw new Error('Choose beside Send whether to sign or encrypt this message, or “Not signed”. Nothing was sent.');
+  if (security === 'ask') throw new Error('Choose whether to sign or encrypt this message, or “Not signed”. Nothing was sent.');
   const state = given?.state ?? await given?.latest().catch(() => null);
   if (!given || !state) throw new Error('Your keys could not be loaded yet. Nothing was sent: try again in a moment, or choose “Not signed”.');
   const crypto = { ...given, state };

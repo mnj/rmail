@@ -435,7 +435,7 @@ mod tests {
     #[test]
     fn who_got_the_original_secretly_is_not_forwarded() {
         let original = [
-            &b"Bcc: hidden@remote.test,\r\n other@remote.test\r\nResent-Bcc: third@remote.test\r\n"
+            &b"Bcc: hidden@remote.test,\r\n other@remote.test\r\nResent-Bcc: third@remote.test\r\nX-Rmail-Draft-Protection: encrypt;\r\n pgp\r\n"
                 [..],
             ORIGINAL,
         ]

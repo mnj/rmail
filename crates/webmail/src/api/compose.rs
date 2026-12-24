@@ -19,8 +19,8 @@ use rmail_common::message_size::{max_attachment_bytes, max_message_bytes, megaby
 use rmail_common::{compose_store, folder_view, hold, imap_state};
 use serde::{Deserialize, Serialize};
 
-use super::after_sending::{self, Answered, OldDraft, Rest};
-use super::draft_choices::{self, Drafts, Requested};
+use super::after_sending::{self, Answered, Chosen, OldDraft, Rest};
+use super::draft_choices::{self, DraftProtection, Drafts, Requested};
 use super::{Session, Shared, blocking, internal_error};
 use crate::jmap::identity;
 use crate::outgoing::special_folder;
@@ -145,6 +145,79 @@ struct ComposeRequest {
     /// kept with a draft, and nothing is sent that is not protected like that.
     #[serde(default)]
     protection: Option<Requested>,
+    /// What was chosen in another window, if the user was told: `protection`
+    /// is what they decided after that.
+    #[serde(default)]
+    seen_protection: Option<Requested>,
+}
+
+/// How a message is to be protected, as the window has it that it comes from.
+struct Wanted {
+    /// `None` from a page that was loaded before the server knew of this.
+    chosen: Option<Noted>,
+    seen: Option<Noted>,
+}
+
+impl Wanted {
+    fn of(input: &ComposeRequest) -> Self {
+        Wanted {
+            chosen: input.protection.as_ref().map(Requested::noted),
+            seen: input.seen_protection.as_ref().map(Requested::noted),
+        }
+    }
+
+    /// What another window chose for the draft since, when this one has less
+    /// and its user does not know.
+    fn missed(&self, draft: Chosen) -> Option<Noted> {
+        let Chosen::Since(Some(theirs)) = draft else {
+            return None;
+        };
+        (self.seen != Some(theirs) && !self.chosen?.covers(theirs)).then_some(theirs)
+    }
+}
+
+/// Why a message is not sent that is not protected as was chosen.
+#[derive(Debug)]
+enum NotSent {
+    /// The page cannot say how it is to be protected.
+    OldPage,
+    ChangedElsewhere(Noted),
+}
+
+impl std::fmt::Display for NotSent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            NotSent::OldPage => {
+                "Nothing was sent: this message may have to be signed or encrypted, and this page \
+                 is from before the server was updated. Save the draft, load the page again and \
+                 send it from Drafts"
+            }
+            NotSent::ChangedElsewhere(_) => {
+                "Nothing was sent: this draft was changed in another window"
+            }
+        })
+    }
+}
+
+impl std::error::Error for NotSent {}
+
+/// What was chosen for the draft that `message` replaces.
+fn chosen_before(
+    state: &Shared,
+    session: &Session,
+    draft: &OldDraft,
+    message: &[u8],
+    wanted: &Wanted,
+) -> anyhow::Result<Chosen> {
+    let (root, domain, local) = (&state.mail_root, &session.domain, &session.localpart);
+    let folder = special_folder(root, domain, local, "\\Drafts", "Drafts")?;
+    let drafts = Drafts {
+        root,
+        domain,
+        local,
+        folder: &folder,
+    };
+    draft.chosen(drafts, message, wanted.chosen.is_none())
 }
 
 /// The user's identities (creating the default one the first time).
@@ -320,7 +393,7 @@ async fn send(app: State<Shared>, headers: HeaderMap, body: Body) -> Response {
         Ok(at) => at,
         Err(error) => return rejected(StatusCode::UNPROCESSABLE_ENTITY, error),
     };
-    let chosen = input.protection.as_ref().map(Requested::noted);
+    let wanted = Wanted::of(&input);
     let prepared = {
         let (state, session) = (state.clone(), session.clone());
         blocking(move || {
@@ -328,12 +401,24 @@ async fn send(app: State<Shared>, headers: HeaderMap, body: Body) -> Response {
             let recipients = message.envelope_recipients()?;
             let wire = compose::build(&message, false, None)?;
             // What was chosen is done, or nothing is sent.
+            let mut chosen = wanted.chosen;
             match chosen {
                 Some(Noted::Choice(choice)) => draft_protection::check(&choice, &wire.bytes)?,
                 Some(Noted::Unclear) => return Err(draft_protection::NotDone.into()),
                 None => {}
             }
             let copy = compose::build(&message, true, Some(&wire.message_id))?;
+            if let Some(draft) = &draft {
+                let before = chosen_before(&state, &session, draft, &copy.bytes, &wanted)?;
+                if let (None, Chosen::Here(there) | Chosen::Since(there)) = (chosen, before) {
+                    if there.is_some_and(|noted| !noted.is_done(&wire.bytes)) {
+                        return Err(NotSent::OldPage.into());
+                    }
+                    chosen = there;
+                } else if let Some(theirs) = wanted.missed(before) {
+                    return Err(NotSent::ChangedElsewhere(theirs).into());
+                }
+            }
             let named: Vec<String> = message
                 .to
                 .iter()
@@ -350,11 +435,13 @@ async fn send(app: State<Shared>, headers: HeaderMap, body: Body) -> Response {
                 draft,
                 named,
                 message.subject,
+                chosen,
             ))
         })
         .await
     };
-    let (recipients, mail_from, wire, copy, source, draft, named, subject) = match prepared {
+    let (recipients, mail_from, wire, copy, source, draft, named, subject, chosen) = match prepared
+    {
         Ok(prepared) => prepared,
         Err(error) => return not_composed(error),
     };
@@ -497,6 +584,13 @@ async fn entity(app: State<Shared>, headers: HeaderMap, body: Body) -> Response 
 
 /// Why a message was not made from what the user wrote.
 fn not_composed(error: anyhow::Error) -> Response {
+    if let Some(NotSent::ChangedElsewhere(theirs)) = error.downcast_ref() {
+        let body = serde_json::json!({
+            "error": error.to_string(),
+            "draft_protection": DraftProtection::of(*theirs, true),
+        });
+        return (StatusCode::CONFLICT, Json(body)).into_response();
+    }
     busy::or(error, |error| {
         rejected(StatusCode::UNPROCESSABLE_ENTITY, format!("{error:#}"))
     })
@@ -518,10 +612,21 @@ async fn save_draft(app: State<Shared>, headers: HeaderMap, body: Body) -> Respo
     let result = blocking(move || {
         // Drafts are kept as written; signing and encrypting is for sending,
         // and until then the draft says which.
-        let chosen = input.protection.as_ref().map(Requested::noted);
+        let wanted = Wanted::of(&input);
         let (mut message, _, _, previous) = outgoing(&state, &session, input)?;
         message.entity = None;
         let mut draft = compose::build(&message, true, None)?.bytes;
+        let (mut chosen, mut missed) = (wanted.chosen, None);
+        if let Some(previous) = &previous {
+            let before = chosen_before(&state, &session, previous, &draft, &wanted)?;
+            missed = wanted.missed(before);
+            // Kept until the user has seen it, or for good when the page
+            // cannot show it.
+            chosen = match (chosen, before) {
+                (None, Chosen::Here(there) | Chosen::Since(there)) => there,
+                (chosen, _) => missed.or(chosen),
+            };
+        }
         if let Some(chosen) = chosen {
             draft = draft_protection::with(draft, chosen);
         }
@@ -537,13 +642,16 @@ async fn save_draft(app: State<Shared>, headers: HeaderMap, body: Body) -> Respo
                 folder: &folder,
             });
         }
-        Ok((folder, uid))
+        Ok((folder, uid, missed))
     })
     .await;
     match result {
-        Ok((folder, uid)) => {
-            Json(serde_json::json!({ "folder": folder, "uid": uid })).into_response()
-        }
+        Ok((folder, uid, missed)) => Json(serde_json::json!({
+            "folder": folder,
+            "uid": uid,
+            "changed_elsewhere": missed.map(|theirs| DraftProtection::of(theirs, true)),
+        }))
+        .into_response(),
         Err(error) if error.to_string().contains("larger than") => {
             rejected(StatusCode::PAYLOAD_TOO_LARGE, error.to_string())
         }

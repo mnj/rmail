@@ -58,7 +58,7 @@ test('what was to be encrypted is not sent as it is', async () => {
     await expect(protect(crypto(having('pgp', 'smime')), {}, security, null, seen())).rejects.toThrow('Choose OpenPGP or S/MIME');
   }
   // Nor does anything happen before it is known what was chosen.
-  await expect(protect(crypto(having('pgp')), {}, 'ask', 'pgp', seen())).rejects.toThrow('Choose beside Send');
+  await expect(protect(crypto(having('pgp')), {}, 'ask', 'pgp', seen())).rejects.toThrow('Choose whether to sign or encrypt');
   expect(asked).toEqual([]);
   // Where there is one kind only, that one is meant.
   await expect(protect(crypto(having('pgp')), {}, 'sign', null, seen())).rejects.toThrow('asked');
