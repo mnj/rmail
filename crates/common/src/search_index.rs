@@ -22,6 +22,9 @@ use crate::mime_section;
 use crate::sqlite_pool::{self, SqliteConnection};
 
 pub const MIN_NEEDLE_CHARS: usize = 3;
+/// FTS5 opens an iterator for each trigram of a phrase, and keeps them all:
+/// gigabytes for a text of some 100 kB. A scan does not mind the length.
+const MAX_NEEDLE_CHARS: usize = 256;
 const INDEX_FILENAME: &str = "search-index.db";
 /// Raw body text indexed per message; larger messages are left to the scan.
 const MAX_BODY_BYTES: usize = 256 * 1024;
@@ -97,10 +100,14 @@ fn fold(field: Field, text: &str) -> String {
 }
 
 /// Needles the trigram index answers exactly: at least three characters once
-/// folded, and no newlines (a needle spanning the header/body boundary would
-/// not be found in the separately indexed columns).
+/// folded, not so many that a scan is cheaper, and no newlines (a needle
+/// spanning the header/body boundary would not be found in the separately
+/// indexed columns).
 pub fn usable_needle(field: Field, needle: &str) -> bool {
-    !needle.contains(['\0', '\r', '\n']) && fold(field, needle).chars().count() >= MIN_NEEDLE_CHARS
+    // A character has four bytes at most.
+    needle.len() <= 4 * MAX_NEEDLE_CHARS
+        && !needle.contains(['\0', '\r', '\n'])
+        && (MIN_NEEDLE_CHARS..=MAX_NEEDLE_CHARS).contains(&fold(field, needle).chars().count())
 }
 
 pub fn index_path(maildir_root: &Path, domain: &str, localpart: &str) -> PathBuf {
@@ -460,6 +467,10 @@ mod tests {
         // Quotes in a needle cannot break the query.
         assert_eq!(q(Field::Text, "a\"b\"c"), Vec::<u64>::new());
         // Unusable needles are refused so the caller scans.
+        for (length, usable) in [(3, true), (256, true), (257, false), (1 << 20, false)] {
+            let hits = index.query("INBOX", 7, Field::Text, &"x".repeat(length));
+            assert_eq!(hits.unwrap().is_some(), usable, "{length}");
+        }
         assert!(
             index
                 .query("INBOX", 7, Field::Body, "ab")
