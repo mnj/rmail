@@ -995,6 +995,71 @@ fn contains_arc_header(data: &[u8]) -> bool {
         })
 }
 
+/// What a DMARC failure report (RFC 6591) says about one message.
+pub struct FailureReport<'a> {
+    pub request: &'a FailureReportRequest,
+    pub reporting_mta: &'a str,
+    pub recipient: &'a str,
+    pub source_ip: Option<IpAddr>,
+    pub original_mail_from: Option<&'a str>,
+    pub arrival: chrono::DateTime<chrono::Utc>,
+    pub dkim: Option<&'a str>,
+    pub spf: Option<&'a str>,
+    /// The original message; only its header section is included.
+    pub message: &'a [u8],
+}
+
+/// An `auth-failure` feedback report (RFC 5965 / RFC 6591) carrying the
+/// original header section only, never the body.
+pub fn failure_report_message(report: &FailureReport<'_>) -> Vec<u8> {
+    let request = report.request;
+    let header_end = crate::trace_headers::header_len(report.message);
+    let headers = String::from_utf8_lossy(&report.message[..header_end]);
+    let clean = |value: &str| value.replace(['\r', '\n'], " ");
+    let alignment = match (request.dkim_aligned, request.spf_aligned) {
+        (true, true) => "dkim, spf",
+        (true, false) => "dkim",
+        (false, true) => "spf",
+        (false, false) => "none",
+    };
+    let boundary = format!("rmail-arf-{}", crate::tracking::new_tracking_id("b"));
+    let mut feedback = format!(
+        "Feedback-Type: auth-failure\r\nUser-Agent: rMail\r\nVersion: 1\r\n\
+         Arrival-Date: {}\r\nReporting-MTA: dns; {}\r\nAuth-Failure: dmarc\r\n\
+         Reported-Domain: {}\r\nIdentity-Alignment: {alignment}\r\n\
+         Authentication-Results: {}; dmarc=fail header.from={}; dkim={}; spf={}\r\n",
+        report.arrival.to_rfc2822(),
+        clean(report.reporting_mta),
+        clean(&request.domain),
+        clean(report.reporting_mta),
+        clean(&request.domain),
+        clean(report.dkim.unwrap_or("none")),
+        clean(report.spf.unwrap_or("none")),
+    );
+    if let Some(ip) = report.source_ip {
+        feedback.push_str(&format!("Source-IP: {ip}\r\n"));
+    }
+    if let Some(from) = report.original_mail_from {
+        feedback.push_str(&format!("Original-Mail-From: <{}>\r\n", clean(from)));
+    }
+    format!(
+        "From: <postmaster@{mta}>\r\nTo: <{to}>\r\n\
+         Subject: DMARC failure report for {domain}\r\nDate: {date}\r\n\
+         Auto-Submitted: auto-generated\r\nMIME-Version: 1.0\r\n\
+         Content-Type: multipart/report; report-type=feedback-report; boundary=\"{boundary}\"\r\n\r\n\
+         --{boundary}\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n\
+         A message claiming to be from {domain} failed DMARC at {mta}.\r\n\r\n\
+         --{boundary}\r\nContent-Type: message/feedback-report\r\n\r\n{feedback}\r\n\
+         --{boundary}\r\nContent-Type: text/rfc822-headers\r\n\r\n{headers}\r\n\
+         --{boundary}--\r\n",
+        mta = clean(report.reporting_mta),
+        to = clean(report.recipient),
+        domain = clean(&request.domain),
+        date = chrono::Utc::now().to_rfc2822(),
+    )
+    .into_bytes()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1372,71 +1437,6 @@ GMot/L2x0IYyMLAz6oLWh2hm7zwtb0CgOrPo1ke44hFYnfc=
         .unwrap();
         assert!(matches!(output, Cow::Borrowed(_)));
     }
-}
-
-/// What a DMARC failure report (RFC 6591) says about one message.
-pub struct FailureReport<'a> {
-    pub request: &'a FailureReportRequest,
-    pub reporting_mta: &'a str,
-    pub recipient: &'a str,
-    pub source_ip: Option<IpAddr>,
-    pub original_mail_from: Option<&'a str>,
-    pub arrival: chrono::DateTime<chrono::Utc>,
-    pub dkim: Option<&'a str>,
-    pub spf: Option<&'a str>,
-    /// The original message; only its header section is included.
-    pub message: &'a [u8],
-}
-
-/// An `auth-failure` feedback report (RFC 5965 / RFC 6591) carrying the
-/// original header section only, never the body.
-pub fn failure_report_message(report: &FailureReport<'_>) -> Vec<u8> {
-    let request = report.request;
-    let header_end = crate::trace_headers::header_len(report.message);
-    let headers = String::from_utf8_lossy(&report.message[..header_end]);
-    let clean = |value: &str| value.replace(['\r', '\n'], " ");
-    let alignment = match (request.dkim_aligned, request.spf_aligned) {
-        (true, true) => "dkim, spf",
-        (true, false) => "dkim",
-        (false, true) => "spf",
-        (false, false) => "none",
-    };
-    let boundary = format!("rmail-arf-{}", crate::tracking::new_tracking_id("b"));
-    let mut feedback = format!(
-        "Feedback-Type: auth-failure\r\nUser-Agent: rMail\r\nVersion: 1\r\n\
-         Arrival-Date: {}\r\nReporting-MTA: dns; {}\r\nAuth-Failure: dmarc\r\n\
-         Reported-Domain: {}\r\nIdentity-Alignment: {alignment}\r\n\
-         Authentication-Results: {}; dmarc=fail header.from={}; dkim={}; spf={}\r\n",
-        report.arrival.to_rfc2822(),
-        clean(report.reporting_mta),
-        clean(&request.domain),
-        clean(report.reporting_mta),
-        clean(&request.domain),
-        clean(report.dkim.unwrap_or("none")),
-        clean(report.spf.unwrap_or("none")),
-    );
-    if let Some(ip) = report.source_ip {
-        feedback.push_str(&format!("Source-IP: {ip}\r\n"));
-    }
-    if let Some(from) = report.original_mail_from {
-        feedback.push_str(&format!("Original-Mail-From: <{}>\r\n", clean(from)));
-    }
-    format!(
-        "From: <postmaster@{mta}>\r\nTo: <{to}>\r\n\
-         Subject: DMARC failure report for {domain}\r\nDate: {date}\r\n\
-         Auto-Submitted: auto-generated\r\nMIME-Version: 1.0\r\n\
-         Content-Type: multipart/report; report-type=feedback-report; boundary=\"{boundary}\"\r\n\r\n\
-         --{boundary}\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n\
-         A message claiming to be from {domain} failed DMARC at {mta}.\r\n\r\n\
-         --{boundary}\r\nContent-Type: message/feedback-report\r\n\r\n{feedback}\r\n\
-         --{boundary}\r\nContent-Type: text/rfc822-headers\r\n\r\n{headers}\r\n\
-         --{boundary}--\r\n",
-        mta = clean(report.reporting_mta),
-        to = clean(report.recipient),
-        domain = clean(&request.domain),
-        date = chrono::Utc::now().to_rfc2822(),
-    )
-    .into_bytes()
 }
 
 #[cfg(test)]

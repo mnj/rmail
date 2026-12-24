@@ -206,64 +206,6 @@ pub(crate) fn webmail_only_connection() -> Option<OwnedSemaphorePermit> {
     WEBMAIL_ONLY.clone().try_acquire_owned().ok()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn daily_user_and_hourly_domain_caps_apply_and_expire() {
-        let (a, b) = ("cap-a@capdomain.test", "cap-b@capdomain.test");
-        assert_eq!(sender_limit_reached(a, 2, 3), None);
-        record_submission_message(a, 2, 3);
-        record_submission_message(a, 2, 3);
-        assert_eq!(sender_limit_reached(a, 2, 3), Some(SenderLimit::UserDaily));
-        // Another user of the domain is not hit by a's daily cap, but the
-        // domain hourly total (2 so far) counts everyone.
-        assert_eq!(sender_limit_reached(b, 2, 3), None);
-        record_submission_message(b, 2, 3);
-        assert_eq!(
-            sender_limit_reached(b, 2, 3),
-            Some(SenderLimit::DomainHourly)
-        );
-        // 0 disables a cap.
-        assert_eq!(sender_limit_reached(b, 0, 0), None);
-
-        // After an hour the domain cap clears; the daily cap persists for a.
-        let later = Instant::now() + HOUR + Duration::from_secs(1);
-        assert_eq!(sender_limit_reached_at(b, 2, 3, later), None);
-        assert_eq!(
-            sender_limit_reached_at(a, 2, 3, later),
-            Some(SenderLimit::UserDaily)
-        );
-        let next_day = Instant::now() + DAY + Duration::from_secs(1);
-        assert_eq!(sender_limit_reached_at(a, 2, 3, next_day), None);
-    }
-
-    #[test]
-    fn disabled_caps_record_nothing_and_enabled_maps_are_swept() {
-        let user = "cap-off@capoff.test";
-        record_submission_message(user, 0, 0);
-        assert!(!SUBMISSION_DAILY.lock().unwrap().contains_key(user));
-        assert!(
-            !SUBMISSION_DOMAIN_HOURLY
-                .lock()
-                .unwrap()
-                .contains_key("capoff.test")
-        );
-
-        // An expired key that is never checked again is swept by later records.
-        let stale = Instant::now() - DAY - Duration::from_secs(1);
-        SUBMISSION_DAILY
-            .lock()
-            .unwrap()
-            .insert("stale@capoff.test".into(), VecDeque::from([stale]));
-        record_submission_message(user, 5, 0);
-        let daily = SUBMISSION_DAILY.lock().unwrap();
-        assert!(!daily.contains_key("stale@capoff.test"));
-        assert!(daily.contains_key(user));
-    }
-}
-
 /// At most this many DMARC failure reports per policy domain per hour, so a
 /// spoofing run cannot turn this server into a report flood.
 const FAILURE_REPORTS_PER_HOUR: usize = 10;
@@ -293,20 +235,6 @@ pub(crate) fn failure_report_allowed(domain: &str) -> bool {
     }
     sent.push_back(now);
     true
-}
-
-#[cfg(test)]
-mod failure_report_limit_tests {
-    #[test]
-    fn failure_reports_are_capped_per_domain() {
-        let domain = "flood.example.test";
-        for _ in 0..super::FAILURE_REPORTS_PER_HOUR {
-            assert!(super::failure_report_allowed(domain));
-        }
-        assert!(!super::failure_report_allowed(domain));
-        assert!(!super::failure_report_allowed("FLOOD.example.test"));
-        assert!(super::failure_report_allowed("other.example.test"));
-    }
 }
 
 /// ETRN commands a client may issue per minute (RFC 1985). Each one makes
@@ -376,6 +304,78 @@ pub(crate) fn etrn_node_claim(node: &str) -> NodeRun {
 /// answered as if a run were under way.
 pub(crate) fn etrn_node_release(node: &str) {
     ETRN_NODES.lock().unwrap().remove(node);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn daily_user_and_hourly_domain_caps_apply_and_expire() {
+        let (a, b) = ("cap-a@capdomain.test", "cap-b@capdomain.test");
+        assert_eq!(sender_limit_reached(a, 2, 3), None);
+        record_submission_message(a, 2, 3);
+        record_submission_message(a, 2, 3);
+        assert_eq!(sender_limit_reached(a, 2, 3), Some(SenderLimit::UserDaily));
+        // Another user of the domain is not hit by a's daily cap, but the
+        // domain hourly total (2 so far) counts everyone.
+        assert_eq!(sender_limit_reached(b, 2, 3), None);
+        record_submission_message(b, 2, 3);
+        assert_eq!(
+            sender_limit_reached(b, 2, 3),
+            Some(SenderLimit::DomainHourly)
+        );
+        // 0 disables a cap.
+        assert_eq!(sender_limit_reached(b, 0, 0), None);
+
+        // After an hour the domain cap clears; the daily cap persists for a.
+        let later = Instant::now() + HOUR + Duration::from_secs(1);
+        assert_eq!(sender_limit_reached_at(b, 2, 3, later), None);
+        assert_eq!(
+            sender_limit_reached_at(a, 2, 3, later),
+            Some(SenderLimit::UserDaily)
+        );
+        let next_day = Instant::now() + DAY + Duration::from_secs(1);
+        assert_eq!(sender_limit_reached_at(a, 2, 3, next_day), None);
+    }
+
+    #[test]
+    fn disabled_caps_record_nothing_and_enabled_maps_are_swept() {
+        let user = "cap-off@capoff.test";
+        record_submission_message(user, 0, 0);
+        assert!(!SUBMISSION_DAILY.lock().unwrap().contains_key(user));
+        assert!(
+            !SUBMISSION_DOMAIN_HOURLY
+                .lock()
+                .unwrap()
+                .contains_key("capoff.test")
+        );
+
+        // An expired key that is never checked again is swept by later records.
+        let stale = Instant::now() - DAY - Duration::from_secs(1);
+        SUBMISSION_DAILY
+            .lock()
+            .unwrap()
+            .insert("stale@capoff.test".into(), VecDeque::from([stale]));
+        record_submission_message(user, 5, 0);
+        let daily = SUBMISSION_DAILY.lock().unwrap();
+        assert!(!daily.contains_key("stale@capoff.test"));
+        assert!(daily.contains_key(user));
+    }
+}
+
+#[cfg(test)]
+mod failure_report_limit_tests {
+    #[test]
+    fn failure_reports_are_capped_per_domain() {
+        let domain = "flood.example.test";
+        for _ in 0..super::FAILURE_REPORTS_PER_HOUR {
+            assert!(super::failure_report_allowed(domain));
+        }
+        assert!(!super::failure_report_allowed(domain));
+        assert!(!super::failure_report_allowed("FLOOD.example.test"));
+        assert!(super::failure_report_allowed("other.example.test"));
+    }
 }
 
 #[cfg(test)]

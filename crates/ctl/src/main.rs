@@ -2674,6 +2674,71 @@ fn run_settings(
     Ok(())
 }
 
+fn run_two_factor(
+    action: TwoFactorAction,
+    db: &std::path::Path,
+    out: &mut impl std::io::Write,
+) -> anyhow::Result<()> {
+    use rmail_common::two_factor;
+    match action {
+        TwoFactorAction::Status { address } => {
+            let status = two_factor::status(db, &address)?;
+            writeln!(
+                out,
+                "two-factor: {}",
+                if status.enabled {
+                    format!("on, {} recovery codes left", status.recovery_left)
+                } else if two_factor::setup_required(db, &address)? {
+                    "off (required by its domain; set up at next webmail sign-in)".to_string()
+                } else {
+                    "off".to_string()
+                }
+            )?;
+            for app in two_factor::app_passwords(db, &address)? {
+                writeln!(
+                    out,
+                    "app password {}: {} (last used {})",
+                    app.id,
+                    printable(&app.name),
+                    app.last_used_at
+                        .map_or("never".to_string(), |at| at.to_string())
+                )?;
+            }
+        }
+        TwoFactorAction::Reset { address } => {
+            if !rmail_common::db::mailbox_exists(db, &address)? {
+                anyhow::bail!("{address} has no mailbox");
+            }
+            if two_factor::disable(db, &address)? {
+                writeln!(out, "two-factor sign-in turned off for {address}")?;
+            } else {
+                writeln!(out, "{address} did not have two-factor sign-in")?;
+            }
+        }
+        TwoFactorAction::ResetAdmin => {
+            if two_factor::disable(db, &two_factor::Admin)? {
+                writeln!(out, "two-factor sign-in turned off for the admin console")?;
+            } else {
+                writeln!(out, "the admin console did not have two-factor sign-in")?;
+            }
+        }
+        TwoFactorAction::Require { domain } => {
+            two_factor::set_required(db, &domain, true)?;
+            writeln!(out, "{domain} now requires two-factor sign-in")?;
+        }
+        TwoFactorAction::Allow { domain } => {
+            two_factor::set_required(db, &domain, false)?;
+            writeln!(out, "{domain} no longer requires two-factor sign-in")?;
+        }
+        TwoFactorAction::Domains => {
+            for domain in two_factor::required_domains(db)? {
+                writeln!(out, "{domain}")?;
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -2873,71 +2938,6 @@ mod tests {
         assert!(run(FeedbackAction::Delete { id }).is_ok());
         assert!(run(FeedbackAction::Delete { id }).is_err());
     }
-}
-
-fn run_two_factor(
-    action: TwoFactorAction,
-    db: &std::path::Path,
-    out: &mut impl std::io::Write,
-) -> anyhow::Result<()> {
-    use rmail_common::two_factor;
-    match action {
-        TwoFactorAction::Status { address } => {
-            let status = two_factor::status(db, &address)?;
-            writeln!(
-                out,
-                "two-factor: {}",
-                if status.enabled {
-                    format!("on, {} recovery codes left", status.recovery_left)
-                } else if two_factor::setup_required(db, &address)? {
-                    "off (required by its domain; set up at next webmail sign-in)".to_string()
-                } else {
-                    "off".to_string()
-                }
-            )?;
-            for app in two_factor::app_passwords(db, &address)? {
-                writeln!(
-                    out,
-                    "app password {}: {} (last used {})",
-                    app.id,
-                    printable(&app.name),
-                    app.last_used_at
-                        .map_or("never".to_string(), |at| at.to_string())
-                )?;
-            }
-        }
-        TwoFactorAction::Reset { address } => {
-            if !rmail_common::db::mailbox_exists(db, &address)? {
-                anyhow::bail!("{address} has no mailbox");
-            }
-            if two_factor::disable(db, &address)? {
-                writeln!(out, "two-factor sign-in turned off for {address}")?;
-            } else {
-                writeln!(out, "{address} did not have two-factor sign-in")?;
-            }
-        }
-        TwoFactorAction::ResetAdmin => {
-            if two_factor::disable(db, &two_factor::Admin)? {
-                writeln!(out, "two-factor sign-in turned off for the admin console")?;
-            } else {
-                writeln!(out, "the admin console did not have two-factor sign-in")?;
-            }
-        }
-        TwoFactorAction::Require { domain } => {
-            two_factor::set_required(db, &domain, true)?;
-            writeln!(out, "{domain} now requires two-factor sign-in")?;
-        }
-        TwoFactorAction::Allow { domain } => {
-            two_factor::set_required(db, &domain, false)?;
-            writeln!(out, "{domain} no longer requires two-factor sign-in")?;
-        }
-        TwoFactorAction::Domains => {
-            for domain in two_factor::required_domains(db)? {
-                writeln!(out, "{domain}")?;
-            }
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]

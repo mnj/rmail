@@ -238,6 +238,35 @@ pub(crate) fn command_spec(command: &Command) -> Option<CommandSpec> {
     }
 }
 
+use crate::parser::{self, Command, UidCommand};
+use crate::response::{Status, StatusLine};
+pub(crate) mod acl;
+pub(crate) mod append;
+pub(crate) mod authenticate;
+pub(crate) mod basic;
+pub(crate) mod context;
+pub(crate) mod enable;
+pub(crate) mod expunge;
+pub(crate) mod fetch;
+pub(crate) mod id;
+pub(crate) mod idle;
+pub(crate) mod limit;
+pub(crate) mod list;
+pub(crate) mod login;
+pub(crate) mod mailboxes;
+pub(crate) mod metadata;
+pub(crate) mod notify;
+pub(crate) mod quota;
+pub(crate) mod replace;
+pub(crate) mod search;
+pub(crate) mod select;
+pub(crate) mod session;
+pub(crate) mod sort_thread;
+pub(crate) mod status;
+pub(crate) mod store;
+pub(crate) mod transfer;
+pub(crate) mod urlauth;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -434,31 +463,3 @@ mod tests {
         }
     }
 }
-use crate::parser::{self, Command, UidCommand};
-use crate::response::{Status, StatusLine};
-pub(crate) mod acl;
-pub(crate) mod append;
-pub(crate) mod authenticate;
-pub(crate) mod basic;
-pub(crate) mod context;
-pub(crate) mod enable;
-pub(crate) mod expunge;
-pub(crate) mod fetch;
-pub(crate) mod id;
-pub(crate) mod idle;
-pub(crate) mod limit;
-pub(crate) mod list;
-pub(crate) mod login;
-pub(crate) mod mailboxes;
-pub(crate) mod metadata;
-pub(crate) mod notify;
-pub(crate) mod quota;
-pub(crate) mod replace;
-pub(crate) mod search;
-pub(crate) mod select;
-pub(crate) mod session;
-pub(crate) mod sort_thread;
-pub(crate) mod status;
-pub(crate) mod store;
-pub(crate) mod transfer;
-pub(crate) mod urlauth;
