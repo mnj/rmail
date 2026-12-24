@@ -2,7 +2,7 @@ import { createRoot } from 'react-dom/client';
 import { App } from './app';
 import { restorePlace } from './login';
 import { Guard, NotShown, ignoreHeldEnter } from './ui';
-import './styles/tokens.css';
+import '../../../../design/tokens.css';
 import './styles/base.css';
 import './styles/shell.css';
 import './styles/mail.css';
