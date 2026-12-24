@@ -2209,7 +2209,10 @@ respected.
   on the same server, gets an invitation email with the event attached, sent through the
   submission service like any other mail; with no loopback submission listener, those attendees
   are marked undeliverable (`SCHEDULE-STATUS` 5.1). Each attendee gets only the occurrences of a
-  recurring meeting they are invited to. Free-busy lookups answer for accounts in the asker's
+  recurring meeting they are invited to. A message that cannot be delivered at the moment (the
+  attendee's mailbox is busy, or the submission service is down) is kept and mailed later, like a
+  scheduled message. When that is not possible, or the attendee's address is refused, the sender
+  gets a message in their inbox that says who was not told. Free-busy lookups answer for accounts in the asker's
   domain, and for accounts in other domains here whose administrator shares the domain's
   free-busy times with the whole server (the **Free-busy** column of the console's
   **Directory and free-busy** panel, or `rmail_ctl directory free-busy <domain> on`). Free-busy
@@ -2267,8 +2270,9 @@ respected.
   which marks it `CUTYPE=ROOM` or `RESOURCE`. The server answers for it at once: accepted when
   its calendar is free for every occurrence in the next 400 days, declined when one overlaps
   another booking (declined, cancelled and free-time events do not count). The reply reaches the
-  organizer like any guest's, and a moved meeting is checked again. Invitations from other
-  domains arrive by email and wait in the resource's inbox for a person.
+  organizer like any guest's, and a moved meeting is checked again. When a resource's calendar
+  could not be reached, the organizer gets a message in their inbox and has to invite it again.
+  Invitations from other domains arrive by email and wait in the resource's inbox for a person.
 - A resource can have an **approver** (Approver in the console's mailbox editor, or
   `rmail_ctl resource approver <address> <mailbox|none>`), a local mailbox. A booking that fits is
   then answered tentative and the approver gets a booking request in their inbox; webmail shows it

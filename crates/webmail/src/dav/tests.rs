@@ -18,7 +18,10 @@ pub(super) fn state(td: &tempfile::TempDir) -> Arc<AppState> {
     state_with(td, None)
 }
 
-fn state_with(td: &tempfile::TempDir, submission: Option<std::net::SocketAddr>) -> Arc<AppState> {
+pub(super) fn state_with(
+    td: &tempfile::TempDir,
+    submission: Option<std::net::SocketAddr>,
+) -> Arc<AppState> {
     let db_path = td.path().join("accounts.sqlite");
     db::init_db(&db_path).unwrap();
     for address in [

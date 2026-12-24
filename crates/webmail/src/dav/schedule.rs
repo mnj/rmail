@@ -47,6 +47,7 @@ use super::xml::{self, ROOT_NAMESPACES};
 use super::{Dav, Target, status, xml_response};
 use crate::busy;
 use crate::jmap::User;
+use crate::submit::{Refused, RefusedRecipient, Unconfirmed};
 
 type App = std::sync::Arc<crate::api::AppState>;
 
@@ -464,40 +465,208 @@ fn prepare_delete(
     plan(app, owner, user, &own, messages)
 }
 
-/// Send what a stored change implies. Failures are logged: the change is
-/// stored either way.
+/// Send what a stored change implies. The change stays stored whatever becomes
+/// of its messages, and nobody makes it again, so a message that cannot be
+/// delivered now is not dropped: it is kept and mailed later, or the sender is
+/// told who did not get it.
 fn deliver(app: &App, outgoing: Vec<Outgoing>, opened: &Opened<'_>) {
-    for Outgoing {
-        sender,
-        from,
-        message,
-        routes,
-    } in outgoing
-    {
+    for outgoing in outgoing {
+        let Outgoing {
+            sender,
+            from,
+            message,
+            routes,
+        } = &outgoing;
+        let mut undelivered = Undelivered::default();
         let mut by_email = Vec::new();
         for (recipient, route) in routes {
             match route {
                 Route::Local(account) => {
-                    if let Err(error) = deliver_local(app, &from, &account, &message, opened) {
+                    if let Err(error) = deliver_local(app, from, account, message, opened) {
                         webmail_log!("warn", "scheduling_delivery_failed", {
                             "recipient": account.address,
                             "error": format!("{error:#}")
                         });
+                        undelivered.here(app, recipient, account);
                     }
                 }
-                Route::Email => by_email.push(recipient),
+                Route::Email => by_email.push(recipient.clone()),
                 Route::Refused(_) => {}
             }
         }
-        if !by_email.is_empty()
-            && let Err(error) = send_email(app, &sender, &from, &message, &by_email)
+        if !by_email.is_empty() {
+            match send_email(app, sender, from, message, &by_email) {
+                Ok(refused) => undelivered.refused(refused),
+                Err(error) => {
+                    webmail_log!("warn", "scheduling_mail_failed", {
+                        "sender": sender.address,
+                        "error": format!("{error:#}")
+                    });
+                    undelivered.by_mail(&by_email, error);
+                }
+            }
+        }
+        undelivered.settle(app, &outgoing);
+    }
+}
+
+/// Who a scheduling message did not reach.
+#[derive(Default)]
+struct Undelivered {
+    /// It is mailed to them later.
+    later: Vec<String>,
+    /// They do not get it, and why.
+    never: Vec<(String, String)>,
+}
+
+impl Undelivered {
+    /// `recipient` is `account` on this server, whose calendar could not be
+    /// used. A person gets the message by mail. A room answers only what is
+    /// put in its calendar, so mail to it would never be answered.
+    fn here(&mut self, app: &App, recipient: &str, account: &User) {
+        match rmail_common::resources::kind_of(&app.db_path, &account.address) {
+            Ok(None) => self.later.push(recipient.to_string()),
+            _ => self.never.push((
+                recipient.to_string(),
+                "The calendar was busy. A room or other resource is told when you take it off \
+                 the event and add it again."
+                    .to_string(),
+            )),
+        }
+    }
+
+    fn refused(&mut self, refused: Vec<RefusedRecipient>) {
+        for one in refused {
+            if one.is_temporary() {
+                self.later.push(one.address);
+            } else {
+                let reason = format!("{} {}", one.code, one.text);
+                self.never.push((one.address, reason));
+            }
+        }
+    }
+
+    /// Mail to `recipients` failed as a whole.
+    fn by_mail(&mut self, recipients: &[String], error: anyhow::Error) {
+        let error = match error.downcast::<Refused>() {
+            Ok(refused) if !refused.recipients.is_empty() => {
+                return self.refused(refused.recipients);
+            }
+            Ok(refused) if refused.is_temporary() => None,
+            Ok(refused) => Some(refused.to_string()),
+            // Sending it again might deliver it twice.
+            Err(error) if error.is::<Unconfirmed>() => Some(error.to_string()),
+            Err(_) => None,
+        };
+        match error {
+            None => self.later.extend_from_slice(recipients),
+            Some(reason) => {
+                let each = recipients.iter().map(|one| (one.clone(), reason.clone()));
+                self.never.extend(each);
+            }
+        }
+    }
+
+    fn settle(mut self, app: &App, outgoing: &Outgoing) {
+        let Outgoing {
+            sender,
+            from,
+            message,
+            ..
+        } = outgoing;
+        if !self.later.is_empty() {
+            match keep(app, sender, from, message, &self.later) {
+                Ok(()) => webmail_log!("info", "scheduling_message_kept", {
+                    "sender": sender.address,
+                    "recipients": self.later
+                }),
+                Err(error) => {
+                    webmail_log!("warn", "scheduling_message_not_kept", {
+                        "sender": sender.address,
+                        "error": format!("{error:#}")
+                    });
+                    let reason = "The mailbox could not be reached.".to_string();
+                    let each = self.later.drain(..).map(|one| (one, reason.clone()));
+                    self.never.extend(each);
+                }
+            }
+        }
+        if !self.never.is_empty()
+            && let Err(error) = tell(app, sender, message, &self.never)
         {
-            webmail_log!("warn", "scheduling_mail_failed", {
+            webmail_log!("error", "scheduling_failure_not_told", {
                 "sender": sender.address,
+                "recipients": self.never.iter().map(|(address, _)| address).collect::<Vec<_>>(),
                 "error": format!("{error:#}")
             });
         }
     }
+}
+
+/// Have the message mailed to `recipients` as soon as that works. The sender
+/// hears of it if it never does.
+fn keep(
+    app: &App,
+    account: &User,
+    sender: &str,
+    message: &Message,
+    recipients: &[String],
+) -> anyhow::Result<()> {
+    if app.submission.is_none() {
+        anyhow::bail!("sending is off");
+    }
+    let held = rmail_common::hold::Held {
+        user: account.address.clone(),
+        mail_from: sender.to_string(),
+        recipients: recipients.to_vec(),
+        release_at: chrono::Utc::now().timestamp(),
+        ..Default::default()
+    };
+    let email = email(sender, message, recipients)?;
+    rmail_common::hold::hold(&app.mail_root, held, &email)?;
+    Ok(())
+}
+
+/// Tell `sender` in their inbox who did not get the message.
+fn tell(
+    app: &App,
+    sender: &User,
+    message: &Message,
+    recipients: &[(String, String)],
+) -> anyhow::Result<()> {
+    if rmail_common::resources::kind_of(&app.db_path, &sender.address)?.is_some() {
+        anyhow::bail!("nobody reads the mail of a resource");
+    }
+    let (summary, details) = itip::summary_text(&message.calendar);
+    let what = match message.method {
+        Method::Request => "invitation",
+        Method::Cancel => "cancellation",
+        Method::Reply => "answer",
+        Method::Counter => "proposal of another time",
+        Method::DeclineCounter => "answer to the proposed time",
+    };
+    let list: String = recipients
+        .iter()
+        .map(|(address, reason)| format!("  {address}: {reason}\n"))
+        .collect();
+    let notice = rmail_common::compose::Outgoing {
+        from: format!("postmaster@{}", sender.domain),
+        to: vec![sender.address.clone()],
+        subject: format!("Not delivered: {what} for \"{summary}\""),
+        text: format!(
+            "Your calendar has the change, but your {what} for \"{summary}\" did not reach:\n\n\
+             {list}\nPlease tell them yourself.\n\n{details}\n"
+        ),
+        ..Default::default()
+    };
+    let notice = rmail_common::compose::build(&notice, false, None)?;
+    rmail_common::imap_state::deliver_message(
+        &app.mail_root,
+        &sender.domain,
+        &sender.localpart,
+        &notice.bytes,
+    )?;
+    Ok(())
 }
 
 /// Whether a change tells the people the event involves.
@@ -751,13 +920,8 @@ pub(super) fn deliver_local(
 ) -> anyhow::Result<()> {
     // A room or piece of equipment answers for itself.
     let resource = message.method == Method::Request
-        && match rmail_common::resources::kind_of(&app.db_path, &account.address) {
-            Ok(kind) => kind.is_some(),
-            Err(error) => {
-                webmail_log!("warn", "resource_lookup_failed", { "account": account.address, "error": format!("{error:#}") });
-                false
-            }
-        };
+        && rmail_common::resources::kind_of(&app.db_path, &account.address)?.is_some();
+    let recipient = addresses(app, account)?;
     let lock = resource.then(|| resource_lock(&account.address));
     let _held = lock
         .as_ref()
@@ -775,7 +939,6 @@ pub(super) fn deliver_local(
     let Some(uid) = uid_of(&message.calendar) else {
         return Ok(());
     };
-    let recipient = addresses(app, account)?;
     // The lookup only picks where the copy is; the message is applied to
     // the version the write transaction holds, so concurrent replies or
     // the recipient's own edits are not lost.
@@ -798,12 +961,10 @@ pub(super) fn deliver_local(
             let before = stored
                 .previous
                 .and_then(|object| text::parse(&object.data).ok());
-            // The invitation is stored whatever becomes of the answer.
-            if resource
-                && let Err(error) =
-                    answer_as_resource(app, account, &opened, &collection, &name, before.as_ref())
-            {
-                webmail_log!("warn", "resource_answer_failed", { "account": account.address, "error": format!("{error:#}") });
+            // The invitation is stored whatever becomes of the answer, but
+            // without one the organizer has to hear that the booking failed.
+            if resource {
+                answer_as_resource(app, account, &opened, &collection, &name, before.as_ref())?;
             }
             Ok(())
         }
@@ -1120,16 +1281,7 @@ pub(crate) fn random_name() -> String {
 }
 
 /// An iMIP email (RFC 6047) with the message as a `text/calendar` part.
-fn send_email(
-    app: &App,
-    account: &User,
-    sender: &str,
-    message: &Message,
-    recipients: &[String],
-) -> anyhow::Result<()> {
-    let Some(submission) = app.submission else {
-        anyhow::bail!("sending is off");
-    };
+fn email(sender: &str, message: &Message, recipients: &[String]) -> anyhow::Result<Vec<u8>> {
     let (summary, details) = itip::summary_text(&message.calendar);
     let (subject, intro) = match message.method {
         Method::Request => (
@@ -1185,7 +1337,21 @@ fn send_email(
         }),
         ..Default::default()
     };
-    let built = rmail_common::compose::build(&outgoing, false, None)?;
+    Ok(rmail_common::compose::build(&outgoing, false, None)?.bytes)
+}
+
+/// Mail the message to `recipients`; returns those the server refused.
+fn send_email(
+    app: &App,
+    account: &User,
+    sender: &str,
+    message: &Message,
+    recipients: &[String],
+) -> anyhow::Result<Vec<RefusedRecipient>> {
+    let Some(submission) = app.submission else {
+        anyhow::bail!("sending is off");
+    };
+    let email = email(sender, message, recipients)?;
     // One attendee whose address is wrong does not keep the others from
     // hearing about the event.
     let refused = tokio::runtime::Handle::current().block_on(async {
@@ -1195,7 +1361,7 @@ fn send_email(
             &account.address,
             sender,
             recipients,
-            &built.bytes,
+            &email,
         )
         .await?;
         let refused = std::mem::take(&mut offer.refused);
@@ -1207,7 +1373,7 @@ fn send_email(
             "refused": refused.iter().map(ToString::to_string).collect::<Vec<_>>()
         });
     }
-    Ok(())
+    Ok(refused)
 }
 
 // ---------------------------------------------------------------------------
@@ -1466,7 +1632,7 @@ fn freebusy_reply(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dav::tests::{USER, meeting, state};
+    use crate::dav::tests::{USER, meeting, state, state_with};
 
     const GUEST: &str = "other@example.test";
 
@@ -1713,5 +1879,224 @@ mod tests {
         let stored = put("Review again", "SEQUENCE:2\r\n");
         assert!(stored.contains("SEQUENCE:2"));
         assert_eq!(heard(&app).1, 2);
+    }
+
+    /// Not a room of other tests: bookings of one address wait for each other,
+    /// here for as long as its calendar is locked.
+    const ROOM: &str = "hall@example.test";
+
+    /// Nobody else can write to this account's calendars.
+    fn lock(app: &App, address: &str) -> Connection {
+        let user = account(address);
+        let path =
+            rmail_common::imap_state::state_db_path(&app.mail_root, &user.domain, &user.localpart);
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+        conn
+    }
+
+    fn room(app: &App) {
+        rmail_common::db::add_mailbox(&app.db_path, ROOM, Some("plain:x"), None, None).unwrap();
+        let kind = Some(rmail_common::resources::ResourceKind::Room);
+        rmail_common::resources::set(&app.db_path, ROOM, kind).unwrap();
+    }
+
+    fn invite_all(app: &App, guests: &[&str]) {
+        let guests: Vec<_> = guests
+            .iter()
+            .map(|guest| (*guest, "NEEDS-ACTION"))
+            .collect();
+        let conn = open(app, USER);
+        let calendar = store::default_calendar(&conn).unwrap();
+        let written = write(
+            app,
+            &account(USER),
+            &conn,
+            &calendar,
+            "meet.ics",
+            Notify::Send,
+            &mut |_| Ok(meeting(&guests, "Review", "")),
+        );
+        written.unwrap().unwrap();
+    }
+
+    /// The messages in the organizer's inbox.
+    fn told(app: &App) -> Vec<String> {
+        let folder = app.mail_root.join("example.test/user/Maildir");
+        ["new", "cur"]
+            .iter()
+            .filter_map(|part| std::fs::read_dir(folder.join(part)).ok())
+            .flatten()
+            .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
+            .collect()
+    }
+
+    fn kept(app: &App) -> Vec<rmail_common::hold::Held> {
+        rmail_common::hold::waiting_for(&app.mail_root, USER).unwrap()
+    }
+
+    /// A submission server that answers each recipient as `reply` says, for
+    /// one message.
+    fn submission(reply: fn(&str) -> &'static str) -> std::net::SocketAddr {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let lines = BufReader::new(stream.try_clone().unwrap()).lines();
+            stream.write_all(b"220 test\r\n").unwrap();
+            let mut in_data = false;
+            for line in lines.map_while(Result::ok) {
+                let answer = match line.split([' ', ':']).next().unwrap_or_default() {
+                    "." => {
+                        in_data = false;
+                        "250 queued"
+                    }
+                    _ if in_data => continue,
+                    "AUTH" => "235 ok",
+                    "RCPT" => reply(&line),
+                    "DATA" => {
+                        in_data = true;
+                        "354 go on"
+                    }
+                    "QUIT" => "221 bye",
+                    _ => "250 ok",
+                };
+                let _ = stream.write_all(format!("{answer}\r\n").as_bytes());
+            }
+        });
+        address
+    }
+
+    /// Nothing listens there, as while the server restarts.
+    fn nobody() -> std::net::SocketAddr {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap()
+    }
+
+    #[test]
+    fn an_invitation_to_a_busy_mailbox_is_mailed_later() {
+        let td = tempfile::tempdir().unwrap();
+        let app = state_with(&td, Some(nobody()));
+        drop(open(&app, GUEST));
+        let busy = lock(&app, GUEST);
+        invite_all(&app, &[GUEST, "third@example.test"]);
+        drop(busy);
+        let kept = kept(&app);
+        assert_eq!(kept.len(), 1);
+        // Only the one who does not have it, from the organizer.
+        assert_eq!(kept[0].recipients, [GUEST]);
+        assert_eq!(kept[0].mail_from, USER);
+        assert!(kept[0].release_at <= chrono::Utc::now().timestamp());
+        let message = rmail_common::hold::message(&app.mail_root, &kept[0].id).unwrap();
+        let message = String::from_utf8(message.unwrap()).unwrap();
+        assert!(message.contains("method=REQUEST"), "{message}");
+        assert!(told(&app).is_empty());
+        let conn = open(&app, "third@example.test");
+        assert!(store::find_by_uid(&conn, "meet-1").unwrap().is_some());
+    }
+
+    #[test]
+    fn the_organizer_hears_of_an_invitation_that_cannot_be_kept() {
+        let td = tempfile::tempdir().unwrap();
+        // Sending is off.
+        let app = state(&td);
+        drop(open(&app, GUEST));
+        let busy = lock(&app, GUEST);
+        invite_all(&app, &[GUEST]);
+        drop(busy);
+        assert!(kept(&app).is_empty());
+        let told = told(&app);
+        assert_eq!(told.len(), 1);
+        assert!(told[0].contains("Not delivered: invitation"), "{told:?}");
+        assert!(told[0].contains(GUEST), "{told:?}");
+    }
+
+    #[test]
+    fn the_organizer_hears_of_a_room_that_was_busy() {
+        let td = tempfile::tempdir().unwrap();
+        let app = state_with(&td, Some(nobody()));
+        room(&app);
+        drop(open(&app, ROOM));
+        let busy = lock(&app, ROOM);
+        invite_all(&app, &[ROOM, GUEST]);
+        drop(busy);
+        // By mail a room would never answer.
+        assert!(kept(&app).is_empty());
+        let told = told(&app);
+        assert_eq!(told.len(), 1);
+        assert!(told[0].contains(ROOM), "{told:?}");
+        assert!(!told[0].contains(GUEST), "{told:?}");
+        assert_eq!(heard(&app).1, 1);
+    }
+
+    /// Whether the invited account is a room is not known: it is not taken
+    /// for a person, whose event would then wait for an answer.
+    #[test]
+    fn the_organizer_hears_when_it_is_not_known_who_was_invited() {
+        let td = tempfile::tempdir().unwrap();
+        let app = state_with(&td, Some(nobody()));
+        room(&app);
+        let conn = Connection::open(&app.db_path).unwrap();
+        conn.execute_batch("ALTER TABLE resources RENAME COLUMN kind TO away")
+            .unwrap();
+        let (organizer, calendar) = (account(USER), itip_request(ROOM));
+        let conn = open(&app, USER);
+        let opened = Opened::new(&organizer, &conn);
+        let room = account(ROOM);
+        assert!(deliver_local(&app, USER, &room, &calendar, &opened).is_err());
+        let mut undelivered = Undelivered::default();
+        undelivered.here(&app, ROOM, &room);
+        assert!(undelivered.later.is_empty());
+        assert_eq!(undelivered.never.len(), 1);
+    }
+
+    fn itip_request(guest: &str) -> Message {
+        Message {
+            method: Method::Request,
+            recipients: vec![guest.to_string()],
+            calendar: text::parse(&meeting(&[(guest, "NEEDS-ACTION")], "Review", "")).unwrap(),
+        }
+    }
+
+    #[test]
+    fn refused_recipients_are_kept_or_told() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _runtime = runtime.enter();
+        let td = tempfile::tempdir().unwrap();
+        let app = state_with(
+            &td,
+            Some(submission(|line| {
+                if line.contains("gone@") {
+                    "550 5.1.1 nobody here"
+                } else if line.contains("full@") {
+                    "452 4.2.2 full"
+                } else {
+                    "250 ok"
+                }
+            })),
+        );
+        let guests = ["fine@out.test", "gone@out.test", "full@out.test"];
+        invite_all(&app, &guests);
+        let kept = kept(&app);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].recipients, ["full@out.test"]);
+        let told = told(&app);
+        assert_eq!(told.len(), 1);
+        assert!(told[0].contains("gone@out.test: 550"), "{told:?}");
+        assert!(!told[0].contains("full@out.test"), "{told:?}");
+    }
+
+    #[test]
+    fn an_invitation_waits_while_the_server_is_down() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _runtime = runtime.enter();
+        let td = tempfile::tempdir().unwrap();
+        let app = state_with(&td, Some(nobody()));
+        invite_all(&app, &["one@out.test", "two@out.test"]);
+        let kept = kept(&app);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].recipients, ["one@out.test", "two@out.test"]);
+        assert!(told(&app).is_empty());
     }
 }
