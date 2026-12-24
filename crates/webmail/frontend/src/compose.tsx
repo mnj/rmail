@@ -710,10 +710,10 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
     closeRewrite();
     if (next === 'text') {
       const plain = htmlToTextWithLinks(editorRef.current?.getHTML() || '').replace(/\n{3,}/g, '\n\n');
-      const known = textSignatures(identities);
-      setText(aroundSignature(plain, known) && identity?.text_signature ? withSignature(plain, known, identity.text_signature) : plain);
+      const known = textSignatures(identity ? [identity] : []);
+      setText(aroundSignature(plain, known) && identity?.text_signature ? withSignature(plain, known, '', identity.text_signature) : plain);
     } else {
-      const around = aroundSignature(text, textSignatures(identities));
+      const around = aroundSignature(text, textSignatures(identity ? [identity] : []));
       const html = (lines: string[]) => (lines.length ? textToHtml(lines.join('\n')) : '');
       initialHtml.current = around ? `${html(around.before)}${signatureHtml(identity)}${html(around.after)}` : textToHtml(text);
     }
@@ -725,10 +725,10 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
     const next = identities.find((i) => i.id === id);
     if (format === 'html' && editorRef.current) {
       const doc = new DOMParser().parseFromString(editorRef.current.getHTML(), 'text/html');
-      changeSignature(doc, identities.map(signatureHtml), signatureHtml(next));
+      changeSignature(doc, identities.map(signatureHtml), signatureHtml(identity), signatureHtml(next));
       editorRef.current.setHTML(doc.body.innerHTML);
     } else {
-      setText(withSignature(text, textSignatures(identities), next?.text_signature ?? ''));
+      setText(withSignature(text, textSignatures(identities), identity?.text_signature ?? '', next?.text_signature ?? ''));
     }
     setIdentityId(id);
     touch();

@@ -1179,6 +1179,64 @@ const checks = {
         await go(page, '#/mail/INBOX', '.message-list .row');
       }
     }
+    // What the user wrote and what others wrote stays, line by line, wherever the signature is.
+    const [one, two] = [`-- |${marks[0]}`, `-- |${marks[1]}`];
+    const passed = '---------- Forwarded message ----------|From: Bob'; const cited = 'On Monday, Bob wrote:|> Hello|> Bye';
+    const cases = [
+      // From whom, to whom, the text, and what becomes of it when that is not the same.
+      ['a forwarded message with a quote', 2, 0, `Look|${passed}|${cited}`, `Look|${one}|${passed}|${cited}`],
+      ['a forwarded message, and none any more', 0, 2, `Look|${one}|${passed}|${cited}`, `Look|${passed}|${cited}`],
+      ['a signature in a forwarded message', 2, 1, `Look|${passed}|${one}|${cited}`, `Look|${two}|${passed}|${one}|${cited}`],
+      ['a signature in a forwarded message, the own taken out', 0, 1, `Look|${passed}|${one}|${cited}`],
+      ['a line under it', 0, 1, `Hi|${one}|PS: the keys|${cited}`, `Hi|${two}|PS: the keys|${cited}`],
+      ['a line under it, and none any more', 0, 2, `Hi|${one}|PS: the keys`, 'Hi|PS: the keys'],
+      ['an edited one', 0, 1, `Hi|${one}, on the move|${cited}`],
+      ['an edited one, and none any more', 0, 2, `Hi|${one}, on the move`],
+      ['an edited one after a sender without', 2, 1, `Hi|${one}, on the move`],
+      ['one below the quote', 0, 1, `Hi|${cited}|Yes|${one}`, `Hi|${cited}|Yes|${two}`],
+      ['an edited one below the quote', 2, 1, `Hi|${cited}|Yes|${one}, on the move`],
+      ['two of them', 0, 1, `Hi|${one}|and|${one}`],
+    ];
+    const escaped = (line) => line.replace(/&/g, '&amp;').replace(/</g, '&lt;');
+    // Marked, as when it was put there, with what follows up to the quote in the same block; or as a stored draft has it.
+    const document = (text, marked) => {
+      const html = text.split('|').map((line) => (line.startsWith('> ') ? `<blockquote type="cite"><div>${escaped(line.slice(2))}</div></blockquote>` : `<div>${escaped(line)}</div>`)).join('').replaceAll('</blockquote><blockquote type="cite">', '');
+      return html.replace(/<div>-- <\/div>(?:<div>(?!-- |On |---)[^<]*<\/div>)+/g, (block) => `<div${marked ? ' data-rmail-signature="1"' : ''}>${block}</div>`);
+    };
+    const lines = (text) => text.split(/\n|\|/).map((line) => line.trim()).filter(Boolean).join('|');
+    for (const format of ['html', 'marked html', 'text']) {
+      await page.keyboard.press('c'); await page.waitForSelector(rich);
+      if (format === 'text') { await page.click('.compose button[title*="lain text"]'); await page.waitForSelector(plain); }
+      for (const [what, last, next, text, then = text] of cases) {
+        await from(last);
+        if (format === 'text') await page.fill(plain, text.replaceAll('|', '\n'));
+        else await page.locator(rich).evaluate((root, html) => { root.innerHTML = html; }, document(text, format !== 'html'));
+        await from(next);
+        const expected = lines(format === 'text' ? then : then.replaceAll('|> ', '|'));
+        expect(lines(await body()) === expected, `${format}, ${what}: ${JSON.stringify(lines(await body()))} and not ${JSON.stringify(expected)}`);
+      }
+      await page.click('.compose button[aria-label=Discard]'); await page.waitForSelector('.compose', { state: 'detached' });
+    }
+    // As it is typed: a line under the signature, which is in its block.
+    await page.keyboard.press('c'); await page.waitForSelector(rich); await from(0);
+    await page.locator(rich).focus(); await page.keyboard.press('Control+End'); await page.keyboard.press('Enter'); await page.keyboard.type('PS: the keys');
+    for (const [index, then] of [[1, `${two}|PS: the keys`], [2, 'PS: the keys']]) {
+      await from(index);
+      expect(lines(await body()) === lines(then), `typed under it: ${JSON.stringify(await body())}`);
+    }
+    await page.click('.compose button[aria-label=Discard]'); await page.waitForSelector('.compose', { state: 'detached' });
+    // A message that is forwarded, with a quote and a signature of its own in it.
+    await deliver([{ subject: 'Sample passed on', body: `Yes\r\n-- \r\n${marks[0]}\r\n\r\nOn Monday, Bob wrote:\r\n> Hello` }]);
+    await go(page, '#/mail/INBOX', '.message-list .row:has-text("Sample passed on")'); await openRow(page, 'Sample passed on');
+    await page.keyboard.press('f'); await page.waitForSelector(rich);
+    const passedOn = async () => lines((await body()).split('---------- Forwarded')[1] ?? '');
+    const foreign = await passedOn();
+    for (const index of [0, 2, 1, 2, 0]) {
+      await from(index);
+      const own = lines((await body()).split('---------- Forwarded')[0]);
+      expect(own === lines(marks[index] && `-- |${marks[index]}`) && await passedOn() === foreign, `forwarded from ${people[index].email}: ${JSON.stringify(await body())}`);
+    }
+    await page.click('.compose button[aria-label=Discard]'); await page.waitForSelector('.compose', { state: 'detached' });
     for (const { id, name, text_signature, html_signature } of people) await ask(page, 'PUT', `/api/identities/${id}`, { name, text_signature, html_signature });
     await context.close();
   },
