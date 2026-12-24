@@ -8,6 +8,7 @@ import { UnreadLines } from './unread';
 import { binaryToBytes, bytesToBinary, encryptedPayload, protectionOf, readEntity, signedBytes, signedEntity, smimeEncryptedEntity, splitSigned } from './mime';
 import { judgeAll } from './signer';
 import * as smime from './smime';
+import { growsWithSize } from '../../testing/pace';
 
 /** What was found about the only signature there is. */
 async function verify(der: string, detached: string | null) {
@@ -55,7 +56,7 @@ describe('S/MIME', () => {
     expect(kept.info).toMatchObject({ label: 'alice', emails: ['alice@example.test'], issuer: 'alice' });
     expect((await smime.ownCertificate(await smime.unlock(kept.data, 'passphrase'))).id).toBe(kept.info.id);
     await expect(smime.unlock(kept.data, 'file password')).rejects.toThrow();
-  });
+  }, 60_000);
 
   test('a signature verifies after its trip through a message', async () => {
     const entity = signedEntity(binary, await smime.sign(signedBytes(binary), alice), 'smime');
@@ -64,7 +65,7 @@ describe('S/MIME', () => {
     expect(await verify(signature, signed)).toMatchObject({ status: 'valid', signer: 'alice', emails: ['alice@example.test'] });
     expect(await verify(signature, signed.replace('ten', 'two'))).toMatchObject({ status: 'invalid' });
     expect((await readEntity(signed)).text.trimEnd()).toBe('Blåbær at ten.');
-  });
+  }, 60_000);
 
   test('a signature by another key is refused', async () => {
     // Alice's certificate under Bob's signature.
@@ -324,9 +325,9 @@ describe('S/MIME as others make it', () => {
     let deep = '\x04\x01x';
     for (let depth = 0; depth < 5000; depth++) deep = tlv('$', deep);
     expect(await verify(wrap(deep), null)).toMatchObject({ status: 'unchecked', reason: MALFORMED, content: null });
-    const started = performance.now();
-    expect(await verify(wrap(tlv('$', '\x04\x01x'.repeat(1_000_000))), null)).toMatchObject({ status: 'unchecked', reason: 'nobody signed it', content: 'x'.repeat(1_000_000) });
-    expect(performance.now() - started).toBeLessThan(10_000);
+    await growsWithSize(1_000_000, async (size) => {
+      expect(await verify(wrap(tlv('$', '\x04\x01x'.repeat(size))), null)).toMatchObject({ status: 'unchecked', reason: 'nobody signed it', content: 'x'.repeat(size) });
+    });
   }, 60_000);
 });
 

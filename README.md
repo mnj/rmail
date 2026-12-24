@@ -171,7 +171,7 @@ Both frontends (webmail and admin console) use Bun:
 cd crates/webmail/frontend   # or crates/webui/frontend
 bun install
 bun run typecheck
-bun test
+bun run test
 bun run build
 ```
 

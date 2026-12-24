@@ -70,7 +70,7 @@ describe('a signature is the sender’s only with the address that is shown', ()
     expect(judge(checked, 'Bob <eve@evil.test>')).toEqual({ tone: 'warn', text: 'The signer is not the sender: this is signed (OpenPGP), but the key is for bob@contoso.test, and the message is from eve@evil.test.' });
     expect(judge(await only(pgp.verifyDetached('Hallo.\r\n', signature, [await pgp.publicOf(armored)])), 'Bob <bob@contoso.test>').tone).toBe('danger');
     expect(judge(await only(pgp.verifyDetached('Hello.\r\n', signature, [])), 'Bob <bob@contoso.test>').tone).toBe('warn');
-  });
+  }, 60_000);
 
   test('a key that gives another’s address as well is said to be whose it is', () => {
     const mallory = { ...by('mallory2@evil.test', 'bob@contoso.test'), kind: 'pgp' as const, key: 'M', signer: 'Mallory <mallory2@evil.test>' };

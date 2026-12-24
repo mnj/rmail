@@ -31,7 +31,7 @@ For the frontends (`crates/webui/frontend`, `crates/webmail/frontend`), use bun:
 bun install --frozen-lockfile
 bun run typecheck
 bun run build
-bun test
+bun run test
 ```
 
 Run all of these before pushing. Clippy must be warning-free.
