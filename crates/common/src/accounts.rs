@@ -997,6 +997,7 @@ mod tests {
         ("common/src/jmap/store.rs", "account"),
         ("common/src/dav/store.rs", "account"),
         ("common/src/dav/subscription.rs", "account"),
+        ("common/src/dav/order.rs", "account"),
         ("common/src/urlauth.rs", "account"),
         ("common/src/compose_store.rs", "account"),
         ("common/src/classifier_store.rs", "account"),

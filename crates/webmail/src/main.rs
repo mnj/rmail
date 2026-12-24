@@ -23,6 +23,8 @@ mod assets;
 mod busy;
 #[cfg(test)]
 mod busy_tests;
+#[cfg(test)]
+mod connection_tests;
 mod dav;
 mod eas;
 mod jmap;

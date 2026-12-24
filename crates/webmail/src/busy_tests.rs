@@ -79,17 +79,17 @@ fn turn_on(state: &AppState, settings: &[&str]) {
     rmail_common::settings::write_raw(&mut conn, &on.collect()).unwrap();
 }
 
-struct Mailbox {
+pub(crate) struct Mailbox {
     _dir: tempfile::TempDir,
-    state: Arc<AppState>,
-    uid: u64,
+    pub state: Arc<AppState>,
+    pub uid: u64,
     uidvalidity: u64,
     session: String,
 }
 
 impl Mailbox {
     /// One message in INBOX with an attachment, one event and one contact.
-    fn new() -> Self {
+    pub fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let state = state(&dir);
         turn_on(&state, &["activesync.enabled", "files.enabled"]);
@@ -123,7 +123,7 @@ impl Mailbox {
         }
     }
 
-    fn index(&self) -> std::path::PathBuf {
+    pub fn index(&self) -> std::path::PathBuf {
         imap_state::state_db_path(&self.state.mail_root, D, L)
     }
 
@@ -158,7 +158,7 @@ impl Mailbox {
         classifier_store::store_path(root, D, L)
     }
 
-    fn api(&self, method: &str, path: &str, body: Value) -> Request<Body> {
+    pub fn api(&self, method: &str, path: &str, body: Value) -> Request<Body> {
         let cookie = format!("{}={}", crate::api::SESSION_COOKIE, self.session);
         let body = match body {
             Value::Null => String::new(),
@@ -168,7 +168,7 @@ impl Mailbox {
     }
 
     /// A request as mail apps make them, with a password.
-    fn app(&self, method: &str, path: &str, kind: &str, body: Vec<u8>) -> Request<Body> {
+    pub fn app(&self, method: &str, path: &str, kind: &str, body: Vec<u8>) -> Request<Body> {
         self.app_as("secret", method, path, kind, body)
     }
 
@@ -198,7 +198,7 @@ impl Mailbox {
         request
     }
 
-    fn jmap(&self, calls: Value) -> Request<Body> {
+    pub fn jmap(&self, calls: Value) -> Request<Body> {
         let body = json!({
             "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail",
                 "urn:ietf:params:jmap:contacts", "urn:ietf:params:jmap:calendars"],
@@ -208,7 +208,7 @@ impl Mailbox {
         self.app("POST", "/jmap/api/", "application/json", body)
     }
 
-    fn phone(&self, command: &str, body: &Element) -> Request<Body> {
+    pub fn phone(&self, command: &str, body: &Element) -> Request<Body> {
         let path = format!(
             "{}?Cmd={command}&User={USER}&DeviceId=Dev1&DeviceType=iPhone",
             crate::eas::PATH
@@ -255,7 +255,7 @@ async fn all_answer(state: &Arc<AppState>, cases: Vec<Case>) -> Vec<TestResponse
         .collect()
 }
 
-fn folder_sync(key: &str) -> Element {
+pub(crate) fn folder_sync(key: &str) -> Element {
     Element::new("FolderHierarchy:FolderSync").with(Element::text("FolderHierarchy:SyncKey", key))
 }
 
@@ -714,10 +714,17 @@ async fn a_note_that_was_saved_is_not_reported_as_unsaved() {
         std::thread::spawn(move || {
             let held = Arc::new(std::sync::Mutex::new(None));
             let holder = held.clone();
-            hooks::on_step(Some(Box::new(move |_| {
-                *holder.lock().unwrap() = Some(hold_writes(&index));
+            hooks::on_step(Some(Box::new(move |step| {
+                if step == "noted" {
+                    *holder.lock().unwrap() = Some(hold_writes(&index));
+                }
             })));
-            let saved = crate::notes::save(&root, USER, D, L, id.as_deref(), text);
+            let saved = match &id {
+                Some(id) => {
+                    crate::notes::edit(&root, USER, D, L, id, text).map(|note| note.unwrap())
+                }
+                None => crate::notes::create(&root, USER, D, L, None, text),
+            };
             assert!(held.lock().unwrap().take().is_some());
             hooks::on_step(None);
             let listed = crate::notes::list(&root, D, L).unwrap();
@@ -768,7 +775,7 @@ async fn calendars_and_contacts_are_not_gone_while_they_are_busy() {
     all_answer(&mailbox.state, cases(false)).await;
 }
 
-fn collection_sync(id: &str, key: &str, commands: Option<Element>) -> Element {
+pub(crate) fn collection_sync(id: &str, key: &str, commands: Option<Element>) -> Element {
     let mut collection = Element::new("AirSync:Collection")
         .with(Element::text("AirSync:SyncKey", key))
         .with(Element::text("AirSync:CollectionId", id));
@@ -1024,4 +1031,37 @@ async fn a_busy_account_database_signs_nobody_out() {
         ),
     ];
     all_answer(state, cases).await;
+}
+
+/// A recovery code passes only once, so it is not spent on a sign-in that
+/// fails for another reason.
+#[tokio::test]
+async fn a_sign_in_that_fails_spends_no_recovery_code() {
+    use rmail_common::two_factor;
+    let td = tempfile::tempdir().unwrap();
+    let state = state(&td);
+    let secret = two_factor::begin(&state.db_path, USER).unwrap();
+    let step = chrono::Utc::now().timestamp() / two_factor::STEP_SECONDS;
+    let code = two_factor::code_at(&two_factor::base32_decode(&secret).unwrap(), step);
+    let codes = two_factor::confirm(&state.db_path, USER, &format!("{code:06}")).unwrap();
+    let login = json!({"address": USER, "password": "secret", "code": codes.unwrap()[0]});
+    let login = login.to_string();
+    let status = async || {
+        let request = req("POST", "/api/login", login.as_bytes(), None);
+        route(request, &state).await.status
+    };
+    // The database is busy from when the answer is put together.
+    without_log(&state.db_path);
+    let held: Arc<std::sync::Mutex<Option<Held>>> = Arc::default();
+    let (path, taken) = (state.db_path.clone(), held.clone());
+    hooks::on_step(Some(Box::new(move |step| {
+        if step == "session" {
+            taken.lock().unwrap().get_or_insert_with(|| hold_all(&path));
+        }
+    })));
+    assert_eq!(status().await, 503);
+    hooks::on_step(None);
+    assert!(held.lock().unwrap().take().is_some());
+    assert_eq!(status().await, 200);
+    assert_eq!(status().await, 401, "it passes once");
 }

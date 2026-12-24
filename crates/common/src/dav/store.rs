@@ -116,7 +116,7 @@ pub(crate) fn ensure_schema(conn: &Connection) -> Result<()> {
     if !has_transp {
         conn.execute_batch("ALTER TABLE dav_collections ADD COLUMN transp TEXT")?;
     }
-    Ok(())
+    super::order::ensure_schema(conn)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -166,7 +166,7 @@ pub fn parse_sync_token(collection: &Collection, token: &str) -> Option<i64> {
 
 /// A write transaction that takes the database lock at once, so checks
 /// made inside it (UID conflicts, existence) still hold at commit.
-fn write_transaction(conn: &Connection) -> Result<rusqlite::Transaction<'_>> {
+pub fn write_transaction(conn: &Connection) -> Result<rusqlite::Transaction<'_>> {
     Ok(rusqlite::Transaction::new_unchecked(
         conn,
         rusqlite::TransactionBehavior::Immediate,

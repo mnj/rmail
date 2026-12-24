@@ -27,9 +27,11 @@ use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use rmail_common::dav::itip::{self, Role};
 use rmail_common::dav::recur;
-use rmail_common::dav::share::{self, Access};
+use rmail_common::dav::share::{self, Access, Grant};
 use rmail_common::dav::store::{self, Collection, Kind, PutError};
 use rmail_common::dav::text::{self, Component, Property};
+use rmail_common::sqlite_pool::SqliteConnection;
+use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
 use super::{AppState, Session, Shared, blocking, internal_error};
@@ -563,6 +565,9 @@ pub(crate) fn check(fields: &EventFields) -> Result<(), &'static str> {
 // ---------------------------------------------------------------------------
 // Calendars
 
+/// A calendar the user can see: where it is and whether they may change it.
+/// Its owner's database is passed next to it, so that one request holds one
+/// connection however many calendars there are.
 pub(crate) struct Place {
     pub id: String,
     pub displayname: String,
@@ -571,9 +576,52 @@ pub(crate) struct Place {
     pub owner: User,
     pub shared: bool,
     pub writable: bool,
+    /// The feed that fills it; only listings look for one.
     pub subscription: Option<serde_json::Value>,
-    pub conn: rmail_common::sqlite_pool::SqliteConnection,
     pub collection: Collection,
+}
+
+impl Place {
+    /// One of `owner`'s own calendars.
+    pub fn own(owner: &User, collection: Collection) -> Self {
+        Self {
+            id: format!("own:{}", collection.name),
+            displayname: collection
+                .displayname
+                .clone()
+                .unwrap_or_else(|| collection.name.clone()),
+            color: collection.color.clone(),
+            owner: owner.clone(),
+            shared: false,
+            // A subscription is filled from its feed only.
+            writable: !collection.managed,
+            subscription: None,
+            collection,
+        }
+    }
+
+    fn shared(grant: Grant, collection: Collection) -> Option<Self> {
+        Some(Self {
+            id: format!("shared:{}:{}", grant.owner, collection.name),
+            displayname: grant
+                .displayname
+                .or_else(|| collection.displayname.clone())
+                .unwrap_or_else(|| collection.name.clone()),
+            color: grant.color.or_else(|| collection.color.clone()),
+            writable: grant.access == Access::ReadWrite && !collection.managed,
+            shared: true,
+            subscription: None,
+            owner: user_of(&grant.owner)?,
+            collection,
+        })
+    }
+}
+
+/// Whether place id `id` is `shared:<owner>:<name>`, of `owner`.
+pub(super) fn from_owner(id: &str, owner: &str) -> bool {
+    id.strip_prefix("shared:")
+        .and_then(|rest| rest.strip_prefix(owner))
+        .is_some_and(|rest| rest.starts_with(':'))
 }
 
 fn user_of(address: &str) -> Option<User> {
@@ -585,88 +633,100 @@ fn user_of(address: &str) -> Option<User> {
     })
 }
 
-fn open(
-    mail_root: &Path,
-    user: &User,
-) -> anyhow::Result<rmail_common::sqlite_pool::SqliteConnection> {
+fn open(mail_root: &Path, user: &User) -> anyhow::Result<SqliteConnection> {
     rmail_common::jmap::store::open(mail_root, &user.domain, &user.localpart)
 }
 
-fn places(state: &AppState, session: &Session) -> anyhow::Result<Vec<Place>> {
-    places_for(state, session, "VEVENT")
+/// Whether a calendar takes `component` (`VEVENT` or `VTODO`).
+fn takes(collection: &Collection, component: &str) -> bool {
+    collection.kind == Kind::Calendar
+        && !collection.inbox
+        && (collection.components.is_empty()
+            || collection.components.iter().any(|c| c == component))
 }
 
-/// The user's own calendars and those shared with them that take
-/// `component` (`VEVENT` or `VTODO`).
-pub(crate) fn places_for(
+/// Visit the user's own calendars and those shared with them that take
+/// `component`, each with its owner's database. One is open at a time.
+pub(crate) fn each_place(
     state: &AppState,
     session: &Session,
     component: &str,
-) -> anyhow::Result<Vec<Place>> {
-    let takes = |collection: &Collection| {
-        collection.components.is_empty() || collection.components.iter().any(|c| c == component)
-    };
-    let me = User {
-        address: session.address.clone(),
-        domain: session.domain.clone(),
-        localpart: session.localpart.clone(),
-    };
-    let mut found = Vec::new();
+    visit: &mut dyn FnMut(Place, &Connection) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let me = session.user();
     let conn = open(&state.mail_root, &me)?;
     let subscriptions = rmail_common::dav::subscription::subscriptions(&conn)?;
     for collection in store::collections(&conn, Kind::Calendar)? {
-        if collection.inbox || !takes(&collection) {
+        if !takes(&collection, component) {
             continue;
         }
-        found.push(Place {
-            id: format!("own:{}", collection.name),
-            displayname: collection
-                .displayname
-                .clone()
-                .unwrap_or_else(|| collection.name.clone()),
-            color: collection.color.clone(),
-            owner: me.clone(),
-            shared: false,
-            // A subscription is filled from its feed only.
-            writable: !collection.managed,
-            subscription: subscriptions
-                .iter()
-                .find(|s| s.collection.id == collection.id)
-                .map(|s| serde_json::json!({ "url": s.url, "refreshed_at": s.refreshed_at, "error": s.error })),
-            conn: open(&state.mail_root, &me)?,
-            collection,
-        });
-    }
-    let grants = share::shared_with(&state.db_path, &session.address)?;
-    for (grant, collection) in share::with_collections(&state.mail_root, grants)? {
-        if collection.kind != Kind::Calendar || !takes(&collection) {
-            continue;
-        }
-        let Some(owner) = user_of(&grant.owner) else {
-            continue;
+        let feed = subscriptions
+            .iter()
+            .find(|s| s.collection.id == collection.id)
+            .map(|s| serde_json::json!({ "url": s.url, "refreshed_at": s.refreshed_at, "error": s.error }));
+        let place = Place {
+            subscription: feed,
+            ..Place::own(&me, collection)
         };
-        found.push(Place {
-            id: format!("shared:{}:{}", grant.owner, collection.name),
-            displayname: grant
-                .displayname
-                .clone()
-                .or_else(|| collection.displayname.clone())
-                .unwrap_or_else(|| collection.name.clone()),
-            color: grant.color.clone().or_else(|| collection.color.clone()),
-            writable: grant.access == Access::ReadWrite && !collection.managed,
-            subscription: None,
-            shared: true,
-            conn: open(&state.mail_root, &owner)?,
-            owner,
-            collection,
-        });
+        visit(place, &conn)?;
     }
-    Ok(found)
+    drop(conn);
+    let grants = share::shared_with(&state.db_path, &session.address)?;
+    share::each_collection(&state.mail_root, grants, &mut |grant, collection, conn| {
+        if takes(&collection, component)
+            && let Some(place) = Place::shared(grant, collection)
+        {
+            visit(place, conn)?;
+        }
+        Ok(())
+    })
 }
 
-fn events_in(place: &Place, me: &[String], from: i64, until: i64) -> anyhow::Result<Vec<Event>> {
+/// The calendar with place id `id` (`own:<name>` or `shared:<owner>:<name>`)
+/// if the user can see it and it takes `component`, and its owner's database.
+pub(crate) fn find_place(
+    state: &AppState,
+    session: &Session,
+    component: &str,
+    id: &str,
+) -> anyhow::Result<Option<(Place, SqliteConnection)>> {
+    if let Some(name) = id.strip_prefix("own:") {
+        let me = session.user();
+        let conn = open(&state.mail_root, &me)?;
+        let found = store::collection(&conn, Kind::Calendar, name)?;
+        return Ok(found
+            .filter(|collection| takes(collection, component))
+            .map(|collection| (Place::own(&me, collection), conn)));
+    }
+    let mut grants = share::shared_with(&state.db_path, &session.address)?;
+    grants.retain(|grant| from_owner(id, &grant.owner));
+    let Some(owner) = grants.first().and_then(|grant| user_of(&grant.owner)) else {
+        return Ok(None);
+    };
+    let conn = open(&state.mail_root, &owner)?;
+    for grant in grants {
+        let Some(collection) = store::collection_by_id(&conn, grant.collection_id)? else {
+            continue;
+        };
+        if takes(&collection, component)
+            && let Some(place) = Place::shared(grant, collection)
+            && place.id == id
+        {
+            return Ok(Some((place, conn)));
+        }
+    }
+    Ok(None)
+}
+
+fn events_in(
+    place: &Place,
+    conn: &Connection,
+    me: &[String],
+    from: i64,
+    until: i64,
+) -> anyhow::Result<Vec<Event>> {
     let mut out = Vec::new();
-    for object in store::objects(&place.conn, &place.collection)? {
+    for object in store::objects(conn, &place.collection)? {
         if object.component.as_deref() != Some("VEVENT")
             || object.start.is_some_and(|begin| begin >= until)
             || object.end.is_some_and(|finish| finish <= from)
@@ -772,28 +832,24 @@ async fn list(app: State<Shared>, headers: HeaderMap, Query(range): Query<Range>
         return refused(StatusCode::BAD_REQUEST, "invalid range");
     }
     let result = blocking(move || {
-        let places = places(&state, &session)?;
         let me = rmail_common::db::calendar_addresses(&state.db_path, &session.address);
         let me = busy::optional(me)?.unwrap_or_else(|| vec![session.address.clone()]);
         let mut events = Vec::new();
-        for place in &places {
-            events.extend(events_in(place, &me, range.from, range.to)?);
-        }
+        let mut calendars = Vec::new();
+        each_place(&state, &session, "VEVENT", &mut |place, conn| {
+            events.extend(events_in(&place, conn, &me, range.from, range.to)?);
+            calendars.push(CalendarInfo {
+                id: place.id,
+                displayname: place.displayname,
+                color: place.color,
+                owner: place.shared.then_some(place.owner.address),
+                writable: place.writable,
+                subscription: place.subscription,
+            });
+            Ok(())
+        })?;
         events.sort_by_key(|event| (event.start, event.end));
-        Ok(Listing {
-            calendars: places
-                .into_iter()
-                .map(|place| CalendarInfo {
-                    id: place.id,
-                    displayname: place.displayname,
-                    color: place.color,
-                    owner: place.shared.then(|| place.owner.address.clone()),
-                    writable: place.writable,
-                    subscription: place.subscription,
-                })
-                .collect(),
-            events,
-        })
+        Ok(Listing { calendars, events })
     })
     .await;
     match result {
@@ -823,14 +879,14 @@ pub(crate) fn uuid() -> String {
     )
 }
 
-type Outcome = Result<(), (StatusCode, &'static str)>;
-/// What saving an event came to: the resource name it is stored under.
-pub(crate) type Saved = Result<String, (StatusCode, &'static str)>;
+type Refusal = (StatusCode, &'static str);
 
-/// Store `fields` in `calendar` (a place id, `own:<name>` or
-/// `shared:<owner>:<name>`), as a new event or over `name` when the
-/// stored version is still `etag`. With `schedule`, guests hear of the
-/// change as from a CalDAV client.
+const NO_CALENDAR: Refusal = (StatusCode::NOT_FOUND, "No such calendar.");
+
+type Outcome = Result<(), Refusal>;
+/// What saving an event came to: the resource name it is stored under.
+pub(crate) type Saved = Result<String, Refusal>;
+
 /// What to store: the fields, the version they replace (`etag`), whether
 /// guests hear of it, and a UID for a new event (else one is made).
 pub(crate) struct Change {
@@ -840,14 +896,17 @@ pub(crate) struct Change {
     pub uid: Option<String>,
 }
 
+/// Store the change in the calendar `place`, whose owner's database `conn` is,
+/// as a new event or over `name` when the stored version is still at its etag.
+/// With `schedule`, guests hear of the change as from a CalDAV client.
 pub(crate) fn save(
     state: &std::sync::Arc<AppState>,
-    session: &Session,
-    calendar: &str,
+    conn: &Connection,
+    place: &Place,
     name: Option<&str>,
     change: Change,
 ) -> anyhow::Result<Saved> {
-    save_with(state, session, calendar, name, change, &|old, calendar| {
+    save_with(state, conn, place, name, change, &|old, calendar| {
         if let Some(old) = old {
             crate::series::follow(old, calendar);
         }
@@ -858,8 +917,8 @@ pub(crate) fn save(
 /// is given the event as it was and the calendar with the fields set.
 pub(crate) fn save_with(
     state: &std::sync::Arc<AppState>,
-    session: &Session,
-    calendar: &str,
+    conn: &Connection,
+    place: &Place,
     name: Option<&str>,
     change: Change,
     edit: &dyn Fn(Option<&Component>, &mut Component),
@@ -870,12 +929,6 @@ pub(crate) fn save_with(
         schedule,
         uid,
     } = change;
-    let Some(place) = places(state, session)?
-        .into_iter()
-        .find(|p| p.id == calendar)
-    else {
-        return Ok(Err((StatusCode::NOT_FOUND, "No such calendar.")));
-    };
     if !place.writable {
         return Ok(Err((
             StatusCode::FORBIDDEN,
@@ -952,7 +1005,7 @@ pub(crate) fn save_with(
     let written = schedule::write(
         state,
         &place.owner,
-        &place.conn,
+        conn,
         &place.collection,
         &name,
         notify,
@@ -1003,10 +1056,13 @@ async fn write(
         return refused(StatusCode::BAD_REQUEST, message);
     }
     let result = blocking(move || {
+        let Some((place, conn)) = find_place(&state, &session, "VEVENT", &calendar)? else {
+            return Ok(Err(NO_CALENDAR));
+        };
         save(
             &state,
-            &session,
-            &calendar,
+            &conn,
+            &place,
             name.as_deref(),
             Change {
                 fields: input.fields,
@@ -1061,9 +1117,13 @@ async fn remove(
     let Ok(input) = serde_json::from_slice::<Remove>(&body) else {
         return refused(StatusCode::BAD_REQUEST, "missing etag");
     };
-    let result =
-        blocking(move || remove_event(&state, &session, &calendar, &name, Some(input.etag), true))
-            .await;
+    let result = blocking(move || {
+        let Some((place, conn)) = find_place(&state, &session, "VEVENT", &calendar)? else {
+            return Ok(Err(NO_CALENDAR));
+        };
+        remove_event(&state, &conn, &place, &name, Some(input.etag), true)
+    })
+    .await;
     match result {
         Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
         Ok(Err((status, message))) => refused(status, message),
@@ -1071,22 +1131,17 @@ async fn remove(
     }
 }
 
-/// Delete event `name` from `calendar` (when still at `etag`, if given);
-/// with `schedule`, guests hear of it.
+/// Delete event `name` from the calendar `place`, whose owner's database
+/// `conn` is (when still at `etag`, if given); with `schedule`, guests hear of
+/// it.
 pub(crate) fn remove_event(
     state: &std::sync::Arc<AppState>,
-    session: &Session,
-    calendar: &str,
+    conn: &Connection,
+    place: &Place,
     name: &str,
     etag: Option<String>,
     schedule: bool,
 ) -> anyhow::Result<Outcome> {
-    let Some(place) = places(state, session)?
-        .into_iter()
-        .find(|p| p.id == calendar)
-    else {
-        return Ok(Err((StatusCode::NOT_FOUND, "No such calendar.")));
-    };
     if !place.writable {
         return Ok(Err((
             StatusCode::FORBIDDEN,
@@ -1100,7 +1155,7 @@ pub(crate) fn remove_event(
     let deleted = schedule::delete(
         state,
         &place.owner,
-        &place.conn,
+        conn,
         &place.collection,
         name,
         if schedule {

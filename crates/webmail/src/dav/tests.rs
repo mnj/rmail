@@ -18,7 +18,10 @@ pub(super) fn state(td: &tempfile::TempDir) -> Arc<AppState> {
     state_with(td, None)
 }
 
-fn state_with(td: &tempfile::TempDir, submission: Option<std::net::SocketAddr>) -> Arc<AppState> {
+pub(super) fn state_with(
+    td: &tempfile::TempDir,
+    submission: Option<std::net::SocketAddr>,
+) -> Arc<AppState> {
     let db_path = td.path().join("accounts.sqlite");
     db::init_db(&db_path).unwrap();
     for address in [
@@ -1039,14 +1042,9 @@ async fn simultaneous_answers_both_reach_the_organizer() {
                 .unwrap();
                 let reply =
                     itip::attendee_reply(Some(&before), Some(&after), &attendee.address).unwrap();
-                let dav = super::Dav {
-                    user: attendee,
-                    conn,
-                    app: state,
-                };
                 barrier.wait();
-                super::schedule::deliver_local(&dav.app, &dav.user.address, &account(USER), &reply)
-                    .unwrap();
+                let from = attendee.address.clone();
+                super::schedule::send(&state, &attendee, &conn, &from, vec![reply]).unwrap();
             })
         });
         for thread in threads {

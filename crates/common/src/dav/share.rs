@@ -232,27 +232,36 @@ fn owner_parts(owner: &str) -> Option<(&str, &str)> {
     (!local.is_empty() && !domain.is_empty() && !owner.contains('/')).then_some((local, domain))
 }
 
-/// The grants with the collections they name, for listings; grants on
-/// collections deleted since are left out. Only owners with a grant are
-/// opened, so no storage is created for other names.
-pub fn with_collections(mail_root: &Path, grants: Vec<Grant>) -> Result<Vec<(Grant, Collection)>> {
-    let mut found = Vec::new();
-    let mut owners = std::collections::HashMap::new();
-    for grant in grants {
-        if !owners.contains_key(&grant.owner) {
-            let conn = match owner_parts(&grant.owner) {
-                Some((local, domain)) => Some(crate::jmap::store::open(mail_root, domain, local)?),
-                None => None,
-            };
-            owners.insert(grant.owner.clone(), conn);
-        }
-        let Some(Some(conn)) = owners.get(&grant.owner) else {
+/// Visit each grant with the collection it names and the owner's database,
+/// for listings; grants on collections deleted since are left out. Only owners
+/// with a grant are opened, so no storage is created for other names, and one
+/// at a time: a listing over many accounts keeps none of them from others.
+pub fn each_collection(
+    mail_root: &Path,
+    grants: Vec<Grant>,
+    visit: &mut dyn FnMut(Grant, Collection, &Connection) -> Result<()>,
+) -> Result<()> {
+    for of_owner in grants.chunk_by(|a, b| a.owner == b.owner) {
+        let Some((local, domain)) = owner_parts(&of_owner[0].owner) else {
             continue;
         };
-        if let Some(collection) = store::collection_by_id(conn, grant.collection_id)? {
-            found.push((grant, collection));
+        let conn = crate::jmap::store::open(mail_root, domain, local)?;
+        for grant in of_owner {
+            if let Some(collection) = store::collection_by_id(&conn, grant.collection_id)? {
+                visit(grant.clone(), collection, &conn)?;
+            }
         }
     }
+    Ok(())
+}
+
+/// The grants with the collections they name (see [`each_collection`]).
+pub fn with_collections(mail_root: &Path, grants: Vec<Grant>) -> Result<Vec<(Grant, Collection)>> {
+    let mut found = Vec::new();
+    each_collection(mail_root, grants, &mut |grant, collection, _| {
+        found.push((grant, collection));
+        Ok(())
+    })?;
     Ok(found)
 }
 
@@ -285,6 +294,29 @@ mod tests {
             crate::db::add_mailbox(&path, address, Some("plain:x"), None, None).unwrap();
         }
         (dir, path)
+    }
+
+    #[test]
+    fn accounts_are_named_in_any_case() {
+        let (_dir, db) = db();
+        let (owner, friend) = ("owner@example.test", "friend@example.test");
+        let read = Some(Access::Read);
+        set_access(&db, "Owner@example.test", 7, "Friend@example.test", read).unwrap();
+        // Not another grant for the same account.
+        let write = Some(Access::ReadWrite);
+        set_access(&db, owner, 7, "FRIEND@example.test", write).unwrap();
+        let grants = all_grants(&db).unwrap();
+        assert_eq!(grants.len(), 1);
+        assert_eq!((&*grants[0].owner, &*grants[0].grantee), (owner, friend));
+        for name in [friend, "Friend@example.test"] {
+            assert_eq!(shared_with(&db, name).unwrap(), grants);
+            let found = grant(&db, "OWNER@example.test", 7, name).unwrap();
+            assert_eq!(found.unwrap().access, Access::ReadWrite);
+        }
+        assert_eq!(granted_by(&db, "Owner@example.test").unwrap(), grants);
+        assert!(set_access(&db, owner, 7, "Owner@example.test", read).is_err());
+        assert!(delete(&db, "Owner@example.test", 7, "Friend@example.test").unwrap());
+        assert!(all_grants(&db).unwrap().is_empty());
     }
 
     #[test]

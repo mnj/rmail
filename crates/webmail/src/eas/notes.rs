@@ -24,6 +24,18 @@ fn all(account: &Account) -> anyhow::Result<Vec<Note>> {
     )
 }
 
+/// What the note the device calls `id` is called now. It may have changed a note
+/// before it heard that the server names those without an identifier otherwise.
+fn current_name(account: &Account, base: &Items, id: &str) -> anyhow::Result<String> {
+    let known = base.get(id).filter(|_| notes::is_old_name(id));
+    let Some(version) = known else {
+        return Ok(id.to_string());
+    };
+    let notes = all(account)?;
+    let now = notes::renamed(&notes, id, version).map(|note| note.id.clone());
+    Ok(now.unwrap_or_else(|| id.to_string()))
+}
+
 fn note_data(note: &Note) -> Element {
     Element::new("AirSync:ApplicationData")
         .with(Element::text("Notes:Subject", note.title.clone()))
@@ -68,16 +80,23 @@ fn text_of(data: &Element) -> String {
     }
 }
 
-fn save(account: &Account, id: Option<&str>, data: &Element) -> anyhow::Result<Option<Note>> {
+/// The text of a device's note, if it is one that can be stored.
+fn accepted(data: &Element) -> Option<String> {
     let text = text_of(data);
-    if text.trim().is_empty() || text.chars().count() > notes::MAX_TEXT {
+    let fits = !text.trim().is_empty() && text.chars().count() <= notes::MAX_TEXT;
+    fits.then_some(text)
+}
+
+fn add(account: &Account, id: Option<&str>, data: &Element) -> anyhow::Result<Option<Note>> {
+    let Some(text) = accepted(data) else {
         return Ok(None);
-    }
-    notes::save(
-        &account.state.mail_root,
-        &account.user.address,
-        &account.user.domain,
-        &account.user.localpart,
+    };
+    let (root, user) = (&account.state.mail_root, &account.user);
+    notes::create(
+        root,
+        &user.address,
+        &user.domain,
+        &user.localpart,
         id,
         &text,
     )
@@ -134,8 +153,8 @@ pub(super) fn sync_collection(
                         command.child("AirSync:ApplicationData"),
                     ) {
                         (Some(note), _) => Some(note),
-                        (None, Some(data)) if !client.is_empty() => save(account, Some(&id), data)?,
-                        (None, Some(data)) => save(account, None, data)?,
+                        (None, Some(data)) if !client.is_empty() => add(account, Some(&id), data)?,
+                        (None, Some(data)) => add(account, None, data)?,
                         (None, None) => None,
                     };
                     match stored {
@@ -150,20 +169,26 @@ pub(super) fn sync_collection(
                 }
                 "Change" if retry => {}
                 "Change" => {
-                    let stored = match command.child("AirSync:ApplicationData") {
-                        Some(data) if base.contains_key(&server_id) => {
-                            save(account, Some(&server_id), data)?
+                    let text = command.child("AirSync:ApplicationData").and_then(accepted);
+                    let stored = match text.filter(|_| base.contains_key(&server_id)) {
+                        Some(text) => {
+                            let (root, user) = (&account.state.mail_root, &account.user);
+                            let (domain, local) = (&user.domain, &user.localpart);
+                            let name = current_name(account, &base, &server_id)?;
+                            // Deleted meanwhile: the device hears of that next.
+                            notes::edit(root, &user.address, domain, local, &name, &text)?
+                                .ok_or("8")
                         }
-                        _ => None,
+                        None => Err("6"),
                     };
                     match stored {
-                        Some(note) => {
+                        Ok(note) => {
                             base.insert(server_id, note.version());
                         }
-                        None => responses.push(
+                        Err(code) => responses.push(
                             Element::new("AirSync:Change")
                                 .with(Element::text("AirSync:ServerId", server_id))
-                                .with(status("6")),
+                                .with(status(code)),
                         ),
                     }
                 }
@@ -172,7 +197,7 @@ pub(super) fn sync_collection(
                         &account.state.mail_root,
                         &account.user.domain,
                         &account.user.localpart,
-                        &server_id,
+                        &current_name(account, &base, &server_id)?,
                     );
                     base.remove(&server_id);
                     if !allowed(deleted)? {

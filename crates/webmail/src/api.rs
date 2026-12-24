@@ -393,6 +393,14 @@ pub(crate) struct Session {
 }
 
 impl Session {
+    pub(crate) fn user(&self) -> crate::jmap::User {
+        crate::jmap::User {
+            address: self.address.clone(),
+            domain: self.domain.clone(),
+            localpart: self.localpart.clone(),
+        }
+    }
+
     /// The signed-in mailbox for a request, or 401 (503 when that cannot be
     /// told right now: a 401 signs the user out of webmail). Handlers call this
     /// rather than taking `Session` as a parameter: the account then comes
@@ -509,6 +517,7 @@ fn files_enabled(db_path: &std::path::Path) -> Result<bool> {
 
 /// What webmail is told about a signed-in account.
 async fn session_response(state: &AppState, address: String) -> Result<SessionResponse> {
+    busy::hooks::step("session");
     let (db_path, account) = (state.db_path.clone(), address.clone());
     let (two_factor_setup, files) = blocking(move || {
         let setup = rmail_common::two_factor::setup_required(&db_path, &account);
@@ -608,6 +617,9 @@ async fn login(
     ) {
         return reject(attempt);
     }
+    // The stored address, whatever was typed: it names the directory.
+    let address = mailbox.address.clone();
+    let mut session = None;
     // With two-factor sign-in on, the password alone is not enough.
     if mailbox.two_factor.is_some() {
         let Some(code) = input.code.filter(|code| !code.trim().is_empty()) else {
@@ -617,7 +629,12 @@ async fn login(
             )
                 .into_response();
         };
-        let (db_path, account) = (state.db_path.clone(), mailbox.address.clone());
+        // What can fail comes before the code, which passes only once.
+        session = match session_response(&state, address.clone()).await {
+            Ok(session) => Some(session),
+            Err(error) => return internal_error(error),
+        };
+        let (db_path, account) = (state.db_path.clone(), address.clone());
         let passed = blocking(move || rmail_common::two_factor::verify(&db_path, &account, &code));
         match passed.await {
             Ok(true) => {}
@@ -626,15 +643,16 @@ async fn login(
         }
     }
     attempt.succeed();
-    // The stored address, whatever was typed: it names the directory.
-    let address = mailbox.address.clone();
     if let Some((localpart, domain)) = split_address(&address) {
         let mail_root = state.mail_root.clone();
         let _ = blocking(move || imap_state::init_account(&mail_root, &domain, &localpart)).await;
     }
-    let session = match session_response(&state, address.clone()).await {
-        Ok(session) => session,
-        Err(error) => return internal_error(error),
+    let session = match session {
+        Some(session) => session,
+        None => match session_response(&state, address.clone()).await {
+            Ok(session) => session,
+            Err(error) => return internal_error(error),
+        },
     };
     let credential = mailbox.session_credential().unwrap_or(hash);
     let binding = websession::credential_binding(&state.session_secret, &credential);

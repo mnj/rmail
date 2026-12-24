@@ -130,7 +130,7 @@ pub(crate) fn set(ctx: &mut Ctx, args: Map<String, Value>) -> MethodResult {
             Ok(())
         });
     }
-    let new_state = set::state_after(ctx, &account, &old_state);
+    let new_state = set::state_after(ctx, &account, &old_state, "VacationResponse", &outcome);
     Ok(vec![(
         "VacationResponse/set".to_string(),
         outcome.response(&account, &old_state, &new_state),

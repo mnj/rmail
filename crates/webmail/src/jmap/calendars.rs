@@ -26,16 +26,16 @@ use rmail_common::dav::text;
 use serde_json::{Map, Value, json};
 
 use super::contacts::{
-    apply_patch, b64, card_state_of, collection_changes, max_changes, parse_state, since_arg,
+    apply_patch, b64, card_state_of, collection_changes, collections_state_after, max_changes,
+    objects_state_after, parse_state, since_arg,
 };
 use super::identity::own_account;
 use super::set::{self, Outcome};
 use super::{
-    Account, Ctx, MethodError, MethodResult, fnv1a, ids_arg, project, properties_arg, set_error,
-    set_error_properties, str_arg, uint_arg, utc_date,
+    Account, Ctx, MethodError, MethodResult, User, fnv1a, ids_arg, project, properties_arg,
+    set_error, set_error_properties, str_arg, uint_arg, utc_date,
 };
-use crate::api::Session;
-use crate::api::events::{self, EventFields};
+use crate::api::events::{self, EventFields, Place};
 
 pub(crate) const CALENDARS: &str = "urn:ietf:params:jmap:calendars";
 
@@ -445,7 +445,11 @@ pub(crate) fn calendar_set(ctx: &mut Ctx, args: Map<String, Value>) -> MethodRes
             Ok(())
         });
     }
-    let new_state = set::state_or(ctx, &old_state, |_| Ok(calendars_state(&calendars(&conn)?)));
+    let new_state = set::state_or(ctx, &old_state, |_| {
+        let state = calendars_state(&calendars(&conn)?);
+        let id = |id| format!("cal{id}");
+        Ok(collections_state_after(state, &old_state, &outcome, id))
+    });
     Ok(vec![(
         "Calendar/set".to_string(),
         outcome.response(&account, &old_state, &new_state),
@@ -894,8 +898,8 @@ fn fields_from(
 // ---------------------------------------------------------------------------
 // CalendarEvent
 
-fn session_of(account: &Account) -> Session {
-    Session {
+fn user_of(account: &Account) -> User {
+    User {
         address: account.owner.clone(),
         domain: account.domain.clone(),
         localpart: account.localpart.clone(),
@@ -1026,7 +1030,7 @@ pub(crate) fn event_set(ctx: &mut Ctx, args: Map<String, Value>) -> MethodResult
         return Err(MethodError::new("stateMismatch"));
     }
     let schedule = super::bool_arg(&args, "sendSchedulingMessages")?;
-    let session = session_of(&account);
+    let owner = user_of(&account);
     let state = ctx.app.clone();
     // Only checked here: they may name what this call creates.
     ids_arg(ctx, &args, "destroy")?;
@@ -1060,10 +1064,10 @@ pub(crate) fn event_set(ctx: &mut Ctx, args: Map<String, Value>) -> MethodResult
                 .map(str::trim)
                 .filter(|u| !u.is_empty() && u.len() <= 255 && !u.contains(['\r', '\n']))
                 .map_or_else(crate::api::events::uuid, str::to_string);
-            let place = format!("own:{}", calendar.name);
+            let place = Place::own(&owner, calendar.clone());
             match events::save(
                 &state,
-                &session,
+                &conn,
                 &place,
                 None,
                 events::Change {
@@ -1118,10 +1122,10 @@ pub(crate) fn event_set(ctx: &mut Ctx, args: Map<String, Value>) -> MethodResult
             if let Err(message) = events::check(&fields) {
                 return Err(set_error("invalidProperties", message).into());
             }
-            let place = format!("own:{}", calendar.name);
+            let place = Place::own(&owner, calendar.clone());
             match events::save(
                 &state,
-                &session,
+                &conn,
                 &place,
                 Some(&object.name),
                 events::Change {
@@ -1142,15 +1146,17 @@ pub(crate) fn event_set(ctx: &mut Ctx, args: Map<String, Value>) -> MethodResult
             let Some((calendar, object)) = find_event(&conn, &calendars, id)? else {
                 return Err(set_error("notFound", "no such event").into());
             };
-            let place = format!("own:{}", calendar.name);
-            match events::remove_event(&state, &session, &place, &object.name, None, schedule)? {
+            let place = Place::own(&owner, calendar);
+            match events::remove_event(&state, &conn, &place, &object.name, None, schedule)? {
                 Ok(()) => Ok(()),
                 Err((status, message)) => Err(refusal(status, message).into()),
             }
         });
     }
     ctx.touched(&account);
-    let new_state = set::state_or(ctx, &old_state, |_| Ok(events_state(&calendars(&conn)?)));
+    let new_state = set::state_or(ctx, &old_state, |_| {
+        objects_state_after(&conn, &calendars(&conn)?, &old_state, &outcome, event_id)
+    });
     Ok(vec![(
         "CalendarEvent/set".to_string(),
         outcome.response(&account, &old_state, &new_state),

@@ -426,7 +426,11 @@ pub(crate) fn book_set(ctx: &mut Ctx, args: Map<String, Value>) -> MethodResult 
             Ok(())
         });
     }
-    let new_state = set::state_or(ctx, &old_state, |_| Ok(book_state(&books(&conn)?)));
+    let new_state = set::state_or(ctx, &old_state, |_| {
+        let state = book_state(&books(&conn)?);
+        let id = |id| format!("b{id}");
+        Ok(collections_state_after(state, &old_state, &outcome, id))
+    });
     Ok(vec![(
         "AddressBook/set".to_string(),
         outcome.response(&account, &old_state, &new_state),
@@ -979,6 +983,59 @@ pub(crate) fn collection_changes(
     })
 }
 
+/// The state of the objects in `collections` after a call that changed what
+/// `outcome` says. As in [`set::state_after`], it stays `old_state` when there
+/// is more to hear of: another object, or one of these changed once more, as
+/// when a room answers the invitation it just got.
+pub(crate) fn objects_state_after(
+    conn: &rusqlite::Connection,
+    collections: &[Collection],
+    old_state: &str,
+    outcome: &Outcome,
+    id: impl Fn(&Collection, &str) -> String,
+) -> Result<String, MethodError> {
+    let since = parse_state(old_state).unwrap_or_default();
+    let changes = collection_changes(conn, collections, &since, None, id)?;
+    let mut changed = changes
+        .created
+        .iter()
+        .chain(&changes.updated)
+        .chain(&changes.destroyed);
+    let steps: i64 = collections
+        .iter()
+        .map(|collection| {
+            let before = since.get(&collection.id).and_then(|seq| seq.parse().ok());
+            collection.sync_seq - before.unwrap_or(0)
+        })
+        .sum();
+    let all = steps <= outcome.count() as i64 && changed.all(|id| outcome.mentions(id));
+    Ok(match all {
+        true => changes.new_state,
+        false => old_state.to_string(),
+    })
+}
+
+/// The same for the collections themselves, whose state has a digest of each:
+/// `state` is what it is now.
+pub(crate) fn collections_state_after(
+    state: String,
+    old_state: &str,
+    outcome: &Outcome,
+    id: impl Fn(i64) -> String,
+) -> String {
+    let before = parse_state(old_state).unwrap_or_default();
+    let now = parse_state(&state).unwrap_or_default();
+    let all = before
+        .keys()
+        .chain(now.keys())
+        .filter(|key| before.get(key) != now.get(key))
+        .all(|key| outcome.mentions(&id(*key)));
+    match all {
+        true => state,
+        false => old_state.to_string(),
+    }
+}
+
 pub(crate) fn card_changes(ctx: &mut Ctx, args: Map<String, Value>) -> MethodResult {
     let (account, conn) = open(ctx, &args)?;
     let since = since_arg(&args)?;
@@ -1204,7 +1261,9 @@ pub(crate) fn card_set(ctx: &mut Ctx, args: Map<String, Value>) -> MethodResult 
             }
         });
     }
-    let new_state = set::state_or(ctx, &old_state, |_| Ok(card_state(&books(&conn)?)));
+    let new_state = set::state_or(ctx, &old_state, |_| {
+        objects_state_after(&conn, &books(&conn)?, &old_state, &outcome, card_id)
+    });
     Ok(vec![(
         "ContactCard/set".to_string(),
         outcome.response(&account, &old_state, &new_state),

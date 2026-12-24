@@ -572,6 +572,18 @@ pub fn organizer_messages(
     current: Option<&Component>,
     user: &str,
 ) -> Vec<Message> {
+    organizer_messages_after(previous, current, user, &BTreeSet::new())
+}
+
+/// [`organizer_messages`] while an earlier one is still on its way to
+/// `waiting`. Whoever hears of a change to one occurrence then gets the event
+/// as it is now, which takes the place of the earlier message.
+pub fn organizer_messages_after(
+    previous: Option<&Component>,
+    current: Option<&Component>,
+    user: &str,
+    waiting: &BTreeSet<String>,
+) -> Vec<Message> {
     let none = BTreeMap::new();
     let previous = previous.filter(|calendar| role(calendar, user) == Role::Organizer);
     let before = previous
@@ -655,7 +667,10 @@ pub fn organizer_messages(
         // What they keep of the old version, against what they get now:
         // only a significant difference is sent again.
         let kept = attendee_view(previous, attendee, &removed);
-        if forced.contains(attendee) || kept.is_none_or(|kept| !same_for_attendees(&kept, &new)) {
+        if forced.contains(attendee)
+            || (waiting.contains(attendee) && !removed.is_empty())
+            || kept.is_none_or(|kept| !same_for_attendees(&kept, &new))
+        {
             outbox.request(&new, attendee);
         }
     }
@@ -708,6 +723,18 @@ pub fn attendee_reply(
     previous: Option<&Component>,
     current: Option<&Component>,
     user: &str,
+) -> Option<Message> {
+    attendee_reply_after(previous, current, user, &BTreeSet::new())
+}
+
+/// [`attendee_reply`] while an earlier one is still on its way. The new one
+/// takes its place, so it also has the answers for `waiting`, the occurrences
+/// (`order::instance`) of that one.
+pub fn attendee_reply_after(
+    previous: Option<&Component>,
+    current: Option<&Component>,
+    user: &str,
+    waiting: &BTreeSet<String>,
 ) -> Option<Message> {
     let calendar = current.or(previous)?;
     if role(calendar, user) != Role::Attendee {
@@ -762,7 +789,16 @@ pub fn attendee_reply(
     if changed.is_empty() {
         return None;
     }
-    Some(reply_of(current, &changed, user, organizer))
+    let keep = (0..current.components.len())
+        .filter(|index| {
+            let component = &current.components[*index];
+            changed.contains(index)
+                || (component.name != "VTIMEZONE"
+                    && listed(component, user)
+                    && waiting.contains(&super::order::instance(component)))
+        })
+        .collect::<Vec<_>>();
+    Some(reply_of(current, &keep, user, organizer))
 }
 
 /// Record the scheduling status of a delivery (RFC 6638 3.2.9) on the
@@ -917,6 +953,41 @@ pub fn apply_cancel(existing: &Component, message: &Component) -> Component {
         }
     }
     copy
+}
+
+/// Leave the occurrences `since` as newer messages about them said, in an event
+/// that a message from before them has just changed. `existing` is the copy
+/// before that.
+pub fn keep_instances(
+    existing: Option<&Component>,
+    changed: &mut Component,
+    since: &[super::order::Instance],
+) {
+    use super::order::instance;
+    for newer in since {
+        let mut holder = Component::new("VEVENT");
+        holder.properties.push(newer.id.clone());
+        let key = instance(&holder);
+        let is_it =
+            |component: &Component| component.name != "VTIMEZONE" && instance(component) == key;
+        let known = existing.and_then(|existing| existing.components.iter().find(|c| is_it(c)));
+        if known.is_none() && !newer.cancelled {
+            continue;
+        }
+        changed.components.retain(|component| !is_it(component));
+        if let Some(known) = known {
+            changed.components.push(known.clone());
+            continue;
+        }
+        let series = scheduled_mut(changed).find(|component| recurrence_key(component).is_none());
+        if let Some(series) = series
+            && !excludes(series, newer.id.value.trim())
+        {
+            let mut exdate = newer.id.clone();
+            exdate.name = "EXDATE".to_string();
+            series.properties.push(exdate);
+        }
+    }
 }
 
 /// The organizer's copy after `attendee`'s `REPLY`, or `None` when the

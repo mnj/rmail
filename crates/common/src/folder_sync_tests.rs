@@ -1404,7 +1404,8 @@ fn an_account_upgraded_by_a_newer_version_is_left_alone() {
 pub(crate) fn make_version_5(root: &Path) {
     let conn = db(root);
     conn.execute_batch(
-        "DROP TRIGGER totals_message_inserted;
+        "DROP TABLE dav_sent;
+         DROP TRIGGER totals_message_inserted;
          DROP TRIGGER totals_message_deleted;
          DROP TRIGGER totals_message_changed;
          DROP INDEX idx_messages_folder_date;
@@ -1450,6 +1451,21 @@ fn an_account_from_schema_version_5_is_upgraded() {
     crate::folder_view::tests::assert_totals(&conn);
 }
 
+/// Version 6 did not number the scheduling messages an account sends.
+#[test]
+fn an_account_from_schema_version_6_is_upgraded() {
+    let td = seeded();
+    db(td.path())
+        .execute_batch("DROP TABLE dav_sent; UPDATE schema_version SET version = 6;")
+        .unwrap();
+    // Exactly the schema that version had.
+    assert_eq!(fingerprint(td.path()), 10_461_366_441_607_026_742);
+    let conn = crate::jmap::store::open(td.path(), D, L).unwrap();
+    conn.execute_batch("SELECT number FROM dav_sent").unwrap();
+    assert_eq!(schema(td.path()), schema(account().path()));
+    assert_eq!(bodies(td.path(), "INBOX").len(), 3);
+}
+
 /// The indexes are made one by one after the rest of that upgrade.
 #[test]
 fn an_upgrade_that_crashes_between_indexes_is_finished() {
@@ -1489,7 +1505,7 @@ fn a_schema_change_needs_a_new_version() {
         .unwrap();
     assert_eq!(
         (version, fingerprint),
-        (6, 10_461_366_441_607_026_742),
+        (7, 4_157_065_100_430_583_995),
         "the account schema changed: raise STATE_SCHEMA_VERSION in imap_state.rs, make sure the \
          migration handles accounts from the previous version, and update this fingerprint"
     );

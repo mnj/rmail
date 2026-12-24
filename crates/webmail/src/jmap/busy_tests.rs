@@ -694,3 +694,224 @@ async fn events_are_stored_once() {
     let locks = [Lock::Mailbox, Lock::Unreadable];
     everything_is_done_once(calendars, &locks).await;
 }
+
+/// Make one call while `meanwhile` happens, after the call read the state it
+/// starts from. Returns the answer and what an app then hears of, asking from
+/// the new state until there is nothing more.
+fn beside(
+    state: &Arc<AppState>,
+    kind: &str,
+    args: Value,
+    meanwhile: Option<fn(&AppState)>,
+) -> (Value, Vec<Value>) {
+    let user = user_for(USER).unwrap();
+    let accounts = accounts(state, &user).unwrap();
+    let mut ctx = Ctx::new(state.clone(), user, accounts);
+    let (other, mut meanwhile) = (state.clone(), meanwhile);
+    hooks::on_step(Some(Box::new(move |step| {
+        if step == "object"
+            && let Some(work) = meanwhile.take()
+        {
+            // On another thread, where this hook is not.
+            let state = other.clone();
+            std::thread::spawn(move || work(&state)).join().unwrap();
+        }
+    })));
+    let request = json!({
+        "using": [super::CORE, super::MAIL, super::CONTACTS, super::CALENDARS],
+        "methodCalls": [[format!("{kind}/set"), args, "0"]],
+    });
+    let answer = process(&mut ctx, &request).unwrap();
+    hooks::on_step(None);
+    let answer = answer["methodResponses"][0][1].clone();
+    let mut since = answer["newState"].clone();
+    let mut heard = Vec::new();
+    for _ in 0..5 {
+        let changes = ask(
+            state,
+            &format!("{kind}/changes"),
+            json!({"sinceState": since}),
+        );
+        for list in ["created", "updated", "destroyed"] {
+            heard.extend(changes[list].as_array().unwrap().clone());
+        }
+        if changes["newState"] == since {
+            return (answer, heard);
+        }
+        since = changes["newState"].clone();
+    }
+    panic!("{kind}: there is always more");
+}
+
+fn store_of(state: &AppState) -> rmail_common::sqlite_pool::SqliteConnection {
+    rmail_common::jmap::store::open(&state.mail_root, D, "user").unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_changes_during_a_call_is_heard_of() {
+    use rmail_common::dav::store::{self, Kind};
+    let dir = tempfile::tempdir().unwrap();
+    let state = state(&dir, Some(([127, 0, 0, 1], 1).into()));
+    let append = |state: &AppState, subject: &str| {
+        let message = format!("From: a@b.test\r\nSubject: {subject}\r\n\r\nx\r\n");
+        let root = &state.mail_root;
+        imap_state::append_message(root, D, "user", "INBOX", message.as_bytes(), Vec::new())
+            .unwrap();
+    };
+    append(&state, "First");
+    let email = ask(&state, "Email/query", json!({}))["ids"][0].clone();
+    let email = email.as_str().unwrap();
+    let id_of = |kind: &str| {
+        let list = ask(&state, &format!("{kind}/get"), json!({}))["list"].clone();
+        list[0]["id"].as_str().unwrap().to_string()
+    };
+    let (book, calendar) = (id_of("AddressBook"), id_of("Calendar"));
+    let card = json!({"addressBookIds": {book: true}, "name": {"full": "Mine"}});
+    let event = json!({
+        "calendarIds": {calendar: true}, "@type": "Event", "title": "Mine",
+        "start": "2026-11-02T10:00:00", "timeZone": "Europe/Copenhagen", "duration": "PT1H",
+    });
+    type Meanwhile = fn(&AppState);
+    let cases: [(&str, Value, Meanwhile); 6] = [
+        (
+            "Email",
+            json!({"update": {email: {"keywords/$flagged": true}}}),
+            |state| {
+                let message = b"From: a@b.test\r\nSubject: Second\r\n\r\nx\r\n";
+                let root = &state.mail_root;
+                imap_state::append_message(root, D, "user", "INBOX", message, Vec::new()).unwrap();
+            },
+        ),
+        (
+            "Mailbox",
+            json!({"create": {"n": {"name": "Mine"}}}),
+            |state| {
+                imap_state::create_folder(&state.mail_root, D, "user", "Theirs").unwrap();
+            },
+        ),
+        ("ContactCard", json!({"create": {"n": card}}), |state| {
+            let conn = store_of(state);
+            let book = store::collections(&conn, Kind::AddressBook)
+                .unwrap()
+                .remove(0);
+            let card = "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:theirs\r\nFN:Theirs\r\nN:Theirs;;;;\r\nEND:VCARD\r\n";
+            let stored = store::put(&conn, &book, "theirs.vcf", card, &|_| true);
+            stored.unwrap().unwrap();
+        }),
+        ("CalendarEvent", json!({"create": {"n": event}}), |state| {
+            let conn = store_of(state);
+            let calendar = store::default_calendar(&conn).unwrap();
+            let event = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:theirs\r\n\
+                DTSTART:20261224T100000Z\r\nSUMMARY:Theirs\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+            let stored = store::put(&conn, &calendar, "theirs.ics", event, &|_| true);
+            stored.unwrap().unwrap();
+        }),
+        (
+            "AddressBook",
+            json!({"create": {"n": {"name": "Mine"}}}),
+            |state| {
+                store::create(&store_of(state), Kind::AddressBook, "theirs", None, &[]).unwrap();
+            },
+        ),
+        (
+            "Calendar",
+            json!({"create": {"n": {"name": "Mine"}}}),
+            |state| {
+                store::create(&store_of(state), Kind::Calendar, "theirs", None, &[]).unwrap();
+            },
+        ),
+    ];
+    for (kind, args, meanwhile) in cases {
+        // Alone: the app is up to date with the answer.
+        let (answer, heard) = beside(&state, kind, args.clone(), None);
+        assert_ne!(answer["newState"], answer["oldState"], "{kind}: {answer}");
+        assert!(heard.is_empty(), "{kind}: {heard:?}");
+        let mut again = args;
+        if kind == "Email" {
+            again["update"][email] = json!({"keywords/$seen": true});
+        }
+        let (answer, heard) = beside(&state, kind, again, Some(meanwhile));
+        let own = |id: &Value| {
+            answer["created"]["n"]["id"] == *id || id.as_str().is_some_and(|id| id == email)
+        };
+        assert!(
+            heard.iter().any(|id| !own(id)),
+            "{kind}: {answer} {heard:?}"
+        );
+    }
+}
+
+/// Two apps change the same emails in different ways at the same time: neither
+/// may take the state after its own call for all there is to know.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_to_the_same_email_is_heard_of() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = state(&dir, Some(([127, 0, 0, 1], 1).into()));
+    let root = &state.mail_root;
+    for subject in ["First", "Second"] {
+        let message = format!("From: a@b.test\r\nSubject: {subject}\r\n\r\nx\r\n");
+        imap_state::append_message(root, D, "user", "INBOX", message.as_bytes(), Vec::new())
+            .unwrap();
+    }
+    let ids = ask(&state, "Email/query", json!({}))["ids"].clone();
+    let mark = |keyword: &str| {
+        let ids = ids.as_array().unwrap().iter();
+        let marks = ids.map(|id| {
+            let patch = json!({(format!("keywords/{keyword}")): true});
+            (id.as_str().unwrap().to_string(), patch)
+        });
+        json!({"update": marks.collect::<Map<String, Value>>()})
+    };
+    let archive = mailbox_id(&state, "user", "Archive");
+    let moved = json!({"update": {
+        ids[0].as_str().unwrap(): {"mailboxIds": {archive: true}},
+    }});
+    // Another app adds a keyword, and takes it away again.
+    fn theirs(state: &AppState, on: bool) {
+        let listed = imap_state::Listed {
+            mailbox: "INBOX",
+            uidvalidity: None,
+            uids: &[1, 2],
+        };
+        let root = &state.mail_root;
+        imap_state::change_flags(root, D, "user", listed, &[("$theirs", on)]).unwrap();
+    }
+    type Meanwhile = fn(&AppState);
+    let cases: [(Value, Meanwhile); 2] = [
+        (mark("$mine"), |state| theirs(state, true)),
+        (moved, |state| theirs(state, false)),
+    ];
+    for (later, (args, meanwhile)) in cases.into_iter().enumerate() {
+        let (answer, heard) = beside(&state, "Email", args, Some(meanwhile));
+        assert_eq!(answer["newState"], answer["oldState"], "{answer}");
+        assert_eq!(heard.len(), 2, "{answer} {heard:?}");
+        // Alone, it is up to date with the answer.
+        let (answer, heard) = beside(&state, "Email", mark(&format!("$later{later}")), None);
+        assert_ne!(answer["newState"], answer["oldState"], "{answer}");
+        assert!(heard.is_empty(), "{answer} {heard:?}");
+    }
+}
+
+/// A room answers in the organizer's own event, after it was stored.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rooms_answer_is_heard_of() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = state(&dir, Some(([127, 0, 0, 1], 1).into()));
+    let room = "room@example.test";
+    rmail_common::db::add_mailbox(&state.db_path, room, Some("plain:x"), None, None).unwrap();
+    let kind = Some(rmail_common::resources::ResourceKind::Room);
+    rmail_common::resources::set(&state.db_path, room, kind).unwrap();
+    let calendars = ask(&state, "Calendar/get", json!({}));
+    let calendar = calendars["list"][0]["id"].as_str().unwrap();
+    let event = json!({
+        "calendarIds": {calendar: true}, "@type": "Event", "title": "Mine",
+        "start": "2027-11-02T10:00:00", "timeZone": "Europe/Copenhagen", "duration": "PT1H",
+        "participants": {"r": {
+            "@type": "Participant", "roles": {"attendee": true},
+            "calendarAddress": format!("mailto:{room}"),
+        }},
+    });
+    let args = json!({"sendSchedulingMessages": true, "create": {"n": event}});
+    let (answer, heard) = beside(&state, "CalendarEvent", args, None);
+    assert_eq!(heard, [answer["created"]["n"]["id"].clone()], "{answer}");
+}

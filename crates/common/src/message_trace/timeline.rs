@@ -410,6 +410,10 @@ fn step(event: &TrackingEvent, told: bool) -> Option<Step> {
             Level::Warning,
             "Removed before it was sent, together with the account that wrote it".to_string(),
         ),
+        ("message", "superseded") => (
+            Level::Info,
+            format!("Not sent{for_whom}: something newer about the event was"),
+        ),
         ("message", "taken_back") => (Level::Warning, "Taken back by its sender".to_string()),
         ("delivery", "attempting") => (
             Level::Info,

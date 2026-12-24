@@ -363,8 +363,29 @@ async fn accounts_are_named_in_any_case() {
         !acl.contains("Friend@") && !acl.contains("FRIEND@"),
         "{acl}"
     );
-    let own = owner.run("SETACL Projects OWNER@example.test lr").await;
-    assert!(own.contains("NO"), "{own}");
+    // The owner is not somebody else in capitals either.
+    for own in [
+        "SETACL Projects OWNER@example.test lr",
+        "DELETEACL Projects Owner@example.test",
+    ] {
+        let own = owner.run(own).await;
+        assert!(own.ends_with("NO [CANNOT]"), "{own}");
+    }
+    let rights = |name| format!("LISTRIGHTS Projects {name}");
+    let own = owner.run(&rights(OWNER)).await;
+    let capitals = owner.run(&rights("OWNER@example.test")).await;
+    let after = |said: &str| {
+        said.lines()
+            .next()
+            .unwrap()
+            .split_once("test ")
+            .unwrap()
+            .1
+            .to_string()
+    };
+    assert_eq!(after(&capitals), after(&own));
+    let theirs = owner.run(&rights("Friend@example.test")).await;
+    assert_ne!(after(&theirs), after(&own));
 
     let mut friend = Client::login(&server, "FRIEND@example.test").await;
     let opened = friend

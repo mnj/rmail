@@ -7,6 +7,7 @@
 
 pub mod imip;
 pub mod itip;
+pub mod order;
 pub mod recur;
 pub mod share;
 pub mod store;

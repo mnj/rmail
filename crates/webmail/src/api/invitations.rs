@@ -659,7 +659,7 @@ pub(crate) fn act(
             ) else {
                 return Ok(Err(Refused::NotAllowed));
             };
-            schedule::send(&app, &user, &me, vec![counter])?;
+            schedule::send(&app, &user, &conn, &me, vec![counter])?;
             Ok(Ok(()))
         }
         (Method::Counter, "accept_counter") => {
@@ -715,7 +715,7 @@ pub(crate) fn act(
             ) else {
                 return Ok(Err(Refused::NotAllowed));
             };
-            schedule::send(&app, &user, &from, vec![decline])?;
+            schedule::send(&app, &user, &conn, &from, vec![decline])?;
             Ok(Ok(()))
         }
         _ => Ok(Err(Refused::NotAllowed)),

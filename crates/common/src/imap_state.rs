@@ -1,4 +1,5 @@
 use crate::folder_sync::{OwnChange, SLICE_GAP, has_recent, hooks, reconcile_folder};
+use crate::jmap::store::Counted;
 pub use crate::maildir::account_maildir;
 use crate::maildir::{
     STANDARD_FOLDERS, ensure_maildir, mailbox_dir, message_path, normalize_mailbox_name,
@@ -147,7 +148,7 @@ pub fn init_account(maildir_root: &Path, domain: &str, localpart: &str) -> Resul
 /// account database, including the parts in `jmap::store`, `dav::store`,
 /// `urlauth` and `compose_store` (a test compares the schema with a
 /// fingerprint to catch a forgotten one).
-const STATE_SCHEMA_VERSION: i64 = 6;
+const STATE_SCHEMA_VERSION: i64 = 7;
 
 /// Open the account's database, creating or upgrading it when needed.
 ///
@@ -1305,6 +1306,7 @@ pub fn set_uid_flags_batch(
     let mut conn = open_account(maildir_root, domain, localpart)?;
     ensure_folder(&conn, maildir_root, domain, localpart, &name)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let counted = Counted::begin(&tx)?;
     let folder_id = folder_id(&tx, &name)?.context("missing folder")?;
     let mut results = Vec::new();
     let mut seen = HashSet::new();
@@ -1332,7 +1334,7 @@ pub fn set_uid_flags_batch(
         )?;
         results.push((*uid, modseq));
     }
-    tx.commit()?;
+    counted.commit(tx)?;
     Ok(results)
 }
 
@@ -1467,10 +1469,11 @@ pub fn delete_messages(
     }
     ensure_listed(&conn, maildir_root, domain, localpart, &name, &listed)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let counted = Counted::begin(&tx)?;
     listed_folder_id(&tx, &name, &listed)?;
     let (deleted, staged) =
         expunge_uids_in_tx(&tx, maildir_root, domain, localpart, &name, &requested)?;
-    tx.commit()?;
+    counted.commit(tx)?;
     finish_expunge(staged);
     Ok(deleted)
 }
@@ -2012,6 +2015,7 @@ fn try_transfer(
         conn = open_account(maildir_root, domain, localpart)?;
     }
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let counted = Counted::begin(&tx)?;
     let source_id = listed_folder_id(&tx, source, listed)?;
     if staged_from.is_some_and(|staged_from| staged_from != source_id) {
         return Err(FolderReplaced.into());
@@ -2137,7 +2141,7 @@ fn try_transfer(
         change.record(&tx)?;
     }
     destination_change.record(&tx)?;
-    tx.commit()?;
+    counted.commit(tx)?;
     for guard in guards {
         guard.commit();
     }
@@ -2789,6 +2793,7 @@ fn publish_staged(
         }
     }
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let counted = Counted::begin(&tx)?;
     let mut published = Vec::with_capacity(batches.len());
     let mut guards = Vec::new();
     for ((name, staged), metadata) in batches.into_iter().zip(&metadata) {
@@ -2806,7 +2811,7 @@ fn publish_staged(
         published.push((uidvalidity, uids));
         guards.extend(placed);
     }
-    tx.commit()?;
+    counted.commit(tx)?;
     hooks::at("append:committed");
     for guard in guards {
         guard.commit();
@@ -2925,27 +2930,31 @@ fn publish_staged_in_tx(
     Ok((folder.uidvalidity, uids, guards))
 }
 
-/// [`replace_message`] within `mailbox`, by a message in memory.
+/// [`replace_message`] within its mailbox, by a message in memory, if the one
+/// message of `listed` is still there. Otherwise somebody replaced or deleted
+/// it meanwhile, and nothing is stored: `None`.
 pub fn replace_data(
     maildir_root: &Path,
     domain: &str,
     localpart: &str,
-    mailbox: &str,
-    uid: u64,
+    listed: Listed<'_>,
     data: &[u8],
     flags: &[String],
-) -> Result<ReplaceOutcome> {
+) -> Result<Option<ReplaceOutcome>> {
     let (staged, guard) = stage(maildir_root, domain, localpart, data, flags.to_vec(), None)?;
-    let replaced = replace_message(
+    let destination = listed.mailbox;
+    let replaced = replace(
         maildir_root,
         domain,
         localpart,
-        mailbox,
-        uid,
-        mailbox,
+        listed,
+        destination,
         staged,
+        true,
     )?;
-    guard.commit();
+    if replaced.is_some() {
+        guard.commit();
+    }
     Ok(replaced)
 }
 
@@ -2971,22 +2980,54 @@ pub fn replace_message(
     destination: &str,
     staged: StagedAppend,
 ) -> Result<ReplaceOutcome> {
+    let listed = Listed {
+        mailbox: source_mailbox,
+        uidvalidity: None,
+        uids: &[source_uid],
+    };
+    let replaced = replace(
+        maildir_root,
+        domain,
+        localpart,
+        listed,
+        destination,
+        staged,
+        false,
+    )?;
+    replaced.context("the message was not stored")
+}
+
+/// [`replace_message`]; with `only_existing`, nothing is stored and `None`
+/// returned when the source is gone.
+fn replace(
+    maildir_root: &Path,
+    domain: &str,
+    localpart: &str,
+    listed: Listed<'_>,
+    destination: &str,
+    staged: StagedAppend,
+    only_existing: bool,
+) -> Result<Option<ReplaceOutcome>> {
     let staged = vec![staged];
     let metadata = validate_staged_appends(maildir_root, domain, localpart, &staged)?;
-    let source = normalize_mailbox_name(source_mailbox)?;
+    let source = normalize_mailbox_name(listed.mailbox)?;
     let destination = normalize_mailbox_name(destination)?;
     // REPLACE expunges the original: not while on legal hold.
     if held(&*open_account(maildir_root, domain, localpart)?)? {
         return Err(LegalHold.into());
     }
     let mut conn = open_account(maildir_root, domain, localpart)?;
-    ensure_folder(&conn, maildir_root, domain, localpart, &source)?;
+    ensure_listed(&conn, maildir_root, domain, localpart, &source, &listed)?;
     if folder_id(&conn, &destination)?.is_some() {
         reconcile_folder(&conn, maildir_root, domain, localpart, &destination)?;
     }
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    listed_folder_id(&tx, &source, &listed)?;
     let (expunged, tombstones) =
-        expunge_uids_in_tx(&tx, maildir_root, domain, localpart, &source, &[source_uid])?;
+        expunge_uids_in_tx(&tx, maildir_root, domain, localpart, &source, listed.uids)?;
+    if only_existing && expunged.is_empty() {
+        return Ok(None);
+    }
     let (uidvalidity, uids, guards) = publish_staged_in_tx(
         &tx,
         maildir_root,
@@ -3003,11 +3044,11 @@ pub fn replace_message(
         guard.commit();
     }
     finish_expunge(tombstones);
-    Ok(ReplaceOutcome {
+    Ok(Some(ReplaceOutcome {
         uidvalidity,
         uid: uids[0],
         expunged: !expunged.is_empty(),
-    })
+    }))
 }
 
 #[cfg(unix)]
