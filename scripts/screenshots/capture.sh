@@ -15,7 +15,7 @@
 # possible, this stops, unless --without-isolation says to go on all the same.
 #
 # Requires: cargo, bun, node, python3, openssl, gpg (the OpenPGP check), and for
-# isolate.sh util-linux and iproute2. Chromium is downloaded by Playwright
+# isolate.sh iproute2; and util-linux. Chromium is downloaded by Playwright
 # unless CHROMIUM_PATH points at an existing binary.
 set -euo pipefail
 
@@ -42,11 +42,31 @@ build() {
 running=
 part() {
   local code=0
-  setsid "$@" &
+  setsid setpriv --pdeathsig TERM "${here}/capture.sh" --part "$$" "$@" &
   running=$!
   wait "${running}" || code=$?
   end_part
   ((code == 0)) || { echo "capture.sh: FAILED (${code})" >&2; exit "${code}"; }
+}
+
+# The first process of that group, which gets a TERM when this script is gone
+# without a word (killed, or out of memory) and ends the group then.
+supervise() {
+  local parent="$1" code=0; shift
+  trap 'end_own_group' TERM
+  # Gone before that signal was asked for.
+  [[ "${PPID}" == "${parent}" ]] || exit 143
+  "$@" &
+  wait $! || code=$?
+  exit "${code}"
+}
+
+end_own_group() {
+  trap '' TERM
+  kill -TERM -- "-$$"
+  # The others have a moment; jobs of this shell are waited for.
+  for _ in $(seq 1 50); do [[ -n "$(jobs -rp)" ]] || break; sleep 0.1; done
+  kill -KILL -- "-$$"
 }
 
 # What is still there of it is asked to end, and then made to.
@@ -62,7 +82,7 @@ end_part() {
 finish() {
   trap '' HUP INT TERM
   end_part
-  rm -rf -- "${demo:?}"
+  [[ -z "${demo}" ]] || rm -rf -- "${demo}"
   exit "$1"
 }
 
@@ -73,20 +93,30 @@ everything() {
   out="${1:-${root}/site/assets/screenshots}"
   mkdir -p "${out}"
   out="$(cd "${out}" && pwd)"
+  # Where this was started may be hidden inside.
+  cd "${root}"
   # Inside, the home directory is another one.
   export PLAYWRIGHT_BROWSERS_PATH="${PLAYWRIGHT_BROWSERS_PATH:-${XDG_CACHE_HOME:-${HOME}/.cache}/ms-playwright}"
 
-  demo="$(mktemp -d)"
+  # The folder is made after that: an interruption finds its name or none.
+  demo=
   trap 'finish $?' EXIT
   trap 'exit 129' HUP
   trap 'exit 130' INT
   trap 'exit 143' TERM
+  demo="$(mktemp -d)"
   # What the build and the browser leave there goes too.
   export TMPDIR="${demo}/tmp"
   mkdir "${TMPDIR}"
 
   if ((${#isolation[@]})); then
-    isolation+=(--write "${demo}" --write "${out}" --)
+    isolation+=(--write "${demo}" --write "${out}")
+    # The browser may be where all else is hidden.
+    local dir
+    for dir in "${PLAYWRIGHT_BROWSERS_PATH}" "${CHROMIUM_PATH:+$(dirname "$(readlink -f "${CHROMIUM_PATH}")")}"; do
+      [[ ! -d "${dir}" ]] || isolation+=(--read "${dir}")
+    done
+    isolation+=(--)
     # Tried before the build, which takes a while.
     "${isolation[@]}" true >/dev/null || {
       echo "capture.sh: the demo cannot be isolated here, for the reason above. With --without-isolation it runs all" >&2
@@ -103,6 +133,7 @@ everything() {
 
 case "${1:-}" in
   --build) build; exit ;;
+  --part) shift; supervise "$@" ;;
   --demo) ;;
   *) everything "$@"; exit ;;
 esac
