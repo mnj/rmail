@@ -1135,6 +1135,54 @@ const checks = {
     await context.close();
   },
 
+  /** The signature goes with the sender, also in a draft that is opened again, and what is quoted keeps its own. */
+  async signatures() {
+    const { context, page } = await open(desktop);
+    const before = await ask(page, 'GET', '/api/identities');
+    const people = ['alice@example.com', 'alice@north-wind.example', 'alice@xn--mller-kva.example'].map((email) => before.find((one) => one.email === email));
+    const marks = ['One $$5 $& now', "Two $` and $' there", ''];
+    for (const [index, { id, name }] of people.entries()) await ask(page, 'PUT', `/api/identities/${id}`, { name, text_signature: marks[index], html_signature: '' });
+    await page.reload(); await page.waitForSelector('.message-list .row');
+    const plain = '.compose textarea.compose-body'; const rich = '.compose .editor-root';
+    const body = async () => (await page.isVisible(plain) ? page.inputValue(plain) : page.locator(rich).innerText());
+    const from = (index) => page.selectOption('.compose [aria-label=From]', people[index].id);
+    const inDrafts = async () => (await ask(page, 'GET', '/api/folders/Drafts/messages?limit=100')).messages.filter((m) => m.subject.includes('Sample signature'));
+    // Each one alone, above what is quoted; and there and back changes nothing.
+    const change = async (what) => {
+      await from(0);
+      const start = await body();
+      for (const index of [1, 2, 0]) {
+        await from(index);
+        const text = await body();
+        const own = text.split(/\nOn .* wrote:/)[0];
+        expect(own.includes('Hello') && marks.every((mark, other) => !mark || own.split(mark).length === (other === index ? 2 : 1)), `${what}: from ${people[index].email} it is ${JSON.stringify(text)}`);
+      }
+      const tidy = (text) => text.replace(/\s+/g, ' ');
+      expect(tidy(await body()) === tidy(start), `${what}: there and back makes ${JSON.stringify(await body())} of ${JSON.stringify(start)}`);
+    };
+    for (const format of ['html', 'text']) {
+      for (const answer of [false, true]) {
+        const what = `${format}${answer ? ', an answer' : ''}`;
+        if (answer) { await openRow(page, 'Sample authors'); await page.keyboard.press('r'); } else await page.keyboard.press('c');
+        await page.waitForSelector(rich);
+        if (format === 'text') { await page.click('.compose button[title*="lain text"]'); await page.waitForSelector(plain); }
+        await page.fill('.compose label:has-text("Subject") input', 'Sample signature');
+        await page.locator(format === 'html' ? rich : plain).focus(); await page.keyboard.press('Control+Home'); await page.keyboard.type('Hello');
+        await change(what);
+        await page.click('.compose button[aria-label^=Close]'); await page.waitForSelector('.compose', { state: 'detached' });
+        await go(page, '#/mail/Drafts', '.message-list .row'); await openRow(page, 'Sample signature');
+        await page.click('.reader-actions button:has-text("Edit draft")'); await page.waitForSelector(format === 'html' ? rich : plain);
+        await change(`${what}, opened again`);
+        await page.click('.compose button[aria-label=Discard]'); await page.waitForSelector('.compose', { state: 'detached' });
+        const left = (await inDrafts()).map((m) => m.uid);
+        if (left.length) await ask(page, 'POST', '/api/folders/Drafts/messages/bulk', { action: 'delete', uids: left });
+        await go(page, '#/mail/INBOX', '.message-list .row');
+      }
+    }
+    for (const { id, name, text_signature, html_signature } of people) await ask(page, 'PUT', `/api/identities/${id}`, { name, text_signature, html_signature });
+    await context.close();
+  },
+
   /** An answer goes to everybody a message is from, or says why it goes to nobody. */
   async answers() {
     const { context, page } = await open(desktop);

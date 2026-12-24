@@ -14,6 +14,7 @@ import {
 import { Stored, Upload, filesAfterSave } from './draftfiles';
 import { answerTo } from './mail/sender';
 import { leftBehind } from './sent';
+import { FORWARDED, aroundSignature, changeSignature, signatureText, withSignature } from './signature';
 import { useBack } from './ui';
 
 /** Until the server's own limit is known. */
@@ -104,8 +105,8 @@ export async function forwardSeed(api: Api, message: MessageDetail, folder: stri
   const original = message.html_body ? await sourceHtml(api, folder, message.uid, remote) : null;
   return {
     subject: prefixed(message.subject, 'Fwd'),
-    text: `\n\n---------- Forwarded message ----------\n${head.map(([k, v]) => `${k}: ${v}`).join('\n')}\n\n${message.text_body}\n`,
-    html: `<div><br></div><div>---------- Forwarded message ----------</div>${head.map(([k, v]) => `<div>${k}: ${escapeHtml(v)}</div>`).join('')}<div><br></div>${original || textToHtml(message.text_body)}`,
+    text: `\n\n${FORWARDED}\n${head.map(([k, v]) => `${k}: ${v}`).join('\n')}\n\n${message.text_body}\n`,
+    html: `<div><br></div><div>${FORWARDED}</div>${head.map(([k, v]) => `<div>${k}: ${escapeHtml(v)}</div>`).join('')}<div><br></div>${original || textToHtml(message.text_body)}`,
     // Inline images travel in the HTML; only real attachments are re-attached.
     stored: message.attachments.map((a: Attachment) => ({ folder, uid: message.uid, index: a.index, filename: a.filename, size: a.size })),
     source: { folder, uid: message.uid, kind: 'forward' },
@@ -153,6 +154,10 @@ function htmlToTextWithLinks(html: string): string {
     if (block.tagName === 'LI') block.prepend(doc.createTextNode('- '));
     block.append(doc.createTextNode('\n'));
   }
+  // What is quoted is marked as in a plain message; the innermost comes last in the document.
+  for (const quote of Array.from(doc.querySelectorAll('blockquote')).reverse()) {
+    quote.textContent = `${(quote.textContent || '').trim().split('\n').map((line) => `> ${line}`).join('\n')}\n`;
+  }
   return trimLines((doc.body.textContent || '').replace(/\u00a0/g, ' ')).trim();
 }
 
@@ -172,7 +177,8 @@ const signatureHtml = (identity?: Identity) =>
   identity && (identity.html_signature || identity.text_signature)
     ? `<div data-rmail-signature="1"><div>-- </div>${identity.html_signature || textToHtml(identity.text_signature)}</div>`
     : '';
-const signatureText = (identity?: Identity) => (identity?.text_signature ? `\n\n-- \n${identity.text_signature}` : '');
+/** The signatures that a text can have: that of an identity, and what is left of its formatted one in plain text. */
+const textSignatures = (identities: Identity[]) => identities.flatMap((one) => [one.text_signature, htmlToTextWithLinks(one.html_signature)]);
 
 /** An address field that suggests people from the address books and recent recipients while typing. */
 function AddressInput({ api, label, value, onChange, autoFocus, lang, describedBy }: { api: Api; label: string; value: string; onChange: (value: string) => void; autoFocus?: boolean; lang?: string; describedBy?: string }) {
@@ -696,10 +702,13 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
     // A pending rewrite belongs to the editor that is going away.
     closeRewrite();
     if (next === 'text') {
-      const plain = htmlToTextWithLinks(editorRef.current?.getHTML() || '');
-      setText(plain.replace(/\n{3,}/g, '\n\n'));
+      const plain = htmlToTextWithLinks(editorRef.current?.getHTML() || '').replace(/\n{3,}/g, '\n\n');
+      const known = textSignatures(identities);
+      setText(aroundSignature(plain, known) && identity?.text_signature ? withSignature(plain, known, identity.text_signature) : plain);
     } else {
-      initialHtml.current = textToHtml(text);
+      const around = aroundSignature(text, textSignatures(identities));
+      const html = (lines: string[]) => (lines.length ? textToHtml(lines.join('\n')) : '');
+      initialHtml.current = around ? `${html(around.before)}${signatureHtml(identity)}${html(around.after)}` : textToHtml(text);
     }
     touch();
     setFormat(next);
@@ -709,15 +718,10 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
     const next = identities.find((i) => i.id === id);
     if (format === 'html' && editorRef.current) {
       const doc = new DOMParser().parseFromString(editorRef.current.getHTML(), 'text/html');
-      const old = doc.querySelector('[data-rmail-signature]');
-      const replacement = signatureHtml(next);
-      if (old) old.outerHTML = replacement;
-      else if (replacement) doc.body.insertAdjacentHTML('afterbegin', `<div><br></div>${replacement}`);
+      changeSignature(doc, identities.map(signatureHtml), signatureHtml(next));
       editorRef.current.setHTML(doc.body.innerHTML);
     } else {
-      const oldSig = signatureText(identity);
-      // By a function: in a text to put in, `$$` and `$&` mean something else.
-      setText(oldSig ? text.replace(oldSig, () => signatureText(next)) : text);
+      setText(withSignature(text, textSignatures(identities), next?.text_signature ?? ''));
     }
     setIdentityId(id);
     touch();
