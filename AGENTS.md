@@ -81,6 +81,7 @@ Every demo or server run is isolated, with loopback only: a server that is start
 it must not reach name servers, blocklists or other people's mail servers, nor write to the home
 directory or the checkout. `scripts/screenshots/isolate.sh --write <dir> -- <command>` does that for
 any command, the browser included: only `<dir>` can be written to, and it stops when that is not so.
+`/run` and `/tmp` are empty inside: name what the command needs from there with `--read <dir>`.
 Build before, outside. Do not work around it when it does not run where you are; say so instead.
 
 `scripts/screenshots/capture.sh [out-dir]` builds everything, starts a seeded demo instance on
