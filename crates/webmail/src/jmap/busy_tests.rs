@@ -841,6 +841,57 @@ async fn what_changes_during_a_call_is_heard_of() {
     }
 }
 
+/// Two apps change the same emails in different ways at the same time: neither
+/// may take the state after its own call for all there is to know.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_to_the_same_email_is_heard_of() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = state(&dir, Some(([127, 0, 0, 1], 1).into()));
+    let root = &state.mail_root;
+    for subject in ["First", "Second"] {
+        let message = format!("From: a@b.test\r\nSubject: {subject}\r\n\r\nx\r\n");
+        imap_state::append_message(root, D, "user", "INBOX", message.as_bytes(), Vec::new())
+            .unwrap();
+    }
+    let ids = ask(&state, "Email/query", json!({}))["ids"].clone();
+    let mark = |keyword: &str| {
+        let ids = ids.as_array().unwrap().iter();
+        let marks = ids.map(|id| {
+            let patch = json!({(format!("keywords/{keyword}")): true});
+            (id.as_str().unwrap().to_string(), patch)
+        });
+        json!({"update": marks.collect::<Map<String, Value>>()})
+    };
+    let archive = mailbox_id(&state, "user", "Archive");
+    let moved = json!({"update": {
+        ids[0].as_str().unwrap(): {"mailboxIds": {archive: true}},
+    }});
+    // Another app adds a keyword, and takes it away again.
+    fn theirs(state: &AppState, on: bool) {
+        let listed = imap_state::Listed {
+            mailbox: "INBOX",
+            uidvalidity: None,
+            uids: &[1, 2],
+        };
+        let root = &state.mail_root;
+        imap_state::change_flags(root, D, "user", listed, &[("$theirs", on)]).unwrap();
+    }
+    type Meanwhile = fn(&AppState);
+    let cases: [(Value, Meanwhile); 2] = [
+        (mark("$mine"), |state| theirs(state, true)),
+        (moved, |state| theirs(state, false)),
+    ];
+    for (later, (args, meanwhile)) in cases.into_iter().enumerate() {
+        let (answer, heard) = beside(&state, "Email", args, Some(meanwhile));
+        assert_eq!(answer["newState"], answer["oldState"], "{answer}");
+        assert_eq!(heard.len(), 2, "{answer} {heard:?}");
+        // Alone, it is up to date with the answer.
+        let (answer, heard) = beside(&state, "Email", mark(&format!("$later{later}")), None);
+        assert_ne!(answer["newState"], answer["oldState"], "{answer}");
+        assert!(heard.is_empty(), "{answer} {heard:?}");
+    }
+}
+
 /// A room answers in the organizer's own event, after it was stored.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_rooms_answer_is_heard_of() {

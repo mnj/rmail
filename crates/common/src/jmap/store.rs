@@ -13,6 +13,7 @@
 //!   on. Emails are indexed lazily, at the start of each JMAP request.
 //! - `jmap_thread_refs` maps every Message-ID seen to its thread.
 
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -321,6 +322,58 @@ pub fn state(conn: &Connection) -> Result<u64> {
     )? as u64)
 }
 
+thread_local! {
+    /// The database whose steps are counted, and how many there were.
+    static OWN_STEPS: RefCell<Option<(String, u64)>> = const { RefCell::new(None) };
+}
+
+/// Count the steps this thread moves the state of `conn`'s account by, until
+/// [`own_steps`] asks. When the state has moved by as many, nobody else changed
+/// anything: the change log alone cannot tell, as it has only the last change
+/// of each object.
+pub fn count_own_steps(conn: &Connection) {
+    let counted = conn.path().map(|path| (path.to_string(), 0));
+    OWN_STEPS.with(|own| *own.borrow_mut() = counted);
+}
+
+/// The steps since [`count_own_steps`]. What a call did without being counted
+/// looks like somebody else's.
+pub fn own_steps() -> u64 {
+    let counted = OWN_STEPS.with(|own| own.borrow_mut().take());
+    counted.map_or(0, |(_, steps)| steps)
+}
+
+/// A write transaction whose steps are counted, if this thread counts.
+pub(crate) struct Counted {
+    since: Option<u64>,
+}
+
+impl Counted {
+    pub fn begin(tx: &Transaction<'_>) -> Result<Self> {
+        let counts = OWN_STEPS.with(|own| {
+            let own = own.borrow();
+            own.as_ref()
+                .is_some_and(|(path, _)| Some(path.as_str()) == tx.path())
+        });
+        let since = counts.then(|| state(tx)).transpose()?;
+        Ok(Self { since })
+    }
+
+    pub fn commit(self, tx: Transaction<'_>) -> Result<()> {
+        let made = match self.since {
+            Some(since) => state(&tx)?.saturating_sub(since),
+            None => 0,
+        };
+        tx.commit()?;
+        OWN_STEPS.with(|own| {
+            if let Some((_, steps)) = own.borrow_mut().as_mut() {
+                *steps += made;
+            }
+        });
+        Ok(())
+    }
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Changes {
     pub created: Vec<String>,
@@ -590,6 +643,7 @@ fn index_new_emails(
             .collect::<Vec<_>>();
         // Immediate, because it reads before it writes.
         let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        let counted = Counted::begin(&tx)?;
         for ((email_id, _, _, _, received_at, size), summary) in chunk.iter().zip(summaries) {
             let mut ids = summary.refs.clone();
             if let Some(id) = &summary.message_id {
@@ -637,7 +691,7 @@ fn index_new_emails(
                 ],
             )?;
         }
-        tx.commit()?;
+        counted.commit(tx)?;
     }
     conn.execute(
         "UPDATE jmap_state SET indexed_seq = MAX(indexed_seq, ?1) WHERE singleton = 1",

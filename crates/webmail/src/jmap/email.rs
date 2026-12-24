@@ -1077,7 +1077,9 @@ fn finish(ctx: &mut Ctx, account: &Account, outcome: &mut Outcome, old_state: &s
     if !unknown.is_empty() {
         return unknown;
     }
-    set::state_after(ctx, account, old_state, "Email", outcome)
+    // Two apps may mark the same messages at once.
+    let others = |steps| steps != store::own_steps();
+    set::state_unless(ctx, account, old_state, "Email", outcome, others)
 }
 
 /// Apply one update patch to an email.
@@ -1295,6 +1297,7 @@ pub(crate) fn set_inner(
         return Err(MethodError::new("requestTooLarge"));
     }
     let views = mailbox::views(ctx, account)?;
+    store::count_own_steps(&*ctx.open(account)?);
     let mut outcome = Outcome::default();
     for (creation_id, value) in create {
         outcome.create(ctx, creation_id, |ctx| {
@@ -1452,6 +1455,7 @@ pub(crate) fn import(ctx: &mut Ctx, args: Map<String, Value>) -> MethodResult {
         return Err(MethodError::new("requestTooLarge"));
     }
     let views = mailbox::views(ctx, &account)?;
+    store::count_own_steps(&*ctx.open(&account)?);
     let mut outcome = Outcome::default();
     for (creation_id, value) in emails {
         outcome.create(ctx, creation_id, |ctx| {
@@ -1526,6 +1530,7 @@ pub(crate) fn copy(ctx: &mut Ctx, args: Map<String, Value>) -> MethodResult {
     let destroy_in_state = str_arg(&args, "destroyFromIfInState")?;
     let views = mailbox::views(ctx, &account)?;
     let mut copied_from = Vec::new();
+    store::count_own_steps(&*ctx.open(&account)?);
     let mut outcome = Outcome::default();
     for (creation_id, value) in create {
         outcome.create(ctx, creation_id, |ctx| {

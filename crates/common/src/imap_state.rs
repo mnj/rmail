@@ -1,4 +1,5 @@
 use crate::folder_sync::{OwnChange, SLICE_GAP, has_recent, hooks, reconcile_folder};
+use crate::jmap::store::Counted;
 pub use crate::maildir::account_maildir;
 use crate::maildir::{
     STANDARD_FOLDERS, ensure_maildir, mailbox_dir, message_path, normalize_mailbox_name,
@@ -1305,6 +1306,7 @@ pub fn set_uid_flags_batch(
     let mut conn = open_account(maildir_root, domain, localpart)?;
     ensure_folder(&conn, maildir_root, domain, localpart, &name)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let counted = Counted::begin(&tx)?;
     let folder_id = folder_id(&tx, &name)?.context("missing folder")?;
     let mut results = Vec::new();
     let mut seen = HashSet::new();
@@ -1332,7 +1334,7 @@ pub fn set_uid_flags_batch(
         )?;
         results.push((*uid, modseq));
     }
-    tx.commit()?;
+    counted.commit(tx)?;
     Ok(results)
 }
 
@@ -1467,10 +1469,11 @@ pub fn delete_messages(
     }
     ensure_listed(&conn, maildir_root, domain, localpart, &name, &listed)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let counted = Counted::begin(&tx)?;
     listed_folder_id(&tx, &name, &listed)?;
     let (deleted, staged) =
         expunge_uids_in_tx(&tx, maildir_root, domain, localpart, &name, &requested)?;
-    tx.commit()?;
+    counted.commit(tx)?;
     finish_expunge(staged);
     Ok(deleted)
 }
@@ -2012,6 +2015,7 @@ fn try_transfer(
         conn = open_account(maildir_root, domain, localpart)?;
     }
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let counted = Counted::begin(&tx)?;
     let source_id = listed_folder_id(&tx, source, listed)?;
     if staged_from.is_some_and(|staged_from| staged_from != source_id) {
         return Err(FolderReplaced.into());
@@ -2137,7 +2141,7 @@ fn try_transfer(
         change.record(&tx)?;
     }
     destination_change.record(&tx)?;
-    tx.commit()?;
+    counted.commit(tx)?;
     for guard in guards {
         guard.commit();
     }
@@ -2789,6 +2793,7 @@ fn publish_staged(
         }
     }
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let counted = Counted::begin(&tx)?;
     let mut published = Vec::with_capacity(batches.len());
     let mut guards = Vec::new();
     for ((name, staged), metadata) in batches.into_iter().zip(&metadata) {
@@ -2806,7 +2811,7 @@ fn publish_staged(
         published.push((uidvalidity, uids));
         guards.extend(placed);
     }
-    tx.commit()?;
+    counted.commit(tx)?;
     hooks::at("append:committed");
     for guard in guards {
         guard.commit();

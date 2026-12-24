@@ -221,6 +221,20 @@ pub(crate) fn state_after(
     kind: &str,
     outcome: &Outcome,
 ) -> String {
+    state_unless(ctx, account, old_state, kind, outcome, |_| false)
+}
+
+/// [`state_after`] that also stays the old one when `others` finds that
+/// somebody else changed something in the steps since then, if only an object
+/// that this call changed too.
+pub(crate) fn state_unless(
+    ctx: &mut Ctx,
+    account: &Account,
+    old_state: &str,
+    kind: &str,
+    outcome: &Outcome,
+    others: impl FnOnce(u64) -> bool,
+) -> String {
     ctx.touched(account);
     state_or(ctx, old_state, |ctx| {
         let account = ctx.account_by_id(&account.id)?;
@@ -234,7 +248,8 @@ pub(crate) fn state_after(
             .iter()
             .chain(&changes.updated)
             .chain(&changes.destroyed);
-        Ok(match changed.all(|id| outcome.mentions(id)) {
+        let told = changed.all(|id| outcome.mentions(id));
+        Ok(match told && !others(changes.new_state - since) {
             true => account.state(changes.new_state),
             false => old_state.to_string(),
         })
