@@ -181,15 +181,21 @@ pub fn may_be_lost(root: &std::path::Path, domain: &str, local: &str) -> anyhow:
     }
     let there = drafts_there(root, domain, local, &kept)?;
     let now = chrono::Utc::now().timestamp();
-    let (mut may_be, mut missed) = (false, Vec::new());
+    let (mut may_be, mut missed, mut back) = (false, Vec::new(), Vec::new());
     for one in &kept {
-        may_be |= there.contains(&one.id) || one.gone_at.is_none_or(|at| at > now - GONE_SECONDS);
-        if one.gone_at.is_none() && !there.contains(&one.id) {
-            missed.push(one.id);
+        let is_there = there.contains(&one.id);
+        may_be |= is_there || one.gone_at.is_none_or(|at| at > now - GONE_SECONDS);
+        match one.gone_at {
+            None if !is_there => missed.push(one.id),
+            Some(_) if is_there && !one.guessed => back.push(one.id),
+            _ => {}
         }
     }
-    if !missed.is_empty() {
+    if !missed.is_empty() || !back.is_empty() {
         let conn = crate::imap_state::open_account(root, domain, local)?;
+        for id in back {
+            not_gone(&conn, id)?;
+        }
         for (uidvalidity, uid) in missed {
             conn.execute(
                 "UPDATE draft_choices SET gone_at = ?3
@@ -201,10 +207,26 @@ pub fn may_be_lost(root: &std::path::Path, domain: &str, local: &str) -> anyhow:
     Ok(may_be)
 }
 
+/// A draft that was missed is there again: when it goes once more, its time
+/// starts anew. Not for one that was guessed: its time is that of the one it may be.
+pub fn not_gone(
+    conn: &rusqlite::Connection,
+    (uidvalidity, uid): (u64, u64),
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE draft_choices
+         SET gone_at = NULL, closed_uidvalidity = NULL, closed_uid = NULL
+         WHERE uidvalidity = ?1 AND uid = ?2",
+        [uidvalidity as i64, uid as i64],
+    )?;
+    Ok(())
+}
+
 struct Kept {
     /// UIDVALIDITY of Drafts, and the UID.
     id: (u64, u64),
     gone_at: Option<i64>,
+    guessed: bool,
 }
 
 fn to_encrypt(root: &std::path::Path, domain: &str, local: &str) -> anyhow::Result<Vec<Kept>> {
@@ -216,12 +238,16 @@ fn to_encrypt(root: &std::path::Path, domain: &str, local: &str) -> anyhow::Resu
     }
     // Nothing comes after one that was sent.
     let mut statement = conn.prepare(
-        "SELECT uidvalidity, uid, gone_at, choice FROM draft_choices WHERE source != ?1",
+        "SELECT uidvalidity, uid, gone_at, choice, source FROM draft_choices WHERE source != ?1",
     )?;
     let rows = statement.query_map([KEPT_AS_SENT], |row| {
         let id = (row.get::<_, i64>(0)? as u64, row.get::<_, i64>(1)? as u64);
-        let gone_at = row.get(2)?;
-        Ok((Kept { id, gone_at }, row.get::<_, String>(3)?))
+        let one = Kept {
+            id,
+            gone_at: row.get(2)?,
+            guessed: row.get::<_, i64>(4)? == KEPT_AS_GUESS,
+        };
+        Ok((one, row.get::<_, String>(3)?))
     })?;
     let mut kept = Vec::new();
     for row in rows {
@@ -270,6 +296,9 @@ pub const GONE_SECONDS: i64 = 30 * 86_400;
 
 /// `draft_choices.source` of a draft that was sent.
 pub const KEPT_AS_SENT: i64 = 3;
+
+/// The same of one that may be any that is gone.
+pub const KEPT_AS_GUESS: i64 = 2;
 
 /// Of the message as a whole: a text can quote an armored block.
 pub fn is_encrypted(message: &[u8]) -> bool {

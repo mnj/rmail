@@ -169,7 +169,7 @@ enum Source {
     /// It is like one that is gone.
     Likeness = 1,
     /// One is gone, and nothing says which this one is.
-    Guess = 2,
+    Guess = draft_protection::KEPT_AS_GUESS as isize,
     /// It was sent like that, and no other program changes it any more. But a
     /// window can still have it as it was before.
     Sent = draft_protection::KEPT_AS_SENT as isize,
@@ -581,7 +581,6 @@ fn note_gone(drafts: Drafts, conn: &Connection) -> anyhow::Result<()> {
     let (folder, there) = there(drafts, &all)?;
     let mut long_gone = Vec::new();
     for one in &all {
-        let id = params![one.uidvalidity as i64, one.uid as i64];
         let is_there = there.contains(&one.id());
         if one.source == Source::Sent {
             if one.gone_at.is_none_or(|sent_at| sent_at <= now() - KEPT) {
@@ -591,12 +590,7 @@ fn note_gone(drafts: Drafts, conn: &Connection) -> anyhow::Result<()> {
         }
         if is_there && one.source != Source::Guess {
             if one.gone_at.is_some() {
-                conn.execute(
-                    "UPDATE draft_choices
-                     SET gone_at = NULL, closed_uidvalidity = NULL, closed_uid = NULL
-                     WHERE uidvalidity = ?1 AND uid = ?2",
-                    id,
-                )?;
+                draft_protection::not_gone(conn, one.id())?;
             }
             continue;
         }

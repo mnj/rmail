@@ -1543,9 +1543,11 @@ mod tests {
         let conn = rmail_common::jmap::store::open(root, D, L).unwrap();
         conn.execute_batch(&format!(
             "CREATE TABLE IF NOT EXISTS draft_choices
-                 (uidvalidity INTEGER, uid INTEGER, choice TEXT, source INTEGER, gone_at INTEGER);
+                 (uidvalidity INTEGER, uid INTEGER, choice TEXT, source INTEGER, gone_at INTEGER,
+                  closed_uidvalidity INTEGER, closed_uid INTEGER);
              DELETE FROM draft_choices;
-             INSERT INTO draft_choices SELECT 1, 1000 + row_number() OVER (), * FROM (VALUES {rows});"
+             INSERT INTO draft_choices SELECT 1, 1000 + row_number() OVER (), *, NULL, NULL
+             FROM (VALUES {rows});"
         ))
         .unwrap();
     }
