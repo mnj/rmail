@@ -262,15 +262,18 @@ async fn save_settings(app: State<Shared>, headers: HeaderMap, body: Bytes) -> R
     }
     let result = blocking(move || {
         let conn = open(&state, &session)?;
-        conn.execute(
+        // One step: private keys must not stay here when the rest is done.
+        let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
+        tx.execute(
             "INSERT INTO crypto_settings (name, value) VALUES ('storage', ?1)
              ON CONFLICT(name) DO UPDATE SET value = excluded.value",
             params![input.storage],
         )?;
         // Keys kept in the browser are not left here.
         if input.storage == "browser" {
-            conn.execute("DELETE FROM crypto_private_keys", [])?;
+            tx.execute("DELETE FROM crypto_private_keys", [])?;
         }
+        tx.commit()?;
         Ok(())
     })
     .await;

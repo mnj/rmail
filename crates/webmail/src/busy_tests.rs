@@ -259,6 +259,119 @@ fn folder_sync(key: &str) -> Element {
     Element::new("FolderHierarchy:FolderSync").with(Element::text("FolderHierarchy:SyncKey", key))
 }
 
+/// Webmail does not encrypt when it is not told which keys are in use, so it
+/// must hear that they are unknown, not that there are none.
+#[tokio::test(flavor = "multi_thread")]
+async fn keys_of_a_busy_mailbox_are_not_missing() {
+    let mailbox = Mailbox::new();
+    let index = mailbox.index();
+    let armored = |kind: &str| {
+        json!({
+            "kind": "pgp", "address": "a@b.test",
+            "data": format!("-----BEGIN PGP {kind} KEY BLOCK-----"),
+        })
+    };
+    let (public, private) = (armored("PUBLIC"), armored("PRIVATE"));
+    let storage = |place: &str| mailbox.api("PUT", "/api/crypto", json!({ "storage": place }));
+    let get = || mailbox.api("GET", "/api/crypto", Value::Null);
+    let put = |path: &str, key: &Value| mailbox.api("PUT", path, key.clone());
+    let delete = |path: &str| mailbox.api("DELETE", path, Value::Null);
+    let changes = |status: u16| -> Vec<Case> {
+        vec![
+            ("storage", storage("browser"), status),
+            ("private key", put("/api/crypto/keys/A2", &private), status),
+            (
+                "public key",
+                put("/api/crypto/public-keys/B2", &public),
+                status,
+            ),
+            ("no private key", delete("/api/crypto/keys/A1"), status),
+            (
+                "no public key",
+                delete("/api/crypto/public-keys/B1"),
+                status,
+            ),
+        ]
+    };
+    let state = &mailbox.state;
+    for (name, request) in [
+        ("storage", storage("server")),
+        ("private key", put("/api/crypto/keys/A1", &private)),
+        ("public key", put("/api/crypto/public-keys/B1", &public)),
+    ] {
+        all_answer(state, vec![(name, request, 200)]).await;
+    }
+    let known = |answer: &TestResponse| serde_json::from_slice::<Value>(&answer.body).unwrap();
+    let before = known(&all_answer(state, vec![("keys", get(), 200)]).await[0]);
+    assert_eq!(before["public_keys"][0]["used"], json!(["a@b.test"]));
+
+    // Someone writes: the keys can be read, and nothing is changed by half.
+    let held = hold_writes(&index);
+    let mut cases = changes(503);
+    cases.push(("keys", get(), 200));
+    all_answer(state, cases).await;
+    drop(held);
+    let after = known(&all_answer(state, vec![("keys", get(), 200)]).await[0]);
+    assert_eq!(after, before);
+
+    // From before it was kept which ones are in use, which is written first.
+    Connection::open(&index)
+        .unwrap()
+        .execute_batch("DROP TABLE crypto_used_keys")
+        .unwrap();
+    let held = hold_writes(&index);
+    all_answer(state, vec![("keys, not upgraded", get(), 503)]).await;
+    drop(held);
+    let after = known(&all_answer(state, vec![("keys", get(), 200)]).await[0]);
+    assert_eq!(after, before);
+
+    without_log(&index);
+    let held = hold_all(&index);
+    let mut cases = changes(503);
+    cases.push(("keys", get(), 503));
+    all_answer(state, cases).await;
+    drop(held);
+    let after = known(&all_answer(state, vec![("keys", get(), 200)]).await[0]);
+    assert_eq!(after, before);
+}
+
+/// Only what is signed counts as the message, also once the mailbox is there
+/// again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signed_message_in_a_busy_mailbox_is_not_missing() {
+    let mailbox = Mailbox::new();
+    let state = &mailbox.state;
+    let message = b"From: a@b.test\r\nSubject: Signed\r\nContent-Type: multipart/signed; \
+        protocol=\"application/pgp-signature\"; boundary=b\r\n\r\n\
+        --b\r\nContent-Type: multipart/mixed; boundary=c\r\n\r\n\
+        --c\r\n\r\nSigned words\r\n\
+        --c\r\nContent-Type: text/csv\r\nContent-Disposition: attachment; filename=a.csv\r\n\r\n1,2\r\n\
+        --c--\r\n\r\n\
+        --b\r\nContent-Type: application/pgp-signature\r\n\r\nx\r\n\
+        --b\r\n\r\nAdded words\r\n--b--\r\n";
+    let (_, uid) =
+        imap_state::append_message(&state.mail_root, D, L, "INBOX", message, Vec::new()).unwrap();
+    let index = mailbox.index();
+    without_log(&index);
+    let paths = ["", "/compose", "/attachments/1"]
+        .map(|rest| format!("/api/folders/INBOX/messages/{uid}{rest}"));
+    let cases = |status: u16| -> Vec<Case> {
+        ["message", "reply", "attachment"]
+            .into_iter()
+            .zip(&paths)
+            .map(|(name, path)| (name, mailbox.api("GET", path, Value::Null), status))
+            .collect()
+    };
+    let held = hold_all(&index);
+    all_answer(state, cases(503)).await;
+    drop(held);
+    let answers = all_answer(state, cases(200)).await;
+    let detail: Value = serde_json::from_slice(&answers[0].body).unwrap();
+    assert_eq!(detail["text_body"].as_str().unwrap().trim(), "Signed words");
+    assert_eq!(detail["beside"]["text"], "Added words");
+    assert_eq!(answers[2].body, b"1,2");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn webmail_says_that_a_mailbox_is_busy() {
     let mailbox = Mailbox::new();

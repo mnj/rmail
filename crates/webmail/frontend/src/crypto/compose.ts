@@ -61,8 +61,10 @@ async function currentKeys(crypto: Crypto, own: keys.OwnKey, recipients: string[
 /** The keys that were there when the user began to write, or last agreed to others. */
 export type Seen = { current: keys.PublicKeyEntry[] | undefined };
 
-/** The body to send for `payload`, signed and/or encrypted. */
-export async function protect(crypto: Crypto, payload: { bcc?: string[] }, security: Security, kind: Technology, seen: Seen): Promise<string> {
+/** The body to send for `payload`, signed and/or encrypted; fails when it cannot be, so that it is not sent as it is. */
+export async function protect(crypto: Crypto | undefined, payload: { bcc?: string[] }, security: Security, kind: Technology | undefined, seen: Seen): Promise<string> {
+  if (!crypto?.state) throw new Error('Your keys could not be loaded yet. Nothing was sent: try again in a moment, or choose “Not signed”.');
+  if (!kind) throw new Error('You have no key to sign or encrypt with. Nothing was sent: add one under Encryption, or choose “Not signed”.');
   const encryptingAtAll = security === 'encrypt' || security === 'sign-encrypt';
   // Every recipient's key is named in an encrypted message, so Bcc would not stay hidden.
   if (encryptingAtAll && payload.bcc?.length) throw new Error('Encrypted mail cannot have Bcc recipients: the others could see whose keys it is encrypted to. Send them a separate copy.');

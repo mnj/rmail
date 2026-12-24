@@ -3,6 +3,7 @@
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { KeyRound } from 'lucide-react';
+import { useBusyTurn } from '../connection';
 import { Api } from '../types';
 import { Modal } from '../ui';
 import * as keys from './keys';
@@ -75,6 +76,9 @@ export function useCrypto(api: Api, address: string): [Crypto, React.ReactNode] 
     if (Date.now() - loads.current.at > FRESH) latest().catch(() => undefined);
   }, [latest]);
   useEffect(() => { reload(); }, [reload]);
+  // The mailbox may have been too busy to say which keys there are.
+  const turn = useBusyTurn();
+  useEffect(() => { if (turn) latest().catch(() => undefined); }, [latest, turn]);
   const ask = useCallback<keys.AskPassphrase>((key) => {
     // One prompt at a time.
     const next = queue.current.then(() => keys.isUnlocked(key.id) || new Promise<boolean>((resolve) => setAsking({ key, resolve })));
