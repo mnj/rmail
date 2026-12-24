@@ -159,7 +159,45 @@ mod tests {
             lead(&srs, "one@far.test"),
             (ann(), vec!["x@far.test".into()])
         );
+        // The case of the sender's address may matter where it is.
+        let given = crate::srs::forward("Bob.Smith@Far.test", "here.test", b"key").unwrap();
+        for given in [given.clone(), given.replace("here.test", "Here.TEST")] {
+            let (_, elsewhere) = lead(&srs, &given);
+            assert_eq!(elsewhere, ["Bob.Smith@far.test"]);
+        }
         std::fs::write(dir.path().join("damaged"), b"not a database").unwrap();
         assert!(leads_to(&dir.path().join("damaged"), &srs, "x@far.test").is_err());
+    }
+
+    /// Accounts from before new ones were made in lower case.
+    #[test]
+    fn two_accounts_may_differ_in_case_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("rmail.db");
+        db::init_db(&db).unwrap();
+        db::add_mailbox(&db, "ann@here.test", None, None, None).unwrap();
+        let old = "INSERT INTO mailboxes (address) VALUES ('Ann@here.test'), ('Bob@here.test')";
+        let conn = crate::sqlite_pool::connection(&db).unwrap();
+        conn.execute_batch(old).unwrap();
+        let both = ["ann@here.test", "Ann@here.test"];
+        db::add_alias(&db, "all@here.test", &both).unwrap();
+        let bob = ["bob@here.test", "BOB@here.test", "Bob@here.test"];
+        db::add_alias(&db, "bobs@here.test", &bob).unwrap();
+        for (address, expected) in [
+            ("ann@here.test", vec!["ann@here.test"]),
+            ("Ann@here.test", vec!["Ann@here.test"]),
+            // As over SMTP: the one in lower case.
+            ("ANN@here.test", vec!["ann@here.test"]),
+            ("bob@here.test", vec!["Bob@here.test"]),
+            ("All@here.test", vec!["Ann@here.test", "ann@here.test"]),
+            // One account has one copy.
+            ("bobs@here.test", vec!["Bob@here.test"]),
+        ] {
+            let found = leads_to(&db, &Srs::default(), address).unwrap();
+            let mut boxes: Vec<_> = found.mailboxes.into_iter().map(|one| one.address).collect();
+            boxes.sort();
+            assert_eq!(boxes, expected, "{address}");
+            assert!(found.elsewhere.is_empty(), "{address}");
+        }
     }
 }

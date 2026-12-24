@@ -182,6 +182,21 @@ async fn recipients_and_senders_are_not_refused_for_good() {
     assert!(reply.starts_with("250 "), "{reply}");
 }
 
+/// Whose the address is depends on whether there is another account with it in
+/// this spelling.
+#[tokio::test]
+async fn a_sender_in_capitals_is_not_refused_for_good() {
+    let server = Server::new(SmtpService::Submission);
+    let mut client = server.client().await;
+    let mail = "MAIL FROM:<User@example.test>";
+    let locked = Unreadable::new(&server.db);
+    let reply = client.say(mail).await;
+    locked.release();
+    assert!(reply.starts_with("451 "), "{reply}");
+    let reply = client.say(mail).await;
+    assert!(reply.starts_with("250 "), "{reply}");
+}
+
 /// What an address leads to cannot be read, though the address itself can.
 #[tokio::test]
 async fn a_target_that_cannot_be_read_is_not_a_missing_one() {

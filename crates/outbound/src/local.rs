@@ -323,6 +323,28 @@ mod tests {
         assert_eq!(server.sent_on(), ["x@far.test"]);
     }
 
+    /// Accounts from before new ones were made in lower case.
+    #[test]
+    fn accounts_that_differ_in_case_only_stay_apart() {
+        let server = Server::new();
+        let conn = rmail_common::sqlite_pool::connection(&server.db).unwrap();
+        conn.execute_batch("INSERT INTO mailboxes (address) VALUES ('Ann@here.test')")
+            .unwrap();
+        server.alias("both@here.test", &["Ann@here.test", "ann@here.test"]);
+        db::put_sieve_script(&server.db, "ann@here.test", "main", "keep;").unwrap();
+        db::set_active_sieve_script(&server.db, "ann@here.test", Some("main")).unwrap();
+        assert!(server.file(None, "Ann@here.test"));
+        assert_eq!((server.mail("Ann"), server.mail("ann")), (1, 0));
+        assert!(server.file(None, "ANN@here.test"));
+        assert_eq!((server.mail("Ann"), server.mail("ann")), (1, 1));
+        assert!(server.file(None, "both@here.test"));
+        assert_eq!((server.mail("Ann"), server.mail("ann")), (2, 2));
+        // The rules are of the one account only.
+        assert!(server.file(Some("x@far.test"), "Ann@here.test"));
+        assert!(!server.file(Some("x@far.test"), "ann@here.test"));
+        assert_eq!((server.mail("Ann"), server.mail("ann")), (3, 2));
+    }
+
     #[test]
     fn a_report_about_forwarded_mail_goes_to_who_sent_it() {
         let server = Server::new();
@@ -333,6 +355,10 @@ mod tests {
         let forged = to.replace("far.test", "bad.test");
         assert!(!server.file(None, &forged));
         assert_eq!(server.sent_on().len(), 1);
+        // Their server may tell the case apart.
+        let to = srs::forward("Bob.Smith@far.test", "here.test", &server.srs.key).unwrap();
+        assert!(server.file(None, &to));
+        assert_eq!(server.sent_on(), ["Bob.Smith@far.test", "x@far.test"]);
         assert_eq!((server.mail("ann"), server.mail("root")), (0, 0));
     }
 
