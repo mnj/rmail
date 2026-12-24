@@ -188,7 +188,7 @@ impl Session {
             Ok(Some(_)) if room == 0 => return Decision::Reject(TOO_MANY_RECIPIENTS),
             Ok(Some(mailbox)) => {
                 return Decision::Accept {
-                    targets: vec![mailbox.address.to_ascii_lowercase()],
+                    targets: vec![mailbox.address],
                     forwarded: false,
                 };
             }
@@ -208,10 +208,7 @@ impl Session {
         {
             return match rmail_common::srs::reverse(local, crate::srs_key()) {
                 Ok(_) if room == 0 => Decision::Reject(TOO_MANY_RECIPIENTS),
-                Ok(original) => Decision::Accept {
-                    targets: vec![original],
-                    forwarded: true,
-                },
+                Ok(original) => self.forward_to(address, vec![original]).await,
                 Err(error) => {
                     session_log!(self, "info", "srs_rejected", { "rcpt": address, "reason": format!("{error:#}") });
                     Decision::Reject(b"550 5.1.1 Invalid or expired return address\r\n")
@@ -249,13 +246,7 @@ impl Session {
                 } else if targets.len() > room {
                     Decision::Reject(TOO_MANY_RECIPIENTS)
                 } else {
-                    Decision::Accept {
-                        targets: targets
-                            .into_iter()
-                            .map(|target| target.to_ascii_lowercase())
-                            .collect(),
-                        forwarded: true,
-                    }
+                    self.forward_to(address, targets).await
                 };
             }
             Ok(None) => {}
@@ -286,10 +277,7 @@ impl Session {
                 if room == 0 {
                     Decision::Reject(TOO_MANY_RECIPIENTS)
                 } else {
-                    Decision::Accept {
-                        targets: vec![target.to_ascii_lowercase()],
-                        forwarded: true,
-                    }
+                    self.forward_to(address, vec![target]).await
                 }
             }
             // Not local: relay only for authenticated clients.
@@ -312,6 +300,22 @@ impl Session {
                 }
             }
             Ok(None) => Decision::Reject(b"550 5.1.1 No such user\r\n"),
+        }
+    }
+
+    /// `address` leads to `targets`. Mailboxes here are named as they are
+    /// stored; the rest is for other servers to read, and stays as it is.
+    async fn forward_to(&self, address: &str, targets: Vec<String>) -> Decision {
+        let Some(db_path) = self.db_path.clone() else {
+            return Decision::Reject(TEMPORARY_ERROR);
+        };
+        let stored = self.lookup(address, "target", move || db::as_stored(db_path, targets));
+        match stored.await {
+            Err(()) => Decision::Reject(TEMPORARY_ERROR),
+            Ok(targets) => Decision::Accept {
+                targets,
+                forwarded: true,
+            },
         }
     }
 

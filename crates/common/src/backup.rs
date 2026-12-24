@@ -337,7 +337,7 @@ pub fn create_full(sources: &Sources, out: &Path) -> Result<Summary> {
 }
 
 fn account_dir(mail_root: &Path, address: &str) -> Result<PathBuf> {
-    let address = crate::domain::canonicalize_mailbox_address(address)?.to_ascii_lowercase();
+    let address = crate::domain::canonicalize_mailbox_address(address)?;
     let (local, domain) = address.split_once('@').context("invalid address")?;
     Ok(crate::maildir::account_maildir(mail_root, domain, local))
 }
@@ -354,7 +354,7 @@ pub fn create_account(mail_root: &Path, address: &str, out: &Path) -> Result<Sum
         kind: "account".into(),
         created: now(),
         version: env!("CARGO_PKG_VERSION").into(),
-        account: Some(address.to_ascii_lowercase()),
+        account: Some(address.to_string()),
         config_name: None,
         tls: Vec::new(),
     };

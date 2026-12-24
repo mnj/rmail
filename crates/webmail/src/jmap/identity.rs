@@ -176,15 +176,19 @@ fn may_send_as(ctx: &Ctx, email: &str) -> anyhow::Result<bool> {
     let Ok(email) = rmail_common::domain::canonicalize_mailbox_address(email) else {
         return Ok(false);
     };
-    if email.eq_ignore_ascii_case(&ctx.user.address) {
+    let own = std::slice::from_ref(&ctx.user.address);
+    let is_theirs =
+        |address: &str| busy::optional(db::is_own_address(&ctx.app.db_path, own, address));
+    if is_theirs(&email)?.unwrap_or(false) {
         return Ok(true);
     }
     let targets = db::get_alias_targets(&ctx.app.db_path, &email);
-    Ok(busy::optional(targets)?.flatten().is_some_and(|targets| {
-        targets
-            .iter()
-            .any(|target| target.eq_ignore_ascii_case(&ctx.user.address))
-    }))
+    for target in busy::optional(targets)?.flatten().unwrap_or_default() {
+        if is_theirs(&target)?.unwrap_or(false) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn address_list(value: &Value, property: &str) -> Result<Option<String>, Value> {

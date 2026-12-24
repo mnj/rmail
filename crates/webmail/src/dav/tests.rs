@@ -1459,6 +1459,41 @@ async fn own_collections_named_with_an_at_sign_stay_reachable() {
 }
 
 #[tokio::test]
+async fn attendees_are_found_in_any_case() {
+    let td = tempfile::tempdir().unwrap();
+    let state = state(&td);
+    db::add_alias(
+        &state.db_path,
+        "sales@example.test",
+        &["Third@example.test"],
+    )
+    .unwrap();
+    let guests = [
+        ("Other@example.test", "NEEDS-ACTION"),
+        ("SALES@example.test", "NEEDS-ACTION"),
+    ];
+    let invite = meeting(&guests, "Pricing", "");
+    let path = format!("{CALENDAR}pricing.ics");
+    let created = dav_as(&state, "User@example.test", "PUT", &path, &[], &invite).await;
+    assert_eq!(created.status, 201, "{}", created.body);
+    for (guest, home) in [
+        (OTHER, "/dav/calendars/other@example.test/default/"),
+        (
+            "third@example.test",
+            "/dav/calendars/third@example.test/default/",
+        ),
+    ] {
+        assert_eq!(objects_in(&state, guest, home).await.len(), 1, "{guest}");
+    }
+    let mut names: Vec<_> = std::fs::read_dir(state.mail_root.join("example.test"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["other", "third", "user"]);
+}
+
+#[tokio::test]
 async fn attendees_invited_at_an_alias_answer_as_it() {
     let td = tempfile::tempdir().unwrap();
     let state = state(&td);

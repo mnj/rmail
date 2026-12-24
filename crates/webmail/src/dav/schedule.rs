@@ -125,24 +125,24 @@ fn account_here(app: &App, address: &str) -> anyhow::Result<Option<User>> {
     let canonical =
         |address: &str| rmail_common::domain::canonicalize_mailbox_address(address).ok();
     // Not here is what makes a message go out by mail.
-    let exists = |address: &str| -> anyhow::Result<bool> {
-        let exists = busy::optional(db::mailbox_exists(&app.db_path, address))?;
-        Ok(exists.unwrap_or(false))
+    let stored = |address: &str| -> anyhow::Result<Option<String>> {
+        Ok(busy::optional(db::mailbox_address(&app.db_path, address))?.flatten())
     };
-    let Some(mut target) = canonical(address) else {
+    let Some(address) = canonical(address) else {
         return Ok(None);
     };
-    if !exists(&target)? {
-        let targets = busy::optional(db::get_alias_targets(&app.db_path, &target))?.flatten();
-        let one = match targets.as_deref() {
-            Some([one]) => canonical(one),
-            _ => None,
-        };
-        match one {
-            Some(one) if exists(&one)? => target = one,
-            _ => return Ok(None),
+    let mut target = stored(&address)?;
+    if target.is_none() {
+        let targets = busy::optional(db::get_alias_targets(&app.db_path, &address))?.flatten();
+        if let Some([one]) = targets.as_deref()
+            && let Some(one) = canonical(one)
+        {
+            target = stored(&one)?;
         }
     }
+    let Some(target) = target else {
+        return Ok(None);
+    };
     Ok(target.rsplit_once('@').map(|(localpart, domain)| User {
         address: target.clone(),
         domain: domain.to_string(),

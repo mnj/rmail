@@ -1011,10 +1011,11 @@ async fn set_legal_hold(State(state): State<Shared>, body: Bytes) -> Response {
     let root = state.mail_root.clone();
     outcome(
         blocking(move || {
-            let address = input.address.trim().to_ascii_lowercase();
-            if !rmail_common::db::mailbox_exists(Path::new(&db), &address)? {
-                anyhow::bail!("no mailbox {address}");
-            }
+            let Some(address) =
+                rmail_common::db::mailbox_address(Path::new(&db), input.address.trim())?
+            else {
+                anyhow::bail!("no mailbox {}", input.address.trim());
+            };
             let (local, domain) = address
                 .split_once('@')
                 .ok_or_else(|| anyhow::anyhow!("invalid address"))?;

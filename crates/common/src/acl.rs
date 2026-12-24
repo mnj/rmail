@@ -144,8 +144,10 @@ fn open(db_path: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
-fn canonical(address: &str) -> Result<String> {
-    crate::domain::canonicalize_mailbox_address(address)
+/// The account's address as it is stored, which grants are filed under.
+fn canonical(db_path: &Path, address: &str) -> Result<String> {
+    let address = crate::domain::canonicalize_mailbox_address(address)?;
+    Ok(crate::db::mailbox_address(db_path, &address)?.unwrap_or(address))
 }
 
 /// Grant `grantee` exactly `rights` on the owner's mailbox; empty rights
@@ -157,8 +159,9 @@ pub fn set_rights(
     grantee: &str,
     rights: Rights,
 ) -> Result<()> {
-    let owner = canonical(owner)?;
-    let grantee = canonical(grantee).context("the identifier must be an account address")?;
+    let owner = canonical(db_path, owner)?;
+    let grantee =
+        canonical(db_path, grantee).context("the identifier must be an account address")?;
     if grantee == owner {
         bail!("the owner always has every right");
     }
@@ -181,14 +184,18 @@ pub fn set_rights(
 pub fn delete_rights(db_path: &Path, owner: &str, mailbox_id: &str, grantee: &str) -> Result<bool> {
     Ok(open(db_path)?.execute(
         "DELETE FROM mailbox_acl WHERE owner = ?1 AND mailbox_id = ?2 AND grantee = ?3",
-        params![canonical(owner)?, mailbox_id, canonical(grantee)?],
+        params![
+            canonical(db_path, owner)?,
+            mailbox_id,
+            canonical(db_path, grantee)?
+        ],
     )? > 0)
 }
 
 /// The rights `account` holds on the owner's mailbox.
 pub fn rights_of(db_path: &Path, owner: &str, mailbox_id: &str, account: &str) -> Result<Rights> {
-    let owner = canonical(owner)?;
-    let account = canonical(account)?;
+    let owner = canonical(db_path, owner)?;
+    let account = canonical(db_path, account)?;
     if owner == account {
         return Ok(Rights::ALL);
     }
@@ -210,7 +217,7 @@ pub fn entries(db_path: &Path, owner: &str, mailbox_id: &str) -> Result<Vec<(Str
          ORDER BY grantee",
     )?;
     let rows = statement
-        .query_map(params![canonical(owner)?, mailbox_id], |row| {
+        .query_map(params![canonical(db_path, owner)?, mailbox_id], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 Rights(row.get::<_, u16>(1)? & Rights::ALL.0),
@@ -248,7 +255,7 @@ pub fn granted_by(db_path: &Path, owner: &str) -> Result<Vec<(String, String, Ri
          ORDER BY mailbox_id, grantee",
     )?;
     let rows = statement
-        .query_map(params![canonical(owner)?], |row| {
+        .query_map(params![canonical(db_path, owner)?], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
@@ -267,7 +274,7 @@ pub fn shared_with(db_path: &Path, account: &str) -> Result<Vec<Share>> {
          ORDER BY owner, mailbox_id",
     )?;
     let rows = statement
-        .query_map(params![canonical(account)?], |row| {
+        .query_map(params![canonical(db_path, account)?], |row| {
             Ok(Share {
                 owner: row.get(0)?,
                 mailbox_id: row.get(1)?,
@@ -337,7 +344,7 @@ pub fn find_shared(
     owner: &str,
     name: &str,
 ) -> Result<Option<SharedMailbox>> {
-    let Ok(owner) = canonical(owner) else {
+    let Ok(owner) = canonical(db_path, owner) else {
         return Ok(None);
     };
     let shares = shared_with(db_path, account)?
@@ -366,7 +373,7 @@ pub fn find_shared(
 pub fn forget_mailbox(db_path: &Path, owner: &str, mailbox_id: &str) -> Result<()> {
     open(db_path)?.execute(
         "DELETE FROM mailbox_acl WHERE owner = ?1 AND mailbox_id = ?2",
-        params![canonical(owner)?, mailbox_id],
+        params![canonical(db_path, owner)?, mailbox_id],
     )?;
     Ok(())
 }

@@ -227,7 +227,7 @@ pub(crate) async fn authenticate(
                 .ok()?;
             let text = String::from_utf8(bytes).ok()?;
             let (name, password) = text.split_once(':')?;
-            let address = auth::normalize_login_name(name.trim()).unwrap_or_default();
+            let address = auth::saslprep(name.trim()).unwrap_or_default();
             Some((address, password.to_string()))
         })
         .flatten();
@@ -245,7 +245,7 @@ pub(crate) async fn authenticate(
         });
         match found.await {
             Ok(Some(mailbox)) => {
-                if let Some(user) = user_for(&mailbox.address.to_ascii_lowercase()) {
+                if let Some(user) = user_for(&mailbox.address) {
                     return Ok(user);
                 }
             }
@@ -274,7 +274,7 @@ pub(crate) async fn authenticate(
         };
         match validator.validate(credentials.trim(), None).await {
             rmail_common::oauth::OAuthValidation::Active { identity } => {
-                auth::normalize_login_name(&identity).unwrap_or_default()
+                auth::saslprep(&identity).unwrap_or_default()
             }
             rmail_common::oauth::OAuthValidation::Rejected => return Err(reject(attempt)),
             rmail_common::oauth::OAuthValidation::Unavailable(error) => {
@@ -308,7 +308,7 @@ pub(crate) async fn authenticate(
     };
     let Some(user) = mailbox
         .flatten()
-        .and_then(|mailbox| user_for(&mailbox.address.to_ascii_lowercase()))
+        .and_then(|mailbox| user_for(&mailbox.address))
     else {
         return Err(reject(attempt));
     };

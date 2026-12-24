@@ -46,11 +46,9 @@ pub fn set(db: &Path, domain: &str, archive: Option<&str>) -> Result<()> {
     let conn = open(db)?;
     match archive {
         Some(archive) => {
-            let archive =
-                crate::domain::canonicalize_mailbox_address(archive)?.to_ascii_lowercase();
-            if !crate::db::mailbox_exists(db, &archive)? {
+            let Some(archive) = crate::db::mailbox_address(db, archive)? else {
                 bail!("no mailbox {archive}");
-            }
+            };
             conn.execute(
                 "INSERT INTO journal_policies (domain, archive) VALUES (?1, ?2)
                  ON CONFLICT(domain) DO UPDATE SET archive = excluded.archive",

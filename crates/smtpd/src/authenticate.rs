@@ -77,7 +77,7 @@ pub(crate) async fn handle_password<S: AsyncRead + AsyncWrite + Unpin>(
 
     match rmail_common::auth::authenticate_password(
         db_path,
-        &normalized_authcid,
+        &credentials.authcid,
         &credentials.password,
     )
     .await
@@ -160,8 +160,7 @@ pub(crate) async fn handle_webmail<S: AsyncRead + AsyncWrite + Unpin>(
         return failure(reader, b"454 4.7.0 Temporary authentication failure\r\n").await;
     }
     let user = String::from_utf8_lossy(user);
-    let normalized = rmail_common::auth::normalize_login_name(&user).unwrap_or_default();
-    let mailbox = match rmail_common::auth::lookup_mailbox(db_path, &normalized).await {
+    let mailbox = match rmail_common::auth::lookup_mailbox(db_path, &user).await {
         Ok(Some(mailbox)) => mailbox,
         Ok(None) => {
             let reply = format!("{}\r\n", rmail_common::local_submit::UNKNOWN_ACCOUNT);
@@ -341,13 +340,16 @@ pub(crate) async fn handle_scram<S: AsyncRead + AsyncWrite + Unpin>(
         .await;
     }
     let mailbox = match user.as_deref() {
-        Some(user) => match rmail_common::auth::lookup_mailbox(db_path, user).await {
-            Ok(mailbox) => mailbox,
-            Err(error) => {
-                rmail_common::structured_log!("error", "smtpd", "scram_mailbox_lookup_failed", { "peer": peer.map(|address| address.to_string()), "error": error.to_string() });
-                return failure(reader, b"454 4.7.0 Temporary authentication failure\r\n").await;
+        Some(_) => {
+            match rmail_common::auth::lookup_mailbox(db_path, &client_first.username).await {
+                Ok(mailbox) => mailbox,
+                Err(error) => {
+                    rmail_common::structured_log!("error", "smtpd", "scram_mailbox_lookup_failed", { "peer": peer.map(|address| address.to_string()), "error": error.to_string() });
+                    return failure(reader, b"454 4.7.0 Temporary authentication failure\r\n")
+                        .await;
+                }
             }
-        },
+        }
         None => None,
     };
     // Unknown users and users without SCRAM credentials get a deterministic

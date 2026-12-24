@@ -148,7 +148,7 @@ pub fn entries(db: &Path, mail_root: &Path, domain: &str) -> Result<Vec<Entry>> 
             .collect();
     let mut found: BTreeMap<String, Entry> = BTreeMap::new();
     for mailbox in crate::db::list_mailboxes(db)? {
-        let address = mailbox.address.to_ascii_lowercase();
+        let address = mailbox.address;
         if !in_domain(&address) {
             continue;
         }

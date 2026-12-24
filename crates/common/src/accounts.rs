@@ -110,6 +110,18 @@ fn table_exists(conn: &Connection, table: &str) -> Result<bool> {
 /// what is worth keeping of it. Run inside a transaction.
 pub(crate) fn delete_rows(conn: &Connection, address: &str) -> Result<Value> {
     let mut record = Map::new();
+    // Rows from before may be in lower case for an address that is not. But
+    // they are another account's if one differs in case only.
+    let shared: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM mailboxes
+             WHERE address = ?1 COLLATE NOCASE AND address <> ?1)",
+        params![address],
+        |row| row.get(0),
+    )?;
+    let same = |column: &str| match shared {
+        true => format!("{column} = ?1"),
+        false => format!("lower({column}) = lower(?1)"),
+    };
     for owned in OWNED {
         if !table_exists(conn, owned.table)? {
             continue;
@@ -117,7 +129,7 @@ pub(crate) fn delete_rows(conn: &Connection, address: &str) -> Result<Value> {
         let filter = owned
             .columns
             .iter()
-            .map(|column| format!("lower({column}) = lower(?1)"))
+            .map(|column| same(column))
             .collect::<Vec<_>>()
             .join(" OR ");
         if let Some(secret) = owned.record {
@@ -135,7 +147,10 @@ pub(crate) fn delete_rows(conn: &Connection, address: &str) -> Result<Value> {
     // Rooms it approved bookings for accept them on their own again.
     crate::resources::ensure_schema(conn)?;
     conn.execute(
-        "UPDATE resources SET approver = NULL WHERE lower(approver) = lower(?1)",
+        &format!(
+            "UPDATE resources SET approver = NULL WHERE {}",
+            same("approver")
+        ),
         params![address],
     )?;
     Ok(Value::Object(record))
@@ -186,8 +201,13 @@ pub struct Removed {
 pub fn remove(db: &Path, mail_root: &Path, address: &str) -> Result<Removed> {
     let address = crate::domain::canonicalize_mailbox_address(address)?;
     let mut conn = crate::sqlite_pool::connection(db)?;
+    // Before a mailbox is looked for: one that differs in case only is not
+    // the one that was removed.
+    if table_exists(&conn, "account_removals")? && note(&conn, &address)?.is_some() {
+        return finish_removal(&mut conn, mail_root, &address, 0);
+    }
     // As it was created: its directory is named after that.
-    let Some(stored) = stored_address(&conn, &address)? else {
+    let Some(stored) = crate::db::mailbox_spelling(&conn, &address)? else {
         let Some(begun) = unfinished(&conn, &address)? else {
             bail!("there is no mailbox {address}");
         };
@@ -217,16 +237,6 @@ fn finish_removal(
         kept_at: None,
         unscheduled,
     }))
-}
-
-fn stored_address(conn: &Connection, address: &str) -> Result<Option<String>> {
-    Ok(conn
-        .query_row(
-            "SELECT address FROM mailboxes WHERE lower(address) = lower(?1)",
-            params![address],
-            |row| row.get(0),
-        )
-        .optional()?)
 }
 
 /// The address of a removal that has begun and is not finished.
@@ -289,7 +299,7 @@ fn unfinished_removals(conn: &Connection) -> Result<Vec<String>> {
 /// Take the account out of the database and note what is left to do.
 fn begin(conn: &mut Connection, mail_root: &Path, address: &str) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if stored_address(&tx, address)?.as_deref() != Some(address) {
+    if crate::db::mailbox_spelling(&tx, address)?.as_deref() != Some(address) {
         bail!("there is no mailbox {address}");
     }
     refuse_archive(&tx, address)?;
@@ -605,6 +615,45 @@ mod tests {
             ..Default::default()
         };
         hold::hold(root, held, b"Subject: later\r\n\r\nhi").unwrap()
+    }
+
+    #[test]
+    fn an_account_that_differs_in_case_only_is_another() {
+        let Server { _dir, db, root } = server();
+        const OLD: &str = "Sales@example.test";
+        let conn = Connection::open(&db).unwrap();
+        conn.execute("INSERT INTO mailboxes (address) VALUES (?1)", [OLD])
+            .unwrap();
+        imap_state::init_account(&root, "example.test", "Sales").unwrap();
+        for owner in [WHO, OLD] {
+            db::put_sieve_script(&db, owner, "main", "keep;").unwrap();
+            scheduled(&root, owner);
+        }
+        let (_, password) = two_factor::create_app_password(&db, WHO, "Phone").unwrap();
+        assert!(two_factor::check_app_password(&db, WHO, &password).unwrap());
+        assert!(!two_factor::check_app_password(&db, OLD, &password).unwrap());
+
+        let removed = remove(&db, &root, OLD).unwrap();
+        assert_eq!((removed.address.as_str(), removed.unscheduled), (OLD, 1));
+        assert!(removed.kept_at.unwrap().is_dir());
+        assert!(crate::maildir::account_maildir(&root, "example.test", "sales").is_dir());
+        assert_eq!(db::list_sieve_scripts(&db, WHO).unwrap().len(), 1);
+        assert_eq!(hold::waiting_for(&root, WHO).unwrap().len(), 1);
+        assert!(two_factor::check_app_password(&db, WHO, &password).unwrap());
+    }
+
+    #[test]
+    fn finishing_a_removal_leaves_an_account_in_other_case_alone() {
+        let Server { _dir, db, root } = server();
+        let mut conn = Connection::open(&db).unwrap();
+        conn.execute(
+            "INSERT INTO mailboxes (address) VALUES ('Sales@example.test')",
+            [],
+        )
+        .unwrap();
+        begin(&mut conn, &root, WHO).unwrap();
+        assert_eq!(remove(&db, &root, WHO).unwrap().address, WHO);
+        assert!(db::mailbox_exists(&db, "Sales@example.test").unwrap());
     }
 
     #[test]

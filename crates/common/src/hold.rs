@@ -693,7 +693,7 @@ pub fn count_for(mail_root: &Path, user: &str) -> Result<usize> {
 /// The messages `user` has waiting, soonest first.
 pub fn waiting_for(mail_root: &Path, user: &str) -> Result<Vec<Held>> {
     let mut held = list(mail_root)?.0;
-    held.retain(|held| held.user.eq_ignore_ascii_case(user));
+    held.retain(|held| held.user == user);
     Ok(held)
 }
 
@@ -2264,9 +2264,7 @@ mod tests {
         std::fs::write(files.json.with_extension("sending"), old).unwrap();
         assert_eq!(recover_at(fixture.root(), fixture.now()).unwrap(), 1);
         assert_eq!(recover_at(fixture.root(), fixture.now()).unwrap(), 0);
-        let entry = waiting_for(fixture.root(), "USER@example.test")
-            .unwrap()
-            .remove(0);
+        let entry = waiting_for(fixture.root(), USER).unwrap().remove(0);
         assert_eq!((entry.unconfirmed, entry.scheduled_for), (1, Some(5)));
         assert_eq!(entry.release_at, fixture.now() + HOUR);
         assert_eq!(fixture.files().len(), 2);

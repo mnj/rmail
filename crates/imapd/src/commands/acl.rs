@@ -101,7 +101,7 @@ pub(crate) fn handle(
         }),
         Command::ListRights => {
             let identifier = arguments[1];
-            let data = if same_account(identifier, &owner) {
+            let data = if same_account(db_path, identifier, &owner) {
                 format!(
                     "LISTRIGHTS {quoted} {} {}",
                     astring(identifier),
@@ -117,7 +117,7 @@ pub(crate) fn handle(
         }
         Command::SetAcl | Command::DeleteAcl => {
             let identifier = arguments[1];
-            if let Some(refusal) = check_identifier(tag, identifier, &owner) {
+            if let Some(refusal) = check_identifier(db_path, tag, identifier, &owner) {
                 return refusal;
             }
             let rights = match modification {
@@ -198,12 +198,11 @@ fn find(
     Ok(mailbox_id.map(|id| (target, id)))
 }
 
-fn same_account(identifier: &str, owner: &str) -> bool {
-    rmail_common::domain::canonicalize_mailbox_address(identifier)
-        .is_ok_and(|identifier| identifier == owner)
+fn same_account(db_path: &Path, identifier: &str, owner: &str) -> bool {
+    rmail_common::db::is_own_address(db_path, &[owner.to_string()], identifier).unwrap_or(false)
 }
 
-fn check_identifier(tag: &str, identifier: &str, owner: &str) -> Option<Response> {
+fn check_identifier(db_path: &Path, tag: &str, identifier: &str, owner: &str) -> Option<Response> {
     if identifier.starts_with('-') {
         return Some(no(tag, "CANNOT", "Negative rights are not supported"));
     }
@@ -214,7 +213,7 @@ fn check_identifier(tag: &str, identifier: &str, owner: &str) -> Option<Response
             "Mailboxes are shared with named accounts only",
         ));
     }
-    if same_account(identifier, owner) {
+    if same_account(db_path, identifier, owner) {
         return Some(no(tag, "CANNOT", "The owner always has every right"));
     }
     None

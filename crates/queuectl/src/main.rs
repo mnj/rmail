@@ -207,9 +207,8 @@ fn cmd_alias_add(_root: &PathBuf, address: &str, targets: &Vec<String>) -> Resul
     let cfg_path = default_config_path();
     let cfg = Config::load(&cfg_path)?;
     let dbp = cfg.global.db_path.to_string();
-    let addr_lc = address.to_ascii_lowercase();
     let tgt_refs: Vec<&str> = targets.iter().map(|s| s.as_str()).collect();
-    db::add_alias(&dbp, &addr_lc, &tgt_refs)?;
+    db::add_alias(&dbp, address, &tgt_refs)?;
     println!("Added alias {} -> {:?}", address, targets);
     Ok(())
 }
@@ -218,8 +217,7 @@ fn cmd_alias_remove(_root: &PathBuf, address: &str) -> Result<()> {
     let cfg_path = default_config_path();
     let cfg = Config::load(&cfg_path)?;
     let dbp = cfg.global.db_path.to_string();
-    let addr_lc = address.to_ascii_lowercase();
-    db::remove_alias(&dbp, &addr_lc)?;
+    db::remove_alias(&dbp, address)?;
     println!("Removed alias {}", address);
     Ok(())
 }

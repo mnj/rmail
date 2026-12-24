@@ -1,4 +1,5 @@
 //! Session-level tests driving `process_stream` over in-memory streams.
+mod address_case;
 mod inbound;
 mod sieve;
 mod storing;

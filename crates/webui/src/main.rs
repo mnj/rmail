@@ -468,8 +468,11 @@ fn split_address(address: &str) -> Option<(&str, &str)> {
     }
 }
 
+/// An address in canonical form, with the case of its local part: another
+/// server's may need it, and one that is stored here is found without.
 fn normalize_address(address: &str) -> Result<String> {
-    let address = address.trim().to_ascii_lowercase();
+    let address = rmail_common::domain::canonicalize_mailbox_address(address.trim())
+        .map_err(|_| anyhow::anyhow!("invalid mailbox address"))?;
     let Some((local, domain)) = split_address(&address) else {
         anyhow::bail!("invalid mailbox address");
     };
@@ -542,17 +545,13 @@ fn account_summaries_sync(
                 used_bytes = summaries.iter().map(|summary| summary.size).sum();
             }
             let app_passwords = app_password_counts
-                .get(&mailbox.address.to_ascii_lowercase())
+                .get(&mailbox.address)
                 .copied()
                 .unwrap_or(0);
             accounts.push(AccountSummary {
                 two_factor: mailbox.two_factor.is_some(),
-                resource: resources
-                    .get(&mailbox.address.to_ascii_lowercase())
-                    .copied(),
-                approver: approvers
-                    .get(&mailbox.address.to_ascii_lowercase())
-                    .cloned(),
+                resource: resources.get(&mailbox.address).copied(),
+                approver: approvers.get(&mailbox.address).cloned(),
                 app_passwords,
                 legal_hold,
                 address: mailbox.address,
@@ -603,6 +602,12 @@ fn write_account_sync(
     write: AccountWrite,
 ) -> Result<()> {
     let address = normalize_address(&req.address)?;
+    let address = match write {
+        AccountWrite::Create => address.to_ascii_lowercase(),
+        // Its directory is called as it is stored.
+        AccountWrite::Update => rmail_common::db::mailbox_address(db_path, &address)?
+            .ok_or_else(|| anyhow::anyhow!("mailbox {address} does not exist"))?,
+    };
     let (local, domain) = split_address(&address).expect("validated address");
     let quota_bytes = match req.quota_mib {
         None => None,
@@ -3312,6 +3317,78 @@ mod tests {
         );
         let response = send_request_with_db(mail_root, patch, db).await;
         assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+    }
+
+    #[tokio::test]
+    async fn accounts_are_changed_as_they_are_stored() {
+        let td = tempdir().unwrap();
+        let mail_root = td.path().join("mail");
+        let db_path = td.path().join("config.db");
+        rmail_common::db::init_db(&db_path).unwrap();
+        rmail_common::sqlite_pool::connection(&db_path)
+            .unwrap()
+            .execute(
+                "INSERT INTO mailboxes (address) VALUES ('Old@example.test'), ('ann@example.test'),
+                     ('Ann@example.test')",
+                [],
+            )
+            .unwrap();
+        let db = Some(db_path.to_string_lossy().into_owned());
+        let send = |method: &str, path: &str, body: &str| {
+            let request = post(path, body, "").replacen("POST", method, 1);
+            send_request_with_db(mail_root.clone(), request, db.clone())
+        };
+        let new = r#"{"address":"New@example.test","password":"secret-password"}"#;
+        assert!(
+            send("POST", "/api/accounts", new)
+                .await
+                .starts_with("HTTP/1.1 200")
+        );
+        for taken in ["NEW@example.test", "old@example.test"] {
+            let body = format!(r#"{{"address":"{taken}","password":"secret-password"}}"#);
+            let response = send("POST", "/api/accounts", &body).await;
+            assert!(response.contains("already"), "{response}");
+        }
+        for named in ["old@example.test", "New@example.test", "Ann@example.test"] {
+            let body = format!(r#"{{"address":"{named}","quota_mib":1}}"#);
+            let response = send("PATCH", "/api/accounts", &body).await;
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        }
+        let mut names: Vec<_> = std::fs::read_dir(mail_root.join("example.test"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["Ann", "Old", "new"]);
+        let gone = r#"{"address":"Ann@example.test"}"#;
+        let response = send("DELETE", "/api/accounts", gone).await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        let left: Vec<_> = rmail_common::db::list_mailboxes(&db_path)
+            .unwrap()
+            .into_iter()
+            .map(|mailbox| mailbox.address)
+            .collect();
+        assert_eq!(
+            left,
+            ["Old@example.test", "ann@example.test", "new@example.test"]
+        );
+
+        // Targets elsewhere keep their case.
+        let alias = r#"{"address":"Team@example.test","targets":["Al.Far@Far.test"]}"#;
+        send("POST", "/api/routing/alias", alias).await;
+        let catchall = r#"{"domain":"example.test","target":"Al.Far@Far.test"}"#;
+        send("POST", "/api/routing/catchall", catchall).await;
+        assert_eq!(
+            rmail_common::db::list_aliases(&db_path).unwrap(),
+            [(
+                "team@example.test".to_string(),
+                vec!["Al.Far@far.test".to_string()]
+            )]
+        );
+        assert_eq!(
+            rmail_common::db::get_catchall(&db_path, "example.test").unwrap(),
+            Some("Al.Far@far.test".to_string())
+        );
     }
 
     #[tokio::test]
