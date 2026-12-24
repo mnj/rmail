@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { Details, keyFor } from './details';
 import { question } from './keep';
-import { Kept, plan } from './kept';
+import { Kept, changed, plan, undecided } from './kept';
 
 const bob = 'bob@contoso.test';
 const home = 'bob@home.test';
@@ -67,13 +67,39 @@ describe('what a key is used for', () => {
         const asked = others.map((one) => one.id);
         const right = used.includes(main) && [...addresses].sort().join() === [...emails].sort().join() && [...used, ...left].sort().join() === [...emails].sort().join()
           && used.every((one) => holder(one) === id || asked.includes(holder(one)))
-          && left.every((one) => holder(one) !== id)
+          && left.every((one) => all.some((it) => it.id !== id && it.addresses.includes(one)) && !all.some((it) => it.id === id && it.used.includes(one)))
+          && used.every((one) => holder(one) === id || all.some((it) => it.used.includes(one)))
           && (!agreed || used.every((one) => holder(one) === id && all.some((it) => it.id === id)));
         if (!right) throw new Error(JSON.stringify({ id, emails, all, addresses, used, main, others, left, agreed }));
         // As the server stores it.
         all = [...all.filter((one) => one.id !== id).map((one) => ({ ...one, used: one.used.filter((address) => !used.includes(address)) })), kept(id, addresses, used)];
       }
     }
+  });
+});
+
+describe('when the key in use is removed', () => {
+  const [bobs, hers] = [kept('B', [bob], []), kept('M', [mallory, bob], [mallory])];
+
+  test('those that are left are still others for the address', () => {
+    expect(plan(key('N', bob), [bobs])).toMatchObject({ others: [bobs], agreed: false });
+    // Also when an old entry says less than the certificate in it.
+    expect(plan(key('N', home), [{ ...bobs, gives: [bob, home] }], home).others).toHaveLength(1);
+    // And it is not taken along with somebody else's address.
+    expect(plan(key('M', mallory, bob), [bobs])).toMatchObject({ used: [mallory], left: [bob] });
+    expect(plan(key('N', bob, home), [kept('O', [bob, home], [])])).toMatchObject({ used: [bob, home], left: [] });
+  });
+
+  test('it is said for which addresses there is one to choose', () => {
+    expect(undecided([bobs, hers, kept('H', [home])])).toEqual([{ kind: 'smime', address: bob, keys: [bobs, hers] }]);
+    expect(undecided([{ ...bobs, used: [bob] }, hers])).toEqual([]);
+    expect(undecided([bobs, { ...kept('P', [bob]), kind: 'pgp' }])).toHaveLength(1);
+  });
+
+  test('a change in another window is seen for the recipients it is about', () => {
+    const [was, is] = [[kept('M', [bob]), kept('H', [home])], [kept('M', [bob], []), kept('B', [bob]), kept('H', [home])]];
+    expect(changed('smime', ['Bob@Contoso.test', bob, home], was, is)).toEqual([{ address: bob, before: was[0], now: is[1] }]);
+    for (const [kind, to, before, now] of [['smime', home, was, is], ['pgp', bob, was, is], ['smime', bob, was, was], ['smime', bob, [], is], ['smime', bob, was, [is[0]]]] as const) expect(changed(kind, [to], [...before], [...now])).toEqual([]);
   });
 });
 
@@ -106,7 +132,7 @@ describe('the question', () => {
   test('says what it cannot be used for', () => {
     expect(ask(details('A', { problem: 'cannot be used to encrypt' }), []).body).toContain(`It cannot be used to encrypt: it is good for checking signatures only. Mail to ${bob} cannot be encrypted until you have another certificate of theirs.`);
     expect(ask(details('A', { problem: 'has expired' }), []).body).toContain('It has expired. Mail to');
-    expect(ask(details('M', { emails: [mallory, bob] }), [kept('B', [bob])]).body).toContain(`You use another certificate for ${bob}, and go on to do so.`);
+    expect(ask(details('M', { emails: [mallory, bob] }), [kept('B', [bob])]).body).toContain(`You have another certificate for ${bob}: this one is not used there.`);
   });
 
   test('of a key that now has another address', () => {

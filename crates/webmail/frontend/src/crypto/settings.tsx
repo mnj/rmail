@@ -2,14 +2,15 @@
 // and S/MIME certificates, and other people's public keys.
 
 import { useEffect, useRef, useState } from 'react';
-import { Download, Plus, Trash2, Upload } from 'lucide-react';
+import { Download, Plus, ShieldQuestion, Trash2, Upload } from 'lucide-react';
 import { confirmed } from '../ask';
 import { Section } from '../settings/section';
 import { formatFullDate } from '../types';
-import { IconButton } from '../ui';
+import { Banner, IconButton } from '../ui';
 import { details } from './details';
 import { Crypto } from './hook';
 import { keep } from './keep';
+import { undecided } from './kept';
 import * as keys from './keys';
 import * as pgp from './pgp';
 import * as smime from './smime';
@@ -59,6 +60,20 @@ function Uses({ entry, disabled, onUse }: { entry: keys.PublicKeyEntry; disabled
   </>;
 }
 
+/** Said at once when the key in use is removed: which of the others is used, only the user can say. */
+function Undecided({ ref, keys: all, disabled, onUse }: { ref: React.Ref<HTMLDivElement>; keys: keys.PublicKeyEntry[]; disabled: boolean; onUse: (key: keys.PublicKeyEntry, address: string) => void }) {
+  const open = undecided(all);
+  return <>
+    {open.slice(0, 5).map(({ kind, address, keys: left }, index) => (
+      <Banner key={`${kind} ${address}`} ref={index ? undefined : ref} tone="warn" role="status" className="undecided" icon={<ShieldQuestion size={16} />}>
+        None of the {kind === 'pgp' ? 'OpenPGP keys' : 'S/MIME certificates'} for <strong>{address}</strong> is in use. Until you choose one, mail to them cannot be encrypted, and no signature counts as theirs.
+        {left.slice(0, 5).map((key) => <div key={key.id}>{key.label} · {short(key.id)} <button type="button" className="link" disabled={disabled} onClick={() => onUse(key, address)}>Use it for {address}</button></div>)}
+      </Banner>
+    ))}
+    {open.length > 5 && <p className="hint">The same goes for {open.length - 5} more addresses in the list.</p>}
+  </>;
+}
+
 export function EncryptionSettings({ crypto }: { crypto: Crypto }) {
   const { api, address, state, reload } = crypto;
   const [form, setForm] = useState<Form>(null);
@@ -86,8 +101,14 @@ export function EncryptionSettings({ crypto }: { crypto: Crypto }) {
   const addButton = useRef<HTMLButtonElement>(null);
   const asked = useRef(false);
   const list = useRef<HTMLUListElement>(null);
+  const undecidedNote = useRef<HTMLDivElement>(null);
+  const removed = useRef(false);
   useEffect(() => {
-    if (busy || !asked.current) return;
+    if (busy) return;
+    // The button went with the key: on to what there is to decide now, or to the others.
+    if (removed.current) (undecidedNote.current ?? list.current ?? addButton.current)?.focus();
+    removed.current = false;
+    if (!asked.current) return;
     asked.current = false;
     addButton.current?.focus();
   }, [busy]);
@@ -203,13 +224,14 @@ export function EncryptionSettings({ crypto }: { crypto: Crypto }) {
 
       <h3>Other people's keys</h3>
       <p className="hint">Needed to encrypt to someone. A certificate from S/MIME-signed mail can be added from the message. Each address has one that is used for it: the one that you kept or chose last.</p>
+      <Undecided ref={undecidedNote} keys={state.publicKeys} disabled={busy} onUse={use} />
       {state.publicKeys.length > 0 && (
         <ul className="item-list" ref={list} tabIndex={-1} aria-label="Other people’s keys">
           {state.publicKeys.map((key) => (
             <li key={key.id}>
               <span className="kind">{key.kind === 'pgp' ? 'OpenPGP' : 'S/MIME'}</span>
               <span><strong>{key.addresses[0] || key.label}</strong><small className="muted">{key.label} · {short(key.id)}</small><Uses entry={key} disabled={busy} onUse={(one) => use(key, one)} /></span>
-              <IconButton label={`Remove the key for ${key.addresses[0]}`} onClick={() => run(() => keys.removePublicKey(api, key.id))}><Trash2 size={16} /></IconButton>
+              <IconButton label={`Remove the key for ${key.addresses[0]}`} onClick={() => { removed.current = true; run(() => keys.removePublicKey(api, key.id)); }}><Trash2 size={16} /></IconButton>
             </li>
           ))}
         </ul>

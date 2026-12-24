@@ -4,7 +4,7 @@
 // address in it is the one that the reader sees above the message.
 import { isAddress, splitSender } from '../mail/sender';
 import { brief } from '../types';
-import { Kept } from './kept';
+import { Kept, isFor } from './kept';
 
 /** A signature as OpenPGP or S/MIME found it: `emails` are the addresses in the key or certificate. One that is `unchecked` may be good or not. */
 export type Checked = {
@@ -38,7 +38,8 @@ function listed(emails: string[]): string {
  * is the only place that finds one to be good, for either kind: when the
  * address that the header shows is in the key or the certificate. A key can
  * give any address besides the one its owner is known by, so it is said whose
- * it is, and it is not good while another one is used for the address.
+ * it is, and it is not good while there is another one for the address, in
+ * use or not: only the first one of all is taken at its word.
  */
 export function judge({ kind, status, signer, key, emails, reason, note }: Checked, from: string, kept: Kept[]): Verdict {
   const tech = kind === 'pgp' ? 'OpenPGP' : 'S/MIME';
@@ -52,15 +53,16 @@ export function judge({ kind, status, signer, key, emails, reason, note }: Check
     const mine = kept.filter((one) => one.kind === kind && one.id === key);
     const used = (one: Kept) => one.used.some((it) => same(it, address));
     const known = mine.some(used);
-    const others = kept.some((one) => one.kind === kind && one.id !== key && used(one));
+    const others = kept.filter((one) => one.kind === kind && one.id !== key && isFor(one, address));
+    const none = others.some(used) ? '' : ` None is in use for ${address}: choose one under Encryption.`;
     const usual = mine[0]?.addresses[0] || emails[0];
     const whose = same(usual, address) || mine.some((one) => same(one.addresses[0], address)) ? '' : ` with the ${what} of ${named(signer, usual)}`;
     if (!known && mine.some((one) => one.addresses.some((it) => same(it, address)))) {
-      return { tone: 'warn', text: said(`This may not be the sender: it is signed (${tech}) with a ${what} that you do not use for ${address}${whose && `, ${whose.replace(' with ', '')}`}. ${others ? 'In mail from before you changed to another one that is to be expected.' : 'You can choose it under Encryption.'}`), sender: address };
+      return { tone: 'warn', text: said(`This may not be the sender: it is signed (${tech}) with a ${what} that you do not use for ${address}${whose && `, ${whose.replace(' with ', '')}`}. ${none ? none.trim() : 'In mail from before you changed to another one that is to be expected.'}`), sender: address };
     }
-    if (others && !known) {
+    if (others.length && !known) {
       const then = kind === 'pgp' ? 'add this one under Encryption' : 'keep this one';
-      return { tone: 'warn', text: said(`This may not be the sender: it is signed (${tech})${whose || ` with another ${what}`}, and you have a different one for ${address}. If they may have renewed it, ask them another way before you ${then}.`), sender: address };
+      return { tone: 'warn', text: said(`This may not be the sender: it is signed (${tech})${whose || ` with another ${what}`}, and you have a different one for ${address}. If they may have renewed it, ask them another way before you ${then}.${none}`), sender: address };
     }
     return { tone: 'ok', text: said(`Signed by ${address} (${tech})${whose}; the signature is valid.`), sender: address };
   }

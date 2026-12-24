@@ -713,5 +713,10 @@ mod tests {
         super::use_key(&conn, "old", "smime", "ann@x.test").unwrap();
         super::add_used_keys(&conn).unwrap();
         assert_eq!(read()[3][2], "old");
+        // Nor is one chosen for an address that is left without.
+        conn.execute("DELETE FROM crypto_used_keys WHERE id = 'old'", [])
+            .unwrap();
+        super::add_used_keys(&conn).unwrap();
+        assert_eq!(read(), expected[..2]);
     }
 }

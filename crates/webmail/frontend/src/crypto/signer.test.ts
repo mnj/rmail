@@ -103,7 +103,24 @@ describe('a signature is the sender’s only with the address that is shown', ()
     expect(judgeKept(signed, from, [old, now])).toEqual({ tone: 'warn', sender: 'bob@contoso.test', text: 'This may not be the sender: it is signed (S/MIME) with a certificate that you do not use for bob@contoso.test. In mail from before you changed to another one that is to be expected.' });
     expect(judgeKept({ ...signed, key: 'N' }, from, [old, now]).tone).toBe('ok');
     // The one that was used is gone: no other one takes its place.
-    expect(judgeKept(signed, from, [old])).toMatchObject({ tone: 'warn', text: expect.stringContaining('You can choose it under Encryption.') });
+    expect(judgeKept(signed, from, [old])).toMatchObject({ tone: 'warn', text: expect.stringContaining('that you do not use for bob@contoso.test. None is in use for bob@contoso.test: choose one under Encryption.') });
+  });
+
+  test('a stranger’s is taken at its word only where there is no other one, in use or not', () => {
+    const [bob, home, other] = ['bob@contoso.test', 'bob@home.test', 'jo@x.test'];
+    const some = (of: string[]) => [[], ...of.map((one) => [one]), of];
+    let good = 0;
+    for (const kind of ['pgp', 'smime'] as const) for (const from of [bob, home]) for (const emails of some([bob, home])) {
+      for (const addresses of some([bob, home, other])) for (const used of some(addresses)) for (const gives of [undefined, [...addresses, home]]) for (const of of ['pgp', 'smime'] as const) {
+        const kept: Kept = { id: 'B', kind: of, addresses, used, gives };
+        const { tone, text: said } = judgeKept({ ...by(...emails), kind, key: 'X' }, `Bob <${from}>`, [kept]);
+        const another = of === kind && (addresses.includes(from) || Boolean(gives?.includes(from)));
+        expect([kept, from, emails, tone]).toEqual([kept, from, emails, emails.includes(from) && !another ? 'ok' : 'warn']);
+        if (emails.includes(from) && another) expect(said.includes(`None is in use for ${from}: choose one under Encryption.`)).toBe(!used.includes(from));
+        good += Number(tone === 'ok');
+      }
+    }
+    expect(good).toBeGreaterThan(50);
   });
 
   test('several signatures are good when every one is', () => {
