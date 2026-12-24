@@ -371,8 +371,11 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
   const [drafts] = useState(() => typed?.drafts ?? new Set(seed.draft_uid !== undefined && seed.draft_folder ? [`${seed.draft_uid}/${seed.draft_folder}`] : []));
   // AI writing suggestions: offered by the server and turned on by the user.
   const aiOn = Boolean(prefs.ai?.available && prefs.ai_suggestions);
-  const subjectRef = useRef(subject);
-  subjectRef.current = subject;
+  /** Nothing of a message that is to be encrypted goes to the AI service. */
+  const aiHere = aiOn && (security === 'none' || security === 'sign');
+  /** The subject for a suggestion, null when none is to be asked for. */
+  const subjectRef = useRef<string | null>(null);
+  subjectRef.current = aiHere ? subject : null;
   // The editor attaches plugins once, when it is created.
   const plugins = useRef<EditorPlugin[] | null>(null);
   plugins.current ??= aiOn ? [ghostTextPlugin(api, () => subjectRef.current)] : [];
@@ -416,6 +419,10 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
 
   async function runRewrite(style: RewriteStyle, label: string, selection: SelectedText | null) {
     setRewriteOpen(false);
+    if (!aiHere) {
+      setError('Nothing of a message that is to be encrypted goes to the writing suggestions service.');
+      return;
+    }
     if (!selection) {
       setError('Select the text to rewrite first.');
       return;
@@ -855,7 +862,7 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
         </span>
         <input ref={fileRef} type="file" multiple hidden onChange={(e) => { addFiles(Array.from(e.target.files || [])); e.target.value = ''; }} />
         <button className="icon" aria-label="Attach files" title="Attach files (or drop them here)" onClick={() => fileRef.current?.click()}><Paperclip size={16} /></button>
-        {aiOn && (
+        {aiHere && (
           <span className="menu-anchor">
             <button type="button" className={`icon ${rewriteOpen ? 'active' : ''}`} aria-label="Rewrite selection" title="Rewrite the selected text" aria-expanded={rewriteOpen} onMouseDown={(e) => e.preventDefault()} onClick={() => setRewriteOpen(!rewriteOpen)}><Sparkles size={16} /></button>
             {rewriteOpen && (

@@ -1669,6 +1669,41 @@ const checks = {
     await context.close();
   },
 
+  /** Nothing of a message that is to be encrypted goes to the writing suggestions. */
+  async unsuggested() {
+    const { context, page } = await open(desktop);
+    await ask(page, 'PUT', '/api/crypto', { storage: 'server' });
+    await ask(page, 'PUT', '/api/crypto/keys/OWN', { kind: 'pgp', label: 'Alice', data: alices.privateKey });
+    await page.reload(); await page.waitForSelector('.message-list .row');
+    let asked = 0;
+    page.on('request', (request) => { if (request.url().endsWith('/api/compose/assist')) asked++; });
+    const ghost = '.ghost-text:not([hidden])';
+    const choose = (security) => page.selectOption('.compose [aria-label="Sign or encrypt"]', security);
+    await page.keyboard.press('c'); await page.waitForSelector('.compose .editor-root');
+    await page.fill('.compose [aria-label=To]', 'bob@example.com');
+    for (const area of ['.compose .editor-root', '.compose textarea.compose-body']) {
+      if (area.includes('textarea')) { await page.click('.compose [aria-label="Switch to plain text"]'); await page.waitForSelector(area); }
+      const write = async (text) => { await page.click(area); await page.keyboard.press('Control+End'); await page.keyboard.type(text); };
+      await choose('sign'); await write(' The boat is');
+      await page.waitForSelector(ghost); await page.keyboard.press('Escape');
+      expect(await page.isVisible('.compose [aria-label="Rewrite selection"]'), 'nothing can be rewritten');
+      for (const security of ['encrypt', 'sign-encrypt']) {
+        await choose(security); asked = 0;
+        await write(' and the code is'); await settle(page, 1500);
+        expect(!asked && !(await page.isVisible(ghost)), `with ${security} the text goes to the service (${area})`);
+        expect(!(await page.isVisible('.compose [aria-label="Rewrite selection"]')), `with ${security} the text can be rewritten`);
+      }
+      // Chosen before the pause in typing is over.
+      await choose('none'); await write(' that'); await choose('encrypt'); asked = 0; await settle(page, 1500);
+      expect(!asked, 'the text goes to the service after Encrypt was chosen');
+      await choose('none'); await write(' we'); await page.waitForSelector(ghost); await page.keyboard.press('Escape');
+    }
+    await ask(page, 'DELETE', '/api/crypto/keys/OWN');
+    await ask(page, 'PUT', '/api/crypto', { storage: 'browser' });
+    await context.close();
+    await tidy(own.page, 'Drafts', () => true);
+  },
+
   async offline() {
     const { context, page } = await open(desktop);
     provoked = /ERR_INTERNET_DISCONNECTED|ERR_FAILED/;

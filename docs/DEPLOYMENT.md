@@ -2145,6 +2145,8 @@ How requests are made:
   the signature), the subject and, in a reply, the start of the quoted original (up to 1,500
   characters). A rewrite sends the selection and the subject; selections over 4,000 characters are refused rather than cut, since the result replaces the whole selection. Nothing else
   from the mailbox is read. Webmail trims to these limits whatever the browser sends.
+- While **Encrypt** or **Sign and encrypt** is chosen for a message, nothing of it is sent, and there
+  are neither suggestions nor rewrites. What was written before that may have been sent already.
 - Prompts and answers are not logged. Failures are logged by kind with the provider's status and
   error code only, since provider error messages can quote part of the key.
 - The quoted original was written by someone else and may try to instruct the model; suggestions
