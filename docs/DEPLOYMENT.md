@@ -1126,9 +1126,11 @@ Optional outbound-worker tuning in `/etc/default/rmail`:
 
 When a name server gives no usable answer, mail waits. With several in `/etc/resolv.conf`, an answer
 with records from any of them counts, and mail is returned for a domain that does not exist only when
-none of them knows it. One that answers nothing at all for five seconds is waited for once; after
-that it is still asked, but gets one second until it answers again. Restart `rmail_outbound` after a
-change to that file.
+none of them knows it and none fails. One that answers nothing at all for five seconds is waited for
+once; after that it is still asked, but gets one second until it answers again, and five where mail
+would go elsewhere or be returned without it. One that answers, but never a certain kind of question,
+costs all its time (about 15 seconds) whenever the others have no such record: leave it out. Restart
+`rmail_outbound` after a change to that file.
 
 SQLite access uses shared, path-keyed connection pools. Each database is limited to eight open
 connections with a five-second acquisition/busy timeout. Idle connections are retired after five

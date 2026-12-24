@@ -215,8 +215,48 @@ async fn an_answer_counts_when_the_other_server_only_fails() {
         let resolver = resolver(&[&answering, &failing], 1);
         let found = hosts(&resolver, "none.test").await;
         assert_eq!(found, Ok(vec!["none.test".to_string()]), "{failure:?}");
+        // But mail that goes back does not come again.
         let found = hosts(&resolver, "gone.test").await;
-        assert_eq!(found, Err("5.1.2".to_string()), "{failure:?}");
+        let status = if failure.is_some() { "" } else { "5.1.2" };
+        assert_eq!(found, Err(status.to_string()), "{failure:?}");
+    }
+}
+
+/// A server that is wrong while the other one fails for a moment.
+#[tokio::test]
+async fn mail_goes_back_only_when_no_server_fails() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    for (failure, first) in [
+        (Reply::SERVFAIL, true),
+        (Reply::SERVFAIL, false),
+        (Reply::REFUSED, true),
+        (Reply::REFUSED, false),
+    ] {
+        let up = Arc::new(AtomicBool::new(false));
+        let works = up.clone();
+        let knows = Stub::start(move |name, _| {
+            Some(match works.load(Ordering::SeqCst) {
+                false => Reply::code(failure),
+                true if name.starts_with("gone") => absent(Reply::NXDOMAIN, 60),
+                true => mx("mail.test"),
+            })
+        })
+        .await;
+        let wrong = knows_nothing(Reply::NXDOMAIN).await;
+        let mut servers = [&knows, &wrong];
+        if !first {
+            servers.reverse();
+        }
+        let resolver = resolver(&servers, 1);
+        for domain in ["a.test", "gone.test"] {
+            assert_eq!(hosts(&resolver, domain).await, Err(String::new()));
+        }
+        // No failure is kept, so the next try has the answer.
+        up.store(true, Ordering::SeqCst);
+        let found = hosts(&resolver, "a.test").await;
+        assert_eq!(found, Ok(vec!["mail.test".to_string()]));
+        let found = hosts(&resolver, "gone.test").await;
+        assert_eq!(found, Err("5.1.2".to_string()));
     }
 }
 
@@ -624,6 +664,66 @@ async fn a_server_that_is_back_is_heard_again() {
     // What was thought not to be there is asked for again, too.
     tokio::time::sleep(Duration::from_secs(11)).await;
     assert!(mta_sts_dns_id(&resolver, "a.test").await.is_some());
+}
+
+/// A server that needs longer than a silent one is waited for, and that has
+/// policies and mail hosts the other one does not know.
+#[tokio::test]
+async fn a_server_that_is_back_but_late_is_heard_again() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    // Some do not answer for the root.
+    let look = async |code: u8, first: bool, root: bool| {
+        let up = Arc::new(AtomicBool::new(false));
+        let back = up.clone();
+        let late = Stub::start(move |name, record_type| {
+            let reply = match record_type {
+                kind::MX => mx("mail.test"),
+                kind::TXT => Reply::records(kind::TXT, [Reply::txt(&["v=STSv1; id=1"])]),
+                _ => Reply::default(),
+            };
+            let there = back.load(Ordering::SeqCst) && (root || name != ".");
+            there.then_some(Reply {
+                after: LONG_TIMEOUT * 5 / 8,
+                ..reply
+            })
+        })
+        .await;
+        let wrong = knows_nothing(code).await;
+        let mut servers = vec![late.server(), wrong.server()];
+        if !first {
+            servers.reverse();
+        }
+        let resolver = with_timeout(servers, 1, LONG_TIMEOUT);
+        assert_eq!(mta_sts_dns_id(&resolver, "a.test").await, None);
+        // Until the check that began meanwhile is over.
+        tokio::time::sleep(LONG_TIMEOUT).await;
+        up.store(true, Ordering::SeqCst);
+        // Where mail goes is worth the wait, so it is right at once.
+        let found = async || hosts(&resolver, "b.test").await;
+        let right = Ok(vec!["mail.test".to_string()]);
+        if first {
+            assert_eq!(found().await, right, "{code} {root}");
+        } else {
+            // For a policy nobody waits that long, but the answer is heard.
+            let id = mta_sts_dns_id(&resolver, "b.test").await;
+            assert_eq!(id, None, "{code} {root}");
+            tokio::time::sleep(LONG_TIMEOUT).await;
+        }
+        for message in 0..3 {
+            let domain = format!("d{message}.test");
+            let id = mta_sts_dns_id(&resolver, &domain).await;
+            assert_eq!(id.as_deref(), Some("1"), "{code} {first} {root} {message}");
+        }
+        assert_eq!(found().await, right, "{code} {first} {root}");
+    };
+    tokio::join!(
+        look(Reply::NXDOMAIN, true, true),
+        look(Reply::NXDOMAIN, false, true),
+        look(Reply::NXDOMAIN, false, false),
+        look(0, true, false),
+        look(0, false, true),
+        look(0, false, false),
+    );
 }
 
 /// Mail is only returned when every server had its time.

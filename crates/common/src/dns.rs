@@ -17,6 +17,7 @@ use mail_auth::hickory_resolver::proto::rr::{RData, Record, RecordType};
 use mail_auth::hickory_resolver::system_conf::parse_resolv_conf;
 use moka::Expiry;
 use moka::future::Cache;
+use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tokio_rustls::rustls;
 
@@ -74,10 +75,11 @@ const LIMIT: Duration = Duration::from_secs(20);
 ///   for a question.
 /// - A server is silent when it has answered nothing at all for [`PATIENCE`],
 ///   not even which the root's name servers are, which each one knows. From
-///   then on it gets a second to answer that or the question. Once it does, it
-///   is waited for as before, for the same question already.
-/// - "No such name" for a domain's mail hosts returns mail, so there a silent
-///   server gets [`PATIENCE`] every time.
+///   then on it gets a second to answer that or the question. Once it does,
+///   and be it after that second, it is waited for as before.
+/// - That a domain has no mail hosts sends its mail elsewhere or back, so there
+///   a silent server gets [`PATIENCE`] every time. Mail only goes back when no
+///   server fails, as one that fails now may know the name a little later.
 /// - What was found is kept as long as the answers allow, but that there is
 ///   nothing only for [`DOUBTFUL`] unless every server said so. What one
 ///   message asks, others that need it at the same time wait for as well.
@@ -89,7 +91,7 @@ pub struct Resolver(Arc<Servers>);
 struct Servers {
     together: TokioResolver,
     /// One for each server, when there are several.
-    alone: Vec<Server>,
+    alone: Vec<Arc<Server>>,
     /// Questions being asked, and what is known.
     answers: Cache<Question, Answer>,
     /// The least and the longest time to keep records, and that there are
@@ -112,6 +114,8 @@ struct State {
     /// When the server last answered.
     heard: Option<Instant>,
     silent: bool,
+    /// See [`Server::check`].
+    check: Option<JoinHandle<()>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -214,11 +218,11 @@ impl Resolver {
                 }
                 let mut check = own.clone();
                 (check.validate, check.cache_size) = (false, 0);
-                Ok(Server {
+                Ok(Arc::new(Server {
                     resolver: build(own)?,
                     check: build(check)?,
                     state: Mutex::default(),
-                })
+                }))
             })
             .collect::<Result<_, NetError>>()?;
         let limits = |least: Option<Duration>, longest: Option<Duration>| {
@@ -327,11 +331,11 @@ impl Servers {
         // All at once: the library asks two at a time, in any order, and may
         // spend all of its time on those that are gone.
         let all = self.alone.iter().collect();
-        let doubtful = match self.ask_each(all, question, false, &mut error).await {
+        let mut doubtful = match self.ask_each(all, question, false, &mut error).await {
             Ok(found) => return (Ok(found), true),
             Err(doubtful) => doubtful,
         };
-        silent.retain(|server| doubtful.iter().any(|(it, _)| std::ptr::eq(*it, *server)));
+        silent.retain(|server| doubtful.iter().any(|(it, _)| Arc::ptr_eq(it, server)));
         // One server, or no answer that helps: with every try there is, unless
         // each of them had all of its time.
         let in_vain = silent.is_empty()
@@ -345,11 +349,18 @@ impl Servers {
                 found => return (found, true),
             };
         }
-        if matches!(question, Question::Records(_, RecordType::MX))
-            && error.is_nx_domain()
-            && let Ok(found) = self.ask_each(silent, question, true, &mut error).await
-        {
-            return (Ok(found), true);
+        if matches!(question, Question::Records(_, RecordType::MX)) && weight(&error) > 0 {
+            doubtful.retain(|(server, _)| !silent.iter().any(|it| Arc::ptr_eq(it, server)));
+            match self.ask_each(silent, question, true, &mut error).await {
+                Ok(found) => return (Ok(found), true),
+                Err(later) => doubtful.extend(later),
+            }
+            let failed = doubtful
+                .iter()
+                .position(|(_, error)| matches!(error, NetError::Dns(_)));
+            if let Some(failed) = failed.filter(|_| error.is_nx_domain()) {
+                return (Err(doubtful.swap_remove(failed).1), false);
+            }
         }
         (Err(error), doubtful.is_empty())
     }
@@ -358,12 +369,12 @@ impl Servers {
     /// those that did not say that there is nothing with what they did.
     async fn ask_each<'a>(
         &'a self,
-        servers: Vec<&'a Server>,
+        servers: Vec<&'a Arc<Server>>,
         question: &Question,
         patiently: bool,
         error: &mut NetError,
-    ) -> Result<Records, Vec<(&'a Server, NetError)>> {
-        let ask = async |server: &'a Server| {
+    ) -> Result<Records, Vec<(&'a Arc<Server>, NetError)>> {
+        let ask = async |server: &'a Arc<Server>| {
             let patience = match server.state().silent && !patiently {
                 true => self.moment,
                 false => PATIENCE,
@@ -406,9 +417,38 @@ impl Server {
         self.state().heard.is_some_and(|heard| heard >= moment)
     }
 
+    /// Asks for what every server knows at once, and a silent one for `question`
+    /// as well: whatever it answers, and however late, it is heard. So this goes
+    /// on when nobody waits for it any more, but only once at a time.
+    fn check(self: &Arc<Self>, question: &Question) {
+        let mut state = self.state();
+        if state.check.as_ref().is_some_and(|it| !it.is_finished()) {
+            return;
+        }
+        let root = Question::Records(".".to_string(), RecordType::NS);
+        let questions = [Some(root), state.silent.then(|| question.clone())];
+        let server = self.clone();
+        state.check = Some(tokio::spawn(async move {
+            let questions = questions.iter().flatten();
+            let mut answers: FuturesUnordered<_> =
+                questions.map(|it| it.put_to(&server.check)).collect();
+            while let Some(found) = answers.next().await {
+                if is_answer(&found) {
+                    server.heard(&found);
+                    break;
+                }
+            }
+        }));
+    }
+
     /// What the server says, if it says anything at all within `patience`;
     /// then it has all the time there is for a question.
-    async fn ask(&self, question: &Question, patience: Duration, moment: Duration) -> Found {
+    async fn ask(
+        self: &Arc<Self>,
+        question: &Question,
+        patience: Duration,
+        moment: Duration,
+    ) -> Found {
         let asked = Instant::now();
         let silent = self.state().silent;
         // Neither of the two is an answer, so neither ends when there is one.
@@ -416,8 +456,7 @@ impl Server {
             if !silent {
                 tokio::time::sleep(moment).await;
             }
-            let root = Question::Records(".".to_string(), RecordType::NS);
-            self.heard(&root.put_to(&self.check).await);
+            self.check(question);
             std::future::pending::<()>().await;
         };
         let is_gone = async {

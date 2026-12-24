@@ -2,6 +2,7 @@
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
@@ -29,6 +30,8 @@ pub struct Reply {
     pub answers: Vec<(String, u16, u32, Vec<u8>)>,
     /// How long the absence of records may be kept, as an SOA record says.
     pub negative_ttl: Option<u32>,
+    /// How late it is.
+    pub after: Duration,
 }
 
 impl Reply {
@@ -163,7 +166,8 @@ impl Stub {
                 name.make_ascii_lowercase();
                 let record_type = u16::from_be_bytes([query[end - 4], query[end - 3]]);
                 asked.lock().unwrap().push((name.clone(), record_type, udp));
-                Some(answer(&name, record_type)?.packet(query, udp))
+                let answer = answer(&name, record_type)?;
+                Some((answer.packet(query, udp), answer.after))
             })
         };
         let over_tcp = reply.clone();
@@ -174,7 +178,8 @@ impl Stub {
                     while let Ok(length) = stream.read_u16().await {
                         let mut query = vec![0; usize::from(length)];
                         stream.read_exact(&mut query).await.unwrap();
-                        if let Some(packet) = reply(&query, false) {
+                        if let Some((packet, after)) = reply(&query, false) {
+                            tokio::time::sleep(after).await;
                             let framed = [&(packet.len() as u16).to_be_bytes()[..], &packet];
                             let _ = stream.write_all(&framed.concat()).await;
                         }
@@ -183,10 +188,15 @@ impl Stub {
             }
         });
         tokio::spawn(async move {
+            let udp = Arc::new(udp);
             let mut query = [0u8; 1500];
             while let Ok((length, peer)) = udp.recv_from(&mut query).await {
-                if let Some(packet) = reply(&query[..length], true) {
-                    let _ = udp.send_to(&packet, peer).await;
+                if let Some((packet, after)) = reply(&query[..length], true) {
+                    let udp = udp.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(after).await;
+                        let _ = udp.send_to(&packet, peer).await;
+                    });
                 }
             }
         });
