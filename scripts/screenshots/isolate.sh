@@ -7,9 +7,13 @@
 # Inside there is a loopback interface and no other, every name is unknown
 # (no_names.py), and all files are read-only except those under the DIRs to
 # write to. /run, /tmp, /var/tmp, ~/.gnupg and ~/.ssh are empty, but for this
-# repository and the DIRs, and the sockets of servers elsewhere do not answer.
-# That is tried before COMMAND starts. When it ends, however it ends, everything
-# that it started is gone too. The exit code is that of COMMAND.
+# repository and the DIRs. That is tried before COMMAND starts. When it ends,
+# however it ends, everything that it started is gone too. The exit code is that
+# of COMMAND.
+#
+# The sockets of servers elsewhere, in the home for example, are covered as far
+# as they are known. One still answers if its server bound it by a relative
+# name, runs in another network namespace, or starts later.
 #
 # It takes a kernel that lets users make namespaces (some distributions and
 # most containers do not), and stops with code 77 where that is not so.
@@ -22,10 +26,10 @@ readonly not_available=77
 # Where the servers of this machine and of its user have their sockets, which
 # answer whatever the network is: name service, message buses, agents, virtual
 # machines. What else there will be is not known, so all of it goes.
+stop() { echo "isolate.sh: $*" >&2; exit "${not_available}"; }
 mapfile -t private < <(realpath -m -- /run /tmp /var/tmp "${HOME}/.gnupg" "${HOME}/.ssh")
 readonly private
-
-stop() { echo "isolate.sh: $*" >&2; exit "${not_available}"; }
+((${#private[@]} == 5)) || stop "realpath does not say which folders are to be hidden."
 
 outside() {
   local writable=() readable=()
@@ -54,7 +58,8 @@ outside() {
   local why
   why="$(unshare "${flags[@]}" true 2>&1)" || stop "this system does not let a user make namespaces (${why:-no reason given})."
 
-  # Where else a server listens now: inside, only the sockets of there are listed.
+  # Where else a server listens now, by the names that the kernel has: inside,
+  # only the sockets of there are listed.
   local sockets
   mapfile -t sockets < <(sed -n 's/^[^/]* \(\/.*\)$/\1/p' /proc/net/unix | sort -u)
 
