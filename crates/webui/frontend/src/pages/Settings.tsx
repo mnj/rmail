@@ -3,6 +3,9 @@ import { AlertTriangle, RefreshCw, RotateCcw, Save, Search } from 'lucide-react'
 import { api, Clash, Setting, SettingsView } from '../api';
 import { Action, Empty, ErrorBanner, invalidate, Toggle, useFeedback, useResource, useUnsavedChanges } from '../ui';
 
+/** Groups that are managed on a page of their own. */
+const ownPage = ['acme', 'alerts'];
+
 /** Draft edits keyed by setting key. `null` means "reset to default". */
 type Drafts = Record<string, unknown>;
 
@@ -26,6 +29,21 @@ function describe(value: unknown): string {
 /** Ids that tie a setting's label and help text to its control, wherever the two are laid out. */
 export function settingIds(setting: Setting) {
   return { label: `setting-label-${setting.key}`, help: `setting-help-${setting.key}`, warning: `setting-warning-${setting.key}` };
+}
+
+/** Keeps what was typed until it means something else, or a new line would be gone before there is anything in it. */
+function ListInput({ value, onChange, ...rest }: { value: unknown; onChange: (value: string[]) => void } & Omit<React.TextareaHTMLAttributes<HTMLTextAreaElement>, 'value' | 'onChange'>) {
+  const list = Array.isArray(value) ? (value as string[]) : [];
+  const [text, setText] = useState('');
+  return (
+    <textarea
+      {...rest}
+      rows={Math.max(2, Math.min(6, list.length + 1))}
+      value={isEqual(textToList(text), list) ? text : listToText(list)}
+      onChange={(event) => { setText(event.target.value); onChange(textToList(event.target.value)); }}
+      spellCheck={false}
+    />
+  );
 }
 
 /** The control alone; the page renders the label and help with the ids from `settingIds`. */
@@ -80,13 +98,11 @@ export function SettingControl({ setting, value, onChange, labels, warned }: { s
     case 'list':
     case 'address_list':
       return (
-        <textarea
+        <ListInput
           {...named}
-          rows={Math.max(2, Math.min(6, (Array.isArray(effective) ? effective.length : 0) + 1))}
-          value={listToText(effective)}
+          value={effective}
           placeholder={kind.type === 'address_list' ? 'One address per line, e.g. 0.0.0.0:25 and [::]:25' : 'One value per line'}
-          onChange={(event) => onChange(textToList(event.target.value))}
-          spellCheck={false}
+          onChange={onChange}
         />
       );
     case 'secret':
@@ -213,7 +229,7 @@ export function SettingsPage() {
   const view = resource.data;
 
   // Certificate settings have their own page.
-  const settings = view ? view.settings.filter((setting) => setting.group !== 'acme') : [];
+  const settings = view ? view.settings.filter((setting) => !ownPage.includes(setting.group)) : [];
   const dirtyKeys = Object.keys(drafts);
   const clashes = useClashes(drafts);
   const labelOf = (key: string) => settings.find((setting) => setting.key === key)?.label ?? key;

@@ -168,7 +168,7 @@ const MAX_DETAIL_CHARS: usize = 900;
 const MAX_FIX_CHARS: usize = 4000;
 
 impl Check {
-    fn new(id: &str, title: &str, result: Outcome, detail: impl Into<String>) -> Self {
+    pub(crate) fn new(id: &str, title: &str, result: Outcome, detail: impl Into<String>) -> Self {
         Self {
             id: id.to_string(),
             title: title.to_string(),
@@ -187,7 +187,7 @@ impl Check {
     }
 
     /// Whom or what the advice names. It is shown again when one is added.
-    fn names<T: Into<String>>(mut self, names: impl IntoIterator<Item = T>) -> Self {
+    pub(crate) fn names<T: Into<String>>(mut self, names: impl IntoIterator<Item = T>) -> Self {
         self.extent.names = names.into_iter().map(Into::into).collect();
         self
     }
@@ -207,6 +207,11 @@ impl Check {
     fn about(mut self, subject: &str) -> Self {
         self.id = format!("{}:{subject}", self.id);
         self
+    }
+
+    /// Whom or what a finding names, one by one.
+    pub(crate) fn named(&self) -> &std::collections::BTreeSet<String> {
+        &self.extent.names
     }
 
     /// The domain or other subject in the id.

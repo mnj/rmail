@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { Activity, FolderTree, Gauge, Globe, History, ListChecks, LockKeyhole, LogOut, Menu, Monitor, Moon, Network, Send, Server, SlidersHorizontal, Sun, Users, X } from 'lucide-react';
-import { api, ApiError, DnsChecks, errorMessage, failingRequired, onUnauthorized, QueueSummary, Service, Session, SettingsView, SetupGuide, stoppedServices } from './api';
+import { Activity, Bell, FolderTree, Gauge, Globe, History, ListChecks, LockKeyhole, LogOut, Menu, Monitor, Moon, Network, Send, Server, SlidersHorizontal, Sun, Users, X } from 'lucide-react';
+import { Alerts, api, ApiError, DnsChecks, errorMessage, failingRequired, onUnauthorized, QueueSummary, Service, Session, SettingsView, SetupGuide, stoppedServices } from './api';
 import { confirmLeave, FeedbackProvider, Field, ignoreHeldEnter, openPath, Resource, useResource } from './ui';
 import { OverviewPage } from './pages/Overview';
 import { AccountsPage } from './pages/Accounts';
@@ -11,6 +11,7 @@ import { DeliveryPage } from './pages/Delivery';
 import { MessagesPage } from './pages/Messages';
 import { SettingsPage } from './pages/Settings';
 import { CertificatesPage } from './pages/Certificates';
+import { AlertsPage } from './pages/Alerts';
 import { OrganizationPage } from './pages/Organization';
 import { ObservabilityPage } from './pages/Observability';
 import { SetupGuidePage } from './pages/SetupGuide';
@@ -18,7 +19,7 @@ import { AdminCredentialsForm, SystemPage } from './pages/System';
 import '../../../../design/tokens.css';
 import './style.css';
 
-export type Page = 'overview' | 'setup' | 'accounts' | 'routing' | 'domains' | 'delivery' | 'messages' | 'organization' | 'settings' | 'certificates' | 'observability' | 'system';
+export type Page = 'overview' | 'setup' | 'accounts' | 'routing' | 'domains' | 'delivery' | 'messages' | 'organization' | 'settings' | 'certificates' | 'alerts' | 'observability' | 'system';
 
 const pageMeta: Record<Page, { path: string; label: string; description: string; icon: React.ElementType }> = {
   overview: { path: '/', label: 'Overview', description: 'Health, storage and delivery at a glance.', icon: Gauge },
@@ -31,6 +32,7 @@ const pageMeta: Record<Page, { path: string; label: string; description: string;
   organization: { path: '/organization', label: 'Organization', description: 'Choose, download and test the local or hosted models that suggest folders for new mail.', icon: FolderTree },
   settings: { path: '/settings', label: 'Settings', description: 'Listeners, TLS, authentication, limits and filtering. Stored in the database.', icon: SlidersHorizontal },
   certificates: { path: '/certificates', label: 'Certificates', description: 'Automatic certificates from Let\'s Encrypt or another ACME CA, renewed and reloaded without restarts.', icon: LockKeyhole },
+  alerts: { path: '/alerts', label: 'Alerts', description: 'What needs your attention now, and who is told when something breaks.', icon: Bell },
   observability: { path: '/observability', label: 'Logs & metrics', description: 'Daemon logs and Prometheus telemetry.', icon: Activity },
   system: { path: '/system', label: 'System', description: 'Dependency readiness, running services and the admin account.', icon: Server },
 };
@@ -38,7 +40,7 @@ const pageMeta: Record<Page, { path: string; label: string; description: string;
 const navGroups: { label: string; pages: Page[] }[] = [
   { label: 'Workspace', pages: ['overview', 'setup'] },
   { label: 'Mail', pages: ['accounts', 'routing', 'domains', 'delivery', 'messages', 'organization'] },
-  { label: 'Server', pages: ['settings', 'certificates', 'observability', 'system'] },
+  { label: 'Server', pages: ['settings', 'certificates', 'alerts', 'observability', 'system'] },
 ];
 
 function pageFromPath(path: string): Page {
@@ -107,7 +109,10 @@ function useNavBadges(guide: Resource<SetupGuide>): Partial<Record<Page, { count
   const mayAsk = !guide.error && guide.data?.offered === false;
   const dns = useResource(() => (mayAsk ? api<DnsChecks>('/api/dns-checks') : Promise.resolve(null)), [mayAsk], 300000, 'dns-checks');
   const services = useResource(() => api<Service[]>('/api/services'), [], 60000, 'services');
+  const alerts = useResource(() => api<Alerts>('/api/alerts'), [], 60000, 'alerts');
   const badges: ReturnType<typeof useNavBadges> = {};
+  const open = alerts.data?.open || [];
+  if (open.length) badges.alerts = { count: open.length, tone: open.some((alert) => alert.level === 'problem') ? 'error' : 'warn', label: `${open.length} open alert${open.length === 1 ? '' : 's'}` };
   const stopped = stoppedServices(services.data || []);
   if (stopped.length) badges.system = { count: stopped.length, tone: stopped.some((service) => service.importance === 'required') ? 'error' : 'warn', label: `${stopped.length} service${stopped.length === 1 ? '' : 's'} not running` };
   if (queue.data?.failed) badges.delivery = { count: queue.data.failed, tone: 'error', label: `${queue.data.failed} failed` };
@@ -300,6 +305,7 @@ function Console({ session, setSession, fresh }: { session: Session; setSession:
         {page === 'organization' && <OrganizationPage />}
         {page === 'settings' && <SettingsPage />}
         {page === 'certificates' && <CertificatesPage />}
+        {page === 'alerts' && <AlertsPage />}
         {page === 'observability' && <ObservabilityPage />}
         {page === 'system' && <SystemPage session={session} onSessionChange={setSession} />}
       </section>

@@ -980,6 +980,12 @@ mod tests {
             "the administrator's choices and what they were about; a domain's too",
         ),
         ("backup_state", "when the server's data was last copied"),
+        ("alerts", "what is wrong with the server"),
+        ("alert_looks", "when that was looked at last"),
+        (
+            "alert_messages",
+            "the last fifty to the administrator, at addresses of the settings",
+        ),
         ("settings", "the server's"),
         ("setup_guide", "the server's"),
         ("settings_changes", "the server's"),

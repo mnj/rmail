@@ -161,6 +161,16 @@ export type DmarcReportSummary = { domain: string; reports: number; reporters: s
 export type DnsProvider = 'cloudflare' | 'route53';
 /** How a signed test message from a domain fared when verified like inbound mail. */
 export type AuthTest = { domain: string; address: string | null; checks: { name: string; result: string; ok: boolean; detail: string }[] };
+/** What `GET /api/alerts` answers: rmail_common::alerts::Status. */
+export type Alerts = {
+  /** When the console last looked; `current` says whether that is recent. */
+  looked_at: number | null;
+  current: boolean;
+  open: { key: string; title: string; detail: string; level: 'warning' | 'problem'; since: number; told: boolean }[];
+  messages: { made_at: number; recipient: string; subject: string; sent_at: number | null; error: string | null; next_attempt: number | null; tracking_id: string | null }[];
+};
+/** One recipient of a test: an address, or `webhook`. */
+export type AlertsSent = { recipient: string; error: string | null; tracking_id: string | null };
 export type CheckResult = 'problem' | 'warning' | 'advice' | 'not_checked' | 'ok';
 /** One line of the security and setup check; only advice can be dismissed. */
 export type Check = {

@@ -222,7 +222,7 @@ impl Step {
                 why: "A backup every night keeps a copy of all mail, accounts and settings.",
                 without: "If the disk fails, everything is lost.",
                 gates: &[("backup", Settled)],
-                better: &["backup_offsite"],
+                better: &["backup_offsite", "alerts"],
                 settings: &[],
             },
             Self::Test => About {

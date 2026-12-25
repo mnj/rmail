@@ -26,6 +26,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::*;
 
+pub(crate) mod alerts;
 pub(crate) mod certificates;
 pub(crate) mod checkup;
 mod discovery;
@@ -163,6 +164,7 @@ pub(crate) fn router(state: Shared) -> Router {
         .merge(checkup::routes())
         .merge(dnscheck::routes())
         .merge(certificates::routes())
+        .merge(alerts::routes())
         .merge(setup_guide::routes())
         .route_layer(middleware::from_fn_with_state(state.clone(), require_admin));
     let app = Router::new()

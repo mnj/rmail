@@ -39,6 +39,11 @@ screenshots of every page, and a quick start.
   says in plain words what is wrong, what could be better and how to fix it. It covers services and
   ports, the certificate, each domain's DNS, accounts and passwords, protection, backups, disk space,
   file permissions and the queue. It changes nothing; JSON and exit codes are there for monitoring.
+- **Alerts**: a message when a service stops, the disk fills up, a backup fails, the certificate is not
+  renewed, mail stays in the queue or the setup check finds a new problem: one when it begins, at most
+  one reminder a day, and one when it is over. By mail to up to ten addresses, as JSON to a webhook,
+  or both. Off until you say where to; `rmail_ctl alerts` lists what is open, with exit codes, and
+  sends a test.
 - **Setup guide**: the console takes a new installation to a safe server that sends and receives in
   ten steps, from two-factor sign-in, the host name and the ports to DNS records and a test message.
   A step is done when the setup check says so, however it was done; each can be skipped, and changes
