@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use rmail_common::config::Config;
+use rmail_common::startup::Startup;
 use serde_json::json;
 use tokio::sync::{Notify, RwLock};
 
@@ -66,9 +67,7 @@ impl Shared {
         let path = self.cfg_path.clone();
         let config = tokio::task::spawn_blocking(move || Config::load(&path)).await??;
         // The daemon now runs this revision, so the console stops asking for a restart.
-        if let Err(error) = rmail_common::settings::record_service_start(&config, "classifier") {
-            classifier_log!("warn", "service_state_failed", { "error": format!("{error:#}") });
-        }
+        rmail_common::settings::note_service_start(&config, "classifier");
         let previous = self.runtime().await;
         let runtime =
             tokio::task::spawn_blocking(move || load_runtime(config, &previous.models)).await?;
@@ -137,20 +136,16 @@ async fn run() -> Result<()> {
     // missed while the models load.
     let mut hangup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
         .context("installing SIGHUP handler")?;
-    let cfg_path =
-        std::env::var("RMAIL_CONFIG").unwrap_or_else(|_| "config/example.toml".to_string());
-    let config = Config::load(&cfg_path).with_context(|| format!("loading {cfg_path}"))?;
-    rmail_common::runtime::set_log_level(config.global.log_level.as_deref());
+    let startup = Startup::from_environment("classifier")?;
+    let config = startup.load_config()?;
+    // The models can take minutes to load; a reload asked for meanwhile waits.
+    startup.ready();
     let mail_root = PathBuf::from(&config.global.mail_root);
-    rmail_common::logfile::open(&mail_root, "classifier")?;
-    if let Err(error) = rmail_common::settings::record_service_start(&config, "classifier") {
-        classifier_log!("warn", "service_state_failed", { "error": format!("{error:#}") });
-    }
     let socket = config.classifier_socket();
     let runtime =
         tokio::task::spawn_blocking(move || load_runtime(config, &Models::default())).await?;
     let shared = Arc::new(Shared {
-        cfg_path,
+        cfg_path: startup.config_path().to_string(),
         runtime: RwLock::new(Arc::new(runtime)),
         status: Mutex::new(Status {
             loaded_at: rmail_common::classifier_store::now(),

@@ -80,16 +80,10 @@ fn has_extent(conn: &Connection) -> Result<bool> {
 
 fn open(db: &Path) -> Result<crate::sqlite_pool::SqliteConnection> {
     let conn = crate::sqlite_pool::connection(db)?;
-    conn.execute_batch(SCHEMA)?;
-    if !has_extent(&conn)? {
-        let added = conn.execute("ALTER TABLE dismissed_checks ADD COLUMN extent TEXT", []);
-        // Another process may have been faster.
-        if let Err(error) = added
-            && !has_extent(&conn)?
-        {
-            return Err(error.into());
-        }
-    }
+    crate::sqlite_pool::complete_schema(&conn, |conn| {
+        conn.execute_batch(SCHEMA)?;
+        crate::imap_state::add_column_if_missing(conn, "dismissed_checks", "extent", "TEXT")
+    })?;
     Ok(conn)
 }
 

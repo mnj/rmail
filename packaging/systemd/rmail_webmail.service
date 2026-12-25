@@ -3,7 +3,10 @@ Description=rMail webmail UI
 After=network.target
 
 [Service]
-Type=simple
+# The service says when it has started, so that a reload is not sent before. A
+# start waits up to a minute for a database that another program has in use.
+Type=notify
+TimeoutStartSec=5min
 EnvironmentFile=-/etc/default/rmail
 Environment=RMAIL_CONFIG=/etc/rmail/config.toml
 WorkingDirectory=/opt/rmail

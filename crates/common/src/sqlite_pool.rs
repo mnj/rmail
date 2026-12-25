@@ -87,12 +87,47 @@ pub fn is_busy(error: &anyhow::Error) -> bool {
     })
 }
 
-/// [`is_busy`] for an error that comes from SQLite itself.
+/// [`is_busy`] for an error that comes from SQLite itself. "locking protocol"
+/// is one: SQLite says that when others kept it from the log for ten seconds.
 pub fn is_locked(error: &rusqlite::Error) -> bool {
+    use rusqlite::ErrorCode::{DatabaseBusy, DatabaseLocked, FileLockingProtocolFailed};
     matches!(
         error.sqlite_error_code(),
-        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+        Some(DatabaseBusy | DatabaseLocked | FileLockingProtocolFailed)
     )
+}
+
+/// Run `make`, which creates and updates tables, each only if that is needed.
+///
+/// When all is there nothing is written, so that nobody who writes to the
+/// database at the time is waited for. Otherwise `make` looks and works in one
+/// transaction that has the write lock from its beginning: of several
+/// processes that start at once, one does the work, and the others find it
+/// done. Part of the caller's transaction, if there is one.
+pub(crate) fn complete_schema(
+    conn: &rusqlite::Connection,
+    make: impl Fn(&rusqlite::Connection) -> Result<()>,
+) -> Result<()> {
+    if !conn.is_autocommit() {
+        return make(conn);
+    }
+    conn.execute_batch("PRAGMA query_only = ON")?;
+    let looked = make(conn);
+    conn.execute_batch("PRAGMA query_only = OFF")?;
+    match looked {
+        Err(error) if is_read_only(&error) => {}
+        looked => return looked,
+    }
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    make(&tx)?;
+    Ok(tx.commit()?)
+}
+
+fn is_read_only(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<rusqlite::Error>()
+        .and_then(rusqlite::Error::sqlite_error_code)
+        == Some(rusqlite::ErrorCode::ReadOnly)
 }
 
 /// How long to wait for a database with something that can be left out.
@@ -299,6 +334,69 @@ mod tests {
              INSERT INTO t SELECT i, i FROM n;");
         assert!(run("SELECT COUNT(*) FROM t WHERE value = 5") >= 1000);
         assert!(run("SELECT value FROM t WHERE id = 5") < 20);
+    }
+
+    fn make_value(conn: &rusqlite::Connection) -> Result<()> {
+        conn.execute_batch("CREATE TABLE IF NOT EXISTS t(id INTEGER)")?;
+        crate::imap_state::add_column_if_missing(conn, "t", "value", "INTEGER")
+    }
+
+    #[test]
+    fn a_complete_schema_is_left_alone_while_another_writes() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("schema.sqlite");
+        let conn = connection(&path).unwrap();
+        complete_schema(&conn, make_value).unwrap();
+        let other = rusqlite::Connection::open(&path).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        conn.busy_timeout(Duration::ZERO).unwrap();
+        complete_schema(&conn, make_value).unwrap();
+        // With something to do, it needs the lock.
+        let more = |conn: &rusqlite::Connection| -> Result<()> {
+            Ok(conn.execute_batch("CREATE TABLE IF NOT EXISTS more(id INTEGER)")?)
+        };
+        assert!(is_busy(&complete_schema(&conn, more).unwrap_err()));
+        other.execute_batch("COMMIT").unwrap();
+        complete_schema(&conn, more).unwrap();
+        // The connection can write again, and other errors come through.
+        conn.execute_batch("INSERT INTO more VALUES (1)").unwrap();
+        let wrong = |conn: &rusqlite::Connection| Ok(conn.execute_batch("nonsense")?);
+        assert!(complete_schema(&conn, wrong).is_err());
+        conn.execute_batch("INSERT INTO more VALUES (2)").unwrap();
+    }
+
+    #[test]
+    fn a_schema_that_fails_halfway_is_not_kept() {
+        let temp = tempfile::tempdir().unwrap();
+        let conn = connection(&temp.path().join("half.sqlite")).unwrap();
+        let half = |conn: &rusqlite::Connection| -> Result<()> {
+            Ok(conn.execute_batch("CREATE TABLE IF NOT EXISTS t(id INTEGER); nonsense")?)
+        };
+        assert!(complete_schema(&conn, half).is_err());
+        assert!(conn.prepare("SELECT * FROM t").is_err());
+    }
+
+    #[test]
+    fn a_column_is_added_once_by_all_who_start_at_the_same_time() {
+        for _ in 0..20 {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("old.sqlite");
+            let old = rusqlite::Connection::open(&path).unwrap();
+            old.execute_batch("CREATE TABLE t(id INTEGER)").unwrap();
+            let start = std::sync::Barrier::new(6);
+            std::thread::scope(|scope| {
+                for _ in 0..6 {
+                    scope.spawn(|| {
+                        let conn = rusqlite::Connection::open(&path).unwrap();
+                        conn.busy_timeout(busy_timeout()).unwrap();
+                        start.wait();
+                        complete_schema(&conn, make_value).unwrap();
+                    });
+                }
+            });
+            old.execute_batch("INSERT INTO t(value) VALUES (1)")
+                .unwrap();
+        }
     }
 
     #[test]

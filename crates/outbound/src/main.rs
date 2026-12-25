@@ -8,6 +8,7 @@ use once_cell::sync::Lazy;
 use rmail_common::config::OutboundConfig;
 use rmail_common::dns::Resolver;
 use rmail_common::message_trace::{Facts, Link, Outcome};
+use rmail_common::startup::Startup;
 use rmail_common::tracking::{TrackingEvent, TrackingHub, new_tracking_id};
 use std::collections::HashMap;
 use std::io::SeekFrom;
@@ -359,6 +360,8 @@ impl ConnectionPool {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    #[cfg(unix)]
+    rmail_common::runtime::survive_hangup()?;
     rmail_common::logfile::record_exit(run().await)
 }
 
@@ -380,26 +383,22 @@ async fn run() -> anyhow::Result<()> {
     let mut tls_report_setup: Option<(PathBuf, String)> = None;
     let mut submission_address = None;
     let mut queue_policy = OutboundConfig::default();
-    let tracking_config = match std::env::var("RMAIL_CONFIG") {
-        Ok(path) => {
-            let cfg = rmail_common::config::Config::load(&path)
-                .with_context(|| format!("loading configuration from {path}"))?;
-            rmail_common::runtime::set_log_level(cfg.global.log_level.as_deref());
+    let startup = match std::env::var("RMAIL_CONFIG") {
+        Ok(path) => Some(Startup::new("outbound", &path)?),
+        Err(_) => None,
+    };
+    let tracking_config = match &startup {
+        Some(startup) => {
+            let cfg = startup.load_config()?;
             let _ = HELO_NAME.set(cfg.global.server_hostname());
-            if let Err(error) = rmail_common::settings::record_service_start(&cfg, "outbound") {
-                rmail_common::structured_log!("warn", "outbound", "service_state_failed", { "error": format!("{error:#}") });
-            }
             DANE_ENABLED.store(cfg.security.dane_enabled, Ordering::Relaxed);
             queue_policy = cfg.outbound;
             // DSNs and TLS reports are DKIM-signed like any queued mail.
             rmail_common::dkim::use_database(&cfg.global.db_path);
             let _ = DB_PATH.set(PathBuf::from(&cfg.global.db_path));
-            let srs_key = rmail_common::settings::open(&cfg.global.db_path)
-                .and_then(|mut conn| rmail_common::settings::internal_secret(&mut conn, "srs_key"))
-                .context("loading the SRS key")?;
             let _ = SRS.set(rmail_common::recipient::Srs {
                 domain: cfg.security.srs_domain.clone(),
-                key: srs_key.into_bytes(),
+                key: startup.secret("srs_key")?.into_bytes(),
             });
             // Scheduled messages are released through the submission
             // service, as their senders' own submissions.
@@ -414,7 +413,7 @@ async fn run() -> anyhow::Result<()> {
             }
             cfg.global.tracking
         }
-        Err(_) => rmail_common::config::TrackingConfig::default(),
+        None => rmail_common::config::TrackingConfig::default(),
     };
     let tracking = Arc::new(TrackingHub::start_with_config(
         &base,
@@ -493,6 +492,7 @@ async fn run() -> anyhow::Result<()> {
     tokio::pin!(shutdown_signal);
     let connections = ConnectionPool::new(max_idle_per_destination, max_idle_connections);
     rmail_common::heartbeat::spawn(&base, "outbound");
+    rmail_common::startup::notify_ready("outbound");
     let mut queue = rmail_queue_manager::QueueIndex::new(&maildrop_dir);
     let mut next_metrics = Instant::now();
     let mut next_dead_letter_cleanup = Instant::now() + Duration::from_secs(60);
