@@ -1,7 +1,7 @@
 import { beforeAll, describe, expect, test } from 'bun:test';
 import * as openpgp from 'openpgp';
 import type { MessageDetail } from '../types';
-import { changedInWindow, changedNote, openDraft, protectionOf, uploadsOf } from './draft';
+import { changedInWindow, changedNote, openDraft, protectionOf, protectionOfAnswer, uploadsOf } from './draft';
 import type { Crypto } from './hook';
 import type { CryptoState } from './keys';
 import { pgpEncryptedEntity } from './mime';
@@ -29,6 +29,22 @@ test('a draft is to be protected as was chosen', () => {
   for (const protection of ['pgp-inline', 'pgp-inline-signed']) expect(protectionOf({ protection })).toEqual({ security: 'none', technology: null });
   // Nor is one that is encrypted taken for one that need not be.
   expect(protectionOf({ protection: 'pgp-encrypted', draft_protection: said('none') })).toEqual({ security: 'encrypt', technology: 'pgp' });
+});
+
+test('what came encrypted is answered signed and encrypted, by whoever has a key for it', () => {
+  const open = { security: 'none', technology: null };
+  for (const [protection, technology, other] of [['pgp-encrypted', 'pgp', 'smime'], ['pgp-inline', 'pgp', 'smime'], ['smime-encrypted', 'smime', 'pgp']] as const) {
+    const closed = { security: 'sign-encrypt', technology };
+    expect(protectionOfAnswer({ protection }, [technology])).toEqual(closed as never);
+    expect(protectionOfAnswer({ protection }, ['pgp', 'smime'])).toEqual(closed as never);
+    // As long as it is not known which keys there are it is not left open without a word.
+    expect(protectionOfAnswer({ protection }, null)).toEqual(closed as never);
+    expect(protectionOfAnswer({ protection }, [other])).toEqual(open as never);
+    expect(protectionOfAnswer({ protection }, [])).toEqual(open as never);
+  }
+  for (const protection of [undefined, 'pgp-signed', 'pgp-inline-signed', 'smime-signed', 'smime-opaque', 'other']) {
+    for (const have of [null, [], ['pgp', 'smime'] as const]) expect(protectionOfAnswer({ protection }, have as never)).toEqual(open as never);
+  }
 });
 
 test('that another program changed a draft is said', () => {

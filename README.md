@@ -83,13 +83,13 @@ screenshots of every page, and a quick start.
   administrator turns them on). OpenPGP and S/MIME (under
   Encryption) sign, encrypt, verify and decrypt in the browser, with keys kept in the browser or
   locked on the server, as each user chooses; a draft keeps how it is to be protected, and only
-  leaves like that. Out-of-office replies and mail filters are
+  leaves like that; and whoever has a key answers encrypted mail signed and encrypted. Out-of-office replies and mail filters are
   edited in webmail and applied on the server at delivery, so they work in every mail app; filters
   are kept as Sieve, and a hand-written script is shown and edited as text. Composing has a
   rich-text editor (formatting, lists, quotes, links, inline images, cleaned-up pastes from Word or
   Google Docs) that sends HTML with a generated plain-text alternative, a plain-text mode,
   signatures per identity, the browser's spellchecker in a chosen language, address suggestions from
-  CardDAV contacts and recent recipients, autosaved drafts, drag-and-drop attachments, undo send
+  CardDAV contacts and recent recipients, autosaved drafts that keep their sender, drag-and-drop attachments, undo send
   (ten seconds unless the user chooses otherwise) and send later. Archiving, deleting, moving and
   marking as junk can be undone. Opt-in AI writing suggestions (grey ghost-text continuations, accepted with Tab, and
   rewrites of a selection) come from any OpenAI-compatible endpoint the admin configures, through

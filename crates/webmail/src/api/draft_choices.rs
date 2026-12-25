@@ -214,7 +214,10 @@ fn open(drafts: Drafts) -> anyhow::Result<SqliteConnection> {
 
 /// Reading must not wait for somebody who writes, so it does not make the table.
 fn kept(drafts: Drafts) -> anyhow::Result<Vec<Kept>> {
-    let conn = open(drafts)?;
+    kept_in(&*open(drafts)?)
+}
+
+fn kept_in(conn: &Connection) -> anyhow::Result<Vec<Kept>> {
     let there = "SELECT EXISTS (SELECT 1 FROM sqlite_master
         WHERE type = 'table' AND name = 'draft_choices')";
     if !conn.query_row(there, [], |row| row.get::<_, bool>(0))? {
@@ -258,8 +261,17 @@ fn kept(drafts: Drafts) -> anyhow::Result<Vec<Kept>> {
 
 /// The folder, and which of `ones` are there.
 fn there(drafts: Drafts, ones: &[Kept]) -> anyhow::Result<(Folder, HashSet<DraftId>)> {
+    there_in(&*open(drafts)?, drafts, ones)
+}
+
+fn there_in(
+    conn: &Connection,
+    drafts: Drafts,
+    ones: &[Kept],
+) -> anyhow::Result<(Folder, HashSet<DraftId>)> {
     let uids: Vec<u64> = ones.iter().map(|one| one.uid).collect();
-    let (folder, there) = folder_view::messages_by_uid(
+    let (folder, there) = folder_view::messages_by_uid_on(
+        conn,
         drafts.root,
         drafts.domain,
         drafts.local,
@@ -510,6 +522,37 @@ pub(super) fn since(
     })))
 }
 
+/// Whether nothing of `message` may go to an AI service: it is a draft that is,
+/// or may be, to be encrypted, wherever its author has put it. `folder` is the
+/// one it is in, one of the user's own.
+pub(super) fn is_kept_from_ai(
+    drafts: Drafts,
+    folder: &Folder,
+    message: &Message,
+    bytes: &[u8],
+) -> anyhow::Result<bool> {
+    let is_drafts = match folder.special_use.as_deref() {
+        Some(special) => special == "\\Drafts",
+        None => folder.name.eq_ignore_ascii_case("Drafts"),
+    };
+    let chosen = if is_drafts {
+        chosen_for(drafts, message.uid, bytes)?
+    } else if rmail_common::trace_headers::has_header(bytes, "Received") {
+        // Anybody can write the field into mail to somebody else.
+        None
+    } else if let Some(noted) = noted(bytes) {
+        Some(noted)
+    } else {
+        let is_draft = |flag: &String| flag.eq_ignore_ascii_case("\\Draft");
+        let may_be_lost =
+            || draft_protection::may_be_lost(drafts.root, drafts.domain, drafts.local);
+        (message.flags.iter().any(is_draft)
+            && crate::busy::optional(may_be_lost())?.unwrap_or(true))
+        .then_some(Noted::Unclear)
+    };
+    Ok(chosen.is_some_and(Noted::may_encrypt))
+}
+
 fn is_protected(noted: Noted) -> bool {
     !matches!(
         noted,
@@ -575,10 +618,11 @@ fn insert(
 }
 
 /// The time runs from when a draft was first seen to be gone. What is kept for
-/// one that is there, or not gone for long, always stays.
+/// one that is there, or not gone for long, always stays. With the connection
+/// of the caller: it would wait for another one while it keeps that from others.
 fn note_gone(drafts: Drafts, conn: &Connection) -> anyhow::Result<()> {
-    let all = kept(drafts)?;
-    let (folder, there) = there(drafts, &all)?;
+    let all = kept_in(conn)?;
+    let (folder, there) = there_in(conn, drafts, &all)?;
     let mut long_gone = Vec::new();
     for one in &all {
         let is_there = there.contains(&one.id());

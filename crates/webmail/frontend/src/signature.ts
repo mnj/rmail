@@ -22,19 +22,24 @@ const forwardAt = (lines: string[]) => firstLine(lines, (line) => !isQuoted(line
 /**
  * The lines before and after the signature, which is one of `known`: a draft
  * does not say whose it has, and may have lost the blanks at the ends of
- * lines. Not when there are two, as it is not certain then which one is meant.
+ * lines. Not when there are two, as it is not certain then which one is meant;
+ * nor when one that is there begins like a longer one that is there too, unless
+ * the longer one is that of the sender (`last`): the lines that it has more can
+ * be the user's own.
  */
-export function aroundSignature(text: string, known: string[]): { before: string[]; after: string[] } | null {
+export function aroundSignature(text: string, known: string[], last: string | null): { before: string[]; after: string[] } | null {
   const lines = text.split('\n');
   const own = lines.slice(0, forwardAt(lines)).map((line) => line.trimEnd());
+  const trimmed = (signature: string) => block(signature).map((line) => line.trimEnd());
   // The longest first, as one can begin like another.
-  const blocks = known.map((one) => block(one).map((line) => line.trimEnd())).filter((one) => one.length).sort((a, b) => b.length - a.length);
-  const found: { at: number; length: number }[] = [];
+  const blocks = known.map(trimmed).filter((one) => one.length).sort((a, b) => b.length - a.length);
+  const found: { at: number; length: number; certain: boolean }[] = [];
   for (let at = own.indexOf('--'), length = 0; at >= 0 && found.length < 2; at = own.indexOf('--', at + (length || 1))) {
-    length = blocks.find((one) => one.every((line, index) => own[at + index] === line))?.length ?? 0;
-    if (length) found.push({ at, length });
+    const fits = blocks.filter((one) => one.every((line, index) => own[at + index] === line));
+    length = fits[0]?.length ?? 0;
+    if (length) found.push({ at, length, certain: fits.at(-1)!.length === length || trimmed(last ?? '').join('\n') === fits[0].join('\n') });
   }
-  if (found.length !== 1) return null;
+  if (found.length !== 1 || !found[0].certain) return null;
   const [{ at, length }] = found;
   return { before: lines.slice(0, at), after: lines.slice(at + length) };
 }
@@ -43,12 +48,13 @@ export function aroundSignature(text: string, known: string[]): { before: string
  * `text` with the signature `next`, or none, in place of the one of `known`
  * that it has. What the user wrote and what is quoted is never touched: where
  * it is not certain which text is the signature, all stays as it is. One is
- * added, above what is quoted, only when the sender before had none (`last`):
- * otherwise the user has changed it or taken it out.
+ * added, above what is quoted, only when the sender before had none (`last`,
+ * which is null when that is not known): otherwise the user has changed it or
+ * taken it out.
  */
-export function withSignature(text: string, known: string[], last: string, next: string): string {
+export function withSignature(text: string, known: string[], last: string | null, next: string): string {
   const signature = block(next);
-  const around = aroundSignature(text, known);
+  const around = aroundSignature(text, known, last);
   if (around) {
     const { before, after } = around;
     // Without a signature the empty line above it is one too many; and there is a line to write in above one.
@@ -56,7 +62,7 @@ export function withSignature(text: string, known: string[], last: string, next:
     if (signature.length && !before.length) before.push('', '');
     return [...before, ...signature, ...after].join('\n');
   }
-  if (!signature.length || last) return text;
+  if (!signature.length || last !== '') return text;
   const lines = text.split('\n');
   const own = lines.slice(0, forwardAt(lines));
   const quote = firstLine(own, isQuoted);
@@ -74,25 +80,30 @@ const media = (node: Node) => (node.nodeType === Node.ELEMENT_NODE ? [node as El
   .map((one) => `\n${one.tagName} ${(one as HTMLAnchorElement).href ?? (one as HTMLImageElement).src ?? ''}`).join('');
 const parsed = (html: string) => Array.from(new DOMParser().parseFromString(html, 'text/html').body.childNodes);
 
-/** What stands in `one` after the signature it begins with, or null when that is none of `known`, or was edited. */
-function afterSignature(one: Element, known: Set<string>, longest: number): Node[] | null {
+/**
+ * What stands in `one` after the signature it begins with, or null when that is
+ * none of `known`, or was edited. As in a text it is not certain which one that
+ * is when it begins like a longer one, unless that is the one of the sender.
+ */
+function afterSignature(one: Element, known: Set<string>, longest: number, last: string): { rest: Node[]; certain: boolean } | null {
   const nodes = Array.from(one.childNodes);
-  let rest: Node[] | null = null;
+  let found: { rest: Node[]; certain: boolean; key: string } | null = null;
   let [written, more] = ['', ''];
   for (const [index, node] of nodes.entries()) {
     written += flat(node); more += media(node);
     if (written.length > longest) break;
+    const key = written + more;
     // The longest, as one can begin like another; an empty line at its end belongs to it.
-    if (known.has(written + more)) rest = nodes.slice(index + 1);
+    if (known.has(key)) found = { rest: nodes.slice(index + 1), certain: key === last || !found || (found.certain && found.key === key), key };
   }
-  return rest;
+  return found;
 }
 
 /**
  * The same for a document. The mark of a signature goes when it is stored as a
  * draft; and what is typed under it is in the marked block too, and stays.
  */
-export function changeSignature(doc: Document, known: string[], last: string, next: string): void {
+export function changeSignature(doc: Document, known: string[], last: string | null, next: string): void {
   const texts: Text[] = [];
   const walker = doc.createTreeWalker(doc.body, NodeFilter.SHOW_TEXT);
   while (walker.nextNode()) if (!walker.currentNode.parentElement?.closest('blockquote')) texts.push(walker.currentNode as Text);
@@ -100,17 +111,20 @@ export function changeSignature(doc: Document, known: string[], last: string, ne
   const isOwn = (one: Node) => !forward || (!one.contains(forward) && Boolean(forward.compareDocumentPosition(one) & Node.DOCUMENT_POSITION_PRECEDING));
   const divs = Array.from(doc.querySelectorAll('div')).filter((one) => !one.closest('blockquote') && isOwn(one));
 
-  const signatures = known.flatMap(parsed).map((one) => ({ written: flat(one), more: media(one) })).filter((one) => one.written);
+  const read = (one: Node) => ({ written: flat(one), more: media(one) });
+  const signatures = known.flatMap(parsed).map(read).filter((one) => one.written);
+  const senders = parsed(last ?? '').map(read).map((one) => one.written + one.more).join('');
   const keys = new Set(signatures.map((one) => one.written + one.more));
   const longest = Math.max(0, ...signatures.map((one) => one.written.length));
-  const all = divs.flatMap((one) => { const rest = afterSignature(one, keys, longest); return rest ? [{ one, rest }] : []; });
+  const all = divs.flatMap((one) => { const found = afterSignature(one, keys, longest, senders); return found ? [{ one, ...found }] : []; });
   // A block around it alone begins with it just the same.
   const found = all.filter(({ one }) => !all.some((other) => other.one !== one && one.contains(other.one)));
   if (found.length === 1) {
+    if (!found[0].certain) return;
     found[0].one.replaceWith(...parsed(next), ...found[0].rest);
     return;
   }
-  if (last || divs.some((one) => one.hasAttribute('data-rmail-signature')) || texts.some((one) => isOwn(one) && one.data.trim() === '--')) return;
+  if (last !== '' || divs.some((one) => one.hasAttribute('data-rmail-signature')) || texts.some((one) => isOwn(one) && one.data.trim() === '--')) return;
 
   // Above what is quoted or forwarded, whichever comes first.
   const quote = doc.querySelector('blockquote[type="cite"]');

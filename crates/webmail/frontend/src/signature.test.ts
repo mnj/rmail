@@ -41,6 +41,23 @@ describe('another sender', () => {
     expect(withSignature('Hi\n\n-- \nAnn\nExample', ['Ann', 'Ann\nExample'], 'Ann\nExample', 'Bob')).toBe('Hi\n\n-- \nBob');
   });
 
+  test('of two that begin alike the shorter one of the sender may have a line of the user under it', () => {
+    const [ann, both] = ['Ann', 'Ann\nExample'];
+    for (const text of ['Hi\n\n-- \nAnn\nExample', `Hi\n\n--\nAnn\nExample${quote}`, 'Hi\n\n-- \nAnn\nExample\nPS: the keys']) {
+      // Also when the sender is neither of the two, or not known.
+      for (const last of [ann, '', 'Bob', null]) for (const next of ['Bob', '', both, ann]) expect(withSignature(text, [ann, both, 'Bob'], last, next)).toBe(text);
+      expect(withSignature(text, [ann, both, 'Bob'], both, '')).toBe(text.replace(/\n\n-- ?\nAnn\nExample/, ''));
+    }
+    // One alone is certain, also when two senders have the same.
+    expect(withSignature('Hi\n\n-- \nAnn\nmore', [ann, both, 'Bob'], ann, 'Bob')).toBe('Hi\n\n-- \nBob\nmore');
+    expect(withSignature('Hi\n\n-- \nAnn\nExample', [both, `${both} `, 'Bob'], 'Bob', 'Bob')).toBe('Hi\n\n-- \nBob');
+  });
+
+  test('none is added while it is not known who the sender was', () => {
+    expect(withSignature('Hi', ['Ann'], null, 'Ann')).toBe('Hi');
+    expect(withSignature('Hi\n\n-- \nAnn', ['Ann', 'Bob'], null, 'Bob')).toBe('Hi\n\n-- \nBob');
+  });
+
   test('from none to one, and to none', () => {
     expect(withSignature('Hi', ['Ann'], '', 'Ann')).toBe('Hi\n\n-- \nAnn');
     expect(withSignature('', ['Ann'], '', 'Ann')).toBe('\n\n-- \nAnn');
@@ -91,9 +108,9 @@ describe('another sender', () => {
 });
 
 test('around the signature', () => {
-  expect(aroundSignature('Hi\n\n-- \nAnn\nmore', ['Ann'])).toEqual({ before: ['Hi', ''], after: ['more'] });
-  expect(aroundSignature('Hi', ['Ann', ''])).toBeNull();
-  expect(aroundSignature(`Hi\n\n${FORWARDED}\n\n-- \nAnn`, ['Ann'])).toBeNull();
+  expect(aroundSignature('Hi\n\n-- \nAnn\nmore', ['Ann'], 'Ann')).toEqual({ before: ['Hi', ''], after: ['more'] });
+  expect(aroundSignature('Hi', ['Ann', ''], '')).toBeNull();
+  expect(aroundSignature(`Hi\n\n${FORWARDED}\n\n-- \nAnn`, ['Ann'], 'Ann')).toBeNull();
 });
 
 test('a long text takes no longer for its size', async () => {

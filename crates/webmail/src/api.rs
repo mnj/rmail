@@ -805,6 +805,9 @@ struct MessageDetail {
     /// How a draft is to be protected when it is sent.
     #[serde(skip_serializing_if = "Option::is_none")]
     draft_protection: Option<draft_choices::DraftProtection>,
+    /// A draft that is, or may be, to be encrypted: the AI actions refuse it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    kept_from_ai: bool,
 }
 
 #[derive(Deserialize)]
@@ -1732,6 +1735,15 @@ async fn message_detail(
         } else {
             draft_choices::said_in(&bytes)
         };
+        let kept_from_ai = !location.shared && {
+            let drafts = draft_choices::Drafts {
+                root: &state.mail_root,
+                domain: &session.domain,
+                local: &session.localpart,
+                folder: &folder,
+            };
+            draft_choices::is_kept_from_ai(drafts, &info, &message, &bytes)?
+        };
         Ok(MessageDetail {
             uidvalidity: info.uidvalidity,
             uid: message.uid,
@@ -1756,6 +1768,7 @@ async fn message_detail(
             protection,
             beside: unsealed.beside(),
             draft_protection,
+            kept_from_ai,
             signed_digest: unsealed.digest,
             signed_block: unsealed.block,
             has_remote_content: parsed.html_body.as_deref().is_some_and(has_remote_content),

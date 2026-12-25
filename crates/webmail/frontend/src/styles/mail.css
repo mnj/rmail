@@ -219,7 +219,7 @@
 .crypto-attachments a { display: inline-flex; align-items: center; gap: 6px; }
 
 @container (max-width: 380px) { .meaning > span { display: none; } }
-@container reader (max-width: 400px) { .reader-actions .divider { display: none; } }
+@container reader (max-width: 400px) { .reader-actions :is(.divider, .rest) { display: none; } }
 @container reader (max-width: 350px) {
   .reader-actions { gap: 0; }
   .reader-actions .reply { min-width: var(--control); padding-inline: 0; }
