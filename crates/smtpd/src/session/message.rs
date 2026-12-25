@@ -682,6 +682,9 @@ impl Session {
                 AuthenticationResults::default()
             }
         };
+        for limit in &auth.signature_limits {
+            session_log!(self, "info", "signature_limit_reached", { "message_id": self.message_id, "reason": limit });
+        }
         match auth.arc.as_deref() {
             Some("pass") => metrics::inc_arc_pass(),
             Some("none") => {}
