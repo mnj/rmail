@@ -22,6 +22,7 @@ const pageLabels: Partial<Record<Page, string>> = {
   settings: 'Open Settings',
   certificates: 'Open Certificates',
   alerts: 'Open Alerts',
+  backups: 'Open Backups',
   system: 'Open System',
   setup: 'Open the setup guide',
 };

@@ -1,5 +1,5 @@
 [Unit]
-Description=Restart rMail services requested from the admin console
+Description=Restart rMail services or start a backup, as the admin console asked
 
 [Service]
 Type=oneshot

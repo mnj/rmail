@@ -27,6 +27,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use crate::*;
 
 pub(crate) mod alerts;
+mod backups;
 pub(crate) mod certificates;
 pub(crate) mod checkup;
 mod discovery;
@@ -70,6 +71,7 @@ pub(crate) struct AdminState {
     basic_cache: Mutex<HashMap<[u8; 32], Instant>>,
     downloads: organization::Downloads,
     pub(crate) checkup: checkup::Cache,
+    restore: backups::Slot,
     pub(crate) dns_checks: dnscheck::Cache,
 }
 
@@ -97,6 +99,7 @@ impl AdminState {
             basic_cache: Mutex::new(HashMap::new()),
             downloads: organization::Downloads::default(),
             checkup: checkup::Cache::default(),
+            restore: backups::Slot::default(),
             dns_checks: dnscheck::Cache::default(),
         }
     }
@@ -165,6 +168,7 @@ pub(crate) fn router(state: Shared) -> Router {
         .merge(dnscheck::routes())
         .merge(certificates::routes())
         .merge(alerts::routes())
+        .merge(backups::routes())
         .merge(setup_guide::routes())
         .route_layer(middleware::from_fn_with_state(state.clone(), require_admin));
     let app = Router::new()

@@ -2317,6 +2317,7 @@ fn backup(local: &Local) -> Check {
             )
             .fix(
                 Fix::new("Turn on the nightly backup. The last seven are kept on this machine, so there has to be room for them.")
+                    .page("backups")
                     .command("sudo systemctl enable --now rmail_backup.timer"),
             );
         }
@@ -2343,6 +2344,7 @@ fn backup(local: &Local) -> Check {
         )
         .fix(
             Fix::new("Make one now. The log says why one failed.")
+                .page("backups")
                 .command("sudo systemctl start rmail_backup.service")
                 .command("sudo journalctl -u rmail_backup -n 50"),
         );
@@ -2366,7 +2368,12 @@ fn judge_backup(now: i64, outcome: &backup_state::Outcome) -> Result<i64, String
         None => "None has worked so far.".to_string(),
     };
     if let Some(at) = outcome.last_failure {
-        return Err(format!("The backup failed {}. {last}", ago(now, at)));
+        let why = outcome.reason.map(|reason| format!(" {}", reason.text()));
+        return Err(format!(
+            "The backup failed {}.{} {last}",
+            ago(now, at),
+            why.unwrap_or_default()
+        ));
     }
     match outcome.last_success {
         Some(at) if now - at <= BACKUP_DAYS * DAY => Ok(at),

@@ -216,6 +216,7 @@ fn place(fix: &Fix) -> Option<String> {
         "settings" => "Settings",
         "certificates" => "Certificates",
         "alerts" => "Alerts",
+        "backups" => "Backups",
         "system" => "System",
         "setup" => "Set up",
         other => other,

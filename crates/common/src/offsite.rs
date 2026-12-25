@@ -71,6 +71,21 @@ fn client() -> Result<reqwest::Client> {
         .build()?)
 }
 
+/// The storage answered that it will not do it.
+#[derive(Debug)]
+pub struct Refused {
+    pub status: u16,
+    text: String,
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+impl std::error::Error for Refused {}
+
 async fn check(response: reqwest::Response, what: &str) -> Result<reqwest::Response> {
     if response.status().is_success() {
         return Ok(response);
@@ -82,7 +97,11 @@ async fn check(response: reqwest::Response, what: &str) -> Result<reqwest::Respo
     let body = response.text().await.unwrap_or_default();
     let detail: String = body.chars().take(400).collect();
     let detail = crate::terminal::printable(&detail);
-    bail!("{what} failed: HTTP {status} {detail}");
+    Err(Refused {
+        status: status.as_u16(),
+        text: format!("{what} failed: HTTP {status} {detail}"),
+    }
+    .into())
 }
 
 /// A prefix as a folder: empty, or ending in one `/`.
