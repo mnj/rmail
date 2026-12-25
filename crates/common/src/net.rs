@@ -93,9 +93,10 @@ pub fn bind_tcp_listener_with_config(
     socket
         .set_nonblocking(true)
         .with_context(|| format!("setting nonblocking mode for {addr}"))?;
-    socket
-        .bind(&addr.into())
-        .with_context(|| format!("binding listener on {addr}"))?;
+    socket.bind(&addr.into()).map_err(|error| {
+        let advice = bind_advice(&error, addr);
+        anyhow::Error::new(error).context(format!("binding listener on {addr}{advice}"))
+    })?;
     let backlog =
         i32::try_from(config.backlog).context("TCP listener backlog exceeds the platform limit")?;
     if backlog < 1 {
@@ -106,6 +107,29 @@ pub fn bind_tcp_listener_with_config(
         .with_context(|| format!("listening on {addr}"))?;
     let listener: std::net::TcpListener = socket.into();
     TcpListener::from_std(listener).with_context(|| format!("creating tokio listener for {addr}"))
+}
+
+/// What to do about an address that cannot be listened on.
+fn bind_advice(error: &std::io::Error, addr: SocketAddr) -> String {
+    use std::io::ErrorKind::{AddrInUse, AddrNotAvailable, PermissionDenied};
+    let port = addr.port();
+    match error.kind() {
+        AddrInUse => format!(
+            ": another program already listens there. `sudo ss -ltnp 'sport = :{port}'` shows which; stop it, \
+             or choose another address in the settings"
+        ),
+        AddrNotAvailable => format!(
+            ": this machine does not have the address {}. Choose another in the settings, \
+             or `[::]:{port}` for all addresses",
+            addr.ip()
+        ),
+        PermissionDenied => {
+            ": only root and services that are allowed to may listen on low ports; start rMail \
+             with its systemd units"
+                .to_string()
+        }
+        _ => String::new(),
+    }
 }
 
 /// Pause after the first failed accept; doubled per consecutive failure.
@@ -254,6 +278,22 @@ mod tests {
         let second = bind_tcp_listener_with_config(&address.to_string(), &config).unwrap();
 
         assert_eq!(second.local_addr().unwrap(), address);
+    }
+
+    #[tokio::test]
+    async fn an_address_that_cannot_be_used_comes_with_advice() {
+        let config = TcpListenerConfig::default();
+        let first = bind_tcp_listener_with_config("127.0.0.1:0", &config).unwrap();
+        let taken = first.local_addr().unwrap().to_string();
+        // Set aside for examples (RFC 5737): no machine has it.
+        for (address, advice) in [
+            (taken.as_str(), "another program already listens there"),
+            ("192.0.2.1:2525", "does not have the address 192.0.2.1"),
+        ] {
+            let error = bind_tcp_listener_with_config(address, &config).unwrap_err();
+            let said = format!("{error:#}");
+            assert!(said.contains(advice), "{said}");
+        }
     }
 
     #[tokio::test(start_paused = true)]

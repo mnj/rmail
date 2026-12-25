@@ -11,9 +11,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
-use rmail_common::config::Config;
 use rmail_common::net::{TcpListenerConfig, bind_tcp_listener_with_config};
 use rmail_common::runtime::GracefulShutdown;
+use rmail_common::startup::Startup;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
@@ -79,16 +79,11 @@ async fn main() -> Result<()> {
 }
 
 async fn run() -> Result<()> {
-    let cfg_path =
-        std::env::var("RMAIL_CONFIG").unwrap_or_else(|_| "config/example.toml".to_string());
-    let cfg = Config::load(&cfg_path).context(format!("loading {}", cfg_path))?;
-    rmail_common::runtime::set_log_level(cfg.global.log_level.as_deref());
+    let startup = Startup::from_environment("imapd")?;
+    let cfg = startup.load_config()?;
     rmail_common::proxy::set_trusted_networks(&cfg.security.proxy_protocol_trusted_networks)
         .context("security.proxy_protocol_trusted_networks")?;
     rmail_common::message_size::set_max_message_bytes(cfg.security.max_message_bytes);
-    if let Err(error) = rmail_common::settings::record_service_start(&cfg, "imapd") {
-        rmail_common::structured_log!("warn", "imapd", "service_state_failed", { "error": format!("{error:#}") });
-    }
     let auth_policy = Arc::new(
         auth::AuthPolicy::from_security(&cfg.security)
             .context("validating security.imap_sasl_mechanisms")?
@@ -97,7 +92,6 @@ async fn run() -> Result<()> {
     // Host names GENURLAUTH and URLFETCH accept in IMAP URLs (RFC 4467).
     rmail_common::urlauth::set_server_names(rmail_common::urlauth::server_names_from_config(&cfg));
     let mail_root = cfg.global.mail_root.clone();
-    rmail_common::logfile::open(std::path::Path::new(&mail_root), "imapd")?;
     let _metrics_task = rmail_common::metrics::spawn_prometheus_snapshot_task(
         std::path::Path::new(&mail_root),
         "imapd",
@@ -230,6 +224,7 @@ async fn run() -> Result<()> {
     }
 
     rmail_common::heartbeat::spawn(std::path::Path::new(&cfg.global.mail_root), "imapd");
+    startup.ready();
     rmail_common::runtime::wait_for_shutdown_signal().await?;
     imap_log!("info", "shutdown_requested", { "active_sessions": shutdown.active_sessions() });
     shutdown.request();

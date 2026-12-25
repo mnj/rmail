@@ -184,17 +184,18 @@ elif [ "$1" = "configure" ] && [ -d /run/systemd/system ]; then
   started=
   for unit in rmail_smtpd rmail_imapd rmail_web rmail_webmail rmail_outbound rmail_classifier; do
     if systemctl is-enabled --quiet "$unit.service" 2>/dev/null; then
-      systemctl restart "$unit.service" || true
-      started="$started $unit"
+      started="$started $unit.service"
     fi
   done
-  # systemd calls a service started before it has read its settings, so one
-  # that cannot run shows only afterwards.
+  # All at once: each may wait a minute for a database that is in use. After
+  # that, a moment for one that stops again.
   failed=
   if [ -n "$started" ]; then
+    systemctl restart $started || true
     sleep 4
   fi
   for unit in $started; do
+    unit=${unit%.service}
     restarts=$(systemctl show -p NRestarts --value "$unit.service" 2>/dev/null || true)
     if ! systemctl is-active --quiet "$unit.service" || [ "${restarts:-0}" != 0 ]; then
       failed="$failed $unit"

@@ -7,8 +7,8 @@ use std::{env, path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
 use rmail_common::{
-    config::Config, http::HttpServer, net::bind_tcp_listener_with_config,
-    runtime::GracefulShutdown, throttle::AuthThrottle, websession,
+    http::HttpServer, net::bind_tcp_listener_with_config, runtime::GracefulShutdown,
+    startup::Startup, throttle::AuthThrottle, websession,
 };
 use tokio::task::JoinSet;
 
@@ -45,23 +45,15 @@ async fn main() -> Result<()> {
 }
 
 async fn run() -> Result<()> {
-    let cfg_path = env::var("RMAIL_CONFIG").unwrap_or_else(|_| "config/example.toml".to_string());
-    let cfg = Config::load(&cfg_path).with_context(|| format!("loading {cfg_path}"))?;
-    rmail_common::runtime::set_log_level(cfg.global.log_level.as_deref());
+    let startup = Startup::from_environment("webmail")?;
+    let cfg = startup.load_config()?;
     let mail_root = PathBuf::from(&cfg.global.mail_root);
-    rmail_common::logfile::open(&mail_root, "webmail")?;
     let db_path = PathBuf::from(&cfg.global.db_path);
     rmail_common::message_size::set_max_message_bytes(cfg.security.max_message_bytes);
-    if let Err(error) = rmail_common::settings::record_service_start(&cfg, "webmail") {
-        webmail_log!("warn", "service_state_failed", { "error": format!("{error:#}") });
-    }
     let session_secret = match &cfg.global.webmail_session_secret {
         Some(secret) => secret.clone(),
         // Persist a generated key so sessions survive restarts.
-        None => {
-            let mut conn = rmail_common::settings::open(&db_path)?;
-            rmail_common::settings::internal_secret(&mut conn, "webmail_session_key")?
-        }
+        None => startup.secret("webmail_session_key")?,
     }
     .into_bytes();
     let static_dir = env::var("RMAIL_WEBMAIL_STATIC_DIR")
@@ -113,6 +105,7 @@ async fn run() -> Result<()> {
         );
     }
     rmail_common::heartbeat::spawn(std::path::Path::new(&cfg.global.mail_root), "webmail");
+    startup.ready();
     rmail_common::runtime::wait_for_shutdown_signal().await?;
     webmail_log!("info", "shutdown_requested", { "active_requests": shutdown.active_sessions() });
     shutdown.request();

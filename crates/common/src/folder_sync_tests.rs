@@ -969,6 +969,11 @@ fn spawn(role: &str, root: &Path, argument: &str) -> Child {
         // Shorter than a restore keeps the old database locked.
         command.env("RMAIL_TEST_BUSY_MS", "200");
     }
+    if role == "crash" {
+        // Several at once take turns, and on a busy machine the last one gets
+        // its turn late. A lock that is never released still fails.
+        command.env("RMAIL_TEST_BUSY_MS", "60000");
+    }
     command
         .args([
             "--exact",

@@ -14,6 +14,8 @@ use tokio_rustls::rustls::{
 use crate::discovery::DnsRecord;
 use crate::dnscheck::{Dns, Lookup, SpfVerdict, Srv};
 
+pub mod start;
+
 /// PEM certificate and key paths for a self-signed `localhost` certificate,
 /// generated once per test process so TLS tests need no checked-in keys.
 pub fn localhost_cert() -> (&'static str, &'static str) {
@@ -115,10 +117,114 @@ impl ServerCertVerifier for PinnedCertificate {
     }
 }
 
-/// A daemon run as its own process, on a mail root of its own with the
-/// mailbox alice@example.test. Stopped when dropped.
-pub struct Daemon {
+/// A service run as its own process, by a stand-in for systemd. Stopped when
+/// dropped.
+struct Service {
     process: std::process::Child,
+    /// Where it says that it has started.
+    manager: std::os::unix::net::UnixDatagram,
+    /// What it wrote to its standard output and error.
+    output: PathBuf,
+}
+
+impl Service {
+    fn start(binary: &str, root: &std::path::Path) -> Self {
+        let name = format!("service-{:08x}", rand::random::<u32>());
+        let (socket, output) = (root.join(&name), root.join(format!("{name}.out")));
+        let manager =
+            std::os::unix::net::UnixDatagram::bind(&socket).expect("standing in for systemd");
+        manager.set_nonblocking(true).expect("not blocking");
+        let file = std::fs::File::create(&output).expect("creating the output");
+        let process = std::process::Command::new(binary)
+            .env("RMAIL_CONFIG", root.join("config.toml"))
+            .env("RMAIL_MAIL_ROOT", root.join("mail"))
+            .env("NOTIFY_SOCKET", &socket)
+            .stdout(file.try_clone().expect("one output"))
+            .stderr(file)
+            .spawn()
+            .expect("starting the service");
+        Self {
+            process,
+            manager,
+            output,
+        }
+    }
+
+    /// Its output, and the log it writes to once it knows where.
+    fn said(&self) -> String {
+        let mut said = std::fs::read_to_string(&self.output).unwrap_or_default();
+        let logs = self.output.with_file_name("mail").join("logs");
+        for log in std::fs::read_dir(logs).into_iter().flatten().flatten() {
+            said += &std::fs::read_to_string(log.path()).unwrap_or_default();
+        }
+        said
+    }
+
+    fn is_running(&mut self) -> bool {
+        matches!(self.process.try_wait(), Ok(None))
+    }
+
+    fn assert_running(&mut self) {
+        if !self.is_running() {
+            let status = self.process.wait();
+            panic!("the service ended: {status:?}: {}", self.said());
+        }
+    }
+
+    /// Whether it has said that it is ready since this was last asked.
+    fn is_ready(&self) -> bool {
+        let mut message = [0; 64];
+        matches!(self.manager.recv(&mut message), Ok(read) if message[..read] == *b"READY=1")
+    }
+
+    /// Fails at once, with what the service said, if it ends instead.
+    fn wait_until_ready(&mut self) {
+        for _ in 0..6000 {
+            if self.is_ready() {
+                return;
+            }
+            self.assert_running();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        panic!("the service did not become ready: {}", self.said());
+    }
+
+    /// Wait until it has ended with an error, and return what it said.
+    fn refusal(mut self) -> String {
+        for _ in 0..6000 {
+            if !self.is_running() {
+                let status = self.process.wait().expect("its status");
+                assert_eq!(status.code(), Some(1), "{}", self.said());
+                return self.said();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        panic!("the service still runs: {}", self.said());
+    }
+
+    fn hang_up(&self) {
+        let pid = self.process.id().to_string();
+        let sent = std::process::Command::new("kill")
+            .args(["-HUP", &pid])
+            .status();
+        assert!(sent.is_ok_and(|status| status.success()), "kill -HUP {pid}");
+    }
+}
+
+impl Drop for Service {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let ended = self.process.try_wait();
+            eprintln!("the service ended: {ended:?}; it said: {}", self.said());
+        }
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
+}
+
+/// A daemon on a mail root of its own with the mailbox alice@example.test.
+pub struct Daemon {
+    service: Service,
     root: tempfile::TempDir,
 }
 
@@ -135,11 +241,13 @@ pub const BROKEN_PAIRS: [&str; 6] = [
 impl Daemon {
     /// Start `binary` listening on `listeners` (the settings below
     /// `global.listeners` and an address each), with a certificate and key that
-    /// are broken in the way `broken` says (one of [`BROKEN_PAIRS`]).
+    /// are broken in the way `broken` says (one of [`BROKEN_PAIRS`]). Returns
+    /// when the daemon says that it has started: until then a SIGHUP may end it.
     pub fn start(binary: &str, listeners: &[(&str, &str)], broken: &str) -> Self {
         let root = prepare_root(listeners, broken);
-        let process = spawn_daemon(binary, root.path());
-        Self { process, root }
+        let mut service = Service::start(binary, root.path());
+        service.wait_until_ready();
+        Self { service, root }
     }
 
     /// Start `binary` and send it SIGHUP while it is still waiting to read
@@ -154,7 +262,7 @@ impl Daemon {
         let made = std::process::Command::new("mkfifo").arg(&config).status();
         assert!(made.is_ok_and(|status| status.success()), "mkfifo");
         let mut daemon = Self {
-            process: spawn_daemon(binary, root.path()),
+            service: Service::start(binary, root.path()),
             root,
         };
         // Opens for writing only once the daemon has it open for reading.
@@ -175,6 +283,8 @@ impl Daemon {
         std::fs::remove_file(&config).expect("removing the pipe");
         std::fs::write(&config, &text).expect("writing the configuration");
         pipe.write_all(&text).expect("sending the configuration");
+        drop(pipe);
+        daemon.service.wait_until_ready();
         daemon
     }
 
@@ -193,25 +303,12 @@ impl Daemon {
 
     /// Ask for a reload, which otherwise waits for the next look at the files.
     pub fn hang_up(&self) {
-        let pid = self.process.id().to_string();
-        let sent = std::process::Command::new("kill")
-            .args(["-HUP", &pid])
-            .status();
-        assert!(sent.is_ok_and(|status| status.success()), "kill -HUP {pid}");
+        self.service.hang_up();
     }
 
     pub fn is_running(&mut self) -> bool {
-        matches!(self.process.try_wait(), Ok(None))
+        self.service.is_running()
     }
-}
-
-fn spawn_daemon(binary: &str, root: &std::path::Path) -> std::process::Child {
-    std::process::Command::new(binary)
-        .env("RMAIL_CONFIG", root.join("config.toml"))
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .expect("starting the daemon")
 }
 
 fn prepare_root(listeners: &[(&str, &str)], broken: &str) -> tempfile::TempDir {
@@ -270,17 +367,22 @@ fn prepare_root(listeners: &[(&str, &str)], broken: &str) -> tempfile::TempDir {
     root
 }
 
-impl Drop for Daemon {
-    fn drop(&mut self) {
-        let _ = self.process.kill();
-        let _ = self.process.wait();
-    }
-}
-
-/// A loopback address nothing listens on at the moment.
+/// A loopback address for a service that is about to start. Its port is not
+/// one of those that the system hands out by itself, normally from 32768 on:
+/// another test or program could be given such a one before the service has it.
 pub fn free_address() -> String {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("finding a free port");
-    listener.local_addr().expect("its address").to_string()
+    static GIVEN: std::sync::Mutex<Vec<u16>> = std::sync::Mutex::new(Vec::new());
+    let mut given = GIVEN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for _ in 0..1000 {
+        let port = rand::Rng::gen_range(&mut rand::thread_rng(), 10_000..32_000);
+        if !given.contains(&port) && std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            given.push(port);
+            return format!("127.0.0.1:{port}");
+        }
+    }
+    panic!("no free port");
 }
 
 /// Connect to `address`, waiting for a daemon that is still starting.

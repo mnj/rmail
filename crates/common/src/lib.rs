@@ -79,6 +79,7 @@ pub mod sieve_duplicates;
 pub mod signed;
 pub mod sqlite_pool;
 pub mod srs;
+pub mod startup;
 mod state_indexes;
 pub mod static_files;
 pub mod terminal;
