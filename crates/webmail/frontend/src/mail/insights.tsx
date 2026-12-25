@@ -125,7 +125,8 @@ export function useInsights({ api, folder, message, organize, onLabelsChanged, o
     }
   }
 
-  const sends = cloud ? `Sends this message's sender, subject and start of the body to ${providerName(cloud)}.` : 'Runs on this server.';
+  const kept = message.kept_from_ai;
+  const sends = kept ? 'Not for this draft: it is, or may be, to be encrypted, so nothing of it goes to an AI model.' : cloud ? `Sends this message's sender, subject and start of the body to ${providerName(cloud)}.` : 'Runs on this server.';
   const shown = preview ? preview.labels.filter((l) => l.probability >= 0.15).slice(0, 6) : [];
 
   const menu = (
@@ -134,9 +135,9 @@ export function useInsights({ api, folder, message, organize, onLabelsChanged, o
         const ask = (action: Asked) => { close(); run(action); };
         return (
           <>
-            {organize.ai_summary && <button role="menuitem" disabled={busy} onClick={() => ask('summary')}><FileText size={16} />Summarize</button>}
-            {organize.ai_labels && <button role="menuitem" disabled={busy} onClick={() => ask('labels')}><Tag size={16} />Suggest labels</button>}
-            {organize.ai_summary && <button role="menuitem" disabled={busy} onClick={() => ask('extract')}><Search size={16} />Find dates and contacts</button>}
+            {organize.ai_summary && <button role="menuitem" disabled={busy || kept} onClick={() => ask('summary')}><FileText size={16} />Summarize</button>}
+            {organize.ai_labels && <button role="menuitem" disabled={busy || kept} onClick={() => ask('labels')}><Tag size={16} />Suggest labels</button>}
+            {organize.ai_summary && <button role="menuitem" disabled={busy || kept} onClick={() => ask('extract')}><Search size={16} />Find dates and contacts</button>}
             <p className="menu-note">{sends}</p>
           </>
         );

@@ -38,6 +38,8 @@ export type MessageDetail = {
   beside?: { text: string; attachments: Attachment[] };
   /** How a draft is to be protected when it is sent; `ask` when something was chosen, but not known what. */
   draft_protection?: { security: 'none' | 'sign' | 'encrypt' | 'sign-encrypt' | 'ask'; technology: 'pgp' | 'smime' | null; /** By another program or window, since it was chosen. */ changed_elsewhere: boolean };
+  /** A draft that is, or may be, to be encrypted: the server gives nothing of it to an AI model. */
+  kept_from_ai?: boolean;
 };
 export type InvitationPerson = { address: string; name: string };
 export type InvitationAttendee = InvitationPerson & { status: string };
@@ -124,6 +126,23 @@ export function addressParts(value: string): string[] {
 
 /** The addresses in a recipient field. */
 export const addressList = (value: string) => addressParts(value).map((part) => part.trim()).filter(Boolean);
+
+/** A part that begins with a quote which nothing in it closes. */
+const isOpen = (part: string) => /^\s*"(?:[^"\\]|\\[^])*\\?$/.test(part);
+
+/**
+ * The entries before the one that is being typed at the end. In a name whose
+ * quote is still open (`"Doe, Jo`) a separator ends nothing; but what has an
+ * address in it is a recipient, and never belongs to what comes after it.
+ */
+export function entriesBefore(value: string): string[] {
+  const parts = addressParts(value);
+  let first = parts.length - 1;
+  for (let at = first; at >= 0 && (at === parts.length - 1 || !parts[at].includes('@')); at--) {
+    if (isOpen(parts[at])) { first = at; break; }
+  }
+  return parts.slice(0, first).map((part) => part.trim()).filter(Boolean);
+}
 
 export type Api = <T>(url: string, options?: RequestInit) => Promise<T>;
 

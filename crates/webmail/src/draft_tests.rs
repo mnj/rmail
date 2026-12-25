@@ -1311,3 +1311,206 @@ async fn without_room_for_a_copy_only_a_readable_draft_of_an_encrypted_message_g
         assert_eq!(mailbox.all("Drafts").len(), left, "{security}");
     }
 }
+
+const EXAMPLE_ALIAS: &str = "sales@example.test";
+
+impl Mailbox {
+    fn alias(&self) {
+        let db = &self.state().db_path;
+        rmail_common::db::add_alias(db, EXAMPLE_ALIAS, &["user@example.test"]).unwrap();
+    }
+
+    fn identity(&self, name: &str, email: &str) {
+        let root = &self.state().mail_root;
+        let conn = rmail_common::jmap::store::open(root, D, L).unwrap();
+        conn.execute(
+            "INSERT INTO jmap_identities(id, name, email, text_signature, html_signature)
+             VALUES(?1, ?1, ?2, '', '')",
+            [name, email],
+        )
+        .unwrap();
+    }
+
+    async fn identities(&self) -> Vec<String> {
+        let all = parse(&self.ask("GET", "/api/identities", Value::Null).await);
+        let email = |one: &Value| one["email"].as_str().unwrap().to_string();
+        all.as_array().unwrap().iter().map(email).collect()
+    }
+}
+
+/// Who a draft is from stays, also when that is not the user any more: they
+/// are asked, and nothing is sent until they have chosen.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_draft_stays_from_whom_it_was_written() {
+    let (mailbox, _received) = sending().await;
+    // The own one is made with the first question.
+    assert_eq!(mailbox.identities().await, ["user@example.test"]);
+    mailbox.alias();
+    mailbox.identity("Sales", EXAMPLE_ALIAS);
+    assert_eq!(
+        mailbox.identities().await,
+        [EXAMPLE_ALIAS, "user@example.test"]
+    );
+    let save = async |more: Value| {
+        let saved = parse(&mailbox.ask("POST", "/api/drafts", to_bob(more)).await);
+        let uid = saved["uid"].as_u64().unwrap();
+        mailbox.open(uid).await["from"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let sales = json!({ "identity_id": "Sales", "draft_from": "Eve <eve@b.test>" });
+    assert_eq!(save(sales.clone()).await, "\"Sales\" <sales@example.test>");
+
+    rmail_common::db::remove_alias(&mailbox.state().db_path, EXAMPLE_ALIAS).unwrap();
+    assert_eq!(mailbox.identities().await, ["user@example.test"]);
+    // The window was opened before that, or after.
+    for id in [json!("Sales"), Value::Null] {
+        let from = "\"Doe, Sales\" <sales@example.test>";
+        let kept = json!({ "identity_id": id, "draft_from": from });
+        assert_eq!(save(kept).await, from);
+    }
+    // Nothing goes out from there, nor from another address instead.
+    let answer = mailbox.ask("POST", "/api/send", to_bob(sales)).await;
+    assert_eq!(answer.status, 422);
+    let why = String::from_utf8_lossy(&answer.body).to_string();
+    assert!(why.contains("not yours any more"), "{why}");
+    assert!(mailbox.all("Sent").is_empty());
+
+    // What is no address says nothing.
+    let long = format!("{} <a@b.test>", "x".repeat(2000));
+    for from in ["", "Sales", "<@>", "a(b)@", &long] {
+        let from = save(json!({ "draft_from": from })).await;
+        assert_eq!(from, "user@example.test");
+    }
+    let from = save(json!({ "draft_from": "Eve\r\nBcc: a@b.test\r\n <eve@b.test>" })).await;
+    assert!(from.ends_with("<eve@b.test>"), "{from}");
+    let (_, last) = mailbox.all("Drafts").pop().unwrap();
+    assert!(!String::from_utf8(last).unwrap().contains("\nBcc:"));
+}
+
+/// Whoever saves a draft has one connection to the database, and needs no other
+/// for that: with the last one it would wait for itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_draft_is_saved_with_the_last_connection() {
+    let mailbox = Mailbox::new();
+    let first = mailbox.save("Boats", encrypt(), None).await;
+    let gone = mailbox.save("Cars", encrypt(), None).await;
+    mailbox.remove(gone);
+    let root = mailbox.state().mail_root.clone();
+    let open = || rmail_common::jmap::store::open(&root, D, L).unwrap();
+    // All but one of those that there can be.
+    let held: Vec<_> = (0..7).map(|_| open()).collect();
+    let begun = std::time::Instant::now();
+    let uid = mailbox.save("Boats", encrypt(), Some(first)).await;
+    let took = begun.elapsed();
+    drop(held);
+    assert!(took < Duration::from_secs(4), "waited {took:?}");
+    assert!(mailbox.kept(uid) && !mailbox.kept(first));
+    let missed = "SELECT gone_at IS NOT NULL FROM draft_choices WHERE uid = ?1";
+    assert!(
+        open()
+            .query_row(missed, [gone as i64], |row| row.get::<_, bool>(0))
+            .unwrap()
+    );
+}
+
+/// The Assist menu sends nothing of a draft that is, or may be, to be encrypted.
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_of_a_draft_to_encrypt_goes_to_a_model() {
+    let mailbox = Mailbox::new();
+    let root = mailbox.state().mail_root.clone();
+    let mut conn = rmail_common::settings::open(&mailbox.state().db_path).unwrap();
+    let on = [
+        ("classifier.enabled".to_string(), Some(json!(true))),
+        (
+            "classifier.chat_model".to_string(),
+            Some(json!("model.gguf")),
+        ),
+    ];
+    rmail_common::settings::write_raw(&mut conn, &on.into_iter().collect()).unwrap();
+    // A stand-in for the classifier daemon, that counts what it gets.
+    let socket = rmail_common::classifier_control::socket_path(&root);
+    std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let (asked, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        while let Ok((stream, _)) = listener.accept().await {
+            let (read, mut write) = stream.into_split();
+            let mut line = String::new();
+            BufReader::new(read).read_line(&mut line).await.unwrap();
+            asked.send(line).unwrap();
+            let reply =
+                json!({"ok": true, "data": {"summary": "A boat.", "labels": [], "events": []}});
+            let _ = write.write_all(format!("{reply}\n").as_bytes()).await;
+        }
+    });
+    let mut check = async |folder: &str, uid: u64, kept: bool, what: &str| {
+        let path = format!("/api/folders/{folder}/messages/{uid}");
+        let detail = parse(&mailbox.ask("GET", &path, Value::Null).await);
+        assert_eq!(detail["kept_from_ai"] == true, kept, "{what}: {detail}");
+        for action in ["summary", "labels", "extract"] {
+            let (ai, wanted) = (format!("{path}/ai"), json!({ "action": action }));
+            let answer = mailbox.ask("POST", &ai, wanted).await;
+            let said = String::from_utf8_lossy(&answer.body).to_string();
+            if kept {
+                assert_eq!(answer.status, 409, "{what}, {action}: {said}");
+                assert!(said.contains("to be encrypted"), "{said}");
+                assert!(
+                    requests.try_recv().is_err(),
+                    "{what}, {action}: it was sent"
+                );
+            } else {
+                assert_eq!(answer.status, 200, "{what}, {action}: {said}");
+                assert!(requests.try_recv().is_ok(), "{what}, {action}");
+            }
+        }
+    };
+    let store = |folder: &str, text: &str, draft: bool| {
+        let flags = if draft {
+            vec!["\\Draft".into()]
+        } else {
+            vec![]
+        };
+        let text = format!("From: user@example.test\r\n{text}\r\nHello.\r\n");
+        imap_state::append_message(&root, D, L, folder, text.as_bytes(), flags)
+            .unwrap()
+            .1
+    };
+    // Nothing is kept in mind yet.
+    let silent = mailbox.store("Subject: Planes\r\n");
+    check("Drafts", silent, false, "a draft of another program").await;
+    for (security, kept) in [
+        ("none", false),
+        ("sign", false),
+        ("encrypt", true),
+        ("sign-encrypt", true),
+        ("ask", true),
+    ] {
+        let uid = mailbox
+            .save("Boats", json!({ "security": security }), None)
+            .await;
+        check("Drafts", uid, kept, security).await;
+        mailbox.remove(uid);
+        if kept {
+            mailbox.sql("DELETE FROM draft_choices");
+        }
+    }
+    // Where the author has put it, but not in mail that anybody can have written.
+    let field = "X-Rmail-Draft-Protection: encrypt\r\n";
+    let moved = store("Projects", field, false);
+    check("Projects", moved, true, "in another folder").await;
+    let received = format!("Received: from a.test by b.test; now\r\n{field}");
+    let received = store("Projects", &received, false);
+    check("Projects", received, false, "received").await;
+    // Written anew by another program, which does not take the choice over.
+    let old = mailbox.save("Boats", encrypt(), None).await;
+    let new = mailbox.store(REWRITTEN[0]);
+    mailbox.remove(old);
+    check("Drafts", new, true, "changed by another program").await;
+    let elsewhere = store("Projects", "Subject: Boats\r\n", true);
+    check("Projects", elsewhere, true, "it may be that one").await;
+    let other = store("Projects", "Subject: Boats\r\n", false);
+    check("Projects", other, false, "no draft").await;
+}

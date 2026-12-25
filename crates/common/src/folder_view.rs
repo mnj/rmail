@@ -16,7 +16,7 @@
 
 use crate::imap_state::{
     FOLDER_COLUMNS, FOLDER_ORDER, Folder, FolderSummary, Message, add_column_if_missing,
-    folder_from_row, folder_id, read_messages, with_folder,
+    folder_from_row, folder_id, open_account, read_messages, with_folder, with_folder_on,
 };
 use crate::maildir::mailbox_dir;
 use anyhow::{Context, Result};
@@ -204,7 +204,21 @@ pub fn messages_by_uid(
     mailbox: &str,
     uids: &[u64],
 ) -> Result<(Folder, Vec<Message>)> {
-    with_folder(maildir_root, domain, localpart, mailbox, |tx, folder| {
+    let conn = open_account(maildir_root, domain, localpart)?;
+    messages_by_uid_on(&conn, maildir_root, domain, localpart, mailbox, uids)
+}
+
+/// The same with a connection to the account's database that the caller has
+/// already, and that is not in a transaction.
+pub fn messages_by_uid_on(
+    conn: &Connection,
+    maildir_root: &Path,
+    domain: &str,
+    localpart: &str,
+    mailbox: &str,
+    uids: &[u64],
+) -> Result<(Folder, Vec<Message>)> {
+    let read = |tx: &Connection, folder: &Folder| {
         let id = folder_id(tx, &folder.name)?.context("missing folder")?;
         let dir = mailbox_dir(maildir_root, domain, localpart, &folder.name)?;
         let sql =
@@ -215,7 +229,8 @@ pub fn messages_by_uid(
             found.extend(read_messages(tx, &sql, params![id, uid], &dir)?);
         }
         Ok(found)
-    })
+    };
+    with_folder_on(conn, maildir_root, domain, localpart, mailbox, read)
 }
 
 /// The message with this UID, if it is in the folder.

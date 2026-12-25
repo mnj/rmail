@@ -2,6 +2,9 @@
 .compose { position: fixed; right: 24px; bottom: 0; z-index: 40; display: flex; flex-direction: column; width: min(660px, calc(100vw - 32px)); height: min(640px, calc(100vh - 40px)); border: 1px solid var(--line); border-bottom: 0; border-radius: var(--radius-large) var(--radius-large) 0 0; background: var(--surface); box-shadow: var(--shadow-dialog); }
 .compose > header { display: flex; align-items: center; gap: 2px; min-height: 44px; padding: 0 6px 0 16px; border-bottom: 1px solid var(--line); border-radius: inherit; background: var(--sunken); }
 .compose > header h2 { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--type-body); }
+/* Only there to be switched off as a whole. */
+.compose-part { display: contents; }
+footer > .compose-part[inert] > * { opacity: .5; }
 .compose:has(> .part-failed) { height: auto; gap: var(--s3); padding: var(--s5); }
 .compose.dragging { outline: 2px dashed var(--accent); outline-offset: -4px; }
 /* Put aside: a bar to come back to it with. */

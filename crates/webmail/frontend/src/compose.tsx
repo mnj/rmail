@@ -5,13 +5,14 @@ import { FileListing, Linked, uploadAsLink } from './filelinks';
 import { Crypto } from './crypto/hook';
 import { Chosen, Technology, encrypts, protect, technologies } from './crypto/compose';
 import { cleanHtml, fetchRaw } from './crypto/content';
-import { Protection, changedInWindow, changedNote, isSealed, openDraft, protectionOf, uploadsOf } from './crypto/draft';
+import { Protection, changedInWindow, changedNote, isSealed, openDraft, protectionOf, protectionOfAnswer, uploadsOf } from './crypto/draft';
 import { REWRITE_STYLES, RewriteStyle, assist, attachTextareaGhost, ghostTextPlugin, insertIntoTextarea } from './assist';
 import { EditorHandle, EditorPlugin, RichEditor, escapeHtml, textToHtml } from './editor';
 import {
-  Api, ApiError, Attachment, ComposePrefs, Contact, Identity, MessageDetail, SendResult, addressList, addressParts, formatAddress, formatFullDate, formatSize, otherRecipients, splitAddress, trimLines,
+  Api, ApiError, Attachment, ComposePrefs, Contact, Identity, MessageDetail, SendResult, addressList, addressParts, entriesBefore, formatAddress, formatFullDate, formatSize, otherRecipients, splitAddress, trimLines,
 } from './types';
 import { Stored, Upload, filesAfterSave } from './draftfiles';
+import { Sender, resolveSender, senderOf, senderProblem, usualIdentity } from './identity';
 import { answerTo } from './mail/sender';
 import { leftBehind } from './sent';
 import { FORWARDED, aroundSignature, changeSignature, signatureText, withSignature } from './signature';
@@ -32,6 +33,8 @@ type Rewrite = { style: RewriteStyle; label: string; selection: SelectedText; re
 
 /** What the compose window starts from: blank, a reply, a forward or a draft. */
 export type ComposeSeed = {
+  /** Who a draft is from. Without it: from the user's usual address. */
+  from?: string;
   to?: string; cc?: string; bcc?: string; subject?: string;
   /** The body as plain text, and as editor HTML when there is any. */
   text?: string; html?: string;
@@ -59,7 +62,7 @@ export type ComposeSeed = {
  */
 export type Typed = {
   to: string; cc: string; bcc: string; subject: string; format: Format; text: string; html: string;
-  identityId: string; security: Chosen; technology: Technology | null;
+  sender: Sender; security: Chosen; technology: Technology | null;
   uploads: Upload[]; stored: Stored[]; links: Linked[];
   draft: { uid?: number; uidvalidity?: number; folder?: string }; drafts: Set<string>;
 };
@@ -81,7 +84,7 @@ async function sourceHtml(api: Api, folder: string, uid: number, remote: boolean
 }
 
 /** Seed for replying to `message`; reply-all adds the other recipients, never yourself. */
-export async function replySeed(api: Api, message: MessageDetail, folder: string, self: string, all: boolean, remote = false): Promise<ComposeSeed> {
+export async function replySeed(api: Api, message: MessageDetail, folder: string, self: string, all: boolean, crypto: Pick<Crypto, 'state'>, remote = false): Promise<ComposeSeed> {
   const answers = answerTo(message);
   const others = all ? otherRecipients(message, self, answers) : [];
   const intro = `On ${formatFullDate(message.internal_date)}, ${message.from} wrote:`;
@@ -96,6 +99,7 @@ export async function replySeed(api: Api, message: MessageDetail, folder: string
     in_reply_to: message.message_id || undefined,
     references: [message.references, message.message_id].filter(Boolean).join(' ') || undefined,
     source: { folder, uid: message.uid, kind: 'reply' },
+    ...protectionOfAnswer(message, crypto.state && technologies(crypto)),
   };
 }
 
@@ -116,7 +120,7 @@ export async function forwardSeed(api: Api, message: MessageDetail, folder: stri
 /** Continue editing a saved draft, in the format it was saved in and to be protected as was chosen. */
 export async function draftSeed(api: Api, message: MessageDetail, folder: string, crypto: Crypto): Promise<ComposeSeed> {
   const seed: ComposeSeed = {
-    to: message.to, cc: message.cc, bcc: message.bcc, subject: message.subject,
+    from: message.from, to: message.to, cc: message.cc, bcc: message.bcc, subject: message.subject,
     in_reply_to: message.in_reply_to || undefined, references: message.references || undefined,
     draft_uid: message.uid, draft_uidvalidity: message.uidvalidity, draft_folder: folder,
     changed: changedNote(message),
@@ -185,7 +189,7 @@ function AddressInput({ api, label, value, onChange, autoFocus, lang, describedB
   const [suggestions, setSuggestions] = useState<Contact[]>([]);
   const [active, setActive] = useState(0);
   const timer = useRef<number | undefined>(undefined);
-  const query = (text: string) => addressParts(text).pop()!.trim();
+  const query = (text: string) => addressParts(text).pop()!.trim().replace(/^"/, '');
   // As high as what is in it, so that every recipient is seen; where CSS cannot do that, from here.
   const field = useRef<HTMLTextAreaElement>(null);
   useLayoutEffect(() => {
@@ -215,8 +219,7 @@ function AddressInput({ api, label, value, onChange, autoFocus, lang, describedB
   }
 
   function choose(contact: Contact) {
-    const kept = addressParts(value).slice(0, -1).map((p) => p.trim()).filter(Boolean);
-    onChange([...kept, formatAddress(contact.name, contact.email)].join(', ') + ', ');
+    onChange([...entriesBefore(value), formatAddress(contact.name, contact.email)].join(', ') + ', ');
     setSuggestions([]);
   }
 
@@ -293,7 +296,9 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
   api: Api; from: string; seed: ComposeSeed;
   /** What a window that failed had in it, in place of what the seed says. */
   typed?: Typed;
-  prefs: ComposePrefs; identities: Identity[];
+  prefs: ComposePrefs;
+  /** Null as long as they are not known. */
+  identities: Identity[] | null;
   onClose: (note?: string) => void;
   /** Sent, or saved; `replaced` is the draft that is gone with it, `problem` what did not go with it. */
   onSent: (result?: SendResult, replaced?: number, problem?: string) => void;
@@ -324,9 +329,11 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
     setChanged(changedInWindow(theirs));
   }
   const gone = kinds.length > 0 && technology !== null && !kinds.includes(technology);
-  const defaultIdentity = identities.find((i) => i.email.toLowerCase() === from.toLowerCase()) || identities[0];
-  const [identityId, setIdentityId] = useState(typed?.identityId ?? (defaultIdentity?.id || ''));
-  const identity = identities.find((i) => i.id === identityId);
+  const all = identities ?? [];
+  const usual = usualIdentity(all, from);
+  const [sender, setSender] = useState<Sender>(typed?.sender ?? { id: '', from: seed.from ?? '' });
+  const resolved = resolveSender(sender, identities, from);
+  const { identity, stranger } = resolved;
   const isDraft = seed.draft_uid !== undefined;
   const [format, setFormat] = useState<Format>(typed?.format ?? (seed.format || prefs.format));
   const [to, setTo] = useState(typed?.to ?? (seed.to || ''));
@@ -338,9 +345,9 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
     if (typed) return typed.text;
     if (isDraft) return seed.text || '';
     // New text: the signature goes above a quote.
-    return signatureText(defaultIdentity) + (seed.text || '');
+    return signatureText(usual) + (seed.text || '');
   });
-  const initialHtml = useRef(typed ? typed.html : isDraft ? seed.html || textToHtml(seed.text || '') : `<div><br></div>${signatureHtml(defaultIdentity)}${seed.html || ''}`);
+  const initialHtml = useRef(typed ? typed.html : isDraft ? seed.html || textToHtml(seed.text || '') : `<div><br></div>${signatureHtml(usual)}${seed.html || ''}`);
   const [uploads, setUploads] = useState<Upload[]>(typed?.uploads ?? seed.uploads ?? []);
   // Files too large to attach, sent as download links instead.
   const [linkSettings, setLinkSettings] = useState<FileListing | null>(null);
@@ -353,6 +360,11 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
   const [draft, setDraft] = useState<{ uid?: number; uidvalidity?: number; folder?: string }>(typed?.draft ?? { uid: seed.draft_uid, uidvalidity: seed.draft_uidvalidity });
   const draftUid = draft.uid;
   const [busy, setBusy] = useState<'send' | 'draft' | null>(null);
+  /** On its way: what is changed now would not go with it, so nothing can be. */
+  const sending = busy === 'send';
+  /** Files that are being read, to be attached. */
+  const reading = useRef(0);
+  const fromNoteId = useId();
   const noteId = useId();
   const draftNoteId = useId();
   const [error, setError] = useState('');
@@ -475,7 +487,7 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
 
   const payload = () => ({
     to: addressList(to), cc: addressList(cc), bcc: addressList(bcc), subject, ...body(),
-    identity_id: identityId || undefined,
+    identity_id: identity?.id, draft_from: (identity ? senderOf(identity).from : stranger) || undefined,
     in_reply_to: seed.in_reply_to, references: seed.references,
     attachments: uploads.map(({ filename, content_type, data }) => ({ filename, content_type, data })),
     stored_attachments: stored.map(({ folder, uid, index }) => ({ folder, uid, index })),
@@ -488,14 +500,25 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
 
   async function addFiles(files: File[]) {
     if (!files.length) return;
+    if (busyRef.current === 'send') {
+      setError('The message is being sent, and nothing can be added to it now.');
+      return;
+    }
     if (total + files.reduce((sum, f) => sum + f.size, 0) > maxBytes) {
       if (linkSettings?.enabled) setOffer(files);
       else setError(`Attachments can be at most ${maxSize} in total.`);
       return;
     }
-    const added = await Promise.all(files.map(readFile));
-    touch();
-    setUploads((list) => [...list, ...added]);
+    reading.current += 1;
+    try {
+      const added = await Promise.all(files.map(readFile));
+      touch();
+      setUploads((list) => [...list, ...added]);
+    } catch (err) {
+      setError(`Nothing was attached, as a file could not be read: ${(err as Error).message}`);
+    } finally {
+      reading.current -= 1;
+    }
   }
 
   async function sendAsLinks(files: File[]) {
@@ -538,6 +561,7 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
     if (document.activeElement === document.body && !minimized) (document.contains(button) ? button as HTMLElement : sendButton.current)?.focus();
   }, [busy, minimized]);
   const sendButton = useRef<HTMLButtonElement>(null);
+  const fromRef = useRef<HTMLSelectElement>(null);
 
   async function send(sendAt?: Date) {
     if (busyRef.current) return;
@@ -549,6 +573,16 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
       setError('Add at least one recipient.');
       return;
     }
+    if (reading.current) {
+      setError('Wait until the files have been attached.');
+      return;
+    }
+    const problem = senderProblem(resolved, identities, from);
+    if (problem) {
+      setError(problem);
+      fromRef.current?.focus();
+      return;
+    }
     busyRef.current = 'send';
     pressed.current = document.activeElement;
     setBusy('send');
@@ -556,8 +590,10 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
     setLaterOpen(false);
     try {
       const timing = sendAt ? { send_at: Math.floor(sendAt.getTime() / 1000) } : prefs.undo_seconds > 0 ? { delay: prefs.undo_seconds } : {};
-      const entity = security === 'none' ? undefined : await protect(crypto, payload(), security, technology, seenKeys);
-      const result = await api<SendResult>('/api/send', { method: 'POST', body: JSON.stringify({ ...payload(), ...timing, ...(entity ? { entity } : {}) }) });
+      // Once: what is protected and what is sent are the same.
+      const message = payload();
+      const entity = security === 'none' ? undefined : await protect(crypto, message, security, technology, seenKeys);
+      const result = await api<SendResult>('/api/send', { method: 'POST', body: JSON.stringify({ ...message, ...timing, ...(entity ? { entity } : {}) }) });
       savedRevision.current = revision.current;
       const problem = leftBehind(result, encrypts(security));
       onSent(result, draftUid, problem);
@@ -641,7 +677,7 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
   useBack(full && !minimized ? () => onMinimize(true) : undefined);
   /** Also what the drawing that fails was about: the last letter is in it. */
   const fields = useRef<Omit<Typed, 'html'>>(null!);
-  fields.current = { to, cc, bcc, subject, format, text, identityId, security, technology, uploads, stored, links, draft, drafts };
+  fields.current = { to, cc, bcc, subject, format, text, sender, security, technology, uploads, stored, links, draft, drafts };
   useImperativeHandle(handle, () => ({
     putAway: async () => {
       if (busyRef.current === 'draft') await saving.current;
@@ -711,9 +747,11 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
     if (next === 'text') {
       const plain = htmlToTextWithLinks(editorRef.current?.getHTML() || '').replace(/\n{3,}/g, '\n\n');
       const known = textSignatures(identity ? [identity] : []);
-      setText(aroundSignature(plain, known) && identity?.text_signature ? withSignature(plain, known, '', identity.text_signature) : plain);
+      // The formatted text has the formatted one, when there is one.
+      const last = identity ? (identity.html_signature ? htmlToTextWithLinks(identity.html_signature) : identity.text_signature) : null;
+      setText(aroundSignature(plain, known, last) && identity?.text_signature ? withSignature(plain, known, last, identity.text_signature) : plain);
     } else {
-      const around = aroundSignature(text, textSignatures(identity ? [identity] : []));
+      const around = aroundSignature(text, textSignatures(identity ? [identity] : []), identity?.text_signature ?? null);
       const html = (lines: string[]) => (lines.length ? textToHtml(lines.join('\n')) : '');
       initialHtml.current = around ? `${html(around.before)}${signatureHtml(identity)}${html(around.after)}` : textToHtml(text);
     }
@@ -722,15 +760,16 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
   }
 
   function changeIdentity(id: string) {
-    const next = identities.find((i) => i.id === id);
+    const next = all.find((i) => i.id === id);
+    if (!next) return;
     if (format === 'html' && editorRef.current) {
       const doc = new DOMParser().parseFromString(editorRef.current.getHTML(), 'text/html');
-      changeSignature(doc, identities.map(signatureHtml), signatureHtml(identity), signatureHtml(next));
+      changeSignature(doc, all.map(signatureHtml), identity ? signatureHtml(identity) : null, signatureHtml(next));
       editorRef.current.setHTML(doc.body.innerHTML);
     } else {
-      setText(withSignature(text, textSignatures(identities), identity?.text_signature ?? '', next?.text_signature ?? ''));
+      setText(withSignature(text, textSignatures(all), identity ? identity.text_signature : null, next.text_signature));
     }
-    setIdentityId(id);
+    setSender(senderOf(next));
     touch();
   }
 
@@ -769,80 +808,84 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
         <button className="icon" aria-label="Minimize" title="Minimize" onClick={() => onMinimize(true)}><Minus size={16} /></button>
         <button className="icon" aria-label="Close (saves a draft)" title="Close (saves a draft)" onClick={close}><X size={16} /></button>
       </header>
-      <div className="compose-fields">
-        <div className="compose-from">
-          <span>From</span>
-          {identities.length > 1 ? (
-            <select aria-label="From" value={identityId} onChange={(e) => changeIdentity(e.target.value)}>
-              {identities.map((i) => <option key={i.id} value={i.id}>{formatAddress(i.name, i.email)}</option>)}
-            </select>
-          ) : <span className="from-value">{identity ? formatAddress(identity.name, identity.email) : from}</span>}
-        </div>
-        <div className="address-row">
-          <AddressInput api={api} label="To" value={to} onChange={(v) => { setTo(v); touch(); }} autoFocus={!seed.to} describedBy={seed.note && !to.includes('@') ? noteId : undefined} />
-          {!showCopies && <button type="button" className="link" onClick={() => setShowCopies(true)}>Cc/Bcc</button>}
-        </div>
-        {seed.note && !to.includes('@') && <p className="to-note" id={noteId}>{seed.note}</p>}
-        {showCopies && <AddressInput api={api} label="Cc" value={cc} onChange={(v) => { setCc(v); touch(); }} />}
-        {showCopies && <AddressInput api={api} label="Bcc" value={bcc} onChange={(v) => { setBcc(v); touch(); }} />}
-        <label><span>Subject</span><input value={subject} lang={prefs.language || undefined} spellCheck onChange={(e) => { setSubject(e.target.value); touch(); }} /></label>
-      </div>
-      {format === 'html' ? (
-        <RichEditor
-          ref={editorRef}
-          initialHtml={initialHtml.current}
-          lang={prefs.language}
-          label="Message"
-          className="compose-editor"
-          onChange={touch}
-          onSubmit={() => send()}
-          onFiles={addFiles}
-          plugins={plugins.current}
-        />
-      ) : (
-        <textarea ref={bodyRef} className="compose-body" value={text} lang={prefs.language || undefined} spellCheck onChange={(e) => { setText(e.target.value); touch(); }} aria-label="Message" />
-      )}
-      {offer && (
-        <div className="link-offer" role="alert">
-          <Link2 size={15} />
-          <span>{offer.length === 1 ? `${offer[0].name} is` : 'These files are'} too large to attach ({maxSize} in all). Send {offer.length === 1 ? 'it' : 'them'} as a download link instead? Links work for {linkSettings?.days ?? 30} days.</span>
-          <button type="button" className="primary small-button" onClick={() => sendAsLinks(offer)}>Send as link</button>
-          <button type="button" className="secondary small-button" onClick={() => setOffer(null)}>Cancel</button>
-        </div>
-      )}
-      {linking && <div className="link-offer" role="status"><Link2 size={15} /><span>Uploading {linking.name}… {Math.round((linking.sent / Math.max(1, linking.size)) * 100)}%</span><progress max={linking.size} value={linking.sent} /></div>}
-      {(uploads.length > 0 || stored.length > 0 || links.length > 0) && (
-        <div className="compose-attachments">
-          {links.map((l) => (
-            <span className="file-chip link" key={l.id} title={`Sent as a link: ${l.url}`}><Link2 size={12} />{l.name}<small>{formatSize(l.size)} · link</small><button aria-label={`Remove ${l.name}`} onClick={() => removeLink(l)}><X size={12} /></button></span>
-          ))}
-          {stored.map((s, i) => (
-            <span className="file-chip" key={`s${i}`}><Paperclip size={12} />{s.filename}<small>{formatSize(s.size)}</small><button aria-label={`Remove ${s.filename}`} onClick={() => { touch(); setStored((list) => list.filter((_, j) => j !== i)); }}><X size={12} /></button></span>
-          ))}
-          {uploads.map((u, i) => (
-            <span className="file-chip" key={`u${i}`}><Paperclip size={12} />{u.filename}<small>{formatSize(u.size)}</small><button aria-label={`Remove ${u.filename}`} onClick={() => { touch(); setUploads((list) => list.filter((_, j) => j !== i)); }}><X size={12} /></button></span>
-          ))}
-        </div>
-      )}
-      {rewrite && (
-        <div className="rewrite-panel" role="region" aria-label="Rewrite suggestion" aria-live="polite">
-          <div className="rewrite-head">
-            <Sparkles size={14} /><strong>{rewrite.label}</strong>
-            {!rewrite.result && !rewrite.error && <span className="muted small">Rewriting…</span>}
-            <span className="spacer" />
-            <button type="button" className="icon" aria-label="Discard rewrite" title="Discard" onClick={closeRewrite}><X size={14} /></button>
+      <div className="compose-part" inert={sending}>
+        <div className="compose-fields">
+          <div className="compose-from">
+            <span>From</span>
+            {all.length > 1 || (all.length && stranger) ? (
+              <select ref={fromRef} aria-label="From" value={identity?.id ?? ''} aria-describedby={stranger ? fromNoteId : undefined} onChange={(e) => changeIdentity(e.target.value)}>
+                {stranger && <option value="" disabled>{stranger}</option>}
+                {all.map((i) => <option key={i.id} value={i.id}>{formatAddress(i.name, i.email)}</option>)}
+              </select>
+            ) : <span className="from-value">{identity ? formatAddress(identity.name, identity.email) : stranger || from}</span>}
           </div>
-          {rewrite.result && <p className="rewrite-result">{rewrite.result}</p>}
-          {rewrite.error && <p className="error">{rewrite.error}</p>}
-          {(rewrite.result || rewrite.error) && (
-            <div className="rewrite-actions">
-              {rewrite.result && <button type="button" className="primary small-button" onClick={applyRewrite}>Replace selection</button>}
-              <button type="button" className="secondary small-button" onClick={() => runRewrite(rewrite.style, rewrite.label, rewrite.selection)}>Try again</button>
-              {rewrite.result && <span className="muted small">{mod}Z undoes it</span>}
-            </div>
-          )}
+          {stranger && identities && <p className="to-note" id={fromNoteId}>This draft is from {stranger}, which is not one of your addresses. Choose who it is from before you send it.</p>}
+          <div className="address-row">
+            <AddressInput api={api} label="To" value={to} onChange={(v) => { setTo(v); touch(); }} autoFocus={!seed.to} describedBy={seed.note && !to.includes('@') ? noteId : undefined} />
+            {!showCopies && <button type="button" className="link" onClick={() => setShowCopies(true)}>Cc/Bcc</button>}
+          </div>
+          {seed.note && !to.includes('@') && <p className="to-note" id={noteId}>{seed.note}</p>}
+          {showCopies && <AddressInput api={api} label="Cc" value={cc} onChange={(v) => { setCc(v); touch(); }} />}
+          {showCopies && <AddressInput api={api} label="Bcc" value={bcc} onChange={(v) => { setBcc(v); touch(); }} />}
+          <label><span>Subject</span><input value={subject} lang={prefs.language || undefined} spellCheck onChange={(e) => { setSubject(e.target.value); touch(); }} /></label>
         </div>
-      )}
+        {format === 'html' ? (
+          <RichEditor
+            ref={editorRef}
+            initialHtml={initialHtml.current}
+            lang={prefs.language}
+            label="Message"
+            className="compose-editor"
+            onChange={touch}
+            onSubmit={() => send()}
+            onFiles={addFiles}
+            plugins={plugins.current}
+          />
+        ) : (
+          <textarea ref={bodyRef} className="compose-body" value={text} lang={prefs.language || undefined} spellCheck onChange={(e) => { setText(e.target.value); touch(); }} aria-label="Message" />
+        )}
+        {offer && (
+          <div className="link-offer" role="alert">
+            <Link2 size={15} />
+            <span>{offer.length === 1 ? `${offer[0].name} is` : 'These files are'} too large to attach ({maxSize} in all). Send {offer.length === 1 ? 'it' : 'them'} as a download link instead? Links work for {linkSettings?.days ?? 30} days.</span>
+            <button type="button" className="primary small-button" onClick={() => sendAsLinks(offer)}>Send as link</button>
+            <button type="button" className="secondary small-button" onClick={() => setOffer(null)}>Cancel</button>
+          </div>
+        )}
+        {linking && <div className="link-offer" role="status"><Link2 size={15} /><span>Uploading {linking.name}… {Math.round((linking.sent / Math.max(1, linking.size)) * 100)}%</span><progress max={linking.size} value={linking.sent} /></div>}
+        {(uploads.length > 0 || stored.length > 0 || links.length > 0) && (
+          <div className="compose-attachments">
+            {links.map((l) => (
+              <span className="file-chip link" key={l.id} title={`Sent as a link: ${l.url}`}><Link2 size={12} />{l.name}<small>{formatSize(l.size)} · link</small><button aria-label={`Remove ${l.name}`} onClick={() => removeLink(l)}><X size={12} /></button></span>
+            ))}
+            {stored.map((s, i) => (
+              <span className="file-chip" key={`s${i}`}><Paperclip size={12} />{s.filename}<small>{formatSize(s.size)}</small><button aria-label={`Remove ${s.filename}`} onClick={() => { touch(); setStored((list) => list.filter((_, j) => j !== i)); }}><X size={12} /></button></span>
+            ))}
+            {uploads.map((u, i) => (
+              <span className="file-chip" key={`u${i}`}><Paperclip size={12} />{u.filename}<small>{formatSize(u.size)}</small><button aria-label={`Remove ${u.filename}`} onClick={() => { touch(); setUploads((list) => list.filter((_, j) => j !== i)); }}><X size={12} /></button></span>
+            ))}
+          </div>
+        )}
+        {rewrite && (
+          <div className="rewrite-panel" role="region" aria-label="Rewrite suggestion" aria-live="polite">
+            <div className="rewrite-head">
+              <Sparkles size={14} /><strong>{rewrite.label}</strong>
+              {!rewrite.result && !rewrite.error && <span className="muted small">Rewriting…</span>}
+              <span className="spacer" />
+              <button type="button" className="icon" aria-label="Discard rewrite" title="Discard" onClick={closeRewrite}><X size={14} /></button>
+            </div>
+            {rewrite.result && <p className="rewrite-result">{rewrite.result}</p>}
+            {rewrite.error && <p className="error">{rewrite.error}</p>}
+            {(rewrite.result || rewrite.error) && (
+              <div className="rewrite-actions">
+                {rewrite.result && <button type="button" className="primary small-button" onClick={applyRewrite}>Replace selection</button>}
+                <button type="button" className="secondary small-button" onClick={() => runRewrite(rewrite.style, rewrite.label, rewrite.selection)}>Try again</button>
+                {rewrite.result && <span className="muted small">{mod}Z undoes it</span>}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
       {dragging && <div className="drop-hint" aria-hidden="true"><Paperclip size={18} />Drop files to attach (images dropped in the text are placed inline)</div>}
       {error && <p className="error compose-error" role="alert">{error}</p>}
       {(changed || encrypts(security)) && <p className="draft-note" id={draftNoteId} role={changed !== seed.changed ? 'status' : undefined}>{changed} {encrypts(security) && 'The draft is kept unencrypted until you send.'}</p>}
@@ -860,49 +903,51 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
             </div>
           )}
         </span>
-        <input ref={fileRef} type="file" multiple hidden onChange={(e) => { addFiles(Array.from(e.target.files || [])); e.target.value = ''; }} />
-        <button className="icon" aria-label="Attach files" title="Attach files (or drop them here)" onClick={() => fileRef.current?.click()}><Paperclip size={16} /></button>
-        {aiHere && (
-          <span className="menu-anchor">
-            <button type="button" className={`icon ${rewriteOpen ? 'active' : ''}`} aria-label="Rewrite selection" title="Rewrite the selected text" aria-expanded={rewriteOpen} onMouseDown={(e) => e.preventDefault()} onClick={() => setRewriteOpen(!rewriteOpen)}><Sparkles size={16} /></button>
-            {rewriteOpen && (
-              <div className="menu rewrite-menu" role="menu" aria-label="Rewrite selection">
-                {REWRITE_STYLES.map(([style, label]) => (
-                  <button key={style} type="button" role="menuitem" onMouseDown={(e) => e.preventDefault()} onClick={() => runRewrite(style, label, captureSelection())}>{label}</button>
-                ))}
-              </div>
-            )}
-          </span>
-        )}
-        <button className={`icon ${format === 'html' ? 'active' : ''}`} aria-pressed={format === 'html'} aria-label={format === 'html' ? 'Switch to plain text' : 'Switch to formatted text'} title={format === 'html' ? 'Formatted text (click for plain text)' : 'Plain text (click for formatted text)'} onClick={() => switchFormat(format === 'html' ? 'text' : 'html')}><Type size={16} /></button>
-        {(kinds.length > 0 || security !== 'none') && (
-          <span className={`compose-security ${security !== 'none' ? 'on' : ''}`}>
-            <Lock size={14} aria-hidden="true" />
-            <select aria-label="Sign or encrypt" value={security} aria-describedby={changed || encrypts(security) ? draftNoteId : undefined} onChange={(e) => {
-              setSecurity(e.target.value as Chosen);
-              setTechnology(technology ?? kinds[0] ?? null);
-              touch();
-            }}>
-              {security === 'ask' && <option value="ask" disabled>Choose…</option>}
-              <option value="none">Not signed</option>
-              <option value="sign">Sign</option>
-              <option value="encrypt">Encrypt</option>
-              <option value="sign-encrypt">Sign and encrypt</option>
-            </select>
-            {(kinds.length > 1 || gone) && security !== 'none' && security !== 'ask' && (
-              <select aria-label="With" value={technology ?? ''} onChange={(e) => { setTechnology(e.target.value as Technology); touch(); }}>
-                {!technology && <option value="" disabled>Choose…</option>}
-                {([['pgp', 'OpenPGP'], ['smime', 'S/MIME']] as const).filter(([kind]) => kinds.includes(kind) || kind === technology).map(([kind, name]) => (
-                  <option key={kind} value={kind} disabled={!kinds.includes(kind)}>{name}{kinds.includes(kind) ? '' : ' (no key)'}</option>
-                ))}
+        <span className="compose-part" inert={sending}>
+          <input ref={fileRef} type="file" multiple hidden onChange={(e) => { addFiles(Array.from(e.target.files || [])); e.target.value = ''; }} />
+          <button className="icon" aria-label="Attach files" title="Attach files (or drop them here)" onClick={() => fileRef.current?.click()}><Paperclip size={16} /></button>
+          {aiHere && (
+            <span className="menu-anchor">
+              <button type="button" className={`icon ${rewriteOpen ? 'active' : ''}`} aria-label="Rewrite selection" title="Rewrite the selected text" aria-expanded={rewriteOpen} onMouseDown={(e) => e.preventDefault()} onClick={() => setRewriteOpen(!rewriteOpen)}><Sparkles size={16} /></button>
+              {rewriteOpen && (
+                <div className="menu rewrite-menu" role="menu" aria-label="Rewrite selection">
+                  {REWRITE_STYLES.map(([style, label]) => (
+                    <button key={style} type="button" role="menuitem" onMouseDown={(e) => e.preventDefault()} onClick={() => runRewrite(style, label, captureSelection())}>{label}</button>
+                  ))}
+                </div>
+              )}
+            </span>
+          )}
+          <button className={`icon ${format === 'html' ? 'active' : ''}`} aria-pressed={format === 'html'} aria-label={format === 'html' ? 'Switch to plain text' : 'Switch to formatted text'} title={format === 'html' ? 'Formatted text (click for plain text)' : 'Plain text (click for formatted text)'} onClick={() => switchFormat(format === 'html' ? 'text' : 'html')}><Type size={16} /></button>
+          {(kinds.length > 0 || security !== 'none') && (
+            <span className={`compose-security ${security !== 'none' ? 'on' : ''}`}>
+              <Lock size={14} aria-hidden="true" />
+              <select aria-label="Sign or encrypt" value={security} aria-describedby={changed || encrypts(security) ? draftNoteId : undefined} onChange={(e) => {
+                setSecurity(e.target.value as Chosen);
+                setTechnology(technology ?? kinds[0] ?? null);
+                touch();
+              }}>
+                {security === 'ask' && <option value="ask" disabled>Choose…</option>}
+                <option value="none">Not signed</option>
+                <option value="sign">Sign</option>
+                <option value="encrypt">Encrypt</option>
+                <option value="sign-encrypt">Sign and encrypt</option>
               </select>
-            )}
-          </span>
-        )}
+              {(kinds.length > 1 || gone) && security !== 'none' && security !== 'ask' && (
+                <select aria-label="With" value={technology ?? ''} onChange={(e) => { setTechnology(e.target.value as Technology); touch(); }}>
+                  {!technology && <option value="" disabled>Choose…</option>}
+                  {([['pgp', 'OpenPGP'], ['smime', 'S/MIME']] as const).filter(([kind]) => kinds.includes(kind) || kind === technology).map(([kind, name]) => (
+                    <option key={kind} value={kind} disabled={!kinds.includes(kind)}>{name}{kinds.includes(kind) ? '' : ' (no key)'}</option>
+                  ))}
+                </select>
+              )}
+            </span>
+          )}
+        </span>
         <span className="compose-end">
           <span className="save-state muted small">{busy === 'draft' ? 'Saving…' : savedAt ? `Saved ${savedAt.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })}` : ''}</span>
           <button className="secondary" disabled={busy !== null || linking !== null} onClick={() => saveDraft(false)} title={`Save draft (${mod}S)`}>Save draft</button>
-          <button className="icon" aria-label="Discard" title="Discard" onClick={discard}><Trash2 size={16} /></button>
+          <button className="icon" aria-label="Discard" title="Discard" disabled={sending} onClick={discard}><Trash2 size={16} /></button>
         </span>
       </footer>
     </div>

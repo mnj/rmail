@@ -187,7 +187,7 @@ export function Shell({ api, address, canSend, files, onLogout, resume, leaving 
   function answer(kind: Answer) {
     const { selected, remoteLoaded } = mail;
     if (!selected) return;
-    startCompose(kind === 'forward' ? forwardSeed(api, selected, selected.folder, remoteLoaded) : replySeed(api, selected, selected.folder, address, kind === 'all', remoteLoaded));
+    startCompose(kind === 'forward' ? forwardSeed(api, selected, selected.folder, remoteLoaded) : replySeed(api, selected, selected.folder, address, kind === 'all', crypto, remoteLoaded));
   }
 
   async function signOut() {
@@ -251,7 +251,7 @@ export function Shell({ api, address, canSend, files, onLogout, resume, leaving 
           seed={compose.seed}
           typed={kept.current?.id === compose.id ? kept.current.typed : undefined}
           prefs={prefs ?? { format: 'html', language: '', undo_seconds: 10, ai_suggestions: false }}
-          identities={identities ?? []}
+          identities={identities}
           minimized={minimized}
           full={phone}
           onMinimize={setMinimized}
