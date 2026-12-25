@@ -347,6 +347,7 @@ impl Machine {
                     place: "/var/backups/rmail".to_string(),
                     last_success: Some(NOW),
                     last_failure: None,
+                    ..Default::default()
                 });
                 let backups = self.local.backups.as_mut().unwrap();
                 backups.local = done.clone();

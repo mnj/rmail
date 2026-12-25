@@ -1,5 +1,5 @@
 [Unit]
-Description=Apply rMail service restart requests from the admin console
+Description=Apply requests of the admin console for restarts and backups
 
 [Path]
 # The default mail_root; change both this and rmail_restart.service together.
