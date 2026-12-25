@@ -9,6 +9,8 @@ use std::net::IpAddr;
 
 mod signatures;
 
+use signatures::Signatures;
+
 static AUTHENTICATOR: OnceCell<MessageAuthenticator> = OnceCell::new();
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -29,6 +31,9 @@ pub struct AuthenticationResults {
     pub dmarc_from: Option<String>,
     /// The DMARC policy domain, when it asks for reports (rua or ruf).
     pub dmarc_domain: Option<String>,
+    /// What was not checked because the message has too much of it, in words
+    /// for the log.
+    pub signature_limits: Vec<String>,
     /// Set when the policy's `fo` tag asks for a failure report (RFC 6591).
     pub failure_report: Option<FailureReportRequest>,
 }
@@ -367,13 +372,13 @@ async fn analyze_with(
     let message = signatures::parse(data)
         .ok_or_else(|| anyhow!("message does not contain valid RFC 5322 headers"))?;
 
-    let keys = OnceCell::new();
+    let authors = Authors::of(Some(&message), data);
+    let domains = authors.domains(MAX_AUTHOR_DOMAINS + 1);
     let started = std::time::Instant::now();
-    let dkim_output = signatures::verify_dkim(resolver, data, &message, &keys).await;
+    let signatures = Signatures::read(resolver, data, message, &domains).await;
     crate::metrics::observe_dns_duration(started.elapsed());
-    let started = std::time::Instant::now();
-    let arc_output = resolver.verify_arc(&message).await;
-    crate::metrics::observe_dns_duration(started.elapsed());
+    let dkim_output = signatures.dkim(resolver).await;
+    let arc_output = signatures.arc(resolver).await;
     let dkim = aggregate_dkim(&dkim_output);
     let arc = dkim_result_name(arc_output.result());
 
@@ -410,8 +415,6 @@ async fn analyze_with(
     // DMARC is about one author domain. A From field may name several, and
     // the reader sees all of them as the author, so each one is evaluated
     // and the message gets the strictest result (RFC 9989 section 11.5).
-    let authors = Authors::of(Some(&message), data);
-    let domains = authors.domains(MAX_AUTHOR_DOMAINS + 1);
     let mut strictest: Option<((&'static str, bool), mail_auth::DmarcOutput)> = None;
     // One domain (or none) is what the message itself is evaluated for.
     let evaluated = domains.len().clamp(1, MAX_AUTHOR_DOMAINS);
@@ -514,6 +517,7 @@ async fn analyze_with(
         arc,
         header_from: authors.shown,
         dkim_signatures,
+        signature_limits: signatures.limits.clone(),
         dmarc_policy,
         dmarc_undecided,
         dmarc_from,
@@ -859,7 +863,7 @@ fn dkim_signature(key: &crate::dkim::DkimKey, data: &[u8]) -> Result<String> {
     use crate::dkim::SigningKey;
     use mail_auth::common::headers::HeaderWriter;
     use mail_auth::dkim::DkimSigner;
-    let headers = crate::dkim::headers_to_sign(crate::dkim::SIGNED_HEADERS, data);
+    let headers = crate::dkim::headers_to_name(data);
     let signed = signatures::part_to_sign(data);
     let signature = match crate::dkim::parse_key(&key.private_key)? {
         SigningKey::Rsa(signing) => DkimSigner::from_key(signing)
@@ -906,14 +910,15 @@ pub async fn seal_forwarded<'a>(
     let message = signatures::parse(data)
         .ok_or_else(|| anyhow!("message does not contain valid RFC 5322 headers"))?;
     let resolver = authenticator()?;
-    let arc_output = resolver.verify_arc(&message).await;
+    let domains = Authors::of(Some(&message), data).domains(MAX_AUTHOR_DOMAINS + 1);
+    let signatures = Signatures::read(resolver, data, message, &domains).await;
+    let arc_output = signatures.arc(resolver).await;
     if !arc_output.can_be_sealed()
         || (contains_arc_header(data) && arc_output.result() != &DkimResult::Pass)
     {
         return Ok(Cow::Borrowed(outgoing));
     }
-    let keys = OnceCell::new();
-    let dkim_output = signatures::verify_dkim(resolver, data, &message, &keys).await;
+    let dkim_output = signatures.dkim(resolver).await;
     let sender = mail_from.filter(|value| !value.is_empty()).unwrap_or("");
     let spf_output = resolver
         .verify_spf(SpfParameters::verify_mail_from(
@@ -928,7 +933,7 @@ pub async fn seal_forwarded<'a>(
         .map_or(helo_domain, |(_, domain)| domain);
     let dmarc_output = resolver
         .verify_dmarc(DmarcParameters {
-            message: &message,
+            message: signatures.message(),
             dkim_output: &dkim_output,
             dkim2_output: None,
             rfc5321_mail_from_domain: envelope_domain,
@@ -936,7 +941,8 @@ pub async fn seal_forwarded<'a>(
         })
         .await;
 
-    let header_from = message.from.first().map(String::as_str).unwrap_or("");
+    let from = &signatures.message().from;
+    let header_from = from.first().map(String::as_str).unwrap_or("");
     let auth_results = mail_auth::AuthenticationResults::new(&arc_key.domain)
         .with_dkim_results(&dkim_output, header_from)
         .with_spf_mailfrom_result(&spf_output, peer_ip, sender, helo_domain)
@@ -1121,6 +1127,7 @@ mod tests {
         .unwrap();
         let newsletter = b"From: a@example.test\r\nTo: b@example.net\r\ncc: c@example.net\r\n\
             Reply-To: r@example.test\r\nIn-Reply-To: <1@x>\r\nReferences: <0@x>\r\n <1@x>\r\n\
+            Content-Transfer-Encoding: 7bit\r\n\
             List-Unsubscribe: <https://example.test/u>\r\n\
             List-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n\r\nbody\r\n";
         let names = signed_names(&sign_with_keys(&db, newsletter, "example.test").unwrap());
@@ -1498,7 +1505,7 @@ mod result_tests {
     };
 
     pub(super) const NOERROR: u8 = 0;
-    const SERVFAIL: u8 = 2;
+    pub(super) const SERVFAIL: u8 = 2;
     pub(super) const NXDOMAIN: u8 = 3;
 
     /// A loopback DNS server: `answer` maps a lower-case name (no final dot)

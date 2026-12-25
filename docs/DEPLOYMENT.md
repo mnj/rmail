@@ -994,6 +994,21 @@ policy applies to mail from other servers on port 25, not to signed-in users or 
   the header is malformed. If they are in several domains, each domain is evaluated and the
   strictest result counts. A `From` with an address that cannot be read goes to Junk.
 
+A signature counts when it is written as RFC 6376 has it, covers the whole body and the `From`
+header, and has a key that is meant for mail and strong enough (RSA from 1024 bits, or Ed25519).
+`rsa-sha1` does not count any more (RFC 8301). A signature that does not count is no fault of the
+message: it is treated as if it were not there, and one good signature is enough. So that nobody can
+keep the server busy with one message, there are limits:
+
+- of the DKIM signatures of a message, 10 are checked, those of the author's domain first. The
+  others have the result `neutral`. Ordinary mail has one to four;
+- a signature may name 256 header fields. One with more has the result `permerror`;
+- an ARC chain may have 50 sets (RFC 8617). A longer one has the result `fail`.
+
+A message that reaches one of them is delivered as its other results allow, and the log of
+`rmail_smtpd` has a line `signature_limit_reached` that says which limit it was. When a key cannot
+be looked up for now, the result is `temperror`, for that signature alone.
+
 A header of more than 500 KiB or 5,000 fields is refused with `552 5.3.4`, as Gmail does: filters
 could not read it in full. Over LMTP such a message goes to Junk.
 
@@ -1018,7 +1033,10 @@ rmail_ctl dkim list
 Every key of a sender domain signs its mail, so RSA and Ed25519 signatures go out side by side;
 keep an RSA key, since many verifiers still ignore Ed25519. Signatures cover From, To, Subject,
 Date, Message-ID, MIME-Version and Content-Type, and when the message has them Reply-To, Cc,
-In-Reply-To, References, List-Unsubscribe and List-Unsubscribe-Post. Bounces and TLS reports that
+Content-Transfer-Encoding, In-Reply-To, References, List-Unsubscribe and List-Unsubscribe-Post. All
+but the last four are named once more than the message has them (RFC 6376 section 8.15), so a second
+one added on the way breaks the signature. Headers that servers and mailing lists add to a message,
+such as Received or List-Id, change nothing. Bounces and TLS reports that
 `rmail_outbound` writes are signed with the key of the server's host name, or of a domain above it
 (`example.com` for `mail.example.com`). A domain without keys is sent unsigned; a key that
 fails to sign stops the message from entering the queue.
