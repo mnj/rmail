@@ -235,6 +235,7 @@ fn sample() -> Local {
             place: place.to_string(),
             last_success: Some(NOW - 3600),
             last_failure: None,
+            ..Default::default()
         })
     };
     local.backups = Ok(local::Backups {
@@ -1569,6 +1570,7 @@ async fn backups_have_to_be_recent_and_elsewhere() {
             place: "/var/backups/rmail".into(),
             last_success,
             last_failure,
+            ..Default::default()
         })
     };
     for (made, expected) in [
@@ -4369,6 +4371,7 @@ async fn fixes_lead_to_settings_and_pages_that_exist() {
     let pages = [
         "accounts",
         "alerts",
+        "backups",
         "routing",
         "domains",
         "delivery",

@@ -171,6 +171,30 @@ export type Alerts = {
 };
 /** One recipient of a test: an address, or `webhook`. */
 export type AlertsSent = { recipient: string; error: string | null; tracking_id: string | null };
+/** What is running now; the total is that of the last backup, or not known. */
+export type BackupProgress = { phase: 'copying' | 'checking' | 'uploading' | 'restoring'; started_at: number; done: number; total: number | null };
+export type BackupOutcome = { place: string; last_success: number | null; last_failure: number | null; reason: string | null; name: string | null; bytes: number | null };
+type Held = { messages: number; files: number; bytes: number };
+/** One mailbox on its way back out of a backup, from the first look to the end. */
+export type RestoreJob = { id: string; backup: string; address: string } & (
+  | { state: 'looking' | 'restoring'; done: number; total: number | null }
+  | { state: 'ready'; made_at: number; in_backup: Held; now: Held; free: number; enough: boolean }
+  | { state: 'done'; messages: number; aside: string[] }
+  | { state: 'failed'; error: string }
+);
+export type Backups = {
+  folder: string;
+  unreadable: string | null;
+  last: BackupOutcome | null;
+  offsite: BackupOutcome | null;
+  uploads: boolean;
+  nightly: boolean;
+  can_start: boolean;
+  running: BackupProgress | null;
+  backups: { name: string; made_at: number; bytes: number }[];
+  restore: RestoreJob | null;
+  full_restore: string[] | null;
+};
 export type CheckResult = 'problem' | 'warning' | 'advice' | 'not_checked' | 'ok';
 /** One line of the security and setup check; only advice can be dismissed. */
 export type Check = {

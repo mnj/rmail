@@ -17,7 +17,7 @@ fn path(mail_root: &Path, name: &str) -> PathBuf {
     mail_root.join("run").join(name).with_extension("json")
 }
 
-pub(super) fn save(mail_root: &Path, name: &str, value: &impl Serialize) -> Result<()> {
+pub(crate) fn save(mail_root: &Path, name: &str, value: &impl Serialize) -> Result<()> {
     let path = path(mail_root, name);
     std::fs::create_dir_all(path.parent().expect("it is in a directory"))?;
     // Written aside and renamed, so a reader never finds half of it.
@@ -33,7 +33,7 @@ pub(super) fn save(mail_root: &Path, name: &str, value: &impl Serialize) -> Resu
 
 /// The last one, unless there is none that can be read. Opening something
 /// else than a file could take for ever, as a named pipe does.
-pub(super) fn load<T: DeserializeOwned>(mail_root: &Path, name: &str) -> Option<T> {
+pub(crate) fn load<T: DeserializeOwned>(mail_root: &Path, name: &str) -> Option<T> {
     let file = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK)

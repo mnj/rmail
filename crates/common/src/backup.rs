@@ -9,6 +9,8 @@
 //!   taken while the services keep running; their `-wal`/`-shm`/`-journal`
 //!   side files are not needed and left out, as are maildir `tmp/`
 //!   directories (messages still being written).
+//! - A backup is read back in full before it gets its name, so that whatever
+//!   is called one can be restored, and older ones go only after that.
 //! - A restore refuses to write over existing data unless forced, and then
 //!   moves what is there aside (`<database>.before-restore-<time>`, and
 //!   `.before-restore-<time>` in the mail root) instead of deleting it. One
@@ -26,6 +28,8 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 const MANIFEST: &str = "rmail-backup.json";
+/// The main database, in a full backup.
+const DATABASE: &str = "db/accounts.sqlite";
 const FORMAT: u32 = 1;
 const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 
@@ -70,6 +74,43 @@ pub struct Summary {
     pub set_aside: Vec<(PathBuf, PathBuf)>,
     /// Where a restore moved the data that was in place.
     pub moved_aside: Vec<PathBuf>,
+}
+
+/// What a backup or a restore is busy with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Phase {
+    Copying,
+    /// Reading back what was written.
+    Checking,
+    Uploading,
+    Restoring,
+}
+
+/// Told the phase and how many bytes of it are done; an error stops the work.
+pub type Watch<'a> = &'a mut dyn FnMut(Phase, u64) -> Result<()>;
+
+/// A backup that could not be read back after it was written.
+#[derive(Debug)]
+pub struct Damaged;
+
+impl std::fmt::Display for Damaged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the backup could not be read back, and was deleted")
+    }
+}
+
+/// For work nobody looks at.
+fn unwatched(_: Phase, _: u64) -> Result<()> {
+    Ok(())
+}
+
+/// A backup being written.
+struct Making<'a> {
+    /// For copies of databases.
+    scratch: &'a Path,
+    summary: Summary,
+    watch: Watch<'a>,
 }
 
 type Archive = tar::Builder<zstd::stream::write::Encoder<'static, File>>;
@@ -133,11 +174,10 @@ fn add_file(
     archive: &mut Archive,
     path: &Path,
     name: &Path,
-    scratch: &Path,
-    summary: &mut Summary,
+    making: &mut Making<'_>,
 ) -> Result<()> {
     let source = if is_sqlite(path) {
-        snapshot(path, scratch)?
+        snapshot(path, making.scratch)?
     } else {
         path.to_path_buf()
     };
@@ -146,17 +186,22 @@ fn add_file(
     let mut header = tar::Header::new_gnu();
     header.set_metadata(&fs::metadata(path).unwrap_or(metadata.clone()));
     header.set_size(metadata.len());
-    // A file still being written to (a log) may have grown since: anything past
-    // the size in its header would garble the rest of the archive.
+    // A file still being written to (a log) may have grown since, or been cut
+    // short: more or less than the size in its header would garble the rest of
+    // the archive.
     archive
-        .append_data(&mut header, name, file.take(metadata.len()))
+        .append_data(
+            &mut header,
+            name,
+            file.chain(std::io::repeat(0)).take(metadata.len()),
+        )
         .with_context(|| format!("archiving {}", path.display()))?;
     if source != path {
         let _ = fs::remove_file(&source);
     }
-    summary.files += 1;
-    summary.bytes += metadata.len();
-    Ok(())
+    making.summary.files += 1;
+    making.summary.bytes += metadata.len();
+    (making.watch)(Phase::Copying, making.summary.bytes)
 }
 
 /// Add the tree under `dir` as `prefix/...`.
@@ -164,8 +209,7 @@ fn add_tree(
     archive: &mut Archive,
     dir: &Path,
     prefix: &Path,
-    scratch: &Path,
-    summary: &mut Summary,
+    making: &mut Making<'_>,
 ) -> Result<()> {
     if !dir.is_dir() {
         return Ok(());
@@ -191,14 +235,14 @@ fn add_tree(
         // only there, because users choose names further down.
         let restoring =
             prefix.components().count() == 3 && replace_dir::is_unfinished(text) && kind.is_dir();
-        if path == scratch || restoring {
+        if path == making.scratch || restoring {
             continue;
         }
         if kind.is_dir() {
-            add_tree(archive, &path, &target, scratch, summary)?;
+            add_tree(archive, &path, &target, making)?;
         } else if kind.is_file() {
             // A message moved or expunged while the backup ran is skipped.
-            match add_file(archive, &path, &target, scratch, summary) {
+            match add_file(archive, &path, &target, making) {
                 Ok(()) => {}
                 Err(_) if !path.exists() => {}
                 Err(error) => return Err(error),
@@ -219,10 +263,12 @@ fn add_manifest(archive: &mut Archive, manifest: &Manifest) -> Result<()> {
 }
 
 /// Write an archive to `out` through a `.partial` file and a scratch
-/// directory beside it, which are removed whatever happens.
+/// directory beside it, which are removed whatever happens. It gets its name
+/// once it was read back.
 fn write_archive(
     out: &Path,
-    fill: impl FnOnce(&mut Archive, &Path) -> Result<Summary>,
+    watch: Watch<'_>,
+    fill: impl FnOnce(&mut Archive, &mut Making<'_>) -> Result<()>,
 ) -> Result<Summary> {
     let parent = out
         .parent()
@@ -257,10 +303,18 @@ fn write_archive(
         encoder.multithread(threads as u32)?;
         let mut archive = tar::Builder::new(encoder);
         archive.follow_symlinks(false);
-        let summary = fill(&mut archive, &scratch)?;
-        archive.into_inner()?.finish()?.sync_all()?;
+        let mut making = Making {
+            scratch: &scratch,
+            summary: Summary::default(),
+            watch,
+        };
+        fill(&mut archive, &mut making)?;
+        let file = archive.into_inner()?.finish()?;
+        file.sync_all()?;
+        forget_cached(&file);
+        read_back(&partial, &mut making).map_err(|error| error.context(Damaged))?;
         fs::rename(&partial, out)?;
-        Ok(summary)
+        Ok(making.summary)
     })();
     let _ = fs::remove_dir_all(&scratch);
     if result.is_err() {
@@ -269,12 +323,78 @@ fn write_archive(
     result
 }
 
+/// Have the file read from the disk the next time, not from memory: what is
+/// to be found out is whether the disk has it.
+fn forget_cached(file: &File) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: a descriptor we own; this is advice and touches no memory.
+        unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = file;
+}
+
+/// Read the archive at `path` from beginning to end, and see that all that
+/// was put in is there and that the server's database is whole.
+fn read_back(path: &Path, making: &mut Making<'_>) -> Result<()> {
+    let manifest = read_manifest(path)?;
+    let mut archive = open_archive(path)?;
+    let mut read = Summary::default();
+    let mut has_db = false;
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        let name = safe(&entry.path()?)?;
+        if name == Path::new(MANIFEST) {
+            continue;
+        }
+        if name == Path::new(DATABASE) {
+            let copy = making.scratch.join("accounts.sqlite");
+            unpack(&mut entry, &copy, &mut read)?;
+            let conn = rusqlite::Connection::open(&copy)?;
+            let found: String = conn.query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
+            if found != "ok" {
+                bail!("the database in it is damaged: {found}");
+            }
+            has_db = true;
+        } else {
+            read.bytes += std::io::copy(&mut entry, &mut std::io::sink())?;
+            read.files += 1;
+        }
+        (making.watch)(Phase::Checking, read.bytes)?;
+    }
+    read_to_end(archive)?;
+    if manifest.kind == "full" && !has_db {
+        bail!("there is no database in it");
+    }
+    if (read.files, read.bytes) != (making.summary.files, making.summary.bytes) {
+        bail!(
+            "{} files were put in and {} are there",
+            making.summary.files,
+            read.files
+        );
+    }
+    Ok(())
+}
+
+/// Read what is left behind the last entry: the checksum of it all is there.
+fn read_to_end(archive: tar::Archive<Reader>) -> Result<()> {
+    std::io::copy(&mut archive.into_inner(), &mut std::io::sink())
+        .context("the backup is damaged")?;
+    Ok(())
+}
+
 fn now() -> i64 {
     chrono::Utc::now().timestamp()
 }
 
 /// Back up the whole server to `out`.
 pub fn create_full(sources: &Sources, out: &Path) -> Result<Summary> {
+    create_full_watched(sources, out, &mut unwatched)
+}
+
+pub fn create_full_watched(sources: &Sources, out: &Path, watch: Watch<'_>) -> Result<Summary> {
     let manifest = Manifest {
         format: FORMAT,
         kind: "full".into(),
@@ -293,25 +413,12 @@ pub fn create_full(sources: &Sources, out: &Path) -> Result<Summary> {
             .map(|p| p.display().to_string())
             .collect(),
     };
-    write_archive(out, |archive, scratch| {
-        let mut summary = Summary::default();
+    write_archive(out, watch, |archive, making| {
         add_manifest(archive, &manifest)?;
         if let (Some(config), Some(name)) = (&sources.config, &manifest.config_name) {
-            add_file(
-                archive,
-                config,
-                &Path::new("config").join(name),
-                scratch,
-                &mut summary,
-            )?;
+            add_file(archive, config, &Path::new("config").join(name), making)?;
         }
-        add_file(
-            archive,
-            &sources.db,
-            Path::new("db/accounts.sqlite"),
-            scratch,
-            &mut summary,
-        )?;
+        add_file(archive, &sources.db, Path::new(DATABASE), making)?;
         // The index is the file's position in the configuration, so a
         // missing or unreadable file leaves a gap rather than shifting others.
         for (index, path) in sources.tls.iter().enumerate() {
@@ -320,19 +427,11 @@ pub fn create_full(sources: &Sources, out: &Path) -> Result<Summary> {
                     archive,
                     path,
                     &Path::new("tls").join(index.to_string()),
-                    scratch,
-                    &mut summary,
+                    making,
                 )?;
             }
         }
-        add_tree(
-            archive,
-            &sources.mail_root,
-            Path::new("mail"),
-            scratch,
-            &mut summary,
-        )?;
-        Ok(summary)
+        add_tree(archive, &sources.mail_root, Path::new("mail"), making)
     })
 }
 
@@ -358,11 +457,9 @@ pub fn create_account(mail_root: &Path, address: &str, out: &Path) -> Result<Sum
         config_name: None,
         tls: Vec::new(),
     };
-    write_archive(out, |archive, scratch| {
-        let mut summary = Summary::default();
+    write_archive(out, &mut unwatched, |archive, making| {
         add_manifest(archive, &manifest)?;
-        add_tree(archive, &dir, Path::new("account"), scratch, &mut summary)?;
-        Ok(summary)
+        add_tree(archive, &dir, Path::new("account"), making)
     })
 }
 
@@ -893,13 +990,39 @@ pub fn restore_account(
 ) -> Result<Summary> {
     let manifest = read_manifest(archive_path)?;
     if manifest.kind != "account" {
-        bail!("this is a full backup; restore it with restore_full");
+        bail!("this is a full backup; say which account to take from it");
     }
-    let address = address
-        .map(str::to_string)
-        .or(manifest.account.clone())
-        .context("the backup names no account")?;
-    let dir = account_dir(mail_root, &address)?;
+    let account = manifest.account.or(address.map(str::to_string));
+    let account = account.context("the backup names no account")?;
+    let to = address.unwrap_or(&account);
+    restore_account_from(archive_path, mail_root, &account, to, force, &mut unwatched)
+}
+
+/// Where the files of `account` are in a backup.
+fn account_in(manifest: &Manifest, account: &str) -> Result<PathBuf> {
+    match (manifest.kind.as_str(), &manifest.account) {
+        ("full", _) => account_dir(Path::new("mail"), account),
+        ("account", Some(own)) if !own.eq_ignore_ascii_case(account) => {
+            bail!("this is a backup of {own}")
+        }
+        ("account", _) => Ok("account".into()),
+        (kind, _) => bail!("unknown kind of backup: {kind:?}"),
+    }
+}
+
+/// Restore `account` out of a full backup or its own one to the account `to`,
+/// as [`restore_account`] does.
+pub fn restore_account_from(
+    archive_path: &Path,
+    mail_root: &Path,
+    account: &str,
+    to: &str,
+    force: bool,
+    watch: Watch<'_>,
+) -> Result<Summary> {
+    let manifest = read_manifest(archive_path)?;
+    let source = account_in(&manifest, account)?;
+    let dir = account_dir(mail_root, to)?;
     // Not `refuse_data`: a user's folders can have any name.
     if !force && dir.is_dir() && fs::read_dir(&dir)?.next().is_some() {
         return Err(has_data_already(&dir));
@@ -913,29 +1036,133 @@ pub fn restore_account(
     for entry in archive.entries()? {
         let mut entry = entry?;
         let path = safe(&entry.path()?)?;
-        let Ok(rest) = path.strip_prefix("account") else {
+        let Ok(rest) = path.strip_prefix(&source) else {
             continue;
         };
         if rest.as_os_str().is_empty() {
             continue;
         }
         unpack(&mut entry, &replacement.path().join(rest), &mut summary)?;
+        watch(Phase::Restoring, summary.bytes)?;
+    }
+    read_to_end(archive)?;
+    if manifest.kind == "full" && summary.files == 0 {
+        // An empty account in the place of a full one helps nobody.
+        bail!("{account} is not in this backup");
     }
     let aside = format!("{ASIDE}{}", now());
     summary.moved_aside = replacement.finish(force.then_some(&aside))?;
     Ok(summary)
 }
 
+/// How much of an account there is, in a backup or in place.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Held {
+    pub messages: u64,
+    pub files: u64,
+    pub bytes: u64,
+}
+
+impl Held {
+    fn add(&mut self, path: &Path, bytes: u64) {
+        let folder = path.parent().and_then(Path::file_name);
+        if folder.is_some_and(|name| name == "cur" || name == "new") {
+            self.messages += 1;
+        }
+        self.files += 1;
+        self.bytes += bytes;
+    }
+}
+
+/// What a backup holds of `account`; `watch` is told how much was read.
+/// Nothing is written.
+pub fn look_for_account(
+    archive_path: &Path,
+    account: &str,
+    watch: Watch<'_>,
+) -> Result<(Manifest, Held)> {
+    let manifest = read_manifest(archive_path)?;
+    let source = account_in(&manifest, account)?;
+    let mut held = Held::default();
+    let mut read = 0;
+    let mut archive = open_archive(archive_path)?;
+    for entry in archive.entries()? {
+        let entry = entry?;
+        read += entry.size();
+        watch(Phase::Checking, read)?;
+        let path = safe(&entry.path()?)?;
+        match path.strip_prefix(&source) {
+            Ok(rest) if entry.header().entry_type().is_file() => held.add(rest, entry.size()),
+            Ok(_) => {}
+            // An account's files are one after the other.
+            Err(_) if held.files > 0 => break,
+            Err(_) => {}
+        }
+    }
+    Ok((manifest, held))
+}
+
+/// What there is of `account` now.
+pub fn account_in_place(mail_root: &Path, account: &str) -> Result<Held> {
+    fn count(dir: &Path, held: &mut Held) -> std::io::Result<()> {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            // A message moved or expunged in the meantime.
+            let Ok(meta) = entry.path().symlink_metadata() else {
+                continue;
+            };
+            if meta.is_dir() {
+                count(&entry.path(), held)?;
+            } else if meta.is_file() {
+                held.add(&entry.path(), meta.len());
+            }
+        }
+        Ok(())
+    }
+    let dir = account_dir(mail_root, account)?;
+    let mut held = Held::default();
+    if dir.is_dir() {
+        count(&dir, &mut held).with_context(|| format!("reading {}", dir.display()))?;
+    }
+    Ok(held)
+}
+
+/// The backups in `dir`, newest first: name, when it was written and size.
+/// Only files of ours count, and no links.
+pub fn list(dir: &Path) -> std::io::Result<Vec<(String, i64, u64)>> {
+    use std::os::unix::fs::MetadataExt;
+    let mut found = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if crate::offsite::is_backup_name(&name)
+            && let Ok(meta) = entry.path().symlink_metadata()
+            && meta.is_file()
+        {
+            found.push((name, meta.mtime(), meta.len()));
+        }
+    }
+    found.sort_by(|a, b| b.cmp(a));
+    Ok(found)
+}
+
 /// A dated full backup in `dir` (`rmail-YYYYMMDD-HHMMSS.tar.zst`), keeping
 /// the newest `keep` of them.
-pub fn create_in_dir(sources: &Sources, dir: &Path, keep: usize) -> Result<(PathBuf, Summary)> {
+pub fn create_in_dir(
+    sources: &Sources,
+    dir: &Path,
+    keep: usize,
+    watch: Watch<'_>,
+) -> Result<(PathBuf, Summary)> {
     fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     let name = format!(
         "rmail-{}.tar.zst",
         chrono::Utc::now().format("%Y%m%d-%H%M%S")
     );
     let out = dir.join(name);
-    let summary = create_full(sources, &out)?;
+    let summary = create_full_watched(sources, &out, watch)?;
     let mut existing: Vec<PathBuf> = fs::read_dir(dir)?
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| {
@@ -1471,9 +1698,13 @@ mod tests {
         fs::write(&after, "intact").unwrap();
         let out = File::create(td.path().join("out.tar.zst")).unwrap();
         let mut archive = tar::Builder::new(zstd::stream::write::Encoder::new(out, 0).unwrap());
-        let mut summary = Summary::default();
+        let mut making = Making {
+            scratch: td.path(),
+            summary: Summary::default(),
+            watch: &mut unwatched,
+        };
         for (path, name) in [(Path::new("/proc/self/status"), "grown"), (&after, "after")] {
-            add_file(&mut archive, path, Path::new(name), td.path(), &mut summary).unwrap();
+            add_file(&mut archive, path, Path::new(name), &mut making).unwrap();
         }
         archive.into_inner().unwrap().finish().unwrap();
 
@@ -1649,7 +1880,7 @@ mod tests {
         ] {
             fs::write(dir.join(name), b"x").unwrap();
         }
-        let (made, _) = create_in_dir(&sources, &dir, 2).unwrap();
+        let (made, _) = create_in_dir(&sources, &dir, 2, &mut unwatched).unwrap();
         assert!(made.exists());
         let mut left: Vec<String> = fs::read_dir(&dir)
             .unwrap()
@@ -1661,5 +1892,181 @@ mod tests {
             left.contains(&"notes.txt".to_string())
                 && left.contains(&"rmail-20200102-000000.tar.zst".to_string())
         );
+    }
+
+    /// One account of a full backup, by its messages and what was moved aside.
+    #[test]
+    fn one_account_comes_back_out_of_a_full_backup() {
+        let td = tempfile::tempdir().unwrap();
+        let sources = server(&td.path().join("live"));
+        let mail = &sources.mail_root;
+        imap_state::init_account(mail, "example.test", "other").unwrap();
+        let out = td.path().join("full.tar.zst");
+        create_full(&sources, &out).unwrap();
+        let deliver = |user: &str| {
+            imap_state::deliver_message(mail, "example.test", user, b"Subject: later\r\n\r\nx")
+                .unwrap();
+        };
+        deliver("user");
+        deliver("other");
+        let count = |user: &str| {
+            let (_, messages) =
+                imap_state::load_folder(mail, "example.test", user, "INBOX").unwrap();
+            messages.len()
+        };
+
+        let address = "user@example.test";
+        let (manifest, held) = look_for_account(&out, address, &mut unwatched).unwrap();
+        assert_eq!((manifest.kind.as_str(), held.messages), ("full", 1));
+        assert_eq!(account_in_place(mail, address).unwrap().messages, 2);
+        assert_eq!(count("user"), 2, "looking changes nothing");
+
+        let restore = |to: &str, force, watch: Watch<'_>| {
+            restore_account_from(&out, mail, address, to, force, watch)
+        };
+        assert!(restore(address, false, &mut unwatched).is_err());
+        // Given up on the way.
+        assert!(restore(address, true, &mut |_, _| bail!("stop")).is_err());
+        assert_eq!(count("user"), 2);
+        let mut seen = 0;
+        let restored = restore(address, true, &mut |phase, done| {
+            assert_eq!(phase, Phase::Restoring);
+            seen = done;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(seen, restored.bytes);
+        assert_eq!((count("user"), count("other")), (1, 1));
+        assert_eq!(restored.moved_aside.len(), 1);
+        assert!(restored.moved_aside[0].is_dir());
+        // And to another address.
+        restore("copy@example.test", false, &mut unwatched).unwrap();
+        assert_eq!(count("copy"), 1);
+    }
+
+    #[test]
+    fn an_account_that_is_not_in_the_backup_is_not_emptied() {
+        let td = tempfile::tempdir().unwrap();
+        let sources = server(&td.path().join("live"));
+        let mail = &sources.mail_root;
+        let out = td.path().join("full.tar.zst");
+        create_full(&sources, &out).unwrap();
+        // One whose name begins like that of another.
+        for user in ["use", "new"] {
+            imap_state::init_account(mail, "example.test", user).unwrap();
+            imap_state::deliver_message(mail, "example.test", user, b"Subject: a\r\n\r\nx")
+                .unwrap();
+            let address = format!("{user}@example.test");
+            let (_, held) = look_for_account(&out, &address, &mut unwatched).unwrap();
+            assert_eq!(held, Held::default());
+            let error = restore_account_from(&out, mail, &address, &address, true, &mut unwatched);
+            assert!(format!("{:#}", error.unwrap_err()).contains("not in this backup"));
+            assert_eq!(account_in_place(mail, &address).unwrap().messages, 1);
+        }
+        // Nothing leads out of the folder of the mail.
+        for bad in ["user", "user@.."] {
+            assert!(
+                look_for_account(&out, bad, &mut unwatched).is_err(),
+                "{bad}"
+            );
+        }
+        let (_, held) = look_for_account(&out, "../user@example.test", &mut unwatched).unwrap();
+        assert_eq!(held, Held::default());
+        // The backup of one account is not one of another.
+        let own = td.path().join("own.tar.zst");
+        create_account(mail, "new@example.test", &own).unwrap();
+        assert!(look_for_account(&own, "user@example.test", &mut unwatched).is_err());
+        assert!(look_for_account(&own, "new@example.test", &mut unwatched).is_ok());
+    }
+
+    /// A backup only gets its name when it can be read back, and older ones
+    /// only go then.
+    #[test]
+    fn what_cannot_be_read_back_is_no_backup() {
+        let td = tempfile::tempdir().unwrap();
+        let sources = server(&td.path().join("live"));
+        let dir = td.path().join("nightly");
+        create_in_dir(&sources, &dir, 1, &mut unwatched).unwrap();
+        let before = names(&dir);
+        // The disk goes wrong between writing and reading.
+        let error = create_in_dir(&sources, &dir, 1, &mut |phase, _| {
+            if phase == Phase::Checking {
+                bail!("read error");
+            }
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(error.is::<Damaged>(), "{error:#}");
+        assert_eq!(names(&dir), before);
+        assert!(!names(&dir).iter().any(|name| name.ends_with(".partial")));
+    }
+
+    #[test]
+    fn a_flipped_bit_is_found_when_reading_back() {
+        let td = tempfile::tempdir().unwrap();
+        let sources = server(&td.path().join("live"));
+        deliver_large(&sources.mail_root);
+        let out = td.path().join("full.tar.zst");
+        let summary = create_full(&sources, &out).unwrap();
+        let check = |expected: Summary| {
+            let scratch = tempfile::tempdir().unwrap();
+            let mut making = Making {
+                scratch: scratch.path(),
+                summary: expected,
+                watch: &mut unwatched,
+            };
+            read_back(&out, &mut making)
+        };
+        check(summary.clone()).unwrap();
+        // Something is missing.
+        let more = Summary {
+            files: summary.files + 1,
+            ..summary.clone()
+        };
+        assert!(check(more).is_err());
+        let whole = fs::read(&out).unwrap();
+        // In a message that does not compress, only the checksum knows.
+        let mut data = whole.clone();
+        let middle = data.len() / 2;
+        data[middle] ^= 1;
+        fs::write(&out, &data).unwrap();
+        assert!(check(summary.clone()).is_err());
+        let error = restore_account_from(
+            &out,
+            &sources.mail_root,
+            "user@example.test",
+            "user@example.test",
+            true,
+            &mut unwatched,
+        );
+        assert!(error.is_err());
+        fs::write(&out, &whole[..whole.len() - 1]).unwrap();
+        assert!(check(summary).is_err());
+    }
+
+    #[test]
+    fn only_backups_are_listed_the_newest_first() {
+        let td = tempfile::tempdir().unwrap();
+        let dir = td.path();
+        for name in [
+            "rmail-20260101-031500.tar.zst",
+            "rmail-20260102-031500.tar.zst",
+            "rmail-20260103-031500.partial",
+            "notes.txt",
+        ] {
+            fs::write(dir.join(name), b"x").unwrap();
+        }
+        fs::create_dir(dir.join("rmail-dir.tar.zst")).unwrap();
+        std::os::unix::fs::symlink("/etc/hostname", dir.join("rmail-link.tar.zst")).unwrap();
+        let listed = list(dir).unwrap();
+        let names: Vec<_> = listed.iter().map(|(name, ..)| name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "rmail-20260102-031500.tar.zst",
+                "rmail-20260101-031500.tar.zst"
+            ]
+        );
+        assert!(list(&dir.join("none")).is_err());
     }
 }
