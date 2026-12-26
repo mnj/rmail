@@ -902,11 +902,8 @@ fn settings_view_sync(db_path: &str) -> Result<serde_json::Value> {
     Ok(view)
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    #[cfg(unix)]
-    rmail_common::runtime::survive_hangup()?;
-    rmail_common::logfile::record_exit(run().await)
+fn main() -> Result<()> {
+    rmail_common::runtime::serve(run())
 }
 
 async fn run() -> Result<()> {

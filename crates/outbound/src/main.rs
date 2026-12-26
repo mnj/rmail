@@ -358,11 +358,8 @@ impl ConnectionPool {
 // parses envelope metadata (X-RMail-Envelope-From/To) and performs a minimal SMTP conversation
 // to the recipient domain. Failures are moved to failed/ for manual inspection / retry.
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    #[cfg(unix)]
-    rmail_common::runtime::survive_hangup()?;
-    rmail_common::logfile::record_exit(run().await)
+fn main() -> anyhow::Result<()> {
+    rmail_common::runtime::serve(run())
 }
 
 async fn run() -> anyhow::Result<()> {
