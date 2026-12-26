@@ -1236,9 +1236,22 @@ pub(crate) fn with_folder<T>(
     mailbox: &str,
     read: impl FnOnce(&Connection, &Folder) -> Result<T>,
 ) -> Result<(Folder, T)> {
-    let name = normalize_mailbox_name(mailbox)?;
     let conn = open_account(maildir_root, domain, localpart)?;
-    read_folder(&conn, maildir_root, domain, localpart, &name, read)
+    with_folder_on(&conn, maildir_root, domain, localpart, mailbox, read)
+}
+
+/// The same with a connection that the caller has already: another one may not
+/// be free while it is held. It must not be in a transaction.
+pub(crate) fn with_folder_on<T>(
+    conn: &Connection,
+    maildir_root: &Path,
+    domain: &str,
+    localpart: &str,
+    mailbox: &str,
+    read: impl FnOnce(&Connection, &Folder) -> Result<T>,
+) -> Result<(Folder, T)> {
+    let name = normalize_mailbox_name(mailbox)?;
+    read_folder(conn, maildir_root, domain, localpart, &name, read)
 }
 
 fn read_folder<T>(

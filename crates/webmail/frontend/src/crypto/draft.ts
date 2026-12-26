@@ -31,6 +31,18 @@ export function protectionOf(draft: Draft, signedInside = false): Protection {
   return { security, technology: protection.startsWith('smime') ? 'smime' : 'pgp' };
 }
 
+/**
+ * How an answer starts. What came encrypted is answered signed and encrypted,
+ * the same way, by a user who has a key for that; `have` is null while that is
+ * not known, and then it is not left open without a word. All else is up to
+ * the user, as there is no setting for it.
+ */
+export function protectionOfAnswer({ protection }: Pick<MessageDetail, 'protection'>, have: Technology[] | null): Protection {
+  const technology: Technology | null = protection === 'smime-encrypted' ? 'smime' : protection === 'pgp-encrypted' || protection === 'pgp-inline' ? 'pgp' : null;
+  const answers = technology !== null && (have === null || have.includes(technology));
+  return answers ? { security: 'sign-encrypt', technology } : { security: 'none', technology: null };
+}
+
 const words: Record<Chosen, string> = { none: 'not to be signed', sign: 'to be signed', encrypt: 'to be encrypted', 'sign-encrypt': 'to be signed and encrypted', ask: '' };
 
 /** What to say when another program changed the draft: it does not take over what was chosen. */

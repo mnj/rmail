@@ -1957,11 +1957,14 @@ under **Encryption** in webmail. Nothing needs enabling.
 - When a draft is open in two windows and one chooses more protection, or sends it so, the other sends
   nothing before its user has been told. A page that was loaded before an update that brought this
   cannot send a draft that is to be signed or encrypted; it asks to be loaded again.
+- An answer to an encrypted message starts as "Sign and encrypt", with the same kind of key, when the
+  user has one. Every other message starts as "Not signed"; there is no setting for that.
 - A draft is stored unencrypted until the message is sent, also that of a message to be encrypted;
   webmail says so beside the choice. The draft goes away when the message is sent. While the mailbox
   is busy that is tried again for about half an hour, as is keeping the copy in Sent, and the user is
   told what is still open. What the classifier does in the background (search by meaning,
-  learning folders, labels) leaves out a draft that is to be encrypted, in whichever folder it is.
+  learning folders, labels) leaves out a draft that is to be encrypted, in whichever folder it is,
+  and the **Assist** menu (summary, labels, dates) does nothing with one, whichever model is used.
   When another program has saved drafts while webmail knows of one to be encrypted, it cannot be
   told for sure which one that became, and all of those are left out, until 30 days after that one
   was missed. One that was changed elsewhere is read like other mail when nobody opened it in webmail
@@ -2100,6 +2103,8 @@ logged as `held_entry_damaged` and left in place.
 
 A copy of each sent message (including Bcc) is saved to Sent; replies mark the original
 `\Answered` and forwards `$Forwarded`. Drafts are saved to Drafts and can be reopened and sent.
+A draft stays from the address it was saved with. When that is not one of the user's any more (an
+alias was removed, say), webmail says so and sends nothing until they have chosen another one.
 
 ### Writing suggestions (AI)
 

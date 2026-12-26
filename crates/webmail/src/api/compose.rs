@@ -29,6 +29,8 @@ use crate::{busy, message_body};
 const MAX_RECIPIENTS: usize = 100;
 /// Largest signature kept (it may hold a small inline logo).
 const MAX_SIGNATURE_BYTES: usize = 256 * 1024;
+/// Longest From header taken over from a draft that is not the user's own.
+const MAX_FROM_BYTES: usize = 1000;
 /// Address suggestions returned for one query.
 const MAX_SUGGESTIONS: usize = 8;
 /// Sent messages searched for the copy of a scheduled message on cancel.
@@ -115,6 +117,10 @@ struct ComposeRequest {
     /// The identity to send as; the account's own address by default.
     #[serde(default)]
     identity_id: Option<String>,
+    /// Who a draft is from as long as that is none of the user's addresses (any
+    /// more): it stays so until they choose. Nothing is sent from it.
+    #[serde(default)]
+    draft_from: Option<String>,
     #[serde(default)]
     in_reply_to: Option<String>,
     #[serde(default)]
@@ -221,11 +227,13 @@ fn chosen_before(
     draft.chosen(drafts, message, wanted.chosen.is_none())
 }
 
-/// The user's identities (creating the default one the first time).
+/// The user's identities (creating the default one the first time), without
+/// those whose address is not theirs any more: nothing can be sent from there.
 fn load_identities(state: &Shared, session: &Session) -> anyhow::Result<Vec<identity::Identity>> {
     let conn =
         rmail_common::jmap::store::open(&state.mail_root, &session.domain, &session.localpart)?;
-    identity::list(&conn, &session.address)
+    let all = identity::list(&conn, &session.address)?;
+    identity::still_theirs(&state.db_path, &session.address, all)
 }
 
 /// `Name <address>`, or the bare address without a name.
@@ -255,7 +263,11 @@ fn sender(
             identities
                 .iter()
                 .find(|identity| identity.id == id)
-                .ok_or_else(|| anyhow::anyhow!("no such identity"))?,
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "The address this message is from is not yours any more: choose another one"
+                    )
+                })?,
         ),
         None => identities
             .iter()
@@ -268,6 +280,29 @@ fn sender(
         ),
         None => (session.address.clone(), session.address.clone()),
     })
+}
+
+/// The From header of a draft that is from none of the user's addresses, as it
+/// was before. `None` when it is from one, or from nobody.
+fn foreign_sender(
+    state: &Shared,
+    session: &Session,
+    input: &ComposeRequest,
+) -> anyhow::Result<Option<String>> {
+    let Some(from) = &input.draft_from else {
+        return Ok(None);
+    };
+    if let Some(id) = &input.identity_id
+        && load_identities(state, session)?
+            .iter()
+            .any(|identity| identity.id == *id)
+    {
+        return Ok(None);
+    }
+    let first = rmail_common::jmap::address::parse(from).into_iter().next();
+    Ok(first
+        .map(|address| mailbox(address.name.as_deref().unwrap_or_default(), &address.email))
+        .filter(|from| from.len() <= MAX_FROM_BYTES && compose::bare_address(from).is_ok()))
 }
 
 /// Turn the request into a message from the signed-in user; also returns
@@ -608,14 +643,21 @@ async fn save_draft(app: State<Shared>, headers: HeaderMap, body: Body) -> Respo
         Ok(body) => body,
         Err(response) => return *response,
     };
-    let Ok(input) = serde_json::from_slice::<ComposeRequest>(&body.bytes) else {
+    let Ok(mut input) = serde_json::from_slice::<ComposeRequest>(&body.bytes) else {
         return rejected(StatusCode::BAD_REQUEST, "invalid json");
     };
     let result = blocking(move || {
         // Drafts are kept as written; signing and encrypting is for sending,
         // and until then the draft says which.
         let wanted = Wanted::of(&input);
+        let foreign = foreign_sender(&state, &session, &input)?;
+        if foreign.is_some() {
+            input.identity_id = None;
+        }
         let (mut message, _, _, previous) = outgoing(&state, &session, input)?;
+        if let Some(from) = foreign {
+            message.from = from;
+        }
         message.entity = None;
         let mut draft = compose::build(&message, true, None)?.bytes;
         let (mut chosen, mut missed) = (wanted.chosen, None);
