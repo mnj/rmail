@@ -52,6 +52,10 @@ fn has_admin(conn: &Connection) -> Result<bool> {
 /// A new setup code when there is no admin account yet, for the console to
 /// log when it starts. Earlier codes stop working.
 pub fn start(conn: &mut Connection) -> Result<Option<String>> {
+    // Nothing is written on most servers, so this waits for nobody there.
+    if has_admin(conn)? && settings::get_string(conn, CODE_KEY)?.is_none() {
+        return Ok(None);
+    }
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let code = (!has_admin(&tx)?).then(new_code);
     match &code {

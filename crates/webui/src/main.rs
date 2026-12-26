@@ -11,6 +11,7 @@ use rand::rngs::OsRng;
 use rmail_common::config::Config;
 use rmail_common::net::bind_tcp_listener_with_config;
 use rmail_common::runtime::GracefulShutdown;
+use rmail_common::startup::Startup;
 use rmail_queue_manager::spool::Spool;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -901,23 +902,15 @@ fn settings_view_sync(db_path: &str) -> Result<serde_json::Value> {
     Ok(view)
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    #[cfg(unix)]
-    rmail_common::runtime::survive_hangup()?;
-    rmail_common::logfile::record_exit(run().await)
+fn main() -> Result<()> {
+    rmail_common::runtime::serve(run())
 }
 
 async fn run() -> Result<()> {
-    let cfg_path =
-        std::env::var("RMAIL_CONFIG").unwrap_or_else(|_| "config/example.toml".to_string());
-    let cfg = Config::load(&cfg_path).with_context(|| format!("loading {cfg_path}"))?;
-    rmail_common::runtime::set_log_level(cfg.global.log_level.as_deref());
+    let startup = Startup::from_environment("web")?;
+    let cfg_path = startup.config_path().to_string();
+    let cfg = startup.load_config()?;
     let mail_root = PathBuf::from(&cfg.global.mail_root);
-    rmail_common::logfile::open(&mail_root, "web")?;
-    if let Err(error) = rmail_common::settings::record_service_start(&cfg, "web") {
-        web_log!("warn", "service_state_failed", { "error": format!("{error:#}") });
-    }
     let _metrics_task = rmail_common::metrics::spawn_prometheus_snapshot_task(&mail_root, "web")?;
     let bind_addrs = cfg.global.admin_listeners();
     let tls = rmail_common::tls::web_tls_channel(&cfg.global, "web admin")?;
@@ -940,9 +933,7 @@ async fn run() -> Result<()> {
         .filter(|url| !url.trim().is_empty());
     state.secure_cookies = tls_active || cfg.global.tls.web_http_only;
     // A persistent key keeps admins signed in across restarts.
-    let mut conn = rmail_common::settings::open(&cfg.global.db_path)?;
-    state.session_key =
-        rmail_common::settings::internal_secret(&mut conn, "admin_session_key")?.into_bytes();
+    state.session_key = startup.secret("admin_session_key")?.into_bytes();
     state.setup_hosts = cfg
         .global
         .hostname
@@ -969,14 +960,15 @@ async fn run() -> Result<()> {
             );
         }
     }
-    if let Some(code) = rmail_common::admin_setup::start(&mut conn)? {
+    let setup_code = startup.with_database(|db| {
+        rmail_common::admin_setup::start(&mut rmail_common::settings::open(db)?)
+    })?;
+    if let Some(code) = setup_code {
         web_log!("warn", "admin_setup_mode", { "setup_code": code, "reason": "no admin account exists; open the console on this machine and enter the setup code (also shown by `rmail_ctl setup-code`)" });
     }
     // What the console sends is signed like all other mail.
     rmail_common::dkim::use_database(&cfg.global.db_path);
-    if let Some(db) = &state.db_path
-        && let Err(error) = rmail_common::checkup::guide::start(Path::new(db))
-    {
+    if let Err(error) = startup.with_database(rmail_common::checkup::guide::start) {
         web_log!("warn", "setup_guide_not_prepared", { "error": format!("{error:#}") });
     }
     if let Some(db) = &state.db_path {
@@ -1023,6 +1015,7 @@ async fn run() -> Result<()> {
         );
     }
     rmail_common::heartbeat::spawn(&mail_root, "web");
+    startup.ready();
     rmail_common::runtime::wait_for_shutdown_signal().await?;
     web_log!("info", "shutdown_requested", { "active_requests": shutdown.active_sessions() });
     state.checkup.stop();

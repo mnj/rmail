@@ -11,9 +11,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use rmail_common::config::Config;
 use rmail_common::net::{TcpListenerConfig, bind_tcp_listener_with_config};
 use rmail_common::runtime::GracefulShutdown;
+use rmail_common::startup::Startup;
 use rmail_common::tracking::TrackingHub;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
@@ -107,18 +107,13 @@ impl SmtpService {
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    #[cfg(unix)]
-    rmail_common::runtime::survive_hangup()?;
-    rmail_common::logfile::record_exit(run().await)
+fn main() -> Result<()> {
+    rmail_common::runtime::serve(run())
 }
 
 async fn run() -> Result<()> {
-    let cfg_path =
-        std::env::var("RMAIL_CONFIG").unwrap_or_else(|_| "config/example.toml".to_string());
-    let cfg = Config::load(&cfg_path).context(format!("loading {}", cfg_path))?;
-    rmail_common::runtime::set_log_level(cfg.global.log_level.as_deref());
+    let startup = Startup::from_environment("smtpd")?;
+    let cfg = startup.load_config()?;
     rmail_common::proxy::set_trusted_networks(&cfg.security.proxy_protocol_trusted_networks)
         .context("security.proxy_protocol_trusted_networks")?;
     memory::set_limit(cfg.security.max_message_bytes);
@@ -131,12 +126,8 @@ async fn run() -> Result<()> {
         std::sync::atomic::Ordering::Relaxed,
     );
     rmail_common::dkim::use_database(&cfg.global.db_path);
-    if let Err(error) = rmail_common::settings::record_service_start(&cfg, "smtpd") {
-        smtp_log!("warn", "service_state_failed", { "error": format!("{error:#}") });
-    }
 
     let mail_root = cfg.global.mail_root.clone();
-    rmail_common::logfile::open(std::path::Path::new(&mail_root), "smtpd")?;
     let tracking = Arc::new(TrackingHub::start_with_config(
         std::path::Path::new(&mail_root),
         "smtpd",
@@ -151,14 +142,7 @@ async fn run() -> Result<()> {
     )?;
     // SQLite DB is the authoritative source for mailboxes and catchalls
     let db_path = cfg.global.db_path.clone();
-    let srs_key = rmail_common::settings::open(&db_path)
-        .and_then(|mut conn| rmail_common::settings::internal_secret(&mut conn, "srs_key"))
-        .context("loading the SRS key")?;
-    let _ = SRS_KEY.set(srs_key.into_bytes());
-    if let Err(e) = rmail_common::db::init_db(&db_path) {
-        smtp_log!("error", "database_initialization_failed", { "path": db_path, "error": e.to_string() });
-        std::process::exit(1);
-    }
+    let _ = SRS_KEY.set(startup.secret("srs_key")?.into_bytes());
 
     // Earlier versions set quarantined mail aside where no client could see
     // it; file what is still there in the recipients' Junk folders.
@@ -201,10 +185,10 @@ async fn run() -> Result<()> {
 
     let security = Arc::new(cfg.security.clone());
     let greylist_task = if security.greylist_enabled {
-        Some(rmail_common::greylist::spawn_persistence(
-            std::path::PathBuf::from(&db_path),
-            Duration::from_secs(security.greylist_persist_interval_secs.max(1)),
-        )?)
+        let interval = Duration::from_secs(security.greylist_persist_interval_secs.max(1));
+        Some(startup.with_database(|db| {
+            rmail_common::greylist::spawn_persistence(db.to_path_buf(), interval)
+        })?)
     } else {
         None
     };
@@ -264,6 +248,7 @@ async fn run() -> Result<()> {
     )?;
 
     rmail_common::heartbeat::spawn(std::path::Path::new(&cfg.global.mail_root), "smtpd");
+    startup.ready();
     rmail_common::runtime::wait_for_shutdown_signal().await?;
     smtp_log!("info", "shutdown_requested", { "active_sessions": shutdown.active_sessions() });
     shutdown.request();

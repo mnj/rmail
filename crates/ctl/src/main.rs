@@ -2435,9 +2435,7 @@ fn take_restart_request(file: &str) -> Result<Vec<&'static str>> {
 
 fn apply_restart_request(file: &str) -> Result<()> {
     let units = take_restart_request(file)?;
-    for unit in &units {
-        run_systemctl("restart", unit, false)?;
-    }
+    run_systemctl_for_all("restart", &units, false)?;
     confirm_running(&units)
 }
 
@@ -2470,18 +2468,16 @@ fn restart_for_tls() -> Result<()> {
 
 fn run_service_action(action: &str, opts: ServiceCommandOptions) -> Result<()> {
     let units = selected_units(&opts, action == "stop")?;
-    for unit in &units {
-        run_systemctl(action, unit, opts.dry_run)?;
-    }
+    run_systemctl_for_all(action, &units, opts.dry_run)?;
     if action == "stop" || opts.dry_run {
         return Ok(());
     }
     confirm_running(&units)
 }
 
-/// Whether `units`, started just now, still run. systemd reports success as
-/// soon as the process exists, before it has read its settings or bound a
-/// port.
+/// Whether `units`, started just now, still run. systemd reports success when
+/// a service says that it has started; units of the administrator's own may be
+/// of a kind where it does so as soon as the process exists.
 fn confirm_running(units: &[&str]) -> Result<()> {
     if units.is_empty() {
         return Ok(());
@@ -2588,12 +2584,37 @@ fn reload_services(opts: ServiceCommandOptions) -> Result<()> {
             Ok(s) if s.success() => println!("reloaded {unit}"),
             Ok(_) | Err(_) => {
                 eprintln!("reload unsupported or failed for {unit}; restarting");
-                run_systemctl("restart", unit, false)?;
                 restarted.push(unit);
             }
         }
     }
+    run_systemctl_for_all("restart", &restarted, false)?;
     confirm_running(&restarted)
+}
+
+/// Do `action` to all `units`. One that fails, because it cannot start for
+/// example, does not keep the others from their turn.
+fn run_systemctl_for_all(action: &str, units: &[&str], dry_run: bool) -> Result<()> {
+    each_unit(units, |unit| run_systemctl(action, unit, dry_run))
+}
+
+fn each_unit(units: &[&str], mut run: impl FnMut(&str) -> Result<()>) -> Result<()> {
+    let mut failed = Vec::new();
+    let mut errors = Vec::new();
+    for unit in units {
+        if let Err(error) = run(unit) {
+            failed.push(format!("-u {unit}"));
+            errors.push(format!("{error:#}"));
+        }
+    }
+    if failed.is_empty() {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "{}. To see why: sudo journalctl -n 30 {}",
+        errors.join("; "),
+        failed.join(" ")
+    )
 }
 
 fn run_systemctl(action: &str, unit: &str, dry_run: bool) -> Result<()> {
@@ -3048,6 +3069,23 @@ mod message_tests {
     }
 
     #[test]
+    fn a_service_that_does_not_start_keeps_no_other_from_starting() {
+        let units = ["rmail_smtpd.service", "rmail_imapd.service"];
+        let mut asked = Vec::new();
+        let result = each_unit(&units, |unit| {
+            asked.push(unit.to_string());
+            anyhow::ensure!(unit != "rmail_smtpd.service", "{unit} failed");
+            Ok(())
+        });
+        assert_eq!(asked, units);
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "rmail_smtpd.service failed. To see why: sudo journalctl -n 30 -u rmail_smtpd.service"
+        );
+        assert!(each_unit(&units, |_| Ok(())).is_ok());
+    }
+
+    #[test]
     fn only_an_unreachable_backup_file_is_blamed_on_its_place() {
         use std::os::unix::fs::PermissionsExt;
         if privileges::is_root() {
@@ -3127,6 +3165,29 @@ mod packaging_tests {
                 "CapabilityBoundingSet="
             };
             assert!(has(&text, bounds), "{name} needs {bounds}");
+        }
+    }
+
+    /// systemd ends a start that takes too long, and gives up on a service that
+    /// it had to start again too often in ten seconds.
+    #[test]
+    fn a_start_may_wait_for_the_database_and_is_tried_again() {
+        for name in RMAIL_SYSTEMD_UNITS {
+            let text = unit(name);
+            for line in ["Type=notify", "Restart=on-failure"] {
+                assert!(has(&text, line), "{name} needs {line}");
+            }
+            let value = |key: &str| {
+                text.lines()
+                    .find_map(|line| line.strip_prefix(key))
+                    .unwrap()
+            };
+            let minutes = value("TimeoutStartSec=").strip_suffix("min").unwrap();
+            let limit = 60 * minutes.parse::<u64>().unwrap();
+            assert!(2 * rmail_common::startup::DATABASE_WAIT.as_secs() <= limit);
+            let pause = value("RestartSec=").strip_suffix('s').unwrap();
+            assert!(5 * pause.parse::<u64>().unwrap() > 10, "{name}");
+            assert!(!text.contains("StartLimit"), "{name}");
         }
     }
 

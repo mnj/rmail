@@ -1,3 +1,4 @@
+use crate::imap_state::add_column_if_missing;
 use crate::sqlite_pool::SqliteConnection;
 use anyhow::{Context, Result};
 use rusqlite::params;
@@ -257,11 +258,18 @@ pub fn restrict_permissions_or_warn(path: &Path) {
     }
 }
 
-/// Initialize SQLite DB schema if not present
+/// Create the tables, or add what a database from an earlier version lacks.
+/// Every service does this when it starts.
 pub fn init_db<P: AsRef<Path>>(path: P) -> Result<()> {
-    let path = path.as_ref();
     let conn = Connection::open(path)?;
-    conn.pragma_update(None, "journal_mode", "WAL")?;
+    let journal: String = conn.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+    if journal != "wal" {
+        conn.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))?;
+    }
+    crate::sqlite_pool::complete_schema(&conn, ensure_schema)
+}
+
+fn ensure_schema(conn: &rusqlite::Connection) -> Result<()> {
     conn.execute_batch(
         r#"
         CREATE TABLE IF NOT EXISTS mailboxes (
@@ -497,19 +505,21 @@ pub fn init_db<P: AsRef<Path>>(path: P) -> Result<()> {
         ) WITHOUT ROWID;
         "#,
     )?;
-    ensure_outbound_columns(path)?;
-    add_column_if_missing(path, "mailboxes", "quota_bytes", "INTEGER")?;
+    // Needed by the queue manager.
+    add_column_if_missing(conn, "outbound_queue", "priority", "INTEGER DEFAULT 0")?;
+    add_column_if_missing(conn, "outbound_queue", "max_attempts", "INTEGER DEFAULT 5")?;
+    add_column_if_missing(conn, "mailboxes", "quota_bytes", "INTEGER")?;
     add_column_if_missing(
-        path,
+        conn,
         "vacation_responses",
         "contacts_only",
         "INTEGER NOT NULL DEFAULT 0",
     )?;
-    ensure_tlsrpt_policy_column(path)?;
+    add_column_if_missing(conn, "tlsrpt_counts", "policy", "TEXT NOT NULL DEFAULT ''")?;
     conn.execute_batch(crate::two_factor::SCHEMA)?;
-    crate::sieve_duplicates::ensure_schema(&conn)?;
-    crate::part_delivered::ensure_schema(&conn)?;
-    crate::journal::ensure_schema(&conn)?;
+    crate::sieve_duplicates::ensure_schema(conn)?;
+    crate::part_delivered::ensure_schema(conn)?;
+    crate::journal::ensure_schema(conn)?;
     Ok(())
 }
 
@@ -1080,19 +1090,11 @@ pub fn vacation_claim_reply<P: AsRef<Path>>(
     Ok(changed == 1)
 }
 
-/// Databases from before reports named the applied policy lack its column.
-/// Checked where the table is used too: the outbound worker may start before
-/// the service that migrates the database.
-fn ensure_tlsrpt_policy_column(path: &Path) -> Result<()> {
-    add_column_if_missing(path, "tlsrpt_counts", "policy", "TEXT NOT NULL DEFAULT ''")
-}
-
 /// Add `rows` to the persisted TLS-RPT counters in one transaction.
 pub fn add_tlsrpt_counts<P: AsRef<Path>>(
     path: P,
     rows: &[crate::tlsrpt::CounterRow],
 ) -> Result<()> {
-    ensure_tlsrpt_policy_column(path.as_ref())?;
     let mut conn = Connection::open(path)?;
     let tx = conn.transaction()?;
     {
@@ -1127,7 +1129,6 @@ pub fn tlsrpt_rows<P: AsRef<Path>>(
     day: &str,
     domain: &str,
 ) -> Result<Vec<crate::tlsrpt::CounterRow>> {
-    ensure_tlsrpt_policy_column(path.as_ref())?;
     let conn = Connection::open(path)?;
     let mut stmt = conn.prepare(
         "SELECT day, domain, policy_type, mx_host, result, count, info, policy FROM tlsrpt_counts
@@ -1746,57 +1747,6 @@ pub fn mark_dmarc_events_reported<P: AsRef<Path>>(path: P, ids: &[i64]) -> Resul
     Ok(())
 }
 
-/// Ensure outbound_queue has the columns required by the queue manager (priority, max_attempts).
-pub fn ensure_outbound_columns<P: AsRef<Path>>(path: P) -> Result<()> {
-    let conn = Connection::open(path)?;
-    let mut stmt = conn.prepare("PRAGMA table_info(outbound_queue)")?;
-    let mut rows = stmt.query([])?;
-    let mut has_priority = false;
-    let mut has_max_attempts = false;
-    while let Some(r) = rows.next()? {
-        let col: String = r.get(1)?;
-        if col == "priority" {
-            has_priority = true;
-        }
-        if col == "max_attempts" {
-            has_max_attempts = true;
-        }
-    }
-    if !has_priority {
-        let _ = conn.execute(
-            "ALTER TABLE outbound_queue ADD COLUMN priority INTEGER DEFAULT 0",
-            [],
-        );
-    }
-    if !has_max_attempts {
-        let _ = conn.execute(
-            "ALTER TABLE outbound_queue ADD COLUMN max_attempts INTEGER DEFAULT 5",
-            [],
-        );
-    }
-    Ok(())
-}
-
-fn add_column_if_missing(path: &Path, table: &str, column: &str, definition: &str) -> Result<()> {
-    let conn = Connection::open(path)?;
-    let mut statement = conn.prepare(&format!("PRAGMA table_info({table})"))?;
-    let columns = statement
-        .query_map([], |row| row.get::<_, String>(1))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    if !columns.iter().any(|name| name == column)
-        && let Err(error) = conn.execute(
-            &format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"),
-            [],
-        )
-    {
-        // Another daemon starting at the same time may have been first.
-        if !error.to_string().contains("duplicate column name") {
-            return Err(error.into());
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2080,12 +2030,11 @@ mod tests {
                      ('2026-10-03', 'example.com', 'sts', 'mx.example.com', '', 3, '');",
             )
             .expect("legacy schema");
-        // The outbound worker may use the table before init_db has run.
+        init_db(&db_path).expect("migrate schema");
         let mut rows = super::tlsrpt_rows(&db_path, "2026-10-03", "example.com").expect("rows");
         assert_eq!((rows[0].count, rows[0].policy.as_str()), (3, ""));
         rows[0].policy = "mode: enforce".into();
         super::add_tlsrpt_counts(&db_path, &rows).expect("add");
-        init_db(&db_path).expect("migrate schema");
         init_db(&db_path).expect("migrating twice changes nothing");
         let rows = super::tlsrpt_rows(&db_path, "2026-10-03", "example.com").expect("rows");
         assert_eq!(
