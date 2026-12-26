@@ -187,6 +187,11 @@ pub const GROUPS: &[SettingGroup] = &[
         description: "Files too large to attach, sent from webmail as download links that expire. Anyone with a link can download the file until then. Changes apply without a restart.",
     },
     SettingGroup {
+        id: "alerts",
+        label: "Alerts",
+        description: "Messages to you when something on the server breaks. Managed on the Alerts page; changes apply without a restart.",
+    },
+    SettingGroup {
         id: "monitoring",
         label: "Monitoring",
         description: "What counts as a healthy server on the Overview and System pages and in /readyz.",
@@ -1666,6 +1671,40 @@ pub const SETTINGS: &[SettingSpec] = &[
         LIVE,
     ),
     spec(
+        "alerts.enabled",
+        "alerts",
+        "Send alerts",
+        "One message when something breaks, a reminder each day while it lasts, and one when it is over.",
+        SettingKind::Bool,
+        LIVE,
+    ),
+    spec(
+        "alerts.email",
+        "alerts",
+        "Email to",
+        "Name at least one address at another provider. One on this server gets its alerts even when sending is broken, but nobody can read them there while the server is down.",
+        SettingKind::List,
+        LIVE,
+    ),
+    spec(
+        "alerts.webhook_url",
+        "alerts",
+        "Webhook",
+        "An HTTPS address that takes a JSON message, for a chat or a service that calls you. It does not depend on mail. Addresses in your own network are allowed; the certificate has to be from a public authority, and a redirect is not followed.",
+        SettingKind::Secret,
+        LIVE,
+    ),
+    spec(
+        "alerts.about",
+        "alerts",
+        "Tell me about",
+        "important: stopped services, a full disk, the certificate, backups, mail that waits, and every problem the security check finds. all: its warnings as well.",
+        SettingKind::Choice {
+            options: &["important", "all"],
+        },
+        LIVE,
+    ),
+    spec(
         "global.expected_services",
         "monitoring",
         "Services that should be running",
@@ -1951,6 +1990,16 @@ pub fn backup_upload(conn: &Connection) -> Result<crate::config::BackupUploadCon
     serde_json::from_value(section).context("invalid backup upload settings")
 }
 
+pub fn alerts(conn: &Connection) -> Result<crate::config::AlertsConfig> {
+    let stored = load_all(conn)?;
+    let tree = unflatten(stored.iter().filter(|(key, _)| key.starts_with("alerts.")));
+    let section = tree
+        .pointer("/alerts")
+        .cloned()
+        .unwrap_or_else(|| Value::Object(Map::new()));
+    serde_json::from_value(section).context("invalid alert settings")
+}
+
 pub fn oidc(conn: &Connection) -> Result<crate::config::OidcConfig> {
     let stored = load_all(conn)?;
     let tree = unflatten(stored.iter().filter(|(key, _)| key.starts_with("oidc.")));
@@ -2219,6 +2268,7 @@ pub fn validate_semantics(config: &Config) -> Result<()> {
     crate::compose_ai::validate_config(&config.compose_ai)?;
     crate::oidc::validate_config(&config.oidc)?;
     crate::offsite::validate_config(&config.backup_upload)?;
+    crate::alerts::validate_config(&config.alerts)?;
     Ok(())
 }
 
@@ -3016,6 +3066,7 @@ mod tests {
                         | "backup_upload.s3_secret_access_key"
                         | "backup_upload.azure_key"
                         | "backup_upload.azure_sas"
+                        | "alerts.webhook_url"
                 )
                 || spec.key.starts_with("global.listeners.")
             {

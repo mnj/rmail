@@ -393,6 +393,8 @@ pub struct Local {
     pub dmarc_reports: Fact<Vec<DomainSummary>>,
     pub unrecorded_feedback: Fact<Vec<Unrecorded>>,
     pub backups: Fact<Backups>,
+    /// Where alerts did not arrive, and why.
+    pub undelivered_alerts: Fact<Vec<(String, String)>>,
     pub disks: Vec<Fact<Disk>>,
     pub files: Fact<Files>,
     pub queue: Fact<Queue>,
@@ -517,6 +519,7 @@ impl Local {
         // Made when a relay first refuses.
         let refusals = ask!(known(refusals(&conn)));
         let backups = ask!(backups(&conn, &of_database));
+        let undelivered_alerts = ask!(known(crate::alerts::undelivered(&conn)));
         let unrecorded_feedback = ask!(required(crate::feedback::unrecorded_in(
             &conn,
             now - FEEDBACK_DAYS * DAY,
@@ -565,6 +568,7 @@ impl Local {
             dmarc_reports,
             unrecorded_feedback,
             backups,
+            undelivered_alerts,
             disks: disks(mail_root, db),
             files,
             queue: queue.map_err(|error| format!("{error:#}")),

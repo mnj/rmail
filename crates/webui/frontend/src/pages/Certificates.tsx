@@ -1,10 +1,9 @@
-import { useEffect, useState } from 'react';
-import { AlertTriangle, FlaskConical, RefreshCw, Save, ShieldCheck } from 'lucide-react';
-import { api, Certificates, Setting, SettingsView } from '../api';
-import { Empty, ErrorBanner, formatDate, formatRelative, invalidate, Panel, useFeedback, useResource, useUnsavedChanges } from '../ui';
-import { RestartNotice, SettingControl, settingIds } from './Settings';
-
-type Drafts = Record<string, unknown>;
+import { useEffect } from 'react';
+import { AlertTriangle, FlaskConical, RefreshCw, ShieldCheck } from 'lucide-react';
+import { api, Certificates, Setting } from '../api';
+import { Empty, ErrorBanner, formatDate, formatRelative, invalidate, Panel, useFeedback, useResource } from '../ui';
+import { SaveBar, SettingRows, useGroupSettings } from './SettingRows';
+import { RestartNotice } from './Settings';
 
 export const caLabels: Record<string, string> = {
   letsencrypt: "Let's Encrypt",
@@ -96,10 +95,7 @@ export function RunLog({ view }: { view: Certificates }) {
 export function CertificatesPage() {
   const { run, confirm, notify } = useFeedback();
   const overview = useResource(() => api<Certificates>('/api/certificates'), [], 30000);
-  const settingsView = useResource(() => api<SettingsView>('/api/settings'), [], undefined, 'settings');
-  const [drafts, setDrafts] = useState<Drafts>({});
-  useUnsavedChanges(Object.keys(drafts).length);
-  const [saving, setSaving] = useState(false);
+  const settings = useGroupSettings('acme', 'Certificate settings saved');
   const view = overview.data;
   const running = Boolean(view?.running);
 
@@ -118,39 +114,23 @@ export function CertificatesPage() {
   if (overview.error) return <ErrorBanner error={overview.error} />;
   if (!view) return <Empty>Loading certificates…</Empty>;
 
-  const settings = settingsView.data ? settingsView.data.settings.filter((setting) => setting.group === 'acme') : [];
-  const byKey = new Map(settings.map((setting) => [setting.key, setting]));
-  const value = (key: string) => {
-    if (key in drafts) return drafts[key] ?? byKey.get(key)?.default;
-    const setting = byKey.get(key);
-    return setting?.value ?? setting?.default;
-  };
-  const shown = visibleKeys(value).map((key) => byKey.get(key)).filter((setting): setting is Setting => Boolean(setting));
-  const dirtyKeys = Object.keys(drafts);
-
-  const change = (setting: Setting, next: unknown) => {
-    setDrafts((current) => {
-      const updated = { ...current };
-      const original = setting.kind.type === 'secret' ? undefined : setting.value;
-      if (JSON.stringify(next) === JSON.stringify(original) || (setting.kind.type === 'secret' && next === '')) delete updated[setting.key];
-      else updated[setting.key] = next;
-      return updated;
-    });
-  };
+  const { value } = settings;
 
   async function save() {
-    setSaving(true);
-    const changes = Object.fromEntries(dirtyKeys.map((key) => [key, drafts[key]]));
-    const ok = await run(async () => {
-      const updated = await api<SettingsView>('/api/settings', 'PUT', { changes });
-      settingsView.setData(updated);
-      setDrafts({});
-    }, 'Certificate settings saved');
-    setSaving(false);
-    if (ok) {
-      overview.reload();
-      invalidate('settings');
+    if (await settings.save()) overview.reload();
+  }
+
+  function help(setting: Setting): string {
+    if (setting.key === 'acme.challenge' && value('acme.challenge') === 'http-01') {
+      return view!.http_listeners.length
+        ? `${setting.help} Plain HTTP is served on ${view!.http_listeners.join(', ')}.`
+        : `${setting.help} No plain HTTP listener is configured (Settings → Listeners → Plain HTTP).`;
     }
+    const domains = value('acme.domains');
+    if (setting.key === 'acme.domains' && (!Array.isArray(domains) || domains.length === 0)) {
+      return `${setting.help} Currently: ${view!.names.join(', ') || 'the system hostname'}.`;
+    }
+    return setting.help;
   }
 
   async function issue(dryRun: boolean) {
@@ -185,12 +165,12 @@ export function CertificatesPage() {
           </p>
         </div>
         <div className="heroActions">
-          <button className="button" onClick={() => issue(true)} disabled={running || dirtyKeys.length > 0} title={dirtyKeys.length ? 'Save your changes first' : 'Issue a test certificate without installing it'}><FlaskConical size={16} />Test</button>
-          <button className="button primary" onClick={() => issue(false)} disabled={running || !view.enabled || dirtyKeys.length > 0} title={dirtyKeys.length ? 'Save your changes first' : undefined}><RefreshCw size={16} className={running ? 'spin' : ''} />{running ? 'Requesting…' : view.certificate ? 'Renew now' : 'Request certificate'}</button>
+          <button className="button" onClick={() => issue(true)} disabled={running || settings.dirty > 0} title={settings.dirty ? 'Save your changes first' : 'Issue a test certificate without installing it'}><FlaskConical size={16} />Test</button>
+          <button className="button primary" onClick={() => issue(false)} disabled={running || !view.enabled || settings.dirty > 0} title={settings.dirty ? 'Save your changes first' : undefined}><RefreshCw size={16} className={running ? 'spin' : ''} />{running ? 'Requesting…' : view.certificate ? 'Renew now' : 'Request certificate'}</button>
         </div>
       </div>
 
-      {settingsView.data && <RestartNotice view={settingsView.data} onRestarted={settingsView.reload} />}
+      {settings.view.data && <RestartNotice view={settings.view.data} onRestarted={settings.view.reload} />}
       {view.names_error && view.enabled && <div className="banner"><AlertTriangle size={16} /> {view.names_error}</div>}
       {view.warnings.map((warning) => (
         <div className="notice warn" key={warning}><AlertTriangle size={18} /><p>{warning}</p></div>
@@ -206,43 +186,10 @@ export function CertificatesPage() {
       </section>
 
       <Panel title="Configuration" subtitle="Changes apply to the next request; no restart needed." actions={<ShieldCheck size={18} className="muted" />}>
-        <ErrorBanner error={settingsView.error} />
-        <div className="settingRows">
-          {shown.map((setting) => {
-            const draft = setting.key in drafts;
-            let help = setting.help;
-            if (setting.key === 'acme.challenge' && value('acme.challenge') === 'http-01') {
-              help = view.http_listeners.length
-                ? `${help} Plain HTTP is served on ${view.http_listeners.join(', ')}.`
-                : `${help} No plain HTTP listener is configured (Settings → Listeners → Plain HTTP).`;
-            }
-            const domains = value('acme.domains');
-            if (setting.key === 'acme.domains' && (!Array.isArray(domains) || domains.length === 0)) {
-              help = `${help} Currently: ${view.names.join(', ') || 'the system hostname'}.`;
-            }
-            return (
-              <div className={`settingRow ${draft ? 'dirty' : ''}`} key={setting.key}>
-                <div className="settingInfo">
-                  <strong><span id={settingIds(setting).label}>{setting.label}</span>{draft && <span className="badge dirty">unsaved</span>}</strong>
-                  <div id={settingIds(setting).help}>{help && <p>{help}</p>}</div>
-                </div>
-                <div className="settingControl">
-                  <SettingControl setting={setting} value={draft ? (drafts[setting.key] ?? undefined) : (setting.value ?? undefined)} onChange={(next) => change(setting, next)} labels={choiceLabels[setting.key]} />
-                  {draft && <button className="linkButton" onClick={() => setDrafts((all) => { const next = { ...all }; delete next[setting.key]; return next; })}>Undo</button>}
-                </div>
-              </div>
-            );
-          })}
-        </div>
+        <SettingRows settings={settings} keys={visibleKeys(value)} help={help} labels={choiceLabels} />
       </Panel>
 
-      {dirtyKeys.length > 0 && (
-        <div className="saveBar" role="region" aria-label="Unsaved changes">
-          <span><strong>{dirtyKeys.length}</strong> unsaved change{dirtyKeys.length === 1 ? '' : 's'}</span>
-          <button className="button" onClick={() => setDrafts({})} disabled={saving}>Discard</button>
-          <button className="button primary" onClick={save} disabled={saving}><Save size={16} />{saving ? 'Saving…' : 'Save changes'}</button>
-        </div>
-      )}
+      <SaveBar settings={settings} onSave={save} />
     </div>
   );
 }

@@ -346,6 +346,9 @@ pub struct Config {
     /// Copies of the nightly backups kept off the machine.
     #[serde(default)]
     pub backup_upload: BackupUploadConfig,
+    /// Messages to the administrator when something needs attention.
+    #[serde(default)]
+    pub alerts: AlertsConfig,
     /// Revision of the database-managed settings this config was built from.
     /// Zero when the config came from a file only.
     #[serde(skip)]
@@ -1375,6 +1378,33 @@ fn default_files_max_file_mb() -> u64 {
 pub struct ActiveSyncConfig {
     #[serde(default)]
     pub enabled: bool,
+}
+
+/// Whom to tell when something on the server breaks. Off until the admin
+/// says where to.
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq, Default)]
+pub struct AlertsConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub email: Vec<String>,
+    /// All of it is secret: with most services, whoever has the address can
+    /// write there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webhook_url: Option<SecretString>,
+    #[serde(default)]
+    pub about: AlertsAbout,
+}
+
+#[derive(Debug, Default, Deserialize, Serialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum AlertsAbout {
+    /// What stops mail or loses it, and whatever the security check calls a
+    /// problem.
+    #[default]
+    Important,
+    /// Its warnings as well.
+    All,
 }
 
 /// Where nightly backups are copied: S3-compatible storage (AWS, Google

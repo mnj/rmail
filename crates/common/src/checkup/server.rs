@@ -72,6 +72,7 @@ pub(super) fn checks(local: &Local, probes: Option<&Probes>) -> Vec<Check> {
     checks.push(passwords(local));
     checks.push(backup(local));
     checks.push(offsite(local));
+    checks.push(alerts(local));
     checks.extend(disks(local));
     checks.push(files(local));
     checks.push(queue(local));
@@ -123,6 +124,7 @@ fn data_readable(local: &Local) -> Check {
         ("two-factor sign-in", local.admin_two_factor.as_ref().err()),
         ("the last renewal", local.renewal.as_ref().err()),
         ("the record of backups", local.backups.as_ref().err()),
+        ("the alerts", local.undelivered_alerts.as_ref().err()),
         ("the DMARC reports", local.dmarc_reports.as_ref().err()),
         ("the complaints", local.unrecorded_feedback.as_ref().err()),
         ("the dismissed advice", local.dismissed.as_ref().err()),
@@ -393,6 +395,7 @@ fn services(local: &Local, probes: Option<&Probes>) -> Check {
                 )
             },
         )
+        .names(stopped.clone())
         .fix(start(&[stopped, silent].concat()));
     }
     if !silent.is_empty() {
@@ -405,6 +408,7 @@ fn services(local: &Local, probes: Option<&Probes>) -> Check {
                 names(&silent)
             ),
         )
+        .names(silent.clone())
         .fix(
             start(&silent)
                 .setting("global.expected_services")
@@ -2437,6 +2441,67 @@ fn offsite(local: &Local) -> Check {
     )
     .what("old")
     .fix(fix())
+}
+
+/// Whether somebody hears of it when one of the other checks fails.
+fn alerts(local: &Local) -> Check {
+    let (id, title) = ("alerts", "Telling you when something breaks");
+    let recipients = crate::alerts::recipients(&local.config.alerts);
+    let page = |text: &str| Fix::new(text).page("alerts");
+    if recipients.is_empty() {
+        return Check::new(
+            id,
+            title,
+            Outcome::Advice,
+            "Nobody is told when a service stops, the disk fills up, a backup fails or the certificate is not renewed. You only see it here. If something else watches this server, dismiss this.",
+        )
+        .what("off")
+        .fix(page(
+            "Have a message sent to a mail address at another provider, to a webhook, or to both.",
+        ));
+    }
+    let undelivered = match or_unread(&local.undelivered_alerts, id, title, "record of alerts") {
+        Ok(undelivered) => undelivered,
+        Err(check) => return *check,
+    };
+    let named = |recipient: &str| match recipient {
+        crate::alerts::WEBHOOK => "the webhook".to_string(),
+        address => address.to_string(),
+    };
+    let failed = undelivered
+        .iter()
+        .filter(|(recipient, _)| recipients.contains(recipient))
+        .map(|(recipient, error)| format!("{} ({error})", named(recipient)))
+        .collect::<Vec<_>>();
+    if !failed.is_empty() {
+        return Check::new(
+            id,
+            title,
+            Outcome::Warning,
+            format!("The last message did not get to {}.", listed(&failed)),
+        )
+        .fix(page("Put it right and send a test."));
+    }
+    let to = listed(&recipients.iter().map(|it| named(it)).collect::<Vec<_>>());
+    let here = |address: &String| {
+        let domain = address.rsplit_once('@').map_or("", |(_, domain)| domain);
+        local
+            .domains
+            .iter()
+            .flatten()
+            .any(|hosted| hosted.name == domain)
+    };
+    if recipients.iter().all(here) {
+        return Check::new(
+            id,
+            title,
+            Outcome::Advice,
+            format!("Messages go to {to}, which is on this server. While it is down, nobody can read them there."),
+        )
+        .what("here")
+        .fix(page("Add an address at another provider or a webhook."));
+    }
+    Check::new(id, title, Outcome::Ok, format!("Messages go to {to}."))
 }
 
 fn size(bytes: u64) -> String {

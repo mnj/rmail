@@ -45,7 +45,7 @@ pub async fn run(args: DoctorArgs, config_path: &str) -> Result<u8> {
 
 /// Whoever reads the report may stop early, as `head` does. That says nothing
 /// about the server, so the status stays that of the report.
-fn print(out: &mut impl std::io::Write, text: &str) -> Result<()> {
+pub(crate) fn print(out: &mut impl std::io::Write, text: &str) -> Result<()> {
     match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
         Err(error) if error.kind() != std::io::ErrorKind::BrokenPipe => {
             Err(error).context("printing the report")
@@ -123,7 +123,7 @@ fn hosted(local: &Local, domain: &str) -> Result<String> {
     Ok(domain)
 }
 
-fn time(at: i64) -> String {
+pub(crate) fn time(at: i64) -> String {
     chrono::DateTime::from_timestamp(at, 0)
         .map(|at| {
             at.with_timezone(&chrono::Local)
@@ -215,6 +215,7 @@ fn place(fix: &Fix) -> Option<String> {
         "delivery" => "Delivery",
         "settings" => "Settings",
         "certificates" => "Certificates",
+        "alerts" => "Alerts",
         "system" => "System",
         "setup" => "Set up",
         other => other,
@@ -294,7 +295,7 @@ fn next_step(guide: &Guide) -> String {
 
 /// `text` in lines of at most [`WIDTH`], each indented. A longer word, such
 /// as a key to publish, stays whole.
-fn wrap(text: &str, indent: usize) -> String {
+pub(crate) fn wrap(text: &str, indent: usize) -> String {
     let mut out = String::new();
     let mut line = String::new();
     for word in text.split_whitespace() {

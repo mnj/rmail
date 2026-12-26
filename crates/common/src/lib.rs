@@ -10,6 +10,7 @@ pub mod acl;
 pub mod acme;
 pub mod address_list;
 pub mod admin_setup;
+pub mod alerts;
 pub mod auth;
 pub mod backup;
 pub mod backup_state;

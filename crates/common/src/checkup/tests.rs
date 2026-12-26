@@ -173,6 +173,9 @@ fn sample() -> Local {
     upload.sftp_key_path = "/etc/rmail/backup_key".to_string();
     upload.sftp_path = "rmail".to_string();
 
+    local.config.alerts.enabled = true;
+    local.config.alerts.email = vec!["admin@example.net".to_string()];
+
     let domain = &local.domains.as_ref().unwrap()[0];
     let mut records = crate::discovery::dns_records(
         DOMAIN,
@@ -387,6 +390,7 @@ async fn ids_do_not_change() {
         ids,
         [
             "admin_two_factor",
+            "alerts",
             "autoconfig:example.com",
             "backup",
             "backup_offsite",
@@ -1518,6 +1522,43 @@ async fn accounts_are_looked_at_for_weak_spots() {
         after(id, |local, _| local.admin_two_factor = Err("locked".into())).await,
         Some(NotChecked)
     );
+}
+
+#[tokio::test]
+async fn somebody_is_told_and_it_arrives() {
+    let id = "alerts";
+    let after = async |change: fn(&mut Local)| {
+        let mut local = healthy();
+        change(&mut local);
+        evaluate(&local, None)
+    };
+    let report = after(|_| ()).await;
+    assert_eq!(result(&report, id), Some(Outcome::Ok));
+    assert!(detail(&report, id).contains("admin@example.net"));
+    let report = after(|local| local.config.alerts.enabled = false).await;
+    assert_eq!(result(&report, id), Some(Outcome::Advice));
+    // Nobody reads mail on a server that is down, but the webhook is elsewhere.
+    fn here(local: &mut Local) {
+        local.config.alerts.email = vec![format!("admin@{DOMAIN}")];
+    }
+    assert_eq!(result(&after(here).await, id), Some(Outcome::Advice));
+    let report = after(|local| {
+        here(local);
+        let url = "https://chat.example.net/SECRET".to_string();
+        local.config.alerts.webhook_url = Some(crate::config::SecretString(url));
+    })
+    .await;
+    assert_eq!(result(&report, id), Some(Outcome::Ok));
+    assert!(!detail(&report, id).contains("SECRET"));
+    let failed = |to: &str| Ok(vec![(to.to_string(), "the mailbox is full".to_string())]);
+    let mut local = healthy();
+    local.undelivered_alerts = failed("admin@example.net");
+    let report = evaluate(&local, None);
+    assert_eq!(result(&report, id), Some(Outcome::Warning));
+    assert!(detail(&report, id).contains("the mailbox is full"));
+    // Of somebody who is not told any more.
+    local.undelivered_alerts = failed("earlier@example.net");
+    assert_eq!(result(&evaluate(&local, None), id), Some(Outcome::Ok));
 }
 
 #[tokio::test]
@@ -3189,6 +3230,7 @@ async fn no_part_that_was_cut_short_is_in_order() {
         dmarc_reports: _,
         unrecorded_feedback: _,
         backups: _,
+        undelivered_alerts: _,
         disks: _,
         files: _,
         queue: _,
@@ -3249,6 +3291,11 @@ async fn no_part_that_was_cut_short_is_in_order() {
             "backups",
             |it, why| it.backups = Err(why),
             &["backup", "backup_offsite"],
+        ),
+        (
+            "alerts",
+            |it, why| it.undelivered_alerts = Err(why),
+            &["alerts"],
         ),
         (
             "disks",
@@ -4321,6 +4368,7 @@ async fn secrets_stay_out() {
 async fn fixes_lead_to_settings_and_pages_that_exist() {
     let pages = [
         "accounts",
+        "alerts",
         "routing",
         "domains",
         "delivery",

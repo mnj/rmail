@@ -988,6 +988,7 @@ async fn run() -> Result<()> {
     let http_app = api::certificates::http_router(state.clone());
     api::certificates::spawn_renewal_task(cfg_path.clone());
     api::dnscheck::spawn_check_task(state.clone());
+    api::alerts::spawn_task(state.clone());
 
     rmail_common::tls::spawn_web_tls_reloader(
         tls.0.clone(),

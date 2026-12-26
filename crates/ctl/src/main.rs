@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+mod alerts;
 mod doctor;
 mod messages;
 mod unit_paths;
@@ -251,6 +252,14 @@ enum Commands {
         args: doctor::DoctorArgs,
         /// optional config path (defaults to RMAIL_CONFIG or /etc/rmail/config.toml)
         #[arg(long)]
+        config: Option<String>,
+    },
+    /// What is broken now, and whether you are told
+    Alerts {
+        #[command(subcommand)]
+        action: alerts::AlertsAction,
+        /// optional config path (defaults to RMAIL_CONFIG or /etc/rmail/config.toml)
+        #[arg(long, global = true)]
         config: Option<String>,
     },
     /// Show or change database-managed settings (the same ones the admin UI edits)
@@ -675,11 +684,11 @@ fn offsite_target(
 const RESTART_WANTED: i32 = 75;
 
 fn main() -> std::process::ExitCode {
-    // The statuses of the setup check mean something to monitoring, so a
-    // mistake in its arguments must not look like a finding.
+    // The statuses of these two mean something to monitoring, so a mistake in
+    // their arguments must not look like a finding.
     let checking = std::env::args_os()
         .nth(1)
-        .is_some_and(|arg| arg == "doctor");
+        .is_some_and(|arg| arg == "doctor" || arg == "alerts");
     let failure = if checking { doctor::COULD_NOT_RUN } else { 1 };
     let cli = Cli::try_parse().unwrap_or_else(|error| {
         if checking && error.use_stderr() {
@@ -865,6 +874,7 @@ impl Commands {
             | Commands::Feedback { config, .. }
             | Commands::SendDmarcReports { config }
             | Commands::Doctor { config, .. }
+            | Commands::Alerts { config, .. }
             | Commands::Settings { config, .. }
             | Commands::SearchReindex { config, .. }
             | Commands::AdminPassword { config, .. }
@@ -886,6 +896,9 @@ async fn run(command: Commands, import: Option<String>) -> Result<u8> {
     match command {
         Commands::Doctor { args, config } => {
             return doctor::run(args, &config.unwrap_or_else(default_config_path)).await;
+        }
+        Commands::Alerts { action, config } => {
+            return alerts::run(action, &config.unwrap_or_else(default_config_path)).await;
         }
         Commands::Hash { password } => {
             let mut rng = OsRng;

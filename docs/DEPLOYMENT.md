@@ -223,6 +223,9 @@ sudo ls -l /var/backups/rmail
 These are on the same disk as the mail. Set up a copy elsewhere under **Backup upload** in the
 console's settings; see [Backup and restore](#backup-and-restore).
 
+To be told when a backup fails, a service stops or the disk fills up, enter an address at another
+provider under **Alerts** in the console; see [Alerts](#alerts).
+
 ### 11. Check that it works
 
 - Sign in at `https://mail.example.com` and write to an address at another provider, then answer
@@ -387,6 +390,55 @@ What the check cannot do from inside the server:
 The console remembers DNS answers for half an hour and shows when it looked. **Check again** looks
 everything up anew, at most every 15 seconds. After a restart it still shows the last answers, with
 their age, until it asks again.
+
+## Alerts
+
+Under **Alerts**, the console shows what is broken now and, once you turn it on, sends a message about it.
+It looks at the server every five minutes, with the rules of the
+[setup check](#security-and-setup-check). DNS is not asked for this; the answers are those of the
+half-hourly DNS check.
+
+| Setting | |
+| --- | --- |
+| `alerts.enabled` | Off at first. The page shows open alerts either way |
+| `alerts.email` | Up to ten addresses |
+| `alerts.webhook_url` | An HTTPS address. It is kept like a password: shown to nobody, and in no log |
+| `alerts.about` | `important`: stopped services, disk space, the certificate and its renewal, backups and their copies elsewhere, mail that waits, damaged data, and whatever else the setup check calls a problem. `all`: its warnings too |
+
+- Something has to last ten minutes before it is an alert, so a restart or an update sends nothing. It is
+  over once it has been gone for fifteen.
+- There is one message when it begins and one when it is over. In between there is at most one reminder
+  a day, for all that is open together, and one more message if a warning becomes a problem. Warnings that
+  only `all` includes are not repeated.
+- What was told is stored, so restarting the console sends nothing twice. A message that was being sent at
+  that very moment is not repeated either; the page says so.
+- A message that cannot be sent is tried again for a day. The page and the setup check say why it failed.
+
+**When mail itself is broken.** Messages to an address on this server are put straight into the
+mailbox, without the service that sends mail. Those to other servers need that service, open port 25 and
+the queue, and wait with all other mail if one of them is the trouble. So name an address at another
+provider **and** set a webhook, which needs none of it. Nothing can be sent while the console
+(`rmail_web`) or the whole machine is down. To notice that too, have a monitor outside this server
+open `https://mail.example.com/` or run the command below.
+
+**The webhook** gets a POST with JSON: `text` has the whole message, which is enough for a chat; `alerts`
+lists each with `key`, `event` (`new`, `worse`, `reminder`, `over`), `level` (`warning`, `problem`), `title`,
+`detail` and `since`; `id` is the same when a message is tried again. Any answer from 200 to 299 will do,
+within 20 seconds. The certificate has to be from a public authority. A redirect is not followed. Only
+an administrator can set the address. It may lie in your own network, so whoever is an administrator of the
+console can have this server send such a message to machines that only it can reach; of the answer, nobody
+sees more than the status.
+
+```bash
+sudo rmail_ctl settings set alerts.email '["you@another-provider.example"]'
+sudo rmail_ctl settings set alerts.enabled true
+sudo rmail_ctl alerts test    # 0 all sent, 1 one was not, 3 nobody to send to
+sudo rmail_ctl alerts list    # 0 none open, 1 warnings, 2 a problem, 3 not known; --json for monitoring
+```
+
+`list` shows what the console last found, and ends with 3 when that is older than 20 minutes.
+Guessed passwords cause no alert: every server on the internet sees them all day, and rMail slows them
+down by itself.
 
 ## The setup guide
 
