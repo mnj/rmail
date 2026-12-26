@@ -845,16 +845,20 @@ fn sign_with_keys<'a>(
     data: &'a [u8],
     sender_domain: &str,
 ) -> Result<Cow<'a, [u8]>> {
-    let mut headers = String::new();
-    for key in crate::dkim::keys_for_domain(db_path, sender_domain)? {
-        headers.push_str(&dkim_signature(&key, data)?);
-    }
-    if headers.is_empty() {
+    let keys = crate::dkim::keys_for_domain(db_path, sender_domain)?;
+    if keys.is_empty() {
         return Ok(Cow::Borrowed(data));
+    }
+    // mail-auth does not find a field with a blank before its colon, and
+    // others do: they would check something else than was signed.
+    let data = crate::relay_form::with_usual_names(data);
+    let mut headers = String::new();
+    for key in keys {
+        headers.push_str(&dkim_signature(&key, &data)?);
     }
     let mut signed = Vec::with_capacity(headers.len() + data.len());
     signed.extend_from_slice(headers.as_bytes());
-    signed.extend_from_slice(data);
+    signed.extend_from_slice(&data);
     Ok(Cow::Owned(signed))
 }
 
@@ -948,39 +952,38 @@ pub async fn seal_forwarded<'a>(
         .with_spf_mailfrom_result(&spf_output, peer_ip, sender, helo_domain)
         .with_dmarc_result(&dmarc_output)
         .with_arc_result(&arc_output, peer_ip);
-    let headers = arc_set(&arc_key, outgoing, &auth_results, &arc_output)?;
-    let mut sealed = Vec::with_capacity(headers.len() + outgoing.len());
-    sealed.extend_from_slice(headers.as_bytes());
-    sealed.extend_from_slice(outgoing);
+    let sealed = with_arc_set(&arc_key, outgoing, &auth_results, &arc_output)?;
     crate::metrics::inc_arc_sealed();
     Ok(Cow::Owned(sealed))
 }
 
-/// The ARC headers `arc_key` adds to `outgoing`, after those in `chain`.
-fn arc_set(
+/// `outgoing` with an ARC set of `arc_key`, after those in `chain`.
+fn with_arc_set(
     arc_key: &crate::dkim::DkimKey,
     outgoing: &[u8],
     results: &mail_auth::AuthenticationResults<'_>,
     chain: &mail_auth::ArcOutput<'_>,
-) -> Result<String> {
+) -> Result<Vec<u8>> {
     use mail_auth::arc::ArcSealer;
     use mail_auth::common::headers::HeaderWriter;
     // ARC verifiers expect rsa-sha256 (RFC 8617 section 4.1.3).
     let crate::dkim::SigningKey::Rsa(key) = crate::dkim::parse_key(&arc_key.private_key)? else {
         bail!("the ARC key {} is not RSA", arc_key.dns_name());
     };
-    let message = AuthenticatedMessage::parse(signatures::part_to_sign(outgoing))
+    // As in `sign_with_keys`.
+    let outgoing = crate::relay_form::with_usual_names(outgoing);
+    let message = AuthenticatedMessage::parse(signatures::part_to_sign(&outgoing))
         .ok_or_else(|| anyhow!("message does not contain valid RFC 5322 headers"))?;
     let set = ArcSealer::from_key(key)
         .domain(arc_key.domain.clone())
         .selector(arc_key.selector.clone())
         .headers(crate::dkim::headers_to_sign(
             crate::dkim::ARC_SIGNED_HEADERS,
-            outgoing,
+            &outgoing,
         ))
         .seal(&message, results, chain)
         .context("sealing forwarded message")?;
-    Ok(set.to_header())
+    Ok([set.to_header().as_bytes(), &outgoing].concat())
 }
 
 fn contains_arc_header(data: &[u8]) -> bool {
@@ -1154,6 +1157,29 @@ mod tests {
             crate::dkim::headers_to_sign(crate::dkim::ARC_SIGNED_HEADERS, newsletter).len(),
             crate::dkim::ARC_SIGNED_HEADERS.len() + crate::dkim::SIGNED_IF_PRESENT.len()
         );
+    }
+
+    /// A blank before the colon is an old way to write a field. Verifiers
+    /// differ on whether they find it, so it is not sent.
+    #[test]
+    fn mail_is_sent_and_signed_with_usual_field_names() {
+        let (_dir, db) = key_db();
+        let message = b"From : a@example.test\r\nSubject\t: a : b\r\nTo: c :d\r\n\r\nX : y\r\n";
+        // Without a key nothing is changed.
+        let unsigned = sign_with_keys(&db, message, "example.test").unwrap();
+        assert!(matches!(unsigned, Cow::Borrowed(_)));
+        let algorithm = crate::dkim::Algorithm::Ed25519;
+        crate::dkim::add_key(&db, "example.test", "s1", algorithm, None).unwrap();
+        let signed = sign_with_keys(&db, message, "example.test").unwrap();
+        assert!(
+            signed.ends_with(
+                b"\r\nFrom: a@example.test\r\nSubject: a : b\r\nTo: c :d\r\n\r\nX : y\r\n"
+            )
+        );
+        let names = signed_names(&signed);
+        for name in ["from", "subject", "to"] {
+            assert_eq!(names.iter().filter(|it| *it == name).count(), 2, "{name}");
+        }
     }
 
     /// Answers every key lookup with one DKIM record, so nothing is looked up.
@@ -1507,6 +1533,8 @@ mod result_tests {
     pub(super) const NOERROR: u8 = 0;
     pub(super) const SERVFAIL: u8 = 2;
     pub(super) const NXDOMAIN: u8 = 3;
+    /// No code: the server does not answer.
+    pub(super) const SILENT: u8 = 255;
 
     /// A loopback DNS server: `answer` maps a lower-case name (no final dot)
     /// to a response code and TXT record. Other record types come back empty.
@@ -1529,6 +1557,9 @@ mod result_tests {
                 let question = &query[12..at + 5];
                 let is_txt = query[at + 1..at + 3] == [0, 16];
                 let (code, text) = answer(&labels.join("."));
+                if code == SILENT {
+                    continue;
+                }
                 let answers = u8::from(is_txt && code == NOERROR && !text.is_empty());
                 let mut reply = vec![query[0], query[1], 0x81, 0x80 | code];
                 reply.extend([0, 1, 0, answers, 0, 0, 0, 0]);

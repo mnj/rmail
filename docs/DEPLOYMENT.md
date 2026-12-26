@@ -996,9 +996,16 @@ policy applies to mail from other servers on port 25, not to signed-in users or 
 
 A signature counts when it is written as RFC 6376 has it, covers the whole body and the `From`
 header, and has a key that is meant for mail and strong enough (RSA from 1024 bits, or Ed25519).
-`rsa-sha1` does not count any more (RFC 8301). A signature that does not count is no fault of the
-message: it is treated as if it were not there, and one good signature is enough. So that nobody can
-keep the server busy with one message, there are limits:
+A signature that does not count is no fault of the message: it is treated as if it were not there,
+and one good signature is enough.
+
+**Signatures with `rsa-sha1` do not count any more** (RFC 8301 forbids them since 2018). Mail from a
+sender that signs with nothing else is mail without a signature. When SPF does not pass for the
+sender's domain either and its DMARC policy is `p=reject`, such mail is refused, or goes to Junk with
+`global.enforce_dmarc` off. The result in `Authentication-Results` is `dkim=permerror`. Only the
+sender can change this, by signing with `rsa-sha256`.
+
+So that nobody can keep the server busy with one message, there are limits:
 
 - of the DKIM signatures of a message, 10 are checked, those of the author's domain first. The
   others have the result `neutral`. Ordinary mail has one to four;
@@ -1034,8 +1041,9 @@ Every key of a sender domain signs its mail, so RSA and Ed25519 signatures go ou
 keep an RSA key, since many verifiers still ignore Ed25519. Signatures cover From, To, Subject,
 Date, Message-ID, MIME-Version and Content-Type, and when the message has them Reply-To, Cc,
 Content-Transfer-Encoding, In-Reply-To, References, List-Unsubscribe and List-Unsubscribe-Post. All
-but the last four are named once more than the message has them (RFC 6376 section 8.15), so a second
-one added on the way breaks the signature. Headers that servers and mailing lists add to a message,
+but the last four and MIME-Version are named once more than the message has them (RFC 6376 section
+8.15), so a second one added on the way breaks the signature. A blank between the name of a header
+and its colon is taken out before signing. Headers that servers and mailing lists add to a message,
 such as Received or List-Id, change nothing. Bounces and TLS reports that
 `rmail_outbound` writes are signed with the key of the server's host name, or of a domain above it
 (`example.com` for `mail.example.com`). A domain without keys is sent unsigned; a key that
