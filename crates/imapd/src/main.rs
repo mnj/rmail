@@ -71,11 +71,8 @@ pub(crate) const MAX_LITERAL_BYTES: usize = 64 * 1024;
 /// The same for SETMETADATA, whose values may have 64 KiB each.
 pub(crate) const MAX_ANNOTATION_LITERAL_BYTES: usize = 1024 * 1024;
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    #[cfg(unix)]
-    rmail_common::runtime::survive_hangup()?;
-    rmail_common::logfile::record_exit(run().await)
+fn main() -> Result<()> {
+    rmail_common::runtime::serve(run())
 }
 
 async fn run() -> Result<()> {
