@@ -6,23 +6,35 @@ use mail_auth::Error;
 use mail_auth::dkim::DkimError;
 use std::collections::HashMap;
 
-/// The tags of a list, their names in lower case and their values without
-/// white space.
+/// The tags of a list, their values without white space, and the names of
+/// those that mail-auth reads in lower case, as it does.
 pub(super) struct Tags(HashMap<String, String>);
+
+/// The tags that mail-auth reads in a signature, a seal or a key record.
+const KNOWN: [&str; 20] = [
+    "v", "a", "b", "bh", "c", "d", "h", "i", "l", "q", "s", "t", "x", "z", "r", "atps", "atpsh",
+    "cv", "k", "p",
+];
 
 fn split(tag: &str) -> Option<(String, String)> {
     let (name, value) = tag.split_once('=')?;
     let value = value.chars().filter(|c| !c.is_ascii_whitespace());
-    Some((name.trim_ascii().to_ascii_lowercase(), value.collect()))
+    let name = name.trim_ascii();
+    let known = KNOWN.iter().find(|known| known.eq_ignore_ascii_case(name));
+    Some((known.unwrap_or(&name).to_string(), value.collect()))
 }
 
 impl Tags {
     /// The tags of a signature; nothing if a name is there twice, or if
     /// something is not a tag.
     fn of_signature(field: &[u8]) -> Option<Self> {
+        // More than the RFC allows, for tags that mean nothing here. Not
+        // blanks, which mail-auth takes for nothing: "b h" would be "bh".
         let is_name = |name: &str| {
-            name.starts_with(|c: char| c.is_ascii_alphabetic())
-                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            !name.is_empty()
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "_-.".contains(c))
         };
         let mut tags = HashMap::new();
         for tag in String::from_utf8_lossy(field).split(';') {
@@ -85,8 +97,10 @@ impl Kind {
         {
             return Err(Error::Dkim(DkimError::UnsupportedAlgorithm));
         }
-        let is_number = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
-        let mut numbers = ["t", "x", "l"].iter().filter_map(|name| tags.get(name));
+        // Without a value, these are as good as not there.
+        let given = |name: &str| tags.get(name).filter(|value| !value.is_empty());
+        let is_number = |text: &str| text.bytes().all(|b| b.is_ascii_digit());
+        let mut numbers = ["t", "x", "l"].iter().filter_map(|name| given(name));
         if !numbers.all(is_number) {
             return Err(Error::ParseError);
         }
@@ -106,7 +120,7 @@ impl Kind {
                 .iter()
                 .any(|dns| dns.eq_ignore_ascii_case(way))
         };
-        let query = tags.get("q").filter(|_| self == Self::Dkim);
+        let query = given("q").filter(|_| self == Self::Dkim);
         if query.is_some_and(|ways| !ways.split(':').any(is_dns)) {
             return Err(Error::ParseError);
         }

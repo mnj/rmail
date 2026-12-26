@@ -52,6 +52,36 @@ pub fn for_next_hop(data: &[u8], smtp_utf8: bool) -> Cow<'_, [u8]> {
     Cow::Owned(out)
 }
 
+/// `data` without blanks between the name of a header field and its colon.
+/// They are an old form that no program should write (RFC 5322 section 4.5),
+/// and programs differ on whether it is the same field. For a signature in
+/// relaxed form it is (RFC 6376 section 3.4.2).
+pub(crate) fn with_usual_names(data: &[u8]) -> Cow<'_, [u8]> {
+    let name = |field: &[u8]| {
+        let colon = memchr::memchr(b':', field)?;
+        let name = field[..colon].trim_ascii_end();
+        let is_name = !name.is_empty() && name.iter().all(u8::is_ascii_graphic);
+        (is_name && name.len() < colon).then_some((name.len(), colon))
+    };
+    if fields(data).all(|field| name(field).is_none()) {
+        return Cow::Borrowed(data);
+    }
+    let mut out = Vec::with_capacity(data.len());
+    let mut position = 0;
+    for field in fields(data) {
+        position += field.len();
+        match name(field) {
+            Some((end, colon)) => {
+                out.extend_from_slice(&field[..end]);
+                out.extend_from_slice(&field[colon..]);
+            }
+            None => out.extend_from_slice(field),
+        }
+    }
+    out.extend_from_slice(&data[position..]);
+    Cow::Owned(out)
+}
+
 /// The length of the longest line, or `None` when the content is not lines
 /// ending with CRLF.
 fn longest_line(data: &[u8]) -> Option<usize> {
@@ -438,6 +468,36 @@ mod tests {
         let longest = longest_line(&out).expect("CRLF lines");
         assert!(longest <= MAX_LINE, "a line of {longest}");
         String::from_utf8(out).expect("text")
+    }
+
+    #[test]
+    fn names_of_fields_end_at_the_colon() {
+        for (message, usual) in [
+            (
+                "A : b\r\nC \t:d\r\n e : f\r\n\r\nG : h\r\n",
+                "A: b\r\nC:d\r\n e : f\r\n\r\nG : h\r\n",
+            ),
+            ("A : b", "A: b"),
+            ("A\r\n : b\r\n", "A: b\r\n"),
+        ] {
+            let out = with_usual_names(message.as_bytes());
+            assert_eq!(String::from_utf8_lossy(&out), usual);
+        }
+        for message in [
+            "",
+            "\r\nA : b\r\n",
+            "A: b : c\r\n",
+            "no field\r\n",
+            // Not names.
+            " : b\r\n",
+            "a b : c\r\n",
+            "\u{e9} : c\r\n",
+            " A : c\r\n",
+            "a\rb : c\r\n",
+        ] {
+            let out = with_usual_names(message.as_bytes());
+            assert!(matches!(out, Cow::Borrowed(_)), "{message:?}");
+        }
     }
 
     #[test]

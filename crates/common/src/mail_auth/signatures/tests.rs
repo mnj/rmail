@@ -1,5 +1,5 @@
-use super::super::result_tests::{NOERROR, NXDOMAIN, SERVFAIL, analyze, dns};
-use super::super::{arc_set, dkim_signature};
+use super::super::result_tests::{NOERROR, NXDOMAIN, SERVFAIL, SILENT, analyze, dns};
+use super::super::{dkim_signature, with_arc_set};
 use super::*;
 use crate::dkim::{Algorithm, DkimKey};
 use openssl::hash::MessageDigest;
@@ -538,13 +538,15 @@ async fn sealed_mail_has_the_right_body_hash_too() {
             plain.clone(),
             second::sign(&key, "relaxed/relaxed", "", &plain),
             second::sign(&key, "relaxed/simple", "", &plain),
+            // It leaves without the blank, or not every verifier finds it.
+            [b"Cc : c@us.test\r\n", &*plain].concat(),
         ] {
             let results = mail_auth::AuthenticationResults::new("sender.test");
             let parsed = parse(&message).unwrap();
             let signatures = Signatures::read(&resolver, &message, parsed, &[]).await;
             let chain = signatures.arc(&resolver).await;
-            let headers = arc_set(&ours, &message, &results, &chain).unwrap();
-            let sealed = [headers.as_bytes(), &message].concat();
+            let sealed = with_arc_set(&ours, &message, &results, &chain).unwrap();
+            assert!(!String::from_utf8_lossy(&sealed).contains("Cc :"));
             assert_eq!(
                 tag(&sealed, "arc-message-signature:", "bh"),
                 hash(relaxed),
@@ -1071,8 +1073,19 @@ async fn signatures_of_ordinary_signers_count() {
         TAGS.replace("sender.test;", "sender.\r\n\t test;"),
         format!("{TAGS}; i=x@Sub.Sender.test"),
         format!("{TAGS}; i=a=40b@sender.test"),
+        // The dot that ends a name in DNS, and what is no address.
+        format!("{TAGS}; i=a@sender.test."),
         format!("{TAGS}; i="),
+        format!("{TAGS}; i=@"),
+        format!("{TAGS}; i=ann"),
         format!("{TAGS}; i=sender.test"),
+        // Without a value, as if they were not there.
+        format!("{TAGS}; q=; x=; t=; l=; z="),
+        format!("q=; x= ;t=;\r\n l=\r\n ;{TAGS}"),
+        format!("{TAGS}; l="),
+        // Names that the RFC does not allow, but nobody goes by.
+        format!("{TAGS}; x-foo=1; x.foo=2; 1x=3; _=4; b-h=5; d.=6"),
+        format!("{TAGS}; foo=1; Foo=2; FOO=3"),
         format!("{TAGS}; z=From:a|To:b=3Bc; unknown_1=x=y"),
         format!("{TAGS}; q=other:DNS/txt"),
         TAGS.replace("h=from", &format!("h={}from", "x:".repeat(200))),
@@ -1099,17 +1112,20 @@ async fn a_signature_that_is_not_written_as_the_rfc_has_it_does_not_count() {
         format!("{TAGS}; other=1; other=1"),
         format!("{TAGS}; b=AAAA"),
         format!("{TAGS}; no tag"),
-        format!("{TAGS}; 1x=y"),
         format!("{TAGS}; n o=y"),
+        format!("{TAGS}; b h=AAAA"),
+        format!("{TAGS}; =y"),
+        format!("{TAGS}; x-foo=1; x-foo=1"),
         TAGS.replace("v=1; ", ""),
         TAGS.replace("v=1", "v=1.0"),
         TAGS.replace("a=rsa-sha256; ", ""),
         TAGS.replace("sha256", "sha1"),
         format!("{TAGS}; i=@other.test"),
         format!("{TAGS}; i=@notsender.test"),
-        format!("{TAGS}; i=other.test"),
+        format!("{TAGS}; i=@other.test."),
+        format!("{TAGS}; i=a@sender.test@other.test"),
         format!("{TAGS}; x=2000z"),
-        format!("{TAGS}; x="),
+        format!("{TAGS}; X=; x=9999999999"),
         format!("{TAGS}; t=-1"),
         format!("{TAGS}; l=1z"),
         format!("{TAGS}; q=http/x"),
@@ -1271,6 +1287,10 @@ async fn arc_sets_follow_the_same_rules() {
             format!("{SEAL_TAGS}; t=1700000000"),
         ),
         (format!("v=1; {ARC_TAGS}"), SEAL_TAGS.to_string()),
+        (
+            format!("{ARC_TAGS}; q=; x=; t=; l="),
+            format!("{SEAL_TAGS}; t=; x-foo=1"),
+        ),
         (
             ARC_TAGS.replace(
                 "h=from",
@@ -1514,6 +1534,53 @@ async fn a_chain_has_at_most_fifty_sets_and_ends_with_a_key_that_is_missing() {
     assert_eq!(asked, ["n2._domainkey.nowhere.test"]);
 }
 
+/// Somebody who writes a chain chooses the name servers for each seal. None is
+/// asked for a seal before those above it are found to be good, but for as
+/// many as were good so far.
+#[tokio::test]
+async fn keys_of_a_chain_are_asked_for_as_far_as_it_is_good() {
+    let (key, ours) = rsa_key(1024);
+    let (wrong, _) = rsa_key(1024);
+    let chain = |bad: usize| {
+        (1..=50).fold(PLAIN.as_bytes().to_vec(), |message, n| {
+            let key = if n <= bad { &wrong } else { &key };
+            let tags = SEAL_TAGS.replace("s=k1", &format!("s=k{n}"));
+            second::seal(key, ARC_TAGS, NAMES, &tags, &message)
+        })
+    };
+    // One is the key of the last signature.
+    for (bad, asked_for) in [(50, 2), (49, 3), (48, 5), (40, 17), (30, 33), (1, 50)] {
+        let (resolver, asked) = counting(ours.dns_record.clone()).await;
+        // Of a bad set the signature is bad too, and for the last it counts.
+        assert_eq!(arc_result(&resolver, &chain(bad)).await, "fail", "{bad}");
+        assert_eq!(asked.lock().unwrap().len(), asked_for, "{bad}");
+    }
+
+    // A server that never answers is waited for once.
+    let record: &'static str = Box::leak(ours.dns_record.into_boxed_str());
+    let asked = Arc::new(Mutex::new(HashSet::new()));
+    let noted = asked.clone();
+    let resolver = dns(move |name| {
+        if name.contains("._domainkey.") {
+            noted.lock().unwrap().insert(name.to_string());
+        }
+        match name {
+            "k1._domainkey.sender.test" | "k50._domainkey.sender.test" => (NOERROR, record),
+            _ if name.contains("._domainkey.") => (SILENT, ""),
+            _ => (NXDOMAIN, ""),
+        }
+    })
+    .await;
+    // The first set has the key of the last signature, so it is not one more.
+    let good = chain(0);
+    let started = std::time::Instant::now();
+    assert_eq!(arc_result(&resolver, &good).await, "temperror");
+    let one_silent = started.elapsed();
+    assert_eq!(asked.lock().unwrap().len(), 3);
+    // The stub's resolver waits two seconds for an answer, and asks twice.
+    assert!(one_silent.as_secs() < 8, "{one_silent:?}");
+}
+
 /// RFC 6376 section 8.15: what we sign says how many fields there are.
 #[tokio::test]
 async fn our_signatures_name_single_fields_once_more_than_they_are_there() {
@@ -1547,8 +1614,11 @@ async fn our_signatures_name_single_fields_once_more_than_they_are_there() {
     for name in once_more {
         assert_eq!(times(name), 2, "{name}");
     }
-    // It is not there.
+    // Named though it is not there, but a second one does no harm.
     assert_eq!(times("MIME-Version"), 1);
+    let mime = format!("MIME-Version: 1.0\r\n{plain}");
+    let gateway = dkim_signature(&ours, mime.as_bytes()).unwrap() + "MIME-Version: 1.0\r\n" + &mime;
+    assert!(second::verify(&key, gateway.as_bytes()));
     assert_eq!(times("References"), 1);
     // Others see it without a rule of their own: one more of these, above or
     // below, and the second implementation refuses it.

@@ -107,7 +107,7 @@ pub const SIGNED_IF_PRESENT: &[&str] = &[
 ];
 
 /// Headers a message has one of, and that say who wrote it, to whom, and what
-/// is read. A DKIM signature lists them once more than the message has them,
+/// is read. (A second MIME-Version says nothing.) A DKIM signature lists them once more than the message has them,
 /// so that a second one breaks it (RFC 6376 section 8.15). Servers on the way
 /// add none of these. What they do add (Received, List-*, Resent-*, other
 /// signatures and results) is not in any of these lists, or not listed twice.
@@ -119,7 +119,6 @@ const SIGNED_ONCE_MORE: &[&str] = &[
     "Date",
     "Message-ID",
     "Reply-To",
-    "MIME-Version",
     "Content-Type",
     "Content-Transfer-Encoding",
 ];

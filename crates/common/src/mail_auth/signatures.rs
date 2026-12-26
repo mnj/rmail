@@ -20,6 +20,7 @@ use openssl::pkey::PKey;
 use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 mod tags;
 
@@ -209,6 +210,9 @@ impl<'x> Signatures<'x> {
             this.message = message;
             return this;
         }
+        for field in &mut message.dkim_headers {
+            field.header.i = usual_signer(&field.header.i);
+        }
         let coverage = Coverage::needed(data, &message);
         this.choose(&mut message, &coverage, authors);
         let mut names: Vec<_> = message
@@ -217,24 +221,35 @@ impl<'x> Signatures<'x> {
             .map(|field| field.header.domain_key())
             .collect();
         this.refused_arc = refuse_chain(&message, &coverage);
-        let mut seals = Vec::new();
+        let arc_counts = this.refused_arc.is_none();
         if let (Some(last), Some(seal)) = (message.ams_headers.last(), message.as_headers.last())
-            && this.refused_arc.is_none()
-            && needs_keys(resolver, &message).await
+            && arc_counts
+            && this.keys.lack_one(resolver, &message).await
         {
             // The last set and its seal first: most chains that do not count
-            // fail there, and then nobody asks for the others.
+            // fail there.
             names.extend([last.header.domain_key(), seal.header.domain_key()]);
-            seals = message.as_headers.iter().collect();
         }
         this.note_limits(&message);
         this.keys.look_up(resolver, names).await;
-        if let (Some(last), Some(seal)) = (message.ams_headers.last(), seals.last())
-            && this.keys.has(&last.header.domain_key())
-            && this.keys.has(&seal.header.domain_key())
-        {
-            let names = seals.iter().map(|seal| seal.header.domain_key());
-            this.keys.look_up(resolver, names.collect()).await;
+        // Then from the newest seal down, each time as many as have proved
+        // good so far: whoever writes a chain has to seal it for the next
+        // questions, and a long one does not take a turn for every set.
+        let mut good = 1;
+        loop {
+            let mut names = Vec::new();
+            for seal in message.as_headers.iter().rev().filter(|_| arc_counts) {
+                let name = seal.header.domain_key();
+                if names.len() < good && !this.keys.were_asked_for(&name) && !names.contains(&name)
+                {
+                    names.push(name);
+                }
+            }
+            if names.is_empty() || !this.keys.lack_one(resolver, &message).await {
+                break;
+            }
+            good += names.len();
+            this.keys.look_up(resolver, names).await;
         }
         this.message = message;
         this
@@ -365,9 +380,8 @@ fn check_dkim(
         return Err(DkimResult::PermError(Error::ParseError));
     }
     // The signer is the domain or somebody below it (RFC 6376 section 6.1.1).
-    let signer = &*signature.i;
-    let host = signer.rsplit_once('@').map_or(signer, |(_, host)| host);
-    if !host.is_empty() && !is_within(host, &signature.d) {
+    let host = signature.i.rsplit_once('@').map(|(_, host)| host);
+    if host.is_some_and(|host| !is_within(host, &signature.d)) {
         return Err(DkimResult::PermError(Error::Dkim(
             DkimError::FailedAuidMatch,
         )));
@@ -389,6 +403,16 @@ fn check_dkim(
         false => Err(DkimResult::Neutral(Error::Dkim(
             DkimError::FailedBodyHashMatch,
         ))),
+    }
+}
+
+/// An `i=` tag without the dot that may end a name in DNS. One that is no
+/// address names nobody, and is as good as none: nothing goes by it.
+fn usual_signer(i: &str) -> String {
+    let i = i.strip_suffix('.').unwrap_or(i);
+    match i.rsplit_once('@') {
+        Some((_, host)) if !host.is_empty() => i.to_string(),
+        _ => String::new(),
     }
 }
 
@@ -441,21 +465,16 @@ fn refuse_chain(message: &AuthenticatedMessage<'_>, coverage: &Coverage) -> Opti
         .find_map(|seal| tags::Kind::ArcSeal.check(seal.value).err())
 }
 
-/// Whether the ARC sets are so far in order that their keys are of use.
-async fn needs_keys(resolver: &MessageAuthenticator, message: &AuthenticatedMessage<'_>) -> bool {
-    let none = Keys::default();
-    let without = resolver
-        .verify_arc(Parameters::new(message).with_txt_cache(&none))
-        .await;
-    without.result() == &DkimResult::PermError(NO_KEY)
-}
-
-/// What [`Keys`] says of a key that was not looked up.
+/// What [`Keys`] says of a key that is not there.
 const NO_KEY: Error = Error::Dns(DnsError::InvalidRecordType);
 
 /// Keys by their names in DNS, or why there is none.
 #[derive(Default)]
-struct Keys(HashMap<Box<str>, Txt>);
+struct Keys {
+    found: HashMap<Box<str>, Txt>,
+    /// Whether mail-auth wanted one that was not looked up.
+    lacking: AtomicBool,
+}
 
 impl Keys {
     /// Asks for the keys called `names`, each once.
@@ -464,7 +483,7 @@ impl Keys {
         let names: HashSet<String> = names
             .into_iter()
             .map(|name| name.to_lowercase())
-            .filter(|name| !self.0.contains_key(name.as_str()))
+            .filter(|name| !self.were_asked_for(name))
             .collect();
         let keys: Vec<(Box<str>, Txt)> = futures_util::stream::iter(names)
             .map(|name| async move {
@@ -474,13 +493,25 @@ impl Keys {
             .buffer_unordered(LOOKUPS_AT_ONCE)
             .collect()
             .await;
-        self.0.extend(keys);
+        self.found.extend(keys);
     }
 
-    fn has(&self, name: &str) -> bool {
-        self.0
-            .get(name.to_lowercase().as_str())
-            .is_some_and(|key| !matches!(key, Txt::Error(_)))
+    fn were_asked_for(&self, name: &str) -> bool {
+        self.found.contains_key(name.to_lowercase().as_str())
+    }
+
+    /// Whether the ARC sets are in order as far as these keys go, and it
+    /// takes another one to tell more.
+    async fn lack_one(
+        &self,
+        resolver: &MessageAuthenticator,
+        message: &AuthenticatedMessage<'_>,
+    ) -> bool {
+        self.lacking.store(false, Ordering::Relaxed);
+        resolver
+            .verify_arc(Parameters::new(message).with_txt_cache(self))
+            .await;
+        self.lacking.load(Ordering::Relaxed)
     }
 }
 
@@ -607,8 +638,11 @@ impl ResolverCache<Box<str>, Txt> for Keys {
         Box<str>: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
-        let key = self.0.get(name).cloned();
-        Some(key.unwrap_or(Txt::Error(NO_KEY)))
+        let key = self.found.get(name).cloned();
+        Some(key.unwrap_or_else(|| {
+            self.lacking.store(true, Ordering::Relaxed);
+            Txt::Error(NO_KEY)
+        }))
     }
 
     fn remove<Q>(&self, _: &Q) -> Option<Txt>
