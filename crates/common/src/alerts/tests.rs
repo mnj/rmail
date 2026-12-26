@@ -286,6 +286,61 @@ fn one_message_for_all_there_is_and_one_reminder_a_day() {
     assert_eq!(told[3].len(), 2);
 }
 
+/// A server without a battery for its clock begins anywhere.
+#[test]
+fn reminders_go_on_after_the_clock_was_ahead() {
+    let mut server = Server::new();
+    let full = disk(Outcome::Warning);
+    server.now += 5 * 365 * DAY;
+    server.looks(3 + 2 * 24 * 12, &full);
+    let before = server.told().len();
+    assert_eq!(
+        server.told()[before - 1],
+        one("disk_space", Event::Reminder)
+    );
+    // Right again: from now on it is a reminder a day.
+    server.now = NOW;
+    server.looks(24 * 12 - 2, &full);
+    assert_eq!(server.told().len(), before);
+    server.looks(3 + 24 * 12, &full);
+    let reminders = vec![one("disk_space", Event::Reminder); 2];
+    assert_eq!(server.told()[before..], reminders);
+    let status = status(&server.db()).unwrap();
+    assert!(status.open[0].since <= server.now);
+    // What had to wait then waits no longer than ever.
+    assert!(status.messages.iter().all(|message| {
+        message.next_attempt.is_none_or(|next| next <= server.now) && message.made_at <= server.now
+    }));
+    // And something that began then is over in time.
+    server.now += 5 * 365 * DAY;
+    server.look(&disk(Outcome::Ok));
+    server.now = NOW + 10 * DAY;
+    server.looks(5, &disk(Outcome::Ok));
+    assert!(server.open().is_empty());
+}
+
+#[tokio::test]
+async fn what_waits_to_be_sent_is_not_dropped_for_the_list() {
+    let mut server = Server::new();
+    server.alerts.email = (0..10).map(|n| format!("ops{n}@example.org")).collect();
+    let mut bad = Vec::new();
+    for id in ["disk_space", "queue", "backup", "data", "mx", "tls", "dkim"] {
+        bad.push(check(id, Outcome::Problem));
+        server.looks(3, &bad);
+    }
+    assert_eq!(server.told().len(), 70);
+    due(&server.config(), server.now).await.unwrap();
+    let conn = Connection::open(server.db()).unwrap();
+    let count = |sql: &str| -> i64 { conn.query_row(sql, [], |row| row.get(0)).unwrap() };
+    let sent = "SELECT COUNT(*) FROM alert_messages WHERE sent_at IS NOT NULL";
+    assert_eq!(count(sent), 70);
+    // Those that are done make room with the next one.
+    bad.push(check("spf", Outcome::Problem));
+    server.looks(3, &bad);
+    assert_eq!(server.told().len(), 50);
+    assert_eq!(count(sent), 40);
+}
+
 #[tokio::test]
 async fn mail_to_this_server_is_filed_without_the_queue_and_only_once() {
     let mut server = Server::new();

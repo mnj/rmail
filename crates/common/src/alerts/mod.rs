@@ -38,7 +38,7 @@ const OVER_AFTER: i64 = 15 * 60;
 const DAY: i64 = 86_400;
 /// Without a look for this long, what is open is not known.
 pub const OUTDATED_AFTER: i64 = 20 * 60;
-/// Messages are kept for the console to show what became of them.
+/// So many messages are kept for the console to show what became of them.
 const KEPT_MESSAGES: i64 = 50;
 /// A message is no news any more after this long.
 const GIVE_UP_AFTER: i64 = DAY;
@@ -279,17 +279,30 @@ impl Row {
         }
     }
 
+    /// What was noted by a clock that was ahead was noted just now. Otherwise
+    /// it would be years until the next reminder.
+    fn not_after(&mut self, now: i64) {
+        self.first_seen = self.first_seen.min(now);
+        for time in [
+            &mut self.gone_since,
+            &mut self.worse_since,
+            &mut self.begun_at,
+            &mut self.told_at,
+            &mut self.reminded_at,
+        ] {
+            *time = time.map(|time| time.min(now));
+        }
+    }
+
     fn see(&mut self, state: State, now: i64) {
         self.state = state;
         self.seen += 1;
         self.gone_since = None;
-        // A clock that was put back must not make it last forever.
-        self.first_seen = self.first_seen.min(now);
         if self.seen >= BEGINS_SEEN && now - self.first_seen >= BEGINS_AFTER {
             self.begun_at.get_or_insert(now);
         }
         if self.told_level.is_some_and(|told| self.state.level > told) {
-            self.worse_since = Some(self.worse_since.unwrap_or(now).min(now));
+            self.worse_since = Some(self.worse_since.unwrap_or(now));
         } else {
             self.worse_since = None;
         }
@@ -297,7 +310,7 @@ impl Row {
 
     /// Whether it has been gone for so long that it is over.
     fn miss(&mut self, now: i64) -> bool {
-        let since = self.gone_since.unwrap_or(now).min(now);
+        let since = self.gone_since.unwrap_or(now);
         self.gone_since = Some(since);
         now - since >= OVER_AFTER
     }
@@ -336,6 +349,8 @@ pub fn note(db: &Path, config: &AlertsConfig, report: &Report, now: i64) -> Resu
     let mut conn = open(db)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let mut rows = rows(&tx)?;
+    rows.values_mut().for_each(|row| row.not_after(now));
+    send::not_after(&tx, now)?;
     let mut items = Vec::new();
     let mut there = BTreeSet::new();
     for state in &seen.states {
@@ -539,8 +554,11 @@ fn queue(tx: &Transaction, recipients: &[String], items: &[Item], now: i64) -> R
             params![now, recipient, message],
         )?;
     }
+    // Not those that still wait to be sent, however many that are: they are
+    // given up after a day.
     tx.execute(
-        "DELETE FROM alert_messages WHERE id <= (SELECT MAX(id) FROM alert_messages) - ?1",
+        "DELETE FROM alert_messages WHERE next_attempt IS NULL
+           AND id <= (SELECT MAX(id) FROM alert_messages) - ?1",
         params![KEPT_MESSAGES],
     )?;
     Ok(())
