@@ -1244,7 +1244,7 @@ const checks = {
     }
     // One that begins like a longer one: the lines that this has more may be the user's own.
     const alike = ['Ann', 'Ann|Example', 'Bob'];
-    for (const [index, { id, name }] of people.entries()) await ask(page, 'PUT', `/api/identities/${id}`, { name, text_signature: alike[index].replace('|', '\n'), html_signature: '' });
+    for (const [index, { id, name }] of people.entries()) await ask(page, 'PUT', `/api/identities/${id}`, { name, text_signature: alike[index].replaceAll('|', '\n'), html_signature: '' });
     await page.reload(); await page.waitForSelector('.message-list .row');
     for (const format of ['html', 'marked html', 'text']) {
       await page.keyboard.press('c'); await page.waitForSelector(rich);
