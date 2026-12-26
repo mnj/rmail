@@ -16,6 +16,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
+use rmail_common::activity::{self, entries};
 use rmail_common::checkup::guide::{self, Guide, Refused, Step};
 use rmail_common::checkup::presets::{self, Plan, Preset};
 use rmail_common::checkup::{self, Local, Outcome, Probes, Report};
@@ -228,7 +229,11 @@ struct Skip {
 async fn skip(State(state): State<Shared>, body: Bytes) -> Response {
     let work = async {
         let input: Skip = parse(&body)?;
-        store(&state, move |db| guide::skip(db, input.step, input.skipped)).await
+        store(&state, move |db| {
+            let entry = entries::guide_step(input.step.title(), input.skipped);
+            activity::change(db, entry, || guide::skip(db, input.step, input.skipped))
+        })
+        .await
     };
     answer(work.await)
 }
@@ -241,7 +246,12 @@ struct PutAway {
 async fn put_away(State(state): State<Shared>, body: Bytes) -> Response {
     let work = async {
         let input: PutAway = parse(&body)?;
-        store(&state, move |db| guide::put_away(db, input.away)).await
+        store(&state, move |db| {
+            activity::change(db, entries::guide(input.away), || {
+                guide::put_away(db, input.away)
+            })
+        })
+        .await
     };
     answer(work.await)
 }
@@ -256,18 +266,18 @@ struct Dismissal {
 async fn dismiss(State(state): State<Shared>, body: Bytes) -> Response {
     let work = async {
         let input: Dismissal = parse(&body)?;
+        let (_, _, report) = current(&state).await?;
         if !input.dismissed {
             return store(&state, move |db| {
-                checkup::restore(db, &input.id).map(|_| ())
+                super::checkup::take_up(db, &input.id, &report)
             })
             .await;
         }
-        let (_, _, report) = current(&state).await?;
         let advice = report
             .dismissible(&input.id)
             .map_err(|error| refuse(StatusCode::CONFLICT, format!("{error:#}")))?
             .clone();
-        store(&state, move |db| checkup::dismiss(db, &advice)).await
+        store(&state, move |db| super::checkup::set_aside(db, &advice)).await
     };
     answer(work.await)
 }
@@ -300,6 +310,22 @@ fn refused(refused: Refused) -> Box<Response> {
     }
 }
 
+/// Record a change of settings, also one that was refused.
+fn recorded<T>(
+    local: &Local,
+    entry: activity::Entry,
+    work: impl FnOnce() -> anyhow::Result<Result<T, Refused>>,
+) -> anyhow::Result<Result<T, Refused>> {
+    let db = std::path::Path::new(&local.config.global.db_path);
+    activity::change(db, entry, || {
+        let result = work()?;
+        if result.is_err() {
+            activity::note_refused("refused");
+        }
+        Ok(result)
+    })
+}
+
 /// Make the changes, if nobody changed the settings after `revision`.
 async fn change(
     state: &Shared,
@@ -311,10 +337,12 @@ async fn change(
     revision: u64,
 ) -> Result<(), Box<Response>> {
     let keys = changes.keys().cloned().collect::<Vec<_>>();
-    blocking(move || guide::change(&local, step, &changes, &dismissed, revision))
-        .await
-        .map_err(failed)?
-        .map_err(refused)?;
+    let work = move || {
+        recorded(&local.clone(), entries::settings(changes.keys()), || {
+            guide::change(&local, step, &changes, &dismissed, revision)
+        })
+    };
+    blocking(work).await.map_err(failed)?.map_err(refused)?;
     web_log!("info", "setup_guide_settings_changed", { "peer": peer.label(), "step": step, "keys": keys });
     super::checkup::forget_local(state).await;
     Ok(())
@@ -421,7 +449,11 @@ async fn preset(
             .cloned()
             .collect::<Vec<_>>();
         store(&state, move |db| {
-            advice.iter().try_for_each(|it| checkup::dismiss(db, it))
+            // The ports may have been as they should be already.
+            activity::nothing_to_record();
+            advice
+                .iter()
+                .try_for_each(|it| super::checkup::set_aside(db, it))
         })
         .await
     };
@@ -450,15 +482,16 @@ async fn undo(
             .ok_or_else(|| refused(Refused::Outdated))?;
         scanners_answer(&local, &undo.before).await?;
         // Refuses when anything was changed since the look at the server.
-        let was = blocking(move || guide::undo(&local, input.step))
-            .await
-            .map_err(failed)?
-            .map_err(refused)?;
+        let work = move || {
+            let entry = entries::settings(undo.before.keys());
+            recorded(&local, entry, || guide::undo(&local, input.step))
+        };
+        let was = blocking(work).await.map_err(failed)?.map_err(refused)?;
         web_log!("info", "setup_guide_settings_undone", { "peer": peer.label(), "step": input.step, "keys": was.before.keys().collect::<Vec<_>>() });
         store(&state, move |db| {
             was.dismissed
                 .iter()
-                .try_for_each(|id| checkup::restore(db, id).map(|_| ()))
+                .try_for_each(|id| super::checkup::take_up(db, id, &report))
         })
         .await
     };
@@ -519,7 +552,13 @@ async fn role_addresses(State(state): State<Shared>, body: Bytes) -> Response {
                 "that domain is not hosted here",
             ));
         }
-        blocking(move || rmail_common::db::add_role_addresses(&db, &domain, input.mailbox.trim()))
+        let work = move || {
+            let entry = entries::role_addresses(&domain).detail("Delivered to", &input.mailbox);
+            activity::change(std::path::Path::new(&db), entry, || {
+                rmail_common::db::add_role_addresses(&db, &domain, input.mailbox.trim())
+            })
+        };
+        blocking(work)
             .await
             .map_err(|error| refuse(StatusCode::BAD_REQUEST, format!("{error:#}")))?;
         view_again(&state).await
@@ -662,6 +701,7 @@ async fn send_test(
                 facts.queue_file = message_trace::queue_file(&path);
             }
             tracking::note(&root, event);
+            activity::record(std::path::Path::new(&db), entries::test_message(&from, &to));
             Ok(Queued::Message { id, signed })
         })
         .await

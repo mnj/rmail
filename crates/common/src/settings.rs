@@ -206,6 +206,11 @@ pub const GROUPS: &[SettingGroup] = &[
         label: "Message tracking",
         description: "How long the history behind the Messages page is kept. It has senders, recipients and what the servers said, never the content of a message.",
     },
+    SettingGroup {
+        id: "activity",
+        label: "Activity",
+        description: "How long the record behind the Activity page is kept: who changed what on this server. The oldest entries are deleted first, whichever limit is reached. Changes apply without a restart.",
+    },
 ];
 
 const IMAP_SASL: &[&str] = &[
@@ -1765,6 +1770,22 @@ pub const SETTINGS: &[SettingSpec] = &[
         int(1, 10_000_000),
         TRACKING,
     ),
+    spec(
+        "activity.keep_days",
+        "activity",
+        "Keep entries for (days)",
+        "A shorter time deletes older entries within the hour. That it was changed is recorded as well.",
+        int(30, 3650),
+        LIVE,
+    ),
+    spec(
+        "activity.max_entries",
+        "activity",
+        "Maximum entries",
+        "The oldest are deleted when there are more.",
+        int(1000, 500_000),
+        LIVE,
+    ),
 ];
 
 pub fn spec_for(key: &str) -> Option<&'static SettingSpec> {
@@ -2000,6 +2021,20 @@ pub fn alerts(conn: &Connection) -> Result<crate::config::AlertsConfig> {
     serde_json::from_value(section).context("invalid alert settings")
 }
 
+pub fn activity(conn: &Connection) -> Result<crate::config::ActivityConfig> {
+    let stored = load_all(conn)?;
+    let tree = unflatten(
+        stored
+            .iter()
+            .filter(|(key, _)| key.starts_with("activity.")),
+    );
+    let section = tree
+        .pointer("/activity")
+        .cloned()
+        .unwrap_or_else(|| Value::Object(Map::new()));
+    serde_json::from_value(section).context("invalid settings of the activity record")
+}
+
 pub fn oidc(conn: &Connection) -> Result<crate::config::OidcConfig> {
     let stored = load_all(conn)?;
     let tree = unflatten(stored.iter().filter(|(key, _)| key.starts_with("oidc.")));
@@ -2043,6 +2078,7 @@ pub fn get_string(conn: &Connection, key: &str) -> Result<Option<String>> {
 pub fn write_raw(conn: &mut Connection, changes: &BTreeMap<String, Option<Value>>) -> Result<u64> {
     let tx = conn.transaction()?;
     let revision = write_in(&tx, changes)?;
+    crate::activity::write_in(&tx)?;
     tx.commit()?;
     Ok(revision)
 }
@@ -2405,20 +2441,27 @@ pub fn normalize(spec: &SettingSpec, value: &Value) -> Result<Option<Value>> {
 pub fn update(conn: &mut Connection, changes: &BTreeMap<String, Value>) -> Result<u64> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let revision = update_in(&tx, changes)?;
+    crate::activity::write_in(&tx)?;
     tx.commit()?;
     Ok(revision)
 }
 
 /// [`update`] as part of a transaction, for a change that was worked out from
 /// what the settings are and must not be made to others. The transaction has
-/// to be an immediate one.
+/// to be an immediate one, and takes the record of the change just before it
+/// is committed (`activity::write_in`).
 pub fn update_in(tx: &Transaction, changes: &BTreeMap<String, Value>) -> Result<u64> {
     if changes.is_empty() {
         return revision(tx);
     }
     let mut stored = load_all(tx)?;
+    let before = crate::activity::is_pending().then(|| stored.clone());
     let writes = apply(&mut stored, changes)?;
     build_config(&placeholder_bootstrap(), &stored)?;
+    if let Some(before) = before {
+        let defaults = default_values();
+        crate::activity::note_settings(&before, &writes, |key| defaults.get(key).cloned());
+    }
     write_in(tx, &writes)
 }
 

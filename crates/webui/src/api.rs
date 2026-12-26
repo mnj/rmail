@@ -14,6 +14,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
+use rmail_common::activity::Actor;
 use rmail_common::http::Peer;
 use rmail_common::throttle::{Attempt, AuthThrottle};
 use rmail_common::{two_factor, websession};
@@ -26,6 +27,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::*;
 
+pub(crate) mod activity_log;
 pub(crate) mod alerts;
 mod backups;
 pub(crate) mod certificates;
@@ -73,6 +75,8 @@ pub(crate) struct AdminState {
     pub(crate) checkup: checkup::Cache,
     restore: backups::Slot,
     pub(crate) dns_checks: dnscheck::Cache,
+    failed_sign_ins: Arc<activity::FailedSignIns>,
+    scripts: activity_log::Scripts,
 }
 
 impl AdminState {
@@ -101,6 +105,8 @@ impl AdminState {
             checkup: checkup::Cache::default(),
             restore: backups::Slot::default(),
             dns_checks: dnscheck::Cache::default(),
+            failed_sign_ins: Default::default(),
+            scripts: Default::default(),
         }
     }
 }
@@ -167,6 +173,7 @@ pub(crate) fn router(state: Shared) -> Router {
         .merge(checkup::routes())
         .merge(dnscheck::routes())
         .merge(certificates::routes())
+        .merge(activity_log::routes())
         .merge(alerts::routes())
         .merge(backups::routes())
         .merge(setup_guide::routes())
@@ -261,11 +268,18 @@ fn require_db(state: &AdminState) -> std::result::Result<String, ApiError> {
     })
 }
 
+/// Do `work` where it may wait. It is done by whoever the request is from,
+/// for the record of what administrators do.
 async fn blocking<T, F>(work: F) -> Result<T>
 where
     T: Send + 'static,
     F: FnOnce() -> Result<T> + Send + 'static,
 {
+    let actor = activity_log::actor();
+    let work = move || {
+        let _acting = actor.map(activity::act_as);
+        work()
+    };
     tokio::task::spawn_blocking(work)
         .await
         .map_err(|err| anyhow!("background task failed: {err}"))?
@@ -345,9 +359,10 @@ async fn require_admin(State(state): State<Shared>, mut request: Request, next: 
         .copied()
         .unwrap_or(Peer(None));
     match authenticate(request.headers(), peer, &state).await {
-        Ok(sign_in) => {
+        Ok((sign_in, user)) => {
             request.extensions_mut().insert(sign_in);
-            next.run(request).await
+            let actor = Actor::new(&user, sign_in.via(), peer.ip());
+            activity_log::recording(&state, actor, request, next).await
         }
         Err(response) => *response,
     }
@@ -393,6 +408,15 @@ struct Admin {
     hash: String,
     /// The TOTP secret, with two-factor sign-in on.
     two_factor: Option<String>,
+}
+
+impl SignIn {
+    fn via(self) -> activity::Via {
+        match self {
+            SignIn::Session => activity::Via::Console,
+            SignIn::Basic => activity::Via::Script,
+        }
+    }
 }
 
 impl Admin {
@@ -458,13 +482,14 @@ fn has_session(headers: &HeaderMap, state: &AdminState, admin: &Admin) -> bool {
     })
 }
 
+/// How the request signed in, and as whom.
 // The error is an HTTP response returned straight to axum.
 #[allow(clippy::result_large_err)]
 async fn authenticate(
     headers: &HeaderMap,
     peer: Peer,
     state: &AdminState,
-) -> std::result::Result<SignIn, Box<Response>> {
+) -> std::result::Result<(SignIn, String), Box<Response>> {
     let admin = admin_account(state)
         .await
         .map_err(|err| unavailable(&err))?;
@@ -476,7 +501,7 @@ async fn authenticate(
         )));
     };
     if has_session(headers, state, &admin) {
-        return Ok(SignIn::Session);
+        return Ok((SignIn::Session, admin.user));
     }
     let Some((basic_user, basic_password)) = headers
         .get(header::AUTHORIZATION)
@@ -498,7 +523,8 @@ async fn authenticate(
         .await
         .unwrap_or(false);
         if passed {
-            return Ok(SignIn::Basic);
+            activity_log::script_signed_in(state, &admin.user, peer).await;
+            return Ok((SignIn::Basic, admin.user));
         }
     }
     let attempt = begin_attempt(state, peer, headers)
@@ -508,9 +534,11 @@ async fn authenticate(
         && check_password(state, &admin, &basic_user, &basic_password).await
     {
         attempt.succeed();
-        Ok(SignIn::Basic)
+        activity_log::script_signed_in(state, &admin.user, peer).await;
+        Ok((SignIn::Basic, admin.user))
     } else {
         attempt.fail();
+        activity_log::sign_in_failed(state, activity::Failure::Password, peer).await;
         Err(Box::new(unauthorized(headers)))
     }
 }
@@ -742,13 +770,11 @@ async fn login(
             "no admin account exists yet; set a password first",
         );
     };
-    let reject = |attempt: Attempt<'_>| {
+    if !check_password(&state, &admin, input.username.trim(), &input.password).await {
         attempt.fail();
         web_log!("warn", "admin_login_failed", { "peer": peer.label() });
-        error(StatusCode::UNAUTHORIZED, "invalid username or password")
-    };
-    if !check_password(&state, &admin, input.username.trim(), &input.password).await {
-        return reject(attempt);
+        activity_log::sign_in_failed(&state, activity::Failure::Password, peer).await;
+        return error(StatusCode::UNAUTHORIZED, "invalid username or password");
     }
     if admin.two_factor.is_some() {
         let Some(code) = input.code.filter(|code| !code.trim().is_empty()) else {
@@ -765,6 +791,7 @@ async fn login(
         if !passes {
             attempt.fail();
             web_log!("warn", "admin_login_failed", { "peer": peer.label(), "reason": "code" });
+            activity_log::sign_in_failed(&state, activity::Failure::Code, peer).await;
             return (
                 StatusCode::UNAUTHORIZED,
                 Json(json!({"error": "that code is not right", "two_factor": true})),
@@ -774,6 +801,7 @@ async fn login(
     }
     attempt.succeed();
     web_log!("info", "admin_login", { "peer": peer.label(), "user": admin.user });
+    activity_log::signed_in(&state, &admin.user, peer).await;
     let response = with_cookie(
         Json(json!({"user": admin.user})),
         session_cookie(&state, &admin),
@@ -940,7 +968,11 @@ async fn reset_two_factor(State(state): State<Shared>, body: Bytes) -> Response 
             if !rmail_common::db::mailbox_exists(Path::new(&db), &input.address)? {
                 anyhow::bail!("no mailbox {}", input.address);
             }
-            let removed = rmail_common::two_factor::disable(Path::new(&db), &input.address)?;
+            let db = Path::new(&db);
+            let entry = entries::mailbox_two_factor_off(&input.address);
+            let removed = activity::change(db, entry, || {
+                rmail_common::two_factor::disable(db, &input.address)
+            })?;
             Ok(json!({ "result": if removed { "reset" } else { "not_enabled" } }))
         })
         .await,
@@ -981,16 +1013,20 @@ async fn set_resource(State(state): State<Shared>, body: Bytes) -> Response {
     };
     outcome(
         blocking(move || {
-            rmail_common::resources::set(Path::new(&db), &input.address, kind)?;
+            let db = Path::new(&db);
+            let approver = input.approver.as_deref().map(str::trim);
+            let approver = approver.filter(|a| !a.is_empty());
+            let mut entry = entries::mailbox_resource(&input.address, kind.map(|k| k.as_str()));
             if kind.is_some() {
-                let approver = input
-                    .approver
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|a| !a.is_empty());
-                rmail_common::resources::set_approver(Path::new(&db), &input.address, approver)?;
+                entry = entry.detail("Bookings approved by", approver.unwrap_or("nobody"));
             }
-            Ok(json!({ "result": "ok" }))
+            activity::change(db, entry, || {
+                rmail_common::resources::set(db, &input.address, kind)?;
+                if kind.is_some() {
+                    rmail_common::resources::set_approver(db, &input.address, approver)?;
+                }
+                Ok(json!({ "result": "ok" }))
+            })
         })
         .await,
         StatusCode::BAD_REQUEST,
@@ -1025,9 +1061,12 @@ async fn set_legal_hold(State(state): State<Shared>, body: Bytes) -> Response {
             let (local, domain) = address
                 .split_once('@')
                 .ok_or_else(|| anyhow::anyhow!("invalid address"))?;
-            rmail_common::imap_state::init_account(&root, domain, local)?;
-            rmail_common::imap_state::set_legal_hold(&root, domain, local, input.on)?;
-            Ok(json!({ "result": "ok" }))
+            let entry = entries::mailbox_legal_hold(&address, input.on);
+            activity::change(Path::new(&db), entry, || {
+                rmail_common::imap_state::init_account(&root, domain, local)?;
+                rmail_common::imap_state::set_legal_hold(&root, domain, local, input.on)?;
+                Ok(json!({ "result": "ok" }))
+            })
         })
         .await,
         StatusCode::BAD_REQUEST,
@@ -1088,8 +1127,11 @@ async fn set_retention(State(state): State<Shared>, body: Bytes) -> Response {
     };
     outcome(
         blocking(move || {
-            rmail_common::retention::set(Path::new(&db), &input.domain, &input.policy)?;
-            Ok(json!({ "result": "ok" }))
+            let db = Path::new(&db);
+            activity::change(db, entries::domain_retention(&input.domain), || {
+                rmail_common::retention::set(db, &input.domain, &input.policy)?;
+                Ok(json!({ "result": "ok" }))
+            })
         })
         .await,
         StatusCode::BAD_REQUEST,
@@ -1147,8 +1189,11 @@ async fn set_journal(State(state): State<Shared>, body: Bytes) -> Response {
                 .as_deref()
                 .map(str::trim)
                 .filter(|a| !a.is_empty());
-            rmail_common::journal::set(Path::new(&db), &input.domain, archive)?;
-            Ok(json!({ "result": "ok" }))
+            let db = Path::new(&db);
+            activity::change(db, entries::domain_journal(&input.domain), || {
+                rmail_common::journal::set(db, &input.domain, archive)?;
+                Ok(json!({ "result": "ok" }))
+            })
         })
         .await,
         StatusCode::BAD_REQUEST,
@@ -1208,21 +1253,28 @@ async fn set_directory_policy(State(state): State<Shared>, body: Bytes) -> Respo
     let root = state.mail_root.clone();
     outcome(
         blocking(move || {
+            let db = Path::new(&db);
             if let Some(shared) = input.freebusy_shared {
-                rmail_common::directory::set_freebusy_shared(Path::new(&db), &input.domain, shared)?;
+                let entry = entries::domain_free_busy(&input.domain, shared);
+                activity::change(db, entry, || {
+                    rmail_common::directory::set_freebusy_shared(db, &input.domain, shared)
+                })?;
             }
             let Some(enabled) = input.enabled else {
                 return Ok(json!({ "result": "ok" }));
             };
-            rmail_common::directory::set_enabled(Path::new(&db), &input.domain, enabled)?;
-            let failed = rmail_common::directory::sync_all(Path::new(&db), &root)?;
-            if !failed.is_empty() {
-                anyhow::bail!(
-                    "saved, but these accounts' directory could not be updated yet (webmail retries every 30 minutes): {}",
-                    failed.join("; ")
-                );
-            }
-            Ok(json!({ "result": "ok" }))
+            let entry = entries::domain_directory(&input.domain, enabled);
+            activity::change(db, entry, || {
+                rmail_common::directory::set_enabled(db, &input.domain, enabled)?;
+                let failed = rmail_common::directory::sync_all(db, &root)?;
+                if !failed.is_empty() {
+                    anyhow::bail!(
+                        "saved, but these accounts' directory could not be updated yet (webmail retries every 30 minutes): {}",
+                        failed.join("; ")
+                    );
+                }
+                Ok(json!({ "result": "ok" }))
+            })
         })
         .await,
         StatusCode::BAD_REQUEST,
@@ -1271,8 +1323,12 @@ async fn set_two_factor_policy(State(state): State<Shared>, body: Bytes) -> Resp
     };
     outcome(
         blocking(move || {
-            rmail_common::two_factor::set_required(Path::new(&db), &input.domain, input.required)
-                .map(|_| json!({ "result": "ok" }))
+            let db = Path::new(&db);
+            let entry = entries::domain_two_factor(&input.domain, input.required);
+            activity::change(db, entry, || {
+                rmail_common::two_factor::set_required(db, &input.domain, input.required)
+            })
+            .map(|_| json!({ "result": "ok" }))
         })
         .await,
         StatusCode::BAD_REQUEST,
@@ -1336,7 +1392,10 @@ async fn save_transport(State(state): State<Shared>, body: Bytes) -> Response {
     };
     outcome(
         blocking(move || {
-            rmail_common::transport::set_route(std::path::Path::new(&db), &input.domain, action)
+            let db = Path::new(&db);
+            activity::change(db, entries::route(&input.domain, false), || {
+                rmail_common::transport::set_route(db, &input.domain, action)
+            })
         })
         .await,
         StatusCode::BAD_REQUEST,
@@ -1354,10 +1413,13 @@ async fn delete_transport(State(state): State<Shared>, body: Bytes) -> Response 
     };
     outcome(
         blocking(move || {
-            if !rmail_common::transport::delete_route(std::path::Path::new(&db), &input.domain)? {
-                anyhow::bail!("no route for {}", input.domain);
-            }
-            Ok(json!({"result": "ok"}))
+            let db = Path::new(&db);
+            activity::change(db, entries::route(&input.domain, true), || {
+                if !rmail_common::transport::delete_route(db, &input.domain)? {
+                    anyhow::bail!("no route for {}", input.domain);
+                }
+                Ok(json!({"result": "ok"}))
+            })
         })
         .await,
         StatusCode::BAD_REQUEST,
@@ -1428,19 +1490,23 @@ async fn delete_sharing(State(state): State<Shared>, body: Bytes) -> Response {
     };
     outcome(
         blocking(move || {
-            if !rmail_common::acl::delete_rights(
-                std::path::Path::new(&db),
-                &input.owner,
-                &input.mailbox_id,
-                &input.grantee,
-            )? {
-                anyhow::bail!(
-                    "{} does not share that folder with {}",
-                    input.owner,
-                    input.grantee
-                );
-            }
-            Ok(json!({"result": "ok"}))
+            let db = Path::new(&db);
+            let entry = entries::mailbox_share(&input.owner, "a folder", &input.grantee, None);
+            activity::change(db, entry, || {
+                if !rmail_common::acl::delete_rights(
+                    db,
+                    &input.owner,
+                    &input.mailbox_id,
+                    &input.grantee,
+                )? {
+                    anyhow::bail!(
+                        "{} does not share that folder with {}",
+                        input.owner,
+                        input.grantee
+                    );
+                }
+                Ok(json!({"result": "ok"}))
+            })
         })
         .await,
         StatusCode::BAD_REQUEST,
@@ -1500,19 +1566,24 @@ async fn delete_dav_sharing(State(state): State<Shared>, body: Bytes) -> Respons
     };
     outcome(
         blocking(move || {
-            if !rmail_common::dav::share::delete(
-                std::path::Path::new(&db),
-                &input.owner,
-                input.collection_id,
-                &input.grantee,
-            )? {
-                anyhow::bail!(
-                    "{} does not share that collection with {}",
-                    input.owner,
-                    input.grantee
-                );
-            }
-            Ok(json!({"result": "ok"}))
+            let db = Path::new(&db);
+            let what = "a calendar or address book";
+            let entry = entries::mailbox_share(&input.owner, what, &input.grantee, None);
+            activity::change(db, entry, || {
+                if !rmail_common::dav::share::delete(
+                    db,
+                    &input.owner,
+                    input.collection_id,
+                    &input.grantee,
+                )? {
+                    anyhow::bail!(
+                        "{} does not share that collection with {}",
+                        input.owner,
+                        input.grantee
+                    );
+                }
+                Ok(json!({"result": "ok"}))
+            })
         })
         .await,
         StatusCode::BAD_REQUEST,
@@ -1596,7 +1667,10 @@ async fn update_settings(
     };
     let result = blocking(move || {
         let mut conn = rmail_common::settings::open(&db)?;
-        rmail_common::settings::update(&mut conn, &input.changes)?;
+        let entry = entries::settings(input.changes.keys());
+        activity::change(Path::new(&db), entry, || {
+            rmail_common::settings::update(&mut conn, &input.changes)
+        })?;
         settings_view_sync(&db)
     })
     .await;
@@ -1624,8 +1698,11 @@ async fn restart_services(
     }
     let mail_root = state.mail_root.clone();
     let result = blocking(move || {
-        let pending = rmail_common::restart::queue_pending(&db, &mail_root)?;
-        Ok(json!({"restarting": pending}))
+        activity::change(Path::new(&db), entries::restart_request(), || {
+            let pending = rmail_common::restart::queue_pending(&db, &mail_root)?;
+            activity::note("Services", None, Some(pending.join(", ")));
+            Ok(json!({"restarting": pending}))
+        })
     })
     .await;
     if let Ok(body) = &result {
@@ -1748,7 +1825,16 @@ async fn setup(
     let (code, stored_user, stored_hash) = (input.code, username.clone(), hash.clone());
     let created = blocking(move || {
         let mut conn = rmail_common::settings::open(&db)?;
-        rmail_common::admin_setup::create(&mut conn, &code, &stored_user, &stored_hash)
+        let _acting = activity::act_as(Actor::new(&stored_user, activity::Via::Console, peer.ip()));
+        let entry = entries::first_administrator(&stored_user);
+        activity::change(Path::new(&db), entry, || {
+            let created =
+                rmail_common::admin_setup::create(&mut conn, &code, &stored_user, &stored_hash)?;
+            if created != rmail_common::admin_setup::Outcome::Created {
+                activity::note_unchanged();
+            }
+            Ok(created)
+        })
     })
     .await;
     match created {
@@ -1769,6 +1855,7 @@ async fn setup(
         Ok(rmail_common::admin_setup::Outcome::WrongCode) => {
             attempt.fail();
             web_log!("warn", "admin_setup_refused", { "peer": peer.label() });
+            activity_log::sign_in_failed(&state, activity::Failure::SetupCode, peer).await;
             error(
                 StatusCode::FORBIDDEN,
                 "that is not the current setup code; a new one is made each time the console starts",
@@ -1811,7 +1898,12 @@ async fn change_credentials(
     let (stored_user, stored_hash) = (username.clone(), hash.clone());
     let keep = input.keep_app_passwords;
     let result = blocking(move || {
-        rmail_common::admin_setup::change(Path::new(&db), &stored_user, &stored_hash, keep)
+        let db = Path::new(&db);
+        activity::change(
+            db,
+            entries::administrator_password(&stored_user, keep),
+            || rmail_common::admin_setup::change(db, &stored_user, &stored_hash, keep),
+        )
     })
     .await;
     match result {

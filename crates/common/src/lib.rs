@@ -8,6 +8,7 @@ pub mod access;
 pub mod accounts;
 pub mod acl;
 pub mod acme;
+pub mod activity;
 pub mod address_list;
 pub mod admin_setup;
 pub mod alerts;

@@ -17,6 +17,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
+use rmail_common::activity::{self, entries};
 use rmail_common::backup::{self, Held, Phase};
 use rmail_common::backup_state::Outcome;
 use rmail_common::backup_turn::{self, Turn};
@@ -235,7 +236,11 @@ async fn run(State(state): State<Shared>, Extension(peer): Extension<Peer>) -> R
         if backup_turn::running(&state.mail_root).is_some() {
             bail!("a backup or a restore is running already");
         }
-        restart::request_backup(&state.mail_root)?;
+        let request = || restart::request_backup(&state.mail_root);
+        match &state.db_path {
+            Some(db) => activity::change(Path::new(db), entries::backup_request(), request)?,
+            None => request()?,
+        }
         Ok(json!({"result": "requested"}))
     })
     .await;
@@ -378,6 +383,8 @@ fn start_restore(state: Shared, db: String, input: JobRequest, peer: Peer) -> an
         (job.clone(), found)
     };
     let wanted = job.clone();
+    let entry = entries::backup_restore(&wanted.backup, Some(&wanted.address));
+    let mut running = activity::start(Path::new(&db), entry);
     std::thread::spawn(move || {
         let event =
             json!({ "peer": peer.label(), "address": wanted.address, "backup": wanted.backup });
@@ -387,12 +394,17 @@ fn start_restore(state: Shared, db: String, input: JobRequest, peer: Peer) -> an
                 let mut event = event;
                 event["aside"] = json!(aside);
                 web_log!("info", "account_restored", { "restore": event });
+                for folder in &aside {
+                    running.note("What was there is in", folder.display());
+                }
+                running.finish(Path::new(&db), Ok(()));
                 Stage::Done {
                     messages: found.in_backup.messages,
                     aside,
                 }
             }
             Err(error) => {
+                running.finish(Path::new(&db), Err(&error));
                 let error = format!("{error:#}");
                 web_log!("error", "account_restore_failed", { "restore": event, "error": error });
                 Stage::Failed { error }
@@ -601,6 +613,16 @@ mod tests {
             (&there[0]["account"], &there[0]["path"]),
             (&json!(ANN), &done["aside"][0])
         );
+        let db = server.dir.path().join("rmail.db");
+        let entries = activity::list(&db, &Default::default(), None, 10)
+            .unwrap()
+            .entries;
+        let told: Vec<_> = entries
+            .iter()
+            .map(|entry| (&*entry.action, &*entry.result, entry.object.as_deref()))
+            .collect();
+        let entry = |result| ("backup.restore_mailbox", result, Some(ANN));
+        assert_eq!(told, [entry("done"), entry("started")]);
         let (status, _) = server.restore(&job["id"]).await;
         assert_eq!(status, StatusCode::CONFLICT);
 

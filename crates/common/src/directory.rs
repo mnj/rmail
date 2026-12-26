@@ -42,18 +42,24 @@ fn open(db: &Path) -> Result<crate::sqlite_pool::SqliteConnection> {
 /// Turn the directory on or off for a domain.
 pub fn set_enabled(db: &Path, domain: &str, enabled: bool) -> Result<()> {
     let domain = crate::domain::canonicalize_domain(domain.trim())?;
-    let conn = open(db)?;
-    if enabled {
-        conn.execute(
+    let mut conn = open(db)?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let changed = if enabled {
+        tx.execute(
             "INSERT OR IGNORE INTO directory_domains (domain) VALUES (?1)",
             params![domain],
-        )?;
+        )?
     } else {
-        conn.execute(
+        tx.execute(
             "DELETE FROM directory_domains WHERE domain = ?1",
             params![domain],
-        )?;
+        )?
+    };
+    if changed == 0 {
+        crate::activity::note_unchanged();
     }
+    crate::activity::write_in(&tx)?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -68,18 +74,24 @@ pub fn enabled_domains(db: &Path) -> Result<Vec<String>> {
 /// of `domain`'s people (CalDAV scheduling), or keep them to the domain.
 pub fn set_freebusy_shared(db: &Path, domain: &str, shared: bool) -> Result<()> {
     let domain = crate::domain::canonicalize_domain(domain.trim())?;
-    let conn = open(db)?;
-    if shared {
-        conn.execute(
+    let mut conn = open(db)?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let changed = if shared {
+        tx.execute(
             "INSERT OR IGNORE INTO freebusy_shared_domains (domain) VALUES (?1)",
             params![domain],
-        )?;
+        )?
     } else {
-        conn.execute(
+        tx.execute(
             "DELETE FROM freebusy_shared_domains WHERE domain = ?1",
             params![domain],
-        )?;
+        )?
+    };
+    if changed == 0 {
+        crate::activity::note_unchanged();
     }
+    crate::activity::write_in(&tx)?;
+    tx.commit()?;
     Ok(())
 }
 

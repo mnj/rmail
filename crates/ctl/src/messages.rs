@@ -106,13 +106,13 @@ pub fn run(mail_root: &Path, action: Action) -> Result<()> {
     Ok(())
 }
 
-const END_OF_DAY: NaiveTime = match NaiveTime::from_hms_milli_opt(23, 59, 59, 999) {
+pub(crate) const END_OF_DAY: NaiveTime = match NaiveTime::from_hms_milli_opt(23, 59, 59, 999) {
     Some(time) => time,
     None => NaiveTime::MIN,
 };
 
 /// A moment in Unix milliseconds; a date alone means `time` on that day.
-fn parse_time(text: &str, now: DateTime<Local>, time: NaiveTime) -> Result<i64> {
+pub(crate) fn parse_time(text: &str, now: DateTime<Local>, time: NaiveTime) -> Result<i64> {
     let text = text.trim();
     if let Some(unit) = text.chars().last().filter(|unit| "mhdw".contains(*unit))
         && let Ok(count) = text[..text.len() - 1].parse::<u32>()

@@ -107,6 +107,7 @@ pub fn create(conn: &mut Connection, code: &str, user: &str, hash: &str) -> Resu
     }
     // Nor does the new account take over an earlier one's second factor.
     crate::two_factor::forget_admin(&tx)?;
+    crate::activity::write_in(&tx)?;
     tx.commit()?;
     Ok(Outcome::Created)
 }

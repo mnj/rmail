@@ -34,6 +34,8 @@ use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, types::ValueRef};
 use serde_json::{Map, Value, json};
 
+use crate::activity;
+
 /// Where removed accounts' directories go, below the mail root.
 pub const REMOVED_DIR: &str = "removed-accounts";
 
@@ -320,6 +322,8 @@ fn begin(conn: &mut Connection, mail_root: &Path, address: &str) -> Result<()> {
         "INSERT OR REPLACE INTO account_removals (address, kept_as, record) VALUES (?1, ?2, ?3)",
         params![address, kept_as, serde_json::to_string_pretty(&record)?],
     )?;
+    activity::note_object(address);
+    activity::write_in(&tx)?;
     tx.commit()?;
     Ok(())
 }
@@ -541,6 +545,7 @@ pub fn remove_domain(db: &Path, mail_root: &Path, domain: &str) -> Result<Vec<Re
             "DELETE FROM aliases WHERE lower(substr(address, instr(address, '@') + 1)) = lower(?1)",
             params![domain],
         )?;
+        activity::write_in(&tx)?;
         tx.commit()?;
         Ok(())
     };
@@ -551,7 +556,12 @@ pub fn remove_domain(db: &Path, mail_root: &Path, domain: &str) -> Result<Vec<Re
     let accounts = accounts.into_iter().map(|mailbox| mailbox.address);
     for address in begun.into_iter().chain(accounts) {
         if in_domain(&address) {
-            removed.push(remove(db, mail_root, &address)?);
+            let entry = activity::entries::mailbox_delete_with_domain(&address);
+            let gone = match activity::is_acting() {
+                true => activity::change(db, entry, || remove(db, mail_root, &address))?,
+                false => remove(db, mail_root, &address)?,
+            };
+            removed.push(gone);
         }
     }
     Ok(removed)
@@ -980,6 +990,10 @@ mod tests {
             "the administrator's choices and what they were about; a domain's too",
         ),
         ("backup_state", "when the server's data was last copied"),
+        (
+            "activity",
+            "what administrators did, for as long as the settings say",
+        ),
         ("alerts", "what is wrong with the server"),
         ("alert_looks", "when that was looked at last"),
         (

@@ -8,6 +8,7 @@ use argon2::{
     password_hash::{PasswordHasher, SaltString},
 };
 use rand::rngs::OsRng;
+use rmail_common::activity::{self, entries};
 use rmail_common::config::Config;
 use rmail_common::net::bind_tcp_listener_with_config;
 use rmail_common::runtime::GracefulShutdown;
@@ -630,37 +631,46 @@ fn write_account_sync(
     };
     let new_password = password.password_hash.is_some();
     let maildir_path = mail_root.join(domain).join(local).join("Maildir");
-    match write {
-        AccountWrite::Create => {
-            if !rmail_common::db::create_mailbox(
-                db_path,
-                &address,
-                &password,
-                &maildir_path.to_string_lossy(),
-                quota_bytes.flatten(),
-            )? {
-                return Err(MailboxExists(address).into());
+    let entry = match write {
+        AccountWrite::Create => entries::mailbox_create(&address),
+        AccountWrite::Update if new_password => {
+            entries::mailbox_password(&address, req.keep_app_passwords)
+        }
+        AccountWrite::Update => entries::mailbox_quota(&address),
+    };
+    activity::change(Path::new(db_path), entry, || {
+        match write {
+            AccountWrite::Create => {
+                if !rmail_common::db::create_mailbox(
+                    db_path,
+                    &address,
+                    &password,
+                    &maildir_path.to_string_lossy(),
+                    quota_bytes.flatten(),
+                )? {
+                    return Err(MailboxExists(address.clone()).into());
+                }
+            }
+            AccountWrite::Update => {
+                let change = rmail_common::db::MailboxChange {
+                    password: password.password_hash.is_some().then_some(password),
+                    quota_bytes,
+                };
+                if !rmail_common::db::update_mailbox(db_path, &address, &change)? {
+                    anyhow::bail!("mailbox {address} does not exist");
+                }
             }
         }
-        AccountWrite::Update => {
-            let change = rmail_common::db::MailboxChange {
-                password: password.password_hash.is_some().then_some(password),
-                quota_bytes,
-            };
-            if !rmail_common::db::update_mailbox(db_path, &address, &change)? {
-                anyhow::bail!("mailbox {address} does not exist");
-            }
+        rmail_common::maildir::ensure_maildir(&maildir_path)?;
+        if write == AccountWrite::Update && new_password && !req.keep_app_passwords {
+            // After the change, so that the old password cannot make another.
+            rmail_common::accounts::revoke_access(Path::new(db_path), mail_root, &address)?;
         }
-    }
-    rmail_common::maildir::ensure_maildir(&maildir_path)?;
-    if write == AccountWrite::Update && new_password && !req.keep_app_passwords {
-        // After the change, so that the old password cannot make another.
-        rmail_common::accounts::revoke_access(Path::new(db_path), mail_root, &address)?;
-    }
-    if let Some(quota_bytes) = quota_bytes {
-        rmail_common::imap_state::set_storage_quota(mail_root, domain, local, quota_bytes)?;
-    }
-    Ok(())
+        if let Some(quota_bytes) = quota_bytes {
+            rmail_common::imap_state::set_storage_quota(mail_root, domain, local, quota_bytes)?;
+        }
+        Ok(())
+    })
 }
 
 fn delete_account_sync(
@@ -669,18 +679,24 @@ fn delete_account_sync(
     req: AccountDeleteRequest,
 ) -> Result<rmail_common::accounts::Removed> {
     let address = normalize_address(&req.address)?;
-    rmail_common::accounts::remove(Path::new(db_path), mail_root, &address)
+    let db = Path::new(db_path);
+    activity::change(db, entries::mailbox_delete(&address), || {
+        rmail_common::accounts::remove(db, mail_root, &address)
+    })
 }
 
 fn upsert_alias_sync(db_path: &str, req: AliasRequest) -> Result<()> {
     let address = normalize_address(&req.address)?;
     let targets = req.targets.unwrap_or_default();
-    if targets.is_empty() {
-        rmail_common::db::remove_alias(db_path, &address)
-    } else {
-        let refs = targets.iter().map(String::as_str).collect::<Vec<_>>();
-        rmail_common::db::add_alias(db_path, &address, &refs)
-    }
+    let entry = entries::alias(&address, targets.is_empty());
+    activity::change(Path::new(db_path), entry, || {
+        if targets.is_empty() {
+            rmail_common::db::remove_alias(db_path, &address)
+        } else {
+            let refs = targets.iter().map(String::as_str).collect::<Vec<_>>();
+            rmail_common::db::add_alias(db_path, &address, &refs)
+        }
+    })
 }
 
 fn upsert_catchall_sync(db_path: &str, req: CatchallRequest) -> Result<()> {
@@ -688,12 +704,12 @@ fn upsert_catchall_sync(db_path: &str, req: CatchallRequest) -> Result<()> {
     if domain.is_empty() || domain.contains('/') || domain.contains('\\') {
         anyhow::bail!("invalid domain");
     }
-    if let Some(target) = req.target {
-        let target = normalize_address(&target)?;
-        rmail_common::db::set_catchall(db_path, &domain, &target)
-    } else {
-        rmail_common::db::remove_catchall(db_path, &domain)
-    }
+    let target = req.target.as_deref().map(normalize_address).transpose()?;
+    let entry = entries::catch_all(&domain, target.is_none());
+    activity::change(Path::new(db_path), entry, || match &target {
+        Some(target) => rmail_common::db::set_catchall(db_path, &domain, target),
+        None => rmail_common::db::remove_catchall(db_path, &domain),
+    })
 }
 
 fn count_queue_entries_sync(root: &std::path::Path) -> Result<usize> {
@@ -989,6 +1005,7 @@ async fn run() -> Result<()> {
     api::certificates::spawn_renewal_task(cfg_path.clone());
     api::dnscheck::spawn_check_task(state.clone());
     api::alerts::spawn_task(state.clone());
+    api::activity_log::spawn_task(cfg.global.db_path.clone());
 
     rmail_common::tls::spawn_web_tls_reloader(
         tls.0.clone(),
@@ -1050,6 +1067,8 @@ mod tests {
     use tempfile::tempdir;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
+
+    mod activity;
 
     /// The admin account of tests that are not about signing in; their
     /// requests are sent as this admin.

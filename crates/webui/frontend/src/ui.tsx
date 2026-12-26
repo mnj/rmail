@@ -145,6 +145,17 @@ export function openPath(path: string) {
   window.scrollTo({ top: 0 });
 }
 
+/** The address bar's query while `path` is open; it changes with links and with the back button. */
+export function useQuery(path: string): string {
+  const [query, setQuery] = useState(window.location.search);
+  useEffect(() => {
+    const update = () => { if (window.location.pathname === path) setQuery(window.location.search); };
+    window.addEventListener('popstate', update);
+    return () => window.removeEventListener('popstate', update);
+  }, [path]);
+  return query;
+}
+
 /** A link to a page of the console that does not load it anew. */
 export function AppLink({ href, children, ...props }: { href: string } & React.AnchorHTMLAttributes<HTMLAnchorElement>) {
   const follow = (event: React.MouseEvent) => {

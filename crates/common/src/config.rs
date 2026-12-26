@@ -349,6 +349,9 @@ pub struct Config {
     /// Messages to the administrator when something needs attention.
     #[serde(default)]
     pub alerts: AlertsConfig,
+    /// How long what administrators did is kept.
+    #[serde(default)]
+    pub activity: ActivityConfig,
     /// Revision of the database-managed settings this config was built from.
     /// Zero when the config came from a file only.
     #[serde(skip)]
@@ -1378,6 +1381,32 @@ fn default_files_max_file_mb() -> u64 {
 pub struct ActiveSyncConfig {
     #[serde(default)]
     pub enabled: bool,
+}
+
+/// How much is kept of what administrators did (see `activity`).
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
+pub struct ActivityConfig {
+    #[serde(default = "default_activity_days")]
+    pub keep_days: u32,
+    #[serde(default = "default_activity_entries")]
+    pub max_entries: u32,
+}
+
+fn default_activity_days() -> u32 {
+    365
+}
+
+fn default_activity_entries() -> u32 {
+    100_000
+}
+
+impl Default for ActivityConfig {
+    fn default() -> Self {
+        Self {
+            keep_days: default_activity_days(),
+            max_entries: default_activity_entries(),
+        }
+    }
 }
 
 /// Whom to tell when something on the server breaks. Off until the admin

@@ -11,6 +11,7 @@ use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
+use rmail_common::activity::{self, entries};
 use rmail_common::feedback;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -97,10 +98,13 @@ async fn delete(State(state): State<Shared>, body: Bytes) -> Response {
     };
     outcome(
         blocking(move || {
-            if !feedback::delete(Path::new(&db), input.id)? {
-                anyhow::bail!("no feedback report {}", input.id);
-            }
-            Ok(json!({"result": "ok"}))
+            let db = Path::new(&db);
+            activity::change(db, entries::complaint_delete(input.id), || {
+                if !feedback::delete(db, input.id)? {
+                    anyhow::bail!("no feedback report {}", input.id);
+                }
+                Ok(json!({"result": "ok"}))
+            })
         })
         .await,
         StatusCode::NOT_FOUND,

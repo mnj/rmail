@@ -1,6 +1,6 @@
 use crate::sqlite_pool::SqliteConnection;
 use anyhow::{Context, Result};
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 use std::path::Path;
 
 struct Connection;
@@ -594,6 +594,8 @@ pub fn create_mailbox<P: AsRef<Path>>(
             quota_bytes
         ],
     )?;
+    crate::activity::note_object(&address);
+    crate::activity::write_in(&tx)?;
     tx.commit()?;
     Ok(created == 1)
 }
@@ -620,11 +622,15 @@ pub fn update_mailbox<P: AsRef<Path>>(
         .flatten()
         .map(i64::try_from)
         .transpose()?;
-    let conn = Connection::open(path)?;
-    let Some(address) = mailbox_spelling(&conn, &address)? else {
+    let mut conn = Connection::open(path)?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let Some(address) = mailbox_spelling(&tx, &address)? else {
         return Ok(false);
     };
-    let updated = conn.execute(
+    if change.quota_bytes.is_some() && crate::activity::is_pending() {
+        note_quota(&tx, &address, quota_bytes)?;
+    }
+    let updated = tx.execute(
         "UPDATE mailboxes SET
              password_hash = CASE WHEN ?2 THEN ?3 ELSE password_hash END,
              scram = CASE WHEN ?2 THEN ?4 ELSE scram END,
@@ -639,7 +645,28 @@ pub fn update_mailbox<P: AsRef<Path>>(
             quota_bytes
         ],
     )?;
+    crate::activity::note_object(&address);
+    crate::activity::write_in(&tx)?;
+    tx.commit()?;
     Ok(updated == 1)
+}
+
+/// Record what the quota was, if it is another one now.
+fn note_quota(conn: &rusqlite::Connection, address: &str, now: Option<i64>) -> Result<()> {
+    let before: Option<i64> = conn.query_row(
+        "SELECT quota_bytes FROM mailboxes WHERE address = ?1",
+        params![address],
+        |row| row.get(0),
+    )?;
+    let shown = |quota: Option<i64>| {
+        Some(quota.map_or("no limit".to_string(), |bytes| {
+            format!("{} MiB", bytes / 1024 / 1024)
+        }))
+    };
+    if before != now {
+        crate::activity::note("Quota", shown(before), shown(now));
+    }
+    Ok(())
 }
 
 /// Add or replace mailbox. This replaces the password of an address that
@@ -1215,19 +1242,47 @@ pub fn get_catchall<P: AsRef<Path>>(path: P, domain: &str) -> Result<Option<Stri
 pub fn set_catchall<P: AsRef<Path>>(path: P, domain: &str, target: &str) -> Result<()> {
     let domain = crate::domain::canonicalize_domain(domain)?;
     let target = crate::domain::canonicalize_mailbox_address(target)?;
-    let conn = Connection::open(path)?;
-    conn.execute(
+    let mut conn = Connection::open(path)?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    note_catchall(&tx, &domain, Some(&target))?;
+    tx.execute(
         "INSERT OR REPLACE INTO catchalls (domain, target) VALUES (?1, ?2)",
         params![domain, target],
     )?;
+    crate::activity::write_in(&tx)?;
+    tx.commit()?;
     Ok(())
 }
 
 /// Remove a catchall mapping.
 pub fn remove_catchall<P: AsRef<Path>>(path: P, domain: &str) -> Result<()> {
     let domain = crate::domain::canonicalize_domain(domain)?;
-    let conn = Connection::open(path)?;
-    conn.execute("DELETE FROM catchalls WHERE domain = ?1", params![domain])?;
+    let mut conn = Connection::open(path)?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    note_catchall(&tx, &domain, None)?;
+    tx.execute("DELETE FROM catchalls WHERE domain = ?1", params![domain])?;
+    crate::activity::write_in(&tx)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn note_catchall(conn: &rusqlite::Connection, domain: &str, now: Option<&str>) -> Result<()> {
+    if !crate::activity::is_pending() {
+        return Ok(());
+    }
+    let before: Option<String> = conn
+        .query_row(
+            "SELECT target FROM catchalls WHERE domain = ?1",
+            params![domain],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match (&before, now) {
+        (None, None) => crate::activity::note_unchanged(),
+        (None, Some(_)) => crate::activity::note_new(),
+        _ => {}
+    }
+    crate::activity::note("Goes to", before, now.map(str::to_string));
     Ok(())
 }
 
@@ -1254,8 +1309,36 @@ pub fn add_alias<P: AsRef<Path>>(path: P, address: &str, targets: &[&str]) -> Re
     let mut conn = Connection::open(path)?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let address = row_to_change(&tx, ALIASES, &address)?;
+    note_alias(&tx, &address, &targets)?;
     tx.execute("INSERT OR REPLACE INTO aliases (address, targets, created_at) VALUES (?1, ?2, strftime('%s','now'))", params![address, targets_json])?;
+    crate::activity::write_in(&tx)?;
     tx.commit()?;
+    Ok(())
+}
+
+/// Record where mail to an alias went before, and that it goes to `now`.
+fn note_alias(conn: &rusqlite::Connection, address: &str, now: &[String]) -> Result<()> {
+    if !crate::activity::is_pending() {
+        return Ok(());
+    }
+    let before: Option<String> = conn
+        .query_row(
+            "SELECT targets FROM aliases WHERE address = ?1",
+            params![address],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match (&before, now) {
+        (None, []) => crate::activity::note_unchanged(),
+        (None, _) => crate::activity::note_new(),
+        _ => {}
+    }
+    let before = before.map(|targets| {
+        serde_json::from_str::<Vec<String>>(&targets).map_or(targets, |targets| targets.join(", "))
+    });
+    let now = (!now.is_empty()).then(|| now.join(", "));
+    crate::activity::note_object(address);
+    crate::activity::note("Goes to", before, now);
     Ok(())
 }
 
@@ -1295,6 +1378,11 @@ pub fn add_role_addresses<P: AsRef<Path>>(
             added.push(address);
         }
     }
+    if added.is_empty() {
+        crate::activity::note_unchanged();
+    }
+    crate::activity::note("New addresses", None, Some(added.join(", ")));
+    crate::activity::write_in(&tx)?;
     tx.commit()?;
     Ok(added)
 }
@@ -1384,7 +1472,9 @@ pub fn remove_alias<P: AsRef<Path>>(path: P, address: &str) -> Result<()> {
     let mut conn = Connection::open(path)?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let address = row_to_change(&tx, ALIASES, &address)?;
+    note_alias(&tx, &address, &[])?;
     tx.execute("DELETE FROM aliases WHERE address = ?1", params![address])?;
+    crate::activity::write_in(&tx)?;
     tx.commit()?;
     Ok(())
 }

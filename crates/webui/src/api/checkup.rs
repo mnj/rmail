@@ -17,6 +17,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use rmail_common::activity::{self, entries};
 use rmail_common::checkup::{self, Local, Memory, Options, Ports, Probes, Report};
 use rmail_common::dnscheck::SystemDns;
 use serde::Deserialize;
@@ -221,7 +222,7 @@ async fn dismiss(State(state): State<Shared>, body: Bytes) -> Response {
         },
         Err(err) => return err.into_response(),
     };
-    change(&state, move |db| checkup::dismiss(db, &check)).await
+    change(&state, move |db| set_aside(db, &check)).await
 }
 
 async fn restore(State(state): State<Shared>, body: Bytes) -> Response {
@@ -229,11 +230,28 @@ async fn restore(State(state): State<Shared>, body: Bytes) -> Response {
         Ok(advice) => advice,
         Err(err) => return err.into_response(),
     };
+    let report = match report(&state, false).await {
+        Ok(report) => report,
+        Err(err) => return err.into_response(),
+    };
     // One that is shown already is what was asked for.
-    change(&state, move |db| {
-        checkup::restore(db, &advice.id).map(|_| ())
+    change(&state, move |db| take_up(db, &advice.id, &report)).await
+}
+
+/// Dismiss the advice `check`, and record that it was.
+pub(super) fn set_aside(db: &Path, check: &checkup::Check) -> anyhow::Result<()> {
+    let entry = entries::advice(&check.id, Some(&check.title), true);
+    activity::change(db, entry, || checkup::dismiss(db, check))
+}
+
+/// Show the advice `id` again, and record that it is. `report` knows what it
+/// is called, if it is still given.
+pub(super) fn take_up(db: &Path, id: &str, report: &checkup::Report) -> anyhow::Result<()> {
+    let check = report.checks.iter().find(|check| check.id == id);
+    let title = check.map(|check| check.title.as_str());
+    activity::change(db, entries::advice(id, title, false), || {
+        checkup::restore(db, id).map(|_| ())
     })
-    .await
 }
 
 /// Change the list of dismissed advice and answer with the new report.

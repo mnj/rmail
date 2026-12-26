@@ -6,6 +6,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::Result;
+use rmail_common::activity::{self, entries};
 use rmail_common::alerts::{self, Level, Sent, Status};
 use rmail_common::config::Config;
 use rmail_common::terminal::{printable, printable_json};
@@ -47,7 +48,11 @@ pub async fn run(action: AlertsAction, config_path: &str) -> Result<u8> {
         }
         AlertsAction::Test => {
             rmail_common::dkim::use_database(&config.global.db_path);
-            let sent = alerts::test(&config, now).await?;
+            let sent = alerts::test(&config, now).await;
+            let db = Path::new(&config.global.db_path);
+            let sent = activity::change(db, entries::alert_test(), || {
+                sent.inspect(|sent| entries::note_alerts(sent))
+            })?;
             // It would end before the history of messages has it.
             rmail_common::tracking::finish_notes(Duration::from_secs(5));
             tested(&sent)

@@ -123,24 +123,32 @@ pub fn set_access(
     if !crate::db::mailbox_exists(db_path, &grantee)? {
         bail!("no account {grantee} on this server");
     }
-    open(db_path)?.execute(
+    let mut conn = open(db_path)?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    tx.execute(
         "INSERT INTO dav_shares (owner, collection_id, grantee, access) VALUES (?1, ?2, ?3, ?4)
          ON CONFLICT(owner, collection_id, grantee) DO UPDATE SET access = excluded.access",
         params![owner, collection_id, grantee, access.as_str()],
     )?;
+    crate::activity::write_in(&tx)?;
+    tx.commit()?;
     Ok(())
 }
 
 /// Remove the grant for `grantee`; whether there was one.
 pub fn delete(db_path: &Path, owner: &str, collection_id: i64, grantee: &str) -> Result<bool> {
-    Ok(open(db_path)?.execute(
+    let (owner, grantee) = (canonical(db_path, owner)?, canonical(db_path, grantee)?);
+    let mut conn = open(db_path)?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let deleted = tx.execute(
         "DELETE FROM dav_shares WHERE owner = ?1 AND collection_id = ?2 AND grantee = ?3",
-        params![
-            canonical(db_path, owner)?,
-            collection_id,
-            canonical(db_path, grantee)?
-        ],
-    )? > 0)
+        params![owner, collection_id, grantee],
+    )?;
+    if deleted > 0 {
+        crate::activity::write_in(&tx)?;
+    }
+    tx.commit()?;
+    Ok(deleted > 0)
 }
 
 /// The grant `account` holds on the owner's collection, if any.

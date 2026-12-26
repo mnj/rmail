@@ -2,6 +2,7 @@
 //! the background renewal task, http-01 challenge responses and the
 //! plain-HTTP listener that redirects everything else to HTTPS.
 
+use std::path::PathBuf;
 use std::time::Duration;
 
 use axum::body::Bytes;
@@ -11,6 +12,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use rmail_common::acme::{self, AcmeStatus, CertificateInfo, RenewalCheck, RunOptions};
+use rmail_common::activity::{self, entries};
 use rmail_common::config::{AcmeChallenge, Config};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -160,8 +162,17 @@ async fn issue(State(state): State<Shared>, body: Bytes) -> Response {
         );
     }
     web_log!("info", "acme_run_requested", { "dry_run": input.dry_run });
+    let db = PathBuf::from(&config.global.db_path);
+    let started = db.clone();
+    let running = blocking(move || {
+        Ok(activity::start(
+            &started,
+            entries::certificate(input.dry_run),
+        ))
+    })
+    .await;
     tokio::spawn(async move {
-        let _ = acme::run(
+        let result = acme::run(
             &config,
             RunOptions {
                 trigger: "manual".into(),
@@ -170,6 +181,13 @@ async fn issue(State(state): State<Shared>, body: Bytes) -> Response {
             },
         )
         .await;
+        if let Ok(running) = running {
+            let finish = move || {
+                running.finish(&db, result.as_ref().map(|_| ()));
+                Ok(())
+            };
+            let _ = blocking(finish).await;
+        }
     });
     (StatusCode::ACCEPTED, Json(json!({"started": true}))).into_response()
 }

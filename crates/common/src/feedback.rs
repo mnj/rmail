@@ -645,8 +645,14 @@ pub fn summary(db_path: &Path, since: i64) -> Result<Vec<SenderSummary>> {
 
 /// Delete one report; true when it existed.
 pub fn delete(db_path: &Path, id: i64) -> Result<bool> {
-    let conn = crate::sqlite_pool::connection(db_path)?;
-    Ok(conn.execute("DELETE FROM feedback_reports WHERE id = ?1", params![id])? > 0)
+    let mut conn = crate::sqlite_pool::connection(db_path)?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let deleted = tx.execute("DELETE FROM feedback_reports WHERE id = ?1", params![id])?;
+    if deleted > 0 {
+        crate::activity::write_in(&tx)?;
+    }
+    tx.commit()?;
+    Ok(deleted > 0)
 }
 
 #[cfg(test)]

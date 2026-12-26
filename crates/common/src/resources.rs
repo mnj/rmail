@@ -86,15 +86,19 @@ pub fn set(db: &Path, address: &str, kind: Option<ResourceKind>) -> Result<()> {
     if kind.is_some() && !crate::db::mailbox_exists(db, &address)? {
         bail!("no mailbox {address}");
     }
-    let conn = open(db)?;
+    let mut conn = open(db)?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     match kind {
-        Some(kind) => conn.execute(
+        Some(kind) => tx.execute(
             "INSERT INTO resources (address, kind) VALUES (?1, ?2)
              ON CONFLICT(address) DO UPDATE SET kind = excluded.kind",
             params![address, kind.as_str()],
         )?,
-        None => conn.execute("DELETE FROM resources WHERE address = ?1", params![address])?,
+        None => tx.execute("DELETE FROM resources WHERE address = ?1", params![address])?,
     };
+    crate::activity::note_object(&address);
+    crate::activity::write_in(&tx)?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -134,10 +138,15 @@ pub fn set_approver(db: &Path, address: &str, approver: Option<&str>) -> Result<
         }
         None => None,
     };
-    open(db)?.execute(
+    let mut conn = open(db)?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    tx.execute(
         "UPDATE resources SET approver = ?2 WHERE address = ?1",
         params![address, approver],
     )?;
+    crate::activity::note_object(&address);
+    crate::activity::write_in(&tx)?;
+    tx.commit()?;
     Ok(())
 }
 

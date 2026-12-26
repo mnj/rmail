@@ -423,6 +423,7 @@ pub fn confirm(
         params![account, step, now()],
     )?;
     let codes = replace_recovery_codes(&tx, &account)?;
+    crate::activity::write_in(&tx)?;
     tx.commit()?;
     Ok(Some(codes))
 }
@@ -509,6 +510,7 @@ pub fn regenerate_recovery_codes(
     let mut conn = open(db)?;
     let tx = conn.transaction()?;
     let codes = replace_recovery_codes(&tx, &account)?;
+    crate::activity::write_in(&tx)?;
     tx.commit()?;
     Ok(codes)
 }
@@ -516,15 +518,21 @@ pub fn regenerate_recovery_codes(
 /// Turn 2FA off (the user, after a code and their password, or an admin).
 pub fn disable(db: &Path, account: &(impl Holder + ?Sized)) -> Result<bool> {
     let account = account.key(db)?;
-    let conn = open(db)?;
-    let removed = conn.execute(
+    let mut conn = open(db)?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let removed = tx.execute(
         "DELETE FROM two_factor WHERE account = ?1",
         params![account],
     )?;
-    conn.execute(
+    tx.execute(
         "DELETE FROM recovery_codes WHERE account = ?1",
         params![account],
     )?;
+    if removed == 0 {
+        crate::activity::note_unchanged();
+    }
+    crate::activity::write_in(&tx)?;
+    tx.commit()?;
     Ok(removed > 0)
 }
 
@@ -573,8 +581,9 @@ pub fn create_app_password(
     if name.is_empty() || name.chars().count() > 100 || name.contains(['\r', '\n']) {
         bail!("give the app password a short name");
     }
-    let conn = open(db)?;
-    let count: i64 = conn.query_row(
+    let mut conn = open(db)?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let count: i64 = tx.query_row(
         "SELECT COUNT(*) FROM app_passwords WHERE account = ?1",
         params![account],
         |row| row.get(0),
@@ -584,7 +593,7 @@ pub fn create_app_password(
     }
     let password = new_app_password();
     let created = now();
-    conn.execute(
+    tx.execute(
         "INSERT INTO app_passwords (account, name, digest, created_at) VALUES (?1, ?2, ?3, ?4)",
         params![
             account,
@@ -593,9 +602,12 @@ pub fn create_app_password(
             created
         ],
     )?;
+    let id = tx.last_insert_rowid();
+    crate::activity::write_in(&tx)?;
+    tx.commit()?;
     Ok((
         AppPassword {
-            id: conn.last_insert_rowid(),
+            id,
             name: name.to_string(),
             created_at: created,
             last_used_at: None,
@@ -631,6 +643,7 @@ pub fn revoke_app_password(db: &Path, account: &(impl Holder + ?Sized), id: i64)
     )?;
     if removed > 0 {
         note_revocation(&tx, &account)?;
+        crate::activity::write_in(&tx)?;
     }
     tx.commit()?;
     Ok(removed == 1)
@@ -755,18 +768,24 @@ pub fn protocol_password(
 /// mail apps keep working until they do.
 pub fn set_required(db: &Path, domain: &str, required: bool) -> Result<()> {
     let domain = crate::domain::canonicalize_domain(domain.trim())?;
-    let conn = open(db)?;
-    if required {
-        conn.execute(
+    let mut conn = open(db)?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let changed = if required {
+        tx.execute(
             "INSERT OR IGNORE INTO two_factor_required (domain) VALUES (?1)",
             params![domain],
-        )?;
+        )?
     } else {
-        conn.execute(
+        tx.execute(
             "DELETE FROM two_factor_required WHERE domain = ?1",
             params![domain],
-        )?;
+        )?
+    };
+    if changed == 0 {
+        crate::activity::note_unchanged();
     }
+    crate::activity::write_in(&tx)?;
+    tx.commit()?;
     Ok(())
 }
 

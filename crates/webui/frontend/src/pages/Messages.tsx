@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { ArrowLeft, ChevronRight, ChevronsLeft, Search, X } from 'lucide-react';
 import { ApiError } from '../api';
 import { CountedRefusals, findMessages, History, Kept, messageHistory, MessageSearch, MessageSummary, Outcome, Recipient, Role, Step } from '../api/messages';
-import { AppLink, CopyButton, Empty, ErrorBanner, formatDate, formatRelative, numberFmt, openPath, Panel, plural, SkeletonRows, useResource } from '../ui';
+import { AppLink, CopyButton, Empty, ErrorBanner, formatDate, formatRelative, numberFmt, openPath, Panel, plural, SkeletonRows, useQuery, useResource } from '../ui';
 
 const outcomes: Record<Outcome, { label: string; tone: 'ok' | 'warn' | 'error' | '' }> = {
   delivered: { label: 'Delivered', tone: 'ok' },
@@ -51,17 +51,6 @@ function pathOf(search: MessageSearch): string {
     if (value && value !== 'any' && (!custom || search.when === 'custom')) params.set(key, value);
   }
   return `/messages${params.size ? `?${params}` : ''}`;
-}
-
-/** The address bar's query; it changes with links and with the back button. */
-function useQuery(): string {
-  const [query, setQuery] = useState(window.location.search);
-  useEffect(() => {
-    const update = () => { if (window.location.pathname === '/messages') setQuery(window.location.search); };
-    window.addEventListener('popstate', update);
-    return () => window.removeEventListener('popstate', update);
-  }, []);
-  return query;
 }
 
 export function messagePath(id: string): string {
@@ -340,7 +329,7 @@ function Detail({ id, back }: { id: string; back: string }) {
 }
 
 export function MessagesPage() {
-  const params = new URLSearchParams(useQuery());
+  const params = new URLSearchParams(useQuery('/messages'));
   const id = params.get('id');
   const search = searchFrom(params);
   // Where "back" leads from a message: the results it was found in.

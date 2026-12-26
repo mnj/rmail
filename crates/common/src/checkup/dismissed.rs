@@ -96,7 +96,9 @@ fn open(db: &Path) -> Result<crate::sqlite_pool::SqliteConnection> {
 /// Set `advice` aside as it is now. The caller has seen that it is advice;
 /// should it be a warning by now, the entry has no effect.
 pub fn dismiss(db: &Path, advice: &Check) -> Result<()> {
-    open(db)?.execute(
+    let mut conn = open(db)?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    tx.execute(
         "INSERT INTO dismissed_checks (id, dismissed_at, extent) VALUES (?1, ?2, ?3)
          ON CONFLICT(id) DO UPDATE SET dismissed_at = excluded.dismissed_at,
              extent = excluded.extent",
@@ -106,10 +108,20 @@ pub fn dismiss(db: &Path, advice: &Check) -> Result<()> {
             serde_json::to_string(&advice.extent)?
         ],
     )?;
+    crate::activity::write_in(&tx)?;
+    tx.commit()?;
     Ok(())
 }
 
 /// Show the advice `id` again. False when it was not dismissed.
 pub fn restore(db: &Path, id: &str) -> Result<bool> {
-    Ok(open(db)?.execute("DELETE FROM dismissed_checks WHERE id = ?1", params![id])? > 0)
+    let mut conn = open(db)?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let shown = tx.execute("DELETE FROM dismissed_checks WHERE id = ?1", params![id])? > 0;
+    if !shown {
+        crate::activity::note_unchanged();
+    }
+    crate::activity::write_in(&tx)?;
+    tx.commit()?;
+    Ok(shown)
 }

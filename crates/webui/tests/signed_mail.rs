@@ -43,4 +43,13 @@ async fn the_test_message_of_the_setup_guide_is_signed() {
     let message = std::fs::read_to_string(message).unwrap();
     assert!(message.contains("DKIM-Signature: "), "{message}");
     assert!(message.contains("d=example.test"), "{message}");
+
+    // That it was sent is something an administrator did.
+    let entries = rmail_common::activity::list(&db, &Default::default(), None, 10)
+        .unwrap()
+        .entries;
+    let entry = entries.iter().find(|it| it.action == "message.test");
+    let entry = entry.unwrap_or_else(|| panic!("{entries:#?}"));
+    assert_eq!((&*entry.who, &*entry.via), ("admin", "script"));
+    assert_eq!(entry.address.as_deref(), Some("127.0.0.1"));
 }

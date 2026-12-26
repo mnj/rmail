@@ -2,6 +2,7 @@
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use rmail_common::activity::{self, entries};
 use rmail_common::config::{Config, StoragePaths, default_config_path, default_mail_root};
 use rmail_common::db;
 use rmail_common::terminal::{printable, printable_json, printable_lines};
@@ -160,16 +161,20 @@ fn main() -> std::process::ExitCode {
 }
 
 fn run(cli: Cli) -> Result<()> {
+    // Before root becomes the owner of the data.
+    activity::always_act_as(activity::Actor::system_user());
     let root = PathBuf::from(cli.mail_root.map_or_else(default_mail_root, Ok)?);
     // Aliases are in the database, everything else is in the spool.
     let database = match &cli.command {
         Some(Commands::Alias { .. }) => Some(StoragePaths::read(&default_config_path())?.db_path),
         _ => None,
     };
-    rmail_common::privileges::become_data_owner(
+    if rmail_common::privileges::become_data_owner(
         database.is_none().then_some(root.as_path()),
         database.as_deref().map(Path::new),
-    )?;
+    )? {
+        activity::copy_to_system_log();
+    }
 
     match cli.command {
         None => cmd_list(&root, Spool::Queue, &Filter::default(), 50, false)?,
@@ -208,7 +213,9 @@ fn cmd_alias_add(_root: &PathBuf, address: &str, targets: &Vec<String>) -> Resul
     let cfg = Config::load(&cfg_path)?;
     let dbp = cfg.global.db_path.to_string();
     let tgt_refs: Vec<&str> = targets.iter().map(|s| s.as_str()).collect();
-    db::add_alias(&dbp, address, &tgt_refs)?;
+    activity::change(Path::new(&dbp), entries::alias(address, false), || {
+        db::add_alias(&dbp, address, &tgt_refs)
+    })?;
     println!("Added alias {} -> {:?}", address, targets);
     Ok(())
 }
@@ -217,7 +224,9 @@ fn cmd_alias_remove(_root: &PathBuf, address: &str) -> Result<()> {
     let cfg_path = default_config_path();
     let cfg = Config::load(&cfg_path)?;
     let dbp = cfg.global.db_path.to_string();
-    db::remove_alias(&dbp, address)?;
+    activity::change(Path::new(&dbp), entries::alias(address, true), || {
+        db::remove_alias(&dbp, address)
+    })?;
     println!("Removed alias {}", address);
     Ok(())
 }
@@ -467,6 +476,13 @@ fn resolve(root: &Path, target: &Target) -> Result<(Spool, Selection)> {
 /// Change the messages a command line selects. An error, and so a non-zero
 /// exit status, when any of them could not be changed or none was; a script
 /// that empties a spool must not take that for success.
+/// The database that goes with `root`, where the configuration says so.
+fn accounts_database(root: &Path) -> Option<PathBuf> {
+    let paths = StoragePaths::read(&default_config_path()).ok()?;
+    let db = PathBuf::from(paths.db_path);
+    (Path::new(&paths.mail_root) == root && db.is_file()).then_some(db)
+}
+
 fn cmd_change(root: &Path, target: &Target, action: Action) -> Result<()> {
     const SHOWN: usize = 10;
     let (spool, selection) = resolve(root, target)?;
@@ -514,8 +530,16 @@ fn cmd_change(root: &Path, target: &Target, action: Action) -> Result<()> {
     let mut total = Outcome::default();
     let mut stopped = Ok(());
     let mut events = Vec::new();
+    let db = accounts_database(root);
+    if db.is_none() {
+        eprintln!("Note: without this server's configuration, Activity will not have this.");
+    }
     for chunk in names.chunks(spool::MAX_ACTION) {
-        match history::apply(root, spool, chunk, action) {
+        let applied = match &db {
+            Some(db) => history::apply_recorded(db, root, spool, chunk, action),
+            None => history::apply(root, spool, chunk, action),
+        };
+        match applied {
             Ok(done) => {
                 total.affected += done.outcome.affected;
                 total.skipped.extend(done.outcome.skipped);

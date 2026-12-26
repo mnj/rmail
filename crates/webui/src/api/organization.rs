@@ -2,6 +2,7 @@
 //! models the `rmail_classifier` daemon runs.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -12,6 +13,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
+use rmail_common::activity::{self, entries};
 use rmail_common::classifier_control::{self, Request as Control};
 use rmail_common::classifier_models::{self as models, DownloadRequest, ModelKind, Progress};
 use rmail_common::http::Peer;
@@ -169,12 +171,29 @@ async fn download(
     }
     web_log!("info", "model_download_started", { "peer": peer.0.map(|a| a.to_string()), "file": request.file, "url": models::loggable_url(&request.url) });
     let dir = models_dir(&state);
+    let db = state.db_path.clone().map(std::path::PathBuf::from);
+    let entry = entries::model_download(&request.file, &models::loggable_url(&request.url));
+    let running = match db.clone() {
+        Some(db) => blocking(move || Ok(activity::start(&db, entry))).await.ok(),
+        None => None,
+    };
     let task_state = state.clone();
     tokio::spawn(async move {
         let result = match models::download_client() {
             Ok(client) => models::download(&client, &dir, &request, progress).await,
             Err(err) => Err(err.into()),
         };
+        if let (Some(db), Some(running)) = (db, running) {
+            let failed = result
+                .as_ref()
+                .err()
+                .map(|error| anyhow::anyhow!("{error:#}"));
+            let finish = move || {
+                running.finish(&db, failed.as_ref().map_or(Ok(()), Err));
+                Ok(())
+            };
+            let _ = blocking(finish).await;
+        }
         let outcome = match result {
             Ok(meta) => {
                 web_log!("info", "model_download_finished", { "file": request.file, "sha256": meta.sha256, "bytes": meta.size });
@@ -229,7 +248,12 @@ async fn delete(
                 );
             }
         }
-        models::delete_model(&dir, &file)
+        match db {
+            Some(db) => activity::change(Path::new(&db), entries::model_delete(&file), || {
+                models::delete_model(&dir, &file)
+            }),
+            None => models::delete_model(&dir, &file),
+        }
     })
     .await;
     if result.is_ok() {
@@ -301,7 +325,9 @@ async fn activate(
             changes.insert(key.to_string(), Value::String(file.clone()));
         }
         let mut conn = rmail_common::settings::open(&db)?;
-        rmail_common::settings::update(&mut conn, &changes)
+        activity::change(Path::new(&db), entries::settings(changes.keys()), || {
+            rmail_common::settings::update(&mut conn, &changes)
+        })
     })
     .await;
     let revision = match result {

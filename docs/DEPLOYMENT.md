@@ -442,6 +442,63 @@ sudo rmail_ctl alerts list    # 0 none open, 1 warnings, 2 a problem, 3 not know
 Guessed passwords cause no alert: every server on the internet sees them all day, and rMail slows them
 down by itself.
 
+## Activity
+
+**Activity** in the console (`/activity`) shows who changed what on this server, latest first. Each
+mailbox and each domain has a link to what was done to it. On a terminal:
+
+```bash
+sudo rmail_ctl activity                                   # the last 50 entries
+sudo rmail_ctl activity --object ann@example.com          # one mailbox, alias or setting
+sudo rmail_ctl activity --domain example.com --since 30d  # a domain and the addresses in it
+sudo rmail_ctl activity --kind sign_in                    # who signed in as administrator, or tried to
+sudo rmail_ctl activity --search 'greylisting' --json
+```
+
+**What is recorded:** every change an administrator makes in the console, with a script that uses its
+API, with `rmail_ctl` and with `rmail_queuectl`: mailboxes, passwords, two-factor sign-in, aliases,
+routes, domains, signing keys, settings with their old and new value, the queue, retention and legal
+hold, backups and restores, certificates and services. Also what was tried and did not work. What
+takes long has two entries, one for its start and one for its end.
+
+**Who it was:**
+
+| Where | Name | Also shown |
+| --- | --- | --- |
+| Console | The administrator | The address; behind a [reverse proxy](#behind-a-reverse-proxy) the client's, once `security.http_trusted_proxies` names the proxy |
+| Script (HTTP Basic) | The administrator | The address. Its sign-ins get one entry a day for each address, not one for each request |
+| Command line | The system user, so `root` with `sudo` | `sudo by …`, from the environment. That is a hint and no proof: whoever is root can set it to anything |
+
+**Failed sign-ins** are counted: one entry a day for each address, for up to 20 addresses, and one
+for all others. The name that was typed is not recorded, because people type passwords there.
+
+**What is never recorded:** passwords, codes, keys and tokens (a secret setting is only `set`,
+`changed` or `removed`), subjects and anything else in messages, and of web addresses only the server.
+
+What rMail does by itself has no entry: the backup of the night, the renewal of the certificate,
+retention. Nor does what people do with their own account in the webmail.
+
+| Setting | |
+| --- | --- |
+| `activity.keep_days` | How long entries are kept: 365 days at first, from 30 to 3650 |
+| `activity.max_entries` | How many at most: 100,000 at first, from 1,000 to 500,000. The oldest go first |
+
+**What it proves.** Nobody can change or delete entries through the console, its API or `rmail_ctl`.
+They are rows in the accounts database, though, so whoever is root on the server, or can write as
+`rmail`, can change them. Each entry is therefore also logged, as the event `activity`: those of the
+console with its [logs](#logs), if `global.log_level` is `info` or `debug`, and those of `rmail_ctl` in
+the system journal, when root runs it. Send the journal to another machine if you need a record that
+root on this one cannot change:
+
+```bash
+sudo journalctl -t rmail_ctl -g '"event":"activity"'
+sudo journalctl -u rmail_web -g '"event":"activity"'
+```
+
+If an entry cannot be written, as on a full disk, the change is made all the same, and the log has
+`activity_not_recorded` with what the entry would have said. A restore of the whole server brings back
+the entries of the backup; the restore itself is the first one after them.
+
 ## The setup guide
 
 **Set up** in the console (`/setup`) goes through what a new server needs:

@@ -1,5 +1,5 @@
 import React, { useMemo, useRef, useState } from 'react';
-import { AlertTriangle, Dices, History, KeyRound, Pencil, Plus, Search, ShieldOff, Trash2 } from 'lucide-react';
+import { AlertTriangle, Dices, History, KeyRound, Pencil, Plus, ScrollText, Search, ShieldOff, Trash2 } from 'lucide-react';
 import { Account, DavShare, DirectoryPolicy, FolderShare, JournalPolicy, RetentionPolicy, TwoFactorPolicy, api, ApiError, Discovery, MailEndpoint } from '../api';
 import { AppLink, CopyButton, Empty, ErrorBanner, Field, formatBytes, generatePassword, IconButton, invalidate, Modal, Panel, SkeletonRows, SortHeader, useFeedback, useResource, useSort } from '../ui';
 
@@ -496,7 +496,7 @@ export function AccountsPage() {
         </>}
       >
         <div className="tableScroll">
-        <table className="cardTable">
+        <table className="cardTable manyActions">
           <thead><tr>
             <SortHeader label="Mailbox" column="address" sort={sort} onSort={toggle} />
             <th>Sign-in</th>
@@ -529,6 +529,7 @@ export function AccountsPage() {
                   <td className="num" data-label="Messages">{account.messages}</td>
                   <td className="rowActions">
                     <AppLink className="iconButton" href={`/messages?${new URLSearchParams({ q: account.address })}`} aria-label={`What happened to the messages of ${account.address}`} title={`What happened to the messages of ${account.address}`}><History size={15} /></AppLink>
+                    <AppLink className="iconButton" href={`/activity?${new URLSearchParams({ object: account.address })}`} aria-label={`Activity: who changed ${account.address}`} title={`Activity: who changed ${account.address}`}><ScrollText size={15} /></AppLink>
                     <IconButton label={account.auth === 'Unset' ? `Set a password for ${account.address}` : `Edit ${account.address}`} onClick={() => setEditing({ mode: 'edit', account })}>{account.auth === 'Unset' ? <KeyRound size={15} /> : <Pencil size={15} />}</IconButton>
                     {account.two_factor && <IconButton label={`Turn off two-factor sign-in for ${account.address}`} onClick={() => resetTwoFactor(account)}><ShieldOff size={15} /></IconButton>}
                     <IconButton danger label={`Delete ${account.address}`} onClick={() => remove(account)}><Trash2 size={15} /></IconButton>

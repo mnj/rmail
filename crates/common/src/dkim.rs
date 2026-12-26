@@ -370,8 +370,9 @@ pub fn add_key(
         }
         SigningKey::Ed25519(_) => Algorithm::Ed25519,
     };
-    let conn = open(db_path)?;
-    let inserted = conn.execute(
+    let mut conn = open(db_path)?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let inserted = tx.execute(
         "INSERT OR IGNORE INTO dkim_keys (domain, selector, algorithm, private_key, arc, created_at)
          VALUES (?1, ?2, ?3, ?4, 0, strftime('%s','now'))",
         params![domain, selector, algorithm.as_str(), pem],
@@ -379,6 +380,8 @@ pub fn add_key(
     if inserted == 0 {
         bail!("{selector}._domainkey.{domain} already has a key");
     }
+    crate::activity::write_in(&tx)?;
+    tx.commit()?;
     get_key(db_path, &domain, &selector)?.ok_or_else(|| anyhow!("stored key vanished"))
 }
 
@@ -418,11 +421,17 @@ pub fn keys_for_domain(db_path: &Path, domain: &str) -> Result<Vec<DkimKey>> {
 }
 
 pub fn delete_key(db_path: &Path, domain: &str, selector: &str) -> Result<bool> {
-    let conn = open(db_path)?;
-    Ok(conn.execute(
+    let mut conn = open(db_path)?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let deleted = tx.execute(
         "DELETE FROM dkim_keys WHERE domain = ?1 AND selector = ?2",
         params![domain, selector],
-    )? > 0)
+    )?;
+    if deleted > 0 {
+        crate::activity::write_in(&tx)?;
+    }
+    tx.commit()?;
+    Ok(deleted > 0)
 }
 
 /// Make `domain`/`selector` the ARC sealing key, or clear it with `None`.
@@ -449,6 +458,7 @@ pub fn set_arc_key(db_path: &Path, key: Option<(&str, &str)>) -> Result<()> {
             params![domain, selector],
         )?;
     }
+    crate::activity::write_in(&tx)?;
     tx.commit()?;
     Ok(())
 }

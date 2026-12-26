@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use anyhow::Result;
+use rmail_common::activity::{self, Entry, Kind, Verb};
 use rmail_common::message_trace::{Facts, Outcome as Fate};
 use rmail_common::outbound::{QueueControl, control_path_for_eml};
 use rmail_common::tracking::TrackingEvent;
@@ -68,6 +69,53 @@ pub fn apply(mail_root: &Path, spool: Spool, names: &[String], action: Action) -
         !skipped.contains(&facts.and_then(|facts| facts.queue_file.as_ref()))
     });
     Ok(Applied { outcome, events })
+}
+
+/// Messages that the record of a change names; of more, how many there are.
+const NAMED: usize = 20;
+
+/// [`apply`], recorded as something an administrator did (see
+/// [`rmail_common::activity`]). The record names the files, which lead to the
+/// history of each message, and nothing of what is in them.
+pub fn apply_recorded(
+    db: &Path,
+    mail_root: &Path,
+    spool: Spool,
+    names: &[String],
+    action: Action,
+) -> Result<Applied> {
+    let place = match spool {
+        Spool::Queue | Spool::Inflight => "in the queue",
+        Spool::Failed => "that could not be delivered",
+        Spool::Sent => "that was sent",
+    };
+    let what = |count: usize| match count {
+        1 => format!("a message {place}"),
+        count => format!("{count} messages {}", place.replace("was", "were")),
+    };
+    let (key, verb) = match action {
+        Action::Retry => ("message.retry", Verb("Sent again", "send again")),
+        Action::Promote { .. } => ("message.promote", Verb("Put first", "put first")),
+        Action::Delete => ("message.delete", activity::DELETED),
+    };
+    let entry = Entry::new(Kind::Message, key, verb, what(names.len()));
+    activity::change(db, entry, || {
+        let done = apply(mail_root, spool, names, action)?;
+        if done.outcome.affected == 0 {
+            activity::note_unchanged();
+        }
+        activity::note_what(what(done.outcome.affected));
+        let skipped: HashSet<_> = done.outcome.skipped.iter().map(|one| &one.name).collect();
+        let changed = names.iter().filter(|name| !skipped.contains(name));
+        for name in changed.take(NAMED) {
+            activity::note("Message", None, Some(name.clone()));
+        }
+        if done.outcome.affected > NAMED {
+            let more = format!("and {} more", done.outcome.affected - NAMED);
+            activity::note(&more, None, None);
+        }
+        Ok(done)
+    })
 }
 
 /// The tracking id and the recipient of a message in a spool.
@@ -199,6 +247,45 @@ mod tests {
         assert_eq!(told.message.unwrap().recipients[0].outcome, Fate::Delivered);
         let last = told.steps.last().unwrap();
         assert!(last.text.contains("took it"), "{}", last.text);
+    }
+
+    #[test]
+    fn the_activity_record_has_how_many_and_no_subject() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, db) = (dir.path().join("mail"), dir.path().join("rmail.db"));
+        rmail_common::db::init_db(&db).unwrap();
+        let mut names = Vec::new();
+        for number in 0..25 {
+            let to = format!("bob{number}@example.net");
+            let path = queue_outbound(&root, &to, b"Subject: hush\r\n\r\nx\r\n", None).unwrap();
+            names.push(path.file_name().unwrap().to_str().unwrap().to_string());
+        }
+        let entries = || {
+            activity::list(&db, &Default::default(), None, 10)
+                .unwrap()
+                .entries
+        };
+        let act = |names: &[String], action| {
+            apply_recorded(&db, &root, Spool::Queue, names, action)
+                .unwrap()
+                .outcome
+        };
+        act(&names[..1], Action::Delete);
+        let one = entries().remove(0);
+        assert_eq!(one.summary, "Deleted a message in the queue");
+        assert_eq!(one.details[0].after.as_ref(), Some(&names[0]));
+        // The first is gone already: what was done counts, not what was asked.
+        let done = act(&names, Action::Delete);
+        assert_eq!((done.affected, done.skipped.len()), (24, 1));
+        let many = entries().remove(0);
+        assert_eq!(many.summary, "Deleted 24 messages in the queue");
+        assert_eq!(many.details.len(), NAMED + 1);
+        assert_eq!(many.details[NAMED].name, "and 4 more");
+        let all = format!("{many:?}");
+        assert!(!all.contains("hush") && !all.contains(&names[0]), "{all}");
+        // Nothing left to delete, nothing to record.
+        act(&names, Action::Delete);
+        assert_eq!(entries().len(), 2);
     }
 
     fn search_one(root: &Path, by: &Search) -> rmail_common::message_trace::Recipient {

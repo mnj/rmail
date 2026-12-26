@@ -112,6 +112,10 @@ impl Step {
         self.about().settings
     }
 
+    pub fn title(self) -> &'static str {
+        self.about().title
+    }
+
     fn about(self) -> About {
         use Need::{Key, NoTrouble, Settled, Works};
         match self {
@@ -571,11 +575,15 @@ fn open(db: &Path) -> Result<crate::sqlite_pool::SqliteConnection> {
 }
 
 fn set(db: &Path, key: &str, on: bool) -> Result<()> {
-    let conn = open(db)?;
+    let mut conn = open(db)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if on {
-        return put(&conn, key, "");
+        put(&tx, key, "")?;
+    } else {
+        tx.execute("DELETE FROM setup_guide WHERE key = ?1", [key])?;
     }
-    conn.execute("DELETE FROM setup_guide WHERE key = ?1", [key])?;
+    crate::activity::write_in(&tx)?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -634,6 +642,7 @@ pub fn change(
     if undo.before != undo.after {
         put(&tx, &undo_key(step), &serde_json::to_string(&undo)?)?;
     }
+    crate::activity::write_in(&tx)?;
     tx.commit()?;
     Ok(Ok(()))
 }
@@ -672,6 +681,7 @@ pub fn undo(local: &Local, step: Step) -> Result<std::result::Result<Undo, Refus
         return Ok(Err(Refused::Unusable(why)));
     }
     tx.execute("DELETE FROM setup_guide WHERE key = ?1", [undo_key(step)])?;
+    crate::activity::write_in(&tx)?;
     tx.commit()?;
     Ok(Ok(undo))
 }

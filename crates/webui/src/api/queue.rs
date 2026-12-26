@@ -129,8 +129,13 @@ pub(super) async fn action(
     };
     let root = state.mail_root.clone();
     let requested = spool.clone();
+    let db = state.db_path.clone();
     let result = blocking(move || {
-        let done = history::apply(&root, Spool::parse(&requested)?, &input.names, action)?;
+        let (spool, names) = (Spool::parse(&requested)?, &input.names);
+        let done = match db {
+            Some(db) => history::apply_recorded(Path::new(&db), &root, spool, names, action),
+            None => history::apply(&root, spool, names, action),
+        }?;
         for event in done.events {
             rmail_common::tracking::note(&root, event);
         }

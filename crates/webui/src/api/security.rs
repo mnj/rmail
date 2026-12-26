@@ -67,6 +67,7 @@ pub(super) async fn confirmed(
         ))));
     }
     if !check_password(state, &admin, &admin.user, password).await {
+        activity_log::confirmation_failed(state).await;
         return Err(refuse(
             StatusCode::FORBIDDEN,
             "current password is incorrect",
@@ -196,7 +197,18 @@ async fn confirm(
         (Ok(db), Ok(input)) => (db, input),
         (Err(err), _) | (_, Err(err)) => return err.into_response(),
     };
-    match blocking(move || two_factor::confirm(Path::new(&db), ADMIN, &input.code)).await {
+    let confirmed = blocking(move || {
+        let db = Path::new(&db);
+        activity::change(db, entries::administrator_two_factor(true), || {
+            let codes = two_factor::confirm(db, ADMIN, &input.code)?;
+            if codes.is_none() {
+                // A code that was mistyped; it is still off.
+                activity::note_unchanged();
+            }
+            Ok(codes)
+        })
+    });
+    match confirmed.await {
         Ok(Some(codes)) => {
             web_log!("info", "admin_two_factor_on", {});
             renewed(&state, json!({ "recovery_codes": codes })).await
@@ -234,7 +246,13 @@ async fn disable(
         Ok(db) => db,
         Err(refusal) => return *refusal,
     };
-    match blocking(move || two_factor::disable(Path::new(&db), ADMIN)).await {
+    let disabled = blocking(move || {
+        let db = Path::new(&db);
+        activity::change(db, entries::administrator_two_factor(false), || {
+            two_factor::disable(db, ADMIN)
+        })
+    });
+    match disabled.await {
         Ok(_) => {
             web_log!("warn", "admin_two_factor_off", {});
             renewed(&state, json!({ "enabled": false })).await
@@ -254,9 +272,14 @@ async fn recovery_codes(
         Err(refusal) => return *refusal,
     };
     outcome(
-        blocking(move || two_factor::regenerate_recovery_codes(Path::new(&db), ADMIN))
-            .await
-            .map(|codes| json!({ "recovery_codes": codes })),
+        blocking(move || {
+            let db = Path::new(&db);
+            activity::change(db, entries::administrator_recovery_codes(), || {
+                two_factor::regenerate_recovery_codes(db, ADMIN)
+            })
+        })
+        .await
+        .map(|codes| json!({ "recovery_codes": codes })),
         StatusCode::INTERNAL_SERVER_ERROR,
     )
 }
@@ -285,9 +308,15 @@ async fn create_app_password(
     }
     web_log!("info", "admin_app_password_created", { "name": input.name });
     outcome(
-        blocking(move || two_factor::create_app_password(Path::new(&db), ADMIN, &input.name))
-            .await
-            .map(|(made, password)| json!({ "app_password": made, "password": password })),
+        blocking(move || {
+            let db = Path::new(&db);
+            let entry = entries::administrator_app_password(&input.name, true);
+            activity::change(db, entry, || {
+                two_factor::create_app_password(db, ADMIN, &input.name)
+            })
+        })
+        .await
+        .map(|(made, password)| json!({ "app_password": made, "password": password })),
         StatusCode::BAD_REQUEST,
     )
 }
@@ -304,7 +333,16 @@ async fn revoke_app_password(
         Ok(db) => db,
         Err(err) => return err.into_response(),
     };
-    match blocking(move || two_factor::revoke_app_password(Path::new(&db), ADMIN, id)).await {
+    let revoked = blocking(move || {
+        let db = Path::new(&db);
+        let known = two_factor::app_passwords(db, ADMIN)?;
+        let Some(known) = known.into_iter().find(|known| known.id == id) else {
+            return Ok(false);
+        };
+        let entry = entries::administrator_app_password(&known.name, false);
+        activity::change(db, entry, || two_factor::revoke_app_password(db, ADMIN, id))
+    });
+    match revoked.await {
         Ok(true) => ok(),
         Ok(false) => error(StatusCode::NOT_FOUND, "no such app password"),
         Err(err) => error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),

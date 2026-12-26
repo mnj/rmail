@@ -325,6 +325,19 @@ a.button { text-decoration: none; }
 .messageTable td { vertical-align: top; }
 .messageFrom { width: 30%; overflow-wrap: anywhere; }
 .messageFrom a { font-weight: var(--bold); }
+.activityTable td { vertical-align: top; }
+.activityWhat { width: 56%; overflow-wrap: anywhere; }
+.activityWhat strong { font-weight: var(--bold); margin-right: var(--s2); }
+.activityWhat .pill { margin-right: var(--s1); }
+.activityTable small { display: block; margin-top: 2px; color: var(--text-3); }
+.activityWho { overflow-wrap: anywhere; }
+.activityDetails { margin-top: var(--s1); font-size: var(--type-label); }
+.activityDetails summary { color: var(--accent-ink); cursor: pointer; width: max-content; min-height: 24px; }
+.activityDetails dl { margin: var(--s1) 0 0; display: grid; gap: 6px; }
+.activityDetails dt { color: var(--text-3); }
+.activityDetails dd { margin: 0; color: var(--text-2); }
+.activityDetails del { color: var(--text-3); }
+.activityAbout { border-bottom: 1px solid var(--line); color: var(--text-2); overflow-wrap: anywhere; }
 .recipientList { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--s2); }
 .recipientList li { display: flex; align-items: flex-start; gap: 10px; }
 .recipientList .pill { flex: none; min-width: 78px; justify-content: center; }
@@ -606,6 +619,9 @@ div.logView pre { margin: 0; padding: 6px var(--s3); white-space: pre-wrap; word
   .cardTable td.cardTitle, .cardTable td.selectCell, .cardTable td.rowActions { grid-row: 1; grid-column: auto; }
   .cardTable td.selectCell:first-child { padding: 3px var(--s1) 0 0; }
   .cardTable td.rowActions { text-align: right; }
+  /* Beside four buttons, an address has no room left. */
+  .cardTable.manyActions td.cardTitle { grid-column: 1 / -1; }
+  .cardTable.manyActions td.rowActions { grid-row: auto; grid-column: 1 / -1; }
   .cardTable .usage span { display: inline; }
   .cardTable .usageBar { margin-left: 0 !important; }
   .queueTable tr.selected { background: var(--selected); }

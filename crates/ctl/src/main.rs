@@ -5,6 +5,7 @@ use argon2::{
 };
 use clap::{Parser, Subcommand};
 use rand::rngs::OsRng;
+use rmail_common::activity::{self, entries};
 use rmail_common::terminal::{self, printable};
 use rmail_common::{
     config::{Config, StoragePaths, default_config_path, default_mail_root},
@@ -14,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+mod activity_log;
 mod alerts;
 mod doctor;
 mod messages;
@@ -336,6 +338,26 @@ enum Commands {
         /// Mail root (defaults to RMAIL_MAIL_ROOT or the configured one)
         #[arg(long, global = true)]
         mail_root: Option<String>,
+    },
+    /// Who changed what on this server, and when
+    ///
+    /// Every change made in the admin console, with rmail_ctl or with
+    /// rmail_queuectl is there, latest first, and who signed in or tried to.
+    Activity {
+        #[command(flatten)]
+        wanted: activity_log::Wanted,
+        /// optional config path (defaults to RMAIL_CONFIG or /etc/rmail/config.toml)
+        #[arg(long)]
+        config: Option<String>,
+    },
+    /// Record what root did to the services. Root starts this, because it must
+    /// not open the database itself
+    #[command(hide = true)]
+    NoteService {
+        verb: String,
+        units: String,
+        #[arg(long)]
+        failed: Option<String>,
     },
 }
 
@@ -731,6 +753,13 @@ fn main() -> std::process::ExitCode {
 
 /// Carry the command out and return the exit status.
 fn start(command: Commands) -> Result<u8> {
+    // Before root becomes the owner of the data.
+    let actor = activity::Actor::system_user();
+    activity::always_act_as(actor.clone());
+    start_with(command, actor)
+}
+
+fn start_with(command: Commands, actor: activity::Actor) -> Result<u8> {
     if let Commands::Acme {
         action:
             AcmeAction::Issue {
@@ -755,18 +784,35 @@ fn start(command: Commands) -> Result<u8> {
         } => Some(std::fs::read_to_string(path).with_context(|| format!("reading {path}"))?),
         _ => None,
     };
-    let switched = match command.data()? {
+    let data = command.data()?;
+    let switched = match &data {
         Some(data) => privileges::become_data_owner(
             data.mail_root.as_deref().map(Path::new),
             data.db_path.as_deref().map(Path::new),
         )?,
         None => false,
     };
+    if switched {
+        activity::copy_to_system_log();
+    }
+    let recorded_in = data
+        .and_then(|data| data.db_path)
+        .filter(|_| command.changes_something());
     let backup_file = command.backup_file();
     let result = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
         .block_on(run(command, import));
+    if let Some(db) = recorded_in {
+        if result.is_ok() && !actor.is_noted() {
+            // Says little, which is better than nothing.
+            let name = std::env::args().nth(1).unwrap_or_default();
+            activity::record(Path::new(&db), entries::other(&format!("rmail_ctl {name}")));
+        }
+        if actor.is_noted() {
+            activity_log::prune(Path::new(&db));
+        }
+    }
     if !rmail_common::tracking::finish_notes(Duration::from_secs(30)) {
         eprintln!(
             "Warning: the message history is locked, so it does not say what this did to scheduled messages"
@@ -827,6 +873,119 @@ struct Data {
 }
 
 impl Commands {
+    /// Whether this can leave something different, which then has to be
+    /// recorded as activity. Service commands are not among them: they have no
+    /// database, and are recorded by [`record_service`]. There is no `_` here,
+    /// so that a new command has to say.
+    fn changes_something(&self) -> bool {
+        match self {
+            Commands::InitDb { .. }
+            | Commands::AddMailbox { .. }
+            | Commands::SetPassword { .. }
+            | Commands::SetQuota { .. }
+            | Commands::DeleteMailbox { .. }
+            | Commands::DeleteDomain { .. }
+            | Commands::SendDmarcReports { .. }
+            | Commands::SearchReindex { .. }
+            | Commands::AdminPassword { .. } => true,
+            Commands::Hash { .. }
+            | Commands::List { .. }
+            | Commands::Doctor { .. }
+            | Commands::SetupCode { .. }
+            | Commands::Watch { .. }
+            | Commands::Track { .. }
+            | Commands::Activity { .. }
+            | Commands::NoteService { .. } => false,
+            Commands::Acme { action, .. } => match action {
+                AcmeAction::Issue { .. } | AcmeAction::Renew => true,
+                AcmeAction::Status => false,
+            },
+            Commands::Transport { action, .. } => match action {
+                TransportAction::Relay { .. }
+                | TransportAction::Reject { .. }
+                | TransportAction::Remove { .. } => true,
+                TransportAction::List => false,
+            },
+            Commands::Share { action, .. } => match action {
+                ShareAction::Set { .. }
+                | ShareAction::Calendar { .. }
+                | ShareAction::Addressbook { .. } => true,
+                ShareAction::List { .. } => false,
+            },
+            Commands::TwoFactor { action, .. } => match action {
+                TwoFactorAction::Reset { .. }
+                | TwoFactorAction::ResetAdmin
+                | TwoFactorAction::Require { .. }
+                | TwoFactorAction::Allow { .. } => true,
+                TwoFactorAction::Status { .. } | TwoFactorAction::Domains => false,
+            },
+            Commands::Retention { action, .. } => match action {
+                RetentionAction::Set { .. }
+                | RetentionAction::Clear { .. }
+                | RetentionAction::Run => true,
+                RetentionAction::List => false,
+            },
+            Commands::Hold { action, .. } => match action {
+                HoldAction::On { .. } | HoldAction::Off { .. } => true,
+                HoldAction::Show { .. } => false,
+            },
+            Commands::Journal { action, .. } => match action {
+                JournalAction::Set { .. } => true,
+                JournalAction::List => false,
+            },
+            Commands::Backup { action, .. } => match action {
+                BackupAction::Create { .. }
+                | BackupAction::Rotate { .. }
+                | BackupAction::Upload { .. }
+                | BackupAction::Fetch { .. }
+                | BackupAction::Restore { .. } => true,
+                BackupAction::Show { .. } | BackupAction::Remote => false,
+            },
+            Commands::Resource { action, .. } => match action {
+                ResourceAction::Set { .. } | ResourceAction::Approver { .. } => true,
+                ResourceAction::List => false,
+            },
+            Commands::Directory { action, .. } => match action {
+                DirectoryAction::Enable { .. }
+                | DirectoryAction::Disable { .. }
+                | DirectoryAction::FreeBusy { .. } => true,
+                DirectoryAction::List => false,
+            },
+            Commands::Dkim { action, .. } => match action {
+                DkimAction::Add { .. }
+                | DkimAction::Remove { .. }
+                | DkimAction::SetArc { .. }
+                | DkimAction::ClearArc => true,
+                DkimAction::List => false,
+            },
+            Commands::Feedback { action, .. } => match action {
+                FeedbackAction::Delete { .. } => true,
+                FeedbackAction::List { .. } | FeedbackAction::Summary { .. } => false,
+            },
+            Commands::Alerts { action, .. } => match action {
+                alerts::AlertsAction::Test => true,
+                alerts::AlertsAction::List { .. } => false,
+            },
+            Commands::Settings { action, .. } => match action {
+                SettingsAction::Set { .. } | SettingsAction::Unset { .. } => true,
+                SettingsAction::List | SettingsAction::Get { .. } => false,
+            },
+            Commands::Messages { action, .. } => match action {
+                messages::Action::Search { .. } | messages::Action::Show { .. } => false,
+            },
+            Commands::Service { action } => match action {
+                ServiceAction::Start(_)
+                | ServiceAction::Stop(_)
+                | ServiceAction::Restart(_)
+                | ServiceAction::Reload(_)
+                | ServiceAction::Paths { .. }
+                // What it carries out was recorded when it was asked for.
+                | ServiceAction::ApplyRequest { .. }
+                | ServiceAction::Status(_) => false,
+            },
+        }
+    }
+
     /// The backup file or directory a command names.
     fn backup_file(&self) -> Option<PathBuf> {
         let Commands::Backup { action, .. } = self else {
@@ -853,7 +1012,8 @@ impl Commands {
                     ServiceAction::Paths {
                         certificates: true, ..
                     },
-            } => &None,
+            }
+            | Commands::NoteService { .. } => &None,
             Commands::Hash { .. } | Commands::Service { .. } => return Ok(None),
             Commands::InitDb {
                 db_path: Some(path),
@@ -897,6 +1057,7 @@ impl Commands {
             | Commands::Settings { config, .. }
             | Commands::SearchReindex { config, .. }
             | Commands::AdminPassword { config, .. }
+            | Commands::Activity { config, .. }
             | Commands::SetupCode { config } => config,
         };
         let paths = StoragePaths::read(&config.clone().unwrap_or_else(default_config_path))?;
@@ -933,7 +1094,19 @@ async fn run(command: Commands, import: Option<String>) -> Result<u8> {
             let cfg_path = config.unwrap_or_else(default_config_path);
             let cfg = Config::load(&cfg_path)?;
             let mut conn = rmail_common::settings::open(&cfg.global.db_path)?;
-            run_settings(&mut conn, action)?;
+            run_settings(&mut conn, Path::new(&cfg.global.db_path), action)?;
+        }
+        Commands::Activity { wanted, config } => {
+            let cfg = Config::load(config.unwrap_or_else(default_config_path))?;
+            activity_log::run(Path::new(&cfg.global.db_path), wanted)?;
+        }
+        Commands::NoteService {
+            verb,
+            units,
+            failed,
+        } => {
+            let db = StoragePaths::read(&default_config_path())?.db_path;
+            entries::services_done(Path::new(&db), &verb, &units, failed.as_deref());
         }
         Commands::SetupCode { config } => {
             let cfg_path = config.unwrap_or_else(default_config_path);
@@ -973,12 +1146,11 @@ async fn run(command: Commands, import: Option<String>) -> Result<u8> {
                 .hash_password(password.as_bytes(), &salt)
                 .map_err(|e| anyhow::anyhow!(e.to_string()))?
                 .to_string();
-            let revoked = rmail_common::admin_setup::change(
-                Path::new(&db_path),
-                user.trim(),
-                &hash,
-                keep_app_passwords,
-            )?;
+            let db = Path::new(&db_path);
+            let entry = entries::administrator_password(user.trim(), keep_app_passwords);
+            let revoked = activity::change(db, entry, || {
+                rmail_common::admin_setup::change(db, user.trim(), &hash, keep_app_passwords)
+            })?;
             println!("Admin credentials updated for {}", user.trim());
             if revoked > 0 {
                 println!("Removed {revoked} app passwords");
@@ -992,7 +1164,9 @@ async fn run(command: Commands, import: Option<String>) -> Result<u8> {
                 let cfg = Config::load(&cfg_path)?;
                 cfg.global.db_path
             };
-            rmail_common::db::init_db(&dbp)?;
+            activity::change(Path::new(&dbp), entries::database_init(), || {
+                rmail_common::db::init_db(&dbp)
+            })?;
             println!("Initialized DB at {}", dbp);
         }
         Commands::AddMailbox {
@@ -1085,13 +1259,12 @@ async fn run(command: Commands, import: Option<String>) -> Result<u8> {
                 )?
             {
                 println!("Nothing was deleted");
+                activity::nothing_to_record();
                 return Ok(0);
             }
-            let removed = rmail_common::accounts::remove(
-                Path::new(&cfg.global.db_path),
-                Path::new(&cfg.global.mail_root),
-                &address,
-            )?;
+            let removed = activity::change(db, entries::mailbox_delete(&address), || {
+                rmail_common::accounts::remove(db, Path::new(&cfg.global.mail_root), &address)
+            })?;
             print_removed(&removed);
             settle_removals();
         }
@@ -1112,13 +1285,13 @@ async fn run(command: Commands, import: Option<String>) -> Result<u8> {
                 )?
             {
                 println!("Nothing was deleted");
+                activity::nothing_to_record();
                 return Ok(0);
             }
-            let removed = rmail_common::accounts::remove_domain(
-                Path::new(&cfg.global.db_path),
-                Path::new(&cfg.global.mail_root),
-                &domain,
-            );
+            let db = Path::new(&cfg.global.db_path);
+            let removed = activity::change(db, entries::domain_delete(&domain), || {
+                rmail_common::accounts::remove_domain(db, Path::new(&cfg.global.mail_root), &domain)
+            });
             if let Ok(removed) = &removed {
                 removed.iter().for_each(print_removed);
                 println!("Deleted {domain} with {} mailboxes", removed.len());
@@ -1146,26 +1319,35 @@ async fn run(command: Commands, import: Option<String>) -> Result<u8> {
             let cfg = Config::load(&cfg_path)?;
             let root = Path::new(&cfg.global.mail_root);
             let mut removed = 0usize;
-            match (address, all) {
-                (Some(address), false) => {
-                    let address = rmail_common::db::mailbox_address(&cfg.global.db_path, &address)?
-                        .unwrap_or(address);
-                    let (local, domain) = address
-                        .rsplit_once('@')
-                        .ok_or_else(|| anyhow::anyhow!("not a mailbox address: {address}"))?;
-                    removed += usize::from(rmail_common::search_index::remove_index(
-                        root, domain, local,
-                    )?);
-                }
-                (None, true) => {
-                    for (domain, local, _) in rmail_common::imap_state::list_accounts(root)? {
+            let address = match address {
+                Some(address) => Some(
+                    rmail_common::db::mailbox_address(&cfg.global.db_path, &address)?
+                        .unwrap_or(address),
+                ),
+                None => None,
+            };
+            let entry = entries::mailbox_search_index(address.as_deref());
+            activity::change(Path::new(&cfg.global.db_path), entry, || {
+                match (address, all) {
+                    (Some(address), false) => {
+                        let (local, domain) = address
+                            .rsplit_once('@')
+                            .ok_or_else(|| anyhow::anyhow!("not a mailbox address: {address}"))?;
                         removed += usize::from(rmail_common::search_index::remove_index(
-                            root, &domain, &local,
+                            root, domain, local,
                         )?);
                     }
+                    (None, true) => {
+                        for (domain, local, _) in rmail_common::imap_state::list_accounts(root)? {
+                            removed += usize::from(rmail_common::search_index::remove_index(
+                                root, &domain, &local,
+                            )?);
+                        }
+                    }
+                    _ => anyhow::bail!("give an account address, or --all (not both)"),
                 }
-                _ => anyhow::bail!("give an account address, or --all (not both)"),
-            }
+                Ok(())
+            })?;
             println!("removed {removed} search index(es); they rebuild on the next search");
         }
         Commands::Watch {
@@ -1204,9 +1386,11 @@ async fn run(command: Commands, import: Option<String>) -> Result<u8> {
             // Reports are DKIM-signed like other queued mail.
             rmail_common::dkim::use_database(&dbp);
             let domains = rmail_common::db::get_unreported_dmarc_domains(&dbp)?;
+            let mut reported: Vec<String> = Vec::new();
             if domains.is_empty() {
                 println!("No unreported DMARC events");
-            } else {
+            }
+            let sent: Result<()> = async {
                 for domain in domains {
                     let events =
                         rmail_common::db::fetch_unreported_dmarc_events_for_domain(&dbp, &domain)?;
@@ -1312,8 +1496,19 @@ async fn run(command: Commands, import: Option<String>) -> Result<u8> {
                         printable(&domain),
                         ruas.len()
                     );
+                    reported.push(domain);
                 }
+                Ok(())
             }
+            .await;
+            activity::change(Path::new(&dbp), entries::dmarc_reports(), || {
+                if !reported.is_empty() {
+                    activity::note("Domains", None, Some(reported.join(", ")));
+                } else if sent.is_ok() {
+                    activity::note_unchanged();
+                }
+                sent
+            })?;
         }
         Commands::Service { action } => match action {
             ServiceAction::Start(opts) => run_service_action("start", opts)?,
@@ -1377,7 +1572,9 @@ async fn run(command: Commands, import: Option<String>) -> Result<u8> {
                         junk_days,
                         max_age_days,
                     };
-                    rmail_common::retention::set(db, &domain, &policy)?;
+                    activity::change(db, entries::domain_retention(&domain), || {
+                        rmail_common::retention::set(db, &domain, &policy)
+                    })?;
                     println!(
                         "{domain}: Trash {}, Junk {}, all mail {}",
                         days(trash_days),
@@ -1386,7 +1583,9 @@ async fn run(command: Commands, import: Option<String>) -> Result<u8> {
                     );
                 }
                 RetentionAction::Clear { domain } => {
-                    rmail_common::retention::set(db, &domain, &Default::default())?;
+                    activity::change(db, entries::domain_retention(&domain), || {
+                        rmail_common::retention::set(db, &domain, &Default::default())
+                    })?;
                     println!("{domain} keeps all mail");
                 }
                 RetentionAction::List => {
@@ -1400,11 +1599,18 @@ async fn run(command: Commands, import: Option<String>) -> Result<u8> {
                     }
                 }
                 RetentionAction::Run => {
-                    let report = rmail_common::retention::sweep(
-                        db,
-                        std::path::Path::new(&cfg.global.mail_root),
-                        chrono::Utc::now().timestamp(),
-                    )?;
+                    let report = activity::change(db, entries::retention_run(), || {
+                        let report = rmail_common::retention::sweep(
+                            db,
+                            std::path::Path::new(&cfg.global.mail_root),
+                            chrono::Utc::now().timestamp(),
+                        )?;
+                        if report.deleted == 0 || run_by_systemd() {
+                            activity::note_unchanged();
+                        }
+                        activity::note("Messages", None, Some(report.deleted.to_string()));
+                        Ok(report)
+                    })?;
                     println!(
                         "deleted {} messages; {} accounts on hold left alone",
                         report.deleted, report.held
@@ -1432,7 +1638,9 @@ async fn run(command: Commands, import: Option<String>) -> Result<u8> {
                 .ok_or_else(|| anyhow::anyhow!("invalid address"))?;
             rmail_common::imap_state::init_account(root, domain, local)?;
             if let Some(on) = on {
-                rmail_common::imap_state::set_legal_hold(root, domain, local, on)?;
+                activity::change(db, entries::mailbox_legal_hold(&address, on), || {
+                    rmail_common::imap_state::set_legal_hold(root, domain, local, on)
+                })?;
             }
             let held = rmail_common::imap_state::legal_hold(root, domain, local)?;
             println!(
@@ -1447,7 +1655,9 @@ async fn run(command: Commands, import: Option<String>) -> Result<u8> {
             match action {
                 JournalAction::Set { domain, archive } => {
                     let archive = Some(archive.trim()).filter(|a| !a.eq_ignore_ascii_case("none"));
-                    rmail_common::journal::set(db, &domain, archive)?;
+                    activity::change(db, entries::domain_journal(&domain), || {
+                        rmail_common::journal::set(db, &domain, archive)
+                    })?;
                     match archive {
                         Some(archive) => println!("{domain}'s mail is journaled to {archive}"),
                         None => println!("{domain}'s mail is not journaled"),
@@ -1524,10 +1734,12 @@ async fn run(command: Commands, import: Option<String>) -> Result<u8> {
                 BackupAction::Create { file, account } => {
                     let out = std::path::Path::new(&file);
                     let mut turn = turn(Phase::Copying)?;
-                    let summary = match &account {
+                    let account = account.map(|it| account_in_backup(&sources.db, &it));
+                    let entry = entries::backup_create(&file, account.as_deref());
+                    let running = activity::start(&sources.db, entry);
+                    let made_one = match &account {
                         Some(address) => {
-                            let address = account_in_backup(&sources.db, address);
-                            rmail_common::backup::create_account(&sources.mail_root, &address, out)?
+                            rmail_common::backup::create_account(&sources.mail_root, address, out)
                         }
                         None => {
                             turn.expect(last_contents());
@@ -1538,9 +1750,11 @@ async fn run(command: Commands, import: Option<String>) -> Result<u8> {
                                     turn.step(phase, done);
                                     Ok(())
                                 },
-                            )?
+                            )
                         }
                     };
+                    running.finish(&sources.db, made_one.as_ref().map(|_| ()));
+                    let summary = made_one?;
                     println!(
                         "{file}: {} files, {}, read back and in order",
                         summary.files,
@@ -1561,6 +1775,13 @@ async fn run(command: Commands, import: Option<String>) -> Result<u8> {
                         }
                     };
                     turn.expect(last_contents());
+                    let running = if run_by_systemd() {
+                        activity::nothing_to_record();
+                        None
+                    } else {
+                        let entry = entries::backup_create(&dir, None);
+                        Some(activity::start(&sources.db, entry))
+                    };
                     let made_one = rmail_common::backup::create_in_dir(
                         &sources,
                         std::path::Path::new(&dir),
@@ -1570,6 +1791,9 @@ async fn run(command: Commands, import: Option<String>) -> Result<u8> {
                             Ok(())
                         },
                     );
+                    if let Some(running) = running {
+                        running.finish(&sources.db, made_one.as_ref().map(|_| ()));
+                    }
                     let (out, summary) = match made_one {
                         Ok(it) => it,
                         Err(error) => {
@@ -1605,7 +1829,11 @@ async fn run(command: Commands, import: Option<String>) -> Result<u8> {
                 BackupAction::Upload { file } => {
                     let target = offsite_target(&cfg, &sources)?;
                     let path = std::path::Path::new(&file);
-                    let name = target.upload(path).await?;
+                    let entry = entries::backup_upload(&file, &target.describe());
+                    let running = activity::start(&sources.db, entry);
+                    let uploaded = target.upload(path).await;
+                    running.finish(&sources.db, uploaded.as_ref().map(|_| ()));
+                    let name = uploaded?;
                     note(Kind::Offsite, &target.describe(), Ok(made(path, 0)));
                     println!("uploaded {name} to {}", target.describe());
                 }
@@ -1617,7 +1845,11 @@ async fn run(command: Commands, import: Option<String>) -> Result<u8> {
                 }
                 BackupAction::Fetch { name, file } => {
                     let target = offsite_target(&cfg, &sources)?;
-                    target.download(&name, std::path::Path::new(&file)).await?;
+                    let entry = entries::backup_fetch(&name, &file);
+                    let running = activity::start(&sources.db, entry);
+                    let fetched = target.download(&name, std::path::Path::new(&file)).await;
+                    running.finish(&sources.db, fetched.as_ref().map(|_| ()));
+                    fetched?;
                     println!("downloaded {name} to {file}");
                 }
                 BackupAction::Show { file } => {
@@ -1642,37 +1874,67 @@ async fn run(command: Commands, import: Option<String>) -> Result<u8> {
                 } => {
                     let path = std::path::Path::new(&file);
                     let manifest = rmail_common::backup::read_manifest(path)?;
+                    // One account, with the services running.
+                    let recorded = |address: &str,
+                                    restore: &mut dyn FnMut() -> Result<
+                        rmail_common::backup::Summary,
+                    >| {
+                        let entry = entries::backup_restore(&file, Some(address));
+                        let mut running = activity::start(&sources.db, entry);
+                        let summary = restore();
+                        for path in summary.iter().flat_map(|it| &it.moved_aside) {
+                            running.note("What was there is in", path.display());
+                        }
+                        running.finish(&sources.db, summary.as_ref().map(|_| ()));
+                        summary
+                    };
                     let summary = if let Some(account) = account {
                         let mut turn = turn(Phase::Restoring)?;
                         let account = account_in_backup(&sources.db, &account);
                         let to = as_address.map(|to| account_in_backup(&sources.db, &to));
-                        rmail_common::backup::restore_account_from(
-                            path,
-                            &sources.mail_root,
-                            &account,
-                            to.as_deref().unwrap_or(&account),
-                            force,
-                            &mut |phase, done| {
-                                turn.step(phase, done);
-                                Ok(())
-                            },
-                        )?
+                        let to = to.as_deref().unwrap_or(&account);
+                        recorded(to, &mut || {
+                            rmail_common::backup::restore_account_from(
+                                path,
+                                &sources.mail_root,
+                                &account,
+                                to,
+                                force,
+                                &mut |phase, done| {
+                                    turn.step(phase, done);
+                                    Ok(())
+                                },
+                            )
+                        })?
                     } else if manifest.kind == "account" {
                         let _turn = turn(Phase::Restoring)?;
                         let address = as_address
                             .or(manifest.account)
                             .map(|address| account_in_backup(&sources.db, &address));
-                        rmail_common::backup::restore_account(
-                            path,
-                            &sources.mail_root,
-                            address.as_deref(),
-                            force,
-                        )?
+                        recorded(address.as_deref().unwrap_or_default(), &mut || {
+                            rmail_common::backup::restore_account(
+                                path,
+                                &sources.mail_root,
+                                address.as_deref(),
+                                force,
+                            )
+                        })?
                     } else {
                         if as_address.is_some() {
                             anyhow::bail!("--as is for one account; say which with --account");
                         }
-                        rmail_common::backup::restore_full(path, &sources, force)?
+                        // Recorded at its end alone, in the database that came
+                        // out of the backup: the one from before goes.
+                        let entry = entries::backup_restore(&file, None);
+                        activity::change(&sources.db, entry, || {
+                            let summary =
+                                rmail_common::backup::restore_full(path, &sources, force)?;
+                            for path in &summary.moved_aside {
+                                let path = path.display().to_string();
+                                activity::note("What was there is in", None, Some(path));
+                            }
+                            Ok(summary)
+                        })?
                     };
                     println!("restored {} files, {}", summary.files, size(summary.bytes));
                     if !summary.moved_aside.is_empty() {
@@ -1708,7 +1970,10 @@ async fn run(command: Commands, import: Option<String>) -> Result<u8> {
                             )?,
                         ),
                     };
-                    rmail_common::resources::set(db, &address, parsed)?;
+                    let entry = entries::mailbox_resource(&address, parsed.map(|k| k.as_str()));
+                    activity::change(db, entry, || {
+                        rmail_common::resources::set(db, &address, parsed)
+                    })?;
                     println!(
                         "{address} is now a {}",
                         parsed.map_or("person", |k| k.as_str())
@@ -1717,7 +1982,9 @@ async fn run(command: Commands, import: Option<String>) -> Result<u8> {
                 ResourceAction::Approver { address, approver } => {
                     let approver =
                         Some(approver.trim()).filter(|a| !a.eq_ignore_ascii_case("none"));
-                    rmail_common::resources::set_approver(db, &address, approver)?;
+                    activity::change(db, entries::mailbox_approver(&address, approver), || {
+                        rmail_common::resources::set_approver(db, &address, approver)
+                    })?;
                     match approver {
                         Some(approver) => println!("{approver} now approves bookings of {address}"),
                         None => println!("{address} answers its bookings itself"),
@@ -1746,13 +2013,17 @@ async fn run(command: Commands, import: Option<String>) -> Result<u8> {
             let root = std::path::Path::new(&cfg.global.mail_root);
             match action {
                 DirectoryAction::Enable { domain } => {
-                    rmail_common::directory::set_enabled(db, &domain, true)?;
+                    activity::change(db, entries::domain_directory(&domain, true), || {
+                        rmail_common::directory::set_enabled(db, &domain, true)
+                    })?;
                     let failed = rmail_common::directory::sync_all(db, root)?;
                     println!("{domain} now has a directory");
                     report_directory_failures(&failed);
                 }
                 DirectoryAction::Disable { domain } => {
-                    rmail_common::directory::set_enabled(db, &domain, false)?;
+                    activity::change(db, entries::domain_directory(&domain, false), || {
+                        rmail_common::directory::set_enabled(db, &domain, false)
+                    })?;
                     let failed = rmail_common::directory::sync_all(db, root)?;
                     println!("{domain} no longer has a directory");
                     report_directory_failures(&failed);
@@ -1760,7 +2031,9 @@ async fn run(command: Commands, import: Option<String>) -> Result<u8> {
                 DirectoryAction::FreeBusy { domain, shared } => {
                     let shared = shared == "on";
                     let domain = domain.trim().to_ascii_lowercase();
-                    rmail_common::directory::set_freebusy_shared(db, &domain, shared)?;
+                    activity::change(db, entries::domain_free_busy(&domain, shared), || {
+                        rmail_common::directory::set_freebusy_shared(db, &domain, shared)
+                    })?;
                     if shared {
                         println!("{domain}'s free-busy times are visible to every domain here");
                     } else {
@@ -1903,7 +2176,11 @@ fn run_share(
             } else {
                 acl::Rights::parse(&rights)?
             };
-            acl::set_rights(db_path, &owner, &found.mailbox_id, &grantee, rights)?;
+            let given = (!rights.is_empty()).then(|| rights.to_string());
+            let entry = entries::mailbox_share(&owner, "a folder", &grantee, given.as_deref());
+            activity::change(db_path, entry, || {
+                acl::set_rights(db_path, &owner, &found.mailbox_id, &grantee, rights)
+            })?;
             if rights.is_empty() {
                 println!("{folder} of {owner} is no longer shared with {grantee}");
             } else {
@@ -1966,7 +2243,14 @@ fn share_collection(
             Some(share::Access::parse(access).context("access must be read, read-write or none")?)
         }
     };
-    share::set_access(db_path, &owner, collection.id, grantee, access)?;
+    let what = match kind {
+        rmail_common::dav::store::Kind::Calendar => "a calendar",
+        rmail_common::dav::store::Kind::AddressBook => "an address book",
+    };
+    let entry = entries::mailbox_share(&owner, what, grantee, access.map(|it| it.as_str()));
+    activity::change(db_path, entry, || {
+        share::set_access(db_path, &owner, collection.id, grantee, access)
+    })?;
     match access {
         None => println!("{name} of {owner} is no longer shared with {grantee}"),
         Some(access) => println!(
@@ -2038,27 +2322,31 @@ fn run_transport(action: TransportAction, db_path: &std::path::Path) -> Result<(
             if password.as_deref() == Some("") {
                 anyhow::bail!("the relay password is empty; nothing was changed");
             }
-            let route = transport::set_route(
-                db_path,
-                &domain,
-                RouteAction::Relay {
-                    host,
-                    port,
-                    implicit_tls,
-                    username: user,
-                    password,
-                },
-            )?;
+            let relay = RouteAction::Relay {
+                host,
+                port,
+                implicit_tls,
+                username: user,
+                password,
+            };
+            let route = activity::change(db_path, entries::route(&domain, false), || {
+                transport::set_route(db_path, &domain, relay)
+            })?;
             println!("{}", describe(&route));
         }
         TransportAction::Reject { domain, reply } => {
-            let route = transport::set_route(db_path, &domain, RouteAction::Reject { reply })?;
+            let route = activity::change(db_path, entries::route(&domain, false), || {
+                transport::set_route(db_path, &domain, RouteAction::Reject { reply })
+            })?;
             println!("{}", describe(&route));
         }
         TransportAction::Remove { domain } => {
-            if !transport::delete_route(db_path, &domain)? {
-                anyhow::bail!("no route for {domain}");
-            }
+            activity::change(db_path, entries::route(&domain, true), || {
+                if !transport::delete_route(db_path, &domain)? {
+                    anyhow::bail!("no route for {domain}");
+                }
+                Ok(())
+            })?;
         }
     }
     Ok(())
@@ -2132,9 +2420,12 @@ fn run_feedback(
             }
         }
         FeedbackAction::Delete { id } => {
-            if !feedback::delete(db_path, id)? {
-                anyhow::bail!("no feedback report {id}");
-            }
+            activity::change(db_path, entries::complaint_delete(id), || {
+                if !feedback::delete(db_path, id)? {
+                    anyhow::bail!("no feedback report {id}");
+                }
+                Ok(())
+            })?;
             writeln!(out, "Deleted feedback report {id}")?;
         }
     }
@@ -2167,13 +2458,12 @@ fn run_dkim(action: DkimAction, db_path: &std::path::Path, import: Option<&str>)
             algorithm,
             private_key: _,
         } => {
-            let key = dkim::add_key(
-                db_path,
-                &domain,
-                &selector,
-                dkim::Algorithm::parse(&algorithm)?,
-                import,
-            )?;
+            let algorithm = dkim::Algorithm::parse(&algorithm)?;
+            let source = entries::key_source(import.is_some());
+            let entry = entries::dkim_key(&domain, &selector, false).detail("Key", source);
+            let key = activity::change(db_path, entry, || {
+                dkim::add_key(db_path, &domain, &selector, algorithm, import)
+            })?;
             println!(
                 "Publish this record, then mail from {} is signed with it:",
                 key.domain
@@ -2181,14 +2471,22 @@ fn run_dkim(action: DkimAction, db_path: &std::path::Path, import: Option<&str>)
             print(&key);
         }
         DkimAction::Remove { domain, selector } => {
-            if !dkim::delete_key(db_path, &domain, &selector)? {
-                anyhow::bail!("no key {selector}._domainkey.{domain}");
-            }
+            activity::change(db_path, entries::dkim_key(&domain, &selector, true), || {
+                if !dkim::delete_key(db_path, &domain, &selector)? {
+                    anyhow::bail!("no key {selector}._domainkey.{domain}");
+                }
+                Ok(())
+            })?;
         }
         DkimAction::SetArc { domain, selector } => {
-            dkim::set_arc_key(db_path, Some((&domain, &selector)))?
+            let key = Some((domain.as_str(), selector.as_str()));
+            activity::change(db_path, entries::arc_key(key), || {
+                dkim::set_arc_key(db_path, key)
+            })?
         }
-        DkimAction::ClearArc => dkim::set_arc_key(db_path, None)?,
+        DkimAction::ClearArc => activity::change(db_path, entries::arc_key(None), || {
+            dkim::set_arc_key(db_path, None)
+        })?,
     }
     Ok(())
 }
@@ -2207,6 +2505,8 @@ async fn run_acme(action: AcmeAction, cfg: &Config) -> Result<()> {
                     "automatic certificates are off; enable them with `rmail_ctl settings set acme.enabled true` (or run with --test)"
                 );
             }
+            let db = Path::new(&cfg.global.db_path);
+            let running = activity::start(db, entries::certificate(test));
             let outcome = acme::run(
                 cfg,
                 acme::RunOptions {
@@ -2215,7 +2515,9 @@ async fn run_acme(action: AcmeAction, cfg: &Config) -> Result<()> {
                     echo: true,
                 },
             )
-            .await?;
+            .await;
+            running.finish(db, outcome.as_ref().map(|_| ()));
+            let outcome = outcome?;
             if outcome.settings_updated {
                 if report_restart {
                     std::process::exit(RESTART_WANTED);
@@ -2225,6 +2527,11 @@ async fn run_acme(action: AcmeAction, cfg: &Config) -> Result<()> {
         }
         AcmeAction::Renew => match acme::renew_if_due(cfg, "cli").await? {
             Some(outcome) => {
+                if !run_by_systemd() {
+                    let db = Path::new(&cfg.global.db_path);
+                    activity::record(db, entries::certificate(false));
+                }
+                activity::nothing_to_record();
                 println!(
                     "Renewed; valid until {}",
                     acme::format_time(outcome.not_after)
@@ -2236,8 +2543,12 @@ async fn run_acme(action: AcmeAction, cfg: &Config) -> Result<()> {
                     );
                 }
             }
-            None if !cfg.acme.enabled => println!("Automatic certificates are off"),
+            None if !cfg.acme.enabled => {
+                activity::nothing_to_record();
+                println!("Automatic certificates are off")
+            }
             None => {
+                activity::nothing_to_record();
                 let db_path = cfg.global.db_path.as_str();
                 let status = acme::load_status(db_path)?;
                 match status.retry_after {
@@ -2365,14 +2676,16 @@ fn add_mailbox(
     });
     let db = &cfg.global.db_path;
     rmail_common::db::init_db(db)?;
-    if !rmail_common::db::create_mailbox(db, &address, password, &maildir_path, quota_bytes)? {
-        return Err(mailbox_taken(&address));
-    }
-    maildir::ensure_maildir(Path::new(&maildir_path))?;
-    if quota_mib.is_some() {
-        rmail_common::imap_state::set_storage_quota(mail_root, domain, local, quota_bytes)?;
-    }
-    Ok(())
+    activity::change(Path::new(db), entries::mailbox_create(&address), || {
+        if !rmail_common::db::create_mailbox(db, &address, password, &maildir_path, quota_bytes)? {
+            return Err(mailbox_taken(&address));
+        }
+        maildir::ensure_maildir(Path::new(&maildir_path))?;
+        if quota_mib.is_some() {
+            rmail_common::imap_state::set_storage_quota(mail_root, domain, local, quota_bytes)?;
+        }
+        Ok(())
+    })
 }
 
 /// The address whose directory a backup of one account is about. It need not
@@ -2406,18 +2719,18 @@ fn set_mailbox_password(
         password: Some(store_password(password)?),
         quota_bytes: None,
     };
-    if !rmail_common::db::update_mailbox(&cfg.global.db_path, &address, &change)? {
-        anyhow::bail!("{address} has no mailbox; create it with `rmail_ctl add-mailbox`");
-    }
-    if keep_app_passwords {
-        return Ok(0);
-    }
-    // After the change, so that the old password cannot make another.
-    rmail_common::accounts::revoke_access(
-        Path::new(&cfg.global.db_path),
-        Path::new(&cfg.global.mail_root),
-        &address,
-    )
+    let db = Path::new(&cfg.global.db_path);
+    let entry = entries::mailbox_password(&address, keep_app_passwords);
+    activity::change(db, entry, || {
+        if !rmail_common::db::update_mailbox(db, &address, &change)? {
+            anyhow::bail!("{address} has no mailbox; create it with `rmail_ctl add-mailbox`");
+        }
+        if keep_app_passwords {
+            return Ok(0);
+        }
+        // After the change, so that the old password cannot make another.
+        rmail_common::accounts::revoke_access(db, Path::new(&cfg.global.mail_root), &address)
+    })
 }
 
 fn set_mailbox_quota(cfg: &Config, address: &str, quota_mib: u64) -> Result<()> {
@@ -2427,16 +2740,19 @@ fn set_mailbox_quota(cfg: &Config, address: &str, quota_mib: u64) -> Result<()> 
         password: None,
         quota_bytes: Some(quota_bytes),
     };
-    if !rmail_common::db::update_mailbox(&cfg.global.db_path, &address, &change)? {
-        anyhow::bail!("{address} has no mailbox; create it with `rmail_ctl add-mailbox`");
-    }
-    let (local, domain) = address.split_once('@').expect("validated address");
-    rmail_common::imap_state::set_storage_quota(
-        Path::new(&cfg.global.mail_root),
-        domain,
-        local,
-        quota_bytes,
-    )
+    let db = Path::new(&cfg.global.db_path);
+    activity::change(db, entries::mailbox_quota(&address), || {
+        if !rmail_common::db::update_mailbox(db, &address, &change)? {
+            anyhow::bail!("{address} has no mailbox; create it with `rmail_ctl add-mailbox`");
+        }
+        let (local, domain) = address.split_once('@').expect("validated address");
+        rmail_common::imap_state::set_storage_quota(
+            Path::new(&cfg.global.mail_root),
+            domain,
+            local,
+            quota_bytes,
+        )
+    })
 }
 
 /// Ask before `name` is deleted. Without a terminal there is nobody to
@@ -2454,6 +2770,12 @@ fn confirm_deletion(name: &str, question: &str) -> Result<bool> {
         answer.trim().to_ascii_lowercase().as_str(),
         "y" | "yes"
     ))
+}
+
+/// Whether a timer or another unit started this, and not a person. What the
+/// server does by itself is no activity; its own pages have it.
+fn run_by_systemd() -> bool {
+    std::env::var_os("INVOCATION_ID").is_some() && std::os::unix::process::parent_id() == 1
 }
 
 fn now_secs() -> i64 {
@@ -2564,13 +2886,36 @@ fn restart_for_tls() -> Result<()> {
 
 fn run_service_action(action: &str, opts: ServiceCommandOptions) -> Result<()> {
     let units = selected_units(&opts, action == "stop")?;
-    for unit in &units {
-        run_systemctl(action, unit, opts.dry_run)?;
+    let work = || {
+        for unit in &units {
+            run_systemctl(action, unit, opts.dry_run)?;
+        }
+        if action == "stop" || opts.dry_run {
+            return Ok(());
+        }
+        confirm_running(&units)
+    };
+    if opts.dry_run || action == "status" {
+        return work();
     }
-    if action == "stop" || opts.dry_run {
-        return Ok(());
+    record_service(action, &units.join(", "), work())
+}
+
+/// Record what was done to the services, and how that went, in a process of
+/// its own: root must not open the database, and this is still root.
+fn record_service(verb: &str, units: &str, result: Result<()>) -> Result<()> {
+    let recorded = || -> Result<bool> {
+        let mut note = Command::new(std::env::current_exe()?);
+        note.args(["note-service", verb, units]);
+        if let Err(error) = &result {
+            note.arg(format!("--failed={error:#}"));
+        }
+        Ok(note.status()?.success())
+    };
+    if !recorded().unwrap_or(false) {
+        eprintln!("Warning: this could not be recorded under Activity");
     }
-    confirm_running(&units)
+    result
 }
 
 /// Whether `units`, started just now, still run. systemd reports success as
@@ -2608,6 +2953,16 @@ fn not_running(units: &[&str], active: impl Fn(&str) -> bool) -> Option<String> 
 }
 
 fn allow_data_paths(allow: &[PathBuf]) -> Result<()> {
+    let result = apply_data_paths(allow);
+    if allow.is_empty() {
+        // Follows the configuration; the package does it with each upgrade.
+        return result;
+    }
+    let allowed: Vec<_> = allow.iter().map(|dir| dir.to_string_lossy()).collect();
+    record_service("paths", &allowed.join(", "), result)
+}
+
+fn apply_data_paths(allow: &[PathBuf]) -> Result<()> {
     // The services' configuration, which is not always this process's.
     let environment = std::fs::read_to_string("/etc/default/rmail").unwrap_or_default();
     let config = unit_paths::environment_value(&environment, "RMAIL_CONFIG")
@@ -2670,8 +3025,16 @@ fn allow_data_paths(allow: &[PathBuf]) -> Result<()> {
 
 fn reload_services(opts: ServiceCommandOptions) -> Result<()> {
     let units = selected_units(&opts, false)?;
+    let result = reload_units(&units, &opts);
+    if opts.dry_run {
+        return result;
+    }
+    record_service("reload", &units.join(", "), result)
+}
+
+fn reload_units(units: &[&'static str], opts: &ServiceCommandOptions) -> Result<()> {
     let mut restarted = Vec::new();
-    for unit in units {
+    for &unit in units {
         if opts.dry_run {
             println!("systemctl reload {unit}");
             println!("systemctl restart {unit} # fallback if reload fails");
@@ -2712,9 +3075,16 @@ fn run_systemctl(action: &str, unit: &str, dry_run: bool) -> Result<()> {
 
 fn run_settings(
     conn: &mut rmail_common::settings::Connection,
+    db: &Path,
     action: SettingsAction,
 ) -> Result<()> {
     use rmail_common::settings;
+    let update = |conn: &mut settings::Connection, key: &str, value| {
+        let changes = std::collections::BTreeMap::from([(key.to_string(), value)]);
+        activity::change(db, entries::settings(changes.keys()), || {
+            settings::update(conn, &changes)
+        })
+    };
     match action {
         SettingsAction::List => {
             let view = settings::describe(conn)?;
@@ -2759,10 +3129,7 @@ fn run_settings(
         SettingsAction::Set { key, value } => {
             let parsed = serde_json::from_str(&value)
                 .unwrap_or_else(|_| serde_json::Value::String(value.clone()));
-            let revision = settings::update(
-                conn,
-                &std::collections::BTreeMap::from([(key.clone(), parsed)]),
-            )?;
+            let revision = update(conn, &key, parsed)?;
             match settings::spec_for(&key).map(|spec| spec.services) {
                 Some([]) => println!("{key} updated (revision {revision}); applies immediately"),
                 _ => println!(
@@ -2771,10 +3138,7 @@ fn run_settings(
             }
         }
         SettingsAction::Unset { key } => {
-            let revision = settings::update(
-                conn,
-                &std::collections::BTreeMap::from([(key.clone(), serde_json::Value::Null)]),
-            )?;
+            let revision = update(conn, &key, serde_json::Value::Null)?;
             println!("{key} reset to default (revision {revision})");
         }
     }
@@ -2816,25 +3180,31 @@ fn run_two_factor(
             if !rmail_common::db::mailbox_exists(db, &address)? {
                 anyhow::bail!("{address} has no mailbox");
             }
-            if two_factor::disable(db, &address)? {
+            let entry = entries::mailbox_two_factor_off(&address);
+            if activity::change(db, entry, || two_factor::disable(db, &address))? {
                 writeln!(out, "two-factor sign-in turned off for {address}")?;
             } else {
                 writeln!(out, "{address} did not have two-factor sign-in")?;
             }
         }
         TwoFactorAction::ResetAdmin => {
-            if two_factor::disable(db, &two_factor::Admin)? {
+            let entry = entries::administrator_two_factor(false);
+            if activity::change(db, entry, || two_factor::disable(db, &two_factor::Admin))? {
                 writeln!(out, "two-factor sign-in turned off for the admin console")?;
             } else {
                 writeln!(out, "the admin console did not have two-factor sign-in")?;
             }
         }
         TwoFactorAction::Require { domain } => {
-            two_factor::set_required(db, &domain, true)?;
+            activity::change(db, entries::domain_two_factor(&domain, true), || {
+                two_factor::set_required(db, &domain, true)
+            })?;
             writeln!(out, "{domain} now requires two-factor sign-in")?;
         }
         TwoFactorAction::Allow { domain } => {
-            two_factor::set_required(db, &domain, false)?;
+            activity::change(db, entries::domain_two_factor(&domain, false), || {
+                two_factor::set_required(db, &domain, false)
+            })?;
             writeln!(out, "{domain} no longer requires two-factor sign-in")?;
         }
         TwoFactorAction::Domains => {

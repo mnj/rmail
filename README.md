@@ -44,6 +44,10 @@ screenshots of every page, and a quick start.
   one reminder a day, and one when it is over. By mail to up to ten addresses, as JSON to a webhook,
   or both. Off until you say where to; `rmail_ctl alerts` lists what is open, with exit codes, and
   sends a test.
+- **Activity**: who changed what, and when: every change made in the console, by a script or with
+  `rmail_ctl`, settings with their old and new value, and who signed in as administrator or tried to.
+  Search it by person, mailbox, domain, kind or time, export it as CSV or JSON, or read it with
+  `rmail_ctl activity`. Passwords, keys and what is in messages are never in it.
 - **Backups**: everything in one archive every night while the server runs, read back in full before
   older ones go, one from each of the last days, with an optional copy at S3, Azure or an SFTP server.
   The console shows how the last one went, starts one now and puts one mailbox back after showing what

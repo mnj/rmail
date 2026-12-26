@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
-import { AlertTriangle, CheckCircle2, CircleDashed, Download, FlaskConical, HelpCircle, KeyRound, RefreshCw, ShieldCheck, Trash2, XCircle } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, CircleDashed, Download, FlaskConical, HelpCircle, KeyRound, RefreshCw, ScrollText, ShieldCheck, Trash2, XCircle } from 'lucide-react';
 import { api, AuthTest, DkimKey, Discovery, DmarcReportSummary, DnsCheck, DnsChecks, DnsProvider, DnsRecord, DnsStatus, errorMessage, failingRequired } from '../api';
-import { CopyButton, Empty, ErrorBanner, Field, formatRelative, IconButton, Modal, numberFmt, Panel, plural, SkeletonRows, useFeedback, useResource } from '../ui';
+import { AppLink, CopyButton, Empty, ErrorBanner, Field, formatRelative, IconButton, Modal, numberFmt, Panel, plural, SkeletonRows, useFeedback, useResource } from '../ui';
 
 function AddKeyModal({ domain, onClose, onSaved }: { domain: string; onClose: () => void; onSaved: () => void }) {
   const { run } = useFeedback();
@@ -261,6 +261,7 @@ export function DomainsPage() {
             title={entry.domain}
             subtitle={<>{entry.dkim.length ? `Signed with ${entry.dkim.length} DKIM key${entry.dkim.length === 1 ? '' : 's'}` : 'Outbound mail is not DKIM-signed'} · {domainSummary(entry.records, checks, checking)}</>}
             actions={<>
+              <AppLink className="button" href={`/activity?${new URLSearchParams({ domain: entry.domain })}`} aria-label={`Activity of ${entry.domain}`}><ScrollText size={16} />Activity</AppLink>
               <button className="button" onClick={() => setTesting(entry.domain)}><FlaskConical size={16} />Test a message</button>
               <a className="button" href={`/api/discovery/zone?domain=${encodeURIComponent(entry.domain)}`} download={`${entry.domain}.zone`}><Download size={16} />Zone file</a>
               <button className="button" onClick={() => setAdding(entry.domain)}><KeyRound size={16} />{entry.dkim.length ? 'Add key' : 'Set up DKIM'}</button>

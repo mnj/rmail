@@ -9,7 +9,7 @@
 
 use std::path::Path;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use rusqlite::{OptionalExtension, params};
 
 const SCHEMA: &str = "
@@ -43,25 +43,45 @@ fn clean_domain(domain: &str) -> Result<String> {
 /// stop.
 pub fn set(db: &Path, domain: &str, archive: Option<&str>) -> Result<()> {
     let domain = clean_domain(domain)?;
-    let conn = open(db)?;
+    let archive = match archive {
+        Some(archive) => Some(
+            crate::db::mailbox_address(db, archive)?
+                .with_context(|| format!("no mailbox {archive}"))?,
+        ),
+        None => None,
+    };
+    let mut conn = open(db)?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if crate::activity::is_pending() {
+        let before: Option<String> = tx
+            .query_row(
+                "SELECT archive FROM journal_policies WHERE domain = ?1",
+                params![domain],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if before == archive {
+            crate::activity::note_unchanged();
+        }
+        crate::activity::note("Copies go to", before, archive.clone());
+    }
     match archive {
         Some(archive) => {
-            let Some(archive) = crate::db::mailbox_address(db, archive)? else {
-                bail!("no mailbox {archive}");
-            };
-            conn.execute(
+            tx.execute(
                 "INSERT INTO journal_policies (domain, archive) VALUES (?1, ?2)
                  ON CONFLICT(domain) DO UPDATE SET archive = excluded.archive",
                 params![domain, archive],
             )?;
         }
         None => {
-            conn.execute(
+            tx.execute(
                 "DELETE FROM journal_policies WHERE domain = ?1",
                 params![domain],
             )?;
         }
     }
+    crate::activity::write_in(&tx)?;
+    tx.commit()?;
     Ok(())
 }
 

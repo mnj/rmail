@@ -16,6 +16,7 @@ use axum::middleware;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
+use rmail_common::activity::{self, entries};
 use rmail_common::config::Config;
 use rmail_common::discovery::{self, ServiceEndpoints};
 use rmail_common::dkim;
@@ -324,13 +325,19 @@ async fn add_dkim_key(State(state): State<Shared>, body: Bytes) -> Response {
         blocking(move || {
             let algorithm = dkim::Algorithm::parse(input.algorithm.as_deref().unwrap_or("rsa"))?;
             let pem = input.private_key.filter(|pem| !pem.trim().is_empty());
-            dkim::add_key(
-                std::path::Path::new(&db),
-                &input.domain,
-                &input.selector,
-                algorithm,
-                pem.as_deref(),
-            )
+            let db = std::path::Path::new(&db);
+            let source = entries::key_source(pem.is_some());
+            let entry =
+                entries::dkim_key(&input.domain, &input.selector, false).detail("Key", source);
+            activity::change(db, entry, || {
+                dkim::add_key(
+                    db,
+                    &input.domain,
+                    &input.selector,
+                    algorithm,
+                    pem.as_deref(),
+                )
+            })
         })
         .await,
         StatusCode::BAD_REQUEST,
@@ -348,10 +355,14 @@ async fn delete_dkim_key(State(state): State<Shared>, body: Bytes) -> Response {
     };
     super::outcome(
         blocking(move || {
-            if !dkim::delete_key(std::path::Path::new(&db), &input.domain, &input.selector)? {
-                anyhow::bail!("no such key");
-            }
-            Ok(json!({ "result": "ok" }))
+            let db = std::path::Path::new(&db);
+            let entry = entries::dkim_key(&input.domain, &input.selector, true);
+            activity::change(db, entry, || {
+                if !dkim::delete_key(db, &input.domain, &input.selector)? {
+                    anyhow::bail!("no such key");
+                }
+                Ok(json!({ "result": "ok" }))
+            })
         })
         .await,
         StatusCode::BAD_REQUEST,
@@ -370,12 +381,11 @@ async fn set_arc_key(State(state): State<Shared>, body: Bytes) -> Response {
     };
     super::outcome(
         blocking(move || {
-            dkim::set_arc_key(
-                std::path::Path::new(&db),
-                input
-                    .as_ref()
-                    .map(|key| (key.domain.as_str(), key.selector.as_str())),
-            )?;
+            let db = std::path::Path::new(&db);
+            let key = input
+                .as_ref()
+                .map(|key| (key.domain.as_str(), key.selector.as_str()));
+            activity::change(db, entries::arc_key(key), || dkim::set_arc_key(db, key))?;
             Ok(json!({ "result": "ok" }))
         })
         .await,

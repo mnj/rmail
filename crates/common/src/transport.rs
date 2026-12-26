@@ -113,6 +113,15 @@ fn validate(action: &RouteAction) -> Result<()> {
 /// username is unchanged, so editing the host does not require retyping it.
 pub fn set_route(db_path: &Path, domain: &str, mut action: RouteAction) -> Result<Route> {
     let domain = normalize_domain(domain)?;
+    if matches!(
+        &action,
+        RouteAction::Relay {
+            password: Some(_),
+            ..
+        }
+    ) {
+        crate::activity::note("Password", None, Some("set".to_string()));
+    }
     if let RouteAction::Relay {
         username, password, ..
     } = &mut action
@@ -132,6 +141,13 @@ pub fn set_route(db_path: &Path, domain: &str, mut action: RouteAction) -> Resul
         *password = stored_password;
     }
     validate(&action)?;
+    let before = match crate::activity::is_pending() {
+        true => get_route(db_path, &domain)?,
+        false => None,
+    };
+    if before.is_none() {
+        crate::activity::note_new();
+    }
     let mut conn = open(db_path)?;
     let tx = conn.transaction()?;
     let (kind, host, port, implicit_tls, username, password, reply) = match &action {
@@ -169,6 +185,12 @@ pub fn set_route(db_path: &Path, domain: &str, mut action: RouteAction) -> Resul
             reply
         ],
     )?;
+    crate::activity::note(
+        "Mail goes",
+        before.as_ref().map(|route| described(&route.action)),
+        Some(described(&action)),
+    );
+    crate::activity::write_in(&tx)?;
     // Whatever was refused is in the past; the next delivery tells.
     tx.execute(
         "DELETE FROM relay_auth_failures WHERE domain = ?1",
@@ -190,8 +212,32 @@ pub fn delete_route(db_path: &Path, domain: &str) -> Result<bool> {
         "DELETE FROM relay_auth_failures WHERE domain = ?1",
         params![domain],
     )?;
+    if deleted > 0 {
+        crate::activity::write_in(&tx)?;
+    }
     tx.commit()?;
     Ok(deleted > 0)
+}
+
+/// A route as it is recorded. Not the name it signs in with: for some relays
+/// that is the secret.
+fn described(action: &RouteAction) -> String {
+    match action {
+        RouteAction::Relay {
+            host,
+            port,
+            username,
+            ..
+        } => {
+            let sign_in = if username.is_some() {
+                "with a sign-in"
+            } else {
+                "without a sign-in"
+            };
+            format!("through {host}:{port}, {sign_in}")
+        }
+        RouteAction::Reject { reply } => format!("nowhere; refused with “{reply}”"),
+    }
 }
 
 /// Note that the relay of `route` refused its credentials with `error`.

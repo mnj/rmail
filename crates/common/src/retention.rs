@@ -11,7 +11,7 @@
 use std::path::Path;
 
 use anyhow::{Result, bail};
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use crate::imap_state;
@@ -68,14 +68,18 @@ pub fn set(db: &Path, domain: &str, policy: &Policy) -> Result<()> {
         check(policy.junk_days)?,
         check(policy.max_age_days)?,
     );
-    let conn = open(db)?;
+    let mut conn = open(db)?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if crate::activity::is_pending() {
+        note_change(&tx, &domain, policy)?;
+    }
     if policy.is_empty() {
-        conn.execute(
+        tx.execute(
             "DELETE FROM retention_policies WHERE domain = ?1",
             params![domain],
         )?;
     } else {
-        conn.execute(
+        tx.execute(
             "INSERT INTO retention_policies (domain, trash_days, junk_days, max_age_days)
              VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(domain) DO UPDATE SET trash_days = excluded.trash_days,
@@ -83,17 +87,45 @@ pub fn set(db: &Path, domain: &str, policy: &Policy) -> Result<()> {
             params![domain, trash, junk, max_age],
         )?;
     }
+    crate::activity::write_in(&tx)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Record what is different in `policy` from what applies to `domain`.
+fn note_change(conn: &Connection, domain: &str, policy: &Policy) -> Result<()> {
+    let before = get_in(conn, domain)?;
+    let shown = |days: Option<u32>| {
+        Some(days.map_or("kept for good".to_string(), |days| format!("{days} days")))
+    };
+    let mut unchanged = true;
+    for (name, before, after) in [
+        ("Trash", before.trash_days, policy.trash_days),
+        ("Junk", before.junk_days, policy.junk_days),
+        ("All mail", before.max_age_days, policy.max_age_days),
+    ] {
+        if before != after {
+            unchanged = false;
+            crate::activity::note(name, shown(before), shown(after));
+        }
+    }
+    if unchanged {
+        crate::activity::note_unchanged();
+    }
     Ok(())
 }
 
 pub fn get(db: &Path, domain: &str) -> Result<Policy> {
-    Ok(open(db)?
+    let domain = crate::domain::canonicalize_domain(domain.trim().trim_end_matches('.'))
+        .unwrap_or_else(|_| domain.to_ascii_lowercase());
+    get_in(&*open(db)?, &domain)
+}
+
+fn get_in(conn: &Connection, domain: &str) -> Result<Policy> {
+    Ok(conn
         .query_row(
             "SELECT trash_days, junk_days, max_age_days FROM retention_policies WHERE domain = ?1",
-            params![
-                crate::domain::canonicalize_domain(domain.trim().trim_end_matches('.'))
-                    .unwrap_or_else(|_| domain.to_ascii_lowercase())
-            ],
+            params![domain],
             |row| {
                 Ok(Policy {
                     trash_days: row.get(0)?,

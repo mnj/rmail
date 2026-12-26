@@ -9,6 +9,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
+use rmail_common::activity::{self, entries};
 use rmail_common::alerts;
 use rmail_common::config::Config;
 use rmail_common::http::Peer;
@@ -77,20 +78,43 @@ async fn show(State(state): State<Shared>) -> Response {
 }
 
 async fn test(State(state): State<Shared>, Extension(peer): Extension<Peer>) -> Response {
+    let answer = send_test(&state, peer).await;
+    let result = answer
+        .as_ref()
+        .map(Vec::clone)
+        .map_err(|error| anyhow::anyhow!(error.1.clone()));
+    if let Some(db) = state.db_path.clone() {
+        let recorded = blocking(move || {
+            activity::change(Path::new(&db), entries::alert_test(), || {
+                result.map(|sent| entries::note_alerts(&sent))
+            })
+        });
+        // It has nothing else to say than how the test went.
+        let _ = recorded.await;
+    }
+    answer.map_or_else(IntoResponse::into_response, |sent| {
+        Json(json!({ "sent": sent })).into_response()
+    })
+}
+
+async fn send_test(state: &Shared, peer: Peer) -> Result<Vec<alerts::Sent>, ApiError> {
     let Some(path) = state.config_path.clone() else {
         let why = "no configuration file is loaded".to_string();
-        return ApiError(StatusCode::BAD_REQUEST, why).into_response();
+        return Err(ApiError(StatusCode::BAD_REQUEST, why));
     };
     // The settings as they are now, not as the last look found them.
-    let config = match blocking(move || Config::load(&path)).await {
-        Ok(config) => config,
-        Err(error) => return super::unavailable(&error),
-    };
+    let config = blocking(move || Config::load(&path))
+        .await
+        .map_err(|error| {
+            ApiError(
+                StatusCode::SERVICE_UNAVAILABLE,
+                super::why_unavailable(&error),
+            )
+        })?;
     web_log!("info", "alerts_test", { "peer": peer.label() });
-    match alerts::test(&config, now()).await {
-        Ok(sent) => Json(json!({ "sent": sent })).into_response(),
-        Err(error) => ApiError(StatusCode::CONFLICT, format!("{error:#}")).into_response(),
-    }
+    alerts::test(&config, now())
+        .await
+        .map_err(|error| ApiError(StatusCode::CONFLICT, format!("{error:#}")))
 }
 
 #[cfg(test)]
@@ -161,5 +185,29 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{answer}");
         assert_eq!(answer["sent"][0]["recipient"], "admin@example.com");
         assert_eq!(answer["sent"][0]["error"], json!(null));
+
+        // Both are recorded, and one that reached nobody as such.
+        let hook = json!("https://127.0.0.1:1/secret-part");
+        let changes = [
+            ("alerts.email".to_string(), json!([])),
+            ("alerts.webhook_url".to_string(), hook),
+        ];
+        settings::update(&mut conn, &changes.into()).unwrap();
+        let (_, answer) = send().await;
+        assert!(answer["sent"][0]["error"].is_string(), "{answer}");
+        let db = state.db_path.clone().unwrap();
+        let entries = activity::list(Path::new(&db), &Default::default(), None, 10)
+            .unwrap()
+            .entries;
+        let told: Vec<_> = entries
+            .iter()
+            .map(|it| (&*it.result, it.details.first().map(|one| &*one.name)))
+            .collect();
+        let reached = ("done", Some("admin@example.com"));
+        assert_eq!(
+            told,
+            [("failed", Some("webhook")), reached, ("failed", None)]
+        );
+        assert!(!format!("{entries:?}").contains("secret-part"));
     }
 }
