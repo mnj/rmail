@@ -457,6 +457,19 @@ div.logView pre { margin: 0; padding: 6px var(--s3); white-space: pre-wrap; word
 .certFacts dd { margin: 0; font-size: var(--type-label); word-break: break-word; }
 .runHead { display: flex; align-items: center; gap: 10px; padding: var(--s3) var(--s4) 0; color: var(--text-3); font-size: var(--type-label); }
 .runError { margin: var(--s3) var(--s4) 0; }
+.certFacts.padded { padding: var(--s4); }
+.certFacts.padded div, .restoreState .certFacts div { grid-template-columns: 110px minmax(0, 1fr); }
+.backupProgress { padding: var(--s3) var(--s4); display: grid; gap: var(--s2); }
+.backupProgress p, .backupCommands p, .restoreState p { margin: 0; }
+.backupProgress .usageBar { max-width: 420px; height: 8px; }
+.backupCommands { padding: var(--s4); display: grid; gap: var(--s4); grid-template-columns: minmax(0, 1fr); }
+.restoreState { padding: var(--s4); display: grid; gap: var(--s3); grid-template-columns: minmax(0, 1fr); justify-items: start; }
+.restoreState > * { max-width: 100%; }
+.restoreState h3 { margin: 0; font-size: var(--type-body); overflow-wrap: anywhere; outline-offset: 4px; }
+.restoreState .backupProgress { padding: 0; width: 100%; }
+.restoreState p > svg { vertical-align: -3px; }
+.restoreState .okText { color: var(--ok-mark); }
+.plainList { margin: var(--s2) 0 0; padding-left: 18px; display: grid; gap: var(--s1); font-size: var(--type-label); }
 .certificatesPage div.logView { max-height: 320px; }
 
 /* ---- Setup guide ------------------------------------------------------------ */

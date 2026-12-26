@@ -14,6 +14,7 @@ pub mod alerts;
 pub mod auth;
 pub mod backup;
 pub mod backup_state;
+pub mod backup_turn;
 pub mod cancel;
 pub mod checkup;
 pub mod classifier_control;

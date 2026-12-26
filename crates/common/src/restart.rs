@@ -4,7 +4,8 @@
 //! writes the short names of the services to restart (one per line) to
 //! `<mail_root>/restart-request`; the root-owned `rmail_restart.path` unit
 //! notices the file and runs `rmail_ctl service apply-request`, which only
-//! ever acts on names from [`crate::settings::SERVICES`].
+//! ever acts on names from [`crate::settings::SERVICES`], and on
+//! [`BACKUP`], which starts the backup that the timer makes at night.
 
 use std::fs;
 use std::io::Write;
@@ -13,12 +14,14 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 
 pub const REQUEST_FILE: &str = "restart-request";
+/// Asks for a backup now, among the names of services.
+pub const BACKUP: &str = "backup";
 
-/// Units that watch for requests; present when the package installed them.
-const HELPER_UNITS: &[&str] = &[
-    "/usr/lib/systemd/system/rmail_restart.path",
-    "/lib/systemd/system/rmail_restart.path",
-    "/etc/systemd/system/rmail_restart.path",
+/// Where units are, those of the package and others.
+const UNIT_DIRS: &[&str] = &[
+    "/usr/lib/systemd/system",
+    "/lib/systemd/system",
+    "/etc/systemd/system",
 ];
 
 pub fn request_path(mail_root: &Path) -> PathBuf {
@@ -27,13 +30,37 @@ pub fn request_path(mail_root: &Path) -> PathBuf {
 
 /// True when the systemd unit that applies requests is installed.
 pub fn helper_installed() -> bool {
-    HELPER_UNITS.iter().any(|unit| Path::new(unit).exists())
+    installed("rmail_restart.path")
 }
 
-/// Validate `services` and queue them for restart, replacing a pending request.
+/// True when it can also start a backup.
+pub fn backup_installed() -> bool {
+    helper_installed() && installed("rmail_backup.service")
+}
+
+fn installed(unit: &str) -> bool {
+    UNIT_DIRS
+        .iter()
+        .any(|dir| Path::new(dir).join(unit).exists())
+}
+
+/// Validate `services` and queue them for restart, with what is waiting.
 pub fn write_request(mail_root: &Path, services: &[String]) -> Result<()> {
-    let services = validate(services.iter().map(String::as_str))?;
+    queue(mail_root, validate(services.iter().map(String::as_str))?)
+}
+
+/// Ask for a backup now.
+pub fn request_backup(mail_root: &Path) -> Result<()> {
+    queue(mail_root, vec![BACKUP.to_string()])
+}
+
+fn queue(mail_root: &Path, mut services: Vec<String>) -> Result<()> {
     let path = request_path(mail_root);
+    for waiting in read_request(&path).unwrap_or_default() {
+        if !services.contains(&waiting) {
+            services.push(waiting);
+        }
+    }
     let staged = path.with_extension("tmp");
     let mut file = fs::File::create(&staged).with_context(|| format!("creating {staged:?}"))?;
     file.write_all(services.join("\n").as_bytes())?;
@@ -58,7 +85,8 @@ pub fn queue_pending(db_path: &str, mail_root: &Path) -> Result<Vec<String>> {
     Ok(pending)
 }
 
-/// Read a queued request, rejecting anything but a small regular file of known service names.
+/// Read a queued request, rejecting anything but a small regular file of known
+/// service names and [`BACKUP`].
 pub fn read_request(path: &Path) -> Result<Vec<String>> {
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
@@ -76,13 +104,17 @@ pub fn read_request(path: &Path) -> Result<Vec<String>> {
     if text.is_empty() || text.len() > 1024 {
         bail!("{path:?} is not a restart request");
     }
-    validate(text.lines())
+    known_names(text.lines(), &[BACKUP])
 }
 
 fn validate<'a>(names: impl Iterator<Item = &'a str>) -> Result<Vec<String>> {
+    known_names(names, &[])
+}
+
+fn known_names<'a>(names: impl Iterator<Item = &'a str>, also: &[&str]) -> Result<Vec<String>> {
     let mut services = Vec::new();
     for name in names.map(str::trim).filter(|name| !name.is_empty()) {
-        if !crate::settings::SERVICES.contains(&name) {
+        if !crate::settings::SERVICES.contains(&name) && !also.contains(&name) {
             bail!("unknown service {name:?}");
         }
         if !services.iter().any(|known| known == name) {
@@ -110,6 +142,22 @@ mod tests {
         );
         assert!(write_request(dir.path(), &["sshd".to_string()]).is_err());
         assert!(write_request(dir.path(), &[]).is_err());
+    }
+
+    #[test]
+    fn a_backup_and_restarts_can_wait_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let web = ["web".to_string()];
+        request_backup(dir.path()).unwrap();
+        request_backup(dir.path()).unwrap();
+        assert_eq!(read_request(&request_path(dir.path())).unwrap(), [BACKUP]);
+        write_request(dir.path(), &web).unwrap();
+        assert_eq!(
+            read_request(&request_path(dir.path())).unwrap(),
+            ["web", BACKUP]
+        );
+        // It is no service.
+        assert!(write_request(dir.path(), &[BACKUP.to_string()]).is_err());
     }
 
     #[test]

@@ -44,6 +44,9 @@ screenshots of every page, and a quick start.
   one reminder a day, and one when it is over. By mail to up to ten addresses, as JSON to a webhook,
   or both. Off until you say where to; `rmail_ctl alerts` lists what is open, with exit codes, and
   sends a test.
+- **Backups**: everything in one archive every night while the server runs, read back in full before
+  older ones go, with an optional copy at S3, Azure or an SFTP server. The console shows how the last
+  one went, starts one now and puts one mailbox back after showing what would happen.
 - **Setup guide**: the console takes a new installation to a safe server that sends and receives in
   ten steps, from two-factor sign-in, the host name and the ports to DNS records and a test message.
   A step is done when the setup check says so, however it was done; each can be skipped, and changes

@@ -22,7 +22,7 @@ mod deadline;
 mod dismissed;
 mod domains;
 pub mod guide;
-mod kept;
+pub(crate) mod kept;
 mod local;
 pub mod outbound;
 pub mod presets;
@@ -34,7 +34,9 @@ mod spf;
 use serde::Serialize;
 
 pub use dismissed::{dismiss, restore};
-pub use local::{Local, Memory, QUOTA_WARNING_PERCENT};
+pub use local::{
+    Backups, Local, Memory, PACKAGED_BACKUPS, QUOTA_WARNING_PERCENT, free_space, known_backups,
+};
 pub use probe::{Options, Ports, Probes, look_up, probe, reach_clamav, reach_rspamd, try_ports};
 pub(crate) use server::advise_owner;
 
