@@ -1,5 +1,5 @@
-use super::super::result_tests::{NOERROR, NXDOMAIN, analyze, dns};
-use super::super::{arc_set, dkim_signature};
+use super::super::result_tests::{NOERROR, NXDOMAIN, SERVFAIL, SILENT, analyze, dns};
+use super::super::{dkim_signature, with_arc_set};
 use super::*;
 use crate::dkim::{Algorithm, DkimKey};
 use openssl::hash::MessageDigest;
@@ -8,6 +8,7 @@ use openssl::sha::sha256;
 use openssl::sign::{Signer, Verifier};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
+use std::sync::{Arc, Mutex};
 
 /// DKIM written a second time from RFC 6376, sections 3.4 to 3.7, to compare
 /// with. It works on whole lines and words, not on single characters.
@@ -145,6 +146,47 @@ mod second {
         let mut signer = Signer::new(digest, key).unwrap();
         let value = BASE64.encode(signer.sign_oneshot_to_vec(&covered).unwrap());
         [own.as_bytes(), value.as_bytes(), b"\r\n", message].concat()
+    }
+
+    /// `message` with another ARC set (RFC 8617 section 5.1). `signature` and
+    /// `seal` are the tags after `i=`, where `BH` stands for the hash of the
+    /// body; `names` is signed, whatever they say.
+    pub fn seal(
+        key: &PKey<Private>,
+        signature: &str,
+        names: &str,
+        seal: &str,
+        message: &[u8],
+    ) -> Vec<u8> {
+        let (fields, body) = split(message);
+        let hash = BASE64.encode(sha256(&self::body(true, body)));
+        let is_arc = |field: &&Vec<u8>| field.to_ascii_lowercase().starts_with(b"arc-");
+        let sets = fields.iter().filter(is_arc).count() / 3;
+        let i = sets + 1;
+        let sign = |covered: &[u8]| {
+            let mut signer = Signer::new(MessageDigest::sha256(), key).unwrap();
+            BASE64.encode(signer.sign_oneshot_to_vec(covered).unwrap())
+        };
+        let results = format!("ARC-Authentication-Results: i={i}; mx.other.test; dkim=pass");
+        let own = format!("ARC-Message-Signature: i={i}; {signature}; b=").replace("BH", &hash);
+        let covered = covered(true, &fields, names, &own);
+        let own = own + &sign(&covered);
+        let cv = if sets == 0 { "none" } else { "pass" };
+        let seal = format!("ARC-Seal: i={i}; cv={cv}; {seal}; b=");
+        // The sets from the first on, which is the last in the message.
+        let mut chain = Vec::new();
+        for set in fields.iter().filter(is_arc).collect::<Vec<_>>().rchunks(3) {
+            // As they are written here: seal, signature, results.
+            for field in set.iter().rev() {
+                chain.extend(header(true, field));
+            }
+        }
+        for field in [&results, &own, &seal] {
+            chain.extend(header(true, format!("{field}\r\n").as_bytes()));
+        }
+        let seal = seal + &sign(chain.strip_suffix(b"\r\n").unwrap());
+        let set = format!("{seal}\r\n{own}\r\n{results}\r\n");
+        [set.as_bytes(), message].concat()
     }
 
     /// Whether the signature in the first field of `message` is right.
@@ -496,12 +538,15 @@ async fn sealed_mail_has_the_right_body_hash_too() {
             plain.clone(),
             second::sign(&key, "relaxed/relaxed", "", &plain),
             second::sign(&key, "relaxed/simple", "", &plain),
+            // It leaves without the blank, or not every verifier finds it.
+            [b"Cc : c@us.test\r\n", &*plain].concat(),
         ] {
             let results = mail_auth::AuthenticationResults::new("sender.test");
             let parsed = parse(&message).unwrap();
-            let chain = resolver.verify_arc(&parsed).await;
-            let headers = arc_set(&ours, &message, &results, &chain).unwrap();
-            let sealed = [headers.as_bytes(), &message].concat();
+            let signatures = Signatures::read(&resolver, &message, parsed, &[]).await;
+            let chain = signatures.arc(&resolver).await;
+            let sealed = with_arc_set(&ours, &message, &results, &chain).unwrap();
+            assert!(!String::from_utf8_lossy(&sealed).contains("Cc :"));
             assert_eq!(
                 tag(&sealed, "arc-message-signature:", "bh"),
                 hash(relaxed),
@@ -982,4 +1027,669 @@ async fn oddly_written_fields_nobody_signed_change_nothing() {
     // mail-auth does not find what the signer did, as before.
     let signed = signed_for(&key, "from:subject", &odd);
     assert_eq!(results(&resolver, &signed).await.1, "reject");
+}
+
+const TAGS: &str = "v=1; a=rsa-sha256; c=relaxed/relaxed; d=sender.test; s=k1; \
+     h=from:subject:to:date; bh=BH";
+const NAMES: &str = "from:subject:to:date";
+
+/// [`PLAIN`] with a signature whose tags are `tags`, and the results.
+async fn tagged(
+    resolver: &MessageAuthenticator,
+    key: &PKey<Private>,
+    tags: &str,
+) -> (String, String) {
+    let digest = match tags.contains("sha1") {
+        true => MessageDigest::sha1(),
+        false => MessageDigest::sha256(),
+    };
+    let signed = second::sign_tags(key, digest, tags, NAMES, PLAIN.as_bytes());
+    results(resolver, &String::from_utf8(signed).unwrap()).await
+}
+
+/// Every way in which signers in use write their tags.
+#[tokio::test]
+async fn signatures_of_ordinary_signers_count() {
+    let (key, ours) = rsa_key(1024);
+    let resolver = publish(ours.dns_record).await;
+    for tags in [
+        TAGS.to_string(),
+        // Fields listed more often than they are there, or not there at all.
+        TAGS.replace(
+            "h=from",
+            "h=cc:from:from:list-id:x-ms-exchange-senderadcheck",
+        ),
+        // In any order, folded anywhere, and with an empty tag at the end.
+        " s=k1; d=sender.test; t=1700000000;\r\n\tx=9999999999;\r\n h=From:\r\n Subject:To\r\n\t :Date;\r\n \
+             bh=BH; c=relaxed/relaxed;\r\n a=rsa-sha256;\r\n v=1;"
+            .to_string(),
+        format!("{TAGS};q=dns/txt;i=@sender.test;t=1700000000;dara=example"),
+        format!("{TAGS}; q=dns; i=news@mail.sender.test; fh=abc+/=; darn=us.test"),
+        format!("{TAGS}; i=bounce=2Bx=3Dus.test@sender.test; cv=none"),
+        TAGS.replace("; d=", ";; d=") + "; ",
+        TAGS.replace("v=1", "V=1").replace("d=sender", "D = Sender"),
+        TAGS.replace("rsa-sha256", "RSA-SHA256"),
+        TAGS.replace("s=k1", "s=K1"),
+        TAGS.replace("sender.test;", "sender.\r\n\t test;"),
+        format!("{TAGS}; i=x@Sub.Sender.test"),
+        format!("{TAGS}; i=a=40b@sender.test"),
+        // The dot that ends a name in DNS, and what is no address.
+        format!("{TAGS}; i=a@sender.test."),
+        format!("{TAGS}; i="),
+        format!("{TAGS}; i=@"),
+        format!("{TAGS}; i=ann"),
+        format!("{TAGS}; i=sender.test"),
+        // Without a value, as if they were not there.
+        format!("{TAGS}; q=; x=; t=; l=; z="),
+        format!("q=; x= ;t=;\r\n l=\r\n ;{TAGS}"),
+        format!("{TAGS}; l="),
+        // Names that the RFC does not allow, but nobody goes by.
+        format!("{TAGS}; x-foo=1; x.foo=2; 1x=3; _=4; b-h=5; d.=6"),
+        format!("{TAGS}; foo=1; Foo=2; FOO=3"),
+        format!("{TAGS}; z=From:a|To:b=3Bc; unknown_1=x=y"),
+        format!("{TAGS}; q=other:DNS/txt"),
+        TAGS.replace("h=from", &format!("h={}from", "x:".repeat(200))),
+        TAGS.to_string() + &(0..100).map(|n| format!("; x{n}=1")).collect::<String>(),
+    ] {
+        assert_eq!(
+            tagged(&resolver, &key, &tags).await,
+            both("pass", "pass"),
+            "{tags}"
+        );
+    }
+}
+
+/// RFC 6376 sections 3.2, 3.5 and 6.1.1, and RFC 8301.
+#[tokio::test]
+async fn a_signature_that_is_not_written_as_the_rfc_has_it_does_not_count() {
+    let (key, ours) = rsa_key(1024);
+    let resolver = publish(ours.dns_record).await;
+    for tags in [
+        TAGS.replace("d=sender.test", "d=other.test; d=sender.test"),
+        TAGS.replace("d=sender.test", "d=other.test; D=sender.test"),
+        TAGS.replace("h=from", "h=subject; h=from"),
+        TAGS.replace("bh=BH", "bh=AAAA; bh=BH"),
+        format!("{TAGS}; other=1; other=1"),
+        format!("{TAGS}; b=AAAA"),
+        format!("{TAGS}; no tag"),
+        format!("{TAGS}; n o=y"),
+        format!("{TAGS}; b h=AAAA"),
+        format!("{TAGS}; =y"),
+        format!("{TAGS}; x-foo=1; x-foo=1"),
+        TAGS.replace("v=1; ", ""),
+        TAGS.replace("v=1", "v=1.0"),
+        TAGS.replace("a=rsa-sha256; ", ""),
+        TAGS.replace("sha256", "sha1"),
+        format!("{TAGS}; i=@other.test"),
+        format!("{TAGS}; i=@notsender.test"),
+        format!("{TAGS}; i=@other.test."),
+        format!("{TAGS}; i=a@sender.test@other.test"),
+        format!("{TAGS}; x=2000z"),
+        format!("{TAGS}; X=; x=9999999999"),
+        format!("{TAGS}; t=-1"),
+        format!("{TAGS}; l=1z"),
+        format!("{TAGS}; q=http/x"),
+        TAGS.replace("s=k1", "s=k1\\."),
+        TAGS.replace("d=sender.test", "d=sender\\.test"),
+        TAGS.replace("s=k1", "s=k1..x"),
+        TAGS.replace("s=k1", &format!("s={}", "k".repeat(64))),
+        TAGS.replace("h=from", &format!("h={}from", "x:".repeat(300))),
+    ] {
+        let (dkim, dmarc) = tagged(&resolver, &key, &tags).await;
+        // "none" for what mail-auth itself cannot read.
+        assert!(
+            ["permerror", "neutral", "none"].contains(&&*dkim),
+            "{dkim} {tags}"
+        );
+        assert_eq!(dmarc, "reject", "{tags}");
+        // It is no obstacle to another one.
+        let good = signed_for(&key, ALL_FIELDS, PLAIN);
+        let signed =
+            second::sign_tags(&key, MessageDigest::sha256(), &tags, NAMES, good.as_bytes());
+        let signed = String::from_utf8(signed).unwrap();
+        assert_eq!(
+            results(&resolver, &signed).await,
+            both("pass", "pass"),
+            "{tags}"
+        );
+    }
+}
+
+/// RFC 6376 section 3.6.1 and RFC 8301 section 3.2.
+#[tokio::test]
+async fn a_key_has_to_be_long_enough_and_meant_for_mail() {
+    let (key, ours) = rsa_key(1024);
+    let signed = signed_for(&key, ALL_FIELDS, PLAIN);
+    let public = ours.dns_record.split_once("p=").unwrap().1;
+    for (record, dkim) in [
+        // As they are found: with little in them, in any order, with notes, and
+        // with tags of older standards that mean nothing any more.
+        ("p=KEY", "pass"),
+        ("v=DKIM1; p=KEY;", "pass"),
+        ("k=rsa; p=KEY", "pass"),
+        ("v=DKIM1;k=rsa;p=KEY;;", "pass"),
+        ("v=DKIM1; g=*; k=rsa; p=KEY", "pass"),
+        ("v=DKIM1; g=; k=rsa; p=KEY", "pass"),
+        ("v=DKIM1; g=somebody; p=KEY", "pass"),
+        ("v=DKIM1; k=RSA; n=a note, no tag; p=KEY", "pass"),
+        ("v=DKIM1; k=; p=KEY", "pass"),
+        ("v=DKIM1; t=y; p=KEY", "pass"),
+        ("v=DKIM1; t=y:s; p=KEY", "pass"),
+        ("v=DKIM1; t=y; t=s; p=KEY", "pass"),
+        ("v=DKIM1; k=rsa; k=rsa; p=KEY", "pass"),
+        ("v=DKIM1; s=email; p=KEY", "pass"),
+        ("v=DKIM1; s=other : *; p=KEY", "pass"),
+        ("v=DKIM1; s=; h=; p=KEY", "pass"),
+        ("v=DKIM1; h=sha1:SHA256; p=KEY", "pass"),
+        ("v=DKIM1; s=tlsrpt; p=KEY", "permerror"),
+        ("v=DKIM1; h=sha1; p=KEY", "permerror"),
+        ("v=DKIM1; k=other; p=KEY", "permerror"),
+        ("v=DKIM2; p=KEY", "permerror"),
+        ("v=DKIM1; p=", "permerror"),
+        ("v=DKIM1", "permerror"),
+        ("v=spf1 -all", "permerror"),
+        // The key is not of the kind that the signature needs.
+        ("v=DKIM1; k=ed25519; p=KEY", "fail"),
+    ] {
+        let resolver = publish(record.replace("KEY", public)).await;
+        assert_eq!(results(&resolver, &signed).await.0, dkim, "{record}");
+    }
+    for (bits, dkim) in [
+        (1016, "fail"),
+        (1023, "fail"),
+        (1025, "pass"),
+        (3072, "pass"),
+    ] {
+        let (key, ours) = rsa_key(bits);
+        let resolver = publish(ours.dns_record).await;
+        let signed = signed_for(&key, ALL_FIELDS, PLAIN);
+        assert_eq!(results(&resolver, &signed).await.0, dkim, "{bits}");
+    }
+}
+
+fn from_hex(text: &str) -> Vec<u8> {
+    let byte = |at| u8::from_str_radix(&text[at..at + 2], 16).unwrap();
+    (0..text.len()).step_by(2).map(byte).collect()
+}
+
+/// For such a key a signature can be written without knowing any secret.
+#[tokio::test]
+async fn an_ed25519_key_that_fits_any_signature_is_refused() {
+    let nothing = from_hex(&("01".to_owned() + &"00".repeat(31)));
+    // With this key, this is a signature of every message.
+    let value = BASE64.encode([&*nothing, &[0; 32]].concat());
+    let tags = TAGS.replace("rsa-sha256", "ed25519-sha256");
+    let hash = hash("text\r\n");
+    let message = format!(
+        "DKIM-Signature: {}; b={value}\r\n{PLAIN}",
+        tags.replace("BH", &hash)
+    );
+    // Computed from the curve in Python: the eight points, in each way to
+    // write them.
+    let mut keys = vec![nothing];
+    for point in [
+        "0000000000000000000000000000000000000000000000000000000000000000",
+        "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+        "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+        "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+    ] {
+        keys.push(from_hex(point));
+    }
+    for mut key in keys {
+        for sign in [0, 0x80] {
+            key[31] |= sign;
+            assert!(has_small_order(&key), "{key:02x?}");
+            let record = format!("v=DKIM1; k=ed25519; p={}", BASE64.encode(&key));
+            let resolver = publish(record).await;
+            assert_eq!(
+                results(&resolver, &message).await,
+                both("permerror", "reject"),
+                "{key:02x?}"
+            );
+        }
+    }
+    for _ in 0..200 {
+        let key = PKey::generate_ed25519().unwrap().raw_public_key().unwrap();
+        assert!(!has_small_order(&key));
+    }
+    assert!(!has_small_order(&[]));
+    assert!(!has_small_order(&[0; 31]));
+    assert!(!has_small_order(&[0; 33]));
+}
+
+const ARC_TAGS: &str = "a=rsa-sha256; c=relaxed/relaxed; d=sender.test; s=k1; \
+     h=from:subject:to:date; bh=BH";
+const SEAL_TAGS: &str = "a=rsa-sha256; d=sender.test; s=k1";
+
+async fn arc_result(resolver: &MessageAuthenticator, message: &[u8]) -> String {
+    let results = analyze(resolver, message, "a@other.test").await;
+    results.arc.unwrap()
+}
+
+/// The rules for DKIM hold for the last set, and those for seals for each
+/// (RFC 8617 sections 4.1.2, 4.1.3 and 5.2).
+#[tokio::test]
+async fn arc_sets_follow_the_same_rules() {
+    let (key, ours) = rsa_key(1024);
+    let resolver = publish(ours.dns_record.clone()).await;
+    let seal =
+        |tags: &str, seal: &str, message: &[u8]| second::seal(&key, tags, NAMES, seal, message);
+    let one = seal(ARC_TAGS, SEAL_TAGS, PLAIN.as_bytes());
+    let two = seal(ARC_TAGS, SEAL_TAGS, &one);
+    assert_eq!(arc_result(&resolver, &one).await, "pass");
+    assert_eq!(arc_result(&resolver, &two).await, "pass");
+    // As the large mailbox providers write theirs.
+    for (tags, seal_tags) in [
+        (
+            format!("{ARC_TAGS}; fh=AbC+/1=; t=1700000000; dara=example"),
+            format!("{SEAL_TAGS}; t=1700000000"),
+        ),
+        (format!("v=1; {ARC_TAGS}"), SEAL_TAGS.to_string()),
+        (
+            format!("{ARC_TAGS}; q=; x=; t=; l="),
+            format!("{SEAL_TAGS}; t=; x-foo=1"),
+        ),
+        (
+            ARC_TAGS.replace(
+                "h=from",
+                "h=dkim-signature:x-ms-exchange-senderadcheck:from:from",
+            ),
+            SEAL_TAGS.to_string(),
+        ),
+    ] {
+        let sealed = seal(&tags, &seal_tags, &one);
+        assert_eq!(arc_result(&resolver, &sealed).await, "pass", "{tags}");
+    }
+    for (tags, seal_tags) in [
+        (ARC_TAGS.replace("from:", ""), SEAL_TAGS.to_string()),
+        (
+            ARC_TAGS.replace("a=rsa-sha256; ", ""),
+            SEAL_TAGS.to_string(),
+        ),
+        (format!("{ARC_TAGS}; d=sender.test"), SEAL_TAGS.to_string()),
+        (format!("{ARC_TAGS}; x=20z"), SEAL_TAGS.to_string()),
+        (
+            ARC_TAGS.replace("h=from", &format!("h={}from", "x:".repeat(300))),
+            SEAL_TAGS.to_string(),
+        ),
+        (ARC_TAGS.to_string(), format!("{SEAL_TAGS}; s=k1")),
+        (ARC_TAGS.to_string(), format!("{SEAL_TAGS}; t=20z")),
+        (
+            ARC_TAGS.to_string(),
+            SEAL_TAGS.replace("a=rsa-sha256; ", ""),
+        ),
+    ] {
+        let names = ["subject:to:date", NAMES][usize::from(tags.contains("from"))];
+        for before in [PLAIN.as_bytes(), &one] {
+            let sealed = second::seal(&key, &tags, names, &seal_tags, before);
+            let arc = arc_result(&resolver, &sealed).await;
+            assert_eq!(arc, "fail", "{tags} {seal_tags}");
+        }
+    }
+    // Something else is shown than what was sealed.
+    for added in ["Subject: other\r\n", "Subject : other\r\n"] {
+        let changed = [added.as_bytes(), &one].concat();
+        assert_eq!(arc_result(&resolver, &changed).await, "fail");
+    }
+    // The same keys count.
+    for (record, arc) in [
+        (without_null(&key, ""), "pass"),
+        (
+            ours.dns_record.replace("k=rsa;", "k=rsa; s=tlsrpt;"),
+            "permerror",
+        ),
+    ] {
+        let resolver = publish(record).await;
+        assert_eq!(arc_result(&resolver, &two).await, arc);
+    }
+}
+
+/// A resolver with `record` for each key in sender.test, a failure for keys in
+/// failing.test, and the names of the keys it was asked for.
+async fn counting(record: String) -> (MessageAuthenticator, Arc<Mutex<Vec<String>>>) {
+    let record: &'static str = Box::leak(record.into_boxed_str());
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let noted = asked.clone();
+    let resolver = dns(move |name| {
+        if name.contains("._domainkey.") {
+            let mut asked = noted.lock().unwrap();
+            // The library asks again when a server fails.
+            if !asked.iter().any(|it| it == name) {
+                asked.push(name.to_string());
+            }
+        }
+        match name {
+            "_dmarc.sender.test" | "_dmarc.failing.test" => (NOERROR, "v=DMARC1; p=reject"),
+            _ if name.ends_with("_domainkey.sender.test") => (NOERROR, record),
+            _ if name.ends_with("_domainkey.failing.test") => (SERVFAIL, ""),
+            _ => (NXDOMAIN, ""),
+        }
+    })
+    .await;
+    (resolver, asked)
+}
+
+/// The signature of the author counts, whatever else is there.
+#[tokio::test]
+async fn a_message_has_a_limited_number_of_signatures_checked() {
+    let (key, ours) = rsa_key(1024);
+    let good = signed_for(&key, ALL_FIELDS, PLAIN);
+    let field = good.split_inclusive("\r\n").next().unwrap();
+    let many = |count: usize, change: &dyn Fn(usize) -> String| -> String {
+        (0..count).map(change).collect()
+    };
+    let of_others = |count| {
+        many(count, &|n| {
+            field.replace("d=sender.test", &format!("d=d{n}.other.test"))
+        })
+    };
+    let of_body = many(300, &|n| {
+        field
+            .replace("s=k1", &format!("s=b{n}"))
+            .replace("bh=", "bh=AAAA")
+    });
+    for (before, after, asked_for, unchecked) in [
+        (String::new(), String::new(), 1, 0),
+        (of_others(9), String::new(), 10, 0),
+        (of_others(10), String::new(), 10, 1),
+        (of_others(300), String::new(), 10, 291),
+        (String::new(), of_others(300), 10, 291),
+        // Those that fail as they are take no place.
+        (of_body.clone(), of_body, 1, 0),
+    ] {
+        // One each time, for they keep what they were told.
+        let (resolver, asked) = counting(ours.dns_record.clone()).await;
+        let message = format!("{before}{good}").replacen(PLAIN, &format!("{after}{PLAIN}"), 1);
+        let results = analyze(&resolver, message.as_bytes(), "a@other.test").await;
+        assert_eq!(results.dkim.as_deref(), Some("pass"));
+        assert_eq!(results.dmarc.as_deref(), Some("pass"));
+        assert_eq!(asked.lock().unwrap().len(), asked_for);
+        let neutral = results
+            .dkim_signatures
+            .iter()
+            .filter(|s| s.result == "neutral" && s.selector == "k1");
+        assert_eq!(neutral.count(), unchecked);
+        match unchecked {
+            0 => assert!(results.signature_limits.is_empty()),
+            _ => assert_eq!(
+                results.signature_limits,
+                [format!(
+                    "DKIM signatures not checked: {unchecked}, because at most 10 of a message \
+                     are, those of the author's domain first"
+                )]
+            ),
+        }
+    }
+    // Those of the author's own domain are limited all the same.
+    let (resolver, asked) = counting(ours.dns_record.clone()).await;
+    let own = many(300, &|n| field.replace("s=k1", &format!("s=k{n}")));
+    let message = format!("{own}{PLAIN}");
+    let results = analyze(&resolver, message.as_bytes(), "a@other.test").await;
+    assert_eq!(results.dkim_signatures.len(), 300);
+    assert_eq!(asked.lock().unwrap().len(), MAX_SIGNATURES);
+    // Several with one key ask for it once.
+    let (resolver, asked) = counting(ours.dns_record.clone()).await;
+    let same = field.repeat(5) + PLAIN;
+    let results = analyze(&resolver, same.as_bytes(), "a@other.test").await;
+    assert!(results.dkim_signatures.iter().all(|s| s.result == "pass"));
+    assert_eq!(asked.lock().unwrap().len(), 1);
+    // The other limit is in the log too.
+    let long = TAGS.replace("h=from", &format!("h={}from", "x:".repeat(300)));
+    let long = second::sign_tags(&key, MessageDigest::sha256(), &long, NAMES, good.as_bytes());
+    let results = analyze(&resolver, &long, "a@other.test").await;
+    assert_eq!(results.dkim.as_deref(), Some("pass"));
+    assert_eq!(
+        results.signature_limits,
+        ["signatures that do not count: 1, because each names more than 256 header fields"]
+    );
+}
+
+/// The result of one signature says nothing about another one, and a failure
+/// that may pass is never made one that stays.
+#[tokio::test]
+async fn a_key_that_cannot_be_looked_up_now_is_a_failure_for_now() {
+    let (key, _) = rsa_key(1024);
+    let (resolver, asked) = counting(without_null(&key, "")).await;
+    let good = signed_for(&key, ALL_FIELDS, PLAIN);
+    let field = good.split_inclusive("\r\n").next().unwrap();
+    let failing = field.replace("d=sender.test", "d=failing.test");
+    let wrong = field.replace("s=k1", "s=k2");
+    let old = format!("{}x=1000;{}", &field[..16], &field[16..]);
+    let message = format!("{old}{failing}{wrong}{good}");
+    let results = analyze(&resolver, message.as_bytes(), "a@other.test").await;
+    let each: Vec<_> = results.dkim_signatures.iter().map(|s| &*s.result).collect();
+    assert_eq!(each, ["temperror", "fail", "pass", "neutral"]);
+    assert_eq!(results.dmarc.as_deref(), Some("pass"));
+    assert!(!results.dmarc_undecided);
+    assert_eq!(asked.lock().unwrap().len(), 3);
+
+    // The key of the author's domain is the one that cannot be had: the
+    // message is to come again, whatever the other signatures are.
+    let from_failing = PLAIN.replace("a@sender.test", "a@failing.test");
+    for others in ["", &*wrong, &*old, &*wrong.repeat(20)] {
+        let message = format!("{others}{failing}{from_failing}");
+        let results = analyze(&resolver, message.as_bytes(), "a@other.test").await;
+        assert_eq!(results.dkim.as_deref(), Some("temperror"), "{others}");
+        assert!(results.dmarc_undecided, "{others}");
+    }
+    // The key of somebody else's signature decides nothing.
+    let message = format!("{failing}{old}{PLAIN}");
+    let results = analyze(&resolver, message.as_bytes(), "a@other.test").await;
+    assert_eq!(results.dkim.as_deref(), Some("temperror"));
+    assert_eq!(results.dmarc.as_deref(), Some("reject"));
+    assert!(!results.dmarc_undecided);
+
+    let failing = SEAL_TAGS.replace("sender.test", "failing.test");
+    let sealed = second::seal(&key, ARC_TAGS, NAMES, &failing, PLAIN.as_bytes());
+    assert_eq!(arc_result(&resolver, &sealed).await, "temperror");
+    let sealed = second::seal(&key, ARC_TAGS, NAMES, SEAL_TAGS, &sealed);
+    assert_eq!(arc_result(&resolver, &sealed).await, "temperror");
+}
+
+/// RFC 8617 sections 4.2.1 and 5.2.
+#[tokio::test]
+async fn a_chain_has_at_most_fifty_sets_and_ends_with_a_key_that_is_missing() {
+    let (key, ours) = rsa_key(1024);
+    let (resolver, asked) = counting(ours.dns_record).await;
+    let mut chain = PLAIN.as_bytes().to_vec();
+    for n in 1..=50 {
+        let tags = SEAL_TAGS.replace("s=k1", &format!("s=k{n}"));
+        chain = second::seal(&key, ARC_TAGS, NAMES, &tags, &chain);
+        if [1, 2, 3, 10, 49].contains(&n) {
+            assert_eq!(arc_result(&resolver, &chain).await, "pass", "{n}");
+        }
+    }
+    let results = analyze(&resolver, &chain, "a@other.test").await;
+    assert_eq!(results.arc.as_deref(), Some("pass"));
+    assert!(results.signature_limits.is_empty());
+    assert_eq!(asked.lock().unwrap().len(), 50);
+
+    asked.lock().unwrap().clear();
+    let more = second::seal(&key, ARC_TAGS, NAMES, SEAL_TAGS, &chain);
+    let results = analyze(&resolver, &more, "a@other.test").await;
+    assert_eq!(results.arc.as_deref(), Some("fail"));
+    assert_eq!(
+        results.signature_limits,
+        ["the ARC chain does not count, because it has more than 50 sets"]
+    );
+    // Nobody is asked about a message that was changed since, as mailing
+    // lists do.
+    let changed = [&*chain, b"more\r\n"].concat();
+    assert_ne!(arc_result(&resolver, &changed).await, "pass");
+    let text = String::from_utf8(chain).unwrap();
+    let broken = text.replacen("i=50; cv=pass", "i=50; cv=fail", 1);
+    assert_ne!(broken, text);
+    assert_ne!(arc_result(&resolver, broken.as_bytes()).await, "pass");
+    assert_eq!(asked.lock().unwrap().len(), 0);
+
+    let nowhere = SEAL_TAGS.replace("d=sender.test", "d=nowhere.test");
+    let three = (0..3).fold(PLAIN.as_bytes().to_vec(), |message, n| {
+        let tags = nowhere.replace("s=k1", &format!("s=n{n}"));
+        second::seal(&key, ARC_TAGS, NAMES, &tags, &message)
+    });
+    assert_eq!(arc_result(&resolver, &three).await, "permerror");
+    let asked = asked.lock().unwrap().clone();
+    assert_eq!(asked, ["n2._domainkey.nowhere.test"]);
+}
+
+/// Somebody who writes a chain chooses the name servers for each seal. None is
+/// asked for a seal before those above it are found to be good, but for as
+/// many as were good so far.
+#[tokio::test]
+async fn keys_of_a_chain_are_asked_for_as_far_as_it_is_good() {
+    let (key, ours) = rsa_key(1024);
+    let (wrong, _) = rsa_key(1024);
+    let chain = |bad: usize| {
+        (1..=50).fold(PLAIN.as_bytes().to_vec(), |message, n| {
+            let key = if n <= bad { &wrong } else { &key };
+            let tags = SEAL_TAGS.replace("s=k1", &format!("s=k{n}"));
+            second::seal(key, ARC_TAGS, NAMES, &tags, &message)
+        })
+    };
+    // One is the key of the last signature.
+    for (bad, asked_for) in [(50, 2), (49, 3), (48, 5), (40, 17), (30, 33), (1, 50)] {
+        let (resolver, asked) = counting(ours.dns_record.clone()).await;
+        // Of a bad set the signature is bad too, and for the last it counts.
+        assert_eq!(arc_result(&resolver, &chain(bad)).await, "fail", "{bad}");
+        assert_eq!(asked.lock().unwrap().len(), asked_for, "{bad}");
+    }
+
+    // A server that never answers is waited for once.
+    let record: &'static str = Box::leak(ours.dns_record.into_boxed_str());
+    let asked = Arc::new(Mutex::new(HashSet::new()));
+    let noted = asked.clone();
+    let resolver = dns(move |name| {
+        if name.contains("._domainkey.") {
+            noted.lock().unwrap().insert(name.to_string());
+        }
+        match name {
+            "k1._domainkey.sender.test" | "k50._domainkey.sender.test" => (NOERROR, record),
+            _ if name.contains("._domainkey.") => (SILENT, ""),
+            _ => (NXDOMAIN, ""),
+        }
+    })
+    .await;
+    // The first set has the key of the last signature, so it is not one more.
+    let good = chain(0);
+    let started = std::time::Instant::now();
+    assert_eq!(arc_result(&resolver, &good).await, "temperror");
+    let one_silent = started.elapsed();
+    assert_eq!(asked.lock().unwrap().len(), 3);
+    // The stub's resolver waits two seconds for an answer, and asks twice.
+    assert!(one_silent.as_secs() < 8, "{one_silent:?}");
+}
+
+/// RFC 6376 section 8.15: what we sign says how many fields there are.
+#[tokio::test]
+async fn our_signatures_name_single_fields_once_more_than_they_are_there() {
+    let (key, ours) = rsa_key(1024);
+    let resolver = publish(ours.dns_record.clone()).await;
+    let plain = format!(
+        "Received: from a by b\r\nCc: c@us.test\r\nReferences: <1@a>\r\nReceived: from b by c\r\n\
+         Message-ID: <2@a>\r\n{PLAIN}"
+    );
+    let signature = dkim_signature(&ours, plain.as_bytes()).unwrap();
+    let signed = signature.clone() + &plain;
+    assert!(second::verify(&key, signed.as_bytes()));
+    assert_eq!(results(&resolver, &signed).await, both("pass", "pass"));
+    let named = tag(signed.as_bytes(), "dkim-signature:", "h").to_lowercase();
+    let named: Vec<_> = named.split(':').collect();
+    let once_more = [
+        "From",
+        "To",
+        "Cc",
+        "Subject",
+        "Date",
+        "Reply-To",
+        "Message-ID",
+        "Content-Type",
+        "Content-Transfer-Encoding",
+    ];
+    let times = |name: &str| {
+        let name = name.to_lowercase();
+        named.iter().filter(|named| **named == name).count()
+    };
+    for name in once_more {
+        assert_eq!(times(name), 2, "{name}");
+    }
+    // Named though it is not there, but a second one does no harm.
+    assert_eq!(times("MIME-Version"), 1);
+    let mime = format!("MIME-Version: 1.0\r\n{plain}");
+    let gateway = dkim_signature(&ours, mime.as_bytes()).unwrap() + "MIME-Version: 1.0\r\n" + &mime;
+    assert!(second::verify(&key, gateway.as_bytes()));
+    assert_eq!(times("References"), 1);
+    // Others see it without a rule of their own: one more of these, above or
+    // below, and the second implementation refuses it.
+    let (head, body) = signed.split_once("\r\n\r\n").unwrap();
+    for name in once_more.into_iter().chain(["MIME-Version"]) {
+        let below = format!("{head}\r\n{name}: other\r\n\r\n{body}");
+        assert!(!second::verify(&key, below.as_bytes()), "{name}");
+        let above = format!("{signature}{name}: other\r\n{plain}");
+        assert!(!second::verify(&key, above.as_bytes()), "{name}");
+    }
+    // What servers and mailing lists on the way add changes nothing.
+    for added in [
+        "Received: from c by d",
+        "Return-Path: <a@sender.test>",
+        "Delivered-To: b@us.test",
+        "Authentication-Results: us.test; dkim=pass",
+        "ARC-Seal: i=1; cv=none; b=x",
+        "ARC-Message-Signature: i=1; b=x",
+        "ARC-Authentication-Results: i=1; us.test",
+        "DKIM-Signature: v=1; b=x",
+        "List-Id: <l.other.test>",
+        "List-Unsubscribe: <mailto:l@other.test>",
+        "List-Unsubscribe-Post: List-Unsubscribe=One-Click",
+        "List-Post: <mailto:l@other.test>",
+        "Resent-From: c@other.test",
+        "Resent-To: d@other.test",
+        "Resent-Date: Mon, 1 Jun 2026 10:00:00 +0000",
+        "Resent-Message-ID: <3@other.test>",
+        "Sender: l@other.test",
+        "Precedence: list",
+        "X-Spam-Status: No",
+    ] {
+        assert_eq!(times(added.split(':').next().unwrap()), 0, "{added}");
+        let relayed = format!("{signature}{added}\r\n{plain}");
+        assert!(second::verify(&key, relayed.as_bytes()), "{added}");
+        let below = format!("{head}\r\n{added}\r\n\r\n{body}");
+        assert!(second::verify(&key, below.as_bytes()), "{added}");
+    }
+    // A list may add these to mail that has none.
+    let signature = dkim_signature(&ours, HEAD.as_bytes()).unwrap();
+    for added in [
+        "Reply-To: l@other.test",
+        "Cc: l@other.test",
+        "Content-Transfer-Encoding: 7bit",
+    ] {
+        let relayed = format!("{signature}{added}\r\n{HEAD}");
+        assert!(second::verify(&key, relayed.as_bytes()), "{added}");
+    }
+    // Several of one field are all signed.
+    let two = format!("To: d@us.test\r\n{PLAIN}");
+    let signed = dkim_signature(&ours, two.as_bytes()).unwrap() + &two;
+    assert!(second::verify(&key, signed.as_bytes()));
+    let changed = signed.replace("d@us.test", "e@us.test");
+    assert!(!second::verify(&key, changed.as_bytes()));
+}
+
+/// The work grows with the message, not with signatures times fields.
+#[tokio::test]
+async fn many_signatures_and_many_fields_are_not_multiplied() {
+    let (key, ours) = rsa_key(1024);
+    let (resolver, asked) = counting(ours.dns_record).await;
+    let good = signed_for(&key, ALL_FIELDS, PLAIN);
+    let field = good.split_inclusive("\r\n").next().unwrap();
+    let fields: String = (0..5_000)
+        .map(|n| format!("X-{n}: {}\r\n", "x ".repeat(100)))
+        .collect();
+    let bad = field.replace("bh=", "bh=AAAA").repeat(5_000);
+    let message = format!("{bad}{fields}{good}");
+    let results = analyze(&resolver, message.as_bytes(), "a@other.test").await;
+    assert_eq!(results.dkim_signatures.len(), 5_001);
+    // The header that is written for the reader has only the first ones.
+    assert_eq!(results.dkim_signatures[0].result, "pass");
+    assert_eq!(asked.lock().unwrap().len(), 1);
 }
