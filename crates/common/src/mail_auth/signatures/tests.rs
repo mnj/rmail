@@ -538,7 +538,7 @@ async fn sealed_mail_has_the_right_body_hash_too() {
             plain.clone(),
             second::sign(&key, "relaxed/relaxed", "", &plain),
             second::sign(&key, "relaxed/simple", "", &plain),
-            // It leaves without the blank, or not every verifier finds it.
+            // It stays as it is, and is not signed: not every verifier finds it.
             [b"Cc : c@us.test\r\n", &*plain].concat(),
         ] {
             let results = mail_auth::AuthenticationResults::new("sender.test");
@@ -546,7 +546,10 @@ async fn sealed_mail_has_the_right_body_hash_too() {
             let signatures = Signatures::read(&resolver, &message, parsed, &[]).await;
             let chain = signatures.arc(&resolver).await;
             let sealed = with_arc_set(&ours, &message, &results, &chain).unwrap();
-            assert!(!String::from_utf8_lossy(&sealed).contains("Cc :"));
+            assert!(sealed.ends_with(&message));
+            let named = tag(&sealed, "arc-message-signature:", "h").to_lowercase();
+            assert!(!named.split(':').any(|name| name == "cc"));
+            assert!(named.split(':').any(|name| name == "subject"));
             assert_eq!(
                 tag(&sealed, "arc-message-signature:", "bh"),
                 hash(relaxed),
@@ -1535,8 +1538,8 @@ async fn a_chain_has_at_most_fifty_sets_and_ends_with_a_key_that_is_missing() {
 }
 
 /// Somebody who writes a chain chooses the name servers for each seal. None is
-/// asked for a seal before those above it are found to be good, but for as
-/// many as were good so far.
+/// asked for a seal before those above it are found to be good, but for three
+/// times as many as were good so far.
 #[tokio::test]
 async fn keys_of_a_chain_are_asked_for_as_far_as_it_is_good() {
     let (key, ours) = rsa_key(1024);
@@ -1549,7 +1552,15 @@ async fn keys_of_a_chain_are_asked_for_as_far_as_it_is_good() {
         })
     };
     // One is the key of the last signature.
-    for (bad, asked_for) in [(50, 2), (49, 3), (48, 5), (40, 17), (30, 33), (1, 50)] {
+    for (bad, asked_for) in [
+        (50, 2),
+        (49, 5),
+        (47, 5),
+        (46, 17),
+        (35, 17),
+        (34, 50),
+        (1, 50),
+    ] {
         let (resolver, asked) = counting(ours.dns_record.clone()).await;
         // Of a bad set the signature is bad too, and for the last it counts.
         assert_eq!(arc_result(&resolver, &chain(bad)).await, "fail", "{bad}");
@@ -1576,7 +1587,7 @@ async fn keys_of_a_chain_are_asked_for_as_far_as_it_is_good() {
     let started = std::time::Instant::now();
     assert_eq!(arc_result(&resolver, &good).await, "temperror");
     let one_silent = started.elapsed();
-    assert_eq!(asked.lock().unwrap().len(), 3);
+    assert_eq!(asked.lock().unwrap().len(), 5);
     // The stub's resolver waits two seconds for an answer, and asks twice.
     assert!(one_silent.as_secs() < 8, "{one_silent:?}");
 }

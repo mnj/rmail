@@ -107,10 +107,11 @@ pub const SIGNED_IF_PRESENT: &[&str] = &[
 ];
 
 /// Headers a message has one of, and that say who wrote it, to whom, and what
-/// is read. (A second MIME-Version says nothing.) A DKIM signature lists them once more than the message has them,
-/// so that a second one breaks it (RFC 6376 section 8.15). Servers on the way
-/// add none of these. What they do add (Received, List-*, Resent-*, other
-/// signatures and results) is not in any of these lists, or not listed twice.
+/// is read. (A second MIME-Version says nothing.) A DKIM signature lists them
+/// once more than the message has them, so that a second one breaks it
+/// (RFC 6376 section 8.15). Servers on the way add none of these. What they do
+/// add (Received, List-*, Resent-*, other signatures and results) is not in
+/// any of these lists, or not listed twice.
 const SIGNED_ONCE_MORE: &[&str] = &[
     "From",
     "To",
@@ -138,11 +139,12 @@ pub const ARC_SIGNED_HEADERS: &[&str] = &[
 ];
 
 /// The headers to sign in `message`: all of `always`, and those of
-/// [`SIGNED_IF_PRESENT`] that it has.
+/// [`SIGNED_IF_PRESENT`] that it has, but none that [`has_blank_after_name`].
 pub(crate) fn headers_to_sign(always: &[&'static str], message: &[u8]) -> Vec<&'static str> {
     always
         .iter()
         .chain(SIGNED_IF_PRESENT.iter().filter(|name| has(message, name)))
+        .filter(|name| !has_blank_after_name(message, name))
         .copied()
         .collect()
 }
@@ -152,8 +154,22 @@ pub(crate) fn headers_to_sign(always: &[&'static str], message: &[u8]) -> Vec<&'
 /// has a second time.
 pub(crate) fn headers_to_name(message: &[u8]) -> Vec<&'static str> {
     let mut names = headers_to_sign(SIGNED_HEADERS, message);
-    names.extend(SIGNED_ONCE_MORE.iter().filter(|name| has(message, name)));
+    let more = SIGNED_ONCE_MORE.iter().filter(|name| has(message, name));
+    names.extend(more.filter(|name| !has_blank_after_name(message, name)));
     names
+}
+
+/// Whether there is something between the name and the colon of one of the
+/// fields called `name`. mail-auth does not find it then, and others do, so
+/// they would check something else than was signed.
+pub(crate) fn has_blank_after_name(message: &[u8], name: &str) -> bool {
+    crate::trace_headers::fields(message).any(|field| {
+        memchr::memchr(b':', field).is_some_and(|colon| {
+            let written = &field[..colon];
+            written.len() != name.len()
+                && written.trim_ascii().eq_ignore_ascii_case(name.as_bytes())
+        })
+    })
 }
 
 fn has(message: &[u8], name: &str) -> bool {

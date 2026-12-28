@@ -54,14 +54,17 @@ pub fn for_next_hop(data: &[u8], smtp_utf8: bool) -> Cow<'_, [u8]> {
 
 /// `data` without blanks between the name of a header field and its colon.
 /// They are an old form that no program should write (RFC 5322 section 4.5),
-/// and programs differ on whether it is the same field. For a signature in
-/// relaxed form it is (RFC 6376 section 3.4.2).
+/// and programs differ on whether it is the same field. A name whose colon is
+/// on another line stays: the line would become longer.
+///
+/// Only for mail that nobody signed yet. In simple form a signature is of the
+/// blanks too.
 pub(crate) fn with_usual_names(data: &[u8]) -> Cow<'_, [u8]> {
     let name = |field: &[u8]| {
         let colon = memchr::memchr(b':', field)?;
-        let name = field[..colon].trim_ascii_end();
-        let is_name = !name.is_empty() && name.iter().all(u8::is_ascii_graphic);
-        (is_name && name.len() < colon).then_some((name.len(), colon))
+        let end = field[..colon].iter().rposition(|byte| !is_blank(*byte))? + 1;
+        let is_name = field[..end].iter().all(u8::is_ascii_graphic);
+        (is_name && end < colon).then_some((end, colon))
     };
     if fields(data).all(|field| name(field).is_none()) {
         return Cow::Borrowed(data);
@@ -478,7 +481,6 @@ mod tests {
                 "A: b\r\nC:d\r\n e : f\r\n\r\nG : h\r\n",
             ),
             ("A : b", "A: b"),
-            ("A\r\n : b\r\n", "A: b\r\n"),
         ] {
             let out = with_usual_names(message.as_bytes());
             assert_eq!(String::from_utf8_lossy(&out), usual);
@@ -494,6 +496,8 @@ mod tests {
             "\u{e9} : c\r\n",
             " A : c\r\n",
             "a\rb : c\r\n",
+            "A\r\n : b\r\n",
+            "A \r\n\t: b\r\n",
         ] {
             let out = with_usual_names(message.as_bytes());
             assert!(matches!(out, Cow::Borrowed(_)), "{message:?}");

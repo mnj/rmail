@@ -744,16 +744,14 @@ type NoResolverCache = mail_auth::common::cache::NoCache<Box<str>, mail_auth::Tx
 /// the domain, the message is left unsigned; a failing key stops it from
 /// entering the queue.
 pub fn sign_outbound<'a>(data: &'a [u8], envelope_from: Option<&str>) -> Result<Cow<'a, [u8]>> {
-    let Some(sender_domain) = envelope_from
-        .and_then(|sender| sender.rsplit_once('@'))
-        .map(|(_, domain)| domain)
+    let Some((local, sender_domain)) = envelope_from.and_then(|sender| sender.rsplit_once('@'))
     else {
         return Ok(Cow::Borrowed(data));
     };
     let Some(db_path) = crate::dkim::database() else {
         return Ok(Cow::Borrowed(data));
     };
-    sign_with_keys(&db_path, data, sender_domain)
+    sign_mail(&db_path, data, sender_domain, crate::srs::is_srs(local))
 }
 
 /// Sign a message this server wrote itself and sends with a null envelope
@@ -845,13 +843,37 @@ fn sign_with_keys<'a>(
     data: &'a [u8],
     sender_domain: &str,
 ) -> Result<Cow<'a, [u8]>> {
+    sign_mail(db_path, data, sender_domain, false)
+}
+
+/// `forwarded` is mail by somebody else, which goes on as it came.
+fn sign_mail<'a>(
+    db_path: &std::path::Path,
+    data: &'a [u8],
+    sender_domain: &str,
+    forwarded: bool,
+) -> Result<Cow<'a, [u8]>> {
     let keys = crate::dkim::keys_for_domain(db_path, sender_domain)?;
     if keys.is_empty() {
         return Ok(Cow::Borrowed(data));
     }
-    // mail-auth does not find a field with a blank before its colon, and
-    // others do: they would check something else than was signed.
-    let data = crate::relay_form::with_usual_names(data);
+    let is_signed = [
+        "DKIM-Signature",
+        "ARC-Seal",
+        "ARC-Message-Signature",
+        "ARC-Authentication-Results",
+    ]
+    .iter()
+    .any(|name| crate::trace_headers::has_header(data, name));
+    let usual = match forwarded || is_signed {
+        true => Cow::Borrowed(data),
+        false => crate::relay_form::with_usual_names(data),
+    };
+    // Without the author a signature is worth nothing (RFC 6376 section 5.4).
+    if crate::dkim::has_blank_after_name(&usual, "From") {
+        return Ok(Cow::Borrowed(data));
+    }
+    let data = usual;
     let mut headers = String::new();
     for key in keys {
         headers.push_str(&dkim_signature(&key, &data)?);
@@ -952,6 +974,10 @@ pub async fn seal_forwarded<'a>(
         .with_spf_mailfrom_result(&spf_output, peer_ip, sender, helo_domain)
         .with_dmarc_result(&dmarc_output)
         .with_arc_result(&arc_output, peer_ip);
+    // As for a DKIM signature. What is forwarded stays as it is.
+    if crate::dkim::has_blank_after_name(outgoing, "From") {
+        return Ok(Cow::Borrowed(outgoing));
+    }
     let sealed = with_arc_set(&arc_key, outgoing, &auth_results, &arc_output)?;
     crate::metrics::inc_arc_sealed();
     Ok(Cow::Owned(sealed))
@@ -970,20 +996,18 @@ fn with_arc_set(
     let crate::dkim::SigningKey::Rsa(key) = crate::dkim::parse_key(&arc_key.private_key)? else {
         bail!("the ARC key {} is not RSA", arc_key.dns_name());
     };
-    // As in `sign_with_keys`.
-    let outgoing = crate::relay_form::with_usual_names(outgoing);
-    let message = AuthenticatedMessage::parse(signatures::part_to_sign(&outgoing))
+    let message = AuthenticatedMessage::parse(signatures::part_to_sign(outgoing))
         .ok_or_else(|| anyhow!("message does not contain valid RFC 5322 headers"))?;
     let set = ArcSealer::from_key(key)
         .domain(arc_key.domain.clone())
         .selector(arc_key.selector.clone())
         .headers(crate::dkim::headers_to_sign(
             crate::dkim::ARC_SIGNED_HEADERS,
-            &outgoing,
+            outgoing,
         ))
         .seal(&message, results, chain)
         .context("sealing forwarded message")?;
-    Ok([set.to_header().as_bytes(), &outgoing].concat())
+    Ok([set.to_header().as_bytes(), outgoing].concat())
 }
 
 fn contains_arc_header(data: &[u8]) -> bool {
@@ -1179,6 +1203,47 @@ mod tests {
         let names = signed_names(&signed);
         for name in ["from", "subject", "to"] {
             assert_eq!(names.iter().filter(|it| *it == name).count(), 2, "{name}");
+        }
+    }
+
+    /// Another signature may be of the blanks, and mail by somebody else is
+    /// not ours to change. A field written like that is not signed then, and
+    /// without the author there is no signature.
+    #[test]
+    fn mail_by_others_is_sent_as_it_came() {
+        let (_dir, db) = key_db();
+        let algorithm = crate::dkim::Algorithm::Ed25519;
+        crate::dkim::add_key(&db, "example.test", "s1", algorithm, None).unwrap();
+        let plain = "Subject : a\r\nsubject: b\r\nCc : c@x.test\r\nTo: d@x.test\r\nTo\r\n : e@x.test\r\n\
+                     Date: today\r\n\r\nbody\r\n";
+        for (before, forwarded) in [
+            ("", true),
+            ("DKIM-Signature: v=1\r\n", false),
+            ("dkim-signature : v=1\r\n", false),
+            ("ARC-Seal: i=1\r\n", false),
+            ("ARC-Message-Signature: i=1\r\n", true),
+        ] {
+            let message = format!("{before}From: a@example.test\r\n{plain}");
+            let signed = sign_mail(&db, message.as_bytes(), "example.test", forwarded).unwrap();
+            assert!(signed.len() > message.len(), "{before}");
+            assert!(signed.ends_with(message.as_bytes()), "{before}");
+            let names = signed_names(&signed);
+            for name in ["subject", "cc", "to"] {
+                assert!(!names.contains(&name.to_string()), "{name} {before}");
+            }
+            for name in ["from", "date"] {
+                assert_eq!(names.iter().filter(|it| *it == name).count(), 2, "{name}");
+            }
+
+            for from in [
+                "From : a@example.test",
+                "From\t: a@example.test",
+                "From\r\n : a@example.test",
+            ] {
+                let message = format!("{before}{from}\r\n{plain}");
+                let sent = sign_mail(&db, message.as_bytes(), "example.test", forwarded).unwrap();
+                assert!(matches!(sent, Cow::Borrowed(it) if it == message.as_bytes()));
+            }
         }
     }
 

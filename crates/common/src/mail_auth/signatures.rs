@@ -36,6 +36,10 @@ const MAX_NAMED_FIELDS: usize = 256;
 const MAX_ARC_SETS: usize = 50;
 /// Keys for one message that are looked up at the same time.
 const LOOKUPS_AT_ONCE: usize = 10;
+/// Keys of older ARC seals to ask for, for each seal that proved good. Every
+/// step checks the newer seals again: with 3 a chain of 50 takes less than
+/// twice the time of checking it once, and with 1 three times as long.
+const SEALS_FOR_A_GOOD_ONE: usize = 3;
 
 /// Where `text` ends without the blanks and line ends after its last other
 /// character, if there are blanks among them. In a body in relaxed form they
@@ -232,7 +236,7 @@ impl<'x> Signatures<'x> {
         }
         this.note_limits(&message);
         this.keys.look_up(resolver, names).await;
-        // Then from the newest seal down, each time as many as have proved
+        // Then from the newest seal down, some more for each that has proved
         // good so far: whoever writes a chain has to seal it for the next
         // questions, and a long one does not take a turn for every set.
         let mut good = 1;
@@ -240,7 +244,9 @@ impl<'x> Signatures<'x> {
             let mut names = Vec::new();
             for seal in message.as_headers.iter().rev().filter(|_| arc_counts) {
                 let name = seal.header.domain_key();
-                if names.len() < good && !this.keys.were_asked_for(&name) && !names.contains(&name)
+                if names.len() < good * SEALS_FOR_A_GOOD_ONE
+                    && !this.keys.were_asked_for(&name)
+                    && !names.contains(&name)
                 {
                     names.push(name);
                 }

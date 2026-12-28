@@ -1095,7 +1095,9 @@ Date, Message-ID, MIME-Version and Content-Type, and when the message has them R
 Content-Transfer-Encoding, In-Reply-To, References, List-Unsubscribe and List-Unsubscribe-Post. All
 but the last four and MIME-Version are named once more than the message has them (RFC 6376 section
 8.15), so a second one added on the way breaks the signature. A blank between the name of a header
-and its colon is taken out before signing. Headers that servers and mailing lists add to a message,
+and its colon is taken out before signing. Mail that already has a signature, and mail that is
+forwarded, stays as it is: a header written like that is left out of the signature, and there is none
+when it is the From header. Headers that servers and mailing lists add to a message,
 such as Received or List-Id, change nothing. Bounces and TLS reports that
 `rmail_outbound` writes are signed with the key of the server's host name, or of a domain above it
 (`example.com` for `mail.example.com`). A domain without keys is sent unsigned; a key that
