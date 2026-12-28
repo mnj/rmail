@@ -16,15 +16,33 @@ fn level_rank(level: &str) -> u8 {
     }
 }
 
-/// Keep a SIGHUP, which asks for a reload, from ending a service that has not
-/// set up its reload yet, or has nothing to reload. Call this first in `main`:
-/// once tokio handles a signal, its default action never comes back.
-#[cfg(unix)]
-pub fn survive_hangup() -> Result<()> {
-    use tokio::signal::unix::{SignalKind, signal};
-    signal(SignalKind::hangup())
-        .map(drop)
-        .context("installing the SIGHUP handler")
+/// The whole `main` of a service: run `service` on a runtime of its own, and
+/// note in the log what ended it.
+///
+/// Before anything else, a SIGHUP is kept from ending it. That signal asks for
+/// a reload, and may come when the service has not set up its own yet, or has
+/// nothing to reload.
+pub fn serve(service: impl Future<Output = Result<()>>) -> Result<()> {
+    // SAFETY: only changes what this process does with the signal, and no
+    // other thread runs yet.
+    #[cfg(unix)]
+    unsafe {
+        libc::signal(libc::SIGHUP, libc::SIG_IGN);
+    }
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("starting the runtime")?
+        .block_on(async {
+            // Once tokio handles a signal, its default action never comes
+            // back. Unlike one that is ignored, programs that the service
+            // starts do not inherit that.
+            #[cfg(unix)]
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
+                .map(drop)
+                .context("installing the SIGHUP handler")?;
+            crate::logfile::record_exit(service.await)
+        })
 }
 
 /// Apply `global.log_level` (error, warn, info or debug; default info).
@@ -150,22 +168,25 @@ impl GracefulShutdown {
     }
 }
 
-pub async fn wait_for_shutdown_signal() -> Result<()> {
+/// Handle SIGTERM and Ctrl-C from this call on, which end the process at once
+/// before it. Wait for one of them with what it returns. A service calls this
+/// before it says that it is ready.
+pub fn shutdown_signal() -> Result<impl Future<Output = Result<()>>> {
     #[cfg(unix)]
-    {
-        let mut terminate =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                .context("installing SIGTERM handler")?;
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .context("installing the SIGTERM handler")?;
+    Ok(async move {
+        #[cfg(unix)]
         tokio::select! {
             result = tokio::signal::ctrl_c() => result.context("waiting for Ctrl-C")?,
             _ = terminate.recv() => {},
         }
-    }
-    #[cfg(not(unix))]
-    tokio::signal::ctrl_c()
-        .await
-        .context("waiting for Ctrl-C")?;
-    Ok(())
+        #[cfg(not(unix))]
+        tokio::signal::ctrl_c()
+            .await
+            .context("waiting for Ctrl-C")?;
+        Ok(())
+    })
 }
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};

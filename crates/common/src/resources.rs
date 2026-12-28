@@ -56,17 +56,10 @@ pub(crate) const SCHEMA: &str = "
 
 /// The table, with the approver column added to older databases.
 pub(crate) fn ensure_schema(conn: &rusqlite::Connection) -> Result<()> {
-    conn.execute_batch(SCHEMA)?;
-    let has_approver = conn
-        .prepare("PRAGMA table_info(resources)")?
-        .query_map([], |row| row.get::<_, String>(1))?
-        .collect::<rusqlite::Result<Vec<_>>>()?
-        .iter()
-        .any(|column| column == "approver");
-    if !has_approver {
-        conn.execute("ALTER TABLE resources ADD COLUMN approver TEXT", [])?;
-    }
-    Ok(())
+    crate::sqlite_pool::complete_schema(conn, |conn| {
+        conn.execute_batch(SCHEMA)?;
+        crate::imap_state::add_column_if_missing(conn, "resources", "approver", "TEXT")
+    })
 }
 
 fn open(db: &Path) -> Result<crate::sqlite_pool::SqliteConnection> {
