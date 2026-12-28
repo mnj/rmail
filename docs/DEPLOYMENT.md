@@ -1317,7 +1317,8 @@ delivery.
 The console's **Backups** page shows when the last backup worked, how large it is, where it is, whether
 the nightly one is on and how the copy elsewhere went, and why one failed. From there:
 
-- **Back up now** starts the same backup as the timer, with the same folder and number to keep. The
+- **Back up now** starts the same backup as the timer, with the same folder and number of days to
+  keep. Further ones on the same day replace only each other. The
   console cannot write to that folder: it asks through `<mail_root>/restart-request`, as it does for
   restarts, and `rmail_restart.path` starts `rmail_backup.service`, which runs as `rmail`. Without
   these units the page shows the command.
@@ -1353,14 +1354,23 @@ services keep running:
 - `rmail_ctl backup create /path/ann.tar.zst --account ann@example.com` backs up one account.
 - `rmail_ctl backup show <file>` says what a backup holds.
 - Nightly backups: `systemctl enable --now rmail_backup.timer` runs `rmail_ctl backup rotate
-  /var/backups/rmail --keep 7` at about 03:15, keeping the newest seven
-  (`rmail-YYYYMMDD-HHMMSS.tar.zst`). Change the directory and count with `RMAIL_BACKUP_DIR` and
-  `RMAIL_BACKUP_KEEP` (`systemctl edit rmail_backup.service`). Copy the files off the machine too:
-  a backup on the same disk does not survive the disk.
+  /var/backups/rmail --keep 7` at about 03:15 (`rmail-YYYYMMDD-HHMMSS.tar.zst`). Change the directory
+  and the number of days with `RMAIL_BACKUP_DIR` and `RMAIL_BACKUP_KEEP` (`systemctl edit
+  rmail_backup.service`). Copy the files off the machine too: a backup on the same disk does not
+  survive the disk.
+
+`--keep N` counts days: the newest backup of each of the last N days that have one is kept. Days without
+one do not count, so nothing goes just because the server was off for a while. As long as there are fewer
+than N days, the newest others are kept too, up to N in all. Backups with a date after the one
+just made come from a clock that was wrong: they are counted by themselves and push out no others.
+With `--keep 0` all are kept, and a file with another name than `rmail-YYYYMMDD-HHMMSS.tar.zst`, such as one
+you made with `backup create`, is never deleted. If you run `rotate` several times a day with a timer of your own,
+you have one backup from each earlier day, not one from each run; to keep every run, use `--keep 0` and
+delete old ones yourself.
 
 Off-site copies (optional): pick a target under **Backup upload** in the console's settings and the
-nightly backup is copied there after it is made, keeping the newest `backup_upload.keep` (0 keeps
-all). A failed upload leaves the local backup in place and fails the timer's run, so it shows in
+nightly backup is copied there after it is made, keeping those of the last `backup_upload.keep` days by
+the same rule (0 keeps all). A failed upload leaves the local backup in place and fails the timer's run, so it shows in
 `systemctl status rmail_backup` and the journal.
 
 - **S3-compatible**: AWS S3, Google Cloud Storage (`https://storage.googleapis.com` with an HMAC key

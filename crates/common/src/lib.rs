@@ -13,6 +13,7 @@ pub mod admin_setup;
 pub mod alerts;
 pub mod auth;
 pub mod backup;
+mod backup_rotation;
 pub mod backup_state;
 pub mod backup_turn;
 pub mod cancel;

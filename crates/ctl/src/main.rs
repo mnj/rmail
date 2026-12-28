@@ -486,7 +486,8 @@ enum BackupAction {
         #[arg(long)]
         account: Option<String>,
     },
-    /// A dated backup in DIR, keeping the newest KEEP (for a nightly timer)
+    /// A dated backup in DIR, keeping the newest of each of the last KEEP days
+    /// that have one (0 keeps all; for a nightly timer)
     Rotate {
         dir: String,
         #[arg(long, default_value_t = 7)]

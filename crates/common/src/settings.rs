@@ -1401,8 +1401,8 @@ pub const SETTINGS: &[SettingSpec] = &[
     spec(
         "backup_upload.keep",
         "backup_upload",
-        "Remote backups kept",
-        "Older uploaded backups are deleted; 0 keeps them all. With archive storage, deleting before the class's minimum time is still charged for it.",
+        "Days of remote backups kept",
+        "One from each of this many days is kept, the newest of the day, and older ones are deleted; 0 keeps them all. With archive storage, deleting before the class's minimum time is still charged for it.",
         int(0, 100_000),
         LIVE,
     ),
