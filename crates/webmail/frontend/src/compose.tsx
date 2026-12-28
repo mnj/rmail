@@ -108,7 +108,7 @@ export async function forwardSeed(api: Api, message: MessageDetail, folder: stri
     text: `\n\n${FORWARDED}\n${head.map(([k, v]) => `${k}: ${v}`).join('\n')}\n\n${message.text_body}\n`,
     html: `<div><br></div><div>${FORWARDED}</div>${head.map(([k, v]) => `<div>${k}: ${escapeHtml(v)}</div>`).join('')}<div><br></div>${original || textToHtml(message.text_body)}`,
     // Inline images travel in the HTML; only real attachments are re-attached.
-    stored: message.attachments.map((a: Attachment) => ({ folder, uid: message.uid, index: a.index, filename: a.filename, size: a.size })),
+    stored: message.attachments.map((a: Attachment) => ({ folder, uid: message.uid, uidvalidity: message.uidvalidity, index: a.index, filename: a.filename, size: a.size })),
     source: { folder, uid: message.uid, kind: 'forward' },
   };
 }
@@ -132,7 +132,7 @@ export async function draftSeed(api: Api, message: MessageDetail, folder: string
   return {
     ...seed, ...protectionOf(message),
     text: message.text_body, html: html ?? undefined, format: html ? 'html' : 'text',
-    stored: message.attachments.map((a) => ({ folder, uid: message.uid, index: a.index, filename: a.filename, size: a.size })),
+    stored: message.attachments.map((a) => ({ folder, uid: message.uid, uidvalidity: message.uidvalidity, index: a.index, filename: a.filename, size: a.size })),
   };
 }
 
@@ -478,7 +478,7 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
     identity_id: identityId || undefined,
     in_reply_to: seed.in_reply_to, references: seed.references,
     attachments: uploads.map(({ filename, content_type, data }) => ({ filename, content_type, data })),
-    stored_attachments: stored.map(({ folder, uid, index }) => ({ folder, uid, index })),
+    stored_attachments: stored.map(({ folder, uid, uidvalidity, index }) => ({ folder, uid, uidvalidity, index })),
     source: seed.source, draft_uid: draftUid, draft_uidvalidity: draft.uidvalidity,
     protection: { security, technology }, seen_protection: seen.current,
   });
@@ -608,7 +608,7 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
     }
     // Keep editing the saved copy; its attachments now live there.
     const draft = await api<MessageDetail>(`/api/folders/${encodeURIComponent(saved.folder)}/messages/${saved.uid}`);
-    const files = filesAfterSave(sent, latest.current.files, draft.attachments.map((a) => ({ folder: saved.folder, uid: saved.uid, index: a.index, filename: a.filename, size: a.size })));
+    const files = filesAfterSave(sent, latest.current.files, draft.attachments.map((a) => ({ folder: saved.folder, uid: saved.uid, uidvalidity: draft.uidvalidity, index: a.index, filename: a.filename, size: a.size })));
     // At once: another save may follow, and replaces this one.
     flushSync(() => {
       setStored(files.stored);

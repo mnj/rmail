@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use rmail_common::acl::Rights;
-use rmail_common::imap_state::MailboxRef;
+use rmail_common::imap_state::{Listed, MailboxRef};
 
 use crate::{
     commands::search::compress_ids,
@@ -114,18 +114,22 @@ pub(crate) async fn handle(
     let source_domain = selected.domain.clone();
     let source_local = selected.local.clone();
     let source_mailbox = selected.mailbox.clone();
+    let uidvalidity = Some(selected.uidvalidity);
     let task_target = target.clone();
     let transfer_uids = source_uids.clone();
     let mappings = match tokio::task::spawn_blocking(move || {
         let root = Path::new(&root);
         let same_account = task_target.domain == source_domain && task_target.local == source_local;
         if same_account && task_target.rights == Rights::ALL {
-            rmail_common::imap_state::transfer_messages_by_uid(
+            rmail_common::imap_state::transfer_messages(
                 root,
                 &source_domain,
                 &source_local,
-                &source_mailbox,
-                &transfer_uids,
+                Listed {
+                    mailbox: &source_mailbox,
+                    uidvalidity,
+                    uids: &transfer_uids,
+                },
                 &task_target.mailbox,
                 move_messages,
             )

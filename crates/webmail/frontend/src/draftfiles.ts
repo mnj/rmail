@@ -2,7 +2,7 @@
 // live in a message in a folder (the draft it is saved as, or the original).
 
 export type Upload = { filename: string; content_type: string; data: string; size: number };
-export type Stored = { folder: string; uid: number; index: number; filename: string; size: number };
+export type Stored = { folder: string; uid: number; uidvalidity?: number; index: number; filename: string; size: number };
 type Files = { stored: Stored[]; uploads: Upload[] };
 /**
  * The attachments after a save, when they live in the draft: those `sent` with

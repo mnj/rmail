@@ -84,6 +84,10 @@ struct UploadedAttachment {
 struct StoredAttachment {
     folder: String,
     uid: u64,
+    /// Under which the window has seen it. A window can be open for days, and
+    /// must not send a file of another message.
+    #[serde(default)]
+    uidvalidity: Option<u64>,
     index: usize,
 }
 
@@ -291,14 +295,19 @@ fn outgoing(
     for stored in input.stored_attachments {
         // Forwarded attachments may come from a folder shared with the user.
         let location = super::locate(state, session, &stored.folder)?;
-        let (_, message) = folder_view::message_by_uid(
+        let (folder, message) = folder_view::message_by_uid(
             &state.mail_root,
             &location.domain,
             &location.localpart,
             &location.folder,
             stored.uid,
         )?;
-        let message = message.ok_or_else(|| anyhow::anyhow!("the original message is gone"))?;
+        let message = message
+            .filter(|_| {
+                let seen = stored.uidvalidity;
+                seen.is_none_or(|seen| seen == folder.uidvalidity)
+            })
+            .ok_or_else(|| anyhow::anyhow!("the original message is gone"))?;
         let (meta, data) =
             rmail_common::signed::unseal(&rmail_common::maildir::read_message_file(&message.path)?)
                 .attachment(stored.index)

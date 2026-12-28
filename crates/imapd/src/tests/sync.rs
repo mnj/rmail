@@ -575,12 +575,9 @@ async fn a_selected_folder_that_goes_away_is_noticed() {
             }
         }
         let noop = session.command("A1 NOOP", "A1 ").await;
-        let text = noop.concat();
-        match case {
-            // The session ends, as it did before polls were made cheap.
-            "rename" | "delete" => assert!(!text.contains("A1 OK"), "{case}: {text}"),
-            _ => assert!(text.contains("* 1 EXPUNGE"), "{case}: {text}"),
-        }
+        // The session ends: the client could not be told that the UIDs it knows
+        // mean other messages now.
+        assert!(noop.is_empty(), "{case}: {noop:?}");
     }
 }
 

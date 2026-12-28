@@ -1,5 +1,7 @@
 use std::{collections::HashSet, path::Path};
 
+use rmail_common::imap_state::Listed;
+
 use crate::{
     commands::search::compress_ids,
     mailbox::SelectedMailbox,
@@ -141,13 +143,17 @@ async fn run(
     let domain = selected.domain.clone();
     let local = selected.local.clone();
     let mailbox = selected.mailbox.clone();
+    let uidvalidity = Some(selected.uidvalidity);
     let delete_result = tokio::task::spawn_blocking(move || {
-        rmail_common::imap_state::delete_messages_by_uid(
+        rmail_common::imap_state::delete_messages(
             Path::new(&root),
             &domain,
             &local,
-            &mailbox,
-            &deleted_uids,
+            Listed {
+                mailbox: &mailbox,
+                uidvalidity,
+                uids: &deleted_uids,
+            },
         )
     })
     .await;
