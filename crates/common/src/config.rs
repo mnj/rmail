@@ -1415,7 +1415,8 @@ pub struct BackupUploadConfig {
     /// `none`, `s3`, `azure` or `sftp`.
     #[serde(default = "default_upload_target")]
     pub target: String,
-    /// Remote backups kept (older ones are deleted); 0 keeps them all.
+    /// Days of which a remote backup is kept (older ones are deleted); 0 keeps
+    /// them all.
     #[serde(default)]
     pub keep: u32,
     #[serde(default)]

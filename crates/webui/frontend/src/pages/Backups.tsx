@@ -34,7 +34,7 @@ function Standing({ view }: { view: Backups }) {
     <dl className="certFacts padded">
       <div><dt>Last backup</dt><dd>{last?.last_success ? <span title={formatDate(last.last_success)}>{formatRelative(last.last_success)}{last.bytes !== null && `, ${formatBytes(last.bytes)}`}</span> : 'None that is known'}</dd></div>
       <div><dt>Checked</dt><dd>{last?.name ? <><span className="pill ok">In order</span> It was read back in full after it was made.</> : last?.last_success ? 'No. An earlier version made it; the next one is read back in full.' : '—'}</dd></div>
-      <div><dt>Next one</dt><dd>{view.nightly ? 'Every night at about 03:15. The last seven are kept.' : <><span className="pill warn">Not planned</span> The nightly backup is off.</>}</dd></div>
+      <div><dt>Next one</dt><dd>{view.nightly ? 'Every night at about 03:15. The newest of each of the last seven days is kept.' : <><span className="pill warn">Not planned</span> The nightly backup is off.</>}</dd></div>
       <div><dt>Folder</dt><dd><code>{view.folder}</code></dd></div>
       <div>
         <dt>Copy elsewhere</dt>
@@ -226,7 +226,7 @@ export function BackupsPage() {
       {(!view.nightly || !view.can_start || failed) && (
         <Panel title="At the command line" subtitle="The console has no right to do this itself.">
           <div className="backupCommands">
-            {!view.nightly && <div><p>Turn on the nightly backup. The last seven are kept, so there has to be room for them.</p><Commands commands={['sudo systemctl enable --now rmail_backup.timer']} /></div>}
+            {!view.nightly && <div><p>Turn on the nightly backup. One of each of the last seven days is kept, so there has to be room for them.</p><Commands commands={['sudo systemctl enable --now rmail_backup.timer']} /></div>}
             {!view.can_start && <div><p>Make a backup now.</p><Commands commands={['sudo systemctl start rmail_backup.service']} /></div>}
             {failed && <div><p>Read why the last one failed.</p><Commands commands={['sudo journalctl -u rmail_backup -n 50']} /></div>}
           </div>

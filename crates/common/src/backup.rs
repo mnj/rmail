@@ -23,6 +23,7 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
+use crate::backup_rotation;
 use crate::replace_dir::{self, Replacement, UNFINISHED, step, unused};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -1149,7 +1150,7 @@ pub fn list(dir: &Path) -> std::io::Result<Vec<(String, i64, u64)>> {
 }
 
 /// A dated full backup in `dir` (`rmail-YYYYMMDD-HHMMSS.tar.zst`), keeping
-/// the newest `keep` of them.
+/// the newest of each of the last `keep` days (see [`backup_rotation`]).
 pub fn create_in_dir(
     sources: &Sources,
     dir: &Path,
@@ -1161,21 +1162,13 @@ pub fn create_in_dir(
         "rmail-{}.tar.zst",
         chrono::Utc::now().format("%Y%m%d-%H%M%S")
     );
-    let out = dir.join(name);
+    let out = dir.join(&name);
     let summary = create_full_watched(sources, &out, watch)?;
-    let mut existing: Vec<PathBuf> = fs::read_dir(dir)?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with("rmail-") && n.ends_with(".tar.zst"))
-        })
+    let there: Vec<String> = fs::read_dir(dir)?
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
         .collect();
-    existing.sort();
-    if keep > 0 && existing.len() > keep {
-        for old in &existing[..existing.len() - keep] {
-            let _ = fs::remove_file(old);
-        }
+    for old in backup_rotation::surplus(&there, &name, keep) {
+        let _ = fs::remove_file(dir.join(old));
     }
     Ok((out, summary))
 }
@@ -1892,6 +1885,11 @@ mod tests {
             left.contains(&"notes.txt".to_string())
                 && left.contains(&"rmail-20200102-000000.tar.zst".to_string())
         );
+        // Another one on the same day takes its place, and nothing else's.
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let (again, _) = create_in_dir(&sources, &dir, 2, &mut unwatched).unwrap();
+        assert!(again.exists() && !made.exists());
+        assert!(dir.join("rmail-20200102-000000.tar.zst").exists());
     }
 
     /// One account of a full backup, by its messages and what was moved aside.

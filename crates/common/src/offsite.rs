@@ -23,6 +23,7 @@ use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+use crate::backup_rotation;
 use crate::config::BackupUploadConfig;
 
 /// Bytes per S3 part or Azure block (memory held at once while uploading;
@@ -1099,17 +1100,18 @@ impl Target {
         }
     }
 
-    /// Upload `file`, then delete all but the newest `keep` (0 keeps all);
-    /// the names deleted.
+    /// Upload `file`, then delete all but the newest of each of the last `keep`
+    /// days (0 keeps all; see [`backup_rotation`]); the names deleted.
     pub async fn upload_and_prune(&self, file: &Path, keep: u32) -> Result<Vec<String>> {
         self.upload(file).await?;
+        let made = file.file_name().and_then(|name| name.to_str());
+        let made = made.context("the backup's name is not UTF-8")?;
         if keep == 0 {
             return Ok(Vec::new());
         }
-        let names = self.list().await?;
-        let surplus = names.len().saturating_sub(keep as usize);
+        let surplus = backup_rotation::surplus(&self.list().await?, made, keep as usize);
         let mut deleted = Vec::new();
-        for name in names.into_iter().take(surplus) {
+        for name in surplus {
             self.delete(&name).await?;
             deleted.push(name);
         }
@@ -1262,6 +1264,75 @@ mod tests {
             storage_class: String::new(),
             path_style,
         }
+    }
+
+    /// As much of S3 as a small backup needs, with the names it has.
+    async fn storage(names: Vec<String>) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut names = names;
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut request = Vec::new();
+                let head = loop {
+                    let mut piece = [0; 4096];
+                    let read = stream.read(&mut piece).await.unwrap();
+                    assert!(read > 0, "the request broke off");
+                    request.extend_from_slice(&piece[..read]);
+                    let text = String::from_utf8_lossy(&request).into_owned();
+                    if let Some(end) = text.find("\r\n\r\n") {
+                        let length = text[..end].lines().find_map(|line| {
+                            let (name, value) = line.split_once(": ")?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.parse::<usize>().unwrap())
+                        });
+                        if request.len() >= end + 4 + length.unwrap_or(0) {
+                            break text[..end].to_string();
+                        }
+                    }
+                };
+                let mut words = head.split(' ');
+                let (method, path) = (words.next().unwrap(), words.next().unwrap());
+                let name = path.rsplit('/').next().unwrap().to_string();
+                let mut body = String::new();
+                match method {
+                    "PUT" => names.push(name),
+                    "DELETE" => names.retain(|one| *one != name),
+                    _ => {
+                        body.push_str("<ListBucketResult>");
+                        for name in &names {
+                            body.push_str(&format!("<Key>{name}</Key>"));
+                        }
+                        body.push_str("</ListBucketResult>");
+                    }
+                }
+                let answer = format!(
+                    "HTTP/1.1 200 OK\r\nETag: \"x\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(answer.as_bytes()).await.unwrap();
+            }
+        });
+        format!("http://{address}")
+    }
+
+    #[tokio::test]
+    async fn many_uploads_in_a_day_leave_the_other_days_alone() {
+        let night = |day: u32| format!("rmail-202601{day:02}-031500.tar.zst");
+        let endpoint = storage((3..=9).map(night).collect()).await;
+        let target = Target(Kind::S3(s3(&endpoint, true)));
+        let dir = tempfile::tempdir().unwrap();
+        for second in 0..7 {
+            let file = dir
+                .path()
+                .join(format!("rmail-20260110-12000{second}.tar.zst"));
+            std::fs::write(&file, b"a backup").unwrap();
+            let gone = target.upload_and_prune(&file, 7).await.unwrap();
+            assert_eq!(gone.len(), 1, "{gone:?}");
+        }
+        let mut expected: Vec<String> = (4..=9).map(night).collect();
+        expected.push("rmail-20260110-120006.tar.zst".into());
+        assert_eq!(target.list().await.unwrap(), expected);
     }
 
     /// AWS's documented example (GET Object, "Signature Calculations for

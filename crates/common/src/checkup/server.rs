@@ -2286,7 +2286,7 @@ fn backup(local: &Local) -> Check {
     };
     let fix = || {
         Fix::new(
-            "Turn on the nightly backup and make the first one now. The last seven are kept on this machine, so there has to be room for them. The log says why one failed.",
+            "Turn on the nightly backup and make the first one now. One of each of the last seven days is kept on this machine, so there has to be room for them. The log says why one failed.",
         )
         .command("sudo systemctl enable --now rmail_backup.timer")
         .command("sudo systemctl start rmail_backup.service")
@@ -2316,7 +2316,7 @@ fn backup(local: &Local) -> Check {
                 ),
             )
             .fix(
-                Fix::new("Turn on the nightly backup. The last seven are kept on this machine, so there has to be room for them.")
+                Fix::new("Turn on the nightly backup. One of each of the last seven days is kept on this machine, so there has to be room for them.")
                     .page("backups")
                     .command("sudo systemctl enable --now rmail_backup.timer"),
             );
