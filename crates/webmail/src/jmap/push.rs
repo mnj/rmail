@@ -1,9 +1,9 @@
 //! Push over an event source (RFC 8620 section 7.3).
 //!
 //! The stream checks the user's accounts every few seconds and sends a
-//! StateChange when one moved. An account has one state for all its types,
-//! so every requested type is reported with it. Streams end after half an
-//! hour; clients reconnect, which also picks up changed grants.
+//! StateChange when one moved. An account has one state for all its types but
+//! Quota, so every other requested type is reported with it. Streams end after
+//! half an hour; clients reconnect, which also picks up changed grants.
 
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -21,7 +21,7 @@ use rmail_common::jmap::store;
 use rmail_common::two_factor;
 use serde_json::{Map, Value, json};
 
-use super::{Account, User, accounts, authenticate, blocking};
+use super::{Account, User, accounts, authenticate, blocking, quota};
 use crate::api::AppState;
 
 const POLL: Duration = Duration::from_secs(3);
@@ -38,13 +38,35 @@ const TYPES: &[&str] = &[
     "Identity",
     "EmailSubmission",
     "VacationResponse",
+    QUOTA_TYPE,
 ];
+const QUOTA_TYPE: &str = "Quota";
 
 /// An account's state now.
 struct Snapshot {
     account: Account,
     seq: u64,
     state: String,
+    /// The Quota state, which also moves when only the limit changes.
+    quota: Option<String>,
+}
+
+/// What a stream last reported of an account.
+#[derive(Clone)]
+struct Known {
+    seq: u64,
+    state: String,
+    quota: Option<String>,
+}
+
+impl From<Snapshot> for Known {
+    fn from(snapshot: Snapshot) -> Self {
+        Self {
+            seq: snapshot.seq,
+            state: snapshot.state,
+            quota: snapshot.quota,
+        }
+    }
 }
 
 /// Each account's state, after bringing the account up to date.
@@ -57,6 +79,7 @@ fn states(state: &AppState, user: &User) -> anyhow::Result<HashMap<String, Snaps
         out.insert(
             account.id.clone(),
             Snapshot {
+                quota: quota::push_state(&state.mail_root, &account)?,
                 state: account.state(seq),
                 account,
                 seq,
@@ -82,8 +105,8 @@ struct Stream {
     types: Vec<String>,
     close_after_state: bool,
     ping: Option<Duration>,
-    /// The state string and sequence last reported per account.
-    known: HashMap<String, (String, u64)>,
+    /// What was last reported per account.
+    known: HashMap<String, Known>,
     started: Instant,
     last_event: Instant,
     done: bool,
@@ -130,7 +153,7 @@ pub(crate) async fn event_source(
         Ok((states, access)) => (
             states
                 .into_iter()
-                .map(|(id, snapshot)| (id, (snapshot.state, snapshot.seq)))
+                .map(|(id, snapshot)| (id, snapshot.into()))
                 .collect(),
             access,
         ),
@@ -178,9 +201,9 @@ pub(crate) async fn event_source(
                 let delivered = current
                     .iter()
                     .filter(|(id, snapshot)| {
-                        known.get(*id).is_some_and(|(state, seq)| {
-                            *state != snapshot.state
-                                && delivered_since(&task_state, &snapshot.account, *seq)
+                        known.get(*id).is_some_and(|known| {
+                            known.state != snapshot.state
+                                && delivered_since(&task_state, &snapshot.account, known.seq)
                         })
                     })
                     .map(|(id, _)| id.clone())
@@ -211,27 +234,33 @@ pub(crate) async fn event_source(
             };
             let mut changed = Map::new();
             for (id, snapshot) in &current {
-                if stream.known.get(id).map(|(state, _)| state) == Some(&snapshot.state) {
-                    continue;
-                }
+                let known = stream.known.get(id);
+                let moved = known.map(|known| &known.state) != Some(&snapshot.state);
+                let quota_moved = known.is_none_or(|known| known.quota != snapshot.quota);
                 let mut types = Map::new();
                 for kind in &stream.types {
-                    let skip = match kind.as_str() {
-                        "Identity" | "EmailSubmission" | "VacationResponse" => {
-                            !snapshot.account.is_personal()
+                    let state = match kind.as_str() {
+                        QUOTA_TYPE => snapshot.quota.as_ref().filter(|_| quota_moved),
+                        "Identity" | "EmailSubmission" | "VacationResponse"
+                            if !snapshot.account.is_personal() =>
+                        {
+                            None
                         }
-                        "EmailDelivery" => !delivered.contains(id),
-                        _ => false,
+                        "EmailDelivery" if !delivered.contains(id) => None,
+                        _ => moved.then_some(&snapshot.state),
                     };
-                    if !skip {
-                        types.insert(kind.clone(), Value::String(snapshot.state.clone()));
+                    if let Some(state) = state {
+                        types.insert(kind.clone(), Value::String(state.clone()));
                     }
                 }
-                changed.insert(id.clone(), Value::Object(types));
+                // Nothing the client asked for changed.
+                if !types.is_empty() {
+                    changed.insert(id.clone(), Value::Object(types));
+                }
             }
             stream.known = current
                 .into_iter()
-                .map(|(id, snapshot)| (id, (snapshot.state, snapshot.seq)))
+                .map(|(id, snapshot)| (id, snapshot.into()))
                 .collect();
             if !changed.is_empty() {
                 stream.last_event = Instant::now();

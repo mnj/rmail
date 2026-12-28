@@ -1580,8 +1580,8 @@ admin console's Mailboxes page, with `rmail_ctl add-mailbox --quota-mib` or late
 `rmail_ctl set-quota`; a quota of 0 removes the limit. Quota admission and message-index publication
 share one immediate SQLite transaction, so concurrent SMTP deliveries and IMAP APPEND/COPY
 operations cannot overrun a limit through a check-then-write race. SMTP reports `452 4.2.2` and
-IMAP reports `[OVERQUOTA]`; IMAP clients can inspect usage with GETQUOTA/GETQUOTAROOT. MOVE does
-not consume additional quota.
+IMAP reports `[OVERQUOTA]`; IMAP clients can inspect usage with GETQUOTA/GETQUOTAROOT, and
+JMAP clients with `Quota/get`. MOVE does not consume additional quota.
 
 ## Shared folders
 
@@ -2345,10 +2345,10 @@ How requests are made:
 
 ### JMAP
 
-Webmail also serves JMAP (RFC 8620, RFC 8621, and RFC 9610 contacts) for clients that speak it, on the same
-listener: the session resource at `https://<webmail host>/.well-known/jmap` (also
-`/jmap/session`), with the API, uploads, downloads and push under `/jmap/`. Nothing needs
-enabling.
+Webmail also serves JMAP (RFC 8620, RFC 8621, RFC 9404 blobs, RFC 9425 quotas, and RFC 9610
+contacts) for clients that speak it, on the same listener: the session resource at
+`https://<webmail host>/.well-known/jmap` (also `/jmap/session`), with the API, uploads, downloads
+and push under `/jmap/`. Nothing needs enabling.
 
 - Clients sign in with HTTP Basic, the account's address and password, on every request.
   Failures count towards the same lockout as webmail sign-in. A verified password is remembered
@@ -2365,6 +2365,12 @@ enabling.
   listener; without one the server does not offer the submission capability. The From address
   and envelope sender must be the identity's address, and the submission service decides whether
   the user may send as it.
+- Files that apps upload, or put together from others (`Blob/upload`), are kept for a day in
+  `jmap-uploads` next to the user's mail and do not count towards the storage quota. For one user
+  they take up at most 1 GiB, or eight times the largest upload where that is more, and there are at
+  most 4000; beyond that the oldest are deleted first, right after a new one is stored.
+- Apps see the user's own storage quota, the same numbers as over IMAP, and are told when it
+  changes.
 - Mailboxes shared with the user appear as one more JMAP account per owner, within the rights
   granted (see Shared folders).
 - Calendars over JMAP (following the JMAP Calendars Internet-Draft, revision 32) are the user's

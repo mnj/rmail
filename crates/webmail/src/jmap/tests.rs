@@ -24,6 +24,8 @@ const USING: &[&str] = &[
     super::VACATION,
     super::CONTACTS,
     super::CALENDARS,
+    super::BLOB,
+    super::QUOTA,
 ];
 
 pub(super) fn state(
@@ -62,7 +64,7 @@ fn basic(address: &str, password: &str) -> String {
     )
 }
 
-async fn send(
+pub(super) async fn send(
     state: &Arc<AppState>,
     method: &str,
     path: &str,
@@ -117,13 +119,13 @@ async fn send_with(
 }
 
 /// A JMAP client for one user.
-struct Client {
+pub(super) struct Client {
     state: Arc<AppState>,
-    auth: String,
+    pub(super) auth: String,
 }
 
 impl Client {
-    fn new(state: &Arc<AppState>, address: &str) -> Self {
+    pub(super) fn new(state: &Arc<AppState>, address: &str) -> Self {
         Self {
             state: state.clone(),
             auth: basic(address, "secret"),
@@ -131,7 +133,7 @@ impl Client {
     }
 
     /// Run method calls; returns the methodResponses.
-    async fn call(&self, calls: Value) -> Vec<Value> {
+    pub(super) async fn call(&self, calls: Value) -> Vec<Value> {
         // Submission is only a known capability when sending is set up.
         let using = USING
             .iter()
@@ -154,13 +156,13 @@ impl Client {
     }
 
     /// One method call; returns its arguments, asserting the name.
-    async fn one(&self, name: &str, args: Value) -> Value {
+    pub(super) async fn one(&self, name: &str, args: Value) -> Value {
         let responses = self.call(json!([[name, args, "c1"]])).await;
         assert_eq!(responses[0][0], name, "{responses:?}");
         responses[0][1].clone()
     }
 
-    async fn mailbox_id(&self, account: &str, role_or_name: &str) -> String {
+    pub(super) async fn mailbox_id(&self, account: &str, role_or_name: &str) -> String {
         let mailboxes = self.one("Mailbox/get", json!({"accountId": account})).await;
         mailboxes["list"]
             .as_array()
@@ -174,7 +176,7 @@ impl Client {
     }
 }
 
-fn deliver(state: &AppState, local: &str, folder: &str, message: &str) {
+pub(super) fn deliver(state: &AppState, local: &str, folder: &str, message: &str) {
     imap_state::append_message(
         &state.mail_root,
         "example.test",

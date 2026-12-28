@@ -14,15 +14,17 @@ use rmail_common::jmap::{
     mime::{self, BodyPart, HeaderForm, HeaderProperty},
     store::{self, EmailRow},
 };
+use rmail_common::message_size::max_message_bytes;
 use serde_json::{Map, Value, json};
 
 use super::blob;
+use super::limits::{Room, answers_too_large};
 use super::mailbox::{self, View};
 use super::set::{self, Attempt, Outcome, null_if_empty};
 use super::{
     Account, Ctx, MAX_OBJECTS_IN_SET, MethodError, MethodResult, bool_arg, changes_response,
     check_if_in_state, current_state, flag_to_keyword, ids_arg, keyword_to_flag, set_error,
-    set_error_properties, str_arg, uint_arg, utc_date, valid_keyword,
+    set_error_properties, str_arg, uint_arg, unique, utc_date, valid_keyword,
 };
 
 pub(crate) const PROPERTIES: &[&str] = &[
@@ -228,9 +230,14 @@ fn cid_value(cid: &str) -> String {
         .to_string()
 }
 
-fn part_json(part: &BodyPart, blob_prefix: &str, properties: &[String]) -> Value {
+/// Stops, with something left out, when the answer gets too large (see
+/// [`parsed_properties`]).
+fn part_json(part: &BodyPart, blob_prefix: &str, properties: &[String], room: &Room) -> Value {
     let mut object = Map::new();
     for property in properties {
+        if room.is_full() {
+            break;
+        }
         let value = match property.as_str() {
             "partId" => json!(part.part_id),
             "blobId" => json!(
@@ -252,7 +259,7 @@ fn part_json(part: &BodyPart, blob_prefix: &str, properties: &[String]) -> Value
                     Value::Array(
                         part.sub_parts
                             .iter()
-                            .map(|child| part_json(child, blob_prefix, properties))
+                            .map(|child| part_json(child, blob_prefix, properties, room))
                             .collect(),
                     )
                 } else {
@@ -266,6 +273,10 @@ fn part_json(part: &BodyPart, blob_prefix: &str, properties: &[String]) -> Value
                 None => continue,
             },
         };
+        // The sub-parts took their room themselves.
+        if property != "subParts" {
+            room.take_value(&value);
+        }
         object.insert(property.clone(), value);
     }
     Value::Object(object)
@@ -287,13 +298,16 @@ fn body_value(part: &BodyPart, data: &[u8], max_bytes: Option<usize>) -> Value {
     json!({"value": text, "isEncodingProblem": false, "isTruncated": truncated})
 }
 
-/// The properties of an Email that come from parsing the message.
+/// The properties of an Email that come from parsing the message. When there
+/// is no `room` for all of them the rest is left out, and the caller, which
+/// sees that by [`Room::is_full`], answers with an error.
 pub(crate) fn parsed_properties(
     data: &[u8],
     blob_id: &str,
     properties: &[String],
     body: &BodyOptions,
     object: &mut Map<String, Value>,
+    room: &Room,
 ) {
     let root = mime::parse(data);
     let lists = mime::body_lists(&root);
@@ -303,11 +317,14 @@ pub(crate) fn parsed_properties(
         Value::Array(
             ids.iter()
                 .filter_map(|id| root.find(id))
-                .map(|part| part_json(part, blob_id, &body.properties))
+                .map(|part| part_json(part, blob_id, &body.properties, room))
                 .collect(),
         )
     };
     for property in properties {
+        if room.is_full() {
+            break;
+        }
         let value = match property.as_str() {
             "headers" => mime::headers_json(&root.headers),
             "messageId" => last("Message-ID", HeaderForm::MessageIds),
@@ -323,13 +340,13 @@ pub(crate) fn parsed_properties(
             "sentAt" => last("Date", HeaderForm::Date),
             "hasAttachment" => json!(mime::has_attachment(&root, &lists)),
             "preview" => json!(mime::preview(data, &root, &lists, store::PREVIEW_CHARS)),
-            "bodyStructure" => part_json(&root, blob_id, &{
+            "bodyStructure" => {
                 let mut properties = body.properties.clone();
                 if !properties.iter().any(|p| p == "subParts") {
                     properties.push("subParts".to_string());
                 }
-                properties
-            }),
+                part_json(&root, blob_id, &properties, room)
+            }
             "textBody" => parts_json(&lists.text),
             "htmlBody" => parts_json(&lists.html),
             "attachments" => parts_json(&lists.attachments),
@@ -350,11 +367,20 @@ pub(crate) fn parsed_properties(
                     }
                 }
                 let mut values = Map::new();
-                for id in wanted {
+                for id in unique(wanted) {
+                    // Its exact size is known when the text is made.
                     if let Some(part) = root.find(id)
                         && part.content_type.starts_with("text/")
+                        && room.has(
+                            body.max_bytes
+                                .unwrap_or(usize::MAX)
+                                .min(part.body.len() / 2),
+                        )
                     {
-                        values.insert(id.clone(), body_value(part, data, body.max_bytes));
+                        let value = body_value(part, data, body.max_bytes);
+                        if room.take_value(&value) {
+                            values.insert(id.clone(), value);
+                        }
                     }
                 }
                 Value::Object(values)
@@ -366,6 +392,13 @@ pub(crate) fn parsed_properties(
                 None => continue,
             },
         };
+        // The parts and values of the body took their room themselves.
+        if !matches!(
+            property.as_str(),
+            "bodyStructure" | "textBody" | "htmlBody" | "attachments" | "bodyValues"
+        ) {
+            room.take_value(&value);
+        }
         object.insert(property.clone(), value);
     }
 }
@@ -405,6 +438,7 @@ pub(crate) fn get(ctx: &mut Ctx, args: Map<String, Value>) -> MethodResult {
     let needs_message = properties
         .iter()
         .any(|property| !INDEXED.contains(&property.as_str()));
+    let room = ctx.answers.rest();
     let mut list = Vec::new();
     let mut not_found = Vec::new();
     for id in ids {
@@ -443,7 +477,10 @@ pub(crate) fn get(ctx: &mut Ctx, args: Map<String, Value>) -> MethodResult {
                 .filter(|property| !INDEXED.contains(&property.as_str()))
                 .cloned()
                 .collect::<Vec<_>>();
-            parsed_properties(&data, &row.email_id, &remaining, &body, &mut object);
+            parsed_properties(&data, &row.email_id, &remaining, &body, &mut object, &room);
+            if room.is_full() {
+                return Err(answers_too_large());
+            }
         }
         list.push(Value::Object(object));
     }
@@ -630,11 +667,41 @@ fn new_boundary() -> String {
 
 /// Builds MIME parts from `EmailBodyPart` creation objects.
 struct Builder<'a> {
+    /// Room for the contents of all parts, before their encoding.
+    room: Room,
     body_values: &'a Map<String, Value>,
     blobs: &'a dyn Fn(&str) -> Option<Vec<u8>>,
 }
 
-impl Builder<'_> {
+impl<'a> Builder<'a> {
+    fn new(
+        body_values: &'a Map<String, Value>,
+        blobs: &'a dyn Fn(&str) -> Option<Vec<u8>>,
+    ) -> Self {
+        Self {
+            room: Room::new(max_message_bytes()),
+            body_values,
+            blobs,
+        }
+    }
+
+    fn take(&self, bytes: usize) -> Result<(), String> {
+        match self.room.take(bytes) {
+            true => Ok(()),
+            false => Err("too large".to_string()),
+        }
+    }
+
+    /// The body, or the SetError about `property`.
+    fn build(&self, structure: &Value, property: &str) -> Result<String, Value> {
+        self.part(structure, 0).map_err(|error| {
+            if self.room.is_full() {
+                return set_error("tooLarge", "the message is larger than this server takes");
+            }
+            set_error_properties("invalidProperties", &error, &[property])
+        })
+    }
+
     fn part(&self, part: &Value, depth: usize) -> Result<String, String> {
         if depth > 10 {
             return Err("body structure too deep".to_string());
@@ -685,6 +752,7 @@ impl Builder<'_> {
                     .and_then(|value| value.get("value"))
                     .and_then(Value::as_str)
                     .ok_or_else(|| format!("no body value {part_id}"))?;
+                self.take(value.len())?;
                 (
                     value
                         .replace("\r\n", "\n")
@@ -693,10 +761,12 @@ impl Builder<'_> {
                     "text/plain",
                 )
             }
-            (None, Some(Value::String(blob_id))) => (
-                (self.blobs)(blob_id).ok_or_else(|| format!("blob {blob_id} not found"))?,
-                "application/octet-stream",
-            ),
+            (None, Some(Value::String(blob_id))) => {
+                let data =
+                    (self.blobs)(blob_id).ok_or_else(|| format!("blob {blob_id} not found"))?;
+                self.take(data.len())?;
+                (data, "application/octet-stream")
+            }
             _ => return Err("a body part needs a partId or a blobId".to_string()),
         };
         let content_type = content_type.unwrap_or_else(|| default_type.to_string());
@@ -849,7 +919,7 @@ pub(crate) fn build_message(
     }
     set_header("MIME-Version", "1.0".to_string());
 
-    let builder = Builder { body_values, blobs };
+    let builder = Builder::new(body_values, blobs);
     let body = if let Some(structure) = object.get("bodyStructure").filter(|value| !value.is_null())
     {
         for conflicting in ["textBody", "htmlBody", "attachments"] {
@@ -863,9 +933,7 @@ pub(crate) fn build_message(
                 ));
             }
         }
-        builder
-            .part(structure, 0)
-            .map_err(|error| invalid("bodyStructure", &error))?
+        builder.build(structure, "bodyStructure")?
     } else {
         let single = |property: &str, wanted: &str| -> Result<Option<Value>, Value> {
             match object.get(property) {
@@ -913,13 +981,7 @@ pub(crate) fn build_message(
         };
         let mut values = body_values.clone();
         values.entry("empty").or_insert(json!({"value": ""}));
-        let builder = Builder {
-            body_values: &values,
-            blobs,
-        };
-        builder
-            .part(&structure, 0)
-            .map_err(|error| invalid("textBody", &error))?
+        Builder::new(&values, blobs).build(&structure, "textBody")?
     };
     let mut message = String::new();
     for (name, value) in headers {
@@ -1623,6 +1685,7 @@ pub(crate) fn parse(ctx: &mut Ctx, args: Map<String, Value>) -> MethodResult {
         is_header_property,
     )?;
     let body = BodyOptions::from_args(&args)?;
+    let room = ctx.answers.rest();
     let mut parsed = Map::new();
     let mut not_parsable = Vec::new();
     let mut not_found = Vec::new();
@@ -1669,7 +1732,10 @@ pub(crate) fn parse(ctx: &mut Ctx, args: Map<String, Value>) -> MethodResult {
             })
             .cloned()
             .collect::<Vec<_>>();
-        parsed_properties(&data, &blob_id, &rest, &body, &mut object);
+        parsed_properties(&data, &blob_id, &rest, &body, &mut object, &room);
+        if room.is_full() {
+            return Err(answers_too_large());
+        }
         parsed.insert(blob_id, Value::Object(object));
     }
     Ok(vec![(
