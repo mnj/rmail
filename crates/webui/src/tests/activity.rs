@@ -560,11 +560,12 @@ async fn every_change_in_the_console_is_recorded() {
         )
         .await;
 
-    // None of what went through here is in the record.
+    // None of what went through here is in the record. Which one it is has to
+    // do: a secret does not belong into the log of a test either.
     let all = format!("{:?}", recorded(&console.state));
-    for hidden in [secret, new, &*app_password, &*key, &*recovery] {
-        assert!(!all.contains(hidden), "{hidden} in {all}");
-    }
+    let hidden = [secret, new, &*app_password, &*key, &*recovery];
+    let shown = hidden.iter().position(|hidden| all.contains(hidden));
+    assert_eq!(shown, None);
 
     let listed = |table: &[(&str, &str, &str)]| -> BTreeSet<_> {
         let pairs = table.iter();
