@@ -212,6 +212,12 @@ pub fn forwarded_marker(data: &[u8], address: &str, key: &[u8]) -> String {
     format!("{FORWARDED}: {}\r\n", forwarded_token(data, address, key))
 }
 
+/// An rMail server, this one or another, forwarded the message. Senders can
+/// claim it as well, so it may only make a rule stricter.
+pub fn was_forwarded(data: &[u8]) -> bool {
+    fields(data).any(|field| value_of(field, FORWARDED).is_some())
+}
+
 /// The envelope sender as final delivery records it; `<>` for the null one.
 pub fn return_path(mail_from: Option<&str>) -> String {
     format!("Return-Path: <{}>\r\n", one_line(mail_from.unwrap_or("")))

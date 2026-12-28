@@ -32,6 +32,10 @@ pub(super) const OVER_QUOTA: &str = "452 4.2.2 Mailbox storage limit exceeded";
 /// The recipient's own script refused the message; [`Refusal`] has its words.
 pub(super) const REFUSED: &str = "550 5.7.1 The recipient refuses this message";
 const SHUTTING_DOWN: &str = "421 4.3.2 The server is shutting down, please try again";
+/// See `passing_on`.
+pub(super) const NOT_PASSED_ON: &str = "550 5.7.1 Not forwarded: neither DKIM nor SPF shows that the message is from the domain in its From address";
+pub(super) const NOT_PASSED_ON_YET: &str =
+    "451 4.7.1 DNS failure while checking where the message is from, please try again";
 const MAIL_LOOP: &str = "554 5.4.6 Mail loop: this message was already forwarded for the recipient";
 
 /// What became of the message, per delivery target.
@@ -150,7 +154,7 @@ impl DeliveryReport {
 
     /// The status of a recipient that may well be reached soon.
     fn passing_failure(&self) -> Option<&'static str> {
-        [SHUTTING_DOWN, TEMPORARY_FAILURE]
+        [SHUTTING_DOWN, TEMPORARY_FAILURE, NOT_PASSED_ON_YET]
             .into_iter()
             .find(|status| self.status.values().any(|found| found == status))
     }
@@ -158,9 +162,14 @@ impl DeliveryReport {
     /// The status of the address a client gave: that of its first target
     /// the message did not reach. A forward that leads back here is no
     /// failure when another target of the same address got the message, and
-    /// does not hide that another failed; neither does a refusal.
+    /// does not hide that another failed; neither does a refusal. A forward
+    /// that this server left out is like one that leads back.
     pub(super) fn group_status(&self, group: &RecipientGroup) -> &'static str {
-        let only_looped = group.targets.iter().all(|target| self.looped(target));
+        let left_out = |status: &str| [MAIL_LOOP, NOT_PASSED_ON].contains(&status);
+        let nobody_else = group
+            .targets
+            .iter()
+            .all(|target| self.failure(target).is_some_and(left_out));
         let mut statuses = group.targets.iter().map(|target| {
             self.status
                 .get(target)
@@ -171,7 +180,7 @@ impl DeliveryReport {
         statuses
             .find(|status| match *status {
                 DELIVERED | REFUSED => false,
-                MAIL_LOOP => only_looped,
+                MAIL_LOOP | NOT_PASSED_ON => nobody_else,
                 _ => true,
             })
             .unwrap_or(if refused { REFUSED } else { DELIVERED })
@@ -186,17 +195,24 @@ impl DeliveryReport {
     fn partly_reached(&self, group: &RecipientGroup) -> bool {
         let reached = |target: &String| self.reached(target) || self.looped(target);
         group.targets.iter().any(reached)
-            && ![DELIVERED, MAIL_LOOP].contains(&self.group_status(group))
+            && ![DELIVERED, MAIL_LOOP, NOT_PASSED_ON].contains(&self.group_status(group))
     }
 
     /// The reply when the message reached nobody: temporary while any target
     /// might still be reached.
     pub(super) fn refusal(&self) -> &'static str {
         self.again.unwrap_or_else(|| {
-            [SHUTTING_DOWN, OVER_QUOTA, TEMPORARY_FAILURE, REFUSED]
-                .into_iter()
-                .find(|status| self.status.values().any(|found| found == status))
-                .unwrap_or(MAIL_LOOP)
+            [
+                SHUTTING_DOWN,
+                OVER_QUOTA,
+                TEMPORARY_FAILURE,
+                NOT_PASSED_ON_YET,
+                REFUSED,
+                NOT_PASSED_ON,
+            ]
+            .into_iter()
+            .find(|status| self.status.values().any(|found| found == status))
+            .unwrap_or(MAIL_LOOP)
         })
     }
 }
@@ -361,6 +377,13 @@ impl Session {
             } else {
                 String::new()
             };
+            if forwarded && let Some(status) = self.held_back(data, auth, rcpt).await {
+                // Nothing shows that the sender's address is theirs, so the
+                // client has to keep what may still be passed on.
+                report.untold |= status == NOT_PASSED_ON_YET;
+                report.failed(rcpt, status);
+                continue;
+            }
             if forwarded && arc_sealed.is_none() {
                 match self.arc_seal(data).await {
                     Ok(sealed) => arc_sealed = Some(sealed),
@@ -504,11 +527,7 @@ impl Session {
             // out of the header, since the From address may be an alias.
             format!("Authentication-Results: {host}; auth=pass\r\n")
         } else {
-            let scope = if self.service == SmtpService::Lmtp {
-                AuthenticationScope::HandedOver
-            } else {
-                AuthenticationScope::Direct
-            };
+            let scope = self.authentication_scope();
             auth.header(
                 host,
                 scope,
@@ -574,6 +593,10 @@ impl Session {
                 // A loop is for the administrator to end. The log has it; a
                 // stranger who writes to the address did nothing wrong.
                 if status == MAIL_LOOP && self.authenticated_user.is_none() {
+                    return None;
+                }
+                // Nothing shows that the address is the sender's.
+                if status == NOT_PASSED_ON {
                     return None;
                 }
                 (status != DELIVERED).then(|| FailedRecipient {
@@ -1228,6 +1251,28 @@ impl Session {
             }
             return 0;
         }
+        let mut allowed = Vec::with_capacity(addresses.len());
+        for address in addresses {
+            let Some(status) = self.held_back(data, auth, address).await else {
+                allowed.push(address);
+                continue;
+            };
+            let facts = Facts {
+                recipient: Some(address.clone()),
+                via: Some(rcpt.to_string()),
+                ..Default::default()
+            };
+            let reason = match status {
+                NOT_PASSED_ON => {
+                    "Neither DKIM nor SPF shows that the message is from the domain in its From address"
+                }
+                _ => "DNS did not answer, so it is not known where the message is from",
+            };
+            self.record("not_forwarded", facts, Some(reason.to_string()));
+        }
+        if allowed.is_empty() {
+            return 0;
+        }
         // Redirected mail is forwarded mail: ARC-seal it like an alias.
         let sealed = match self.arc_seal(data).await {
             Ok(sealed) => sealed,
@@ -1240,7 +1285,7 @@ impl Session {
         let body = [marker.as_bytes(), sealed.as_slice()].concat();
         let sign_as = self.sign_as(auth);
         let mut sent = 0;
-        for address in addresses {
+        for address in allowed {
             session_log!(self, "info", "sieve_redirect", { "message_id": self.message_id, "rcpt": rcpt, "to": address });
             if self
                 .queue_remote(
@@ -1542,6 +1587,14 @@ impl Session {
             .flatten()
     }
 
+    /// How much this service can say about where the message comes from.
+    pub(super) fn authentication_scope(&self) -> AuthenticationScope {
+        match self.service {
+            SmtpService::Lmtp => AuthenticationScope::HandedOver,
+            _ => AuthenticationScope::Direct,
+        }
+    }
+
     /// Queue the message for a recipient elsewhere. `via` is the address that
     /// forwards it there.
     async fn queue_remote(
@@ -1748,6 +1801,11 @@ mod tests {
             (&[MAIL_LOOP, REFUSED, OVER_QUOTA], OVER_QUOTA, true),
             (&[REFUSED, OVER_QUOTA], OVER_QUOTA, false),
             (&[DELIVERED, TEMPORARY_FAILURE], TEMPORARY_FAILURE, true),
+            (&[DELIVERED, NOT_PASSED_ON], DELIVERED, false),
+            (&[MAIL_LOOP, DELIVERED, NOT_PASSED_ON], DELIVERED, false),
+            (&[NOT_PASSED_ON, NOT_PASSED_ON], NOT_PASSED_ON, false),
+            (&[NOT_PASSED_ON, OVER_QUOTA], OVER_QUOTA, false),
+            (&[DELIVERED, NOT_PASSED_ON_YET], NOT_PASSED_ON_YET, true),
         ] {
             for start in 0..statuses.len() {
                 let targets: Vec<String> = (0..statuses.len()).map(|n| format!("t{n}@x")).collect();

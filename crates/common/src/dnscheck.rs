@@ -404,25 +404,81 @@ fn in_cloudflare(ip: IpAddr) -> bool {
     }
 }
 
+/// Whose a name is.
+enum Named {
+    This,
+    Another,
+    /// DNS answered, but there is nothing to compare with, and why.
+    Unknown(String),
+}
+
 /// Whether `name` is this server: the same name, or one resolving to an
 /// address the host name also resolves to. The error is why there is no
 /// telling.
 async fn names_this_server(dns: &impl Dns, host: &Host, name: &str) -> Result<bool, String> {
+    match whose(dns, host, name).await? {
+        Named::This => Ok(true),
+        Named::Another => Ok(false),
+        Named::Unknown(reason) => Err(reason),
+    }
+}
+
+/// The error is a lookup that failed.
+async fn whose(dns: &impl Dns, host: &Host, name: &str) -> Result<Named, String> {
     if name == host.name {
-        return Ok(true);
+        return Ok(Named::This);
     }
     match (&host.addresses, dns.ips(name).await) {
-        (Lookup::Missing, _) | (_, Lookup::Missing) => Ok(false),
+        (Lookup::Missing, _) | (_, Lookup::Missing) => Ok(Named::Another),
         (Lookup::Found(_), Lookup::Found(theirs)) => {
             if theirs.iter().any(|ip| host.has(*ip)) {
-                return Ok(true);
+                return Ok(Named::This);
             }
-            host.hidden().map_or(Ok(false), Err)
+            Ok(host.hidden().map_or(Named::Another, Named::Unknown))
         }
         (Lookup::Failed(_), _) | (_, Lookup::Failed(_)) => Err(format!(
             "Could not resolve {name} to see whether it is this server."
         )),
     }
+}
+
+/// Who takes mail for a domain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Served {
+    /// This server only, or none at all.
+    Here,
+    /// Another server, or one that cannot be told from another. The text is
+    /// why.
+    Elsewhere(String),
+}
+
+/// Whether every server that takes mail for `domain` is this one. The error
+/// is a lookup that failed.
+pub async fn served_by(dns: &impl Dns, domain: &str, host: &Host) -> Result<Served, String> {
+    let servers: Vec<String> = match dns.mx(domain).await {
+        // An empty name is a null MX (RFC 7505).
+        Lookup::Found(records) => records.into_iter().map(|(_, name)| name).collect(),
+        Lookup::Missing => match dns.ips(domain).await {
+            Lookup::Found(_) => vec![domain.to_string()],
+            Lookup::Missing => Vec::new(),
+            Lookup::Failed(error) => return Err(error),
+        },
+        Lookup::Failed(error) => return Err(error),
+    };
+    for name in servers.iter().filter(|name| !name.is_empty()) {
+        match whose(dns, host, name).await? {
+            Named::This => {}
+            Named::Another => {
+                return Ok(Served::Elsewhere(format!("{name} is another server.")));
+            }
+            Named::Unknown(reason) => {
+                return Ok(Served::Elsewhere(format!(
+                    "It is not known whether {name} is this server. {reason}"
+                )));
+            }
+        }
+    }
+    Ok(Served::Here)
 }
 
 async fn check_mx(dns: &impl Dns, domain: &str, host: &Host) -> Verdict {
@@ -1206,6 +1262,63 @@ mod tests {
             purpose: "DKIM",
         });
         records
+    }
+
+    #[tokio::test]
+    async fn who_takes_mail_for_a_domain() {
+        let mx = |names: &[&str]| {
+            let mut dns = FakeDns::default()
+                .ips(HOST, &["192.0.2.1", "2001:db8::1"])
+                .ips("alias.example.net", &["192.0.2.1"])
+                .ips("gateway.example.net", &["192.0.2.9"]);
+            let records = names.iter().map(|name| (10, name.to_string()));
+            if !names.is_empty() {
+                dns.mx.insert("example.com".into(), records.collect());
+            }
+            dns
+        };
+        for (dns, expected) in [
+            (mx(&[HOST]), Some(true)),
+            (mx(&[HOST, "alias.example.net"]), Some(true)),
+            (mx(&["gateway.example.net"]), Some(false)),
+            (mx(&["gateway.example.net", HOST]), Some(false)),
+            (mx(&[HOST, "gateway.example.net"]), Some(false)),
+            (mx(&["gone.example.net"]), Some(false)),
+            // No server at all.
+            (mx(&[""]), Some(true)),
+            (mx(&[]), Some(true)),
+            // The domain's own address (RFC 5321 section 5.1).
+            (mx(&[]).ips("example.com", &["192.0.2.9"]), Some(false)),
+            (mx(&[]).ips("example.com", &["192.0.2.1"]), Some(true)),
+            (mx(&[HOST]).broken("example.com"), None),
+            (mx(&["x.example.net"]).broken("x.example.net"), None),
+        ] {
+            let host = Host::resolve(&dns, HOST).await;
+            let served = served_by(&dns, "example.com", &host).await;
+            let here = served.ok().map(|served| served == Served::Here);
+            assert_eq!(here, expected, "{:?}", dns.mx);
+        }
+
+        // The server's own name leads to a private address from here: another
+        // name may be this server or not. That is no failure of DNS, and the
+        // check of the records says that it does not know.
+        let inside = |names: &[&str]| mx(names).ips(HOST, &["10.0.0.5"]);
+        for (dns, here, status) in [
+            (inside(&[HOST]), true, Status::Ok),
+            (inside(&["gateway.example.net"]), false, Status::Unknown),
+            (
+                inside(&["mx.example.net"]).ips("mx.example.net", &["10.0.0.5"]),
+                true,
+                Status::Ok,
+            ),
+        ] {
+            let host = Host::resolve(&dns, HOST).await;
+            match served_by(&dns, "example.com", &host).await.unwrap() {
+                Served::Here => assert!(here, "{:?}", dns.mx),
+                Served::Elsewhere(why) => assert!(!here && why.contains("10.0.0.5"), "{why}"),
+            }
+            assert_eq!(check_mx(&dns, "example.com", &host).await.status, status);
+        }
     }
 
     /// A zone that publishes exactly what is suggested.

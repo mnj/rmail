@@ -9,7 +9,7 @@ use rmail_common::outbound::QueueOptions;
 use rmail_common::tracking::{TrackingEvent, new_tracking_id};
 
 use super::Session;
-use super::delivery::{DeliveryReport, REFUSED};
+use super::delivery::{DeliveryReport, NOT_PASSED_ON, REFUSED};
 use crate::SmtpService;
 use crate::protocol::{Command as SmtpCommand, parse_mail_from_args, parse_rcpt_to_args};
 use crate::trace::emit_tracking;
@@ -157,7 +157,7 @@ impl Session {
             let Some(status) = report.failure(rcpt) else {
                 continue;
             };
-            let outcome = if status == REFUSED {
+            let outcome = if [REFUSED, NOT_PASSED_ON].contains(&status) {
                 Outcome::Refused
             } else if taken && !lmtp {
                 // The client will not send it again.

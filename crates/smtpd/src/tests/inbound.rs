@@ -19,6 +19,8 @@ struct Fixture {
     enforce_dmarc: bool,
     /// TLS-protected, so AUTH is offered.
     encrypted: bool,
+    /// The name the client gives.
+    helo: &'static str,
 }
 
 const AUTH_USER: &str = "AUTH PLAIN AHVzZXJAZXhhbXBsZS50ZXN0AHBhc3N3b3Jk\r\n";
@@ -39,6 +41,7 @@ impl Fixture {
             service: SmtpService::Mta,
             enforce_dmarc: false,
             encrypted: false,
+            helo: "client.test",
         }
     }
 
@@ -88,12 +91,12 @@ impl Fixture {
     /// Send the commands after the greeting (EHLO or LHLO is added, and QUIT)
     /// and return every reply.
     async fn run(&self, commands: impl AsRef<[u8]>) -> Vec<String> {
-        let hello: &[u8] = if self.service == SmtpService::Lmtp {
-            b"LHLO client.test\r\n"
-        } else {
-            b"EHLO client.test\r\n"
+        let hello = match self.service {
+            SmtpService::Lmtp => "LHLO",
+            _ => "EHLO",
         };
-        let input = [hello, commands.as_ref(), b"QUIT\r\n"].concat();
+        let hello = format!("{hello} {}\r\n", self.helo);
+        let input = [hello.as_bytes(), commands.as_ref(), b"QUIT\r\n"].concat();
         let (client, server) = duplex(64 * 1024);
         let server = tokio::spawn(process_stream(
             Box::new(server),
