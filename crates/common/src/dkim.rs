@@ -99,10 +99,29 @@ pub const SIGNED_HEADERS: &[&str] = &[
 pub const SIGNED_IF_PRESENT: &[&str] = &[
     "Reply-To",
     "Cc",
+    "Content-Transfer-Encoding",
     "In-Reply-To",
     "References",
     "List-Unsubscribe",
     "List-Unsubscribe-Post",
+];
+
+/// Headers a message has one of, and that say who wrote it, to whom, and what
+/// is read. (A second MIME-Version says nothing.) A DKIM signature lists them
+/// once more than the message has them, so that a second one breaks it
+/// (RFC 6376 section 8.15). Servers on the way add none of these. What they do
+/// add (Received, List-*, Resent-*, other signatures and results) is not in
+/// any of these lists, or not listed twice.
+const SIGNED_ONCE_MORE: &[&str] = &[
+    "From",
+    "To",
+    "Cc",
+    "Subject",
+    "Date",
+    "Message-ID",
+    "Reply-To",
+    "Content-Type",
+    "Content-Transfer-Encoding",
 ];
 
 /// Headers covered by ARC-Message-Signature: the DKIM set plus any
@@ -120,27 +139,52 @@ pub const ARC_SIGNED_HEADERS: &[&str] = &[
 ];
 
 /// The headers to sign in `message`: all of `always`, and those of
-/// [`SIGNED_IF_PRESENT`] that it has.
+/// [`SIGNED_IF_PRESENT`] that it has, but none that [`has_blank_after_name`].
 pub(crate) fn headers_to_sign(always: &[&'static str], message: &[u8]) -> Vec<&'static str> {
-    let present = |name: &str| {
-        message
-            .split(|byte| *byte == b'\n')
-            .take_while(|line| !(line.is_empty() || *line == b"\r"))
-            .any(|line| {
-                line.iter()
-                    .position(|byte| *byte == b':')
-                    .is_some_and(|colon| {
-                        line[..colon]
-                            .trim_ascii_end()
-                            .eq_ignore_ascii_case(name.as_bytes())
-                    })
-            })
-    };
     always
         .iter()
-        .chain(SIGNED_IF_PRESENT.iter().filter(|name| present(name)))
+        .chain(SIGNED_IF_PRESENT.iter().filter(|name| has(message, name)))
+        .filter(|name| !has_blank_after_name(message, name))
         .copied()
         .collect()
+}
+
+/// The names in a DKIM signature of `message`, apart from more of those it has
+/// several of: [`headers_to_sign`], and those of [`SIGNED_ONCE_MORE`] that it
+/// has a second time.
+pub(crate) fn headers_to_name(message: &[u8]) -> Vec<&'static str> {
+    let mut names = headers_to_sign(SIGNED_HEADERS, message);
+    let more = SIGNED_ONCE_MORE.iter().filter(|name| has(message, name));
+    names.extend(more.filter(|name| !has_blank_after_name(message, name)));
+    names
+}
+
+/// Whether there is something between the name and the colon of one of the
+/// fields called `name`. mail-auth does not find it then, and others do, so
+/// they would check something else than was signed.
+pub(crate) fn has_blank_after_name(message: &[u8], name: &str) -> bool {
+    crate::trace_headers::fields(message).any(|field| {
+        memchr::memchr(b':', field).is_some_and(|colon| {
+            let written = &field[..colon];
+            written.len() != name.len()
+                && written.trim_ascii().eq_ignore_ascii_case(name.as_bytes())
+        })
+    })
+}
+
+fn has(message: &[u8], name: &str) -> bool {
+    message
+        .split(|byte| *byte == b'\n')
+        .take_while(|line| !(line.is_empty() || *line == b"\r"))
+        .any(|line| {
+            line.iter()
+                .position(|byte| *byte == b':')
+                .is_some_and(|colon| {
+                    line[..colon]
+                        .trim_ascii_end()
+                        .eq_ignore_ascii_case(name.as_bytes())
+                })
+        })
 }
 
 static DATABASE: RwLock<Option<PathBuf>> = RwLock::new(None);
