@@ -136,6 +136,7 @@ async fn run() -> Result<()> {
     let startup = Startup::from_environment("classifier")?;
     let config = startup.load_config()?;
     // The models can take minutes to load; a reload asked for meanwhile waits.
+    // A stop ends the process at once then: there is nothing to finish yet.
     startup.ready();
     let mail_root = PathBuf::from(&config.global.mail_root);
     let socket = config.classifier_socket();
@@ -172,10 +173,11 @@ async fn run() -> Result<()> {
         }
     });
 
+    let stop = rmail_common::runtime::shutdown_signal()?;
     let poll_shared = shared.clone();
     let poller = tokio::spawn(async move { poll_loop(poll_shared).await });
     rmail_common::heartbeat::spawn(&mail_root, "classifier");
-    rmail_common::runtime::wait_for_shutdown_signal().await?;
+    stop.await?;
     classifier_log!("info", "shutdown_requested", {});
     poller.abort();
     Ok(())

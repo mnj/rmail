@@ -1015,8 +1015,9 @@ async fn run() -> Result<()> {
         );
     }
     rmail_common::heartbeat::spawn(&mail_root, "web");
+    let stop = rmail_common::runtime::shutdown_signal()?;
     startup.ready();
-    rmail_common::runtime::wait_for_shutdown_signal().await?;
+    stop.await?;
     web_log!("info", "shutdown_requested", { "active_requests": shutdown.active_sessions() });
     state.checkup.stop();
     shutdown.request();

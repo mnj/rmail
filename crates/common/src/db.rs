@@ -261,14 +261,18 @@ pub fn restrict_permissions_or_warn(path: &Path) {
 /// Create the tables, or add what a database from an earlier version lacks.
 /// Every service does this when it starts.
 pub fn init_db<P: AsRef<Path>>(path: P) -> Result<()> {
-    let conn = Connection::open(path)?;
+    let mut conn = Connection::open(path)?;
     let journal: String = conn.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
     if journal != "wal" {
         conn.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))?;
     }
-    crate::sqlite_pool::complete_schema(&conn, ensure_schema)
+    crate::startup::report_work(&mut conn, |conn| {
+        crate::sqlite_pool::complete_schema(conn, ensure_schema)
+    })
 }
 
+/// What is added here may take longer than systemd allows for a start, as long
+/// as SQLite does the work: see [`crate::startup::report_work`].
 fn ensure_schema(conn: &rusqlite::Connection) -> Result<()> {
     conn.execute_batch(
         r#"

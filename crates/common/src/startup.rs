@@ -14,6 +14,7 @@
 
 use std::cell::Cell;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -40,6 +41,7 @@ pub struct Startup {
 impl Startup {
     /// `service` is its name in the settings and the log.
     pub fn new(service: &'static str, config_path: &str) -> Result<Self> {
+        STARTING.store(true, Ordering::Relaxed);
         Ok(Self {
             service,
             config_path: config_path.to_string(),
@@ -154,7 +156,10 @@ impl Startup {
             ),
             Some(DiskFull) => format!("there is no room on the disk of the database {db}"),
             Some(SystemIoFailure) => {
-                format!("the disk of the database {db} reports errors; see `sudo dmesg`")
+                format!(
+                    "the database {db} cannot be read or written: its disk is full, or reports \
+                     errors. `df -h` and `sudo dmesg` show which"
+                )
             }
             _ => return error,
         };
@@ -167,9 +172,49 @@ impl Startup {
     }
 }
 
+/// Whether this process is a service that is not ready yet.
+static STARTING: AtomicBool = AtomicBool::new(false);
+/// How often systemd hears that an update of the tables goes on, and how long
+/// it then waits for the next word.
+const WORKING_EVERY: Duration = Duration::from_secs(30);
+const WORKING_FOR: Duration = Duration::from_secs(5 * 60);
+
+/// Do `work`. While this service starts, tell systemd as long as `conn` gets
+/// on with it. Without that, an update of large tables that takes longer than
+/// `TimeoutStartSec` would be ended, and begin again, without end.
+pub(crate) fn report_work<T>(
+    conn: &mut rusqlite::Connection,
+    work: impl FnOnce(&rusqlite::Connection) -> Result<T>,
+) -> Result<T> {
+    if STARTING.load(Ordering::Relaxed) {
+        let message = format!("EXTEND_TIMEOUT_USEC={}", WORKING_FOR.as_micros());
+        // One that is lost is followed by another.
+        let tell = move || drop(notify(&message));
+        conn.progress_handler(10_000, Some(at_intervals(WORKING_EVERY, tell)))?;
+    }
+    let done = work(conn);
+    conn.progress_handler(0, None::<fn() -> bool>)?;
+    done
+}
+
+/// For SQLite, which calls it again and again while it works: `tell` each time
+/// that `every` has passed.
+fn at_intervals(every: Duration, tell: impl Fn()) -> impl FnMut() -> bool {
+    let mut told = Instant::now();
+    move || {
+        if told.elapsed() >= every {
+            told = Instant::now();
+            tell();
+        }
+        // Do not stop.
+        false
+    }
+}
+
 /// Tell systemd that `service` has started: its listeners are open, and a
-/// reload no longer ends it.
+/// reload or a stop is handled in order.
 pub fn notify_ready(service: &'static str) {
+    STARTING.store(false, Ordering::Relaxed);
     if let Err(error) = notify("READY=1") {
         crate::structured_log!("warn", service, "systemd_not_notified", {
             "error": format!("{error:#}"),
@@ -290,6 +335,8 @@ mod tests {
             (ffi::SQLITE_READONLY, "have to belong to the user"),
             (ffi::SQLITE_FULL, "no room"),
             (ffi::SQLITE_IOERR, "dmesg"),
+            // Seen when the disk was full: there was no room for the -shm file.
+            (ffi::SQLITE_IOERR_SHMSIZE, "disk is full"),
         ] {
             let said = failure(code);
             assert!(said.contains(advice), "{said}");
@@ -302,6 +349,32 @@ mod tests {
         let error = rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_PROTOCOL);
         let error = rusqlite::Error::SqliteFailure(error, Some("locking protocol".into()));
         assert!(is_busy(&error.into()));
+    }
+
+    #[test]
+    fn systemd_hears_of_long_work() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        let count = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let work = |conn: &Connection| -> i64 {
+            conn.query_row(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100000)
+                 SELECT COUNT(*) FROM n",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        for (every, heard) in [(DATABASE_WAIT, false), (Duration::ZERO, true)] {
+            let counter = count.clone();
+            let tell = move || {
+                counter.fetch_add(1, Ordering::Relaxed);
+            };
+            conn.progress_handler(1000, Some(at_intervals(every, tell)))
+                .unwrap();
+            // The work is not disturbed by it.
+            assert_eq!(work(&conn), 100_000);
+            assert_eq!(count.load(Ordering::Relaxed) > 0, heard);
+        }
     }
 
     #[test]

@@ -248,8 +248,9 @@ async fn run() -> Result<()> {
     )?;
 
     rmail_common::heartbeat::spawn(std::path::Path::new(&cfg.global.mail_root), "smtpd");
+    let stop = rmail_common::runtime::shutdown_signal()?;
     startup.ready();
-    rmail_common::runtime::wait_for_shutdown_signal().await?;
+    stop.await?;
     smtp_log!("info", "shutdown_requested", { "active_sessions": shutdown.active_sessions() });
     shutdown.request();
     while let Some(result) = listeners.join_next().await {

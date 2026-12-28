@@ -2435,8 +2435,7 @@ fn take_restart_request(file: &str) -> Result<Vec<&'static str>> {
 
 fn apply_restart_request(file: &str) -> Result<()> {
     let units = take_restart_request(file)?;
-    run_systemctl_for_all("restart", &units, false)?;
-    confirm_running(&units)
+    start_together("restart", &units)
 }
 
 /// A certificate in a new place needs one restart of the TLS services; offer it
@@ -2468,11 +2467,10 @@ fn restart_for_tls() -> Result<()> {
 
 fn run_service_action(action: &str, opts: ServiceCommandOptions) -> Result<()> {
     let units = selected_units(&opts, action == "stop")?;
-    run_systemctl_for_all(action, &units, opts.dry_run)?;
     if action == "stop" || opts.dry_run {
-        return Ok(());
+        return run_systemctl(action, &units, opts.dry_run);
     }
-    confirm_running(&units)
+    start_together(action, &units)
 }
 
 /// Whether `units`, started just now, still run. systemd reports success when
@@ -2503,7 +2501,7 @@ fn not_running(units: &[&str], active: impl Fn(&str) -> bool) -> Option<String> 
     }
     let journal: Vec<String> = stopped.iter().map(|unit| format!("-u {unit}")).collect();
     Some(format!(
-        "started, but not running: {}. To see why: sudo journalctl -n 30 {}",
+        "not running: {}. To see why: sudo journalctl -n 30 {}",
         stopped.join(", "),
         journal.join(" ")
     ))
@@ -2588,53 +2586,38 @@ fn reload_services(opts: ServiceCommandOptions) -> Result<()> {
             }
         }
     }
-    run_systemctl_for_all("restart", &restarted, false)?;
-    confirm_running(&restarted)
+    start_together("restart", &restarted)
 }
 
-/// Do `action` to all `units`. One that fails, because it cannot start for
-/// example, does not keep the others from their turn.
-fn run_systemctl_for_all(action: &str, units: &[&str], dry_run: bool) -> Result<()> {
-    each_unit(units, |unit| run_systemctl(action, unit, dry_run))
+/// Start or restart `units`, all at the same time: each can take a minute, and
+/// one that cannot start keeps no other from starting.
+fn start_together(action: &str, units: &[&str]) -> Result<()> {
+    let result = run_systemctl(action, units, false);
+    // First, as it says which of them do not run.
+    confirm_running(units)?;
+    result
 }
 
-fn each_unit(units: &[&str], mut run: impl FnMut(&str) -> Result<()>) -> Result<()> {
-    let mut failed = Vec::new();
-    let mut errors = Vec::new();
-    for unit in units {
-        if let Err(error) = run(unit) {
-            failed.push(format!("-u {unit}"));
-            errors.push(format!("{error:#}"));
-        }
-    }
-    if failed.is_empty() {
+fn run_systemctl(action: &str, units: &[&str], dry_run: bool) -> Result<()> {
+    if units.is_empty() {
         return Ok(());
     }
-    anyhow::bail!(
-        "{}. To see why: sudo journalctl -n 30 {}",
-        errors.join("; "),
-        failed.join(" ")
-    )
-}
-
-fn run_systemctl(action: &str, unit: &str, dry_run: bool) -> Result<()> {
+    let names = units.join(" ");
     if dry_run {
-        println!("systemctl {action} {unit}");
+        println!("systemctl {action} {names}");
         return Ok(());
     }
     let status = Command::new("systemctl")
         .arg(action)
-        .arg(unit)
+        .args(units)
         .status()
-        .map_err(|e| anyhow::anyhow!("failed to run systemctl {action} {unit}: {e}"))?;
-    if status.success() {
-        println!("{action} {unit}: ok");
-        Ok(())
-    } else {
-        Err(anyhow::anyhow!(
-            "systemctl {action} {unit} exited with {status}"
-        ))
-    }
+        .with_context(|| format!("running systemctl {action} {names}"))?;
+    anyhow::ensure!(
+        status.success(),
+        "systemctl {action} {names} exited with {status}"
+    );
+    println!("{action} {names}: ok");
+    Ok(())
 }
 
 fn run_settings(
@@ -3063,26 +3046,9 @@ mod message_tests {
         assert_eq!(not_running(&units, |_| true), None);
         assert_eq!(
             not_running(&units, |unit| unit != "rmail_web.service").unwrap(),
-            "started, but not running: rmail_web.service. \
+            "not running: rmail_web.service. \
              To see why: sudo journalctl -n 30 -u rmail_web.service"
         );
-    }
-
-    #[test]
-    fn a_service_that_does_not_start_keeps_no_other_from_starting() {
-        let units = ["rmail_smtpd.service", "rmail_imapd.service"];
-        let mut asked = Vec::new();
-        let result = each_unit(&units, |unit| {
-            asked.push(unit.to_string());
-            anyhow::ensure!(unit != "rmail_smtpd.service", "{unit} failed");
-            Ok(())
-        });
-        assert_eq!(asked, units);
-        assert_eq!(
-            result.unwrap_err().to_string(),
-            "rmail_smtpd.service failed. To see why: sudo journalctl -n 30 -u rmail_smtpd.service"
-        );
-        assert!(each_unit(&units, |_| Ok(())).is_ok());
     }
 
     #[test]
@@ -3174,7 +3140,7 @@ mod packaging_tests {
     fn a_start_may_wait_for_the_database_and_is_tried_again() {
         for name in RMAIL_SYSTEMD_UNITS {
             let text = unit(name);
-            for line in ["Type=notify", "Restart=on-failure"] {
+            for line in ["Type=notify", "NotifyAccess=all", "Restart=on-failure"] {
                 assert!(has(&text, line), "{name} needs {line}");
             }
             let value = |key: &str| {

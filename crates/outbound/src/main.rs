@@ -485,7 +485,7 @@ async fn run() -> anyhow::Result<()> {
     let tls_report_handle = tls_report_setup
         .map(|(db_path, hostname)| tokio::spawn(tls_report_task(base.clone(), db_path, hostname)));
     let mut deliveries = JoinSet::new();
-    let shutdown_signal = rmail_common::runtime::wait_for_shutdown_signal();
+    let shutdown_signal = rmail_common::runtime::shutdown_signal()?;
     tokio::pin!(shutdown_signal);
     let connections = ConnectionPool::new(max_idle_per_destination, max_idle_connections);
     rmail_common::heartbeat::spawn(&base, "outbound");

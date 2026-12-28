@@ -506,10 +506,12 @@ more. `sudo fuser -v /opt/rmail/config/rmail.db` shows which programs have the d
 the rMail services there should be none.
 
 systemd calls a service started when its ports are open. So `systemctl start` and `rmail_ctl service
-restart` return only then, or with an error, and may take that minute. After five minutes systemd
-ends a start and tries again. `systemctl edit` can change this limit (`TimeoutStartSec`), but it has
-to stay well above a minute. In units of your own, use `Type=notify` or `Type=simple`; the services
-work with both.
+restart` return only then, or with an error, and may take that minute. At boot, a database that is in
+use keeps `multi-user.target`, and what waits for it, from being reached for as long. After five
+minutes systemd ends a start and tries again, but not while the service updates large tables.
+`systemctl edit` can change this limit (`TimeoutStartSec`), but it has to stay well above a minute.
+In units of your own, use `Type=notify` with `NotifyAccess=all`, or `Type=simple`; the services work
+with both.
 
 Nothing is waited for when waiting would not help. The service then ends at once, and the last line
 in its log says what to do:

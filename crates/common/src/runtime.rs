@@ -168,22 +168,25 @@ impl GracefulShutdown {
     }
 }
 
-pub async fn wait_for_shutdown_signal() -> Result<()> {
+/// Handle SIGTERM and Ctrl-C from this call on, which end the process at once
+/// before it. Wait for one of them with what it returns. A service calls this
+/// before it says that it is ready.
+pub fn shutdown_signal() -> Result<impl Future<Output = Result<()>>> {
     #[cfg(unix)]
-    {
-        let mut terminate =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                .context("installing SIGTERM handler")?;
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .context("installing the SIGTERM handler")?;
+    Ok(async move {
+        #[cfg(unix)]
         tokio::select! {
             result = tokio::signal::ctrl_c() => result.context("waiting for Ctrl-C")?,
             _ = terminate.recv() => {},
         }
-    }
-    #[cfg(not(unix))]
-    tokio::signal::ctrl_c()
-        .await
-        .context("waiting for Ctrl-C")?;
-    Ok(())
+        #[cfg(not(unix))]
+        tokio::signal::ctrl_c()
+            .await
+            .context("waiting for Ctrl-C")?;
+        Ok(())
+    })
 }
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
