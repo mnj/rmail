@@ -24,7 +24,8 @@ use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 use crate::backup_rotation;
-use crate::replace_dir::{self, Replacement, UNFINISHED, step, unused};
+use crate::replace_dir::{self, ASIDE, Replacement, UNFINISHED, step, unused};
+use crate::restored::{self, Renewed};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
@@ -101,6 +102,22 @@ impl std::fmt::Display for Damaged {
     }
 }
 
+/// An account on legal hold is not replaced.
+#[derive(Debug)]
+pub struct OnHold(pub String);
+
+impl std::fmt::Display for OnHold {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} is on legal hold, so its mail is not exchanged",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for OnHold {}
+
 /// For work nobody looks at.
 fn unwatched(_: Phase, _: u64) -> Result<()> {
     Ok(())
@@ -120,7 +137,8 @@ type Reader = Box<dyn Read>;
 /// zstd level 3: about gzip's ratio or better, several times faster.
 const ZSTD_LEVEL: i32 = 3;
 
-/// Whether `path` is a SQLite database (by its header).
+/// Whether `path` is a SQLite database (by its header). Not for one that this
+/// process has open: it would lose its locks.
 fn is_sqlite(path: &Path) -> bool {
     let mut magic = [0u8; 16];
     File::open(path)
@@ -133,11 +151,9 @@ fn skipped_name(name: &str) -> bool {
     name.ends_with("-wal") || name.ends_with("-shm") || name.ends_with("-journal")
 }
 
-/// What a restore adds to the name of what it replaced, followed by the time;
-/// in the mail root, the directory with what was there.
-const ASIDE: &str = ".before-restore-";
-/// The same while the exchange is not complete: neither name says that
-/// anything can be deleted, should the restore be killed then.
+/// What a restore adds to the name of what it replaces while the exchange is
+/// not complete, in the place of [`ASIDE`]: neither name says that anything can
+/// be deleted, should the restore be killed then.
 const SWAPPING_OLD: &str = ".swapping-old-";
 const SWAPPING_NEW: &str = ".swapping-new-";
 
@@ -232,11 +248,14 @@ fn add_tree(
         }
         let path = entry.path();
         let target = prefix.join(text);
-        // Nor an account that is being restored: `mail/<domain>/<user>/…`,
-        // only there, because users choose names further down.
-        let restoring =
-            prefix.components().count() == 3 && replace_dir::is_unfinished(text) && kind.is_dir();
-        if path == making.scratch || restoring {
+        // Nor an account that is being restored, or that a restore moved
+        // aside: with them, every backup would be larger by a whole account
+        // for each restore there ever was. `mail/<domain>/<user>/…`, only
+        // there, because users choose names further down.
+        let beside = prefix.components().count() == 3
+            && (replace_dir::is_unfinished(text) || replace_dir::is_aside(text))
+            && kind.is_dir();
+        if path == making.scratch || beside {
             continue;
         }
         if kind.is_dir() {
@@ -670,6 +689,13 @@ fn unpack(entry: &mut tar::Entry<'_, Reader>, target: &Path, summary: &mut Summa
         .with_context(writing)?;
     let bytes = std::io::copy(entry, &mut Writing(&mut file)).with_context(writing)?;
     file.flush().with_context(writing)?;
+    // The time a message arrived.
+    let modified = entry.header().mtime().ok().and_then(|seconds| {
+        std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(seconds))
+    });
+    if let Some(modified) = modified {
+        let _ = file.set_modified(modified);
+    }
     #[cfg(unix)]
     if let Ok(mode) = entry.header().mode() {
         use std::os::unix::fs::PermissionsExt;
@@ -867,8 +893,24 @@ fn replace_server(
             unpacked => unpacked?,
         }
     }
+    read_to_end(archive)?;
     if !has_db {
         bail!("the backup holds no database");
+    }
+    for user in restored::user_dirs(&stage) {
+        let account = user.context("reading what was unpacked")?.join("Maildir");
+        if !account.is_dir() {
+            continue;
+        }
+        let present = mail_root.join(account.strip_prefix(&stage)?);
+        let present = present.is_dir().then_some(present);
+        Renewed::new(&account, present.as_deref())?;
+        // Set since the backup was made, it is not taken off by a restore.
+        if let Some(present) = present
+            && restored::is_held(&present)?
+        {
+            restored::hold(&account)?;
+        }
     }
 
     // A disk can turn out to be full or broken only when the data gets there.
@@ -1051,8 +1093,18 @@ pub fn restore_account_from(
         // An empty account in the place of a full one helps nobody.
         bail!("{account} is not in this backup");
     }
+    // Most of it before others have to wait, and what they do meanwhile is
+    // looked at once they do.
+    let mut renewed = Renewed::new(replacement.path(), dir.is_dir().then_some(&dir))?;
     let aside = format!("{ASIDE}{}", now());
-    summary.moved_aside = replacement.finish(force.then_some(&aside))?;
+    summary.moved_aside = replacement.finish(force.then_some(&aside), &mut |present| {
+        if restored::is_held(present)? {
+            // The mark is in what would be moved aside, which is in no backup
+            // and may be deleted.
+            return Err(OnHold(to.to_string()).into());
+        }
+        renewed.check(present)
+    })?;
     Ok(summary)
 }
 
@@ -1060,15 +1112,22 @@ pub fn restore_account_from(
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Held {
     pub messages: u64,
+    /// When the newest of the messages arrived (Unix seconds).
+    pub newest: Option<i64>,
     pub files: u64,
     pub bytes: u64,
 }
 
 impl Held {
-    fn add(&mut self, path: &Path, bytes: u64) {
+    /// The file of a message has the time it arrived; one after `upto` is
+    /// wrong.
+    fn add(&mut self, path: &Path, bytes: u64, modified: i64, upto: i64) {
         let folder = path.parent().and_then(Path::file_name);
         if folder.is_some_and(|name| name == "cur" || name == "new") {
             self.messages += 1;
+            if modified <= upto {
+                self.newest = self.newest.max(Some(modified));
+            }
         }
         self.files += 1;
         self.bytes += bytes;
@@ -1093,7 +1152,10 @@ pub fn look_for_account(
         watch(Phase::Checking, read)?;
         let path = safe(&entry.path()?)?;
         match path.strip_prefix(&source) {
-            Ok(rest) if entry.header().entry_type().is_file() => held.add(rest, entry.size()),
+            Ok(rest) if entry.header().entry_type().is_file() => {
+                let modified = entry.header().mtime()?.try_into().unwrap_or(i64::MAX);
+                held.add(rest, entry.size(), modified, manifest.created);
+            }
             Ok(_) => {}
             // An account's files are one after the other.
             Err(_) if held.files > 0 => break,
@@ -1105,7 +1167,7 @@ pub fn look_for_account(
 
 /// What there is of `account` now.
 pub fn account_in_place(mail_root: &Path, account: &str) -> Result<Held> {
-    fn count(dir: &Path, held: &mut Held) -> std::io::Result<()> {
+    fn count(dir: &Path, held: &mut Held, now: i64) -> std::io::Result<()> {
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
             // A message moved or expunged in the meantime.
@@ -1113,9 +1175,14 @@ pub fn account_in_place(mail_root: &Path, account: &str) -> Result<Held> {
                 continue;
             };
             if meta.is_dir() {
-                count(&entry.path(), held)?;
+                count(&entry.path(), held, now)?;
             } else if meta.is_file() {
-                held.add(&entry.path(), meta.len());
+                held.add(
+                    &entry.path(),
+                    meta.len(),
+                    std::os::unix::fs::MetadataExt::mtime(&meta),
+                    now,
+                );
             }
         }
         Ok(())
@@ -1123,9 +1190,55 @@ pub fn account_in_place(mail_root: &Path, account: &str) -> Result<Held> {
     let dir = account_dir(mail_root, account)?;
     let mut held = Held::default();
     if dir.is_dir() {
-        count(&dir, &mut held).with_context(|| format!("reading {}", dir.display()))?;
+        count(&dir, &mut held, now()).with_context(|| format!("reading {}", dir.display()))?;
     }
     Ok(held)
+}
+
+/// What a restore has put in the place of something else, and nobody has
+/// deleted since.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MovedAside {
+    /// The account, or `None` for the whole server.
+    pub account: Option<String>,
+    pub path: PathBuf,
+    /// When the restore was (Unix seconds).
+    pub at: i64,
+}
+
+/// All that restores have moved aside in the mail root, the latest first.
+pub fn moved_aside(mail_root: &Path) -> Vec<MovedAside> {
+    let time = |name: &str, before: &str| -> Option<i64> {
+        // With a number after the time when there were two in a second.
+        let rest = name.strip_prefix(before)?.strip_prefix(ASIDE)?;
+        rest.split('-').next()?.parse().ok()
+    };
+    let look = |dir: &Path, before: &str, account: Option<&str>, found: &mut Vec<MovedAside>| {
+        for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+            let at = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| time(name, before));
+            if let Some(at) = at.filter(|_| entry.file_type().is_ok_and(|kind| kind.is_dir())) {
+                found.push(MovedAside {
+                    account: account.map(str::to_string),
+                    path: entry.path(),
+                    at,
+                });
+            }
+        }
+    };
+    let mut found = Vec::new();
+    look(mail_root, "", None, &mut found);
+    for user in restored::user_dirs(mail_root).into_iter().flatten() {
+        let mut names = user.iter().rev().filter_map(OsStr::to_str);
+        if let (Some(user_name), Some(domain)) = (names.next(), names.next()) {
+            let account = format!("{user_name}@{domain}");
+            look(&user, "Maildir", Some(&account), &mut found);
+        }
+    }
+    found.sort_by(|a, b| b.at.cmp(&a.at).then_with(|| a.path.cmp(&b.path)));
+    found
 }
 
 /// The backups in `dir`, newest first: name, when it was written and size.
@@ -2066,5 +2179,419 @@ mod tests {
             ]
         );
         assert!(list(&dir.join("none")).is_err());
+    }
+
+    const DOMAIN: &str = "example.test";
+    const USER: &str = "user@example.test";
+
+    fn deliver(mail: &Path, subject: &str) -> (u64, u64) {
+        let message = format!("Subject: {subject}\r\n\r\nabout {subject}");
+        imap_state::deliver_message(mail, DOMAIN, "user", message.as_bytes()).unwrap()
+    }
+
+    fn add_event(mail: &Path, name: &str) {
+        use crate::dav::store::{self, Kind};
+        let conn = imap_state::open_account(mail, DOMAIN, "user").unwrap();
+        let calendar = store::collections(&conn, Kind::Calendar).unwrap().remove(0);
+        let event = format!(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:x\r\nBEGIN:VEVENT\r\nUID:{name}\r\n\
+             DTSTAMP:20260101T000000Z\r\nDTSTART:20260101T000000Z\r\nSUMMARY:{name}\r\n\
+             END:VEVENT\r\nEND:VCALENDAR\r\n"
+        );
+        store::put(&conn, &calendar, name, &event, &|_| true)
+            .unwrap()
+            .unwrap();
+    }
+
+    /// What programs that use the account remember of it.
+    struct Known {
+        /// By the UIDVALIDITY and UID, whose folder it is of and its subject.
+        messages: Vec<((u64, u64), String)>,
+        validities: std::collections::BTreeMap<String, u64>,
+        state: u64,
+        /// Of calendars and address books, by id.
+        collections: std::collections::BTreeMap<i64, i64>,
+    }
+
+    fn known(mail: &Path) -> Known {
+        use crate::dav::store::{self, Kind};
+        let mut messages = Vec::new();
+        let mut validities = std::collections::BTreeMap::new();
+        for folder in imap_state::list_folders(mail, DOMAIN, "user").unwrap() {
+            let (folder, there) =
+                imap_state::load_folder(mail, DOMAIN, "user", &folder.name).unwrap();
+            validities.insert(folder.name.clone(), folder.uidvalidity);
+            for message in there {
+                let text = fs::read_to_string(&message.path).unwrap();
+                let subject = text.lines().next().unwrap().to_string();
+                messages.push(((folder.uidvalidity, message.uid), subject));
+            }
+        }
+        let conn = imap_state::open_account(mail, DOMAIN, "user").unwrap();
+        let collections = [Kind::Calendar, Kind::AddressBook]
+            .into_iter()
+            .flat_map(|kind| store::collections(&conn, kind).unwrap())
+            .map(|collection| (collection.id, collection.sync_seq))
+            .collect();
+        Known {
+            messages,
+            validities,
+            state: crate::jmap::store::state(&conn).unwrap(),
+            collections,
+        }
+    }
+
+    /// Nothing that a program remembers names something else now, and it is
+    /// told that it has to load everything again.
+    fn nothing_is_mistaken(mail: &Path, before: &Known) {
+        use crate::dav::store::{self, Kind};
+        let after = known(mail);
+        for (id, subject) in &after.messages {
+            let same = before.messages.iter().find(|(known, _)| known == id);
+            assert!(same.is_none(), "{id:?} was {same:?} and is {subject}");
+        }
+        for (folder, validity) in &after.validities {
+            assert!(
+                before
+                    .validities
+                    .get(folder)
+                    .is_none_or(|old| validity > old),
+                "{folder}"
+            );
+        }
+        let conn = imap_state::open_account(mail, DOMAIN, "user").unwrap();
+        let known_up_to = |last: i64| {
+            (0..20)
+                .chain(last - 20..=last)
+                .filter(move |one| *one <= last)
+        };
+        for state in known_up_to(before.state as i64) {
+            let state = u64::try_from(state).unwrap_or(0);
+            for kind in ["Email", "Mailbox", "Thread"] {
+                let changes = crate::jmap::store::changes(&conn, kind, state, None).unwrap();
+                assert!(changes.is_err(), "{kind} since {state}: {changes:?}");
+            }
+        }
+        for kind in [Kind::Calendar, Kind::AddressBook] {
+            for collection in store::collections(&conn, kind).unwrap() {
+                // One that was made since then has another id, and a token names it.
+                if !before.collections.contains_key(&collection.id) {
+                    assert!(before.collections.keys().all(|id| *id < collection.id));
+                    continue;
+                }
+                let last = before.collections.values().copied().max().unwrap();
+                for since in known_up_to(last).filter(|since| *since > 0) {
+                    let changes = store::changes_since(&conn, &collection, since).unwrap();
+                    assert_eq!(changes, None, "{} since {since}", collection.name);
+                }
+            }
+        }
+        // One made now has no id that another one had.
+        let new = store::create(&conn, Kind::Calendar, "made-later", None, &["VEVENT"]).unwrap();
+        assert!(before.collections.keys().all(|known| *known < new.id));
+        store::delete_collection(&conn, &new).unwrap();
+    }
+
+    /// A phone that knows a message by its number deletes the one that has
+    /// that number after the restore: so none may have it.
+    #[test]
+    fn programs_mistake_nothing_after_a_restore() {
+        use crate::dav::store::{self, Kind};
+        let td = tempfile::tempdir().unwrap();
+        let sources = server(&td.path().join("live"));
+        let mail = &sources.mail_root;
+        deliver(mail, "both know");
+        imap_state::append_message(
+            mail,
+            DOMAIN,
+            "user",
+            "Drafts",
+            b"Subject: d\r\n\r\n",
+            vec![],
+        )
+        .unwrap();
+        add_event(mail, "a");
+        crate::jmap::store::sync_account(mail, DOMAIN, "user").unwrap();
+        // One that is not in the index of what is new yet.
+        deliver(mail, "not indexed");
+        let out = td.path().join("full.tar.zst");
+        create_full(&sources, &out).unwrap();
+
+        // The phone goes on for a while.
+        let lost = deliver(mail, "came after the backup");
+        add_event(mail, "b");
+        {
+            let conn = imap_state::open_account(mail, DOMAIN, "user").unwrap();
+            store::create(&conn, Kind::Calendar, "after", None, &["VEVENT"]).unwrap();
+        }
+        let before = known(mail);
+        assert!(before.messages.iter().any(|(id, _)| *id == lost));
+        // The other way to restore, on a copy that this process never opened.
+        let whole = in_dir(&copy_of(&td.path().join("live")));
+
+        let once = restore_account_from(&out, mail, USER, USER, true, &mut unwatched).unwrap();
+        assert_eq!(once.moved_aside.len(), 1);
+        nothing_is_mistaken(mail, &before);
+        let new = deliver(mail, "new");
+        assert_eq!(new.1, lost.1, "the UID is given again");
+        add_event(mail, "c");
+        nothing_is_mistaken(mail, &before);
+        // It goes on as it should: what is new is found, also what was before.
+        crate::jmap::store::sync_account(mail, DOMAIN, "user").unwrap();
+        let conn = crate::jmap::store::open(mail, DOMAIN, "user").unwrap();
+        let indexed: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM jmap_emails WHERE subject IN ('new', 'not indexed')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(indexed, 2);
+        let now = crate::jmap::store::state(&conn).unwrap();
+        deliver(mail, "newer");
+        let changes = crate::jmap::store::changes(&conn, "Email", now, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(changes.created.len(), 1);
+        drop(conn);
+
+        // Again, from the same backup.
+        let between = known(mail);
+        restore_account_from(&out, mail, USER, USER, true, &mut unwatched).unwrap();
+        deliver(mail, "newest");
+        nothing_is_mistaken(mail, &between);
+        nothing_is_mistaken(mail, &before);
+
+        // A whole server, over one that is there and onto an empty disk.
+        restore_full(&out, &whole, true).unwrap();
+        deliver(&whole.mail_root, "new");
+        add_event(&whole.mail_root, "c");
+        nothing_is_mistaken(&whole.mail_root, &before);
+        let empty = in_dir(&td.path().join("empty"));
+        restore_full(&out, &empty, false).unwrap();
+        deliver(&empty.mail_root, "new");
+        let after = known(&empty.mail_root);
+        for (id, subject) in &after.messages {
+            assert!(
+                before.messages.iter().all(|(known, _)| known != id),
+                "{subject}"
+            );
+        }
+    }
+
+    /// What the server keeps by the numbers of messages is still about them.
+    #[test]
+    fn what_is_known_of_messages_stays_with_them() {
+        use crate::classifier_store::{self as classifier, Watermark};
+        let td = tempfile::tempdir().unwrap();
+        let sources = server(&td.path().join("live"));
+        let mail = &sources.mail_root;
+        let (validity, first) = deliver(mail, "a");
+        let index = crate::search_index::SearchIndex::open(mail, DOMAIN, "user").unwrap();
+        let (_, there) = imap_state::load_folder(mail, DOMAIN, "user", "INBOX").unwrap();
+        let files: Vec<_> = there.into_iter().map(|one| (one.uid, one.path)).collect();
+        index.sync("INBOX", validity, &files, 100).unwrap();
+        drop(index);
+        {
+            let store = classifier::open_or_create(mail, DOMAIN, "user").unwrap();
+            let mark = |last_uid| Watermark {
+                uidvalidity: validity,
+                last_uid,
+            };
+            // Copied a moment later, it can know of messages that the backup
+            // does not have.
+            classifier::set_watermark(&store, "INBOX", mark(first + 3)).unwrap();
+            classifier::set_label_mark(&store, mark(first)).unwrap();
+            classifier::put_search_vector(&store, "INBOX", validity, first, "m", &[1.0]).unwrap();
+            classifier::put_search_vector(&store, "INBOX", validity, first + 3, "m", &[1.0])
+                .unwrap();
+            let conn = imap_state::open_account(mail, DOMAIN, "user").unwrap();
+            conn.execute_batch(&format!(
+                "CREATE TABLE draft_choices (uidvalidity INTEGER, uid INTEGER, choice TEXT,
+                     closed_uidvalidity INTEGER, closed_uid INTEGER);
+                 INSERT INTO draft_choices VALUES ({validity}, {first}, 'encrypt', {validity}, 9);"
+            ))
+            .unwrap();
+        }
+        let out = td.path().join("full.tar.zst");
+        create_full(&sources, &out).unwrap();
+        restore_account_from(&out, mail, USER, USER, true, &mut unwatched).unwrap();
+
+        let now = known(mail).validities["INBOX"];
+        assert_ne!(now, validity);
+        let conn = imap_state::open_account(mail, DOMAIN, "user").unwrap();
+        let chosen: (u64, u64) = conn
+            .query_row(
+                "SELECT uidvalidity, closed_uidvalidity FROM draft_choices",
+                [],
+                |row| Ok((row.get::<_, i64>(0)? as u64, row.get::<_, i64>(1)? as u64)),
+            )
+            .unwrap();
+        assert_eq!(chosen, (now, now));
+        let store = classifier::open_existing(mail, DOMAIN, "user")
+            .unwrap()
+            .unwrap();
+        let mark = classifier::watermarks(&store).unwrap()["INBOX"];
+        assert_eq!((mark.uidvalidity, mark.last_uid), (now, first));
+        let mark = classifier::label_mark(&store).unwrap().unwrap();
+        assert_eq!((mark.uidvalidity, mark.last_uid), (now, first));
+        let known = classifier::search_indexed(&store, "INBOX", now, "m").unwrap();
+        assert_eq!(known.into_iter().collect::<Vec<_>>(), [first]);
+        let index = crate::search_index::SearchIndex::open(mail, DOMAIN, "user").unwrap();
+        let hits = index
+            .query("INBOX", now, crate::search_index::Field::Text, "about a")
+            .unwrap()
+            .unwrap();
+        assert_eq!(hits.covered.len(), files.len());
+        assert_eq!(hits.hits.into_iter().collect::<Vec<_>>(), [first]);
+    }
+
+    /// Mail that arrives while the backup is unpacked moves the numbers on.
+    #[test]
+    fn what_happens_during_a_restore_is_not_said_again_either() {
+        let td = tempfile::tempdir().unwrap();
+        let sources = server(&td.path().join("live"));
+        let mail = &sources.mail_root;
+        let out = td.path().join("full.tar.zst");
+        create_full(&sources, &out).unwrap();
+        let account = crate::maildir::account_maildir(mail, DOMAIN, "user");
+        // The copy that is to take its place.
+        let other = in_dir(&copy_of(&td.path().join("live"))).mail_root;
+        let copy = crate::maildir::account_maildir(&other, DOMAIN, "user");
+        let mut renewed = Renewed::new(&copy, Some(&account)).unwrap();
+        let first = known(&other).validities;
+        deliver(mail, "changes no validity");
+        renewed.check(&account).unwrap();
+        assert_eq!(known(&other).validities, first, "nothing to do");
+        // Far ahead, as after another restore.
+        imap_state::open_account(mail, DOMAIN, "user")
+            .unwrap()
+            .execute_batch(
+                "UPDATE folders SET uidvalidity = MIN(uidvalidity + 5000000, 4294900000);
+                 UPDATE jmap_state SET seq = seq + 5000000000",
+            )
+            .unwrap();
+        let was = known(mail);
+        renewed.check(&account).unwrap();
+        let now = known(&other);
+        assert!(now.state > was.state);
+        for (folder, validity) in &now.validities {
+            assert!(
+                !was.validities.values().any(|old| old == validity),
+                "{folder}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_legal_hold_that_comes_during_a_restore_stops_it() {
+        let td = tempfile::tempdir().unwrap();
+        let sources = server(&td.path().join("live"));
+        let mail = &sources.mail_root;
+        let out = td.path().join("full.tar.zst");
+        create_full(&sources, &out).unwrap();
+        deliver(mail, "later");
+        let hold = |on| imap_state::set_legal_hold(mail, DOMAIN, "user", on).unwrap();
+        let error = restore_account_from(&out, mail, USER, USER, true, &mut |_, _| {
+            hold(true);
+            Ok(())
+        });
+        assert!(error.unwrap_err().is::<OnHold>());
+        assert!(imap_state::legal_hold(mail, DOMAIN, "user").unwrap());
+        assert_eq!(account_in_place(mail, USER).unwrap().messages, 2);
+        assert_eq!(names(&mail.join(DOMAIN).join("user")), ["Maildir"]);
+        // With the whole server, the account is held as before.
+        let whole = in_dir(&copy_of(&td.path().join("live")));
+        restore_full(&out, &whole, true).unwrap();
+        assert!(imap_state::legal_hold(&whole.mail_root, DOMAIN, "user").unwrap());
+        assert_eq!(
+            account_in_place(&whole.mail_root, USER).unwrap().messages,
+            1
+        );
+        hold(false);
+        restore_account_from(&out, mail, USER, USER, true, &mut unwatched).unwrap();
+    }
+
+    /// The checksum is at the very end, after the last file.
+    #[test]
+    fn one_changed_byte_stops_a_full_restore() {
+        let td = tempfile::tempdir().unwrap();
+        let (backup, targets) = two_servers(td.path());
+        let good = fs::read(&backup).unwrap();
+        for from_the_end in [1, 2, 3, 4] {
+            let mut data = good.clone();
+            let at = data.len() - from_the_end;
+            data[at] ^= 1;
+            fs::write(&backup, data).unwrap();
+            let error = restore_full(&backup, &targets, true).unwrap_err();
+            assert!(format!("{error:#}").contains("damaged"), "{error:#}");
+            assert!(targets.mail_root.join("marker").exists());
+            assert_eq!(moved_aside(&targets.mail_root), []);
+        }
+        fs::write(&backup, good).unwrap();
+        restore_full(&backup, &targets, true).unwrap();
+        let aside = moved_aside(&targets.mail_root);
+        assert_eq!(aside.len(), 1);
+        assert_eq!(aside[0].account, None);
+        assert!(aside[0].path.join("marker").exists());
+    }
+
+    /// Or every restore would make all later backups larger by an account.
+    #[test]
+    fn what_was_moved_aside_is_in_no_backup() {
+        let td = tempfile::tempdir().unwrap();
+        let sources = server(&td.path().join("live"));
+        let mail = &sources.mail_root;
+        let out = td.path().join("full.tar.zst");
+        let first = create_full(&sources, &out).unwrap();
+        for _ in 0..3 {
+            restore_account_from(&out, mail, USER, USER, true, &mut unwatched).unwrap();
+        }
+        let aside = moved_aside(mail);
+        assert_eq!(aside.len(), 3);
+        for one in &aside {
+            assert_eq!(one.account.as_deref(), Some(USER));
+            assert!(one.path.is_dir() && one.at <= now());
+        }
+        let later = create_full(&sources, &td.path().join("later.tar.zst")).unwrap();
+        assert_eq!(later.files, first.files);
+        // What a restore was killed with is all there is of the account.
+        let user = mail.join(DOMAIN).join("user");
+        fs::rename(user.join("Maildir"), user.join("Maildir.swapping-old")).unwrap();
+        let killed = create_full(&sources, &td.path().join("killed.tar.zst")).unwrap();
+        assert_eq!(killed.files, first.files);
+    }
+
+    #[test]
+    fn the_newest_message_is_known_before_and_after_a_restore() {
+        let td = tempfile::tempdir().unwrap();
+        let sources = server(&td.path().join("live"));
+        let mail = &sources.mail_root;
+        let made = now();
+        let inbox = crate::maildir::account_maildir(mail, DOMAIN, "user").join("new");
+        let date = |name: &str, at: i64| {
+            let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(at as u64);
+            let file = File::options().write(true).open(inbox.join(name)).unwrap();
+            file.set_modified(time).unwrap();
+        };
+        let first = names(&inbox).remove(0);
+        date(&first, made - 86_400);
+        // By a clock that was wrong.
+        deliver(mail, "wrong");
+        let second = names(&inbox).into_iter().find(|name| *name != first);
+        date(&second.unwrap(), made + 86_400);
+        let out = td.path().join("full.tar.zst");
+        create_full(&sources, &out).unwrap();
+        let (_, held) = look_for_account(&out, USER, &mut unwatched).unwrap();
+        assert_eq!((held.messages, held.newest), (2, Some(made - 86_400)));
+        restore_account_from(&out, mail, USER, USER, true, &mut unwatched).unwrap();
+        let there = account_in_place(mail, USER).unwrap();
+        assert_eq!((there.messages, there.newest), (2, Some(made - 86_400)));
+        assert_eq!(
+            account_in_place(mail, "nobody@example.test")
+                .unwrap()
+                .newest,
+            None
+        );
     }
 }

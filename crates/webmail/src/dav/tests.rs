@@ -2163,3 +2163,29 @@ async fn a_message_is_sent_again_to_those_the_client_names() {
     let kept = dav(&state, "GET", &alien, &[], "").await.body;
     assert!(!kept.contains("FORCE-SEND"), "{kept}");
 }
+
+/// Programs that know only the CTag load a calendar again when it is another
+/// one, however many changes either has had.
+#[tokio::test]
+async fn a_calendar_made_again_has_another_ctag() {
+    let td = tempfile::tempdir().unwrap();
+    let state = state(&td);
+    let path = "/dav/calendars/user@example.test/trips/";
+    let mut seen = Vec::new();
+    for _ in 0..2 {
+        let made = dav(&state, "MKCALENDAR", path, &[], "").await;
+        assert_eq!(made.status, 201, "{}", made.body);
+        let asked = dav(
+            &state,
+            "PROPFIND",
+            path,
+            &[("depth", "0")],
+            r#"<d:propfind xmlns:d="DAV:" xmlns:cs="http://calendarserver.org/ns/"><d:prop><cs:getctag/></d:prop></d:propfind>"#,
+        )
+        .await;
+        seen.push(text_of(&asked.body, "getctag"));
+        assert_eq!(dav(&state, "DELETE", path, &[], "").await.status, 204);
+    }
+    assert!(!seen[0].is_empty());
+    assert_ne!(seen[0], seen[1]);
+}

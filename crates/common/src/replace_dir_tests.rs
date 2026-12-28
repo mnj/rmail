@@ -63,7 +63,7 @@ fn the_new_directory_takes_the_place_of_the_old_one() {
         for round in 0..3 {
             let new = Replacement::begin(&target).unwrap();
             write(new.path(), &round.to_string());
-            new.finish(Some(ASIDE)).unwrap();
+            new.finish(Some(ASIDE), &mut |_| Ok(())).unwrap();
             assert_eq!(read(&target), round.to_string());
         }
         // Every earlier one is kept, also when two were moved in one second.
@@ -99,7 +99,7 @@ fn an_unfinished_one_leaves_nothing_behind() {
     write(&target, "old");
     let new = Replacement::begin(&target).unwrap();
     write(new.path(), "new");
-    assert!(new.finish(None).is_err());
+    assert!(new.finish(None, &mut |_| Ok(())).is_err());
     assert_eq!(read(&target), "old");
     assert_eq!(names(target.parent().unwrap()), ["Maildir"]);
 }
@@ -119,7 +119,7 @@ fn what_a_session_creates_in_between_goes_aside_too() {
             write(&session, &format!("session {times}"));
         }
     });
-    new.finish(Some(ASIDE)).unwrap();
+    new.finish(Some(ASIDE), &mut |_| Ok(())).unwrap();
     assert_eq!(read(&target), "new");
     assert_eq!(read(&td.path().join("Maildir.aside")), "old");
     assert_eq!(read(&td.path().join("Maildir.aside-3")), "session 2");
@@ -133,7 +133,7 @@ fn what_a_session_creates_in_between_goes_aside_too() {
             write(&session, "again");
         }
     });
-    assert!(new.finish(Some(ASIDE)).is_err());
+    assert!(new.finish(Some(ASIDE), &mut |_| Ok(())).is_err());
     crate::folder_sync::hooks::clear();
     assert_eq!(read(&target), "new");
 }
@@ -151,7 +151,7 @@ fn a_failure_between_the_two_renames_puts_the_old_directory_back() {
             fs::remove_dir_all(&staged).unwrap();
         }
     });
-    assert!(new.finish(Some(ASIDE)).is_err());
+    assert!(new.finish(Some(ASIDE), &mut |_| Ok(())).is_err());
     crate::folder_sync::hooks::clear();
     assert_eq!(read(&target), "old");
     assert_eq!(names(td.path()), ["Maildir"]);
@@ -180,7 +180,7 @@ fn no_name_is_wrong_when_it_is_killed() {
         assert_eq!(read(&home.join("Maildir.swapping")), expected[1]);
         count.set(count.get() + 1);
     });
-    let moved = new.finish(Some(ASIDE)).unwrap();
+    let moved = new.finish(Some(ASIDE), &mut |_| Ok(())).unwrap();
     crate::folder_sync::hooks::clear();
     assert_eq!(seen.get(), 2);
     assert_eq!(moved, [td.path().join("Maildir.aside")]);
@@ -204,7 +204,7 @@ fn the_old_directory_is_not_called_deletable_before_the_new_one_is_there() {
             count.set(count.get() + 1);
         }
     });
-    let moved = new.finish(Some(ASIDE)).unwrap();
+    let moved = new.finish(Some(ASIDE), &mut |_| Ok(())).unwrap();
     crate::folder_sync::hooks::clear();
     assert!(seen.get() > 0);
     assert_eq!(moved, [td.path().join("Maildir.aside")]);
@@ -228,7 +228,7 @@ fn the_old_directory_is_never_cleaned_up() {
             forbid(0o500);
         }
     });
-    let _ = new.finish(Some(ASIDE));
+    let _ = new.finish(Some(ASIDE), &mut |_| Ok(()));
     crate::folder_sync::hooks::clear();
     allow(0o700);
     let left = names(td.path());
@@ -257,7 +257,7 @@ fn it_waits_for_a_change_in_progress() {
         let new = Replacement::begin(&target).unwrap();
         write(new.path(), "new");
         std::thread::scope(|scope| {
-            let replaced = scope.spawn(|| new.finish(Some(ASIDE)));
+            let replaced = scope.spawn(|| new.finish(Some(ASIDE), &mut |_| Ok(())));
             std::thread::sleep(Duration::from_millis(300));
             assert!(!target.join("file").exists(), "{name}");
             writer.execute_batch("COMMIT").unwrap();
