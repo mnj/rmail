@@ -11,6 +11,8 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 pub use rusqlite::Connection;
@@ -19,6 +21,7 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 
 use crate::config::Config;
+use crate::sqlite_pool;
 
 /// Keys that must stay in the configuration file.
 pub const BOOTSTRAP_KEYS: &[&str] = &["global.mail_root", "global.db_path"];
@@ -1775,16 +1778,24 @@ pub fn spec_for(key: &str) -> Option<&'static SettingSpec> {
 // Storage
 
 pub fn open(db_path: impl AsRef<Path>) -> Result<Connection> {
-    let db_path = db_path.as_ref();
+    open_within(db_path.as_ref(), sqlite_pool::BUSY_TIMEOUT)
+}
+
+/// [`open`], waiting for other writers no longer than `wait`.
+fn open_within(db_path: &Path, wait: Duration) -> Result<Connection> {
     let conn = Connection::open(db_path)
         .with_context(|| format!("opening settings database {}", db_path.display()))?;
     crate::db::restrict_permissions_or_warn(db_path);
-    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    conn.busy_timeout(wait)?;
     ensure_schema(&conn)?;
     Ok(conn)
 }
 
 pub fn ensure_schema(conn: &Connection) -> Result<()> {
+    sqlite_pool::complete_schema(conn, create_tables)
+}
+
+fn create_tables(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS settings (
              key TEXT PRIMARY KEY,
@@ -2633,10 +2644,53 @@ pub fn describe(conn: &Connection) -> Result<SettingsView> {
 // ---------------------------------------------------------------------------
 // Service state
 
+/// [`record_service_start`] for a service, which does not wait for it: while
+/// the database is busy that goes on in the background. Called again when the
+/// service reads its settings again.
+pub fn note_service_start(config: &Config, service: &'static str) {
+    /// Counts the calls for each database. Held while one writes, so that an
+    /// earlier one that had to wait does not replace what a later one wrote.
+    static NEWEST: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
+    const BRIEFLY: Duration = Duration::from_millis(500);
+    let newest = || NEWEST.lock().unwrap_or_else(PoisonError::into_inner);
+    let done = move |config: &Config, wait| match record_start_within(config, service, wait) {
+        Err(error) if sqlite_pool::is_busy(&error) => false,
+        Err(error) => {
+            crate::structured_log!("warn", service, "service_state_failed", { "error": format!("{error:#}") });
+            true
+        }
+        Ok(()) => true,
+    };
+    let this = {
+        let mut newest = newest();
+        let count = newest.entry(config.global.db_path.clone()).or_default();
+        *count += 1;
+        if done(config, BRIEFLY) {
+            return;
+        }
+        *count
+    };
+    let config = config.clone();
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+            let newest = newest();
+            if newest.get(&config.global.db_path) != Some(&this)
+                || done(&config, sqlite_pool::BUSY_TIMEOUT)
+            {
+                return;
+            }
+        }
+    });
+}
+
 /// Record that `service` started with the settings revision in `config`.
 pub fn record_service_start(config: &Config, service: &str) -> Result<()> {
-    let db_path = config.global.db_path.as_str();
-    let conn = open(db_path)?;
+    record_start_within(config, service, sqlite_pool::BUSY_TIMEOUT)
+}
+
+fn record_start_within(config: &Config, service: &str, wait: Duration) -> Result<()> {
+    let conn = open_within(config.global.db_path.as_ref(), wait)?;
     let host = std::fs::read_to_string("/proc/sys/kernel/hostname")
         .ok()
         .map(|host| host.trim().to_string());
@@ -2984,6 +3038,37 @@ mod tests {
                 .iter()
                 .any(|setting| setting.spec.key == "global.hostname" && setting.is_set)
         );
+    }
+
+    #[test]
+    fn a_start_is_noted_once_the_database_is_free_and_the_newest_wins() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("rmail.db");
+        let conn = open(&db).unwrap();
+        let mut config = resolve_config(file(&db, ""), "test").unwrap();
+        let other = Connection::open(&db).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let started = std::time::Instant::now();
+        for revision in [1, 2] {
+            config.settings_revision = revision;
+            note_service_start(&config, "smtpd");
+        }
+        assert!(started.elapsed() < sqlite_pool::BUSY_TIMEOUT);
+        assert!(service_states(&conn).unwrap().is_empty());
+        other.execute_batch("COMMIT").unwrap();
+        let mut noted = service_states(&conn).unwrap();
+        for _ in 0..600 {
+            if !noted.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            noted = service_states(&conn).unwrap();
+        }
+        assert_eq!(noted[0].settings_revision, 2);
+        // Long enough for the first call to try again: it has given up.
+        std::thread::sleep(Duration::from_millis(1500));
+        let noted = service_states(&conn).unwrap();
+        assert_eq!(noted[0].settings_revision, 2);
     }
 
     #[test]

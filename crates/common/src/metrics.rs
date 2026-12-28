@@ -3,6 +3,8 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use anyhow::Context;
+
 const HISTOGRAM_BOUNDS_US: [u64; 14] = [
     1_000,
     5_000,
@@ -426,10 +428,15 @@ pub fn persist_prometheus_snapshot(mail_root: &Path, component: &str) -> anyhow:
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let temporary = path.with_extension("prom.tmp");
-    std::fs::write(&temporary, gather_prometheus())?;
-    std::fs::rename(temporary, path)?;
-    Ok(())
+    // Each process has a file of its own: with two of one service, the second
+    // to rename a common one would not find it, and not start.
+    let temporary = path.with_extension(format!("prom.{}.tmp", std::process::id()));
+    let written = std::fs::write(&temporary, gather_prometheus())
+        .and_then(|()| std::fs::rename(&temporary, &path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    written.with_context(|| format!("writing {}", path.display()))
 }
 
 pub fn spawn_prometheus_snapshot_task(

@@ -113,7 +113,8 @@ Two services cannot take the same address and port. The console's **Settings** p
 type when they would, or when `[::]` would cover an IPv4 address that is in use. You can save all the
 same, because swapping two ports takes more than one step; just finish before you restart.
 
-If a service does not come up, `journalctl -u rmail_smtpd` (or the unit in question) says why.
+If a service does not come up, `journalctl -u rmail_smtpd` (or the unit in question) says why, and
+what to do about it; see also [When a service does not start](#when-a-service-does-not-start).
 
 ### 5. Open the firewall
 
@@ -272,8 +273,9 @@ sudo rmail_ctl service status                              # also start, stop, r
 sudo rmail_ctl service restart --unit smtpd --unit imapd   # some of them
 ```
 
-`start` and `restart` look again after a few seconds and fail, naming the service, when one has
-stopped again.
+They act on all services at the same time. `start` and `restart` look again after a few seconds, and
+fail, naming the service, when one does not run. A service that systemd refuses, because it is masked
+or has a mistake in a drop-in, is named with the reason; the others are started all the same.
 
 ## Security and setup check
 
@@ -494,6 +496,30 @@ Each service logs JSON lines, one per event, in two places:
   six services stay below 300 MiB. No logrotate configuration is needed.
 
 A service started without systemd writes its events only to the file.
+
+## When a service does not start
+
+All services share one database, `db_path` in `/etc/rmail/config.toml`, and each can make or update
+its tables. When it is in use at the start, by the other services on a slow disk or by another
+program, a service waits for up to a minute and logs `database_busy`, then `database_free`. If it
+never becomes free, the service ends, systemd starts it again after five seconds, and it waits once
+more. `sudo fuser -v /opt/rmail/config/rmail.db` shows which programs have the database open: besides
+the rMail services there should be none.
+
+systemd calls a service started when its ports are open. So `systemctl start` and `rmail_ctl service
+restart` return only then, or with an error, and may take that minute. At boot, a database that is in
+use keeps `multi-user.target`, and what waits for it, from being reached for as long. After five
+minutes systemd ends a start and tries again, but not while the service updates large tables.
+`systemctl edit` can change this limit (`TimeoutStartSec`), but it has to stay well above a minute.
+In units of your own, use `Type=notify` with `NotifyAccess=all`, or `Type=simple`; the services work
+with both.
+
+Nothing is waited for when waiting would not help. The service then ends at once, and the last line
+in its log says what to do:
+
+- **The database is damaged, cannot be opened or cannot be written to.** Put back a backup (see
+  [Backup and restore](#backup-and-restore)), or correct the path or the owner of the files.
+- **Another program already listens on the port.** `sudo ss -ltnp` shows which.
 
 ## Where the services may write
 
@@ -776,7 +802,8 @@ is read. On a slow disk this can take some minutes. Until then the disk is busie
 large mailbox open no slower than before the upgrade, but not as fast as they will.
 
 Each service is checked a few seconds after its restart; `apt` prints a warning naming those that are
-not running, with their last error. Look there first when something is wrong after an upgrade.
+not running, with their last error, and those that systemd refused to restart, which may still run the
+old version. Look there first when something is wrong after an upgrade.
 
 **When the mail root or the database is outside `/opt/rmail`**, the sandbox of the newer units would
 stop the services from writing to it. The package sees to that by running `rmail_ctl service paths`

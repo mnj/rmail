@@ -2435,10 +2435,7 @@ fn take_restart_request(file: &str) -> Result<Vec<&'static str>> {
 
 fn apply_restart_request(file: &str) -> Result<()> {
     let units = take_restart_request(file)?;
-    for unit in &units {
-        run_systemctl("restart", unit, false)?;
-    }
-    confirm_running(&units)
+    run_together("restart", &units)
 }
 
 /// A certificate in a new place needs one restart of the TLS services; offer it
@@ -2470,47 +2467,96 @@ fn restart_for_tls() -> Result<()> {
 
 fn run_service_action(action: &str, opts: ServiceCommandOptions) -> Result<()> {
     let units = selected_units(&opts, action == "stop")?;
-    for unit in &units {
-        run_systemctl(action, unit, opts.dry_run)?;
-    }
-    if action == "stop" || opts.dry_run {
+    if opts.dry_run {
+        for unit in units {
+            println!("systemctl {action} {unit}");
+        }
         return Ok(());
     }
-    confirm_running(&units)
+    run_together(action, &units)
 }
 
-/// Whether `units`, started just now, still run. systemd reports success as
-/// soon as the process exists, before it has read its settings or bound a
-/// port.
-fn confirm_running(units: &[&str]) -> Result<()> {
-    if units.is_empty() {
-        return Ok(());
-    }
-    std::thread::sleep(std::time::Duration::from_secs(3));
-    let stopped = not_running(units, |unit| {
-        Command::new("systemctl")
-            .args(["is-active", "--quiet", unit])
-            .status()
-            .is_ok_and(|status| status.success())
-    });
-    match stopped {
-        None => Ok(()),
-        Some(message) => anyhow::bail!(message),
-    }
+/// Start, stop or restart `units`, all at the same time: each can take a
+/// minute. Says which of them did not do it, and why.
+fn run_together(action: &str, units: &[&str]) -> Result<()> {
+    act_together(action, units, &mut systemctl, &mut std::thread::sleep)
 }
 
-/// What to tell about those of `units` that are not `active`.
-fn not_running(units: &[&str], active: impl Fn(&str) -> bool) -> Option<String> {
-    let stopped: Vec<&str> = units.iter().copied().filter(|unit| !active(unit)).collect();
-    if stopped.is_empty() {
-        return None;
+/// Run systemctl. Returns what it printed, or why it failed.
+fn systemctl(arguments: &[&str]) -> std::result::Result<String, String> {
+    let output = Command::new("systemctl")
+        .args(arguments)
+        .output()
+        .map_err(|error| format!("running systemctl: {error}"))?;
+    if output.status.success() {
+        return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
     }
-    let journal: Vec<String> = stopped.iter().map(|unit| format!("-u {unit}")).collect();
-    Some(format!(
-        "started, but not running: {}. To see why: sudo journalctl -n 30 {}",
-        stopped.join(", "),
-        journal.join(" ")
-    ))
+    let said = String::from_utf8_lossy(&output.stderr);
+    let said = said.split_whitespace().collect::<Vec<_>>().join(" ");
+    if said.is_empty() {
+        return Err(format!("systemctl exited with {}", output.status));
+    }
+    Err(said)
+}
+
+fn act_together(
+    action: &str,
+    units: &[&str],
+    systemctl: &mut dyn FnMut(&[&str]) -> std::result::Result<String, String>,
+    pause: &mut dyn FnMut(Duration),
+) -> Result<()> {
+    // A command for each: systemd does nothing at all for one that names a
+    // unit it refuses, because that is masked, missing or has a bad setting.
+    // None of them waits, and systemd keeps the order that the units ask for.
+    let mut errors = Vec::new();
+    let mut asked = Vec::new();
+    for unit in units {
+        match systemctl(&["--no-block", action, unit]) {
+            Ok(_) => asked.push(*unit),
+            Err(reason) => errors.push(reason),
+        }
+    }
+    for unit in &asked {
+        // systemd itself limits how long this takes.
+        while systemctl(&["show", "-p", "Job", "--value", unit])
+            .is_ok_and(|job| !job.trim().is_empty())
+        {
+            pause(Duration::from_millis(200));
+        }
+    }
+    let stopping = action == "stop";
+    let looks: &[u64] = if stopping {
+        &[0]
+    } else {
+        // One that starts may stop again soon. One that failed is started
+        // again by systemd after five seconds, and may run then: two services
+        // that swap their ports for example.
+        &[3, 6]
+    };
+    let mut wrong = asked.clone();
+    for seconds in looks {
+        if !wrong.is_empty() {
+            pause(Duration::from_secs(*seconds));
+        }
+        wrong.retain(|unit| systemctl(&["is-active", "--quiet", unit]).is_ok() == stopping);
+    }
+    for unit in asked.iter().filter(|unit| !wrong.contains(unit)) {
+        println!("{action} {unit}: ok");
+    }
+    if !wrong.is_empty() {
+        let state = if stopping {
+            "still running"
+        } else {
+            "not running"
+        };
+        errors.push(format!(
+            "{state}: {}. To see why: sudo journalctl -n 30 -u {}",
+            wrong.join(", "),
+            wrong.join(" -u ")
+        ));
+    }
+    anyhow::ensure!(errors.is_empty(), errors.join("\n"));
+    Ok(())
 }
 
 fn allow_data_paths(allow: &[PathBuf]) -> Result<()> {
@@ -2588,32 +2634,11 @@ fn reload_services(opts: ServiceCommandOptions) -> Result<()> {
             Ok(s) if s.success() => println!("reloaded {unit}"),
             Ok(_) | Err(_) => {
                 eprintln!("reload unsupported or failed for {unit}; restarting");
-                run_systemctl("restart", unit, false)?;
                 restarted.push(unit);
             }
         }
     }
-    confirm_running(&restarted)
-}
-
-fn run_systemctl(action: &str, unit: &str, dry_run: bool) -> Result<()> {
-    if dry_run {
-        println!("systemctl {action} {unit}");
-        return Ok(());
-    }
-    let status = Command::new("systemctl")
-        .arg(action)
-        .arg(unit)
-        .status()
-        .map_err(|e| anyhow::anyhow!("failed to run systemctl {action} {unit}: {e}"))?;
-    if status.success() {
-        println!("{action} {unit}: ok");
-        Ok(())
-    } else {
-        Err(anyhow::anyhow!(
-            "systemctl {action} {unit} exited with {status}"
-        ))
-    }
+    run_together("restart", &restarted)
 }
 
 fn run_settings(
@@ -3036,15 +3061,100 @@ mod two_factor_tests {
 mod message_tests {
     use super::*;
 
+    /// The services that `action` was asked for, in order, and how it ended.
+    /// systemd refuses some, and finds others stopped so many times.
+    fn act(
+        action: &str,
+        refused: &[(&str, &str)],
+        found_stopped: &[(&str, usize)],
+    ) -> (Vec<String>, std::result::Result<(), String>) {
+        let units = ["smtpd", "imapd", "web", "outbound"];
+        let mut log = Vec::new();
+        let mut jobs = [2; 4];
+        let mut stopped = found_stopped.to_vec();
+        let mut systemctl = |arguments: &[&str]| {
+            let unit = *arguments.last().unwrap();
+            if arguments[0] == "--no-block" {
+                assert_eq!(arguments[1], action);
+                log.push(unit.to_string());
+                return match refused.iter().find(|(name, _)| *name == unit) {
+                    Some((_, reason)) => Err(reason.to_string()),
+                    None => Ok(String::new()),
+                };
+            }
+            // Asked for all before anyone is waited for.
+            assert_eq!(log.len(), units.len());
+            assert!(refused.iter().all(|(name, _)| *name != unit));
+            let index = units.iter().position(|name| *name == unit).unwrap();
+            if arguments[0] == "show" {
+                assert_ne!(jobs[index], 0, "{unit} was done");
+                jobs[index] -= 1;
+                let job = if jobs[index] == 0 { "\n" } else { "4711\n" };
+                return Ok(job.to_string());
+            }
+            assert_eq!(arguments[..2], ["is-active", "--quiet"]);
+            assert_eq!(jobs[index], 0, "{unit} still has a job");
+            match stopped.iter_mut().find(|(name, _)| *name == unit) {
+                Some((_, times)) if *times > 0 => {
+                    *times -= 1;
+                    Err("systemctl exited with 3".to_string())
+                }
+                _ => Ok(String::new()),
+            }
+        };
+        let result = act_together(action, &units, &mut systemctl, &mut |_| ());
+        (log, result.map_err(|error| error.to_string()))
+    }
+
     #[test]
-    fn services_that_stopped_again_are_named_with_where_to_look() {
-        let units = ["rmail_smtpd.service", "rmail_web.service"];
-        assert_eq!(not_running(&units, |_| true), None);
+    fn a_service_that_does_not_start_keeps_no_other_from_starting() {
+        let all = ["smtpd", "imapd", "web", "outbound"];
+        for action in ["start", "restart"] {
+            assert_eq!(
+                act(action, &[], &[]),
+                (all.map(String::from).into(), Ok(()))
+            );
+            let (asked, result) = act(action, &[], &[("smtpd", 9), ("web", 9)]);
+            assert_eq!(asked, all);
+            assert_eq!(
+                result.unwrap_err(),
+                "not running: smtpd, web. \
+                 To see why: sudo journalctl -n 30 -u smtpd -u web"
+            );
+        }
+    }
+
+    #[test]
+    fn a_service_that_systemd_refuses_keeps_no_other_from_its_turn() {
+        for reason in [
+            "Failed to restart imapd: Unit imapd is masked.",
+            "Failed to restart imapd: Unit imapd not found.",
+            "Failed to restart imapd: Unit imapd has a bad unit file setting.",
+        ] {
+            for action in ["start", "stop", "restart"] {
+                // All that are asked to stop have stopped.
+                let stopped = ["smtpd", "web", "outbound"].map(|unit| (unit, 9));
+                let stopped = if action == "stop" { &stopped[..] } else { &[] };
+                let (asked, result) = act(action, &[("imapd", reason)], stopped);
+                assert_eq!(asked, ["smtpd", "imapd", "web", "outbound"]);
+                assert_eq!(result.unwrap_err(), reason);
+            }
+        }
+        let refused = [("web", "Unit web is masked.")];
+        let (_, result) = act("restart", &refused, &[("imapd", 9)]);
         assert_eq!(
-            not_running(&units, |unit| unit != "rmail_web.service").unwrap(),
-            "started, but not running: rmail_web.service. \
-             To see why: sudo journalctl -n 30 -u rmail_web.service"
+            result.unwrap_err(),
+            "Unit web is masked.\n\
+             not running: imapd. To see why: sudo journalctl -n 30 -u imapd"
         );
+    }
+
+    #[test]
+    fn a_service_that_comes_up_by_itself_is_no_failure() {
+        assert_eq!(act("restart", &[], &[("imapd", 1), ("web", 1)]).1, Ok(()));
+        // One that should have stopped is.
+        let (_, result) = act("stop", &[], &[("smtpd", 1), ("web", 1), ("outbound", 1)]);
+        assert!(result.unwrap_err().starts_with("still running: imapd. "));
     }
 
     #[test]
@@ -3127,6 +3237,120 @@ mod packaging_tests {
                 "CapabilityBoundingSet="
             };
             assert!(has(&text, bounds), "{name} needs {bounds}");
+        }
+    }
+
+    /// Runs what the package does after an upgrade, with a stand-in for systemd:
+    /// `answers` is the part of a shell `case` on the arguments of systemctl.
+    fn restart_after_upgrade(answers: &str) -> (String, String) {
+        use std::os::unix::fs::PermissionsExt;
+        let build = read("packaging/debian/build-deb.sh");
+        let start = build.find("\nrestart_services() {").unwrap();
+        let length = build[start..].find("\n}\n").unwrap() + 3;
+        let function = &build[start..start + length];
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("systemctl.log");
+        let stand_in = |name: &str, body: String| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        stand_in("sleep", String::new());
+        stand_in(
+            "systemctl",
+            format!(
+                "echo \"$*\" >> '{}'\ncase \"$*\" in\n{answers}\nesac",
+                log.display()
+            ),
+        );
+        let path = std::env::var("PATH").unwrap_or_default();
+        let output = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!(
+                "set -e\n{function}\nrestart_services rmail_smtpd rmail_web rmail_outbound\n\
+                 echo \"failed:$failed\""
+            ))
+            .env("PATH", format!("{}:{path}", dir.path().display()))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let said = [output.stdout, output.stderr].concat();
+        (
+            String::from_utf8(said).unwrap(),
+            std::fs::read_to_string(log).unwrap(),
+        )
+    }
+
+    #[test]
+    fn an_upgrade_restarts_every_service_that_systemd_accepts() {
+        let restarts = "--no-block restart rmail_smtpd.service\n\
+                        --no-block restart rmail_web.service\n\
+                        --no-block restart rmail_outbound.service\n";
+        let (said, asked) = restart_after_upgrade("*) ;;");
+        assert_eq!(said, "failed:\n");
+        assert!(asked.starts_with(restarts), "{asked}");
+
+        for reason in ["is masked.", "not found.", "has a bad unit file setting."] {
+            let (said, asked) = restart_after_upgrade(&format!(
+                "'--no-block restart rmail_web.service') echo 'Unit rmail_web.service {reason}' >&2; exit 1;;\n\
+                 'is-active --quiet rmail_outbound.service') exit 3;;"
+            ));
+            assert!(asked.starts_with(restarts), "{asked}");
+            assert!(said.contains("failed: rmail_outbound\n"), "{said}");
+            assert!(
+                said.contains(&format!(
+                    "rmail: WARNING: rmail_web was not restarted: Unit rmail_web.service {reason}\n"
+                )),
+                "{said}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_service_that_runs_after_a_second_try_is_no_failure_of_the_upgrade() {
+        // The first look finds it stopped, the second running.
+        let once = "'is-active --quiet rmail_web.service') \
+                    [ \"$(grep -c 'is-active --quiet rmail_web' \"$0.log\")\" -gt 1 ];;\n\
+                    'show -p NRestarts --value rmail_web.service') echo TIMES;;";
+        let (said, _) = restart_after_upgrade(&once.replace("TIMES", "1"));
+        assert_eq!(said, "failed:\n");
+        // One that stops again and again is found running by chance.
+        let (said, _) = restart_after_upgrade(&once.replace("TIMES", "2"));
+        assert_eq!(said, "failed: rmail_web\n");
+    }
+
+    #[test]
+    fn an_upgrade_does_not_wait_for_ever() {
+        let (said, asked) =
+            restart_after_upgrade("'show -p Job --value rmail_web.service') echo 4711;;");
+        assert_eq!(
+            said,
+            "failed:\nrmail: WARNING: rmail_web is still starting; \
+             see systemctl status rmail_web.service\n"
+        );
+        assert!(asked.lines().count() < 500);
+    }
+
+    /// systemd ends a start that takes too long, and gives up on a service that
+    /// it had to start again too often in ten seconds.
+    #[test]
+    fn a_start_may_wait_for_the_database_and_is_tried_again() {
+        for name in RMAIL_SYSTEMD_UNITS {
+            let text = unit(name);
+            for line in ["Type=notify", "NotifyAccess=all", "Restart=on-failure"] {
+                assert!(has(&text, line), "{name} needs {line}");
+            }
+            let value = |key: &str| {
+                text.lines()
+                    .find_map(|line| line.strip_prefix(key))
+                    .unwrap()
+            };
+            let minutes = value("TimeoutStartSec=").strip_suffix("min").unwrap();
+            let limit = 60 * minutes.parse::<u64>().unwrap();
+            assert!(2 * rmail_common::startup::DATABASE_WAIT.as_secs() <= limit);
+            let pause = value("RestartSec=").strip_suffix('s').unwrap();
+            assert!(5 * pause.parse::<u64>().unwrap() > 10, "{name}");
+            assert!(!text.contains("StartLimit"), "{name}");
         }
     }
 

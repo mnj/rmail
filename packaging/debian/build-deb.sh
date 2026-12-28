@@ -128,6 +128,51 @@ EOF
 cat > "${PKG_ROOT}/DEBIAN/postinst" <<'EOF'
 #!/bin/sh
 set -e
+# Restarts the services it is given, all at the same time, and leaves in $failed
+# those that do not run then. Each has a command of its own, as systemd does
+# nothing at all for one that names a unit it refuses: masked, or with a mistake
+# in a drop-in. None of them waits; systemd keeps the order the units ask for.
+restart_services() {
+  restarting=
+  for unit in "$@"; do
+    if refused=$(systemctl --no-block restart "$unit.service" 2>&1); then
+      restarting="$restarting $unit"
+    else
+      echo "rmail: WARNING: $unit was not restarted: $refused" >&2
+    fi
+  done
+  # A start may take five minutes, and the stop before it a minute and a half.
+  # Bringing a large database up to date takes longer; dpkg does not wait for it.
+  seconds=0
+  failed=
+  for unit in $restarting; do
+    while [ -n "$(systemctl show -p Job --value "$unit.service" 2>/dev/null)" ]; do
+      if [ "$seconds" -ge 400 ]; then
+        echo "rmail: WARNING: $unit is still starting; see systemctl status $unit.service" >&2
+        continue 2
+      fi
+      sleep 1
+      seconds=$((seconds + 1))
+    done
+    failed="$failed $unit"
+  done
+  # A moment for one that stops again. One that failed is started again by
+  # systemd after five seconds and may run then: two that swap ports, say.
+  tries=0
+  for pause in 4 8; do
+    [ -n "$failed" ] || break
+    sleep "$pause"
+    looked=$failed
+    failed=
+    for unit in $looked; do
+      restarts=$(systemctl show -p NRestarts --value "$unit.service" 2>/dev/null || true)
+      if ! systemctl is-active --quiet "$unit.service" || [ "${restarts:-0}" -gt "$tries" ]; then
+        failed="$failed $unit"
+      fi
+    done
+    tries=1
+  done
+}
 if ! getent group rmail >/dev/null 2>&1; then
   addgroup --system rmail
 fi
@@ -181,25 +226,13 @@ elif [ "$1" = "configure" ] && [ -d /run/systemd/system ]; then
       systemctl restart "$unit" || true
     fi
   done
-  started=
+  enabled=
   for unit in rmail_smtpd rmail_imapd rmail_web rmail_webmail rmail_outbound rmail_classifier; do
     if systemctl is-enabled --quiet "$unit.service" 2>/dev/null; then
-      systemctl restart "$unit.service" || true
-      started="$started $unit"
+      enabled="$enabled $unit"
     fi
   done
-  # systemd calls a service started before it has read its settings, so one
-  # that cannot run shows only afterwards.
-  failed=
-  if [ -n "$started" ]; then
-    sleep 4
-  fi
-  for unit in $started; do
-    restarts=$(systemctl show -p NRestarts --value "$unit.service" 2>/dev/null || true)
-    if ! systemctl is-active --quiet "$unit.service" || [ "${restarts:-0}" != 0 ]; then
-      failed="$failed $unit"
-    fi
-  done
+  restart_services $enabled
   if [ -n "$failed" ]; then
     {
       echo "rmail: WARNING: not running after the upgrade:$failed"
