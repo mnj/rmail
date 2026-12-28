@@ -1,6 +1,6 @@
 //! The indexes that lists are read from, and how a large account gets them.
 //!
-//! They came with schema version 6. A new account has them from the start. In
+//! They came with schema versions 6 and 8. A new account has them from the start. In
 //! one from an earlier version, making an index reads a whole table under the
 //! write lock, and on a slow disk that has not read it yet this takes a minute
 //! or more: longer than a delivery waits. So the upgrade leaves them out, and
@@ -77,7 +77,7 @@ const EMAIL_INDEX: &str = "idx_messages_email";
 
 /// The indexes hold every column that decides about an order or a count, so
 /// that only the rows of the answer are looked up.
-fn steps() -> [Step; 5] {
+fn steps() -> [Step; 7] {
     [
         // The pages of a folder.
         Step {
@@ -115,6 +115,20 @@ fn steps() -> [Step; 5] {
             index: "idx_jmap_changes_destroyed",
             table: "jmap_changes",
             on: "(changed_at, seq) WHERE destroyed = 1".to_string(),
+            then: "",
+        },
+        // The pages of a folder by conversation (see `conversations`).
+        Step {
+            index: "idx_messages_leading",
+            table: "messages",
+            on: "(folder_id, internaldate, uid) WHERE leads = 1".to_string(),
+            then: "",
+        },
+        // The messages without a conversation, which are looked for before.
+        Step {
+            index: "idx_messages_unsorted",
+            table: "messages",
+            on: "(folder_id, internaldate, uid) WHERE conversation_id IS NULL".to_string(),
             then: "",
         },
     ]

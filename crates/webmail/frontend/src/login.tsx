@@ -4,7 +4,7 @@ import React, { useEffect, useState } from 'react';
 import { isPassing } from './api';
 import { Api, ApiError } from './types';
 
-export type Session = { address: string; can_send: boolean; two_factor_setup: boolean; files: boolean };
+export type Session = { address: string; can_send: boolean; two_factor_setup: boolean; files: boolean; conversations?: boolean };
 
 /** Why a single sign-on attempt came back without a session. */
 const ssoErrors: Record<string, string> = {

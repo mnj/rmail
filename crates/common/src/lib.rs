@@ -24,6 +24,7 @@ pub mod compose_ai;
 pub mod compose_html;
 pub mod compose_store;
 pub mod config;
+pub mod conversations;
 pub mod dav;
 pub mod db;
 pub mod deliverability;
@@ -82,6 +83,7 @@ pub mod sqlite_pool;
 pub mod srs;
 mod state_indexes;
 pub mod static_files;
+pub mod subject;
 pub mod terminal;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;

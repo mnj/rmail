@@ -2,15 +2,16 @@
 import { useRef, useState } from 'react';
 import { Crypto } from '../crypto/hook';
 import { ContactSeed } from '../contacts';
-import { MessageRef } from '../maillist';
+import { MessageRef, OpenMessage } from '../maillist';
 import { FolderShareDialog } from '../sharing';
 import { Api, Organize } from '../types';
 import { useMedia } from '../prefs';
 import { Guard, Modal, NotShown } from '../ui';
+import { Answer, Answered } from './conversation';
 import { Folders } from './folders';
 import { List } from './list';
 import { RawDialog } from './parts';
-import { Answer, Reader } from './reader';
+import { Reader } from './reader';
 import { SHORTCUTS, SHORTCUT_NOTE, useShortcuts } from './shortcuts';
 import { Mail } from './state';
 
@@ -34,7 +35,7 @@ export function MailView({ api, mail, address, own, canSend, offline, composing,
   /** Another view is in front. Mail stays as it is behind it, scrolled where it was. */
   hidden: boolean;
   awayNote: string | null; onAway: () => void; onAssistSettings: () => void;
-  onCompose?: () => void; onAnswer: (kind: Answer) => void; onEditDraft: () => void; onSaveContact: (seed: ContactSeed) => void;
+  onCompose?: () => void; onAnswer: (kind: Answer, to: Answered) => void; onEditDraft: (draft: OpenMessage) => void; onSaveContact: (seed: ContactSeed) => void;
 }) {
   const searchRef = useRef<HTMLInputElement>(null);
   const [drawer, setDrawer] = useState(false);
@@ -42,7 +43,7 @@ export function MailView({ api, mail, address, own, canSend, offline, composing,
   const [sharing, setSharing] = useState<string | null>(null);
   const [source, setSource] = useState<MessageRef | null>(null);
   const beside = useMedia('(min-width: 1181px)');
-  useShortcuts(mail, hidden || composing, { answer: canSend ? onAnswer : undefined, search: () => searchRef.current?.focus(), help: () => setHelp(true) });
+  useShortcuts(mail, hidden || composing, { answer: canSend ? (kind) => { if (mail.answering) onAnswer(kind, mail.answering); } : undefined, search: () => searchRef.current?.focus(), help: () => setHelp(true) });
 
   return (
     <div className={`mail ${mail.open ? 'reading' : ''}`} hidden={hidden}>
@@ -52,7 +53,7 @@ export function MailView({ api, mail, address, own, canSend, offline, composing,
           <button className="secondary" onClick={mail.refresh}>Try again</button>
           {mail.list.folder !== 'INBOX' && <button className="secondary" onClick={() => mail.chooseFolder('INBOX')}>Go to the Inbox</button>}
         </NotShown></div></section>
-      )}>{() => <List mail={mail} offline={offline} searchRef={searchRef} canSearchMeaning={Boolean(organize?.search_enabled)} awayNote={awayNote} onAway={onAway} onFolders={() => setDrawer(true)} onCompose={onCompose} />}</Guard>
+      )}>{() => <List mail={mail} own={own} offline={offline} searchRef={searchRef} canSearchMeaning={Boolean(organize?.search_enabled)} awayNote={awayNote} onAway={onAway} onFolders={() => setDrawer(true)} onCompose={onCompose} />}</Guard>
       <Guard of={mail.open ? `${mail.open.folder}/${mail.open.uid}` : ''} fallback={(again) => (
         <section className="reader" aria-label="Message"><div className="pane-status"><NotShown what="This message">
           <button className="secondary" onClick={again}>Try again</button>

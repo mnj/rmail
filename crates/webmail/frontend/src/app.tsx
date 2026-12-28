@@ -79,7 +79,7 @@ function Signed() {
     const recheck = () => { api<Session>('/api/session').then(setSession).catch(() => undefined); };
     return <main className="login-shell"><SecurityRequired api={api} address={session.address} onSignOut={logout} onChanged={recheck} /></main>;
   }
-  return <Shell key={session.address} api={api} address={session.address} canSend={session.can_send} files={Boolean(session.files)} onLogout={logout} resume={writing ?? undefined} leaving={leaving} />;
+  return <Shell key={session.address} api={api} address={session.address} canSend={session.can_send} files={Boolean(session.files)} conversations={Boolean(session.conversations)} onLogout={logout} resume={writing ?? undefined} leaving={leaving} />;
 }
 
 export function App() {

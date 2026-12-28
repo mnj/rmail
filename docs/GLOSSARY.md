@@ -49,3 +49,10 @@ _Avoid_: silent, unscheduled
 **Resource**:
 A room or piece of equipment with a calendar of its own that answers invitations itself.
 _Avoid_: room (when equipment is also meant), asset
+
+### Mail
+
+**Conversation**:
+A message and the answers to it, as webmail groups them: messages that name each other in their
+headers, about one subject. JMAP and IMAP **threads** go by the headers alone, and never change.
+_Avoid_: thread (which is what JMAP and IMAP have)

@@ -31,6 +31,10 @@ use crate::sqlite_pool::LargeCache;
 const TOMBSTONE_SECONDS: i64 = 60 * 24 * 60 * 60;
 /// Characters of preview text kept per email (RFC 8621 allows up to 256).
 pub const PREVIEW_CHARS: usize = 256;
+/// References used per header of a message, as IMAP's THREAD does.
+const MAX_REFERENCES: usize = 200;
+/// No line of a message is longer (RFC 5322).
+const MAX_REFERENCE_LENGTH: usize = 998;
 
 /// SQL logging a change of `kind` for the object `id_expr` (an SQL
 /// expression), as one statement pair. `created` and `destroyed` are SQL
@@ -543,14 +547,14 @@ pub fn summarize(message: &[u8]) -> Summary {
     let lists = mime::body_lists(&root);
     let mut refs = Vec::new();
     for name in ["in-reply-to", "references"] {
-        if let Some(ids) = headers
+        let ids = headers
             .get(name)
             .and_then(|value| mime::as_message_ids(value))
-        {
-            for id in ids {
-                if !refs.contains(&id) {
-                    refs.push(id);
-                }
+            .unwrap_or_default();
+        // The nearest ancestors come last.
+        for id in ids.iter().skip(ids.len().saturating_sub(MAX_REFERENCES)) {
+            if id.len() <= MAX_REFERENCE_LENGTH && !refs.contains(id) {
+                refs.push(id.clone());
             }
         }
     }
@@ -581,8 +585,62 @@ fn new_thread_id() -> String {
     format!("T{:024x}", rand::random::<u128>() >> 32)
 }
 
-/// Index every email without an index row, assigning threads: an email
-/// joins the thread of any message it refers to or that refers to it.
+/// Index one email: it joins the thread of any message it refers to or that
+/// refers to it. Nothing changes when it is indexed already.
+pub(crate) fn index_email(
+    tx: &Connection,
+    email_id: &str,
+    received_at: i64,
+    size: i64,
+    summary: &Summary,
+) -> Result<()> {
+    let ids = summary.message_id.iter().chain(&summary.refs);
+    let mut thread_id = None;
+    for id in ids.clone() {
+        thread_id = thread_of_reference(tx, id)?;
+        if thread_id.is_some() {
+            break;
+        }
+    }
+    let thread_id = thread_id.unwrap_or_else(new_thread_id);
+    let mut refer = tx.prepare_cached(
+        "INSERT OR IGNORE INTO jmap_thread_refs(message_id, thread_id) VALUES(?1, ?2)",
+    )?;
+    for id in ids {
+        refer.execute(params![id, thread_id])?;
+    }
+    tx.prepare_cached(
+        "INSERT OR IGNORE INTO jmap_emails(email_id, thread_id, received_at, sent_at, size,
+             subject, from_text, to_text, cc_text, bcc_text, preview, has_attachment, message_id)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+    )?
+    .execute(params![
+        email_id,
+        thread_id,
+        received_at,
+        summary.sent_at,
+        size,
+        summary.subject,
+        summary.from,
+        summary.to,
+        summary.cc,
+        summary.bcc,
+        summary.preview,
+        summary.has_attachment,
+        summary.message_id,
+    ])?;
+    Ok(())
+}
+
+/// The thread of the messages that have or name this Message-ID.
+pub(crate) fn thread_of_reference(conn: &Connection, message_id: &str) -> Result<Option<String>> {
+    Ok(conn
+        .prepare_cached("SELECT thread_id FROM jmap_thread_refs WHERE message_id = ?1")?
+        .query_row([message_id], |row| row.get(0))
+        .optional()?)
+}
+
+/// Index every email without an index row.
 fn index_new_emails(
     conn: &Connection,
     maildir_root: &Path,
@@ -645,51 +703,7 @@ fn index_new_emails(
         let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
         let counted = Counted::begin(&tx)?;
         for ((email_id, _, _, _, received_at, size), summary) in chunk.iter().zip(summaries) {
-            let mut ids = summary.refs.clone();
-            if let Some(id) = &summary.message_id {
-                ids.insert(0, id.clone());
-            }
-            let mut thread_id = None;
-            for id in &ids {
-                thread_id = tx
-                    .query_row(
-                        "SELECT thread_id FROM jmap_thread_refs WHERE message_id = ?1",
-                        params![id],
-                        |row| row.get::<_, String>(0),
-                    )
-                    .optional()?;
-                if thread_id.is_some() {
-                    break;
-                }
-            }
-            let thread_id = thread_id.unwrap_or_else(new_thread_id);
-            for id in &ids {
-                tx.execute(
-                    "INSERT OR IGNORE INTO jmap_thread_refs(message_id, thread_id) VALUES(?1, ?2)",
-                    params![id, thread_id],
-                )?;
-            }
-            tx.execute(
-                "INSERT OR IGNORE INTO jmap_emails(email_id, thread_id, received_at, sent_at, size,
-                     subject, from_text, to_text, cc_text, bcc_text, preview, has_attachment,
-                     message_id)
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-                params![
-                    email_id,
-                    thread_id,
-                    received_at,
-                    summary.sent_at,
-                    size,
-                    summary.subject,
-                    summary.from,
-                    summary.to,
-                    summary.cc,
-                    summary.bcc,
-                    summary.preview,
-                    summary.has_attachment,
-                    summary.message_id,
-                ],
-            )?;
+            index_email(&tx, email_id, *received_at, *size, &summary)?;
         }
         counted.commit(tx)?;
     }

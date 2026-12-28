@@ -45,10 +45,25 @@ def message(number):
     line = f"The {word} of {number} is {WORDS[number % 7]} and {WORDS[number % 5]}.\r\n"
     return (
         f"From: Person {number % 500} <p{number % 500}@{DOMAIN}>\r\nTo: {USER}\r\n"
-        f"Subject: {word} {first}\r\nMessage-ID: <{number}@{DOMAIN}>\r\n{refs}"
+        f"Subject: {'' if number == first else 'Re: '}{WORDS[first % len(WORDS)]} {first}\r\nMessage-ID: <{number}@{DOMAIN}>\r\n{refs}"
         f"Date: {formatdate(START + number * 60)}\r\n"
         f"Content-Type: text/plain; charset=utf-8\r\n\r\n{line * 20}"
     ).encode()
+
+
+def write_long(folder, first, count):
+    """The newest messages: one conversation of so many, each naming the one before."""
+    for number in range(first, first + count):
+        path = os.path.join(folder, "cur", f"{number:012}.bench")
+        refs = "" if number == first else f"In-Reply-To: <{number - 1}@{DOMAIN}>\r\n"
+        with open(path, "wb") as file:
+            file.write((
+                f"From: Person {number % 9} <p{number % 9}@{DOMAIN}>\r\nTo: {USER}\r\n"
+                f"Subject: Re: a long talk\r\nMessage-ID: <{number}@{DOMAIN}>\r\n{refs}"
+                f"Date: {formatdate(START + number * 60)}\r\n"
+                f"Content-Type: text/plain; charset=utf-8\r\n\r\nAnswer {number - first} of a long talk.\r\n"
+            ).encode())
+        os.utime(path, (START + number * 60,) * 2)
 
 
 def write_messages(folder, first, count):
@@ -200,7 +215,8 @@ def prepare(root, options, password):
     }.items():
         run("settings", "set", name, value)
     run("add-mailbox", USER, "--password", password)
-    write_messages(maildir(root), 0, options.messages)
+    write_messages(maildir(root), 0, options.messages - options.long)
+    write_long(maildir(root), options.messages - options.long, options.long)
 
 
 def imap_login(root, password):
@@ -220,6 +236,28 @@ def wait_for(port):
         except OSError:
             time.sleep(0.05)
     sys.exit(f"nothing listens on port {port}")
+
+
+def conversations(client, bench, inbox, options):
+    """The same list by conversations, once the server has sorted the messages into them."""
+    talks = f"{inbox}?limit=50&conversations=1"
+    started = time.perf_counter()
+    page = client.get(talks)
+    if "conversation" not in page["messages"][0]:
+        return  # A version without them.
+    first = time.perf_counter() - started
+    while client.get(talks).get("sorting"):
+        time.sleep(0.25)
+    if not options.json:
+        print(f"conversations: first page after {first * 1000:.0f} ms, all sorted after {time.perf_counter() - started:.1f} s")
+    page = client.get(talks)
+    middle, end, uid = page["total"] // 2, page["total"] - 50, page["messages"][10]["uid"]
+    bench.run("webmail: conversations, open the inbox", lambda _: client.get(talks))
+    bench.run("webmail: conversations, middle", lambda _: client.get(f"{talks}&offset={middle}"))
+    bench.run("webmail: conversations, end", lambda _: client.get(f"{talks}&offset={end}"))
+    bench.run("webmail: open a conversation", lambda _: client.get(f"{inbox}/{uid}/conversation"))
+    longest = max((row["conversation"]["count"], row["uid"]) for row in page["messages"])
+    bench.run(f"webmail: open one of {longest[0]} messages", lambda _: client.get(f"{inbox}/{longest[1]}/conversation"))
 
 
 def measure(root, options, password, webmail, imapd):
@@ -246,6 +284,7 @@ def measure(root, options, password, webmail, imapd):
     bench.run("webmail: open the inbox", lambda _: client.get(f"{inbox}?limit=50"))
     bench.run("webmail: scroll to the middle", lambda _: client.get(f"{inbox}?limit=50&offset={middle}"))
     bench.run("webmail: scroll to the end", lambda _: client.get(f"{inbox}?limit=50&offset={end}"))
+    conversations(client, bench, inbox, options)
     bench.run("webmail: open a message", lambda _: client.get(f"{inbox}/{uid}"))
     bench.run("webmail: unread counts of all folders", lambda _: client.get("/api/folders"))
 
@@ -337,6 +376,7 @@ def main():
     parser.add_argument("--bin", required=True, help="directory with the rmail_* binaries")
     parser.add_argument("--messages", type=int, default=100_000)
     parser.add_argument("--folders", type=int, default=200, help="folders in total, at least 7")
+    parser.add_argument("--long", type=int, default=1000, help="messages of the inbox that are one conversation")
     parser.add_argument("--runs", type=int, default=7)
     parser.add_argument("--search", action="store_true", help="also search; building the index takes minutes")
     parser.add_argument("--root", help="keep the mail root here and use it again")

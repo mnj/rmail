@@ -9,8 +9,14 @@ import { plainClick } from './ui';
 
 type Related = { folder: string; uid: number; from: string; subject: string; internal_date: number };
 
-export function RelatedPanel({ api, folder, uid, onOpen }: { api: Api; folder: string; uid: number; onOpen: (folder: string, uid: number) => void }) {
-  const [related, setRelated] = useState<Related[]>([]);
+export function RelatedPanel({ api, folder, uid, shown = [], onOpen }: {
+  api: Api; folder: string; uid: number;
+  /** What is on the page already, as the messages of its conversation. */
+  shown?: { folder: string; uid: number }[];
+  onOpen: (folder: string, uid: number) => void;
+}) {
+  const [found, setRelated] = useState<Related[]>([]);
+  const related = found.filter((m) => !shown.some((one) => one.uid === m.uid && one.folder === m.folder));
   useEffect(() => {
     let live = true;
     setRelated([]);

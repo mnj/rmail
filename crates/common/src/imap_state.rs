@@ -148,7 +148,7 @@ pub fn init_account(maildir_root: &Path, domain: &str, localpart: &str) -> Resul
 /// account database, including the parts in `jmap::store`, `dav::store`,
 /// `urlauth` and `compose_store` (a test compares the schema with a
 /// fingerprint to catch a forgotten one).
-const STATE_SCHEMA_VERSION: i64 = 7;
+const STATE_SCHEMA_VERSION: i64 = 8;
 
 /// Open the account's database, creating or upgrading it when needed.
 ///
@@ -404,6 +404,7 @@ fn ensure_schema(conn: &Connection) -> Result<()> {
     ensure_object_ids(conn)?;
     crate::folder_view::ensure_schema(conn)?;
     crate::jmap::store::ensure_schema(conn)?;
+    crate::conversations::ensure_schema(conn)?;
     match is_new {
         true => state_indexes::make_all(conn)?,
         false => state_indexes::make_needed(conn)?,
@@ -411,6 +412,10 @@ fn ensure_schema(conn: &Connection) -> Result<()> {
     crate::urlauth::ensure_schema(conn)?;
     crate::dav::store::ensure_schema(conn)?;
     crate::compose_store::ensure_schema(conn)?;
+    if is_new {
+        // Whoever has an account already keeps the lists they know.
+        crate::compose_store::set_conversations_shown(conn, true)?;
+    }
     let invalid_uidvalidity_ids = {
         let mut statement = conn
             .prepare("SELECT id FROM folders WHERE uidvalidity <= 0 OR uidvalidity > 4294967295")?;
@@ -3495,15 +3500,18 @@ mod tests {
         load_folder(td.path(), "example.test", "user", "INBOX").unwrap();
         // Roll the database back to the pre-OBJECTID schema.
         let conn = Connection::open(state_db_path(td.path(), "example.test", "user")).unwrap();
-        // The JMAP triggers came later and use the ID columns.
-        let jmap_triggers = conn
-            .prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'jmap_%'")
+        // The triggers of JMAP and conversations came later and use the ID columns.
+        let later_triggers = conn
+            .prepare(
+                "SELECT name FROM sqlite_master WHERE type = 'trigger'
+                 AND (name LIKE 'jmap_%' OR name LIKE 'conversation_%')",
+            )
             .unwrap()
             .query_map([], |row| row.get::<_, String>(0))
             .unwrap()
             .collect::<rusqlite::Result<Vec<_>>>()
             .unwrap();
-        for trigger in jmap_triggers {
+        for trigger in later_triggers {
             conn.execute_batch(&format!("DROP TRIGGER {trigger}"))
                 .unwrap();
         }
