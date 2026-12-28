@@ -1590,7 +1590,7 @@ async fn run(command: Commands, import: Option<String>) -> Result<u8> {
                     if let Some(target) =
                         rmail_common::offsite::target(&cfg.backup_upload, &sources.mail_root)?
                     {
-                        turn.step(Phase::Uploading, 0);
+                        turn.upload();
                         let uploaded = target.upload_and_prune(&out, cfg.backup_upload.keep).await;
                         let went = uploaded.as_ref().map(|_| made).map_err(Reason::of);
                         note(Kind::Offsite, &target.describe(), went);
@@ -1678,7 +1678,7 @@ async fn run(command: Commands, import: Option<String>) -> Result<u8> {
                     if !summary.moved_aside.is_empty() {
                         println!(
                             "The previous data was moved aside. Mail that arrived after the backup \
-                             was made is only there:"
+                             was made is only there, and backups leave it out:"
                         );
                         for path in &summary.moved_aside {
                             println!("  {}", path.display());

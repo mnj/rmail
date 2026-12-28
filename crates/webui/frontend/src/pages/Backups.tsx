@@ -1,6 +1,6 @@
 import React, { useEffect, useId, useRef, useState } from 'react';
 import { AlertTriangle, CheckCircle2, DatabaseBackup, OctagonAlert, Undo2 } from 'lucide-react';
-import { Account, api, BackupProgress, Backups, RestoreJob } from '../api';
+import { Account, api, BackupProgress, Backups, Held, RestoreJob } from '../api';
 import { Action, AppLink, CopyButton, Empty, ErrorBanner, Field, formatBytes, formatDate, formatRelative, invalidate, Panel, plural, useFeedback, useResource } from '../ui';
 
 const phases: Record<BackupProgress['phase'], string> = {
@@ -49,8 +49,16 @@ function Standing({ view }: { view: Backups }) {
   );
 }
 
-function Holds({ label, held }: { label: string; held: { messages: number; bytes: number } }) {
-  return <div><dt>{label}</dt><dd>{plural(held.messages, 'message')}, {formatBytes(held.bytes)} with calendars, contacts and files</dd></div>;
+function Holds({ label, held }: { label: string; held: Held }) {
+  return (
+    <div>
+      <dt>{label}</dt>
+      <dd>
+        {held.messages ? plural(held.messages, 'message') : 'No messages'}, {formatBytes(held.bytes)} with calendars, contacts and files.
+        {held.newest !== null && <> The newest message arrived on {formatDate(held.newest)}.</>}
+      </dd>
+    </div>
+  );
 }
 
 function RestoreState({ job, onChanged }: { job: RestoreJob; onChanged: () => void }) {
@@ -88,7 +96,7 @@ function RestoreState({ job, onChanged }: { job: RestoreJob; onChanged: () => vo
           <div><strong>What will happen</strong>
             <ul className="plainList">
               <li>All mail, folders, calendars, contacts and files of this mailbox become those of the backup.</li>
-              <li>What is there now is not deleted. It is moved into a folder beside the mailbox on this server, and you are told which. Mail that came after the backup is only there then.</li>
+              <li>What is there now is not deleted. It is moved into a folder beside the mailbox on this server, and you are told which. Mail that came after the backup is only there then, and backups leave that folder out.</li>
               <li>The password, aliases, quota and other mailboxes stay as they are.</li>
               <li>Mail programs load the mailbox again, which can take a while.</li>
             </ul>
@@ -102,8 +110,8 @@ function RestoreState({ job, onChanged }: { job: RestoreJob; onChanged: () => vo
       )}
       {job.state === 'done' && (
         <>
-          <p><CheckCircle2 size={16} className="okText" aria-hidden="true" /> It has the {plural(job.messages, 'message')} of the backup again.</p>
-          {job.aside.length > 0 && <><p>What was there before is in this folder. Mail that came after the backup is only there. Delete it when nobody needs anything from it.</p><Commands commands={job.aside} /></>}
+          <p><CheckCircle2 size={16} className="okText" aria-hidden="true" /> {job.messages ? `It is as it was in the backup, with ${plural(job.messages, 'message')}.` : 'It is as it was in the backup, which has no messages in it.'}</p>
+          {job.aside.length > 0 && <><p>What was there before is in this folder. Mail that came after the backup is only there, and backups leave the folder out. Delete it when nobody needs anything from it.</p><Commands commands={job.aside} /></>}
           {close('Close')}
         </>
       )}
@@ -251,6 +259,25 @@ export function BackupsPage() {
           </div>
         )}
       </Panel>
+
+      {view.moved_aside.length > 0 && (
+        <Panel title="Moved aside by restores" subtitle="What was there before a restore. No backup contains these folders. Delete one on the server when nobody needs anything from it.">
+          <div className="tableScroll">
+            <table className="cardTable">
+              <thead><tr><th>Restored</th><th>Mailbox</th><th>Folder</th></tr></thead>
+              <tbody>
+                {view.moved_aside.map((one) => (
+                  <tr key={one.path}>
+                    <td className="cardTitle nowrap" title={formatDate(one.at)}><strong>{formatRelative(one.at)}</strong></td>
+                    <td data-label="Mailbox">{one.account ?? 'The whole server'}</td>
+                    <td><Commands commands={[one.path]} /></td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </Panel>
+      )}
 
       <Panel title="Restore the whole server" subtitle="Only at the command line, with the services stopped.">
         <div className="backupCommands">

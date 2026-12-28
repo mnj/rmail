@@ -24,6 +24,7 @@ use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 use crate::backup_rotation;
+use crate::leftovers;
 use crate::replace_dir::{self, ASIDE, Replacement, UNFINISHED, step, unused};
 use crate::restored::{self, Renewed};
 use anyhow::{Context, Result, bail};
@@ -295,8 +296,13 @@ fn write_archive(
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    leftovers::sweep_backups(parent);
     let partial = out.with_extension("partial");
-    let scratch = parent.join(format!(".rmail-backup-{:016x}", rand::random::<u64>()));
+    let scratch = parent.join(format!(
+        "{}{:016x}",
+        leftovers::SCRATCH,
+        rand::random::<u64>()
+    ));
     // Snapshots hold password hashes and keys: owner only, whatever the umask.
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
@@ -307,9 +313,11 @@ fn write_archive(
     builder
         .create(&scratch)
         .with_context(|| format!("writing in {}", parent.display()))?;
+    let _scratch = leftovers::claim(&scratch);
     let result = (|| {
         let file =
             File::create(&partial).with_context(|| format!("creating {}", partial.display()))?;
+        let _partial = leftovers::claim(&partial);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -759,6 +767,7 @@ fn replace_server(
     let unique = format!("{UNFINISHED}{:016x}", rand::random::<u64>());
     let stage = mail_root.join(&unique);
     undo.create_private(&stage, Change::Made)?;
+    let _claim = leftovers::claim(&stage);
     // What belongs in the mail root arrives with the rest of it.
     let staged = |path: &Path| inside(path, mail_root).map(|relative| stage.join(relative));
     let separate_db = match staged(&targets.db) {

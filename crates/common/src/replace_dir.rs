@@ -69,6 +69,8 @@ pub(crate) struct Replacement {
     /// Parent directories that did not exist, innermost first.
     created: Vec<PathBuf>,
     finished: bool,
+    /// Says that this is not left over from one that was killed.
+    _claim: Option<File>,
 }
 
 impl Replacement {
@@ -79,7 +81,7 @@ impl Replacement {
             .take_while(|dir| !dir.as_os_str().is_empty() && !dir.exists())
             .map(Path::to_path_buf)
             .collect();
-        let replacement = Self {
+        let mut replacement = Self {
             target: target.to_path_buf(),
             path: suffixed(
                 target,
@@ -87,6 +89,7 @@ impl Replacement {
             ),
             created,
             finished: false,
+            _claim: None,
         };
         step()
             .and_then(|()| fs::create_dir_all(parent))
@@ -94,6 +97,7 @@ impl Replacement {
         step()
             .and_then(|()| fs::create_dir(&replacement.path))
             .with_context(|| format!("creating {}", replacement.path.display()))?;
+        replacement._claim = crate::leftovers::claim(&replacement.path);
         Ok(replacement)
     }
 
