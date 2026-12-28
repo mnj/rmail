@@ -10,7 +10,7 @@
 //! - Blobs that are files are read in pieces, and only the range asked for. A
 //!   part of a message has to be decoded, one part at a time.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::sync::Arc;
@@ -27,7 +27,7 @@ use super::email::visible_emails;
 use super::set::{self, Outcome, Refused};
 use super::{
     Account, Ctx, MAIL, MAX_OBJECTS_IN_SET, MAX_SIZE_REQUEST, MethodError, MethodResult, ids_arg,
-    max_size_upload, properties_arg, set_error, set_error_properties, uint_arg,
+    max_size_upload, properties_arg, set_error, set_error_properties, uint_arg, unique,
 };
 
 pub(crate) const BLOB: &str = "urn:ietf:params:jmap:blob";
@@ -264,19 +264,9 @@ impl<'a> Blobs<'a> {
     }
 }
 
-/// `items` without repetitions, in their order.
-fn unique<T: Clone + Eq + std::hash::Hash>(items: Vec<T>) -> Vec<T> {
-    let mut seen = HashSet::new();
-    items
-        .into_iter()
-        .filter(|item| seen.insert(item.clone()))
-        .collect()
-}
-
 fn required_ids(ctx: &Ctx, args: &Map<String, Value>) -> Result<Vec<String>, MethodError> {
-    let ids = ids_arg(ctx, args, "ids")?
-        .ok_or_else(|| MethodError::invalid("ids is required: blobs cannot be listed"))?;
-    Ok(unique(ids))
+    ids_arg(ctx, args, "ids")?
+        .ok_or_else(|| MethodError::invalid("ids is required: blobs cannot be listed"))
 }
 
 // ---------------------------------------------------------------------------

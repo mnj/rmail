@@ -146,8 +146,6 @@ pub(crate) fn get(ctx: &mut Ctx, args: Map<String, Value>) -> MethodResult {
         .collect::<Vec<_>>();
     let mut not_found = ids.unwrap_or_default();
     not_found.retain(|id| usage.is_none() || id != ID);
-    not_found.sort();
-    not_found.dedup();
     Ok(vec![(
         "Quota/get".to_string(),
         json!({

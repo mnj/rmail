@@ -38,6 +38,7 @@ use serde_json::{Map, Value, json};
 
 use crate::api::AppState;
 use crate::busy;
+use limits::Room;
 
 mod blob;
 mod blob_methods;
@@ -45,6 +46,7 @@ mod calendars;
 mod contacts;
 mod email;
 pub(crate) mod identity;
+mod limits;
 mod mailbox;
 mod push;
 mod query;
@@ -59,6 +61,8 @@ mod vacation;
 mod blob_tests;
 #[cfg(test)]
 mod busy_tests;
+#[cfg(test)]
+mod limit_tests;
 #[cfg(test)]
 mod quota_tests;
 #[cfg(test)]
@@ -850,6 +854,10 @@ pub(crate) struct Ctx {
     synced: HashSet<String>,
     /// A database was in use for longer than this request waits for one.
     pub busy: bool,
+    /// Room for what result references copy.
+    copies: Room,
+    /// Room for the answers, which are kept until the last call is through.
+    pub answers: Room,
     /// What the `Blob/*` calls of this request did so far.
     pub blob_work: blob_methods::Work,
 }
@@ -864,6 +872,8 @@ impl Ctx {
             using: HashSet::new(),
             synced: HashSet::new(),
             busy: false,
+            copies: Room::for_references(),
+            answers: Room::for_answers(),
             blob_work: Default::default(),
         }
     }
@@ -949,6 +959,9 @@ fn call_method(ctx: &mut Ctx, name: &str, args: Map<String, Value>) -> MethodRes
     if !ctx.using.contains(method_capability(name)) {
         return Err(MethodError::new("unknownMethod"));
     }
+    if name.ends_with("/query") || name.ends_with("/queryChanges") || name == "SearchSnippet/get" {
+        limits::check_query(&args)?;
+    }
     match name {
         "Core/echo" => Ok(vec![(name.to_string(), Value::Object(args))]),
         "Mailbox/get" => mailbox::get(ctx, args),
@@ -1005,40 +1018,12 @@ fn call_method(ctx: &mut Ctx, name: &str, args: Map<String, Value>) -> MethodRes
     }
 }
 
-/// Evaluate a JSON pointer with the `*` array wildcard of RFC 8620 section
-/// 3.7.
-pub(crate) fn evaluate_pointer(value: &Value, path: &str) -> Option<Value> {
-    if path.is_empty() {
-        return Some(value.clone());
-    }
-    let path = path.strip_prefix('/')?;
-    let (token, rest) = match path.find('/') {
-        Some(index) => (&path[..index], &path[index..]),
-        None => (path, ""),
-    };
-    let token = token.replace("~1", "/").replace("~0", "~");
-    match value {
-        Value::Array(items) if token == "*" => {
-            let mut out = Vec::new();
-            for item in items {
-                match evaluate_pointer(item, rest)? {
-                    Value::Array(inner) => out.extend(inner),
-                    other => out.push(other),
-                }
-            }
-            Some(Value::Array(out))
-        }
-        Value::Array(items) => evaluate_pointer(items.get(token.parse::<usize>().ok()?)?, rest),
-        Value::Object(map) => evaluate_pointer(map.get(&token)?, rest),
-        _ => None,
-    }
-}
-
 /// Replace `#name` arguments by the values their result references point
-/// to (RFC 8620 section 3.7).
+/// to (RFC 8620 section 3.7), as far as there is `room` for the copies.
 fn resolve_references(
     args: Map<String, Value>,
     responses: &[(String, Value, String)],
+    room: &Room,
 ) -> Result<Map<String, Value>, MethodError> {
     let mut out = Map::new();
     for (key, value) in &args {
@@ -1075,9 +1060,19 @@ fn resolve_references(
                     format!("no {method} response for call {result_of}"),
                 )
             })?;
-        let resolved = evaluate_pointer(&response.1, path).ok_or_else(|| {
-            MethodError::with("invalidResultReference", format!("{path} does not resolve"))
-        })?;
+        // One that finds nothing takes something too, or many of them would
+        // cost nothing.
+        let resolved = room
+            .take(size_of::<Value>())
+            .then(|| limits::copy_at(&response.1, path, room))
+            .flatten()
+            .ok_or_else(|| {
+                let description = match room.is_full() {
+                    true => "the request refers to too much data".to_string(),
+                    false => "the path does not resolve".to_string(),
+                };
+                MethodError::with("invalidResultReference", description)
+            })?;
         out.insert(name.to_string(), resolved);
     }
     for (key, value) in args {
@@ -1126,6 +1121,9 @@ pub(crate) fn process(ctx: &mut Ctx, request: &Value) -> Result<Value, (&'static
     if let Some(created) = echo_created {
         for (creation_id, id) in created {
             if let Some(id) = id.as_str() {
+                if id.len() > limits::MAX_ID {
+                    return Err((NOT_REQUEST, "createdIds holds what is no id".to_string()));
+                }
                 ctx.created_ids.insert(creation_id.clone(), id.to_string());
             }
         }
@@ -1149,12 +1147,16 @@ pub(crate) fn process(ctx: &mut Ctx, request: &Value) -> Result<Value, (&'static
         // client would have given up on the request before the answer.
         let outcome = match ctx.busy {
             true => Err(MethodError::busy()),
-            false => resolve_references(args.clone(), &responses)
+            false if ctx.answers.is_full() => Err(limits::answers_too_large()),
+            false => resolve_references(args.clone(), &responses, &ctx.copies)
                 .and_then(|args| call_method(ctx, name, args)),
         };
         match outcome {
             Ok(results) => {
                 for (name, result) in results {
+                    // This call may have changed something, so it is answered
+                    // in any case. There are no more after it.
+                    ctx.answers.take_value(&result);
                     responses.push((name, result, call_id.clone()));
                 }
             }
@@ -1165,13 +1167,16 @@ pub(crate) fn process(ctx: &mut Ctx, request: &Value) -> Result<Value, (&'static
         }
     }
     let session = session_state(&ctx.accounts, ctx.app.submission.is_some());
-    let mut response = json!({
-        "methodResponses": responses
+    let mut response = json!({"sessionState": session});
+    // Moved, not copied.
+    response["methodResponses"] = Value::Array(
+        responses
             .into_iter()
-            .map(|(name, result, call_id)| json!([name, result, call_id]))
-            .collect::<Vec<_>>(),
-        "sessionState": session,
-    });
+            .map(|(name, result, call_id)| {
+                Value::Array(vec![Value::String(name), result, Value::String(call_id)])
+            })
+            .collect(),
+    );
     if echo_created.is_some() {
         response["createdIds"] = json!(ctx.created_ids);
     }
@@ -1261,7 +1266,8 @@ async fn api(
 // ---------------------------------------------------------------------------
 // Helpers shared by the object types
 
-/// `ids` from the arguments: `None` for null (all objects).
+/// `ids` from the arguments, each once (RFC 8620 section 5.1): `None` for null
+/// (all objects).
 pub(crate) fn ids_arg(
     ctx: &Ctx,
     args: &Map<String, Value>,
@@ -1273,21 +1279,30 @@ pub(crate) fn ids_arg(
             if items.len() > MAX_OBJECTS_IN_GET {
                 return Err(MethodError::new("requestTooLarge"));
             }
-            items
+            let ids = items
                 .iter()
                 .map(|item| {
                     item.as_str()
                         .map(|id| ctx.resolve_id(id).unwrap_or_else(|| id.to_string()))
                         .ok_or_else(|| MethodError::invalid(format!("{name} must hold strings")))
                 })
-                .collect::<Result<Vec<_>, _>>()
-                .map(Some)
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(Some(unique(ids)))
         }
         Some(_) => Err(MethodError::invalid(format!("{name} must be a list"))),
     }
 }
 
-/// `properties` from the arguments, checked against `known`.
+/// `items` without repetitions, in their order.
+pub(crate) fn unique<T: Clone + Eq + std::hash::Hash>(items: Vec<T>) -> Vec<T> {
+    let mut seen = HashSet::new();
+    items
+        .into_iter()
+        .filter(|item| seen.insert(item.clone()))
+        .collect()
+}
+
+/// `properties` from the arguments, each once, checked against `known`.
 pub(crate) fn properties_arg(
     args: &Map<String, Value>,
     name: &str,
@@ -1297,15 +1312,25 @@ pub(crate) fn properties_arg(
 ) -> Result<Vec<String>, MethodError> {
     match args.get(name) {
         None | Some(Value::Null) => Ok(defaults.iter().map(|p| p.to_string()).collect()),
-        Some(Value::Array(items)) => items
-            .iter()
-            .map(|item| match item.as_str() {
-                Some(property) if known.contains(&property) || accept(property) => {
-                    Ok(property.to_string())
-                }
-                _ => Err(MethodError::invalid(format!("unknown property {item}"))),
-            })
-            .collect(),
+        Some(Value::Array(items)) => {
+            let properties = items
+                .iter()
+                .map(|item| match item.as_str() {
+                    Some(property) if known.contains(&property) || accept(property) => {
+                        Ok(property.to_string())
+                    }
+                    _ => Err(MethodError::invalid(format!("unknown property {item}"))),
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let properties = unique(properties);
+            if properties.len() > limits::MAX_PROPERTIES {
+                return Err(MethodError::invalid(format!(
+                    "{name} holds more than {} properties",
+                    limits::MAX_PROPERTIES
+                )));
+            }
+            Ok(properties)
+        }
         Some(_) => Err(MethodError::invalid(format!("{name} must be a list"))),
     }
 }

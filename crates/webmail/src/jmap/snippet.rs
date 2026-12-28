@@ -7,6 +7,9 @@ use serde_json::{Map, Value, json};
 use super::email::visible_emails;
 use super::{Ctx, MethodError, MethodResult, ids_arg};
 
+/// Terms looked for in each email; the marks of more would hide the text.
+const MAX_TERMS: usize = 50;
+
 /// The words a filter searches for in text (`text`, `subject`, `body`).
 fn terms(filter: &Value, out: &mut Vec<String>) {
     let Some(object) = filter.as_object() else {
@@ -24,7 +27,10 @@ fn terms(filter: &Value, out: &mut Vec<String>) {
     for key in ["text", "subject", "body"] {
         if let Some(term) = object.get(key).and_then(Value::as_str) {
             let term = term.trim();
-            if !term.is_empty() && !out.iter().any(|known| known.eq_ignore_ascii_case(term)) {
+            if out.len() < MAX_TERMS
+                && !term.is_empty()
+                && !out.iter().any(|known| known.eq_ignore_ascii_case(term))
+            {
                 out.push(term.to_string());
             }
         }
