@@ -421,13 +421,18 @@ impl Session {
         if !uids.is_empty() {
             let (root, domain, local) =
                 (self.mail_root.clone(), tx.domain.clone(), tx.local.clone());
+            // A session can be open for long, and the mailbox replaced since.
+            let uidvalidity = Some(tx.uidvalidity);
             let result = tokio::task::spawn_blocking(move || {
-                imap_state::delete_messages_by_uid(
+                imap_state::delete_messages(
                     std::path::Path::new(&root),
                     &domain,
                     &local,
-                    "INBOX",
-                    &uids,
+                    imap_state::Listed {
+                        mailbox: "INBOX",
+                        uidvalidity,
+                        uids: &uids,
+                    },
                 )
             })
             .await;
@@ -731,6 +736,44 @@ mod tests {
         client.read_to_end(&mut out).await.unwrap();
         task.await.unwrap().unwrap();
         String::from_utf8(out).unwrap()
+    }
+
+    /// A session can be open while the account is restored from a backup.
+    #[tokio::test]
+    async fn a_session_deletes_nothing_in_a_mailbox_that_was_replaced() {
+        let env = two();
+        let (client, server) = duplex(1 << 16);
+        let task = tokio::spawn(serve(
+            Box::new(server),
+            Some(LOOPBACK.parse().unwrap()),
+            None,
+            false,
+            env.root.clone(),
+            env.db.clone(),
+        ));
+        let mut client = tokio::io::BufReader::new(client);
+        let input = format!("{}DELE 1\r\n", env.login());
+        client.write_all(input.as_bytes()).await.unwrap();
+        let mut line = String::new();
+        while !line.contains("Marked") {
+            line.clear();
+            tokio::io::AsyncBufReadExt::read_line(&mut client, &mut line)
+                .await
+                .unwrap();
+            assert!(!line.is_empty());
+        }
+        let root = std::path::Path::new(&env.root);
+        let state = imap_state::state_db_path(root, "example.test", &env.local);
+        rusqlite::Connection::open(state)
+            .unwrap()
+            .execute("UPDATE folders SET uidvalidity = uidvalidity % 9 + 1", [])
+            .unwrap();
+        client.write_all(b"QUIT\r\n").await.unwrap();
+        let mut rest = String::new();
+        client.read_to_string(&mut rest).await.unwrap();
+        assert!(rest.starts_with("-ERR"), "{rest}");
+        task.await.unwrap().unwrap();
+        assert_eq!(inbox_count(&env), 2);
     }
 
     fn inbox_count(env: &Env) -> usize {
