@@ -1006,6 +1006,7 @@ mod tests {
         ("common/src/dav/order.rs", "account"),
         ("common/src/urlauth.rs", "account"),
         ("common/src/compose_store.rs", "account"),
+        ("common/src/conversations.rs", "account"),
         ("common/src/classifier_store.rs", "account"),
         ("common/src/search_index.rs", "account"),
         ("webmail/src/api/crypto.rs", "account"),

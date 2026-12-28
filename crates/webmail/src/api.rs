@@ -37,6 +37,7 @@ mod bookings;
 mod calendars;
 mod compose;
 pub(crate) mod contacts;
+mod conversations;
 mod crypto;
 mod draft_choices;
 pub(crate) mod events;
@@ -185,6 +186,7 @@ pub(crate) fn router(state: Shared) -> Router {
         .merge(assist::routes())
         .merge(calendars::routes())
         .merge(contacts::routes())
+        .merge(conversations::routes())
         .merge(files::routes())
         .merge(crypto::routes())
         .merge(security::routes())
@@ -508,6 +510,8 @@ struct SessionResponse {
     two_factor_setup: bool,
     /// Whether file storage (the Files view and WebDAV) is on.
     files: bool,
+    /// Whether the user wants lists of conversations.
+    conversations: bool,
 }
 
 /// Whether the administrator turned file storage on.
@@ -521,11 +525,13 @@ fn files_enabled(db_path: &std::path::Path) -> Result<bool> {
 async fn session_response(state: &AppState, address: String) -> Result<SessionResponse> {
     busy::hooks::step("session");
     let (db_path, account) = (state.db_path.clone(), address.clone());
-    let (two_factor_setup, files) = blocking(move || {
+    let mail_root = state.mail_root.clone();
+    let (two_factor_setup, files, conversations) = blocking(move || {
         let setup = rmail_common::two_factor::setup_required(&db_path, &account);
         Ok((
             busy::optional(setup)?.unwrap_or(false),
             files_enabled(&db_path)?,
+            conversations::shown(&mail_root, &account)?,
         ))
     })
     .await?;
@@ -534,6 +540,7 @@ async fn session_response(state: &AppState, address: String) -> Result<SessionRe
         can_send: state.submission.is_some(),
         two_factor_setup,
         files,
+        conversations,
     })
 }
 
@@ -744,6 +751,10 @@ pub(crate) struct MessageListItem {
     /// The user's labels whose keyword the message carries.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub labels: Vec<rmail_common::classifier_store::Label>,
+    /// The conversation this is the newest message of, when the list is one of
+    /// conversations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation: Option<conversations::Row>,
 }
 
 /// A page of a folder's messages, newest first.
@@ -752,9 +763,12 @@ pub(crate) struct MessagePage {
     /// The folder's UIDVALIDITY: UIDs only mean anything together with it.
     #[serde(default)]
     pub uidvalidity: u64,
-    /// Messages in the folder, or matching the search.
+    /// Messages in the folder, or matching the search; or conversations.
     pub total: usize,
     pub messages: Vec<MessageListItem>,
+    /// Older messages are still being put into conversations.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sorting: bool,
 }
 
 #[derive(Serialize)]
@@ -819,6 +833,9 @@ struct ListQuery {
     /// (the user's search index) instead of matching words.
     #[serde(default)]
     semantic: Option<String>,
+    /// `1`: list conversations. A search finds messages all the same.
+    #[serde(default)]
+    conversations: Option<String>,
 }
 
 /// Most messages a search by meaning lists.
@@ -1404,6 +1421,7 @@ async fn message_list(
                 .ok()
                 .map(|raw| (message, parse_message(&unseal(&raw).message)))
         };
+        let mut groups = conversations::Groups::default();
         // Whatever is asked for, only the requested page is read from disk.
         let (info, total, page) = if let Some(ranking) = ranking {
             // Closest first, as the index ranked them.
@@ -1427,6 +1445,14 @@ async fn message_list(
             let total = ranked.len();
             let page = ranked.into_iter().skip(query.offset).take(limit).collect();
             (info, total, page)
+        } else if needle.is_empty()
+            && query.conversations.as_deref() == Some("1")
+            && conversations::possible(&folder)
+        {
+            let (info, total, page);
+            (info, total, page, groups) =
+                conversations::page(&state.mail_root, &location, query.offset, limit)?;
+            (info, total, page)
         } else if needle.is_empty() {
             let (info, page) =
                 folder_view::newest_messages(root, domain, local, &folder, query.offset, limit)?;
@@ -1448,19 +1474,22 @@ async fn message_list(
         let messages = page
             .into_iter()
             .map(|(message, parsed)| {
-                let labels = labels_for(&labels, &message.flags);
+                let group = groups.of.remove(&message.uid);
+                let flags = group.as_ref().map_or(message.flags, conversations::flags);
+                let attached = group.as_ref().is_some_and(|group| group.has_attachment);
                 MessageListItem {
                     uid: message.uid,
-                    flags: message.flags,
+                    labels: labels_for(&labels, &flags),
+                    flags,
                     size: message.size,
                     internal_date: message.internaldate,
                     from: parsed.from,
                     to: parsed.to,
                     subject: parsed.subject,
                     snippet: snippet(&parsed.text_body),
-                    has_attachments: parsed.attachments.iter().any(|a| !a.inline),
+                    has_attachments: attached || parsed.attachments.iter().any(|a| !a.inline),
                     suggestion: suggestions.remove(&message.uid),
-                    labels,
+                    conversation: group.map(conversations::Row::from),
                 }
             })
             .collect();
@@ -1468,6 +1497,7 @@ async fn message_list(
             uidvalidity: info.uidvalidity,
             total,
             messages,
+            sorting: groups.sorting,
         })
     })
     .await;

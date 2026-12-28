@@ -141,7 +141,7 @@ pub(crate) fn summary(conn: &Connection, name: &str) -> Result<Option<FolderSumm
 }
 
 /// The columns [`read_messages`] takes.
-const MESSAGE_COLUMNS: &str = "uid, filename, subdir, flags, size, internaldate, internaldate_tz, save_date, modseq, email_id";
+pub(crate) const MESSAGE_COLUMNS: &str = "uid, filename, subdir, flags, size, internaldate, internaldate_tz, save_date, modseq, email_id";
 
 /// Part of a folder, newest message first.
 #[derive(Debug, Clone, PartialEq, Eq)]
