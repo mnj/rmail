@@ -1407,6 +1407,7 @@ fn an_account_upgraded_by_a_newer_version_is_left_alone() {
 }
 
 pub(crate) fn make_version_5(root: &Path) {
+    make_version_7(root);
     let conn = db(root);
     conn.execute_batch(
         "DROP TABLE dav_sent;
@@ -1429,6 +1430,29 @@ pub(crate) fn make_version_5(root: &Path) {
     .unwrap();
     // Exactly the schema that version had.
     assert_eq!(fingerprint(root), 13_382_849_443_677_565_102);
+}
+
+/// Version 7 knew no conversations.
+pub(crate) fn make_version_7(root: &Path) {
+    db(root)
+        .execute_batch(
+            "DROP TRIGGER conversation_message_copied;
+             DROP TRIGGER conversation_message_sorted;
+             DROP TRIGGER conversation_message_deleted;
+             DROP INDEX idx_messages_leading;
+             DROP INDEX idx_messages_unsorted;
+             DROP INDEX idx_messages_conversation;
+             ALTER TABLE messages DROP COLUMN leads;
+             ALTER TABLE messages DROP COLUMN conversation_id;
+             DROP TABLE conversations;
+             DROP TABLE conversation_threads;
+             ALTER TABLE jmap_emails DROP COLUMN unclaimed;
+             DELETE FROM compose_prefs WHERE key = 'conversations';
+             UPDATE schema_version SET version = 7;",
+        )
+        .unwrap();
+    // Exactly the schema that version had.
+    assert_eq!(fingerprint(root), 4_157_065_100_430_583_995);
 }
 
 /// Version 5 had no totals in its folders, and no indexes for lists.
@@ -1460,6 +1484,7 @@ fn an_account_from_schema_version_5_is_upgraded() {
 #[test]
 fn an_account_from_schema_version_6_is_upgraded() {
     let td = seeded();
+    make_version_7(td.path());
     db(td.path())
         .execute_batch("DROP TABLE dav_sent; UPDATE schema_version SET version = 6;")
         .unwrap();
@@ -1471,6 +1496,44 @@ fn an_account_from_schema_version_6_is_upgraded() {
     assert_eq!(bodies(td.path(), "INBOX").len(), 3);
 }
 
+/// Its messages are there, each by itself until somebody wants conversations,
+/// and its owner goes on seeing messages.
+#[test]
+fn an_account_from_schema_version_7_is_upgraded() {
+    let shown = |root| crate::compose_store::conversations_shown(root, D, L).unwrap();
+    let td = seeded();
+    assert!(shown(td.path()), "a new account");
+    make_version_7(td.path());
+    assert!(!shown(td.path()), "an old one");
+    assert_eq!(schema(td.path()), schema(account().path()));
+    assert_eq!(bodies(td.path(), "INBOX").len(), 3);
+    let at = (td.path(), D, L);
+    let page = || crate::conversations::newest_conversations(at, "INBOX", false, 0, 9);
+    let rows = page().unwrap().1.rows;
+    assert!(rows.len() == 3 && rows.iter().all(|(_, conversation)| conversation.is_none()));
+    crate::conversations::tests::sort_all(td.path(), D, L);
+    assert!(
+        page()
+            .unwrap()
+            .1
+            .rows
+            .iter()
+            .all(|(_, conversation)| conversation.is_some())
+    );
+
+    // The version before keeps working on it.
+    let conn = db(td.path());
+    conn.execute_batch(
+        "INSERT INTO messages(folder_id, filename, subdir, uid, flags, size, internaldate,
+                              save_date, modseq, recent)
+             SELECT id, 'older', 'cur', uidnext, '[]', 7, 0, 0, highest_modseq + 1, 0
+             FROM folders WHERE name = 'INBOX';
+         DELETE FROM messages WHERE uid = 2;",
+    )
+    .unwrap();
+    crate::conversations::tests::assert_leading(&conn);
+}
+
 /// The indexes are made one by one after the rest of that upgrade.
 #[test]
 fn an_upgrade_that_crashes_between_indexes_is_finished() {
@@ -1478,7 +1541,7 @@ fn an_upgrade_that_crashes_between_indexes_is_finished() {
     make_version_5(td.path());
     assert_killed(spawn("crash", td.path(), "open/schema:index/1"), "");
     let missing = &schema(account().path()) - &schema(td.path());
-    assert_eq!(missing.len(), 3, "{missing:?}");
+    assert_eq!(missing.len(), 5, "{missing:?}");
     assert!(missing.iter().all(|line| line.starts_with("index ")));
     let children = (0..6)
         .map(|_| spawn("crash", td.path(), "open/never/0"))
@@ -1510,7 +1573,7 @@ fn a_schema_change_needs_a_new_version() {
         .unwrap();
     assert_eq!(
         (version, fingerprint),
-        (7, 4_157_065_100_430_583_995),
+        (8, 16_491_403_935_698_997_079),
         "the account schema changed: raise STATE_SCHEMA_VERSION in imap_state.rs, make sure the \
          migration handles accounts from the previous version, and update this fingerprint"
     );

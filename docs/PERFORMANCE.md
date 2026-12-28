@@ -160,6 +160,37 @@ used, was written to at the same time: in the three runs with it, its longest wr
 ends only when the disk has written it. A writer gives up after 5 s; a delivery is then refused for
 now, and the sending server tries again.
 
+### Conversations
+
+Webmail lists conversations from an index of their own (`crates/common/src/conversations.rs`): in each
+folder the newest message of a conversation is marked, and triggers keep the mark. A page costs the
+same at both ends of a folder. For the total, the marked entries of the folder are counted in that
+index, as many as there are conversations. At most 1,000 messages are one conversation; the next one
+begins another.
+
+`scripts/bench/mailbox.py` measures this as well. With 100,000 messages in the inbox, 1,000 of them one
+conversation and the others by five, in memory, on a machine with five times as much to do as it has
+cores, so that only the comparison counts (one run each, the median of seven requests):
+
+| Request | Schema 7 | Schema 8 |
+|---|---|---|
+| Webmail: open the inbox, by messages | 8 ms | 3 to 7 ms |
+| Webmail: open the inbox, by conversations | | 16 to 44 ms |
+| Webmail: conversations, middle and end | | 14 to 26 ms |
+| Webmail: open a conversation of five | | 2 to 4 ms |
+| Webmail: open a conversation of 1,000 | | 18 to 19 ms |
+| Webmail: mark a message read | 2.4 ms | 3 to 4 ms |
+| Webmail: move 100 and show the folder | 116 ms | 137 to 222 ms |
+
+Messages are sorted into conversations when somebody first asks for a list of them: up to 200 of the
+newest at once, for at most about 0.4 s, and the others in the background. Each write lock is for at
+most 50 of them and ends after about 0.1 s, with a pause after it. A message connects at most 20
+exchanges, however many it refers to, and no more once about 4,000 messages have moved for it; two
+with more than 4,000 messages each stay two. So a single one cannot keep others from writing. The first page was there after 0.12 to 0.14 s, and all
+104,000 messages were sorted after about two minutes. Sorting reads each message file once and keeps its
+subject, sender and first words as JMAP does. For an account that was never used with JMAP that adds
+about 0.75 kB for each message to its database, here 75 MB; otherwise next to nothing.
+
 ## Atomic queue publication
 
 ```bash

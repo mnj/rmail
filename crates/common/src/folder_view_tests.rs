@@ -2,6 +2,7 @@
 //! replaced: loading everything and counting, sorting and filtering in memory.
 
 use super::*;
+use crate::conversations::{self, tests::sort_all};
 use crate::imap_state::{self, flags_from_text, load_folder, state_db_path};
 use crate::jmap::store::{self, Candidate, Copy, EmailRow, MailboxRow, ReceivedOrder, Scan};
 use crate::maildir::message_path;
@@ -179,10 +180,10 @@ fn counted_mailboxes(conn: &Connection) -> Vec<MailboxRow> {
 }
 
 /// Small numbers from a fixed sequence (a linear congruential generator).
-struct Dice(u64);
+pub(crate) struct Dice(pub(crate) u64);
 
 impl Dice {
-    fn roll(&mut self, sides: usize) -> usize {
+    pub(crate) fn roll(&mut self, sides: usize) -> usize {
         self.0 = self
             .0
             .wrapping_mul(6_364_136_223_846_793_005)
@@ -190,7 +191,7 @@ impl Dice {
         (self.0 >> 33) as usize % sides
     }
 
-    fn pick<'a, T>(&mut self, from: &'a [T]) -> &'a T {
+    pub(crate) fn pick<'a, T>(&mut self, from: &'a [T]) -> &'a T {
         &from[self.roll(from.len())]
     }
 }
@@ -217,17 +218,17 @@ fn some_flags(dice: &mut Dice) -> Vec<String> {
     flags.into_iter().collect()
 }
 
-struct Mailbox {
+pub(crate) struct Mailbox {
     _dir: tempfile::TempDir,
-    root: PathBuf,
-    dice: Dice,
+    pub(crate) root: PathBuf,
+    pub(crate) dice: Dice,
     made: usize,
 }
 
-const FOLDERS: &[&str] = &["INBOX", "Archive", "Work", "Work/Old", "Trash"];
+pub(crate) const FOLDERS: &[&str] = &["INBOX", "Archive", "Work", "Work/Old", "Trash"];
 
 impl Mailbox {
-    fn new(seed: u64) -> Self {
+    pub(crate) fn new(seed: u64) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_path_buf();
         imap_state::init_account(&root, D, L).unwrap();
@@ -282,7 +283,7 @@ impl Mailbox {
         uids.into_iter().collect()
     }
 
-    fn change(&mut self) {
+    pub(crate) fn change(&mut self) {
         let folder = *self.dice.pick(FOLDERS);
         let other = *self.dice.pick(FOLDERS);
         let root = self.root.clone();
@@ -581,6 +582,15 @@ fn the_work_does_not_grow_with_the_folder() {
             let (_, page) = newest_messages(root, D, local, "INBOX", 10, 20).unwrap();
             assert_eq!((page.total, page.messages.len()), (count, 20));
         });
+        sort_all(root, D, local);
+        measure("conversation", &|| {
+            let (_, found) =
+                conversations::conversation((root, D, local), "INBOX", false, 9).unwrap();
+            assert_eq!(found.unwrap().len(), 1);
+        });
+        measure("nothing to sort", &|| {
+            assert!(conversations::sort_new(root, D, local, "INBOX").unwrap());
+        });
         measure("message", &|| {
             let (_, message) = message_by_uid(root, D, local, "INBOX", 9).unwrap();
             assert!(message.is_some());
@@ -666,6 +676,7 @@ fn the_work_never_grows_faster_than_the_account() {
         }
         store::sync_account(root, D, local).unwrap();
         store::sync_account(root, D, local).unwrap();
+        sort_all(root, D, local);
         let conn = store::open(root, D, local).unwrap();
         let database = state_db_path(root, D, local);
         let mailbox = |name: &str| {
@@ -690,6 +701,13 @@ fn the_work_never_grows_faster_than_the_account() {
             });
             measure("page", &mut || {
                 newest_messages(root, D, local, "INBOX", 10, 20).unwrap();
+            });
+            measure("conversations", &mut || {
+                let at = (root, D, local);
+                conversations::newest_conversations(at, "INBOX", false, 10, 20).unwrap();
+            });
+            measure("conversation", &mut || {
+                conversations::conversation((root, D, local), "INBOX", false, uids[0]).unwrap();
             });
             measure("uids", &mut || {
                 newest_uids(root, D, local, "INBOX").unwrap();
@@ -744,6 +762,11 @@ fn the_work_never_grows_faster_than_the_account() {
                 next += 1;
                 append(next);
                 store::sync_account(root, D, local).unwrap();
+            });
+            measure("append and sort", &mut || {
+                next += 1;
+                append(next);
+                assert!(conversations::sort_new(root, D, local, "INBOX").unwrap());
             });
             let last = || newest_uids(root, D, local, "INBOX").unwrap().1[0];
             let mut flags = vec!["\\Seen".to_string()];
