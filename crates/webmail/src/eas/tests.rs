@@ -2138,6 +2138,74 @@ fn replace_account(root: &std::path::Path, remade: bool) {
     }
 }
 
+/// A phone knows messages by numbers without a UIDVALIDITY. After a restore
+/// from a backup they must not be those of other messages.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_mistakes_nothing_after_a_restore() {
+    use rmail_common::backup;
+    let td = tempfile::tempdir().unwrap();
+    let state = phone(&td);
+    let root = state.mail_root.clone();
+    let deliver = |subject: &str| {
+        let message = format!("Subject: {subject}\r\n\r\nhi");
+        imap_state::deliver_message(&root, "example.test", "user", message.as_bytes()).unwrap();
+    };
+    let folders = folder_ids(&state).await;
+    let (inbox, trash) = (folders["2"].clone(), folders["4"].clone());
+    let (_, key) = exchange(&state, &inbox, "0", Vec::new()).await;
+    deliver("in the backup");
+    let (_, key) = exchange(&state, &inbox, &key, Vec::new()).await;
+    let out = td.path().join("user.tar.zst");
+    backup::create_account(&root, "user@example.test", &out).unwrap();
+    deliver("came later");
+    let (answer, key) = exchange(&state, &inbox, &key, Vec::new()).await;
+    let later = answer
+        .child("AirSync:Commands")
+        .and_then(|commands| commands.child("AirSync:Add"))
+        .and_then(|add| add.value("AirSync:ServerId"))
+        .unwrap();
+
+    let mail = root.clone();
+    tokio::task::spawn_blocking(move || {
+        backup::restore_account(&out, &mail, None, true).unwrap();
+    })
+    .await
+    .unwrap();
+    deliver("new");
+    // What it has waiting to be sent names nothing any more.
+    let moves = Element::new("Move:MoveItems").with(
+        Element::new("Move:Move")
+            .with(Element::text("Move:SrcMsgId", later))
+            .with(Element::text("Move:SrcFldId", inbox.clone()))
+            .with(Element::text("Move:DstFldId", trash)),
+    );
+    call(&state, "MoveItems", Some(&moves)).await;
+    assert_eq!(stored(&state, "INBOX").len(), 2);
+    assert!(stored(&state, "Trash").is_empty());
+    let answer = call(
+        &state,
+        "Sync",
+        Some(&sync_request(&inbox, &key, None, None)),
+    )
+    .await;
+    let status = collection(&answer).value("AirSync:Status");
+    assert_ne!(status.as_deref(), Some("1"));
+    // It asks for the folders again, whichever key it has.
+    for key in 1..5 {
+        let request = Element::new("FolderHierarchy:FolderSync")
+            .with(Element::text("FolderHierarchy:SyncKey", key.to_string()));
+        let answer = call(&state, "FolderSync", Some(&request)).await;
+        let status = answer.value("FolderHierarchy:Status");
+        assert_eq!(status.as_deref(), Some("9"), "{key}");
+    }
+    let again = folder_ids(&state).await;
+    assert_ne!(again["2"], inbox);
+    let (_, key) = exchange(&state, &again["2"], "0", Vec::new()).await;
+    let (answer, _) = exchange(&state, &again["2"], &key, Vec::new()).await;
+    let added = answer.child("AirSync:Commands").unwrap();
+    assert_eq!(added.children_named("AirSync:Add").count(), 2);
+}
+
 /// Nothing of a removed account's device is where the account was.
 fn assert_no_device(root: &std::path::Path, remade: bool) {
     let maildir = imap_state::account_maildir(root, "example.test", "user");

@@ -1412,7 +1412,13 @@ Restoring:
   `--as other@example.com` under another (the mailbox must exist to sign in). With `--force` the
   account's current data is moved aside. The services can keep running: the new data is swapped with
   the old in one step, so the account is complete at every moment. A command that is running just then
-  may fail once. Mail apps see the restored folders as they were in the backup and resynchronise.
+  may fail once. An account on legal hold is refused; take it off hold first.
+- The restored folders are as they were in the backup, but everything that programs remember
+  them by is new (UIDVALIDITY in IMAP, states in JMAP, sync tokens of calendars and contacts, sync keys and
+  folder numbers of ActiveSync). Otherwise a program could take a new message for one it already knows. So mail
+  programs and phones load the account again, which can take a while, IMAP sessions that have a folder open
+  are ended, and `URLAUTH` addresses made before stop working. A whole server is restored in the same way, and
+  accounts that were on legal hold still are.
 - Either way the backup is unpacked in full and written to disk before anything in place is touched,
   so there has to be room for both. A restore that fails says why and leaves the data as it was; it
   can simply be run again.
@@ -1423,8 +1429,8 @@ Restoring:
 The command prints where the previous data is: `<database>.before-restore-<time>` and
 `.before-restore-<time>` inside the mail root for a server, `Maildir.before-restore-<time>` beside the
 new `Maildir` for an account. **Mail that arrived after the backup was made is only there.** Delete it
-once you are sure that you need nothing from it. (Backups of the server leave out the first two, but not
-those beside an account.)
+once you are sure that you need nothing from it. No backup contains it: otherwise each restore would make
+every later backup larger by as much.
 
 ### After a restore that was killed
 

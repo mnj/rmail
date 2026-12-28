@@ -72,6 +72,7 @@ pub mod relay_form;
 mod replace_dir;
 pub mod resources;
 pub mod restart;
+mod restored;
 pub mod retention;
 pub mod runtime;
 pub mod scanner;
