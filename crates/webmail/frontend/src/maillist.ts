@@ -1,7 +1,8 @@
 // The message list as data: which folder and search it shows, its rows, and
 // how pages, refreshes and the user's own changes are applied to it. Kept out
 // of the component so the rules (and the races they guard against) are tested.
-import { Message, MessageDetail, MessagePage, addressList, brief, splitAddress } from './types';
+import { Conversation, Message, MessageDetail, MessagePage, Label, addressList, brief, hasFlag, splitAddress } from './types';
+import { splitSender } from './mail/sender';
 
 /**
  * Which message is meant. A UID says nothing without its folder, or once that
@@ -16,12 +17,23 @@ export type OpenMessage = MessageDetail & MessageRef;
 export const refKey = (ref: MessageRef) => `${ref.uidvalidity}/${ref.uid}/${ref.folder}`;
 export const sameRef = (a: MessageRef | null | undefined, b: MessageRef | null | undefined) => Boolean(a && b && refKey(a) === refKey(b));
 
+/** The messages a row stands for: one, or those of its conversation in the folder. */
+export const refsOf = (row: Row): MessageRef[] => (row.conversation ? row.conversation.uids.map((uid) => ({ folder: row.folder, uidvalidity: row.uidvalidity, uid })) : [row]);
+/** Which row it is, also after its conversation has got a newer message. */
+export const rowKey = (row: Row) => (row.conversation ? `conversation ${row.conversation.id}/${row.uidvalidity}/${row.folder}` : refKey(row));
+/** Whether the row is this message, or has it in its conversation. */
+export const holds = (row: Row, ref: { folder: string; uid: number }) => row.folder === ref.folder && (row.conversation ? row.conversation.uids.includes(ref.uid) : row.uid === ref.uid);
+/** Messages of these conversations that are in other folders, where an action leaves them. */
+export const elsewhere = (rows: Row[]) => rows.reduce((sum, { conversation: of }) => sum + (of ? Math.max(0, of.count - of.uids.length) : 0), 0);
+
 /** A folder, or a search in it (by words, or by meaning). */
 export type View = { folder: string; query: string; meaning: boolean };
 export type MailList = View & {
   uidvalidity: number; rows: Row[]; total: number;
   /** False until the first page is in: an empty list is not an empty folder yet. */
   loaded: boolean;
+  /** Older messages are still being put into conversations. */
+  sorting?: boolean;
 };
 
 /** Nothing yet. Switching starts here, so no row of the folder before can be acted on. */
@@ -30,9 +42,28 @@ export const emptyList = (view: View): MailList => ({ folder: view.folder, query
 /** Refs that left their folder in this session. UIDs are never reused, so a page listing one was made before it left. */
 export type Gone = ReadonlySet<string>;
 
+/** The flags of a conversation: read when all its messages are, starred when one is. */
+function withMarks(row: Row, of: Conversation): Row {
+  const flags = withFlag(withFlag(row.flags, '\\Seen', !of.unseen.length), '\\Flagged', of.flagged.length > 0);
+  return { ...row, flags, conversation: of };
+}
+
+/** The row with what is left of it, or nothing. */
+function without(row: Row, gone: Gone): Row | null {
+  if (!gone.size) return row;
+  const of = row.conversation;
+  if (!of) return gone.has(refKey(row)) ? null : row;
+  const stays = (uid: number) => !gone.has(refKey({ ...row, uid }));
+  const uids = of.uids.filter(stays);
+  if (uids.length === of.uids.length) return row;
+  if (!uids.length) return null;
+  // Its subject and date are of a message that left, until the next refresh.
+  return withMarks({ ...row, uid: uids[0] }, { ...of, uids, count: of.count - (of.uids.length - uids.length), unseen: of.unseen.filter(stays), flagged: of.flagged.filter(stays) });
+}
+
 function rowsOf(list: View, page: MessagePage, gone: Gone): { rows: Row[]; total: number } {
   const all = page.messages.map((message) => ({ ...message, folder: list.folder, uidvalidity: page.uidvalidity }));
-  const rows = all.filter((row) => !gone.has(refKey(row)));
+  const rows = all.flatMap((row) => without(row, gone) ?? []);
   return { rows, total: page.total - (all.length - rows.length) };
 }
 
@@ -76,13 +107,13 @@ export async function fetchShown(list: MailList, size: number, fetchPage: (limit
     // Not more than was asked for: a refresh every minute would grow the list.
     let keep = wanted;
     if (last && page.uidvalidity === list.uidvalidity) while (keep < messages.length && !sortsAfter(messages[keep], last)) keep += 1;
-    return { uidvalidity: page.uidvalidity, total, messages: messages.slice(0, keep) };
+    return { uidvalidity: page.uidvalidity, total, messages: messages.slice(0, keep), sorting: page.sorting };
   }
 }
 
 /** The list with what `fetchShown` answered in place of its rows. */
 export function refreshList(list: MailList, page: MessagePage, gone: Gone): MailList {
-  return { ...list, uidvalidity: page.uidvalidity, loaded: true, ...rowsOf(list, page, gone) };
+  return { ...list, uidvalidity: page.uidvalidity, loaded: true, sorting: page.sorting, ...rowsOf(list, page, gone) };
 }
 
 /**
@@ -93,8 +124,8 @@ export function refreshList(list: MailList, page: MessagePage, gone: Gone): Mail
 export function appendPage(list: MailList, page: MessagePage, gone: Gone): { list: MailList; complete: boolean } {
   if (page.uidvalidity !== list.uidvalidity) return { list, complete: false };
   const { rows, total } = rowsOf(list, page, gone);
-  const have = new Set(list.rows.map(refKey));
-  const added = rows.filter((row) => !have.has(refKey(row)));
+  const have = new Set(list.rows.map(rowKey));
+  const added = rows.filter((row) => !have.has(rowKey(row)));
   return {
     list: { ...list, total, rows: [...list.rows, ...added] },
     complete: total === list.total && added.length === rows.length,
@@ -104,7 +135,7 @@ export function appendPage(list: MailList, page: MessagePage, gone: Gone): { lis
 /** Without the rows that were moved or deleted; the total drops by those that were listed. */
 export function removeRows(list: MailList, refs: MessageRef[]): MailList {
   const removed = new Set(refs.map(refKey));
-  const rows = list.rows.filter((row) => !removed.has(refKey(row)));
+  const rows = list.rows.flatMap((row) => without(row, removed) ?? []);
   return { ...list, rows, total: Math.max(rows.length, list.total - (list.rows.length - rows.length)) };
 }
 
@@ -118,22 +149,47 @@ export function updateRows(list: MailList, refs: MessageRef[], change: (row: Row
   return { ...list, rows: list.rows.map((row) => (changed.has(refKey(row)) ? change(row) : row)) };
 }
 
-/** The row to open once `removed` (with the open message among them) are gone: the one that takes its place. */
+/** The list after flags of these messages changed, and the labels of a message that has a row to itself. */
+export function markRows(list: MailList, refs: MessageRef[], flags: (flags: string[]) => string[], labels?: Label[]): MailList {
+  const changed = new Set(refs.map(refKey));
+  return {
+    ...list,
+    rows: list.rows.map((row) => {
+      const of = row.conversation;
+      const uids = of?.uids.filter((uid) => changed.has(refKey({ ...row, uid })));
+      if (!of || !uids) return changed.has(refKey(row)) ? { ...row, flags: flags(row.flags), labels: labels ?? row.labels } : row;
+      if (!uids.length) return row;
+      const unseen = new Set(of.unseen);
+      const flagged = new Set(of.flagged);
+      for (const uid of uids) {
+        const now = flags([...(unseen.has(uid) ? [] : ['\\Seen']), ...(flagged.has(uid) ? ['\\Flagged'] : [])]);
+        if (hasFlag(now, '\\Seen')) unseen.delete(uid); else unseen.add(uid);
+        if (hasFlag(now, '\\Flagged')) flagged.add(uid); else flagged.delete(uid);
+      }
+      const only = (set: Set<number>) => of.uids.filter((uid) => set.has(uid));
+      const next = withMarks(row, { ...of, unseen: only(unseen), flagged: only(flagged) });
+      return labels && of.uids.length === 1 ? { ...next, labels } : next;
+    }),
+  };
+}
+
+/** The row to open once `removed` (with the open message among them) are gone: the one that takes its place. The same, when some of its conversation stays. */
 export function rowAfter(rows: Row[], removed: MessageRef[], open: MessageRef): Row | undefined {
   const keys = new Set(removed.map(refKey));
-  const index = rows.findIndex((row) => sameRef(row, open));
+  const index = rows.findIndex((row) => row.uidvalidity === open.uidvalidity && holds(row, open));
   if (index < 0) return undefined;
-  return rows.slice(index).find((row) => !keys.has(refKey(row)));
+  return rows.slice(index).find((row) => without(row, keys));
 }
 
 /**
  * What the keys act on: the ticked messages, as the bar above them says, and
- * only without any the open one. Whether they can answer too: only that one,
+ * only without any the open one, or all of its conversation in the folder. Whether they can answer too: only that one,
  * while no other is ticked.
  */
-export function keyTargets<T extends MessageRef>(checkedRows: T[], openRef: MessageRef | null, open: boolean): { refs: MessageRef[]; answers: boolean } {
-  if (!checkedRows.length) return { refs: openRef ? [openRef] : [], answers: open };
-  return { refs: checkedRows, answers: open && checkedRows.length === 1 && sameRef(checkedRows[0], openRef) };
+export function keyTargets(checkedRows: Row[], openRefs: MessageRef[], open: boolean): { refs: MessageRef[]; answers: boolean } {
+  if (!checkedRows.length) return { refs: openRefs, answers: open };
+  const refs = checkedRows.flatMap(refsOf);
+  return { refs, answers: open && checkedRows.length === 1 && refs.some((ref) => sameRef(ref, openRefs[0])) };
 }
 
 /**
@@ -185,13 +241,23 @@ export function recipients(to: string): string {
   return people.length > 3 ? `${shown} +${people.length - 3}` : shown;
 }
 
+/** Who takes part in a conversation, the user as "me": who began, and who wrote last. */
+export function participants(of: Conversation, own: string[]): string {
+  const names = of.people.map((from) => {
+    const { name, address } = splitSender(from);
+    return address && own.some((one) => one.toLowerCase() === address.toLowerCase()) ? 'me' : brief(name, 160);
+  });
+  const [first = '(unknown)', ...rest] = names;
+  return rest.length ? `${first}${of.senders > names.length ? ' … ' : ', '}${rest.join(', ')}` : first;
+}
+
 /**
  * The ticked rows after a click on the tick of `key`. With Shift (`from` is
  * the row clicked before) every row in between goes the way of this one; a
  * `from` that is no longer listed counts for nothing.
  */
 export function tickRows(rows: Row[], checked: string[], key: string, on: boolean, from: string | null = null): string[] {
-  const keys = rows.map(refKey);
+  const keys = rows.map(rowKey);
   const to = keys.indexOf(key);
   if (to < 0) return checked;
   const start = from === null || !keys.includes(from) ? to : keys.indexOf(from);

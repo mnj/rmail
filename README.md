@@ -71,7 +71,9 @@ screenshots of every page, and a quick start.
   reverse proxies.
 - **Webmail** with folders, search, sandboxed HTML rendering, blocked remote images, a light and a
   dark theme, keyboard shortcuts, a warning when a sender's name claims to be an address of yours or
-  of a contact (a note for others), the sender's address always in full next to the name, and a layout for phones. Folders, messages, calendar dates and settings have addresses of their own, so
+  of a contact (a note for others), the sender's address always in full next to the name, and a layout for phones. A message and its answers can be shown as one **conversation**, with what is in
+  other folders, each message under its own sender and signature, and a note where somebody new comes
+  in; a user can switch that off. Folders, messages, calendar dates and settings have addresses of their own, so
   Back, reload, bookmarks and new tabs work; what was searched for is kept out of them. Calendar
   invitations show as a card with Accept, Maybe and Decline, which stores the event
   and sends the reply as a calendar app would, or **Propose a new time** (iTIP `COUNTER`); the

@@ -12,7 +12,7 @@ export type SectionInfo = {
 };
 
 export const CATALOG: SectionInfo[] = [
-  { section: 'general', title: 'General', settings: ['Theme', 'Density of the message list'], words: 'appearance dark light mode compact comfortable colour color' },
+  { section: 'general', title: 'General', settings: ['Theme', 'Density of the message list', 'Group messages into conversations'], words: 'threads threading appearance dark light mode compact comfortable colour color' },
   { section: 'writing', title: 'Writing', settings: ['Format of new messages', 'Spellchecking language', 'Undo send', 'Writing suggestions'], words: 'compose html plain text spelling ai delay rewrite', sending: true },
   { section: 'signatures', title: 'Names and signatures', settings: ['Name shown to recipients', 'Signature'], words: 'identity identities from alias', sending: true },
   { section: 'scheduled', title: 'Scheduled and shared files', settings: ['Scheduled messages', 'Large files shared as links'], words: 'send later outbox waiting links downloads', sending: true },

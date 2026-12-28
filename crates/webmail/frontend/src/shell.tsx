@@ -6,7 +6,7 @@ import { ComposeHandle, ComposeSeed, ComposeWindow, Typed, Writing, draftSeed, f
 import { useBusyTurn, useOffline } from './connection';
 import type { ContactSeed } from './contacts';
 import { useCrypto } from './crypto/hook';
-import { Answer } from './mail/reader';
+import { Answer, Answered } from './mail/conversation';
 import { ownAddresses } from './mail/sender';
 import { useComposeKey } from './mail/shortcuts';
 import { useMail } from './mail/state';
@@ -59,8 +59,8 @@ function useSettings(api: Api, offline: boolean, canSend: boolean) {
   return { prefs, identities, vacation, setVacation, organize, loadCompose, loadOrganize };
 }
 
-export function Shell({ api, address, canSend, files, onLogout, resume, leaving }: {
-  api: Api; address: string; canSend: boolean; files: boolean; onLogout: () => void;
+export function Shell({ api, address, canSend, files, conversations: wanted, onLogout, resume, leaving }: {
+  api: Api; address: string; canSend: boolean; files: boolean; /** Whether lists are to show conversations. */ conversations: boolean; onLogout: () => void;
   /** What was being written here when the session ended, to go on with. */
   resume?: Writing;
   /** Where to ask for that. */
@@ -70,7 +70,8 @@ export function Shell({ api, address, canSend, files, onLogout, resume, leaving 
   const offline = useOffline();
   const notices = useNotices();
   const { flash, tell, fail, dismiss } = notices;
-  const mail = useMail({ api, offline, notices });
+  const [conversations, setConversations] = useState(wanted);
+  const mail = useMail({ api, offline, conversations, notices });
   const [crypto, cryptoPrompt] = useCrypto(api, address);
   const { prefs, identities, vacation, setVacation, organize, loadCompose, loadOrganize } = useSettings(api, offline, canSend);
   const phone = useMedia('(max-width: 860px)');
@@ -184,10 +185,19 @@ export function Shell({ api, address, canSend, files, onLogout, resume, leaving 
     else flash(`Scheduled for ${formatFullDate(scheduled.send_at)}`, { label: 'Undo', run: undo }, 8);
   }
 
-  function answer(kind: Answer) {
-    const { selected, remoteLoaded } = mail;
-    if (!selected) return;
+  function answer(kind: Answer, { detail: selected, remote: remoteLoaded }: Answered) {
     startCompose(kind === 'forward' ? forwardSeed(api, selected, selected.folder, remoteLoaded) : replySeed(api, selected, selected.folder, address, kind === 'all', remoteLoaded));
+  }
+
+  /** Lists of conversations or of messages: kept with the account, and at once. */
+  async function chooseConversations(shown: boolean) {
+    setConversations(shown);
+    try {
+      await api('/api/conversations', { method: 'PUT', body: JSON.stringify({ shown }) });
+    } catch (err) {
+      setConversations(!shown);
+      fail(err, 'The setting was not saved');
+    }
   }
 
   async function signOut() {
@@ -210,7 +220,7 @@ export function Shell({ api, address, canSend, files, onLogout, resume, leaving 
           onWrite={canSend ? (to, name) => startCompose({ to: name ? `${name} <${to}>` : to }) : undefined} />
       );
       case 'settings': return (
-        <SettingsPage section={route.section} canSend={canSend} files={files} sections={{
+        <SettingsPage section={route.section} canSend={canSend} files={files} conversations={conversations} onConversations={chooseConversations} sections={{
           writing: prefs ? <WritingSettings api={api} prefs={prefs} onSaved={loadCompose} /> : waiting,
           signatures: prefs && identities ? <SignatureSettings api={api} prefs={prefs} identities={identities} onSaved={loadCompose} /> : waiting,
           scheduled: <ScheduledSettings api={api} onOpenDraft={openDraft} />,
@@ -234,7 +244,7 @@ export function Shell({ api, address, canSend, files, onLogout, resume, leaving 
         <MailView api={api} mail={mail} address={address} own={ownAddresses(address, identities, mail.folders)} canSend={canSend} offline={offline} hidden={route.view !== 'mail'} composing={compose !== null && !minimized}
           crypto={crypto} organize={organize} awayNote={vacationNote(vacation)} onAway={() => toSettings('away')} onAssistSettings={() => toSettings('organize')}
           onCompose={write} onAnswer={answer}
-          onEditDraft={() => { if (mail.selected && !alreadyWriting(mail.selected.folder, mail.selected.uid)) startCompose(draftSeed(api, mail.selected, mail.selected.folder, crypto)); }}
+          onEditDraft={(draft) => { if (!alreadyWriting(draft.folder, draft.uid)) startCompose(draftSeed(api, draft, draft.folder, crypto)); }}
           onSaveContact={(seed) => { setContactSeed(seed); nav().go({ view: 'contacts' }); }} />
         {route.view !== 'mail' && <Part key={route.view} title={viewTitles[route.view]}>{page()}</Part>}
       </main>

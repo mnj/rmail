@@ -47,15 +47,15 @@ export function useShortcuts(mail: Mail, off: boolean, { answer, search, help }:
     const onKey = (event: KeyboardEvent) => {
       if (off || !isShortcut(event)) return;
       const target = event.target as HTMLElement;
-      const { messages, open, openRef, openListed, openFlags, openFolder, current, selected, checkedRows } = mail;
+      const { messages, open, openRefs, openListed, openFlags, openFolder, current, answering, checkedRows } = mail;
       const move = (delta: number) => {
         const index = openListed ? messages.indexOf(openListed) + delta : delta > 0 ? 0 : messages.length - 1;
         if (messages[index]) mail.openRow(messages[index], true);
       };
-      const { refs, answers } = keyTargets(checkedRows, openRef, open !== null);
+      const { refs, answers } = keyTargets(checkedRows, openRefs, open !== null);
       // Holding a key down is not asking for the next message to go too.
       if (event.repeat && event.key !== 'j' && event.key !== 'k') return;
-      const write = (kind: 'reply' | 'all' | 'forward') => { if (answer && answers && selected) { event.preventDefault(); answer(kind); } };
+      const write = (kind: 'reply' | 'all' | 'forward') => { if (answer && answers && answering) { event.preventDefault(); answer(kind); } };
       switch (event.key) {
         case 'j': move(1); break;
         case 'k': move(-1); break;
@@ -70,7 +70,7 @@ export function useShortcuts(mail: Mail, off: boolean, { answer, search, help }:
         case 'u':
           if (!allowed(checkedRows.length ? current : openFolder, 'mark_unread')) break;
           if (checkedRows.length) mail.act('mark_unread', refs);
-          else if (openRef) mail.markUnread(openRef);
+          else if (openRefs.length) mail.markUnread(openRefs);
           break;
         case 'x': {
           // The row with the focus, or the one that is open.

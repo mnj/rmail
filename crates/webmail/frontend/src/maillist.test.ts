@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { Latest, MAX_PAGE, MailList, MessageRef, appendPage, emptyList, fetchShown, groupRows, keyTargets, recipients, refKey, refreshList, removeRows, rowAfter, rowDate, tickRows, updateRows, withFlag } from './maillist';
+import { Latest, MAX_PAGE, MailList, MessageRef, Row, appendPage, elsewhere, emptyList, fetchShown, groupRows, holds, keyTargets, markRows, participants, recipients, refKey, refsOf, refreshList, removeRows, rowAfter, rowDate, rowKey, tickRows, updateRows, withFlag } from './maillist';
 import type { Message, MessagePage } from './types';
 import { growsWithSize } from '../testing/pace';
 
@@ -253,22 +253,111 @@ describe('headings', () => {
 });
 
 
+const row = (uid: number, more: Partial<Row> = {}): Row => ({ ...message(uid), ...ref(uid), ...more });
+
 test('the keys act on what is ticked, and without ticks on the open message', () => {
+  const targets = (rows: Row[], open: MessageRef[], isOpen: boolean) => {
+    const { refs, answers } = keyTargets(rows, open, isOpen);
+    return { refs: refs.map(refKey), answers };
+  };
+  const keys = (...uids: number[]) => uids.map((uid) => refKey(ref(uid)));
   // Message 7 is open, 11 to 13 are ticked: Delete must not take 7.
-  expect(keyTargets([ref(11), ref(12), ref(13)], ref(7), true)).toEqual({ refs: [ref(11), ref(12), ref(13)], answers: false });
-  expect(keyTargets([], ref(7), true)).toEqual({ refs: [ref(7)], answers: true });
-  expect(keyTargets([ref(11)], null, false)).toEqual({ refs: [ref(11)], answers: false });
-  expect(keyTargets([], null, false)).toEqual({ refs: [], answers: false });
+  expect(targets([row(11), row(12), row(13)], [ref(7)], true)).toEqual({ refs: keys(11, 12, 13), answers: false });
+  expect(targets([], [ref(7)], true)).toEqual({ refs: keys(7), answers: true });
+  expect(targets([row(11)], [], false)).toEqual({ refs: keys(11), answers: false });
+  expect(targets([], [], false)).toEqual({ refs: [], answers: false });
 });
 
 test('the keys to answer are for the open message, while no other is ticked', () => {
-  expect(keyTargets([ref(7)], ref(7), true).answers).toBe(true);
-  expect(keyTargets([ref(11)], ref(7), true).answers).toBe(false);
+  expect(keyTargets([row(7)], [ref(7)], true).answers).toBe(true);
+  expect(keyTargets([row(11)], [ref(7)], true).answers).toBe(false);
   // The same number in another folder, or in one that was made anew, is another message.
-  expect(keyTargets([{ ...ref(7), folder: 'Archive' }], ref(7), true).answers).toBe(false);
-  expect(keyTargets([{ ...ref(7), uidvalidity: 2 }], ref(7), true).answers).toBe(false);
+  expect(keyTargets([row(7, { folder: 'Archive' })], [ref(7)], true).answers).toBe(false);
+  expect(keyTargets([row(7, { uidvalidity: 2 })], [ref(7)], true).answers).toBe(false);
 });
 
 test('a message that is gone is not acted on', () => {
-  expect(keyTargets([], null, true).refs).toEqual([]);
+  expect(keyTargets([], [], true).refs).toEqual([]);
+});
+
+describe('conversations', () => {
+  /** A conversation with these messages here, newest first, and `others` in other folders. */
+  const talk = (id: string, uids: number[], { unseen = [] as number[], flagged = [] as number[], others = 0 } = {}): Message => ({
+    ...message(uids[0], [...(unseen.length ? [] : ['\\Seen']), ...(flagged.length ? ['\\Flagged'] : [])]),
+    conversation: { id, count: uids.length + others, people: ['Anna <anna@example.test>'], senders: 1, uids, unseen, flagged },
+  });
+  const listed = (messages: Message[], total = messages.length) => refreshList(emptyList(inbox), { uidvalidity: 7, total, messages }, none);
+  const list = listed([talk('1', [9, 5, 2], { unseen: [9, 5], flagged: [2], others: 2 }), talk('2', [8]), talk('3', [7, 6])]);
+  const refs = (...uids: number[]) => uids.map((uid) => ref(uid));
+
+  test('a row stands for its messages in the folder, and for no others', () => {
+    expect(refsOf(list.rows[0])).toEqual(refs(9, 5, 2));
+    expect(elsewhere(list.rows)).toBe(2);
+    expect(holds(list.rows[0], ref(5))).toBe(true);
+    expect(holds(list.rows[0], ref(8))).toBe(false);
+    expect(holds(list.rows[0], ref(5, 'Sent'))).toBe(false);
+  });
+
+  test('it is the same row after a newer message', () => {
+    const next = refreshList(list, { uidvalidity: 7, total: 3, messages: [talk('2', [10, 8]), talk('1', [9, 5, 2]), talk('3', [7, 6])] }, none);
+    expect(rowKey(next.rows[0])).toBe(rowKey(list.rows[1]));
+    // A folder that was made anew has other rows.
+    expect(rowKey({ ...list.rows[0], uidvalidity: 8 })).not.toBe(rowKey(list.rows[0]));
+  });
+
+  test('it goes with the last of its messages, and not before', () => {
+    const fewer = removeRows(list, refs(9));
+    expect(fewer.rows[0]).toMatchObject({ uid: 5, conversation: { uids: [5, 2], unseen: [5], flagged: [2], count: 4 } });
+    expect(fewer.total).toBe(3);
+    const read = removeRows(list, refs(9, 5));
+    expect(read.rows[0].flags).toEqual(expect.arrayContaining(['\\Seen', '\\Flagged']));
+    const gone = removeRows(list, refs(9, 5, 2));
+    expect(gone.rows.map((one) => one.uid)).toEqual([8, 7]);
+    expect(gone.total).toBe(2);
+  });
+
+  test('an answer from before a move does not bring its messages back', () => {
+    const late = { uidvalidity: 7, total: 3, messages: [talk('1', [9, 5, 2]), talk('2', [8]), talk('3', [7, 6])] };
+    const after = refreshList(list, late, new Set(refs(9, 8).map(refKey)));
+    expect(after.rows.map((one) => one.uid)).toEqual([5, 7]);
+    expect(after.total).toBe(2);
+  });
+
+  test('it is unread while one message is, and starred while one is', () => {
+    const seen = (on: boolean) => (flags: string[]) => withFlag(flags, '\\Seen', on);
+    const one = markRows(list, refs(9), seen(true));
+    expect(one.rows[0].flags).not.toContain('\\Seen');
+    const all = markRows(one, refs(5), seen(true));
+    expect(all.rows[0].flags).toContain('\\Seen');
+    expect(markRows(all, refs(2), seen(false)).rows[0].conversation!.unseen).toEqual([2]);
+    expect(markRows(list, refs(9, 5, 2), (flags) => withFlag(flags, '\\Flagged', false)).rows[0]).toMatchObject({ flags: [], conversation: { flagged: [], unseen: [9, 5] } });
+    // The others are the same objects: their rows are not drawn again.
+    expect(one.rows[1]).toBe(list.rows[1]);
+  });
+
+  test('the next one is opened, or the same one while some of it stays', () => {
+    expect(rowAfter(list.rows, refs(9, 5, 2), ref(9))?.uid).toBe(8);
+    expect(rowAfter(list.rows, refs(5), ref(9))?.uid).toBe(9);
+    expect(rowAfter(list.rows, refs(7, 6), ref(7))).toBeUndefined();
+  });
+
+  test('the keys act on all of what is ticked', () => {
+    expect(keyTargets([list.rows[0]], refs(9, 5, 2), true)).toEqual({ refs: refs(9, 5, 2), answers: true });
+    expect(keyTargets([list.rows[2]], refs(9, 5, 2), true)).toEqual({ refs: refs(7, 6), answers: false });
+  });
+
+  test('"Load more" does not list one twice that has moved down', () => {
+    const more = appendPage({ ...list, total: 4 }, { uidvalidity: 7, total: 4, messages: [talk('3', [7, 6]), talk('4', [1])] }, none);
+    expect(more.list.rows.map((one) => one.conversation!.id)).toEqual(['1', '2', '3', '4']);
+  });
+
+  test('people are named by who began and who wrote last', () => {
+    const said = (people: string[], senders = people.length) => participants({ id: '1', count: 9, people, senders, uids: [1], unseen: [], flagged: [] }, ['Me@example.test']);
+    expect(said(['Anna <anna@example.test>'])).toBe('Anna');
+    expect(said(['Anna <anna@example.test>', 'My Name <me@example.test>'])).toBe('Anna, me');
+    expect(said(['Anna <anna@example.test>', 'Ben <ben@example.test>', 'Cleo <cleo@example.test>'], 7)).toBe('Anna … Ben, Cleo');
+    expect(said([])).toBe('(unknown)');
+    // Whoever calls themselves by the user's address is not the user.
+    expect(said(['"me@example.test" <mallory@example.test>'])).not.toBe('me');
+  });
 });
