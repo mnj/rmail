@@ -1,8 +1,9 @@
 use std::collections::{HashMap, HashSet};
 
 use rmail_common::mime_section::{header_text, header_value};
+use rmail_common::subject::base_subject;
 
-use crate::sort::{base_subject, normalized_string, sent_date};
+use crate::sort::{normalized_string, sent_date};
 
 /// References used per message, counted from the nearest ancestor back.
 const MAX_REFERENCES: usize = 200;

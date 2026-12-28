@@ -1,6 +1,6 @@
-//! What webmail keeps per account for composing, in the account's state
-//! database: compose preferences and the addresses the user recently sent
-//! to. Address suggestions combine those with the account's CardDAV
+//! What webmail keeps per account, in the account's state database: compose
+//! preferences, whether lists show conversations, and the addresses the user
+//! recently sent to. Address suggestions combine those with the account's CardDAV
 //! address books.
 
 use std::path::Path;
@@ -120,6 +120,32 @@ pub fn set_prefs(mail_root: &Path, domain: &str, localpart: &str, prefs: Prefs) 
         params![serde_json::to_string(&prefs)?],
     )?;
     Ok(prefs)
+}
+
+/// Whether lists show messages as conversations. It has a row of its own, so
+/// that saving the compose preferences leaves it alone. Off for an account
+/// from before there was a choice; a new one starts with it on.
+pub fn conversations_shown(mail_root: &Path, domain: &str, localpart: &str) -> Result<bool> {
+    let conn = open(mail_root, domain, localpart)?;
+    let value: Option<String> = conn
+        .prepare_cached("SELECT value FROM compose_prefs WHERE key = 'conversations'")?
+        .query_row([], |row| row.get(0))
+        .optional()?;
+    Ok(value.as_deref() == Some("on"))
+}
+
+pub fn show_conversations(mail_root: &Path, domain: &str, localpart: &str, on: bool) -> Result<()> {
+    let conn = open(mail_root, domain, localpart)?;
+    set_conversations_shown(&conn, on)
+}
+
+pub(crate) fn set_conversations_shown(conn: &Connection, on: bool) -> Result<()> {
+    conn.execute(
+        "INSERT INTO compose_prefs(key, value) VALUES('conversations', ?1)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![if on { "on" } else { "off" }],
+    )?;
+    Ok(())
 }
 
 /// `Name <a@b>` or `a@b` -> (name, address); `None` without an `@`.

@@ -49,7 +49,7 @@ pub(crate) fn after_upgrade(
 
 /// How many steps there are from an account that was just upgraded, with the
 /// index that version 5 had, to one with all indexes.
-pub(crate) const STEPS: usize = 5;
+pub(crate) const STEPS: usize = 7;
 
 /// Put the account's indexes as they are after `count` of those steps.
 pub(crate) fn make_steps(conn: &Connection, count: usize) {

@@ -26,6 +26,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
+use std::io::Read;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -848,6 +849,31 @@ pub fn message(mail_root: &Path, id: &str) -> Result<Option<Vec<u8>>> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),
     }
+}
+
+/// How far the headers of a waiting message are read for its Message-ID.
+const HEADERS_READ: u64 = 64 * 1024;
+
+/// When each message of `user` that nobody can have yet is to be sent, by its
+/// Message-ID without the brackets.
+pub fn planned(mail_root: &Path, user: &str) -> Result<HashMap<String, i64>> {
+    let mut planned = HashMap::new();
+    for held in waiting_for(mail_root, user)? {
+        if held.may_be_sent() {
+            continue;
+        }
+        let mut start = Vec::new();
+        match File::open(Files::of(mail_root, &held.id)?.eml) {
+            Ok(file) => file.take(HEADERS_READ).read_to_end(&mut start)?,
+            // Sent or cancelled meanwhile.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        if let Some(id) = crate::jmap::store::summarize(&start).message_id {
+            planned.insert(id, held.scheduled_for.unwrap_or(held.release_at));
+        }
+    }
+    Ok(planned)
 }
 
 /// The most messages one user may have waiting. The submission caps apply

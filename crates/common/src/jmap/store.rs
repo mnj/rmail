@@ -11,7 +11,9 @@
 //! - `jmap_emails` indexes what JMAP needs about each email but IMAP does
 //!   not store: its thread and the header fields queries filter and sort
 //!   on. Emails are indexed lazily, at the start of each JMAP request.
-//! - `jmap_thread_refs` maps every Message-ID seen to its thread.
+//! - `jmap_thread_refs` maps every Message-ID seen to its thread. Mail that is
+//!   only in Junk has no say about others: what it refers to is `unclaimed`
+//!   until somebody takes it out of there.
 
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -21,6 +23,7 @@ use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use crate::cancel;
+use crate::conversations::JUNK;
 use crate::imap_state;
 use crate::jmap::{address, mime};
 use crate::maildir::{mailbox_dir, message_path};
@@ -31,6 +34,10 @@ use crate::sqlite_pool::LargeCache;
 const TOMBSTONE_SECONDS: i64 = 60 * 24 * 60 * 60;
 /// Characters of preview text kept per email (RFC 8621 allows up to 256).
 pub const PREVIEW_CHARS: usize = 256;
+/// References used per header of a message, as IMAP's THREAD does.
+const MAX_REFERENCES: usize = 200;
+/// No line of a message is longer (RFC 5322).
+const MAX_REFERENCE_LENGTH: usize = 998;
 
 /// SQL logging a change of `kind` for the object `id_expr` (an SQL
 /// expression), as one statement pair. `created` and `destroyed` are SQL
@@ -143,6 +150,12 @@ pub(crate) fn ensure_schema(conn: &Connection) -> Result<()> {
         "jmap_state",
         "indexed_seq",
         "INTEGER NOT NULL DEFAULT -1",
+    )?;
+    imap_state::add_column_if_missing(
+        conn,
+        "jmap_emails",
+        "unclaimed",
+        "INTEGER NOT NULL DEFAULT 0",
     )?;
     let email_created = |row: &str| {
         format!(
@@ -543,14 +556,14 @@ pub fn summarize(message: &[u8]) -> Summary {
     let lists = mime::body_lists(&root);
     let mut refs = Vec::new();
     for name in ["in-reply-to", "references"] {
-        if let Some(ids) = headers
+        let ids = headers
             .get(name)
             .and_then(|value| mime::as_message_ids(value))
-        {
-            for id in ids {
-                if !refs.contains(&id) {
-                    refs.push(id);
-                }
+            .unwrap_or_default();
+        // The nearest ancestors come last.
+        for id in ids.iter().skip(ids.len().saturating_sub(MAX_REFERENCES)) {
+            if id.len() <= MAX_REFERENCE_LENGTH && !refs.contains(id) {
+                refs.push(id.clone());
             }
         }
     }
@@ -581,8 +594,86 @@ fn new_thread_id() -> String {
     format!("T{:024x}", rand::random::<u128>() >> 32)
 }
 
-/// Index every email without an index row, assigning threads: an email
-/// joins the thread of any message it refers to or that refers to it.
+/// Index one email: it joins the thread of any message it refers to or that
+/// refers to it. Nothing changes when it is indexed already.
+pub(crate) fn index_email(
+    tx: &Connection,
+    email_id: &str,
+    received_at: i64,
+    size: i64,
+    summary: &Summary,
+) -> Result<()> {
+    let junk = tx
+        .prepare_cached(&format!("SELECT {}", only_in_junk("?1")))?
+        .query_row([email_id], |row| row.get::<_, Option<bool>>(0))?
+        .unwrap_or(false);
+    let ids = summary.message_id.iter().chain(&summary.refs);
+    // One that was in Junk has a thread already, and keeps it.
+    let mut thread_id = tx
+        .prepare_cached("SELECT thread_id FROM jmap_emails WHERE email_id = ?1")?
+        .query_row([email_id], |row| row.get(0))
+        .optional()?;
+    for id in ids.clone() {
+        if thread_id.is_some() {
+            break;
+        }
+        thread_id = thread_of_reference(tx, id)?;
+    }
+    let thread_id = thread_id.unwrap_or_else(new_thread_id);
+    let mut refer = tx.prepare_cached(
+        "INSERT OR IGNORE INTO jmap_thread_refs(message_id, thread_id) VALUES(?1, ?2)",
+    )?;
+    let claimed = if junk {
+        summary.message_id.iter().count()
+    } else {
+        usize::MAX
+    };
+    for id in ids.take(claimed) {
+        refer.execute(params![id, thread_id])?;
+    }
+    tx.prepare_cached(
+        "INSERT INTO jmap_emails(email_id, thread_id, received_at, sent_at, size, subject,
+             from_text, to_text, cc_text, bcc_text, preview, has_attachment, message_id, unclaimed)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+         ON CONFLICT(email_id) DO UPDATE SET unclaimed = excluded.unclaimed
+             WHERE unclaimed != excluded.unclaimed",
+    )?
+    .execute(params![
+        email_id,
+        thread_id,
+        received_at,
+        summary.sent_at,
+        size,
+        summary.subject,
+        summary.from,
+        summary.to,
+        summary.cc,
+        summary.bcc,
+        summary.preview,
+        summary.has_attachment,
+        summary.message_id,
+        junk && !summary.refs.is_empty(),
+    ])?;
+    Ok(())
+}
+
+/// SQL for whether all copies of an email are in Junk; null when there is none.
+fn only_in_junk(email_id: &str) -> String {
+    format!(
+        "(SELECT MIN({JUNK}) FROM messages o JOIN folders f ON f.id = o.folder_id
+          WHERE o.email_id = {email_id})"
+    )
+}
+
+/// The thread of the messages that have or name this Message-ID.
+pub(crate) fn thread_of_reference(conn: &Connection, message_id: &str) -> Result<Option<String>> {
+    Ok(conn
+        .prepare_cached("SELECT thread_id FROM jmap_thread_refs WHERE message_id = ?1")?
+        .query_row([message_id], |row| row.get(0))
+        .optional()?)
+}
+
+/// Index every email without an index row.
 fn index_new_emails(
     conn: &Connection,
     maildir_root: &Path,
@@ -613,8 +704,10 @@ fn index_new_emails(
             "SELECT m.email_id, f.name, m.subdir, m.filename, MIN(m.internaldate), m.size
              FROM {candidates} JOIN folders f ON f.id = m.folder_id
              WHERE m.email_id IS NOT NULL AND ?1 >= -1
-               AND NOT EXISTS (SELECT 1 FROM jmap_emails e WHERE e.email_id = m.email_id)
+               AND NOT EXISTS (SELECT 1 FROM jmap_emails e WHERE e.email_id = m.email_id
+                               AND NOT (e.unclaimed AND {} = 0))
              GROUP BY m.email_id",
+            only_in_junk("e.email_id")
         ))?;
         statement
             .query_map(params![indexed], |row| {
@@ -645,51 +738,7 @@ fn index_new_emails(
         let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
         let counted = Counted::begin(&tx)?;
         for ((email_id, _, _, _, received_at, size), summary) in chunk.iter().zip(summaries) {
-            let mut ids = summary.refs.clone();
-            if let Some(id) = &summary.message_id {
-                ids.insert(0, id.clone());
-            }
-            let mut thread_id = None;
-            for id in &ids {
-                thread_id = tx
-                    .query_row(
-                        "SELECT thread_id FROM jmap_thread_refs WHERE message_id = ?1",
-                        params![id],
-                        |row| row.get::<_, String>(0),
-                    )
-                    .optional()?;
-                if thread_id.is_some() {
-                    break;
-                }
-            }
-            let thread_id = thread_id.unwrap_or_else(new_thread_id);
-            for id in &ids {
-                tx.execute(
-                    "INSERT OR IGNORE INTO jmap_thread_refs(message_id, thread_id) VALUES(?1, ?2)",
-                    params![id, thread_id],
-                )?;
-            }
-            tx.execute(
-                "INSERT OR IGNORE INTO jmap_emails(email_id, thread_id, received_at, sent_at, size,
-                     subject, from_text, to_text, cc_text, bcc_text, preview, has_attachment,
-                     message_id)
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-                params![
-                    email_id,
-                    thread_id,
-                    received_at,
-                    summary.sent_at,
-                    size,
-                    summary.subject,
-                    summary.from,
-                    summary.to,
-                    summary.cc,
-                    summary.bcc,
-                    summary.preview,
-                    summary.has_attachment,
-                    summary.message_id,
-                ],
-            )?;
+            index_email(&tx, email_id, *received_at, *size, &summary)?;
         }
         counted.commit(tx)?;
     }
@@ -1526,6 +1575,50 @@ mod tests {
         assert_eq!(row.from, "A <a@x.test>");
         assert_eq!(row.preview, "Body of 1@x");
         assert_eq!(row.sent_at, Some(1_414_678_320));
+    }
+
+    /// Junk that names messages before they arrive does not make them one
+    /// thread. Once it is taken out it counts like any other.
+    #[test]
+    fn junk_claims_no_references() {
+        for taken_out in [false, true] {
+            let (_dir, root) = account();
+            let (domain, user) = ("example.test", "user");
+            let put = |folder: &str, id: &str, refs: &str| {
+                let data = message(id, refs, id);
+                imap_state::append_message(&root, domain, user, folder, &data, vec![]).unwrap();
+                sync_account(&root, domain, user).unwrap();
+            };
+            put("Junk", "junk@x", "References: <1@x> <2@x>\r\n");
+            let conn = open(&root, domain, user).unwrap();
+            let threads = || {
+                let rows = all_emails(&conn, &root).unwrap();
+                rows.into_iter()
+                    .map(|row| (row.subject, row.thread_id))
+                    .collect::<HashMap<_, _>>()
+            };
+            let before = threads();
+            if taken_out {
+                let (_, junk) = imap_state::load_folder(&root, domain, user, "Junk").unwrap();
+                imap_state::transfer_messages_by_uid(
+                    &root,
+                    domain,
+                    user,
+                    "Junk",
+                    &[junk[0].uid],
+                    "INBOX",
+                    true,
+                )
+                .unwrap();
+                sync_account(&root, domain, user).unwrap();
+            }
+            put("INBOX", "1@x", "");
+            put("INBOX", "2@x", "");
+            let after = threads();
+            assert_eq!(after["junk@x"], before["junk@x"]);
+            assert_eq!(after["1@x"] == after["2@x"], taken_out);
+            assert_eq!(after["1@x"] == after["junk@x"], taken_out);
+        }
     }
 
     /// Push connections synchronize every few seconds: once everything is
