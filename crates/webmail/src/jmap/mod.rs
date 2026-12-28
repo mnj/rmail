@@ -1,5 +1,6 @@
-//! JMAP (RFC 8620 core, RFC 8621 mail and submission, RFC 9610 contacts) over the accounts'
-//! Maildir storage, served by webmail next to its own API.
+//! JMAP (RFC 8620 core, RFC 8621 mail and submission, RFC 9404 blobs, RFC 9425
+//! quotas, RFC 9610 contacts) over the accounts' Maildir storage, served by
+//! webmail next to its own API.
 //!
 //! - Clients authenticate every request with HTTP Basic (address and
 //!   password) or, when OAuth introspection is configured, a Bearer token.
@@ -39,6 +40,7 @@ use crate::api::AppState;
 use crate::busy;
 
 mod blob;
+mod blob_methods;
 mod calendars;
 mod contacts;
 mod email;
@@ -46,6 +48,7 @@ pub(crate) mod identity;
 mod mailbox;
 mod push;
 mod query;
+mod quota;
 mod set;
 mod snippet;
 mod submission;
@@ -53,7 +56,11 @@ mod thread;
 mod vacation;
 
 #[cfg(test)]
+mod blob_tests;
+#[cfg(test)]
 mod busy_tests;
+#[cfg(test)]
+mod quota_tests;
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -61,8 +68,10 @@ pub(crate) const CORE: &str = "urn:ietf:params:jmap:core";
 pub(crate) const MAIL: &str = "urn:ietf:params:jmap:mail";
 pub(crate) const SUBMISSION: &str = "urn:ietf:params:jmap:submission";
 pub(crate) const VACATION: &str = "urn:ietf:params:jmap:vacationresponse";
+pub(crate) use blob_methods::BLOB;
 pub(crate) use calendars::CALENDARS;
 pub(crate) use contacts::CONTACTS;
+pub(crate) use quota::QUOTA;
 
 const MAX_CALLS_IN_REQUEST: usize = 64;
 pub(crate) const MAX_OBJECTS_IN_GET: usize = 1000;
@@ -566,6 +575,9 @@ fn session_state(accounts: &[Account], can_send: bool) -> String {
         .collect::<Vec<_>>();
     text.sort();
     text.push(can_send.to_string());
+    // Clients that know the session from before these were offered fetch it
+    // again.
+    text.extend([BLOB, QUOTA].map(str::to_string));
     format!("{:016x}", fnv1a(text.join(",").as_bytes()))
 }
 
@@ -575,7 +587,9 @@ fn session_object(state: &AppState, user: &User, accounts: &[Account], base: &st
     for account in accounts {
         let mut capabilities = Map::new();
         capabilities.insert(MAIL.to_string(), mail_account_capabilities(account));
+        capabilities.insert(BLOB.to_string(), blob_methods::account_capability());
         if account.is_personal() {
+            capabilities.insert(QUOTA.to_string(), json!({}));
             capabilities.insert(VACATION.to_string(), json!({}));
             capabilities.insert(CONTACTS.to_string(), contacts::account_capability());
             capabilities.insert(CALENDARS.to_string(), calendars::account_capability());
@@ -631,6 +645,10 @@ fn session_object(state: &AppState, user: &User, accounts: &[Account], base: &st
     primary.insert(CONTACTS.to_string(), json!(own));
     capabilities.insert(CALENDARS.to_string(), json!({}));
     primary.insert(CALENDARS.to_string(), json!(own));
+    for extension in [BLOB, QUOTA] {
+        capabilities.insert(extension.to_string(), json!({}));
+        primary.insert(extension.to_string(), json!(own));
+    }
     if can_send {
         capabilities.insert(SUBMISSION.to_string(), json!({}));
         primary.insert(SUBMISSION.to_string(), json!(own));
@@ -832,6 +850,8 @@ pub(crate) struct Ctx {
     synced: HashSet<String>,
     /// A database was in use for longer than this request waits for one.
     pub busy: bool,
+    /// What the `Blob/*` calls of this request did so far.
+    pub blob_work: blob_methods::Work,
 }
 
 impl Ctx {
@@ -844,6 +864,7 @@ impl Ctx {
             using: HashSet::new(),
             synced: HashSet::new(),
             busy: false,
+            blob_work: Default::default(),
         }
     }
 
@@ -918,6 +939,8 @@ fn method_capability(name: &str) -> &'static str {
         "VacationResponse" => VACATION,
         "AddressBook" | "ContactCard" => CONTACTS,
         "Calendar" | "CalendarEvent" | "ParticipantIdentity" => CALENDARS,
+        "Blob" => BLOB,
+        "Quota" => QUOTA,
         _ => MAIL,
     }
 }
@@ -971,6 +994,13 @@ fn call_method(ctx: &mut Ctx, name: &str, args: Map<String, Value>) -> MethodRes
         "CalendarEvent/queryChanges" => query::cannot_calculate(ctx, args),
         "CalendarEvent/set" => calendars::event_set(ctx, args),
         "ParticipantIdentity/get" => calendars::identity_get(ctx, args),
+        "Blob/upload" => blob_methods::upload(ctx, args),
+        "Blob/get" => blob_methods::get(ctx, args),
+        "Blob/lookup" => blob_methods::lookup(ctx, args),
+        "Quota/get" => quota::get(ctx, args),
+        "Quota/changes" => quota::changes(ctx, args),
+        "Quota/query" => quota::query(ctx, args),
+        "Quota/queryChanges" => quota::query_changes(ctx, args),
         _ => Err(MethodError::new("unknownMethod")),
     }
 }
@@ -1072,7 +1102,7 @@ pub(crate) fn process(ctx: &mut Ctx, request: &Value) -> Result<Value, (&'static
         let capability = capability
             .as_str()
             .ok_or((NOT_REQUEST, "using holds a non-string".to_string()))?;
-        let known = [CORE, MAIL, VACATION, CONTACTS, CALENDARS].contains(&capability)
+        let known = [CORE, MAIL, VACATION, CONTACTS, CALENDARS, BLOB, QUOTA].contains(&capability)
             || (capability == SUBMISSION && ctx.app.submission.is_some());
         if !known {
             return Err((

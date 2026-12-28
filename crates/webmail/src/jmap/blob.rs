@@ -4,9 +4,14 @@
 //! - A message's blob id is its EMAILID; a part's is `<EMAILID>_<partId>`.
 //! - Uploads get ids starting with `U` and live for a day in the uploading
 //!   user's own directory, whatever account they were uploaded to, so only
-//!   that user can use them.
+//!   that user can use them. When a user has too many, the oldest go earlier
+//!   (RFC 8620 section 6).
+//!
+//! `blob_methods` has the same blobs as method calls (RFC 9404).
 
 use std::collections::HashMap;
+use std::fs::File;
+use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -25,6 +30,14 @@ use super::{Account, Ctx, MethodError, User, authenticate, blocking, json_respon
 use crate::api::AppState;
 
 const UPLOAD_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
+/// Uploads kept for one user at once.
+const MAX_UPLOADS: usize = 4000;
+
+/// What the uploads kept for one user may add up to: several messages with as
+/// many attachments as fit, and more than one request can add.
+fn max_uploads_bytes() -> u64 {
+    super::max_size_upload() as u64 * 8
+}
 
 fn uploads_dir(mail_root: &std::path::Path, user: &User) -> PathBuf {
     let account =
@@ -82,13 +95,123 @@ pub(crate) fn blob_bytes(
     })
 }
 
-fn upload_type(blob_id: &str, dir: &std::path::Path) -> String {
-    std::fs::read_to_string(dir.join(format!("{blob_id}.type")))
-        .unwrap_or_else(|_| "application/octet-stream".to_string())
+/// The file of one of the user's uploads.
+pub(crate) fn open_upload(ctx: &Ctx, blob_id: &str) -> Option<File> {
+    if !valid_upload_id(blob_id) {
+        return None;
+    }
+    File::open(uploads_dir(&ctx.app.mail_root, &ctx.user).join(blob_id)).ok()
 }
 
+/// An upload being written. Unless it is finished, nothing of it stays.
+pub(crate) struct NewUpload {
+    dir: PathBuf,
+    id: String,
+    file: BufWriter<File>,
+    finished: bool,
+}
+
+impl NewUpload {
+    pub fn create(mail_root: &std::path::Path, user: &User) -> std::io::Result<Self> {
+        let dir = uploads_dir(mail_root, user);
+        std::fs::create_dir_all(&dir)?;
+        let id = format!("U{:024x}", rand::random::<u128>() >> 32);
+        let file = BufWriter::new(File::create_new(dir.join(&id))?);
+        Ok(Self {
+            dir,
+            id,
+            file,
+            finished: false,
+        })
+    }
+
+    /// Keep it as `content_type`; returns the blob id.
+    pub fn finish(mut self, content_type: &str) -> std::io::Result<String> {
+        self.file.flush()?;
+        std::fs::write(self.dir.join(format!("{}.type", self.id)), content_type)?;
+        self.finished = true;
+        Ok(self.id.clone())
+    }
+}
+
+impl Write for NewUpload {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.file.write(bytes)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+
+impl Drop for NewUpload {
+    fn drop(&mut self) {
+        if !self.finished {
+            let _ = std::fs::remove_file(self.dir.join(&self.id));
+            let _ = std::fs::remove_file(self.dir.join(format!("{}.type", self.id)));
+        }
+    }
+}
+
+/// Forget uploads nobody used within their lifetime, and the oldest ones of a
+/// user who has more than is kept. Called before adding some.
+pub(crate) fn tidy_uploads(mail_root: &std::path::Path, user: &User) {
+    tidy(
+        &uploads_dir(mail_root, user),
+        MAX_UPLOADS,
+        max_uploads_bytes(),
+    );
+}
+
+fn tidy(dir: &std::path::Path, max_count: usize, max_bytes: u64) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let now = SystemTime::now();
+    let mut kept = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        let Ok(modified) = metadata.modified() else {
+            continue;
+        };
+        let stale = now
+            .duration_since(modified)
+            .is_ok_and(|age| age > UPLOAD_LIFETIME);
+        if stale {
+            let _ = std::fs::remove_file(entry.path());
+        } else if let Some(id) = entry.file_name().to_str().filter(|id| valid_upload_id(id)) {
+            kept.push((modified, id.to_string(), metadata.len()));
+        }
+    }
+    let mut count = kept.len();
+    let mut bytes = kept.iter().map(|(_, _, size)| size).sum::<u64>();
+    if count <= max_count && bytes <= max_bytes {
+        return;
+    }
+    kept.sort();
+    for (_, id, size) in kept {
+        if count <= max_count && bytes <= max_bytes {
+            break;
+        }
+        let _ = std::fs::remove_file(dir.join(&id));
+        let _ = std::fs::remove_file(dir.join(format!("{id}.type")));
+        count -= 1;
+        bytes -= size;
+    }
+}
+
+fn upload_type(blob_id: &str, dir: &std::path::Path) -> String {
+    std::fs::read_to_string(dir.join(format!("{blob_id}.type")))
+        .unwrap_or_else(|_| UNKNOWN_TYPE.to_string())
+}
+
+/// The type of an upload that came without a usable one.
+pub(crate) const UNKNOWN_TYPE: &str = "application/octet-stream";
+
 /// Media types are `type/subtype` with token characters only.
-fn sane_type(value: &str) -> Option<String> {
+pub(crate) fn sane_type(value: &str) -> Option<String> {
     let value = value.split(';').next()?.trim().to_ascii_lowercase();
     let (kind, sub) = value.split_once('/')?;
     let token = |text: &str| {
@@ -123,32 +246,17 @@ pub(crate) async fn upload(
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .and_then(sane_type)
-        .unwrap_or_else(|| "application/octet-stream".to_string());
+        .unwrap_or_else(|| UNKNOWN_TYPE.to_string());
     let task_state = state.clone();
     let outcome = blocking(move || {
         let accounts = super::accounts(&task_state, &user)?;
         if !accounts.iter().any(|account| account.id == account_id) {
             return Ok(None);
         }
-        let dir = uploads_dir(&task_state.mail_root, &user);
-        std::fs::create_dir_all(&dir)?;
-        // Forget uploads nobody used within their lifetime.
-        if let Ok(entries) = std::fs::read_dir(&dir) {
-            for entry in entries.flatten() {
-                let stale = entry
-                    .metadata()
-                    .and_then(|metadata| metadata.modified())
-                    .ok()
-                    .and_then(|modified| SystemTime::now().duration_since(modified).ok())
-                    .is_some_and(|age| age > UPLOAD_LIFETIME);
-                if stale {
-                    let _ = std::fs::remove_file(entry.path());
-                }
-            }
-        }
-        let blob_id = format!("U{:024x}", rand::random::<u128>() >> 32);
-        std::fs::write(dir.join(&blob_id), &body.bytes)?;
-        std::fs::write(dir.join(format!("{blob_id}.type")), &content_type)?;
+        tidy_uploads(&task_state.mail_root, &user);
+        let mut upload = NewUpload::create(&task_state.mail_root, &user)?;
+        upload.write_all(&body.bytes)?;
+        let blob_id = upload.finish(&content_type)?;
         Ok(Some(json!({
             "accountId": account_id,
             "blobId": blob_id,
@@ -218,7 +326,7 @@ pub(crate) async fn download(
                 .get("accept")
                 .and_then(|accept| sane_type(accept))
                 .or(stored_type)
-                .unwrap_or_else(|| "application/octet-stream".to_string());
+                .unwrap_or_else(|| UNKNOWN_TYPE.to_string());
             let mut response = (StatusCode::OK, data).into_response();
             let headers = response.headers_mut();
             if let Ok(value) = HeaderValue::from_str(&content_type) {
@@ -231,5 +339,45 @@ pub(crate) async fn download(
         }
         Ok(None) => (StatusCode::NOT_FOUND, "no such blob").into_response(),
         Err(error) => super::failure(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_oldest_uploads_go_first_when_there_are_too_many() {
+        let td = tempfile::tempdir().unwrap();
+        let now = SystemTime::now();
+        let id = |n: u64| format!("U{n:024x}");
+        let add = |n: u64, size: usize, age: Duration| {
+            for (name, bytes) in [(id(n), vec![0; size]), (format!("{}.type", id(n)), vec![])] {
+                let path = td.path().join(name);
+                std::fs::write(&path, bytes).unwrap();
+                let file = File::options().write(true).open(path).unwrap();
+                file.set_modified(now - age).unwrap();
+            }
+        };
+        let left = || {
+            let mut names = std::fs::read_dir(td.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect::<Vec<_>>();
+            names.sort();
+            names
+        };
+        let both = |n: u64| [id(n), format!("{}.type", id(n))];
+
+        add(1, 10, Duration::from_secs(30));
+        add(2, 10, Duration::from_secs(20));
+        add(3, 10, Duration::from_secs(10));
+        add(4, 10, UPLOAD_LIFETIME + Duration::from_secs(60));
+        tidy(td.path(), 3, 30);
+        assert_eq!(left(), [both(1), both(2), both(3)].concat());
+        tidy(td.path(), 3, 29);
+        assert_eq!(left(), [both(2), both(3)].concat());
+        tidy(td.path(), 1, 30);
+        assert_eq!(left(), both(3));
     }
 }

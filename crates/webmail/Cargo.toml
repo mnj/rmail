@@ -23,6 +23,7 @@ tower-http = { version = "0.6", features = ["timeout"] }
 hmac = "0.12"
 roxmltree = "0.20"
 rusqlite = "0.43"
+sha1 = "0.10"
 sha2 = "0.10"
 
 [dev-dependencies]
