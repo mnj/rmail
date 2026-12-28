@@ -368,11 +368,19 @@ pub(crate) fn parsed_properties(
                 }
                 let mut values = Map::new();
                 for id in unique(wanted) {
+                    // Its exact size is known when the text is made.
                     if let Some(part) = root.find(id)
                         && part.content_type.starts_with("text/")
-                        && room.take(body.max_bytes.unwrap_or(usize::MAX).min(part.body.len()))
+                        && room.has(
+                            body.max_bytes
+                                .unwrap_or(usize::MAX)
+                                .min(part.body.len() / 2),
+                        )
                     {
-                        values.insert(id.clone(), body_value(part, data, body.max_bytes));
+                        let value = body_value(part, data, body.max_bytes);
+                        if room.take_value(&value) {
+                            values.insert(id.clone(), value);
+                        }
                     }
                 }
                 Value::Object(values)

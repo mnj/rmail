@@ -24,6 +24,7 @@ use sha2::Digest;
 
 use super::blob::{self, NewUpload};
 use super::email::visible_emails;
+use super::limits::json_size;
 use super::set::{self, Outcome, Refused};
 use super::{
     Account, Ctx, MAIL, MAX_OBJECTS_IN_SET, MAX_SIZE_REQUEST, MethodError, MethodResult, ids_arg,
@@ -432,13 +433,21 @@ pub(crate) fn upload(ctx: &mut Ctx, args: Map<String, Value>) -> MethodResult {
     if creations.len() > MAX_OBJECTS_IN_SET {
         return Err(MethodError::new(TOO_LARGE));
     }
-    blob::tidy_uploads(&ctx.app.mail_root, &ctx.user);
+    blob::tidy_uploads(&ctx.app.mail_root, &ctx.user, &[]);
     let mut blobs = Blobs::new(&account);
     let mut outcome = Outcome::default();
     for (creation_id, value) in creations {
         outcome.create(ctx, creation_id.clone(), |ctx| {
             create(ctx, &mut blobs, value)
         });
+    }
+    let added = outcome
+        .created
+        .values()
+        .filter_map(|created| created["id"].as_str())
+        .collect::<Vec<_>>();
+    if !added.is_empty() {
+        blob::tidy_uploads(&ctx.app.mail_root, &ctx.user, &added);
     }
     Ok(vec![(
         "Blob/upload".to_string(),
@@ -501,17 +510,6 @@ impl Hashes {
     }
 }
 
-/// How long `text` gets as a JSON string: control characters take six bytes.
-fn json_size(text: &str) -> u64 {
-    text.bytes()
-        .map(|byte| match byte {
-            b'"' | b'\\' => 2,
-            0..0x20 => 6,
-            _ => 1,
-        })
-        .sum()
-}
-
 /// What of the blob to return, and in which form.
 struct Wanted {
     properties: Vec<String>,
@@ -568,7 +566,7 @@ impl Wanted {
                 out.insert("data:asBase64".to_string(), Value::String(encoded));
             }
             if let Some(text) = text {
-                ctx.blob_work.return_data(json_size(text))?;
+                ctx.blob_work.return_data(json_size(text) as u64)?;
             }
             if text.is_some() || as_text {
                 out.insert("data:asText".to_string(), json!(text));

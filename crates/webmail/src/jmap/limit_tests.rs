@@ -3,7 +3,7 @@
 
 use serde_json::{Map, Value, json};
 
-use super::limits::{MAX_ID, MAX_PROPERTIES, Room, copy_at};
+use super::limits::{MAX_ID, MAX_PROPERTIES, Room, copy_at, json_size};
 use super::tests::{Client, USER, deliver, send, state};
 use super::{CORE, MAX_SIZE_REQUEST, account_id, max_size_upload};
 
@@ -418,4 +418,46 @@ async fn filters_sorts_and_ids_have_a_length() {
         let (got, _, _) = send(&state, "POST", "/jmap/api/", auth, body).await;
         assert_eq!(got, status);
     }
+}
+
+/// Characters that JSON writes with several bytes count as those.
+#[tokio::test]
+async fn control_characters_count_as_they_are_written() {
+    for text in [
+        "plain",
+        "\u{1}\u{1f}",
+        "\"\\\r\n\t\u{8}\u{c}",
+        "\u{7f}\u{fc}\u{20ac}",
+    ] {
+        assert_eq!(json_size(text) + 2, size(&json!(text)), "{text:?}");
+        let value = json!({text: [text]});
+        assert!(!Room::new(size(&value) - 1).take_value(&value));
+    }
+
+    let td = tempfile::tempdir().unwrap();
+    let state = state(&td, None);
+    let client = Client::new(&state, USER);
+    let line = format!("{}\r\n", "\u{1}".repeat(900));
+    // One of them written in JSON takes two thirds of the room.
+    let text = line.repeat(max_size_upload() * 2 / 9 / line.len());
+    for n in 0..2 {
+        let message = format!("Subject: {n}\r\n\r\n{text}");
+        deliver(&state, "user", "INBOX", &message);
+    }
+    let ids = client.one("Email/query", json!({})).await["ids"].clone();
+    let get = |ids: Value| {
+        json!(["Email/get", {
+            "ids": ids,
+            "properties": ["bodyValues"],
+            "fetchTextBodyValues": true,
+        }, "a"])
+    };
+    let responses = client
+        .call(json!([get(ids.clone()), get(json!([&ids[0]]))]))
+        .await;
+    assert_eq!(responses[0][1]["type"], "requestTooLarge");
+    assert_eq!(responses[1][0], "Email/get");
+    let total = responses.iter().map(size).sum::<usize>();
+    assert!(total > max_size_upload(), "{total}");
+    assert!(total < max_size_upload() * 2, "{total}");
 }

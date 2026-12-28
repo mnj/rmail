@@ -66,15 +66,28 @@ impl Room {
         }
     }
 
-    /// Take what `value` occupies in memory. Looks at no more of it than
-    /// there is room for.
+    /// Whether there are `bytes` left, without taking them. If not, it is full.
+    pub fn has(&self, bytes: usize) -> bool {
+        if self.left.get() < bytes {
+            self.full.set(true);
+        }
+        !self.full.get()
+    }
+
+    /// The length is looked at first, as it is known without reading the text.
+    fn take_text(&self, text: &str) -> bool {
+        self.take(text.len()) && self.take(json_size(text) - text.len())
+    }
+
+    /// Take what `value` occupies, its texts as they are written in JSON,
+    /// which is never shorter. Looks at no more of it than there is room for.
     pub fn take_value(&self, value: &Value) -> bool {
         self.take(size_of::<Value>())
             && match value {
-                Value::String(text) => self.take(text.len()),
+                Value::String(text) => self.take_text(text),
                 Value::Array(items) => items.iter().all(|item| self.take_value(item)),
                 Value::Object(map) => map.iter().all(|(key, value)| {
-                    self.take(size_of::<String>() + key.len()) && self.take_value(value)
+                    self.take(size_of::<String>()) && self.take_text(key) && self.take_value(value)
                 }),
                 _ => true,
             }
@@ -84,6 +97,18 @@ impl Room {
     pub fn is_full(&self) -> bool {
         self.full.get()
     }
+}
+
+/// How long `text` gets between the quotes of a JSON string: some control
+/// characters take six bytes.
+pub(crate) fn json_size(text: &str) -> usize {
+    text.bytes()
+        .map(|byte| match byte {
+            b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 0x08 | 0x0c => 2,
+            0..0x20 => 6,
+            _ => 1,
+        })
+        .sum()
 }
 
 /// The error for a call whose answer, with those before it, takes up more

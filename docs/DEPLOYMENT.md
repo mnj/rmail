@@ -2298,8 +2298,8 @@ and push under `/jmap/`. Nothing needs enabling.
   the user may send as it.
 - Files that apps upload, or put together from others (`Blob/upload`), are kept for a day in
   `jmap-uploads` next to the user's mail and do not count towards the storage quota. For one user
-  they take up at most eight times the largest upload (280 MiB with the default message size), and
-  there are at most 4000; beyond that the oldest are deleted first.
+  they take up at most 1 GiB, or eight times the largest upload where that is more, and there are at
+  most 4000; beyond that the oldest are deleted first, right after a new one is stored.
 - Apps see the user's own storage quota, the same numbers as over IMAP, and are told when it
   changes.
 - Mailboxes shared with the user appear as one more JMAP account per owner, within the rights

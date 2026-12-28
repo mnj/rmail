@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use axum::Extension;
@@ -34,9 +34,10 @@ const UPLOAD_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
 const MAX_UPLOADS: usize = 4000;
 
 /// What the uploads kept for one user may add up to: several messages with as
-/// many attachments as fit, and more than one request can add.
-fn max_uploads_bytes() -> u64 {
-    super::max_size_upload() as u64 * 8
+/// many attachments as fit, more than one request can add, and enough for apps
+/// that upload hundreds of messages before they import them.
+pub(crate) fn max_uploads_bytes() -> u64 {
+    (super::max_size_upload() as u64 * 8).max(1024 * 1024 * 1024)
 }
 
 fn uploads_dir(mail_root: &std::path::Path, user: &User) -> PathBuf {
@@ -154,16 +155,21 @@ impl Drop for NewUpload {
 }
 
 /// Forget uploads nobody used within their lifetime, and the oldest ones of a
-/// user who has more than is kept. Called before adding some.
-pub(crate) fn tidy_uploads(mail_root: &std::path::Path, user: &User) {
+/// user who has more than is kept, but none of those just `added`. Called
+/// before adding some, to have the space, and after it, to keep to the limits.
+pub(crate) fn tidy_uploads(mail_root: &std::path::Path, user: &User, added: &[&str]) {
     tidy(
         &uploads_dir(mail_root, user),
         MAX_UPLOADS,
         max_uploads_bytes(),
+        added,
     );
 }
 
-fn tidy(dir: &std::path::Path, max_count: usize, max_bytes: u64) {
+fn tidy(dir: &std::path::Path, max_count: usize, max_bytes: u64, added: &[&str]) {
+    // One at a time: two that count the same uploads would each delete some.
+    static TIDYING: Mutex<()> = Mutex::new(());
+    let _guard = TIDYING.lock().unwrap_or_else(|error| error.into_inner());
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -194,6 +200,9 @@ fn tidy(dir: &std::path::Path, max_count: usize, max_bytes: u64) {
     for (_, id, size) in kept {
         if count <= max_count && bytes <= max_bytes {
             break;
+        }
+        if added.contains(&id.as_str()) {
+            continue;
         }
         let _ = std::fs::remove_file(dir.join(&id));
         let _ = std::fs::remove_file(dir.join(format!("{id}.type")));
@@ -253,10 +262,11 @@ pub(crate) async fn upload(
         if !accounts.iter().any(|account| account.id == account_id) {
             return Ok(None);
         }
-        tidy_uploads(&task_state.mail_root, &user);
+        tidy_uploads(&task_state.mail_root, &user, &[]);
         let mut upload = NewUpload::create(&task_state.mail_root, &user)?;
         upload.write_all(&body.bytes)?;
         let blob_id = upload.finish(&content_type)?;
+        tidy_uploads(&task_state.mail_root, &user, &[&blob_id]);
         Ok(Some(json!({
             "accountId": account_id,
             "blobId": blob_id,
@@ -373,11 +383,15 @@ mod tests {
         add(2, 10, Duration::from_secs(20));
         add(3, 10, Duration::from_secs(10));
         add(4, 10, UPLOAD_LIFETIME + Duration::from_secs(60));
-        tidy(td.path(), 3, 30);
+        tidy(td.path(), 3, 30, &[]);
         assert_eq!(left(), [both(1), both(2), both(3)].concat());
-        tidy(td.path(), 3, 29);
+        tidy(td.path(), 3, 29, &[]);
         assert_eq!(left(), [both(2), both(3)].concat());
-        tidy(td.path(), 1, 30);
+        // Not the one just added, though it is the oldest and too large alone.
+        tidy(td.path(), 1, 5, &[&id(2)]);
+        assert_eq!(left(), both(2));
+        add(3, 10, Duration::from_secs(10));
+        tidy(td.path(), 1, 30, &[]);
         assert_eq!(left(), both(3));
     }
 }

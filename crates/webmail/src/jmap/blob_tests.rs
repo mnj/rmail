@@ -640,3 +640,95 @@ async fn blobs_of_others_are_not_there() {
     let hidden = friend.one("Blob/get", json!({"ids": [&copy]})).await;
     assert_eq!(hidden["notFound"], json!([copy]));
 }
+
+/// Put an upload of `size` bytes there that takes no space on the disk.
+fn add_sparse(dir: &std::path::Path, n: u64, size: u64) {
+    let file = std::fs::File::create(dir.join(format!("U{n:024x}"))).unwrap();
+    file.set_len(size).unwrap();
+}
+
+async fn upload_file(state: &Arc<AppState>, bytes: Vec<u8>) -> String {
+    let auth = Client::new(state, USER).auth;
+    let path = format!("/jmap/upload/{}/", account_id(USER));
+    let (status, _, body) = send(state, "POST", &path, Some(&auth), bytes).await;
+    assert_eq!(status, 201);
+    let made = serde_json::from_slice::<Value>(&body).unwrap();
+    made["blobId"].as_str().unwrap().to_string()
+}
+
+fn uploads(state: &AppState) -> PathBuf {
+    imap_state::account_maildir(&state.mail_root, "example.test", "user")
+        .parent()
+        .unwrap()
+        .join("jmap-uploads")
+}
+
+/// An app moves a mailbox: it uploads all messages, then imports them.
+#[tokio::test]
+async fn hundreds_of_messages_wait_for_their_import() {
+    let td = tempfile::tempdir().unwrap();
+    let state = state(&td, None);
+    let client = Client::new(&state, USER);
+    let first = upload_file(&state, b"Subject: first\r\n\r\nText.\r\n".to_vec()).await;
+    for n in 0..700 {
+        add_sparse(&uploads(&state), n, 500 * 1024);
+    }
+    let last = upload_file(&state, b"Subject: last\r\n\r\nText.\r\n".to_vec()).await;
+    let inbox = client.mailbox_id(&account_id(USER), "inbox").await;
+    let email = |blob: &str| json!({"blobId": blob, "mailboxIds": {&inbox: true}});
+    let done = client
+        .one(
+            "Email/import",
+            json!({"emails": {"first": email(&first), "last": email(&last)}}),
+        )
+        .await;
+    assert_eq!(done["created"].as_object().unwrap().len(), 2, "{done}");
+    let kept = std::fs::read_dir(uploads(&state)).unwrap().count();
+    assert_eq!(kept, 700 + 2 * 2);
+}
+
+/// Also when many come at once, and what was just added stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn uploads_take_up_no_more_than_the_limit() {
+    let td = tempfile::tempdir().unwrap();
+    let state = state(&td, None);
+    let limit = super::blob::max_uploads_bytes();
+    assert!(limit >= 1024 * 1024 * 1024);
+    assert!(limit >= max_size_upload() as u64 * 8);
+    let used = || {
+        std::fs::read_dir(uploads(&state))
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .filter(|entry| !entry.file_name().to_string_lossy().ends_with(".type"))
+            .map(|entry| entry.metadata().unwrap().len())
+            .sum::<u64>()
+    };
+    std::fs::create_dir_all(uploads(&state)).unwrap();
+    let old = 64;
+    for n in 0..old {
+        add_sparse(&uploads(&state), n, limit / old);
+    }
+    let before = used();
+    let new = upload_file(&state, vec![b'x'; 1024 * 1024]).await;
+    assert!(uploads(&state).join(&new).exists());
+    assert_eq!(used(), before - limit / old + 1024 * 1024);
+
+    let mut at_once = Vec::new();
+    for n in 0..8 {
+        let state = state.clone();
+        at_once.push(tokio::spawn(async move {
+            match n % 2 {
+                0 => upload_file(&state, vec![b'x'; 12 * 1024 * 1024]).await,
+                _ => {
+                    let client = Client::new(&state, USER);
+                    upload_text(&client, &"y".repeat(6 * 1024 * 1024)).await
+                }
+            }
+        }));
+    }
+    for upload in at_once {
+        let id = upload.await.unwrap();
+        assert!(uploads(&state).join(id).exists());
+    }
+    assert!(used() <= limit, "{} of {limit}", used());
+}
