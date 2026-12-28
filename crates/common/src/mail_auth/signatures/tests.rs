@@ -1158,6 +1158,56 @@ async fn a_signature_that_is_not_written_as_the_rfc_has_it_does_not_count() {
     }
 }
 
+/// What passes for other purposes may still leave open who wrote the message.
+#[tokio::test]
+async fn a_proof_covers_what_a_reader_goes_by() {
+    const NEEDED: &str = "from:subject:date:to:content-type";
+    let (key, ours) = rsa_key(1024);
+    let resolver = publish(ours.dns_record.clone()).await;
+    let tested = ours.dns_record.replace("p=", "t=y; p=");
+    let tested = publish(tested).await;
+    let proves = async |resolver: &MessageAuthenticator, signed: &str, sender: &str| {
+        let results = analyze(resolver, signed.as_bytes(), sender).await;
+        assert_eq!(results.dkim.as_deref(), Some("pass"), "{signed}");
+        results.prove_sender(sender)
+    };
+    let sender = "a@sender.test";
+    let signed = signed_for(&key, NEEDED, PLAIN);
+    assert!(proves(&resolver, &signed, sender).await);
+    assert!(!proves(&resolver, &signed, "a@sub.sender.test").await);
+    assert!(!proves(&resolver, &signed, "").await);
+    assert!(!proves(&tested, &signed, sender).await);
+    for name in ["subject", "date", "to", "content-type"] {
+        let names = NEEDED.replace(&format!(":{name}"), "");
+        let signed = signed_for(&key, &names, PLAIN);
+        assert!(!proves(&resolver, &signed, sender).await, "{names}");
+        // Not when the message has no such field.
+        let without: String = PLAIN
+            .split_inclusive("\r\n")
+            .filter(|line| !line.to_lowercase().starts_with(&format!("{name}:")))
+            .collect();
+        assert!(without.len() < PLAIN.len());
+        let signed = signed_for(&key, &names, &without);
+        assert!(proves(&resolver, &signed, sender).await, "{names}");
+    }
+    // A second one, which the signature does not cover.
+    let more = PLAIN.replace("To: ", "To: c@us.test\r\nTo: ");
+    let signed = signed_for(&key, NEEDED, &more);
+    assert!(!proves(&resolver, &signed, sender).await);
+    // Only the start of the body.
+    let head = "From: a@sender.test\r\nSubject: hi\r\n\r\n";
+    for (extra, proved) in [("", true), (" l=6;", false)] {
+        let message = [head, "text\r\n"].concat();
+        let mut signed = second::sign(&key, "relaxed/simple", extra, message.as_bytes());
+        if !proved {
+            signed.extend_from_slice(b"and more\r\n");
+        }
+        let signed = String::from_utf8(signed).unwrap();
+        let results = analyze(&resolver, signed.as_bytes(), sender).await;
+        assert_eq!(results.prove_sender(sender), proved, "{extra} {results:?}");
+    }
+}
+
 /// RFC 6376 section 3.6.1 and RFC 8301 section 3.2.
 #[tokio::test]
 async fn a_key_has_to_be_long_enough_and_meant_for_mail() {

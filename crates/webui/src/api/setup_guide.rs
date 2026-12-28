@@ -22,7 +22,7 @@ use rmail_common::checkup::{self, Local, Outcome, Probes, Report};
 use rmail_common::dnscheck::{self, RecordCheck};
 use rmail_common::http::Peer;
 use rmail_common::message_trace::{self, Facts};
-use rmail_common::outbound::{self, QueueOptions};
+use rmail_common::outbound::{self, QueueOptions, SignAs};
 use rmail_common::tracking::{self, TrackingEvent};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -554,7 +554,7 @@ enum Queued {
 /// and cannot.
 fn signature(db: &str, message: &str, from: &str) -> anyhow::Result<bool> {
     let signed = matches!(
-        rmail_common::mail_auth::sign_outbound(message.as_bytes(), Some(from))?,
+        rmail_common::mail_auth::sign_outbound(message.as_bytes(), SignAs::own(from).as_ref())?,
         std::borrow::Cow::Owned(_)
     );
     let domain = from.rsplit_once('@').map_or("", |(_, domain)| domain);
@@ -649,6 +649,7 @@ async fn send_test(
             );
             let options = QueueOptions {
                 tracking_id: Some(id.clone()),
+                sign_as: SignAs::own(&from),
                 ..Default::default()
             };
             let path = outbound::queue_outbound_with_options(

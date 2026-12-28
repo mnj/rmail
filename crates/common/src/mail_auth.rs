@@ -7,6 +7,8 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 use std::net::IpAddr;
 
+use crate::outbound::SignAs;
+
 mod signatures;
 
 use signatures::Signatures;
@@ -43,6 +45,9 @@ pub struct DkimSignatureResult {
     pub result: String,
     pub domain: String,
     pub selector: String,
+    /// The message is as the domain signed it, in all that a reader goes by,
+    /// and the domain stands by its signatures; see [`Signatures::proves`].
+    pub proves: bool,
 }
 
 /// How much of the evaluation the receiving service can vouch for.
@@ -73,6 +78,24 @@ impl AuthenticationResults {
             }
             _ => self.spf.as_deref() == Some("fail"),
         }
+    }
+
+    /// Whether these results prove that a message comes from the domain of its
+    /// envelope sender, so that this server may sign it for that domain: a
+    /// signature of that very domain says so and covers what this server's
+    /// would. SPF does not count. It is about the server that handed the
+    /// message over, which may have it from anybody.
+    pub fn prove_sender(&self, mail_from: &str) -> bool {
+        let domain = mail_from.rsplit_once('@').map_or("", |(_, domain)| domain);
+        let Ok(domain) = crate::domain::canonicalize_domain(domain) else {
+            return false;
+        };
+        self.dkim_signatures.iter().any(|signature| {
+            signature.result == "pass"
+                && signature.proves
+                && crate::domain::canonicalize_domain(&signature.domain)
+                    .is_ok_and(|signer| signer == domain)
+        })
     }
 
     /// The `Authentication-Results` header (RFC 8601) for these results.
@@ -494,6 +517,7 @@ async fn analyze_with(
                 result: dkim_result_name(output.result())?,
                 domain: signature.d.clone(),
                 selector: signature.s.clone(),
+                proves: signatures.proves(data, signature),
             })
         })
         .collect();
@@ -747,28 +771,24 @@ pub async fn get_dmarc_policy(domain: &str) -> Result<Option<String>> {
 // The resolver API needs a concrete cache type even when no cache is supplied.
 type NoResolverCache = mail_auth::common::cache::NoCache<Box<str>, mail_auth::Txt>;
 
-/// Add a DKIM signature from every key stored for the envelope sender's
-/// domain (see `crate::dkim`). Without a registered key database, or keys for
-/// the domain, the message is left unsigned; a failing key stops it from
-/// entering the queue.
-pub fn sign_outbound<'a>(data: &'a [u8], envelope_from: Option<&str>) -> Result<Cow<'a, [u8]>> {
-    let Some((local, sender_domain)) = envelope_from.and_then(|sender| sender.rsplit_once('@'))
-    else {
+/// Add a DKIM signature from every key stored for the domain that whoever
+/// queues the message answers for (see `crate::dkim`). Without one, a
+/// registered key database, or keys for the domain, the message is left
+/// unsigned; a failing key stops it from entering the queue.
+pub fn sign_outbound<'a>(data: &'a [u8], sign_as: Option<&SignAs>) -> Result<Cow<'a, [u8]>> {
+    let (Some(sign_as), Some(db_path)) = (sign_as, crate::dkim::database()) else {
         return Ok(Cow::Borrowed(data));
     };
-    let Some(db_path) = crate::dkim::database() else {
-        return Ok(Cow::Borrowed(data));
-    };
-    sign_mail(&db_path, data, sender_domain, crate::srs::is_srs(local))
+    sign_mail(&db_path, data, &sign_as.domain, sign_as.as_it_came)
 }
 
 /// Sign a message this server wrote itself and sends with a null envelope
 /// sender: a bounce or a report. There is no envelope domain to go by, so the
 /// domain in its From header says which keys to use.
 ///
-/// Only for messages whose From header this server chose. Anything else with
-/// a null sender goes through [`sign_outbound`] and stays unsigned, or a
-/// client could have mail signed for any domain hosted here.
+/// Only for messages whose From header this server chose. Anything else goes
+/// through [`sign_outbound`], or a client could have mail signed for any
+/// domain hosted here.
 pub(crate) fn sign_generated(data: &[u8]) -> Result<Cow<'_, [u8]>> {
     match crate::dkim::database() {
         Some(db_path) => sign_generated_with_keys(&db_path, data),
@@ -854,12 +874,12 @@ fn sign_with_keys<'a>(
     sign_mail(db_path, data, sender_domain, false)
 }
 
-/// `forwarded` is mail by somebody else, which goes on as it came.
+/// With `as_it_came` nothing but the signature is added.
 fn sign_mail<'a>(
     db_path: &std::path::Path,
     data: &'a [u8],
     sender_domain: &str,
-    forwarded: bool,
+    as_it_came: bool,
 ) -> Result<Cow<'a, [u8]>> {
     let keys = crate::dkim::keys_for_domain(db_path, sender_domain)?;
     if keys.is_empty() {
@@ -873,7 +893,7 @@ fn sign_mail<'a>(
     ]
     .iter()
     .any(|name| crate::trace_headers::has_header(data, name));
-    let usual = match forwarded || is_signed {
+    let usual = match as_it_came || is_signed {
         true => Cow::Borrowed(data),
         false => crate::relay_form::with_usual_names(data),
     };
@@ -1224,7 +1244,7 @@ mod tests {
         crate::dkim::add_key(&db, "example.test", "s1", algorithm, None).unwrap();
         let plain = "Subject : a\r\nsubject: b\r\nCc : c@x.test\r\nTo: d@x.test\r\nTo\r\n : e@x.test\r\n\
                      Date: today\r\n\r\nbody\r\n";
-        for (before, forwarded) in [
+        for (before, as_it_came) in [
             ("", true),
             ("DKIM-Signature: v=1\r\n", false),
             ("dkim-signature : v=1\r\n", false),
@@ -1232,7 +1252,7 @@ mod tests {
             ("ARC-Message-Signature: i=1\r\n", true),
         ] {
             let message = format!("{before}From: a@example.test\r\n{plain}");
-            let signed = sign_mail(&db, message.as_bytes(), "example.test", forwarded).unwrap();
+            let signed = sign_mail(&db, message.as_bytes(), "example.test", as_it_came).unwrap();
             assert!(signed.len() > message.len(), "{before}");
             assert!(signed.ends_with(message.as_bytes()), "{before}");
             let names = signed_names(&signed);
@@ -1249,7 +1269,7 @@ mod tests {
                 "From\r\n : a@example.test",
             ] {
                 let message = format!("{before}{from}\r\n{plain}");
-                let sent = sign_mail(&db, message.as_bytes(), "example.test", forwarded).unwrap();
+                let sent = sign_mail(&db, message.as_bytes(), "example.test", as_it_came).unwrap();
                 assert!(matches!(sent, Cow::Borrowed(it) if it == message.as_bytes()));
             }
         }
@@ -1947,6 +1967,7 @@ mod result_tests {
                 result: "pass".into(),
                 domain: "evil.test; dmarc=pass".into(),
                 selector: "s\r\n1".into(),
+                proves: false,
             }],
             ..Default::default()
         };

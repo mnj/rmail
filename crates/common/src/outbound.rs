@@ -100,6 +100,8 @@ pub fn control_path_for_eml(eml_path: &Path) -> PathBuf {
     parent.join(format!("{}.json", fname))
 }
 
+/// Queue a message with default options, so without a signature.
+///
 /// Simple outbound queue: writes email files into <mail_root>/outbound/maildrop/queue with an atomic tmp->final move.
 /// This is intentionally minimal — a more complete MTA would implement retry/backoff, SMTP delivery workers, and per-domain queuing.
 pub fn queue_outbound(
@@ -132,6 +134,45 @@ pub struct QueueOptions {
     /// only its headers, whatever RET asked for: the sender may be forged, and
     /// the body would reach someone who never sent it.
     pub unverified_sender: bool,
+    /// Whose DKIM keys sign the message. Neither its text nor its envelope
+    /// says who wrote it, so whoever queues it has to; nothing said means no
+    /// signature. Reports this server writes ([`queue_generated`]) are signed
+    /// for their From domain instead.
+    pub sign_as: Option<SignAs>,
+}
+
+/// The domain a message is signed for: this server answers for it coming from
+/// there. Only for a sender who signed in, a program of this server, or mail
+/// that arrived with a proof ([`AuthenticationResults::prove_sender`]). Make
+/// it from the sender as given, never from an address rewritten for
+/// forwarding.
+///
+/// [`AuthenticationResults::prove_sender`]: crate::mail_auth::AuthenticationResults::prove_sender
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignAs {
+    pub(crate) domain: String,
+    /// It was written elsewhere and goes on as it came.
+    pub(crate) as_it_came: bool,
+}
+
+impl SignAs {
+    /// For mail submitted here by the owner of `sender`. None for the null
+    /// sender.
+    pub fn own(sender: &str) -> Option<Self> {
+        let (_, domain) = sender.rsplit_once('@')?;
+        Some(Self {
+            domain: crate::domain::canonicalize_domain(domain).ok()?,
+            as_it_came: false,
+        })
+    }
+
+    /// For mail from another server that proved to be from `sender`'s domain.
+    pub fn proved(sender: &str) -> Option<Self> {
+        Some(Self {
+            as_it_came: true,
+            ..Self::own(sender)?
+        })
+    }
 }
 
 /// Whether a report about a message that failed carries the whole message or
@@ -347,7 +388,7 @@ pub fn queue_generated(
     enqueue(maildir_root, recipient, data, options, origin)
 }
 
-type Sign = for<'a> fn(&'a [u8], Option<&str>) -> anyhow::Result<Cow<'a, [u8]>>;
+type Sign = for<'a> fn(&'a [u8], Option<&SignAs>) -> anyhow::Result<Cow<'a, [u8]>>;
 
 /// Whom a queued message is from.
 struct Origin<'a> {
@@ -410,7 +451,7 @@ fn enqueue(
     {
         anyhow::bail!("envelope addresses must not contain line breaks");
     }
-    let data = (origin.sign)(data, envelope_from.as_deref())?;
+    let data = (origin.sign)(data, options.sign_as.as_ref())?;
     let outbound_dir = maildir_root.join("outbound").join("maildrop");
     let tmp_dir = outbound_dir.join("tmp");
     let queue_dir = outbound_dir.join("queue");
@@ -538,7 +579,7 @@ fn enqueue(
 mod tests {
     use super::{
         DeliverBy, DeliverByMode, DsnNotify, DsnOptions, DsnReturn, QueueControl, QueueOptions,
-        control_path_for_eml, decode_xtext, encode_xtext, queue_outbound,
+        SignAs, control_path_for_eml, decode_xtext, encode_xtext, queue_outbound,
         queue_outbound_with_options,
     };
     use std::path::Path;
@@ -734,6 +775,24 @@ mod tests {
         assert!(!submitted.contains("DKIM-Signature"), "{submitted}");
         assert!(!submitted.contains("X-RMail-Own-Report"), "{submitted}");
 
+        // Nor does an address in the domain say that it is from there.
+        let sender = Some("a@generated.test");
+        for (sign_as, signed) in [(None, false), (SignAs::own("a@generated.test"), true)] {
+            let options = QueueOptions {
+                sign_as,
+                ..QueueOptions::default()
+            };
+            let queued = queue_outbound_with_options(
+                temp.path(),
+                "a@example.test",
+                message,
+                sender,
+                options,
+            );
+            let queued = std::fs::read_to_string(queued.unwrap()).unwrap();
+            assert_eq!(queued.contains("d=generated.test"), signed, "{queued}");
+        }
+
         // A key that cannot be used costs a bounce its signature, no more.
         let bounce = super::queue_bounce(temp.path(), "a@example.test", message, options());
         let bounce = std::fs::read_to_string(bounce.unwrap()).unwrap();
@@ -748,6 +807,21 @@ mod tests {
         let bounce = std::fs::read_to_string(bounce.unwrap()).unwrap();
         assert!(bounce.ends_with(std::str::from_utf8(message).unwrap()));
         assert!(!bounce.contains("DKIM-Signature"), "{bounce}");
+    }
+
+    /// The addresses of a message say nothing about who wrote it.
+    #[test]
+    fn nothing_is_signed_unless_the_caller_says_for_whom() {
+        assert_eq!(SignAs::own(""), None);
+        assert_eq!(SignAs::proved("nobody"), None);
+        assert_eq!(SignAs::own("a@"), None);
+        let own = SignAs::own("a@B\u{dc}CHER.example").unwrap();
+        assert_eq!(
+            (&*own.domain, own.as_it_came),
+            ("xn--bcher-kva.example", false)
+        );
+        assert!(SignAs::proved("a@b.test").unwrap().as_it_came);
+        assert_eq!(QueueOptions::default().sign_as, None);
     }
 
     #[test]

@@ -7,6 +7,7 @@ use super::*;
 use crate::session::test_results;
 
 mod history;
+mod signing;
 
 /// A session against the standard test mailboxes.
 struct Fixture {
