@@ -117,6 +117,51 @@ async fn a_message_to_an_alias_is_followed_to_everyone_behind_it() {
     }
 }
 
+/// A message that is not passed on because nothing shows that it is from the
+/// domain it names.
+#[tokio::test]
+async fn a_message_left_out_of_a_forward_says_why() {
+    const WHY: &str = "either DKIM nor SPF shows that the message is from the domain";
+    let fixture = Fixture::new()
+        .alias("both@example.test", &["user@example.test", "far@away.test"])
+        .alias("away@example.test", &["far@away.test"])
+        .script("redirect \"other@away.test\";");
+    for (n, to) in ["both@example.test", "away@example.test"]
+        .into_iter()
+        .enumerate()
+    {
+        let sender = format!("unproved{n}@example.test");
+        fixture.results(
+            &sender,
+            AuthenticationResults {
+                spf: Some("fail".into()),
+                ..Default::default()
+            },
+        );
+        let message = PLAIN
+            .replace("a@remote.test", &sender)
+            .replace("<one@", &format!("<unproved{n}@"));
+        let reply = fixture.send(&sender, &[to], message).await;
+        assert_eq!(reply.starts_with("250 "), n == 0, "{reply}");
+        let written = written(&fixture, &sender);
+        let [history] = &written[..] else {
+            panic!("{written:?}");
+        };
+        let far = recipient(history, "far@away.test");
+        assert_eq!(far.outcome, Outcome::Refused);
+        assert!(far.reason.as_deref().unwrap().contains(WHY), "{far:?}");
+        let step = detail(history, "Not delivered for far@away.test");
+        assert!(step.unwrap().contains(WHY), "{step:?}");
+        if n == 0 {
+            // The filter rules of the one here wanted to pass it on as well.
+            let step = detail(history, "Not passed on to other@away.test");
+            assert!(step.unwrap().contains(WHY), "{step:?}");
+            let user = recipient(history, "user@example.test");
+            assert_eq!(user.outcome, Outcome::Delivered);
+        }
+    }
+}
+
 #[tokio::test]
 async fn refusals_say_why() {
     let fixture = Fixture::new();

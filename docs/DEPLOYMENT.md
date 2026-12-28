@@ -176,7 +176,7 @@ checks what is published. These are the ones that matter:
 | Name | Type | Value | Why |
 | --- | --- | --- | --- |
 | `example.com` | `MX` | `10 mail.example.com.` | where to deliver the domain's mail |
-| `example.com` | `TXT` | `v=spf1 mx -all` | which servers may send for it |
+| `example.com` | `TXT` | `v=spf1 mx -all` | which servers may send for it; with a backup MX, name the servers instead of `mx` |
 | `mail1._domainkey.example.com` | `TXT` | as printed by `dkim add` | checks the signatures |
 | `_dmarc.example.com` | `TXT` | `v=DMARC1; p=none; rua=mailto:postmaster@example.com` | what to do with forgeries |
 | the server's IP address | `PTR` | `mail.example.com.` | large providers refuse mail without it |
@@ -1002,9 +1002,48 @@ rmail_ctl settings set security.srs_domain fwd.example.com
 
 Forwarded mail then leaves with a sender like `SRS0=HHHHHHHH=TT=example.org=alice@fwd.example.com`,
 and bounces to it within 21 days go back to `alice@example.org`. The SRS domain needs an MX
-pointing at this server and an SPF record that authorizes it (for example `v=spf1 mx -all`).
+pointing at this server and an SPF record that authorizes it (for example `v=spf1 mx -all`; with a
+backup MX, name the servers instead of `mx`).
 Senders in hosted domains and null senders are not rewritten. The signing key is generated on
 first start and kept in the settings database.
+
+### Mail that names a domain of this server
+
+A message from another server is passed on to a third only with a proof, when it would leave with a
+domain this server sends for and its `From` address is in that domain or another of the same
+organisation. The domain it leaves with is the sender's, the SRS domain for a rewritten sender, or
+this server's host name when there is no sender. A proof is a valid DKIM signature of the `From`
+domain's organisation, or SPF for a sender in it whose server hands the message over itself. SPF
+does not count for mail that came over LMTP or was forwarded before. Without a proof,
+
+- a Sieve `redirect` is left out and the message stays in the mailbox;
+- an alias delivers to its mailboxes here and leaves the other servers out;
+- an alias or catchall that leads only to other servers refuses the message with `550 5.7.1`. When
+  other recipients of the same message have it, it is accepted for them, and the sender's address
+  gets no report, since it may not be the sender's.
+
+When a DNS failure may be the reason, the message is asked for again (`451 4.7.1`), and a `redirect`
+is left out. The history on the **Messages** page gives the reason, and the log has it as
+`not_passed_on`.
+
+The rule does not apply to senders who signed in, to mail that leads to mailboxes here only, and to
+mail that leaves with a sender domain (or, without a sender, a host name) that has no SPF record.
+For mail over LMTP that last exception does not exist. What one address here passes on to another
+goes out and comes back in. It counts as staying here when the domain has no
+[delivery route](#delivery-routes-and-smarthost), a smarthost included, and its MX records name only
+this server. Where the server's host name leads to a private address from the inside (NAT, split
+DNS), the MX records have to carry that host name.
+
+What this asks of an administrator:
+
+- A service that sends in the name of one of your domains (a newsletter or shop system, a website, a
+  printer) needs a DKIM signature of the domain, or the service's servers in the domain's SPF record
+  and a return address in the domain. Where its mail goes through two aliases here before it leaves,
+  it needs the signature.
+- Programs on this machine that send without signing in (cron, web applications) are no exception.
+  Let them sign in with an account.
+- Name in a domain's SPF record only servers that check who sends in the domain's name. A backup MX
+  or a gateway that takes mail from anybody should do that check itself, or stay out of the record.
 
 ### Mail loops
 

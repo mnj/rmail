@@ -87,7 +87,11 @@ pub(crate) fn srs_key() -> &'static [u8] {
 }
 
 pub(crate) fn server_hostname() -> &'static str {
-    SERVER_HOSTNAME.get_or_init(rmail_common::config::system_hostname)
+    SERVER_HOSTNAME.get_or_init(|| match cfg!(test) {
+        // Not every machine has a name with a domain.
+        true => "mx.host.test".to_string(),
+        false => rmail_common::config::system_hostname(),
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

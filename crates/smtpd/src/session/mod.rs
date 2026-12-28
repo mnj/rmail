@@ -13,6 +13,7 @@ mod feedback;
 mod filter;
 mod history;
 mod message;
+mod passing_on;
 mod recipients;
 mod refusal;
 
@@ -53,6 +54,8 @@ pub(crate) use delivery::is_forwarded_recipient;
 pub(crate) use filter::ACCOUNT_RUNS;
 #[cfg(test)]
 pub(crate) use message::test_results;
+#[cfg(test)]
+pub(crate) use passing_on::test_dns;
 
 /// How long a connection beyond the rate may take to send webmail's sign-in,
 /// which comes at once.
@@ -125,6 +128,10 @@ struct Transaction {
     memory: Reservation,
     /// Why this server's own checks put the message in Junk.
     junk_reason: Option<String>,
+    /// Why the message may not go to other servers, once that was looked at.
+    held_back: tokio::sync::OnceCell<Option<&'static str>>,
+    /// Who takes the mail of the domains it would go to.
+    served: tokio::sync::Mutex<passing_on::ServedDomains>,
 }
 
 impl Default for Transaction {
@@ -149,6 +156,8 @@ impl Default for Transaction {
             pace: None,
             memory: Reservation::new(Client::Site),
             junk_reason: None,
+            held_back: tokio::sync::OnceCell::new(),
+            served: Default::default(),
         }
     }
 }

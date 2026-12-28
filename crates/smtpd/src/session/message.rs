@@ -877,7 +877,10 @@ pub(crate) mod test_results {
     }
 
     pub(super) fn of(mail_root: &str, mail_from: Option<&str>) -> Option<AuthenticationResults> {
-        let key = (PathBuf::from(mail_root), mail_from?.to_string());
+        let key = (
+            PathBuf::from(mail_root),
+            mail_from.unwrap_or_default().to_string(),
+        );
         RESULTS.lock().unwrap().get(&key).cloned()
     }
 }

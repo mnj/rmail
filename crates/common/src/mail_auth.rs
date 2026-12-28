@@ -50,6 +50,38 @@ pub struct DkimSignatureResult {
     pub proves: bool,
 }
 
+/// See [`AuthenticationResults::unproved_author`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnprovedAuthor {
+    pub domain: String,
+    /// A DNS failure may have hidden what would have shown it.
+    pub undecided: bool,
+}
+
+/// A domain, and the hosted ones it is in.
+struct Near<'a> {
+    domain: String,
+    hosted: Vec<&'a str>,
+}
+
+impl<'a> Near<'a> {
+    fn to(domain: String, hosted: &'a [String]) -> Self {
+        let hosted = hosted.iter().map(String::as_str);
+        let hosted = hosted.filter(|top| is_in(&domain, top)).collect();
+        Self { domain, hosted }
+    }
+
+    /// The same organisation, for certain.
+    fn is_with(&self, other: &str) -> bool {
+        same_or_subdomain(&self.domain, other) || self.hosted.iter().any(|top| is_in(other, top))
+    }
+
+    /// The same organisation, as far as the names tell.
+    fn may_be_with(&self, other: &str) -> bool {
+        self.is_with(other) || same_organization(&self.domain, other)
+    }
+}
+
 /// How much of the evaluation the receiving service can vouch for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthenticationScope {
@@ -95,6 +127,63 @@ impl AuthenticationResults {
                 && signature.proves
                 && crate::domain::canonicalize_domain(&signature.domain)
                     .is_ok_and(|signer| signer == domain)
+        })
+    }
+
+    /// An author domain of `data` that `envelope`, the domain it would be sent
+    /// on with, is aligned with, although nothing showed on arrival that the
+    /// message is from there. What shows it is a signature aligned with the
+    /// author, or SPF for a `sender` aligned with them whose server handed the
+    /// message over itself.
+    ///
+    /// `hosted` are the domains of this server: two domains below one of those
+    /// are the same organisation for certain. Others that look like it count
+    /// against the message, not for it.
+    pub fn unproved_author(
+        &self,
+        envelope: &str,
+        sender: &str,
+        data: &[u8],
+        scope: AuthenticationScope,
+        hosted: &[String],
+    ) -> Option<UnprovedAuthor> {
+        let (local, sender) = sender.rsplit_once('@').unwrap_or_default();
+        let by_spf = scope == AuthenticationScope::Direct
+            && !crate::srs::is_srs(local)
+            && !crate::trace_headers::was_forwarded(data);
+        let domains = |result: &str| {
+            let signers = self.dkim_signatures.iter();
+            let signers = signers
+                .filter(|signature| signature.result == result)
+                .map(|signature| signature.domain.as_str());
+            let sender = (by_spf && self.spf.as_deref() == Some(result)).then_some(sender);
+            signers
+                .chain(sender)
+                .filter_map(|domain| crate::domain::canonicalize_domain(domain).ok())
+                .map(|domain| Near::to(domain, hosted))
+                .collect::<Vec<_>>()
+        };
+        let (proofs, unanswered) = (domains("pass"), domains("temperror"));
+        let envelope = Near::to(envelope.to_lowercase(), hosted);
+        let mut undecided = None;
+        // There may be tens of thousands. One without a proof is enough, and
+        // none is left out.
+        for author in Authors::of(AuthenticatedMessage::parse(data).as_ref(), data).each_domain() {
+            if !envelope.may_be_with(&author) || proofs.iter().any(|proof| proof.is_with(&author)) {
+                continue;
+            }
+            let open = self.spf.is_none() || unanswered.iter().any(|one| one.may_be_with(&author));
+            if !open {
+                return Some(UnprovedAuthor {
+                    domain: author,
+                    undecided: false,
+                });
+            }
+            undecided.get_or_insert(author);
+        }
+        undecided.map(|domain| UnprovedAuthor {
+            domain,
+            undecided: true,
         })
     }
 
@@ -311,29 +400,25 @@ impl Authors {
 
     /// Their domains, each once, as DNS has them; no more than `max`.
     fn domains(&self, max: usize) -> Vec<String> {
-        let mut domains: Vec<String> = Vec::new();
+        self.each_domain().take(max).collect()
+    }
+
+    fn each_domain(&self) -> impl Iterator<Item = String> {
+        let mut known = HashSet::new();
         // Addresses with nothing between them are one to a parser, not to a
         // person.
         let parts = self.all.iter().flat_map(|author| {
             let words = author.split_whitespace().map(Cow::from);
             words.chain([Cow::from(author.replace(char::is_whitespace, ""))])
         });
-        for author in parts {
-            let Some((_, domain)) = author.rsplit_once('@') else {
-                continue;
-            };
+        parts.filter_map(move |author| {
+            let (_, domain) = author.rsplit_once('@')?;
             let domain = domain.replace(|c: char| c.is_control() || "<>\"".contains(c), "");
             let domain = domain.trim_matches(|c: char| ".,:;()\\".contains(c));
             let domain = crate::domain::canonicalize_domain(domain)
                 .unwrap_or_else(|_| domain.to_lowercase());
-            if !domain.is_empty() && !domains.contains(&domain) {
-                domains.push(domain);
-                if domains.len() == max {
-                    break;
-                }
-            }
-        }
-        domains
+            (!domain.is_empty() && known.insert(domain.clone())).then_some(domain)
+        })
     }
 }
 
@@ -683,6 +768,32 @@ fn may_align(domain: &str, from_domain: &str) -> bool {
             .collect::<Vec<_>>()
     };
     organization(domain) == organization(from_domain)
+}
+
+/// `domain` is `top` or below it.
+fn is_in(domain: &str, top: &str) -> bool {
+    domain.len() >= top.len() && same_or_subdomain(domain, top)
+}
+
+/// Whether two domains belong to one organisation as far as their names tell:
+/// one is in the other, or the last two labels are the same, or the last three
+/// where the second one is a registry's, as in `co.uk`.
+pub fn same_organization(a: &str, b: &str) -> bool {
+    const REGISTRIES: [&str; 12] = [
+        "ac", "co", "com", "edu", "go", "gob", "gov", "gv", "ne", "net", "or", "org",
+    ];
+    let organization = |domain: &str| {
+        let domain = domain.trim_end_matches('.').to_ascii_lowercase();
+        let labels: Vec<&str> = domain.rsplit('.').collect();
+        let registry = labels.len() > 1
+            && labels[0].len() == 2
+            && (REGISTRIES.contains(&labels[1])
+                || (labels[0] == "uk" && ["ltd", "me", "plc", "sch"].contains(&labels[1])));
+        let taken = labels.iter().take(if registry { 3 } else { 2 });
+        taken.map(|label| label.to_string()).collect::<Vec<_>>()
+    };
+    let same = organization(a) == organization(b) && a.trim_end_matches('.').contains('.');
+    same || same_or_subdomain(a, b)
 }
 
 /// Parse the DMARC record and return its aggregate-report mailboxes.
@@ -2376,6 +2487,278 @@ mod author_tests {
             let started = std::time::Instant::now();
             authors(format!("From: {value}?=\r\n\r\n").as_bytes());
             assert!(started.elapsed().as_secs() < 20, "{piece:?}");
+        }
+    }
+
+    #[test]
+    fn who_is_shown_to_have_written_a_message() {
+        let hosted = ["ours.test".to_string()];
+        let results = |spf: &str, signer: &str| AuthenticationResults {
+            spf: Some(spf.into()),
+            dkim_signatures: vec![DkimSignatureResult {
+                result: "pass".into(),
+                domain: signer.into(),
+                selector: "s1".into(),
+                proves: false,
+            }],
+            ..Default::default()
+        };
+        let direct = AuthenticationScope::Direct;
+        let plain = "From: a@ours.test\r\n\r\nbody\r\n";
+        let forwarded = format!("X-RMail-Forwarded: abc\r\n{plain}");
+        for (data, results, scope, sender, proved) in [
+            (
+                plain,
+                results("pass", "x.test"),
+                direct,
+                "a@ours.test",
+                true,
+            ),
+            (
+                plain,
+                results("fail", "x.test"),
+                direct,
+                "a@ours.test",
+                false,
+            ),
+            (
+                plain,
+                results("fail", "Ours.test"),
+                direct,
+                "a@ours.test",
+                true,
+            ),
+            (
+                plain,
+                results("pass", "x.test"),
+                AuthenticationScope::HandedOver,
+                "a@ours.test",
+                false,
+            ),
+            (
+                &forwarded,
+                results("pass", "x.test"),
+                direct,
+                "a@ours.test",
+                false,
+            ),
+            (
+                &forwarded,
+                results("fail", "ours.test"),
+                direct,
+                "a@ours.test",
+                true,
+            ),
+            (
+                plain,
+                results("pass", "x.test"),
+                direct,
+                "SRS0=a@ours.test",
+                false,
+            ),
+        ] {
+            let data = data.as_bytes();
+            let unproved = results.unproved_author("ours.test", sender, data, scope, &hosted);
+            assert_eq!(unproved.is_none(), proved, "{sender} {results:?}");
+        }
+
+        let several = b"From: a@one.ours.test, b@else.test, c@OURS.test\r\n\r\nbody\r\n";
+        let unproved = |envelope: &str, signer: &str| {
+            let results = results("fail", signer);
+            let found = results.unproved_author(envelope, "", several, direct, &hosted);
+            found.map(|author| author.domain).unwrap_or_default()
+        };
+        assert_eq!(unproved("two.ours.test", "x.test"), "one.ours.test");
+        assert_eq!(unproved("ours.test", "two.ours.test"), "");
+        assert_eq!(unproved("else.test", "ours.test"), "else.test");
+        assert_eq!(unproved("other.test", "x.test"), "");
+        // Side by side, and the domain above them is not hosted.
+        let news = ["news.example.com".to_string()];
+        let shop = b"From: a@shop.example.com\r\n\r\n";
+        let found = results("pass", "x.test").unproved_author(
+            "news.example.com",
+            "a@news.example.com",
+            shop,
+            direct,
+            &news,
+        );
+        assert_eq!(found.unwrap().domain, "shop.example.com");
+        for malformed in [&b""[..], b"From:\r\n\r\n", b"From: @\r\n\r\n", b"\xff\0"] {
+            let found = results("fail", "x.test");
+            assert_eq!(
+                found.unproved_author("ours.test", "@", malformed, direct, &hosted),
+                None
+            );
+        }
+    }
+
+    /// Asking again only helps when the answer could be a proof, and for every
+    /// author who lacks one.
+    #[test]
+    fn a_dns_failure_leaves_open_only_what_dns_could_have_shown() {
+        let hosted = ["ours.test".to_string()];
+        let plain = "From: a@ours.test\r\n\r\nbody\r\n";
+        let forwarded = format!("X-RMail-Forwarded: abc\r\n{plain}");
+        let both = plain.replace("a@ours.test", "a@ours.test, b@else.test");
+        let direct = AuthenticationScope::Direct;
+        let sender = "a@ours.test";
+        for (spf, signer, data, sender, scope, undecided) in [
+            (Some("temperror"), "", plain, sender, direct, true),
+            (Some("temperror"), "", plain, "a@else.test", direct, false),
+            (Some("temperror"), "", &forwarded, sender, direct, false),
+            (
+                Some("temperror"),
+                "",
+                plain,
+                "SRS0=a@ours.test",
+                direct,
+                false,
+            ),
+            (
+                Some("temperror"),
+                "",
+                plain,
+                sender,
+                AuthenticationScope::HandedOver,
+                false,
+            ),
+            (Some("fail"), "sub.ours.test", plain, sender, direct, true),
+            (Some("fail"), "else.test", plain, sender, direct, false),
+            (Some("fail"), "ours.test", &both, sender, direct, true),
+            // Nothing could be found out.
+            (None, "", plain, sender, direct, true),
+        ] {
+            let results = AuthenticationResults {
+                spf: spf.map(str::to_string),
+                dkim_signatures: vec![DkimSignatureResult {
+                    result: "temperror".into(),
+                    domain: signer.into(),
+                    selector: "s1".into(),
+                    proves: true,
+                }],
+                ..Default::default()
+            };
+            let found =
+                results.unproved_author("ours.test", sender, data.as_bytes(), scope, &hosted);
+            let found = found.expect("not proved");
+            assert_eq!(found.undecided, undecided, "{sender} {results:?}");
+        }
+        let results = AuthenticationResults {
+            spf: Some("temperror".into()),
+            ..Default::default()
+        };
+        let several = b"From: a@go.de, b@x.go.de, c@x.co.uk\r\n\r\n";
+        let found = results.unproved_author("go.de", "a@go.de", several, direct, &[]);
+        assert!(found.unwrap().undecided);
+        // One of two could be shown, the other could not.
+        let results = AuthenticationResults {
+            spf: Some("fail".into()),
+            dkim_signatures: vec![DkimSignatureResult {
+                result: "temperror".into(),
+                domain: "one.go.de".into(),
+                selector: "s1".into(),
+                proves: true,
+            }],
+            ..Default::default()
+        };
+        for authors in ["a@one.go.de, b@two.go.de", "b@two.go.de, a@one.go.de"] {
+            let data = format!(
+                "From: {authors}
+
+"
+            );
+            let found = results.unproved_author("go.de", "", data.as_bytes(), direct, &[]);
+            let expected = UnprovedAuthor {
+                domain: "two.go.de".into(),
+                undecided: false,
+            };
+            assert_eq!(found, Some(expected), "{authors}");
+        }
+    }
+
+    /// As many authors as a header has room for, the last of them without a
+    /// proof: none is left out, and it takes no longer than reading them.
+    #[test]
+    fn every_author_counts_however_many_there_are() {
+        let hosted = ["ours.test".to_string()];
+        let results = AuthenticationResults {
+            spf: Some("fail".into()),
+            dkim_signatures: vec![DkimSignatureResult {
+                result: "pass".into(),
+                domain: "x.ours.test".into(),
+                selector: "s1".into(),
+                proves: true,
+            }],
+            ..Default::default()
+        };
+        let list = |one: fn(usize) -> String| {
+            let mut list = String::with_capacity(500_000);
+            for n in 0.. {
+                list += &one(n);
+                if list.len() > 480_000 {
+                    return list;
+                }
+            }
+            unreachable!()
+        };
+        for (many, last, unproved) in [
+            (list(|n| format!("a@{n:x}.te,")), "b@else.test", None),
+            (
+                list(|n| format!("a@{n:x}.te,")),
+                "b@neighbour.test",
+                Some("neighbour.test"),
+            ),
+            (list(|n| format!("a@{n:x}.ours.test,")), "b@ours.test", None),
+            (
+                list(|_| "\u{fc}".into()),
+                "@x.test, b@neighbour.test",
+                Some("neighbour.test"),
+            ),
+            (
+                list(|_| "a@b ".into()),
+                "b@neighbour.test",
+                Some("neighbour.test"),
+            ),
+            (
+                "a@".to_string() + &list(|_| "\u{fc}".into()),
+                ", b@neighbour.test",
+                Some("neighbour.test"),
+            ),
+            (
+                "a@".to_string() + &list(|_| "b.".into()),
+                "c, b@neighbour.test",
+                Some("neighbour.test"),
+            ),
+        ] {
+            let envelope = if last == "b@ours.test" || last == "b@else.test" {
+                "y.ours.test"
+            } else {
+                "neighbour.test"
+            };
+            let data = format!("From: {many}{last}\r\n\r\nbody\r\n");
+            let started = std::time::Instant::now();
+            let direct = AuthenticationScope::Direct;
+            let found = results.unproved_author(envelope, "", data.as_bytes(), direct, &hosted);
+            let found = found.map(|author| author.domain);
+            assert_eq!(found.as_deref(), unproved, "{}", &many[..20]);
+            assert!(started.elapsed().as_secs() < 20, "{}", &many[..20]);
+        }
+    }
+
+    #[test]
+    fn organisations_by_name() {
+        for (a, b, same) in [
+            ("a.example.com", "B.example.com.", true),
+            ("example.com", "example.org", false),
+            ("a.co.uk", "b.co.uk", false),
+            ("x.a.co.uk", "y.a.co.uk", true),
+            ("go.de", "mail.go.de", true),
+            ("a.me.uk", "b.me.uk", false),
+            ("a.me.de", "b.me.de", true),
+            ("localhost", "localhost", false),
+            ("", "", false),
+        ] {
+            assert_eq!(same_organization(a, b), same, "{a} {b}");
         }
     }
 }
