@@ -13,6 +13,7 @@ use bytes::Bytes;
 use rmail_common::dav::imip::Verified;
 use rmail_common::mail_auth::{AuthenticationResults, AuthenticationScope};
 use rmail_common::message_trace::{Facts, Outcome, queue_file};
+use rmail_common::outbound::SignAs;
 use rmail_common::part_delivered::{self, Fingerprint};
 use rmail_common::turns::Turns;
 use rmail_common::{db, imap_state, metrics, relay_form, trace_headers};
@@ -379,7 +380,11 @@ impl Session {
                 let group = self.tx.groups.iter().find(leads_here);
                 group.map_or(rcpt.as_str(), |group| group.given.as_str())
             });
-            if self.queue_remote(&mail_root, rcpt, body, via).await {
+            let sign_as = self.sign_as(auth);
+            if self
+                .queue_remote(&mail_root, rcpt, body, via, sign_as)
+                .await
+            {
                 report.delivered(rcpt);
             }
         }
@@ -407,7 +412,7 @@ impl Session {
         // the copy that failed.
         if report.any_accepted() {
             for (rcpt, addresses) in std::mem::take(&mut report.postponed) {
-                self.sieve_redirect(&mail_root, &rcpt, &addresses, data)
+                self.sieve_redirect(&mail_root, &rcpt, &addresses, data, auth)
                     .await;
             }
         }
@@ -1116,7 +1121,9 @@ impl Session {
             });
         }
 
-        let sent = self.sieve_redirect(mail_root, rcpt, &redirects, data).await;
+        let sent = self
+            .sieve_redirect(mail_root, rcpt, &redirects, data, auth)
+            .await;
         // A redirect that did not happen keeps the message instead, unless
         // the account has it already (RFC 5228 section 2.10.6).
         if sent < redirects.len() && !kept {
@@ -1203,6 +1210,7 @@ impl Session {
         rcpt: &str,
         addresses: &[String],
         data: &Bytes,
+        auth: &AuthenticationResults,
     ) -> usize {
         if addresses.is_empty() {
             return 0;
@@ -1230,11 +1238,18 @@ impl Session {
         };
         let marker = trace_headers::forwarded_marker(data, rcpt, crate::srs_key());
         let body = [marker.as_bytes(), sealed.as_slice()].concat();
+        let sign_as = self.sign_as(auth);
         let mut sent = 0;
         for address in addresses {
             session_log!(self, "info", "sieve_redirect", { "message_id": self.message_id, "rcpt": rcpt, "to": address });
             if self
-                .queue_remote(mail_root, address, body.clone(), Some(rcpt))
+                .queue_remote(
+                    mail_root,
+                    address,
+                    body.clone(),
+                    Some(rcpt),
+                    sign_as.clone(),
+                )
                 .await
             {
                 sent += 1;
@@ -1513,6 +1528,20 @@ impl Session {
         Ok(sealed.into_owned())
     }
 
+    /// The domain this server signs the message for when it is sent on: the
+    /// envelope sender's, if they signed in or the message arrived with a
+    /// proof that it is from there. Anybody can write a domain hosted here into a
+    /// message, and forwarding it does not make it ours.
+    fn sign_as(&self, auth: &AuthenticationResults) -> Option<SignAs> {
+        let sender = self.tx.mail_from.as_deref()?;
+        if self.authenticated_user.is_some() {
+            return SignAs::own(sender);
+        }
+        auth.prove_sender(sender)
+            .then(|| SignAs::proved(sender))
+            .flatten()
+    }
+
     /// Queue the message for a recipient elsewhere. `via` is the address that
     /// forwards it there.
     async fn queue_remote(
@@ -1521,6 +1550,7 @@ impl Session {
         rcpt: &str,
         body: Vec<u8>,
         via: Option<&str>,
+        sign_as: Option<SignAs>,
     ) -> bool {
         let bytes = body.len();
         let options = rmail_common::outbound::QueueOptions {
@@ -1535,6 +1565,7 @@ impl Session {
             mt_priority: self.tx.mt_priority,
             deliver_by: self.tx.deliver_by,
             unverified_sender: self.authenticated_user.is_none(),
+            sign_as,
         };
         let mail_root = mail_root.to_path_buf();
         let recipient = rcpt.to_string();

@@ -1296,11 +1296,16 @@ async fn run(command: Commands, import: Option<String>) -> Result<u8> {
                         );
                         // enqueue via on-disk queue (avoid SQLite for queues)
                         let mail_root = cfg.global.mail_root.clone();
-                        let _ = rmail_common::outbound::queue_outbound(
+                        let options = rmail_common::outbound::QueueOptions {
+                            sign_as: rmail_common::outbound::SignAs::own(org_email),
+                            ..Default::default()
+                        };
+                        let _ = rmail_common::outbound::queue_outbound_with_options(
                             std::path::Path::new(&mail_root),
                             rua,
                             email.as_bytes(),
                             Some(org_email),
+                            options,
                         )?;
                     }
 

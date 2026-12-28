@@ -359,6 +359,26 @@ impl<'x> Signatures<'x> {
         output
     }
 
+    /// Whether `signature`, if it passed, leaves nothing open that a reader
+    /// goes by: it covers the whole body and these fields wherever `data` has
+    /// them, and its key is not one its domain only tries out (`t=y`, RFC 6376
+    /// section 3.6.1).
+    pub(super) fn proves(&self, data: &[u8], signature: &Signature) -> bool {
+        let covers = |name: &str| {
+            let named = signature.h.iter();
+            named
+                .filter(|named| named.eq_ignore_ascii_case(name))
+                .count()
+                >= crate::trace_headers::count(data, name)
+        };
+        let key = self.keys.found.get(&*signature.domain_key().to_lowercase());
+        signature.l == 0
+            && ["From", "Subject", "Date", "To", "Content-Type"]
+                .into_iter()
+                .all(covers)
+            && matches!(key, Some(Txt::DomainKey(key)) if key.f & TESTING == 0)
+    }
+
     /// What the ARC sets are worth.
     pub(super) async fn arc(&self, resolver: &MessageAuthenticator) -> ArcOutput<'_> {
         match &self.refused_arc {
@@ -470,6 +490,10 @@ fn refuse_chain(message: &AuthenticatedMessage<'_>, coverage: &Coverage) -> Opti
         .iter()
         .find_map(|seal| tags::Kind::ArcSeal.check(seal.value).err())
 }
+
+/// `t=y` among the flags of a [`DomainKey`]; mail-auth keeps the name of the
+/// bit to itself.
+const TESTING: u64 = 0x10;
 
 /// What [`Keys`] says of a key that is not there.
 const NO_KEY: Error = Error::Dns(DnsError::InvalidRecordType);

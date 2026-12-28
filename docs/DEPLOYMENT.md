@@ -1118,6 +1118,16 @@ rmail_ctl dkim add example.com old --private-key key.pem      # import an existi
 rmail_ctl dkim list
 ```
 
+The server signs what it answers for: mail of senders who signed in (webmail and mail apps included)
+and what it writes itself. Mail from other servers that an alias, a catchall or a Sieve `redirect`
+sends on is signed only when its sender was proved, for the domain of the envelope sender: that
+domain has a key here, and the message arrived with a valid DKIM signature of the domain. That
+signature has to cover the whole body and From, Subject, Date, To and Content-Type where the message
+has them, with a key that is not in test mode (`t=y`). SPF does not count, since it is about the
+server that handed the message over and not about who wrote it. A rewritten return address (SRS)
+never makes a message this server's own. Everything else is forwarded without a new signature.
+Signatures it came with stay, and the ARC set says how it arrived.
+
 Every key of a sender domain signs its mail, so RSA and Ed25519 signatures go out side by side;
 keep an RSA key, since many verifiers still ignore Ed25519. Signatures cover From, To, Subject,
 Date, Message-ID, MIME-Version and Content-Type, and when the message has them Reply-To, Cc,
