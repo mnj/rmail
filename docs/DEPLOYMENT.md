@@ -273,8 +273,9 @@ sudo rmail_ctl service status                              # also start, stop, r
 sudo rmail_ctl service restart --unit smtpd --unit imapd   # some of them
 ```
 
-`start` and `restart` look again after a few seconds and fail, naming the service, when one has
-stopped again.
+They act on all services at the same time. `start` and `restart` look again after a few seconds, and
+fail, naming the service, when one does not run. A service that systemd refuses, because it is masked
+or has a mistake in a drop-in, is named with the reason; the others are started all the same.
 
 ## Security and setup check
 
@@ -801,7 +802,8 @@ is read. On a slow disk this can take some minutes. Until then the disk is busie
 large mailbox open no slower than before the upgrade, but not as fast as they will.
 
 Each service is checked a few seconds after its restart; `apt` prints a warning naming those that are
-not running, with their last error. Look there first when something is wrong after an upgrade.
+not running, with their last error, and those that systemd refused to restart, which may still run the
+old version. Look there first when something is wrong after an upgrade.
 
 **When the mail root or the database is outside `/opt/rmail`**, the sandbox of the newer units would
 stop the services from writing to it. The package sees to that by running `rmail_ctl service paths`
