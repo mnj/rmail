@@ -24,13 +24,17 @@ function Signed() {
   /** The message being written when the session ended by itself: here until the same user is back, and nowhere else. */
   const [writing, setWriting] = useState<Writing | null>(null);
   const leaving = useRef<(() => Writing | null) | null>(null);
-  const keepWriting = useCallback(() => {
+  const keepWriting = useCallback((refused?: string) => {
     // Several requests can say so; after the first the window is gone.
-    if (leaving.current) setWriting(leaving.current());
+    const now = leaving.current?.();
+    if (now === undefined) return;
+    // That it is refused is an answer: the message is not sent.
+    if (now && refused === '/api/send') now.typed.unanswered = false;
+    setWriting(now);
   }, []);
   const api = useApi(
-    useCallback(() => { keepWriting(); setSession(null); }, [keepWriting]),
-    useCallback(() => { keepWriting(); setSession((now) => now && { ...now, two_factor_setup: true }); }, [keepWriting]),
+    useCallback((url: string) => { keepWriting(url); setSession(null); }, [keepWriting]),
+    useCallback((url: string) => { keepWriting(url); setSession((now) => now && { ...now, two_factor_setup: true }); }, [keepWriting]),
   );
   // A reload would lose it.
   const away = writing !== null && (!session || session.two_factor_setup);

@@ -108,6 +108,8 @@ export function Shell({ api, address, canSend, files, onLogout, resume, leaving 
     const active = document.activeElement;
     try {
       const ready = await seed;
+      // Asked for twice: what is typed in the window by now is newer.
+      if (ready.draft_uid !== undefined && ready.draft_folder && alreadyWriting(ready.draft_folder, ready.draft_uid)) return;
       const before = writing.current;
       if (before) {
         // Shown again either way: what keeps it from being put away is said in it.
@@ -187,7 +189,7 @@ export function Shell({ api, address, canSend, files, onLogout, resume, leaving 
   function answer(kind: Answer) {
     const { selected, remoteLoaded } = mail;
     if (!selected) return;
-    startCompose(kind === 'forward' ? forwardSeed(api, selected, selected.folder, remoteLoaded) : replySeed(api, selected, selected.folder, address, kind === 'all', remoteLoaded));
+    startCompose(kind === 'forward' ? forwardSeed(api, selected, selected.folder, remoteLoaded) : replySeed(api, selected, selected.folder, address, kind === 'all', crypto, remoteLoaded));
   }
 
   async function signOut() {
@@ -251,11 +253,11 @@ export function Shell({ api, address, canSend, files, onLogout, resume, leaving 
           seed={compose.seed}
           typed={kept.current?.id === compose.id ? kept.current.typed : undefined}
           prefs={prefs ?? { format: 'html', language: '', undo_seconds: 10, ai_suggestions: false }}
-          identities={identities ?? []}
+          identities={identities}
           minimized={minimized}
           full={phone}
           onMinimize={setMinimized}
-          onClose={(note) => { setCompose(null); if (note) { flash(note); mail.mailWritten(); } }}
+          onClose={(note) => { setCompose((now) => (now?.id === compose.id ? null : now)); if (note) { flash(note); mail.mailWritten(); } }}
           onSent={sent}
           crypto={crypto}
         />}</Guard>

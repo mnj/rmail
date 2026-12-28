@@ -29,6 +29,12 @@ use crate::{busy, message_body};
 const MAX_RECIPIENTS: usize = 100;
 /// Largest signature kept (it may hold a small inline logo).
 const MAX_SIGNATURE_BYTES: usize = 256 * 1024;
+/// Longest From header taken over from a draft that is not the user's own.
+const MAX_FROM_BYTES: usize = 1000;
+/// Longest one that is looked at, and how much of a name, or of a header that
+/// cannot be read, is left of one that does not fit.
+const MAX_FROM_READ: usize = 64 * 1024;
+const MAX_LEFT_CHARS: usize = 60;
 /// Address suggestions returned for one query.
 const MAX_SUGGESTIONS: usize = 8;
 /// Sent messages searched for the copy of a scheduled message on cancel.
@@ -115,6 +121,10 @@ struct ComposeRequest {
     /// The identity to send as; the account's own address by default.
     #[serde(default)]
     identity_id: Option<String>,
+    /// Who a draft is from as long as that is none of the user's addresses (any
+    /// more): it stays so until they choose. Nothing is sent from it.
+    #[serde(default)]
+    draft_from: Option<String>,
     #[serde(default)]
     in_reply_to: Option<String>,
     #[serde(default)]
@@ -221,11 +231,13 @@ fn chosen_before(
     draft.chosen(drafts, message, wanted.chosen.is_none())
 }
 
-/// The user's identities (creating the default one the first time).
+/// The user's identities (creating the default one the first time), without
+/// those whose address is not theirs any more: nothing can be sent from there.
 fn load_identities(state: &Shared, session: &Session) -> anyhow::Result<Vec<identity::Identity>> {
     let conn =
         rmail_common::jmap::store::open(&state.mail_root, &session.domain, &session.localpart)?;
-    identity::list(&conn, &session.address)
+    let all = identity::list(&conn, &session.address)?;
+    identity::still_theirs(&state.db_path, &session.address, all)
 }
 
 /// `Name <address>`, or the bare address without a name.
@@ -255,7 +267,11 @@ fn sender(
             identities
                 .iter()
                 .find(|identity| identity.id == id)
-                .ok_or_else(|| anyhow::anyhow!("no such identity"))?,
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "The address this message is from is not yours any more: choose another one"
+                    )
+                })?,
         ),
         None => identities
             .iter()
@@ -267,6 +283,81 @@ fn sender(
             identity.email.clone(),
         ),
         None => (session.address.clone(), session.address.clone()),
+    })
+}
+
+/// The From field of a draft that is from none of the user's addresses, or not
+/// from one alone, as it was before. `None` when it is from one, or from nobody.
+fn foreign_sender(
+    state: &Shared,
+    session: &Session,
+    input: &ComposeRequest,
+) -> anyhow::Result<Option<String>> {
+    let Some(from) = input
+        .draft_from
+        .as_deref()
+        .filter(|from| from.contains('@'))
+    else {
+        return Ok(None);
+    };
+    if let Some(id) = &input.identity_id
+        && load_identities(state, session)?
+            .iter()
+            .any(|identity| identity.id == *id)
+    {
+        return Ok(None);
+    }
+    Ok(Some(whole_from(from).unwrap_or_else(|| lost_from(from))))
+}
+
+/// All of the From field `from`, if it reads the same once it is written. Of a
+/// single address that has a long name the name is shortened.
+fn whole_from(from: &str) -> Option<String> {
+    use rmail_common::jmap::address;
+    if from.len() > MAX_FROM_READ {
+        return None;
+    }
+    let from: String = from.chars().filter(|c| !c.is_control()).collect();
+    let mut all = address::parse(&from);
+    let write = |all: &[address::EmailAddress]| {
+        let written = all.iter().map(address::format).collect::<Vec<_>>();
+        written.join(", ")
+    };
+    let mut written = write(&all);
+    if written.len() > MAX_FROM_BYTES
+        && let [
+            address::EmailAddress {
+                name: Some(name), ..
+            },
+        ] = all.as_mut_slice()
+    {
+        let start: String = name.chars().take(MAX_LEFT_CHARS).collect();
+        *name = format!("{}\u{2026}", start.trim_end());
+        written = write(&all);
+    }
+    let whole = !all.is_empty()
+        && all.iter().all(|one| {
+            let parts = one.email.rsplit_once('@');
+            parts.is_some_and(|(local, domain)| {
+                !local.is_empty() && !domain.is_empty() && !domain.contains(['"', '<', '>'])
+            })
+        })
+        && written.len() <= MAX_FROM_BYTES
+        && address::parse(&written) == all;
+    whole.then_some(written)
+}
+
+/// What stands for a From field that cannot be kept: an address that is
+/// nobody's, so that the window asks again, with the beginning of the old one.
+fn lost_from(from: &str) -> String {
+    let start: String = from
+        .chars()
+        .filter(|c| !c.is_control() && !"<>\"\\".contains(*c))
+        .take(MAX_LEFT_CHARS)
+        .collect();
+    rmail_common::jmap::address::format(&rmail_common::jmap::address::EmailAddress {
+        name: Some(start.trim().to_string()),
+        email: compose::UNKNOWN_SENDER.to_string(),
     })
 }
 
@@ -381,6 +472,15 @@ async fn send(app: State<Shared>, headers: HeaderMap, body: Body) -> Response {
         Ok(body) => body,
         Err(response) => return *response,
     };
+    // To its end, also when the page does not wait for it any longer: what is
+    // out has to be in Sent, where whoever stopped waiting looks for it.
+    match tokio::spawn(send_whole(state, session, body)).await {
+        Ok(response) => response,
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+async fn send_whole(state: Shared, session: Session, body: message_body::MessageBody) -> Response {
     let Ok(input) = serde_json::from_slice::<ComposeRequest>(&body.bytes) else {
         return rejected(StatusCode::BAD_REQUEST, "invalid json");
     };
@@ -608,14 +708,19 @@ async fn save_draft(app: State<Shared>, headers: HeaderMap, body: Body) -> Respo
         Ok(body) => body,
         Err(response) => return *response,
     };
-    let Ok(input) = serde_json::from_slice::<ComposeRequest>(&body.bytes) else {
+    let Ok(mut input) = serde_json::from_slice::<ComposeRequest>(&body.bytes) else {
         return rejected(StatusCode::BAD_REQUEST, "invalid json");
     };
     let result = blocking(move || {
         // Drafts are kept as written; signing and encrypting is for sending,
         // and until then the draft says which.
         let wanted = Wanted::of(&input);
+        let foreign = foreign_sender(&state, &session, &input)?;
+        if foreign.is_some() {
+            input.identity_id = None;
+        }
         let (mut message, _, _, previous) = outgoing(&state, &session, input)?;
+        message.draft_from = foreign;
         message.entity = None;
         let mut draft = compose::build(&message, true, None)?.bytes;
         let (mut chosen, mut missed) = (wanted.chosen, None);

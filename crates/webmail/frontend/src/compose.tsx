@@ -5,15 +5,16 @@ import { FileListing, Linked, uploadAsLink } from './filelinks';
 import { Crypto } from './crypto/hook';
 import { Chosen, Technology, encrypts, protect, technologies } from './crypto/compose';
 import { cleanHtml, fetchRaw } from './crypto/content';
-import { Protection, changedInWindow, changedNote, isSealed, openDraft, protectionOf, uploadsOf } from './crypto/draft';
+import { Protection, changedInWindow, changedNote, isSealed, onceKnown, openDraft, protectionOf, protectionOfAnswer, uploadsOf } from './crypto/draft';
 import { REWRITE_STYLES, RewriteStyle, assist, attachTextareaGhost, ghostTextPlugin, insertIntoTextarea } from './assist';
 import { EditorHandle, EditorPlugin, RichEditor, escapeHtml, textToHtml } from './editor';
 import {
-  Api, ApiError, Attachment, ComposePrefs, Contact, Identity, MessageDetail, SendResult, addressList, addressParts, formatAddress, formatFullDate, formatSize, otherRecipients, splitAddress, trimLines,
+  Api, ApiError, Attachment, ComposePrefs, Contact, Identity, MessageDetail, SendResult, addressList, addressParts, entriesBefore, formatAddress, formatFullDate, formatSize, otherRecipients, splitAddress, trimLines,
 } from './types';
 import { Stored, Upload, filesAfterSave } from './draftfiles';
+import { Sender, resolveSender, senderNote, senderOf, senderProblem, shortSender, usualIdentity } from './identity';
 import { answerTo } from './mail/sender';
-import { leftBehind } from './sent';
+import { UNANSWERED, leftBehind, notSent } from './sent';
 import { FORWARDED, aroundSignature, changeSignature, signatureText, withSignature } from './signature';
 import { useBack } from './ui';
 
@@ -21,8 +22,15 @@ import { useBack } from './ui';
 const DEFAULT_MAX_BYTES = 10 * 1024 * 1024;
 /** Seconds between automatic draft saves while there are unsaved changes. */
 const AUTOSAVE_SECONDS = 20;
+/** Seconds after which one need not wait any longer for a message to be sent. */
+const PATIENCE_SECONDS = 30;
 /** Longest selection a rewrite takes (rmail_common::compose_ai::MAX_SELECTION_CHARS). */
 const MAX_REWRITE_CHARS = 4000;
+
+/** What to wait for. Said until it is over. */
+const READING = 'Wait until the files have been attached.';
+const UPLOADING = 'Wait until the file has been uploaded, or remove it.';
+const ON_ITS_WAY = 'Wait until the message has been sent.';
 
 type Format = 'html' | 'text';
 /** Selected text, and how to replace exactly it later (false when it has changed since). */
@@ -32,6 +40,8 @@ type Rewrite = { style: RewriteStyle; label: string; selection: SelectedText; re
 
 /** What the compose window starts from: blank, a reply, a forward or a draft. */
 export type ComposeSeed = {
+  /** Who a draft is from. Without it: from the user's usual address. */
+  from?: string;
   to?: string; cc?: string; bcc?: string; subject?: string;
   /** The body as plain text, and as editor HTML when there is any. */
   text?: string; html?: string;
@@ -50,6 +60,8 @@ export type ComposeSeed = {
   note?: string;
   /** How a draft is to be protected, and what to say about that. */
   security?: Chosen; technology?: Technology | null;
+  /** That is only so because it was not known which keys the user has. */
+  assumed?: boolean;
   changed?: string;
 };
 
@@ -59,9 +71,11 @@ export type ComposeSeed = {
  */
 export type Typed = {
   to: string; cc: string; bcc: string; subject: string; format: Format; text: string; html: string;
-  identityId: string; security: Chosen; technology: Technology | null;
+  sender: Sender; security: Chosen; technology: Technology | null; assumed: boolean;
   uploads: Upload[]; stored: Stored[]; links: Linked[];
   draft: { uid?: number; uidvalidity?: number; folder?: string }; drafts: Set<string>;
+  /** The server had it, to be sent, and has not said what became of it. */
+  unanswered: boolean;
 };
 
 /** A message being written whose window goes with the session, and whose it is. */
@@ -81,7 +95,7 @@ async function sourceHtml(api: Api, folder: string, uid: number, remote: boolean
 }
 
 /** Seed for replying to `message`; reply-all adds the other recipients, never yourself. */
-export async function replySeed(api: Api, message: MessageDetail, folder: string, self: string, all: boolean, remote = false): Promise<ComposeSeed> {
+export async function replySeed(api: Api, message: MessageDetail, folder: string, self: string, all: boolean, crypto: Pick<Crypto, 'state'>, remote = false): Promise<ComposeSeed> {
   const answers = answerTo(message);
   const others = all ? otherRecipients(message, self, answers) : [];
   const intro = `On ${formatFullDate(message.internal_date)}, ${message.from} wrote:`;
@@ -96,6 +110,7 @@ export async function replySeed(api: Api, message: MessageDetail, folder: string
     in_reply_to: message.message_id || undefined,
     references: [message.references, message.message_id].filter(Boolean).join(' ') || undefined,
     source: { folder, uid: message.uid, kind: 'reply' },
+    ...protectionOfAnswer(message, crypto.state && technologies(crypto)),
   };
 }
 
@@ -116,7 +131,7 @@ export async function forwardSeed(api: Api, message: MessageDetail, folder: stri
 /** Continue editing a saved draft, in the format it was saved in and to be protected as was chosen. */
 export async function draftSeed(api: Api, message: MessageDetail, folder: string, crypto: Crypto): Promise<ComposeSeed> {
   const seed: ComposeSeed = {
-    to: message.to, cc: message.cc, bcc: message.bcc, subject: message.subject,
+    from: message.from, to: message.to, cc: message.cc, bcc: message.bcc, subject: message.subject,
     in_reply_to: message.in_reply_to || undefined, references: message.references || undefined,
     draft_uid: message.uid, draft_uidvalidity: message.uidvalidity, draft_folder: folder,
     changed: changedNote(message),
@@ -185,7 +200,7 @@ function AddressInput({ api, label, value, onChange, autoFocus, lang, describedB
   const [suggestions, setSuggestions] = useState<Contact[]>([]);
   const [active, setActive] = useState(0);
   const timer = useRef<number | undefined>(undefined);
-  const query = (text: string) => addressParts(text).pop()!.trim();
+  const query = (text: string) => addressParts(text).pop()!.trim().replace(/^"/, '');
   // As high as what is in it, so that every recipient is seen; where CSS cannot do that, from here.
   const field = useRef<HTMLTextAreaElement>(null);
   useLayoutEffect(() => {
@@ -215,8 +230,7 @@ function AddressInput({ api, label, value, onChange, autoFocus, lang, describedB
   }
 
   function choose(contact: Contact) {
-    const kept = addressParts(value).slice(0, -1).map((p) => p.trim()).filter(Boolean);
-    onChange([...kept, formatAddress(contact.name, contact.email)].join(', ') + ', ');
+    onChange([...entriesBefore(value), formatAddress(contact.name, contact.email)].join(', ') + ', ');
     setSuggestions([]);
   }
 
@@ -293,7 +307,9 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
   api: Api; from: string; seed: ComposeSeed;
   /** What a window that failed had in it, in place of what the seed says. */
   typed?: Typed;
-  prefs: ComposePrefs; identities: Identity[];
+  prefs: ComposePrefs;
+  /** Null as long as they are not known. */
+  identities: Identity[] | null;
   onClose: (note?: string) => void;
   /** Sent, or saved; `replaced` is the draft that is gone with it, `problem` what did not go with it. */
   onSent: (result?: SendResult, replaced?: number, problem?: string) => void;
@@ -312,6 +328,18 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
   const [security, setSecurity] = useState<Chosen>(typed?.security ?? seed.security ?? 'none');
   /** The kind of key it was chosen with; another one is only used when the user says so. */
   const [technology, setTechnology] = useState<Technology | null>(typed ? typed.technology : seed.technology ?? null);
+  /** Nobody chose that yet: it goes when it turns out that there is no key for it. Not when that cannot be known. */
+  const [assumed, setAssumed] = useState(typed?.assumed ?? Boolean(seed.assumed));
+  useEffect(() => {
+    if (!assumed || !crypto?.state) return;
+    const known = onceKnown({ security, technology }, technologies(crypto));
+    setAssumed(false);
+    setSecurity(known.security);
+    setTechnology(known.technology);
+    // A copy that is saved already says that it is to be asked.
+    if (draft.folder || busyRef.current === 'draft') touch();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [assumed, crypto?.state]);
   /** What there is to say about a draft that was changed elsewhere. */
   const [changed, setChanged] = useState(seed.changed);
   /** What was chosen elsewhere, once the user is told. */
@@ -319,14 +347,17 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
   /** Another window has saved the draft since, to be protected more than here: that counts until the user says otherwise. */
   function takeOver(theirs: Protection) {
     seen.current = theirs;
+    setAssumed(false);
     setSecurity(theirs.security);
     setTechnology(theirs.technology);
     setChanged(changedInWindow(theirs));
   }
   const gone = kinds.length > 0 && technology !== null && !kinds.includes(technology);
-  const defaultIdentity = identities.find((i) => i.email.toLowerCase() === from.toLowerCase()) || identities[0];
-  const [identityId, setIdentityId] = useState(typed?.identityId ?? (defaultIdentity?.id || ''));
-  const identity = identities.find((i) => i.id === identityId);
+  const all = identities ?? [];
+  const usual = usualIdentity(all, from);
+  const [sender, setSender] = useState<Sender>(typed?.sender ?? { id: '', from: seed.from ?? '' });
+  const resolved = resolveSender(sender, identities, from);
+  const { identity, stranger } = resolved;
   const isDraft = seed.draft_uid !== undefined;
   const [format, setFormat] = useState<Format>(typed?.format ?? (seed.format || prefs.format));
   const [to, setTo] = useState(typed?.to ?? (seed.to || ''));
@@ -338,9 +369,9 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
     if (typed) return typed.text;
     if (isDraft) return seed.text || '';
     // New text: the signature goes above a quote.
-    return signatureText(defaultIdentity) + (seed.text || '');
+    return signatureText(usual) + (seed.text || '');
   });
-  const initialHtml = useRef(typed ? typed.html : isDraft ? seed.html || textToHtml(seed.text || '') : `<div><br></div>${signatureHtml(defaultIdentity)}${seed.html || ''}`);
+  const initialHtml = useRef(typed ? typed.html : isDraft ? seed.html || textToHtml(seed.text || '') : `<div><br></div>${signatureHtml(usual)}${seed.html || ''}`);
   const [uploads, setUploads] = useState<Upload[]>(typed?.uploads ?? seed.uploads ?? []);
   // Files too large to attach, sent as download links instead.
   const [linkSettings, setLinkSettings] = useState<FileListing | null>(null);
@@ -353,9 +384,26 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
   const [draft, setDraft] = useState<{ uid?: number; uidvalidity?: number; folder?: string }>(typed?.draft ?? { uid: seed.draft_uid, uidvalidity: seed.draft_uidvalidity });
   const draftUid = draft.uid;
   const [busy, setBusy] = useState<'send' | 'draft' | null>(null);
+  /** On its way: what is changed now would not go with it, so nothing can be. */
+  const sending = busy === 'send';
+  /** The message on its way: what ends the waiting for it, and whether the server has been given it. */
+  const way = useRef<{ stop: AbortController; asked: boolean } | null>(null);
+  /** That takes long. Nothing ends it but the user, as large files need their time. */
+  const [slow, setSlow] = useState(false);
+  useEffect(() => {
+    if (!sending) return;
+    const timer = window.setTimeout(() => setSlow(true), PATIENCE_SECONDS * 1000);
+    return () => { window.clearTimeout(timer); setSlow(false); };
+  }, [sending]);
+  /** How many times files are being read, to be attached or for the text. */
+  const reading = useRef(0);
+  const fromNoteId = useId();
   const noteId = useId();
   const draftNoteId = useId();
-  const [error, setError] = useState('');
+  const [error, setError] = useState(typed?.unanswered ? UNANSWERED : '');
+  /** As of the last render. */
+  const said = useRef(error);
+  said.current = error;
   const [savedAt, setSavedAt] = useState<Date | null>(null);
   const [laterOpen, setLaterOpen] = useState(false);
   const [laterValue, setLaterValue] = useState(() => localInput(laterChoices()[0][1]));
@@ -475,7 +523,7 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
 
   const payload = () => ({
     to: addressList(to), cc: addressList(cc), bcc: addressList(bcc), subject, ...body(),
-    identity_id: identityId || undefined,
+    identity_id: identity?.id, draft_from: (identity ? senderOf(identity).from : stranger) || undefined,
     in_reply_to: seed.in_reply_to, references: seed.references,
     attachments: uploads.map(({ filename, content_type, data }) => ({ filename, content_type, data })),
     stored_attachments: stored.map(({ folder, uid, index }) => ({ folder, uid, index })),
@@ -486,16 +534,42 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
   const maxBytes = prefs.max_attachment_bytes ?? DEFAULT_MAX_BYTES;
   const maxSize = `${Math.floor(maxBytes / (1024 * 1024))} MB`;
 
+  /** Something that is waited for is over: that is not to be said any longer. */
+  const over = (what: string) => setError((now) => (now === what ? '' : now));
+
+  /** Files are read from now on, until what this returns is called; null when nothing can be added. */
+  function beginReading(): ((failure?: unknown) => void) | null {
+    if (busyRef.current === 'send') {
+      setError('The message is being sent, and nothing can be added to it now.');
+      return null;
+    }
+    reading.current += 1;
+    return (failure) => {
+      reading.current -= 1;
+      if (!reading.current) over(READING);
+      if (failure) setError(`Nothing was attached, as a file could not be read: ${(failure as Error).message}`);
+    };
+  }
+
   async function addFiles(files: File[]) {
     if (!files.length) return;
+    const done = beginReading();
+    if (!done) return;
     if (total + files.reduce((sum, f) => sum + f.size, 0) > maxBytes) {
       if (linkSettings?.enabled) setOffer(files);
       else setError(`Attachments can be at most ${maxSize} in total.`);
+      done();
       return;
     }
-    const added = await Promise.all(files.map(readFile));
-    touch();
-    setUploads((list) => [...list, ...added]);
+    try {
+      const added = await Promise.all(files.map(readFile));
+      touch();
+      // At once: nobody waits for them any longer.
+      flushSync(() => setUploads((list) => [...list, ...added]));
+      done();
+    } catch (err) {
+      done(err);
+    }
   }
 
   async function sendAsLinks(files: File[]) {
@@ -517,47 +591,81 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
       }
     }
     setLinking(null);
+    over(UPLOADING);
   }
 
   async function removeLink(link: Linked) {
+    // At once: a message that is sent meanwhile must not name a file that is gone.
+    touch();
+    setLinks((list) => list.filter((l) => l.id !== link.id));
     try {
       await api(`/api/files/${link.id}`, { method: 'DELETE' });
-      touch();
-      setLinks((list) => list.filter((l) => l.id !== link.id));
     } catch (err) {
+      touch();
+      setLinks((list) => [...list, link]);
       setError(`${link.name} could not be removed: ${(err as Error).message}`);
     }
   }
 
   // The button is off while this is sent, and a question on the way has nowhere to give the focus back to.
+  // Meanwhile it is in the window: keys must not go to what is behind it.
   const pressed = useRef<Element | null>(null);
+  const windowRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const active = document.activeElement;
+    if (sending && !minimized && (active === document.body || windowRef.current?.contains(active))) windowRef.current?.focus({ preventScroll: true });
+  }, [sending, minimized]);
   useEffect(() => {
     if (busy || !pressed.current) return;
     const button = pressed.current;
     pressed.current = null;
-    if (document.activeElement === document.body && !minimized) (document.contains(button) ? button as HTMLElement : sendButton.current)?.focus();
+    if ((document.activeElement === document.body || document.activeElement === windowRef.current) && !minimized) (document.contains(button) ? button as HTMLElement : sendButton.current)?.focus();
   }, [busy, minimized]);
   const sendButton = useRef<HTMLButtonElement>(null);
+  const fromRef = useRef<HTMLSelectElement>(null);
 
   async function send(sendAt?: Date) {
-    if (busyRef.current) return;
+    if (busyRef.current || closing.current) return;
     if (linking) {
-      setError('Wait until the file has been uploaded.');
+      setError(UPLOADING);
       return;
     }
     if (!addressList(to).length && !addressList(cc).length && !addressList(bcc).length) {
       setError('Add at least one recipient.');
       return;
     }
+    if (reading.current) {
+      setError(READING);
+      return;
+    }
+    const problem = senderProblem(resolved, identities, from);
+    if (problem) {
+      setError(problem);
+      fromRef.current?.focus();
+      return;
+    }
+    // It is what the user saw when they sent it.
+    setAssumed(false);
     busyRef.current = 'send';
     pressed.current = document.activeElement;
     setBusy('send');
     setError('');
     setLaterOpen(false);
+    const mine = { stop: new AbortController(), asked: false };
+    way.current = mine;
+    const { signal } = mine.stop;
+    const stopped = new Promise<never>((_, reject) => signal.addEventListener('abort', () => reject(signal.reason)));
+    // Nobody may be waiting for it.
+    stopped.catch(() => undefined);
     try {
       const timing = sendAt ? { send_at: Math.floor(sendAt.getTime() / 1000) } : prefs.undo_seconds > 0 ? { delay: prefs.undo_seconds } : {};
-      const entity = security === 'none' ? undefined : await protect(crypto, payload(), security, technology, seenKeys);
-      const result = await api<SendResult>('/api/send', { method: 'POST', body: JSON.stringify({ ...payload(), ...timing, ...(entity ? { entity } : {}) }) });
+      // Once: what is protected and what is sent are the same.
+      const message = payload();
+      // Once stopped it goes no further, so that it asks nothing any more.
+      const mayStop = crypto && { ...crypto, api: ((url, options) => api(url, { ...options, signal })) as Api, latest: () => Promise.race([crypto.latest(), stopped]) };
+      const entity = security === 'none' ? undefined : await Promise.race([protect(mayStop, message, security, technology, seenKeys), stopped]);
+      mine.asked = true;
+      const result = await api<SendResult>('/api/send', { method: 'POST', signal, body: JSON.stringify({ ...message, ...timing, ...(entity ? { entity } : {}) }) });
       savedRevision.current = revision.current;
       const problem = leftBehind(result, encrypts(security));
       onSent(result, draftUid, problem);
@@ -565,8 +673,12 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
     } catch (err) {
       const theirs = err instanceof ApiError && err.status === 409 ? err.more?.draft_protection : undefined;
       if (theirs) takeOver(protectionOf({ draft_protection: theirs as MessageDetail['draft_protection'] }));
-      if ((err as Error).message !== 'cancelled') setError((err as Error).message);
+      const cancelled = (err as Error).message === 'cancelled';
+      setError(cancelled ? '' : mine.asked ? notSent(err) : signal.aborted ? 'Nothing was sent, as you stopped waiting.' : (err as Error).message);
+      // Whoever put it aside has to know.
+      onMinimize(false);
     } finally {
+      way.current = null;
       setBusy(null);
     }
   }
@@ -598,7 +710,10 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
   async function storeDraft(away: boolean) {
     const at = revision.current;
     const sent = { stored, uploads };
-    const saved = await api<{ folder: string; uid: number; changed_elsewhere?: MessageDetail['draft_protection'] | null }>('/api/drafts', { method: 'POST', body: JSON.stringify(payload()) });
+    const message = payload();
+    // Nobody has chosen that: whoever opens the draft again is asked.
+    if (assumed) message.protection = { security: 'ask', technology: null };
+    const saved = await api<{ folder: string; uid: number; changed_elsewhere?: MessageDetail['draft_protection'] | null }>('/api/drafts', { method: 'POST', body: JSON.stringify(message) });
     drafts.add(`${saved.uid}/${saved.folder}`);
     if (saved.changed_elsewhere) takeOver(protectionOf({ draft_protection: saved.changed_elsewhere }));
     onSent(undefined, draftUid);
@@ -620,8 +735,8 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
   }
 
   /** As of the last render, for what goes on after a response or from a timer. */
-  const latest = useRef({ store: storeDraft, save: saveDraft, hasContent, files: { stored, uploads }, draft });
-  latest.current = { store: storeDraft, save: saveDraft, hasContent, files: { stored, uploads }, draft };
+  const latest = useRef({ store: storeDraft, save: saveDraft, hasContent, files: { stored, uploads }, draft, linking });
+  latest.current = { store: storeDraft, save: saveDraft, hasContent, files: { stored, uploads }, draft, linking };
 
   // Autosave: a draft is written while there are unsaved changes.
   useEffect(() => {
@@ -640,23 +755,33 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
 
   useBack(full && !minimized ? () => onMinimize(true) : undefined);
   /** Also what the drawing that fails was about: the last letter is in it. */
-  const fields = useRef<Omit<Typed, 'html'>>(null!);
-  fields.current = { to, cc, bcc, subject, format, text, identityId, security, technology, uploads, stored, links, draft, drafts };
-  useImperativeHandle(handle, () => ({
-    putAway: async () => {
+  const fields = useRef<Omit<Typed, 'html' | 'unanswered'>>(null!);
+  fields.current = { to, cc, bcc, subject, format, text, sender, security, technology, assumed, uploads, stored, links, draft, drafts };
+  /** Why the window cannot go now: what is on its way would be lost, or nobody told how it ended. */
+  const holds = () => (busyRef.current === 'send' ? ON_ITS_WAY : latest.current.linking ? UPLOADING : reading.current ? READING : '');
+  /** Save what is unsaved, as the window goes after it. */
+  async function putAway(): Promise<'saved' | 'nothing' | 'stuck'> {
+    let put: 'saved' | 'nothing' = 'nothing';
+    for (;;) {
       if (busyRef.current === 'draft') await saving.current;
-      if (busyRef.current || linking) {
-        setError(linking ? 'Wait until the file has been uploaded, or remove it.' : 'Wait until the message has been sent.');
+      const why = holds();
+      if (why) {
+        setError(why);
         return 'stuck';
       }
-      if (!unsaved() || !latest.current.hasContent()) return 'nothing';
-      return (await latest.current.save(true)) ? 'saved' : 'stuck';
-    },
+      if (!unsaved() || !latest.current.hasContent()) return put;
+      if (!(await latest.current.save(true))) return 'stuck';
+      // A file may have been added since.
+      put = 'saved';
+    }
+  }
+  useImperativeHandle(handle, () => ({
+    putAway,
     typed: () => {
       // The editor may be what failed: then its text as it began, or was last saved.
       let html = initialHtml.current;
       try { html = editorRef.current?.getHTML() ?? html; } catch { /* that */ }
-      return { ...fields.current, html };
+      return { ...fields.current, html, unanswered: Boolean(way.current?.asked) || said.current === UNANSWERED };
     },
     writes: (folder, uid) => drafts.has(`${uid}/${folder}`),
     focus,
@@ -673,24 +798,22 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
 
   const closing = useRef(false);
   async function close() {
-    // Closing mid-upload would lose the file (or leave it shared with no message).
-    if (linking) {
-      setError('Wait until the file has been uploaded, or remove it.');
-      return;
-    }
     if (closing.current) return;
     closing.current = true;
-    if (busyRef.current === 'draft') await saving.current;
-    const saves = unsaved() && latest.current.hasContent();
-    if (!saves || await latest.current.save(true)) onClose(saves || latest.current.draft.folder ? 'Draft saved' : undefined);
+    const put = await putAway();
     closing.current = false;
+    // Why is in the window.
+    if (put === 'stuck') onMinimize(false);
+    else onClose(put === 'saved' || latest.current.draft.folder ? 'Draft saved' : undefined);
   }
 
   async function discard() {
-    if (linking) {
-      setError('Wait until the file has been uploaded, or remove it.');
+    if (closing.current) return;
+    if (busyRef.current === 'send' || linking) {
+      setError(linking ? UPLOADING : ON_ITS_WAY);
       return;
     }
+    closing.current = true;
     // A save under way would leave a draft behind.
     if (busyRef.current === 'draft') await saving.current;
     // Shared files of a discarded message are not left behind.
@@ -706,14 +829,21 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
 
   function switchFormat(next: Format) {
     if (next === format) return;
+    // An image on its way into the text would have nowhere to go.
+    if (reading.current) {
+      setError(READING);
+      return;
+    }
     // A pending rewrite belongs to the editor that is going away.
     closeRewrite();
     if (next === 'text') {
       const plain = htmlToTextWithLinks(editorRef.current?.getHTML() || '').replace(/\n{3,}/g, '\n\n');
       const known = textSignatures(identity ? [identity] : []);
-      setText(aroundSignature(plain, known) && identity?.text_signature ? withSignature(plain, known, '', identity.text_signature) : plain);
+      // The formatted text has the formatted one, when there is one.
+      const last = identity ? (identity.html_signature ? htmlToTextWithLinks(identity.html_signature) : identity.text_signature) : null;
+      setText(aroundSignature(plain, known, last) && identity?.text_signature ? withSignature(plain, known, last, identity.text_signature) : plain);
     } else {
-      const around = aroundSignature(text, textSignatures(identity ? [identity] : []));
+      const around = aroundSignature(text, textSignatures(identity ? [identity] : []), identity?.text_signature ?? null);
       const html = (lines: string[]) => (lines.length ? textToHtml(lines.join('\n')) : '');
       initialHtml.current = around ? `${html(around.before)}${signatureHtml(identity)}${html(around.after)}` : textToHtml(text);
     }
@@ -722,15 +852,16 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
   }
 
   function changeIdentity(id: string) {
-    const next = identities.find((i) => i.id === id);
+    const next = all.find((i) => i.id === id);
+    if (!next) return;
     if (format === 'html' && editorRef.current) {
       const doc = new DOMParser().parseFromString(editorRef.current.getHTML(), 'text/html');
-      changeSignature(doc, identities.map(signatureHtml), signatureHtml(identity), signatureHtml(next));
+      changeSignature(doc, all.map(signatureHtml), identity ? signatureHtml(identity) : null, signatureHtml(next));
       editorRef.current.setHTML(doc.body.innerHTML);
     } else {
-      setText(withSignature(text, textSignatures(identities), identity?.text_signature ?? '', next?.text_signature ?? ''));
+      setText(withSignature(text, textSignatures(all), identity ? identity.text_signature : null, next.text_signature));
     }
-    setIdentityId(id);
+    setSender(senderOf(next));
     touch();
   }
 
@@ -745,6 +876,8 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
       </div>
     )}
     <div
+      ref={windowRef}
+      tabIndex={-1}
       hidden={minimized}
       className={`compose ${dragging ? 'dragging' : ''}`}
       role="dialog"
@@ -769,81 +902,93 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
         <button className="icon" aria-label="Minimize" title="Minimize" onClick={() => onMinimize(true)}><Minus size={16} /></button>
         <button className="icon" aria-label="Close (saves a draft)" title="Close (saves a draft)" onClick={close}><X size={16} /></button>
       </header>
-      <div className="compose-fields">
-        <div className="compose-from">
-          <span>From</span>
-          {identities.length > 1 ? (
-            <select aria-label="From" value={identityId} onChange={(e) => changeIdentity(e.target.value)}>
-              {identities.map((i) => <option key={i.id} value={i.id}>{formatAddress(i.name, i.email)}</option>)}
-            </select>
-          ) : <span className="from-value">{identity ? formatAddress(identity.name, identity.email) : from}</span>}
-        </div>
-        <div className="address-row">
-          <AddressInput api={api} label="To" value={to} onChange={(v) => { setTo(v); touch(); }} autoFocus={!seed.to} describedBy={seed.note && !to.includes('@') ? noteId : undefined} />
-          {!showCopies && <button type="button" className="link" onClick={() => setShowCopies(true)}>Cc/Bcc</button>}
-        </div>
-        {seed.note && !to.includes('@') && <p className="to-note" id={noteId}>{seed.note}</p>}
-        {showCopies && <AddressInput api={api} label="Cc" value={cc} onChange={(v) => { setCc(v); touch(); }} />}
-        {showCopies && <AddressInput api={api} label="Bcc" value={bcc} onChange={(v) => { setBcc(v); touch(); }} />}
-        <label><span>Subject</span><input value={subject} lang={prefs.language || undefined} spellCheck onChange={(e) => { setSubject(e.target.value); touch(); }} /></label>
-      </div>
-      {format === 'html' ? (
-        <RichEditor
-          ref={editorRef}
-          initialHtml={initialHtml.current}
-          lang={prefs.language}
-          label="Message"
-          className="compose-editor"
-          onChange={touch}
-          onSubmit={() => send()}
-          onFiles={addFiles}
-          plugins={plugins.current}
-        />
-      ) : (
-        <textarea ref={bodyRef} className="compose-body" value={text} lang={prefs.language || undefined} spellCheck onChange={(e) => { setText(e.target.value); touch(); }} aria-label="Message" />
-      )}
-      {offer && (
-        <div className="link-offer" role="alert">
-          <Link2 size={15} />
-          <span>{offer.length === 1 ? `${offer[0].name} is` : 'These files are'} too large to attach ({maxSize} in all). Send {offer.length === 1 ? 'it' : 'them'} as a download link instead? Links work for {linkSettings?.days ?? 30} days.</span>
-          <button type="button" className="primary small-button" onClick={() => sendAsLinks(offer)}>Send as link</button>
-          <button type="button" className="secondary small-button" onClick={() => setOffer(null)}>Cancel</button>
-        </div>
-      )}
-      {linking && <div className="link-offer" role="status"><Link2 size={15} /><span>Uploading {linking.name}… {Math.round((linking.sent / Math.max(1, linking.size)) * 100)}%</span><progress max={linking.size} value={linking.sent} /></div>}
-      {(uploads.length > 0 || stored.length > 0 || links.length > 0) && (
-        <div className="compose-attachments">
-          {links.map((l) => (
-            <span className="file-chip link" key={l.id} title={`Sent as a link: ${l.url}`}><Link2 size={12} />{l.name}<small>{formatSize(l.size)} · link</small><button aria-label={`Remove ${l.name}`} onClick={() => removeLink(l)}><X size={12} /></button></span>
-          ))}
-          {stored.map((s, i) => (
-            <span className="file-chip" key={`s${i}`}><Paperclip size={12} />{s.filename}<small>{formatSize(s.size)}</small><button aria-label={`Remove ${s.filename}`} onClick={() => { touch(); setStored((list) => list.filter((_, j) => j !== i)); }}><X size={12} /></button></span>
-          ))}
-          {uploads.map((u, i) => (
-            <span className="file-chip" key={`u${i}`}><Paperclip size={12} />{u.filename}<small>{formatSize(u.size)}</small><button aria-label={`Remove ${u.filename}`} onClick={() => { touch(); setUploads((list) => list.filter((_, j) => j !== i)); }}><X size={12} /></button></span>
-          ))}
-        </div>
-      )}
-      {rewrite && (
-        <div className="rewrite-panel" role="region" aria-label="Rewrite suggestion" aria-live="polite">
-          <div className="rewrite-head">
-            <Sparkles size={14} /><strong>{rewrite.label}</strong>
-            {!rewrite.result && !rewrite.error && <span className="muted small">Rewriting…</span>}
-            <span className="spacer" />
-            <button type="button" className="icon" aria-label="Discard rewrite" title="Discard" onClick={closeRewrite}><X size={14} /></button>
+      <div className="compose-part" inert={sending}>
+        <div className="compose-fields">
+          <div className="compose-from">
+            <span>From</span>
+            {all.length > 1 || (all.length && stranger) ? (
+              <select ref={fromRef} aria-label="From" value={identity?.id ?? ''} aria-describedby={stranger ? fromNoteId : undefined} onChange={(e) => changeIdentity(e.target.value)}>
+                {stranger && <option value="" disabled>{shortSender(stranger)}</option>}
+                {all.map((i) => <option key={i.id} value={i.id}>{formatAddress(i.name, i.email)}</option>)}
+              </select>
+            ) : <span className="from-value">{identity ? formatAddress(identity.name, identity.email) : shortSender(stranger) || from}</span>}
           </div>
-          {rewrite.result && <p className="rewrite-result">{rewrite.result}</p>}
-          {rewrite.error && <p className="error">{rewrite.error}</p>}
-          {(rewrite.result || rewrite.error) && (
-            <div className="rewrite-actions">
-              {rewrite.result && <button type="button" className="primary small-button" onClick={applyRewrite}>Replace selection</button>}
-              <button type="button" className="secondary small-button" onClick={() => runRewrite(rewrite.style, rewrite.label, rewrite.selection)}>Try again</button>
-              {rewrite.result && <span className="muted small">{mod}Z undoes it</span>}
+          {stranger && identities && <p className="to-note" id={fromNoteId}>{senderNote(stranger)}</p>}
+          <div className="address-row">
+            <AddressInput api={api} label="To" value={to} onChange={(v) => { setTo(v); touch(); }} autoFocus={!seed.to} describedBy={seed.note && !to.includes('@') ? noteId : undefined} />
+            {!showCopies && <button type="button" className="link" onClick={() => setShowCopies(true)}>Cc/Bcc</button>}
+          </div>
+          {seed.note && !to.includes('@') && <p className="to-note" id={noteId}>{seed.note}</p>}
+          {showCopies && <AddressInput api={api} label="Cc" value={cc} onChange={(v) => { setCc(v); touch(); }} />}
+          {showCopies && <AddressInput api={api} label="Bcc" value={bcc} onChange={(v) => { setBcc(v); touch(); }} />}
+          <label><span>Subject</span><input value={subject} lang={prefs.language || undefined} spellCheck onChange={(e) => { setSubject(e.target.value); touch(); }} /></label>
+        </div>
+        {format === 'html' ? (
+          <RichEditor
+            ref={editorRef}
+            initialHtml={initialHtml.current}
+            lang={prefs.language}
+            label="Message"
+            className="compose-editor"
+            onChange={touch}
+            onSubmit={() => send()}
+            onFiles={addFiles}
+            onReading={beginReading}
+            plugins={plugins.current}
+          />
+        ) : (
+          <textarea ref={bodyRef} className="compose-body" value={text} lang={prefs.language || undefined} spellCheck onChange={(e) => { setText(e.target.value); touch(); }} aria-label="Message" />
+        )}
+        {offer && (
+          <div className="link-offer" role="alert">
+            <Link2 size={15} />
+            <span>{offer.length === 1 ? `${offer[0].name} is` : 'These files are'} too large to attach ({maxSize} in all). Send {offer.length === 1 ? 'it' : 'them'} as a download link instead? Links work for {linkSettings?.days ?? 30} days.</span>
+            <button type="button" className="primary small-button" onClick={() => sendAsLinks(offer)}>Send as link</button>
+            <button type="button" className="secondary small-button" onClick={() => setOffer(null)}>Cancel</button>
+          </div>
+        )}
+        {linking && <div className="link-offer" role="status"><Link2 size={15} /><span>Uploading {linking.name}… {Math.round((linking.sent / Math.max(1, linking.size)) * 100)}%</span><progress max={linking.size} value={linking.sent} /></div>}
+        {(uploads.length > 0 || stored.length > 0 || links.length > 0) && (
+          <div className="compose-attachments">
+            {links.map((l) => (
+              <span className="file-chip link" key={l.id} title={`Sent as a link: ${l.url}`}><Link2 size={12} />{l.name}<small>{formatSize(l.size)} · link</small><button aria-label={`Remove ${l.name}`} onClick={() => removeLink(l)}><X size={12} /></button></span>
+            ))}
+            {stored.map((s, i) => (
+              <span className="file-chip" key={`s${i}`}><Paperclip size={12} />{s.filename}<small>{formatSize(s.size)}</small><button aria-label={`Remove ${s.filename}`} onClick={() => { touch(); setStored((list) => list.filter((_, j) => j !== i)); }}><X size={12} /></button></span>
+            ))}
+            {uploads.map((u, i) => (
+              <span className="file-chip" key={`u${i}`}><Paperclip size={12} />{u.filename}<small>{formatSize(u.size)}</small><button aria-label={`Remove ${u.filename}`} onClick={() => { touch(); setUploads((list) => list.filter((_, j) => j !== i)); }}><X size={12} /></button></span>
+            ))}
+          </div>
+        )}
+        {rewrite && (
+          <div className="rewrite-panel" role="region" aria-label="Rewrite suggestion" aria-live="polite">
+            <div className="rewrite-head">
+              <Sparkles size={14} /><strong>{rewrite.label}</strong>
+              {!rewrite.result && !rewrite.error && <span className="muted small">Rewriting…</span>}
+              <span className="spacer" />
+              <button type="button" className="icon" aria-label="Discard rewrite" title="Discard" onClick={closeRewrite}><X size={14} /></button>
             </div>
-          )}
+            {rewrite.result && <p className="rewrite-result">{rewrite.result}</p>}
+            {rewrite.error && <p className="error">{rewrite.error}</p>}
+            {(rewrite.result || rewrite.error) && (
+              <div className="rewrite-actions">
+                {rewrite.result && <button type="button" className="primary small-button" onClick={applyRewrite}>Replace selection</button>}
+                <button type="button" className="secondary small-button" onClick={() => runRewrite(rewrite.style, rewrite.label, rewrite.selection)}>Try again</button>
+                {rewrite.result && <span className="muted small">{mod}Z undoes it</span>}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+      {dragging && <div className="drop-hint" aria-hidden="true"><Paperclip size={18} />Drop files to attach (images dropped in the text are placed inline)</div>}
+      <span className="sr-only" role="status">{sending ? 'Sending the message…' : ''}</span>
+      {slow && (
+        <div className="link-offer" role="status">
+          <span>This takes long. Large files need their time. If you stop waiting, the message may still go out.</span>
+          <button type="button" className="secondary small-button" onClick={() => way.current?.stop.abort()}>Stop waiting</button>
         </div>
       )}
-      {dragging && <div className="drop-hint" aria-hidden="true"><Paperclip size={18} />Drop files to attach (images dropped in the text are placed inline)</div>}
       {error && <p className="error compose-error" role="alert">{error}</p>}
       {(changed || encrypts(security)) && <p className="draft-note" id={draftNoteId} role={changed !== seed.changed ? 'status' : undefined}>{changed} {encrypts(security) && 'The draft is kept unencrypted until you send.'}</p>}
       <footer>
@@ -860,49 +1005,52 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
             </div>
           )}
         </span>
-        <input ref={fileRef} type="file" multiple hidden onChange={(e) => { addFiles(Array.from(e.target.files || [])); e.target.value = ''; }} />
-        <button className="icon" aria-label="Attach files" title="Attach files (or drop them here)" onClick={() => fileRef.current?.click()}><Paperclip size={16} /></button>
-        {aiHere && (
-          <span className="menu-anchor">
-            <button type="button" className={`icon ${rewriteOpen ? 'active' : ''}`} aria-label="Rewrite selection" title="Rewrite the selected text" aria-expanded={rewriteOpen} onMouseDown={(e) => e.preventDefault()} onClick={() => setRewriteOpen(!rewriteOpen)}><Sparkles size={16} /></button>
-            {rewriteOpen && (
-              <div className="menu rewrite-menu" role="menu" aria-label="Rewrite selection">
-                {REWRITE_STYLES.map(([style, label]) => (
-                  <button key={style} type="button" role="menuitem" onMouseDown={(e) => e.preventDefault()} onClick={() => runRewrite(style, label, captureSelection())}>{label}</button>
-                ))}
-              </div>
-            )}
-          </span>
-        )}
-        <button className={`icon ${format === 'html' ? 'active' : ''}`} aria-pressed={format === 'html'} aria-label={format === 'html' ? 'Switch to plain text' : 'Switch to formatted text'} title={format === 'html' ? 'Formatted text (click for plain text)' : 'Plain text (click for formatted text)'} onClick={() => switchFormat(format === 'html' ? 'text' : 'html')}><Type size={16} /></button>
-        {(kinds.length > 0 || security !== 'none') && (
-          <span className={`compose-security ${security !== 'none' ? 'on' : ''}`}>
-            <Lock size={14} aria-hidden="true" />
-            <select aria-label="Sign or encrypt" value={security} aria-describedby={changed || encrypts(security) ? draftNoteId : undefined} onChange={(e) => {
-              setSecurity(e.target.value as Chosen);
-              setTechnology(technology ?? kinds[0] ?? null);
-              touch();
-            }}>
-              {security === 'ask' && <option value="ask" disabled>Choose…</option>}
-              <option value="none">Not signed</option>
-              <option value="sign">Sign</option>
-              <option value="encrypt">Encrypt</option>
-              <option value="sign-encrypt">Sign and encrypt</option>
-            </select>
-            {(kinds.length > 1 || gone) && security !== 'none' && security !== 'ask' && (
-              <select aria-label="With" value={technology ?? ''} onChange={(e) => { setTechnology(e.target.value as Technology); touch(); }}>
-                {!technology && <option value="" disabled>Choose…</option>}
-                {([['pgp', 'OpenPGP'], ['smime', 'S/MIME']] as const).filter(([kind]) => kinds.includes(kind) || kind === technology).map(([kind, name]) => (
-                  <option key={kind} value={kind} disabled={!kinds.includes(kind)}>{name}{kinds.includes(kind) ? '' : ' (no key)'}</option>
-                ))}
+        <span className="compose-part" inert={sending}>
+          <input ref={fileRef} type="file" multiple hidden onChange={(e) => { addFiles(Array.from(e.target.files || [])); e.target.value = ''; }} />
+          <button className="icon" aria-label="Attach files" title="Attach files (or drop them here)" onClick={() => fileRef.current?.click()}><Paperclip size={16} /></button>
+          {aiHere && (
+            <span className="menu-anchor">
+              <button type="button" className={`icon ${rewriteOpen ? 'active' : ''}`} aria-label="Rewrite selection" title="Rewrite the selected text" aria-expanded={rewriteOpen} onMouseDown={(e) => e.preventDefault()} onClick={() => setRewriteOpen(!rewriteOpen)}><Sparkles size={16} /></button>
+              {rewriteOpen && (
+                <div className="menu rewrite-menu" role="menu" aria-label="Rewrite selection">
+                  {REWRITE_STYLES.map(([style, label]) => (
+                    <button key={style} type="button" role="menuitem" onMouseDown={(e) => e.preventDefault()} onClick={() => runRewrite(style, label, captureSelection())}>{label}</button>
+                  ))}
+                </div>
+              )}
+            </span>
+          )}
+          <button className={`icon ${format === 'html' ? 'active' : ''}`} aria-pressed={format === 'html'} aria-label={format === 'html' ? 'Switch to plain text' : 'Switch to formatted text'} title={format === 'html' ? 'Formatted text (click for plain text)' : 'Plain text (click for formatted text)'} onClick={() => switchFormat(format === 'html' ? 'text' : 'html')}><Type size={16} /></button>
+          {(kinds.length > 0 || security !== 'none') && (
+            <span className={`compose-security ${security !== 'none' ? 'on' : ''}`}>
+              <Lock size={14} aria-hidden="true" />
+              <select aria-label="Sign or encrypt" value={security} aria-describedby={changed || encrypts(security) ? draftNoteId : undefined} onChange={(e) => {
+                setAssumed(false);
+                setSecurity(e.target.value as Chosen);
+                setTechnology(technology ?? kinds[0] ?? null);
+                touch();
+              }}>
+                {security === 'ask' && <option value="ask" disabled>Choose…</option>}
+                <option value="none">Not signed</option>
+                <option value="sign">Sign</option>
+                <option value="encrypt">Encrypt</option>
+                <option value="sign-encrypt">Sign and encrypt</option>
               </select>
-            )}
-          </span>
-        )}
+              {(kinds.length > 1 || gone) && security !== 'none' && security !== 'ask' && (
+                <select aria-label="With" value={technology ?? ''} onChange={(e) => { setAssumed(false); setTechnology(e.target.value as Technology); touch(); }}>
+                  {!technology && <option value="" disabled>Choose…</option>}
+                  {([['pgp', 'OpenPGP'], ['smime', 'S/MIME']] as const).filter(([kind]) => kinds.includes(kind) || kind === technology).map(([kind, name]) => (
+                    <option key={kind} value={kind} disabled={!kinds.includes(kind)}>{name}{kinds.includes(kind) ? '' : ' (no key)'}</option>
+                  ))}
+                </select>
+              )}
+            </span>
+          )}
+        </span>
         <span className="compose-end">
           <span className="save-state muted small">{busy === 'draft' ? 'Saving…' : savedAt ? `Saved ${savedAt.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })}` : ''}</span>
           <button className="secondary" disabled={busy !== null || linking !== null} onClick={() => saveDraft(false)} title={`Save draft (${mod}S)`}>Save draft</button>
-          <button className="icon" aria-label="Discard" title="Discard" onClick={discard}><Trash2 size={16} /></button>
+          <button className="icon" aria-label="Discard" title="Discard" disabled={sending} onClick={discard}><Trash2 size={16} /></button>
         </span>
       </footer>
     </div>
