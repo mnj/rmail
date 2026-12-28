@@ -247,7 +247,7 @@ pub(crate) async fn event_source(
                             None
                         }
                         "EmailDelivery" if !delivered.contains(id) => None,
-                        _ => Some(&snapshot.state).filter(|_| moved),
+                        _ => moved.then_some(&snapshot.state),
                     };
                     if let Some(state) = state {
                         types.insert(kind.clone(), Value::String(state.clone()));

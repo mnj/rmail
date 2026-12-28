@@ -57,7 +57,7 @@ pub(super) fn state(
     })
 }
 
-pub(super) fn basic(address: &str, password: &str) -> String {
+fn basic(address: &str, password: &str) -> String {
     format!(
         "Basic {}",
         base64::engine::general_purpose::STANDARD.encode(format!("{address}:{password}"))
@@ -121,7 +121,7 @@ async fn send_with(
 /// A JMAP client for one user.
 pub(super) struct Client {
     state: Arc<AppState>,
-    auth: String,
+    pub(super) auth: String,
 }
 
 impl Client {

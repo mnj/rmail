@@ -11,7 +11,7 @@ use rmail_common::{acl, imap_state};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
-use super::tests::{Client, FRIEND, USER, basic, deliver, send, state};
+use super::tests::{Client, FRIEND, USER, deliver, send, state};
 use super::{CORE, MAIL, QUOTA, account_id};
 use crate::api::{AppState, router};
 
@@ -266,7 +266,7 @@ async fn a_quota_is_only_for_its_user_and_with_the_capabilities() {
     )
     .unwrap();
     let shared = account_id(USER);
-    let auth = basic(FRIEND, "secret");
+    let auth = Client::new(&state, FRIEND).auth;
     let (_, _, body) = send(&state, "GET", "/jmap/session", Some(&auth), Vec::new()).await;
     let session: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(session["capabilities"][QUOTA], json!({}));
@@ -293,7 +293,7 @@ async fn a_quota_is_only_for_its_user_and_with_the_capabilities() {
     let get = async |using: &[&str]| {
         let calls = json!([["Quota/get", {}, "a"], ["Quota/query", {}, "b"]]);
         let body = json!({"using": using, "methodCalls": calls}).to_string();
-        let auth = basic(USER, "secret");
+        let auth = Client::new(&state, USER).auth;
         let (_, _, body) = send(&state, "POST", "/jmap/api/", Some(&auth), body.into()).await;
         let response: Value = serde_json::from_slice(&body).unwrap();
         response["methodResponses"].clone()
@@ -329,7 +329,7 @@ async fn listen(state: &Arc<AppState>, types: &str) -> impl StreamExt<Item = Str
         .uri(format!(
             "/jmap/eventsource/?types={types}&closeafter=no&ping=0"
         ))
-        .header(header::AUTHORIZATION, basic(USER, "secret"))
+        .header(header::AUTHORIZATION, Client::new(state, USER).auth)
         .body(Body::empty())
         .unwrap();
     request

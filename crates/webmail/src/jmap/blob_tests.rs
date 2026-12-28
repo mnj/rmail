@@ -6,7 +6,7 @@ use std::sync::Arc;
 use rmail_common::{acl, imap_state};
 use serde_json::{Value, json};
 
-use super::tests::{Client, FRIEND, USER, basic, deliver, send, state};
+use super::tests::{Client, FRIEND, USER, deliver, send, state};
 use super::{BLOB, CORE, MAIL, account_id, max_size_upload};
 use crate::api::AppState;
 
@@ -39,7 +39,7 @@ async fn upload_text(client: &Client, data: &str) -> String {
 /// Any request, with its own `using`; returns the status and the response.
 async fn request(state: &Arc<AppState>, using: &[&str], calls: Value) -> (u16, Value) {
     let body = json!({"using": using, "methodCalls": calls}).to_string();
-    let auth = basic(USER, "secret");
+    let auth = Client::new(state, USER).auth;
     let (status, _, body) = send(state, "POST", "/jmap/api/", Some(&auth), body.into_bytes()).await;
     (status, serde_json::from_slice(&body).unwrap())
 }
@@ -53,7 +53,7 @@ const PLAN: &str = "From: a@example.test\r\nSubject: plan\r\nMIME-Version: 1.0\r
 async fn the_capability_has_the_limits_and_is_needed() {
     let td = tempfile::tempdir().unwrap();
     let state = state(&td, None);
-    let auth = basic(USER, "secret");
+    let auth = Client::new(&state, USER).auth;
     let (_, _, body) = send(&state, "GET", "/jmap/session", Some(&auth), Vec::new()).await;
     let session: Value = serde_json::from_slice(&body).unwrap();
     let own = account_id(USER);
@@ -141,7 +141,7 @@ async fn the_upload_examples_of_the_rfc() {
     // The same blob over HTTP, with its type.
     let id = made["created"]["1"]["id"].as_str().unwrap();
     let path = format!("/jmap/download/{}/{id}/a.png", account_id(USER));
-    let auth = basic(USER, "secret");
+    let auth = Client::new(&state, USER).auth;
     let (status, headers, body) = send(&state, "GET", &path, Some(&auth), Vec::new()).await;
     assert_eq!((status, &body[..]), (200, &b"\x89PNG\r\n\x1a\n"[..]));
     assert!(headers.contains(&("content-type".to_string(), "image/png".to_string())));
