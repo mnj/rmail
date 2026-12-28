@@ -69,6 +69,11 @@
 .row.unread:hover::before, .row.unread:has(.tick input:is(:focus-visible, :checked))::before, .ticking .row.unread::before { opacity: 0; }
 .from, .subject, .snippet { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .from { color: var(--text); }
+/* Whose words are under it is what has to be there. */
+.from.people { display: flex; }
+.from .others, .from .writer { overflow: hidden; text-overflow: ellipsis; white-space: pre; }
+.from .others { flex: 0 1 auto; min-width: 0; }
+.from .writer { flex: none; max-width: 100%; }
 .date { display: inline-flex; align-items: center; gap: 5px; color: var(--text-3); font-size: var(--type-small); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .subject { grid-column: 1 / -1; font-size: var(--type-label); }
 .snippet { grid-column: 1 / -1; padding-right: 24px; color: var(--text-3); font-size: var(--type-label); }
@@ -111,7 +116,8 @@
 .reader { container: reader / inline-size; display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--surface); }
 .reader-actions { display: flex; align-items: center; gap: 2px; min-height: 53px; padding: 0 12px; border-bottom: 1px solid var(--line); }
 .divider { flex: none; width: 1px; height: 20px; margin: 0 6px; background: var(--line); }
-.reader-scroll { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow-y: auto; outline-offset: -3px; }
+/* What is hidden for the eye is placed in here, and not below it where it would make the page longer than the window. */
+.reader-scroll { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; overflow-y: auto; outline-offset: -3px; }
 /* What the app says about a message is in a band of its own, up to a line; under it the sender's words are on a sheet. */
 .letter { --side: max(var(--s5), (100% - 820px) / 2); flex: 1 0 auto; display: flex; flex-direction: column; }
 .letter-head, .letter-body { display: flex; flex-direction: column; gap: var(--s4); }
@@ -226,6 +232,49 @@
   .reader-actions .reply > span { display: none; }
 }
 
+/* ---- Conversations ------------------------------------------------------- */
+/* How many messages a row stands for. */
+.many { min-width: 18px; padding: 0 5px; border-radius: var(--radius-small); background: var(--sunken); color: var(--text-2); text-align: center; }
+.row:is(:hover, .checked, .selected) .many { background: var(--surface); }
+.thread { --side: max(var(--s5), (100% - 820px) / 2); flex: 1 0 auto; display: flex; flex-direction: column; }
+.thread-head { display: grid; gap: 4px; padding: 20px var(--side) var(--s4); border-bottom: 1px solid var(--line-edge); }
+.thread ol { list-style: none; }
+.thread li { border-bottom: 1px solid var(--line-edge); }
+/* The end of one message and the beginning of the next stay apart. */
+/* By name, not by :has(), which is looked up again for every line that comes or goes. */
+.thread .unfolded + li, .thread li + .unfolded { border-top: 4px solid var(--line); }
+.thread .letter { flex: none; }
+.thread .letter:focus-visible { outline-offset: -3px; }
+/* What is not on the screen is not laid out: there can be a thousand. */
+.thread-line { content-visibility: auto; contain-intrinsic-height: auto 62px; }
+.thread-line button { width: 100%; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 1px var(--s3); padding: 10px var(--side); border: 0; background: none; color: var(--text-2); font-size: var(--type-body); font-weight: 400; line-height: 1.45; text-align: left; }
+.thread-line button:hover { background: var(--hover); }
+.thread-line button:focus-visible { outline-offset: -2px; }
+.thread-line .snippet { grid-row: 2; grid-column: 1; padding: 0; }
+.thread-line :is(.date, .tags) { justify-self: end; }
+.thread-line .tags { grid-row: 2; grid-column: 2; }
+.thread-line .address { margin-left: 6px; color: var(--text-3); font-size: var(--type-label); }
+.thread-line .address.none { color: var(--danger-ink); }
+.thread-line.unread .from > bdi:first-child { font-weight: var(--bold); }
+.thread-line .starred { fill: currentColor; }
+.tags, .thread-tags { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+.thread-tags:empty { display: none; }
+.tag { padding: 0 7px; border-radius: var(--radius-small); background: var(--accent-tint); color: var(--accent-ink); font-size: var(--type-small); font-weight: 400; line-height: 20px; }
+.tag.warn { background: var(--warn-bg); color: var(--warn-ink); }
+.tag.danger { background: var(--danger-bg); color: var(--danger-ink); }
+.thread-more { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2); padding: 8px var(--side); background: var(--sunken); }
+.thread-actions { display: flex; align-items: center; gap: 2px; margin: -6px -8px 0 0; }
+.thread .message-head { grid-template-columns: auto minmax(0, 1fr) auto auto; }
+@container reader (max-width: 560px) {
+  .thread .message-head { grid-template-columns: auto minmax(0, 1fr) auto; }
+  .thread .message-head > time { grid-column: 2; grid-row: 2; }
+  .thread .message-head > .thread-actions { grid-column: 3; grid-row: 1; }
+  /* A warning about the sender is not cut off. */
+  .thread-line .tags { grid-row: 3; grid-column: 1 / -1; justify-self: start; }
+  .thread-line .tags:empty { display: none; }
+  .thread-line .snippet { grid-column: 1 / -1; }
+}
+
 /* The main action where there is no room for the folders it is above. */
 @media (min-width: 1181px) { .compose-float { display: none; } }
 .shell:has(.compose:not([hidden])) .compose-float { display: none; }
@@ -244,7 +293,7 @@
   .mail { grid-template-columns: minmax(0, 1fr); }
   .mailbox { border-right: 0; }
   .mail.reading .mailbox, .mail:not(.reading) .reader { display: none; }
-  .letter { --side: 16px; }
+  .letter, .thread { --side: 16px; }
   .letter-head { padding-top: 16px; }
   .letter-body { padding-bottom: 28px; }
   .invite-actions { gap: 6px; }

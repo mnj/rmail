@@ -17,6 +17,9 @@ import { MAX_LAYERS, Shown } from './mime';
 import { Layer, Opened, open } from './open';
 import { UnreadLines } from './unread';
 
+/** What is thought of a signature. */
+export type Tone = (Layer & { type: 'signature' })['verdict']['tone'];
+
 const ENCRYPTED = new Set(['pgp-encrypted', 'smime-encrypted', 'pgp-inline']);
 /** Content inside its signature takes as long to read as it is large: from here on only when asked. */
 const LARGE = 5 * 1024 * 1024;
@@ -106,8 +109,10 @@ function DecryptedFrame({ shown }: { shown: Shown }) {
 }
 
 /** What there is to say about how a message is protected and, once decrypted, its content; `children` puts them in their places. With `closed` what the server has of the message is not its content. `files` are those that the server found beside it. */
-export function ProtectedMessage({ crypto, message, files, children }: {
+export function ProtectedMessage({ crypto, message, files, onVerdict, children }: {
   crypto: Crypto; message: MessageDetail & { folder: string }; files: ReactNode;
+  /** Is told the worst about the signatures that were checked, for places where they are not shown. */
+  onVerdict?: (tone: Tone) => void;
   children: (notes: ReactNode, content: ReactNode, beside: ReactNode, closed: boolean) => ReactNode;
 }) {
   const { folder, uid, protection = '' } = message;
@@ -158,6 +163,13 @@ export function ProtectedMessage({ crypto, message, files, children }: {
     if (opened && judged.current !== publicKeys) run(opened.shown !== null, true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [opened, publicKeys]);
+
+  const tones = opened?.layers.flatMap((layer) => (layer.type === 'signature' ? [layer.verdict.tone] : []));
+  const worst = tones && ((['danger', 'warn'] as const).find((tone) => tones.includes(tone)) ?? 'ok');
+  useEffect(() => {
+    if (worst) onVerdict?.(worst);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [worst]);
 
   const waits = opened ? opened.waits : encrypted ? (protection.startsWith('smime') ? 'smime' : 'pgp') : null;
   const layers = opened?.layers ?? [];

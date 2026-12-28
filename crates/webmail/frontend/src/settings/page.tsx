@@ -17,10 +17,10 @@ const icons: Record<SectionName, typeof Settings> = {
   away: Plane, sharing: Share2, security: ShieldCheck, encryption: Lock, shortcuts: Keyboard,
 };
 
-function GeneralSettings() {
+function GeneralSettings({ conversations, onConversations }: { conversations: boolean; onConversations: (shown: boolean) => void }) {
   const { theme, density } = usePrefs();
   return (
-    <Section title="General" intro="How webmail looks in this browser.">
+    <Section title="General" intro="How webmail looks. The theme and the density are for this browser, the rest goes with your account.">
       <div>
         <Setting title="Theme" note="“System” follows your device, light by day and dark by night if that is how it is set.">
           <Choice label="Theme" value={theme} onChange={setTheme} options={[['system', 'System'], ['light', 'Light'], ['dark', 'Dark']]} />
@@ -28,13 +28,16 @@ function GeneralSettings() {
         <Setting title="Density of the message list" note="Compact fits about half as many messages again on the screen.">
           <Choice label="Density of the message list" value={density} onChange={setDensity} options={[['comfortable', 'Comfortable'], ['compact', 'Compact']]} />
         </Setting>
+        <Setting title="Group messages into conversations" note="A message and the answers to it are one line in the list, and open together. Searches always show single messages.">
+          <Choice label="Group messages into conversations" value={conversations ? 'on' : 'off'} onChange={(value) => onConversations(value === 'on')} options={[['on', 'On'], ['off', 'Off']]} />
+        </Setting>
       </div>
     </Section>
   );
 }
 
-export function SettingsPage({ section, canSend, files, sections }: {
-  section?: SectionName; canSend: boolean; files: boolean;
+export function SettingsPage({ section, canSend, files, conversations, onConversations, sections }: {
+  section?: SectionName; canSend: boolean; files: boolean; conversations: boolean; onConversations: (shown: boolean) => void;
   /** The ones that need more than this page has. */
   sections: Record<Exclude<SectionName, 'general' | 'shortcuts'>, React.ReactNode>;
 }) {
@@ -86,7 +89,7 @@ export function SettingsPage({ section, canSend, files, sections }: {
         <div className="split-detail" ref={detail}>
           {shown && (
             <Part key={shown.section} title={shown.title}>
-              {shown.section === 'general' ? <GeneralSettings />
+              {shown.section === 'general' ? <GeneralSettings conversations={conversations} onConversations={onConversations} />
                 : shown.section === 'shortcuts' ? <Section title="Keyboard shortcuts" intro="They work while nothing is being typed, and all but the one for a new message in your mail."><ShortcutList canSend={canSend} /></Section>
                 : sections[shown.section]}
             </Part>

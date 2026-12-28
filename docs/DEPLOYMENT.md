@@ -803,6 +803,13 @@ large mailbox are made after that in the background, in the running services, wh
 is read. On a slow disk this can take some minutes. Until then the disk is busier, and lists in a
 large mailbox open no slower than before the upgrade, but not as fast as they will.
 
+**Conversations in webmail** (Settings, General, "Group messages into conversations") are on for accounts
+made from this version on, and off for those that were there before, until their user switches them on.
+Messages belong together when one names the other in its headers and the subject is the same but for
+"Re:" and the like. The first time a list of conversations is opened, the messages that are there are
+sorted, the newest first and in the running webmail service; the list says so until it is done. Threads
+in JMAP and IMAP are as before.
+
 Each service is checked a few seconds after its restart; `apt` prints a warning naming those that are
 not running, with their last error, and those that systemd refused to restart, which may still run the
 old version. Look there first when something is wrong after an upgrade.

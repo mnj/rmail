@@ -3,7 +3,7 @@
 import { useEffect, useState } from 'react';
 import { AlertOctagon, Archive, Download, File, FileText, Folder as FolderIcon, FolderPlus, Image as ImageIcon, Inbox, Paperclip, Pencil, Send, Tag, Trash2, Users, X } from 'lucide-react';
 import { folderPath } from '../api';
-import { MessageRef } from '../maillist';
+import { Target } from '../maillist';
 import { Api, Attachment, Folder, Label, formatSize, isUserFolder } from '../types';
 import { Modal } from '../ui';
 import { Mail, folderLabel } from './state';
@@ -22,12 +22,12 @@ export function folderIcon(folder: Folder) {
 }
 
 /** The folders messages can be moved to: the user's own first. */
-export function MoveItems({ mail, refs, close }: { mail: Mail; refs: MessageRef[]; close: () => void }) {
-  const go = (name: string) => { close(); mail.act('move', refs, name); };
+export function MoveItems({ mail, targets, close }: { mail: Mail; targets: Target[]; close: () => void }) {
+  const go = (name: string) => { close(); mail.actOn('move', targets, name); };
   const others = mail.folders.filter((f) => !isUserFolder(f) && !f.owner && f.special_use !== '\\Drafts' && f.special_use !== '\\Sent');
   return (
     <>
-      {[...mail.userFolders, ...others].filter((f) => f.name !== refs[0]?.folder).map((f) => {
+      {[...mail.userFolders, ...others].filter((f) => f.name !== targets[0]?.refs[0]?.folder).map((f) => {
         const Icon = folderIcon(f);
         return <button key={f.name} role="menuitem" onClick={() => go(f.name)}><Icon size={16} />{folderLabel(f)}</button>;
       })}

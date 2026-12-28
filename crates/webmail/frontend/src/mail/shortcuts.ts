@@ -47,30 +47,30 @@ export function useShortcuts(mail: Mail, off: boolean, { answer, search, help }:
     const onKey = (event: KeyboardEvent) => {
       if (off || !isShortcut(event)) return;
       const target = event.target as HTMLElement;
-      const { messages, open, openRef, openListed, openFlags, openFolder, current, selected, checkedRows } = mail;
+      const { messages, open, openTarget, openListed, openFlags, openFolder, current, answering, checkedRows, checkedTargets } = mail;
       const move = (delta: number) => {
         const index = openListed ? messages.indexOf(openListed) + delta : delta > 0 ? 0 : messages.length - 1;
         if (messages[index]) mail.openRow(messages[index], true);
       };
-      const { refs, answers } = keyTargets(checkedRows, openRef, open !== null);
+      const { targets, answers } = keyTargets(checkedTargets, openTarget);
       // Holding a key down is not asking for the next message to go too.
       if (event.repeat && event.key !== 'j' && event.key !== 'k') return;
-      const write = (kind: 'reply' | 'all' | 'forward') => { if (answer && answers && selected) { event.preventDefault(); answer(kind); } };
+      const write = (kind: 'reply' | 'all' | 'forward') => { if (answer && answers && answering) { event.preventDefault(); answer(kind); } };
       switch (event.key) {
         case 'j': move(1); break;
         case 'k': move(-1); break;
-        case 'e': mail.act('archive', refs); break;
-        case '#': case 'Delete': mail.act('delete', refs); break;
-        case '!': mail.act('junk', refs); break;
+        case 'e': mail.actOn('archive', targets); break;
+        case '#': case 'Delete': mail.actOn('delete', targets); break;
+        case '!': mail.actOn('junk', targets); break;
         case 's': {
           const starred = checkedRows.length ? checkedRows.every((row) => hasFlag(row.flags, '\\Flagged')) : hasFlag(openFlags, '\\Flagged');
-          mail.act(starred ? 'unflag' : 'flag', refs);
+          mail.actOn(starred ? 'unflag' : 'flag', targets);
           break;
         }
         case 'u':
           if (!allowed(checkedRows.length ? current : openFolder, 'mark_unread')) break;
-          if (checkedRows.length) mail.act('mark_unread', refs);
-          else if (openRef) mail.markUnread(openRef);
+          if (checkedRows.length) mail.actOn('mark_unread', targets);
+          else if (openTarget) mail.markUnread();
           break;
         case 'x': {
           // The row with the focus, or the one that is open.

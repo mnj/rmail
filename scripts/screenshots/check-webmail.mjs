@@ -13,6 +13,8 @@ const smtpPort = Number(process.env.SMTP_PORT ?? 2525);
 const password = 'Demo-pass-123';
 /** Names of checks to run, or all: `node check-webmail.mjs history phone`. */
 const only = process.argv.slice(2);
+/** The checks are for lists of messages; with CONVERSATIONS=1 the same ones run on lists of conversations, which have to do for single messages what those do. */
+const grouped = process.env.CONVERSATIONS === '1';
 
 // Chromium that Playwright was not made for can crash on sandboxed frames in a process of their own.
 const browser = await chromium.launch(process.env.CHROMIUM_PATH ? { executablePath: process.env.CHROMIUM_PATH, args: ['--disable-features=IsolateSandboxedIframes'] } : {});
@@ -90,7 +92,7 @@ async function deliver(messages) {
   };
   await say(null, '220');
   await say('EHLO checks.test', '250');
-  for (const { from = 'Sample Sender <sample@checks.test>', line, signed, subject, body = 'A message for the checks.', html, replyTo } of messages) {
+  for (const { from = 'Sample Sender <sample@checks.test>', line, signed, subject, body = 'A message for the checks.', html, replyTo, id = crypto.randomUUID(), answers = [] } of messages) {
     // The name may be in any letters.
     const [, name, address] = /^(.*?) ?(<.*)$/.exec(from);
     await say('MAIL FROM:<sample@checks.test>', '250');
@@ -99,7 +101,7 @@ async function deliver(messages) {
     await say([
       // Long ones in pieces, as lines have an end.
       line ? `From: ${line}` : `From: ${(name.match(/.{1,12}/gsu) ?? []).map((part) => `=?utf-8?B?${Buffer.from(part).toString('base64')}?=`).join('\r\n ')} ${address}`, 'To: alice@example.com', `Subject: ${subject}`, ...(replyTo ? [`Reply-To: ${replyTo}`] : []),
-      `Date: ${new Date().toUTCString()}`, `Message-ID: <${crypto.randomUUID()}@checks.test>`,
+      `Date: ${new Date().toUTCString()}`, `Message-ID: <${id}@checks.test>`, ...(answers.length ? [`References: ${answers.map((one) => `<${one}@checks.test>`).join('\r\n ')}`] : []),
       ...(signed ? [signed.trimEnd()] : ['MIME-Version: 1.0', `Content-Type: text/${html ? 'html' : 'plain'}; charset=utf-8`, '', html ?? body]), '.',
     ].join('\r\n'), '250');
   }
@@ -2119,6 +2121,185 @@ const checks = {
     await tidy(own.page, 'Drafts', () => true);
   },
 
+  /** A message and its answers as one row, and all of them in the reader. */
+  async conversations() {
+    const tag = crypto.randomUUID().slice(0, 8);
+    const subject = `Sample talk ${tag}`;
+    const [one, two, three, late] = [1, 2, 3, 4].map((n) => `talk-${n}-${tag}`);
+    const anna = 'Anna Berg <anna@checks.test>';
+    await deliver([
+      { id: one, from: anna, subject, body: 'Shall we meet on Tuesday?' },
+      { from: 'A Stranger <stranger@checks.test>', subject, body: 'Not an answer to anything.' },
+      { id: two, from: 'Ben Ode <ben@checks.test>', subject: `Re: ${subject}`, answers: [one], body: 'Tuesday is good.' },
+      { id: three, from: 'Anna Berg <anna@elsewhere.test>', subject: `AW: ${subject}`, answers: [one, two], body: 'Please use my new address.' },
+    ]);
+    const { context, page } = await open(desktop);
+    const rows = labelled(page, subject);
+    const talk = page.locator(`.message-list .row:has(.many):has-text("${subject}")`);
+    const refresh = () => page.click('button[aria-label=Refresh]');
+    const many = async (when, wanted) => {
+      try { await until(page, ([subject, wanted]) => [...document.querySelectorAll('.message-list .row')].some((row) => row.textContent.includes(subject) && row.querySelector('.many')?.firstChild.data === wanted), [subject, String(wanted)]); }
+      catch { fail(`${when}, the row says ${await talk.locator('.many').allTextContents()} messages, not ${wanted}`); }
+    };
+    await refresh(); await rows.nth(grouped ? 1 : 3).waitFor();
+    // Switched on in the settings, and there without a reload.
+    await go(page, '#/settings/general', '.section h2');
+    const choice = page.locator('[aria-label="Group messages into conversations"]');
+    await choice.locator('button:has-text("Off")').click(); await settle(page);
+    await go(page, '#/mail/INBOX', '.message-list .row'); await rows.nth(3).waitFor();
+    expect(await rows.count() === 4 && !(await page.locator('.many').count()), 'with the setting off there are conversations');
+    await rows.first().locator('.row-main').click(); await page.waitForSelector('.message-head');
+    expect(await page.locator('.thread').count() === 0, 'with the setting off a conversation opens');
+    await go(page, '#/settings/general', '.section h2');
+    await choice.locator('button:has-text("On")').click(); await settle(page);
+    // The message that was open belongs to it, but nobody has seen the others.
+    const { messages: before } = await ask(page, 'GET', '/api/folders/INBOX/messages?limit=200');
+    const seen = before.filter((m) => m.subject.includes(subject) && m.flags.includes('\\Seen')).length;
+    expect(seen === 1, `behind the settings, ${seen} messages were read`);
+    await go(page, '#/mail/INBOX', '.message-list .row'); await many('switched on', 3);
+    expect(await rows.count() === 2, `the message of the stranger is not by itself: ${await rows.count()} rows`);
+    expect(/^\d+ of \d+ conversations$|^\d+ conversations$/.test(await page.textContent('.list-count')), `the list counts ${await page.textContent('.list-count')}`);
+    expect(/^Anna Berg.*Ben Ode/.test(await talk.locator('.from').textContent()), `the people are ${await talk.locator('.from').textContent()}`);
+
+    await talk.locator('.row-main').click(); await page.waitForSelector('.thread'); await page.waitForSelector('.thread li:nth-child(3) .sheet');
+    expect(await page.locator('.thread h1').count() === 1 && await page.locator('.thread ol > li').count() === 3, 'the conversation is not one heading and three messages');
+    const tags = await page.locator('.thread .tag').allTextContents();
+    expect(tags.some((text) => text.startsWith('New in this')) && tags.some((text) => text.includes('was anna@checks.test')), `about the people it says ${tags}`);
+    for (const address of ['ben@checks.test', 'anna@elsewhere.test']) expect(await page.locator(`.thread:has-text("${address}")`).count() === 1, `${address} is not shown`);
+    await lookOver(page);
+    // Every heading is a message: the order is there for whoever hears it.
+    expect(await page.locator('.thread li h2').count() === 3, 'a message has no heading');
+
+    // Fold one, and unfold it, with the keyboard; the rest stays.
+    await page.locator('.thread li').nth(2).locator('button[aria-label="Fold this message"]').focus(); await page.keyboard.press('Enter');
+    await page.waitForSelector('.thread li:nth-child(3) button[aria-expanded=false]');
+    expect(await page.evaluate(() => document.activeElement.closest('.thread li') === document.querySelector('.thread li:last-child')), `after folding, the focus is at ${await focused(page)}`);
+    await page.keyboard.press('Enter'); await page.waitForSelector('.thread li:nth-child(3) .sheet');
+
+    // One that comes in while it is open; what is unfolded stays so.
+    await deliver([{ id: late, from: 'Ben Ode <ben@checks.test>', subject: `Re: ${subject}`, answers: [one, three], body: 'I took a note of it.' }]);
+    await refresh(); await page.waitForSelector('.thread li:nth-child(4)'); await many('after a new one', 4);
+    expect(await page.locator('.thread article').count() === 3 && await page.locator('.thread-line.unread').count() === 1, 'a new message changes what is unfolded');
+
+    // The answer is to the newest that is unfolded.
+    await page.click('.reader-actions .reply'); await page.waitForSelector('.compose');
+    const to = await page.inputValue('.compose [aria-label=To]');
+    expect(to.includes('anna@elsewhere.test'), `the answer goes to ${to}`);
+    await page.keyboard.press('Escape'); await page.waitForSelector('.compose', { state: 'detached' });
+
+    // One is moved away by itself: it stays in the conversation, with its folder.
+    const { messages } = await ask(page, 'GET', `/api/folders/INBOX/messages/${/m\/\d+-(\d+)/.exec(await hash(page))[1]}/conversation`);
+    expect(messages.length === 4, `the server knows ${messages.length} messages`);
+    // It may just be marked as read where it was: that is done again where it is now.
+    provoked = /status of 404/;
+    await ask(page, 'POST', '/api/folders/INBOX/messages/bulk', { action: 'archive', uids: [messages[0].uid], uidvalidity: messages[0].uidvalidity });
+    await refresh(); await page.waitForSelector('.thread .tag:has-text("Archive")');
+    await settle(page); provoked = null;
+    await until(page, () => !document.querySelector('.spin'));
+    expect((await page.textContent('.thread-head p')).trim() === '4 messages. Archive, delete and move act on the 2 in Inbox, not on the one that has just arrived', `above it says ${await page.textContent('.thread-head p')}`);
+
+    // Archive takes what was here when it was opened, says what is not, and Undo brings back exactly these.
+    await page.focus('.reader-scroll'); await page.keyboard.press('e');
+    await until(page, (subject) => document.querySelector('.toast')?.textContent.includes('2 messages. 1 that came later stays here. 1 in other folders stays there'));
+    await page.click('.toast-action:has-text("Undo")'); await many('after Undo', 4);
+    // What had come later is open now, and what came back belongs to it again.
+    await until(page, () => document.querySelector('.thread-head p')?.textContent.trim() === '4 messages. Archive, delete and move act on the 3 in Inbox');
+    const count = async (folder) => (await ask(page, 'GET', `/api/folders/${folder}/messages?limit=200`)).messages.filter((m) => m.subject.includes(subject)).length;
+    expect(await count('INBOX') === 4 && await count('Archive') === 1, `after Undo ${await count('INBOX')} are in the Inbox and ${await count('Archive')} in the Archive`);
+
+    // One message gets the star. It is taken off all, and Undo gives it back to exactly those.
+    const listed = async () => (await ask(page, 'GET', '/api/folders/INBOX/messages?limit=200&conversations=1')).messages.find((m) => m.subject.includes(subject) && m.conversation.count > 1);
+    await until(page, () => !document.querySelector('.spin'));
+    await talk.locator('.star').click(); await talk.locator('.star.starred').waitFor();
+    const { uid: newest, conversation: { uids: stars } } = await listed();
+    expect(String((await listed()).conversation.flagged) === String(newest), `starred are ${(await listed()).conversation.flagged}, not ${newest}`);
+    await ask(page, 'POST', '/api/folders/INBOX/messages/bulk', { action: 'flag', uids: [stars.at(-1)], uidvalidity: messages[0].uidvalidity });
+    await refresh(); await until(page, () => !document.querySelector('.spin'));
+    await talk.locator('.star').click(); await talk.locator('.star:not(.starred)').waitFor();
+    expect(!(await listed()).conversation.flagged.length, 'a star is left');
+    await page.click('.toast:has-text("Star removed: 2 messages") .toast-action'); await talk.locator('.star.starred').waitFor();
+    expect(String((await listed()).conversation.flagged) === String([newest, stars.at(-1)]), `after Undo starred are ${(await listed()).conversation.flagged}`);
+
+    // Ticked, the bar says how many messages that is, and what comes later is not among them.
+    await talk.locator('.tick input').check();
+    const bar = async (when) => expect(/1 selected \(3 messages\)/.test(await page.textContent('.bulk')), `${when}, the bar says ${await page.textContent('.bulk')}`);
+    await bar('ticked');
+    await deliver([{ from: anna, subject: `Re: ${subject}`, answers: [one, late], body: 'The last word.' }]);
+    await refresh(); await many('after the last one', 5); await bar('after a new one');
+    await talk.locator('.tick input').uncheck();
+
+    // Deleting the newest shows the newest that is left, which is what the keys are for, also after a reload.
+    await page.keyboard.press('Escape'); await page.waitForSelector('.thread', { state: 'detached' });
+    await talk.locator('.row-main').click(); await page.waitForSelector('.thread li:nth-child(5) .sheet');
+    const last = await hash(page);
+    await page.locator('.thread li').nth(4).locator('button[aria-label="More for this message"]').click();
+    await page.click('.menu button:has-text("Delete this message")');
+    await many('after deleting one', 4);
+    const present = async (when) => {
+      try { await until(page, ([last, uid]) => window.location.hash !== last && window.location.hash.endsWith(`-${uid}`) && document.querySelectorAll('.thread ol > li').length === 4 && !document.querySelector('.reader').textContent.includes('The last word'), [last, newest]); }
+      catch { fail(`${when}, ${await hash(page)} is open: ${(await page.textContent('.reader')).slice(0, 200)}`); }
+    };
+    await present('after deleting the newest');
+    await page.reload(); await present('after a reload');
+
+    // Back to one whose newest message was deleted elsewhere: what is left is open.
+    await deliver([{ from: anna, subject: `Re: ${subject}`, answers: [one, late], body: 'The last word.' }]);
+    await refresh(); await many('after another one', 5);
+    await page.keyboard.press('Escape'); await page.waitForSelector('.thread', { state: 'detached' });
+    await talk.locator('.row-main').click(); await page.waitForSelector('.thread li:nth-child(5) .sheet');
+    const newer = await listed();
+    await go(page, '#/calendar', '.calendar-bar');
+    await ask(page, 'POST', '/api/folders/INBOX/messages/bulk', { action: 'delete', uids: [newer.uid], uidvalidity: messages[0].uidvalidity });
+    await go(page, '#/mail/INBOX', '.message-list .row'); await refresh(); await many('after a deletion elsewhere', 4);
+    provoked = /404/;
+    await page.goBack(); await page.goBack(); await present('back again');
+    await settle(page); provoked = null;
+
+    // A long one stays in its pane, and only what was on screen is read.
+    const long = `Sample tale ${tag}`;
+    const parts = Array.from({ length: 12 }, (_, n) => ({ id: `tale-${n}-${tag}`, from: anna, subject: long, answers: n ? [`tale-0-${tag}`] : [], body: `Part ${n}\r\n${'Words and more words.\r\n'.repeat(40)}` }));
+    await deliver(parts); await refresh();
+    const tale = page.locator(`.message-list .row:has(.many):has-text("${long}")`);
+    await tale.locator('.row-main').click(); await page.waitForSelector('.thread .sheet');
+    await until(page, () => document.querySelectorAll('.thread li').length === 12 && document.querySelector('.reader-scroll').scrollTop > 0);
+    const placed = () => page.evaluate(() => [document.documentElement.scrollTop, document.body.scrollTop, document.querySelector('.reader-actions').getBoundingClientRect().top >= 0]);
+    expect(String(await placed()) === '0,0,true', `the page is pushed up: ${await placed()}`);
+    await until(page, () => document.querySelectorAll('.thread li').length === 12 && !document.querySelector('.thread .part-loading'));
+    await page.waitForTimeout(2000);
+    const unread = async () => (await ask(page, 'GET', '/api/folders/INBOX/messages?limit=200')).messages.filter((m) => m.subject === long && !m.flags.includes('\\Seen')).length;
+    const left = await unread();
+    expect(left >= 9 && left < 12, `${left} of 12 are unread after the first was seen`);
+    await page.evaluate(() => { const box = document.querySelector('.reader-scroll'); box.scrollTop = box.scrollHeight; });
+    await page.waitForTimeout(2000);
+    expect(await unread() < left && await unread() > 3, `${await unread()} are unread after the last was seen`);
+    // What was seen of a signature is still said when the message is folded.
+    await deliver([{ line: 'Bob Smith <bob@contoso.test>', subject: long, answers: [`tale-0-${tag}`], signed: mallory }]);
+    await refresh(); const signed = page.locator('.thread li:nth-child(13)');
+    await signed.locator('button[aria-expanded=false]').click(); await signed.locator('.banner.warn:has-text("The signer is not the sender")').waitFor();
+    await signed.locator('button[aria-label="Fold this message"]').click(); await signed.locator('.tag.warn:has-text("Signature not confirmed")').waitFor();
+    expect(String(await placed()) === '0,0,true', `at the end the page is pushed up: ${await placed()}`);
+    await page.keyboard.press('Escape'); await page.waitForSelector('.thread', { state: 'detached' });
+
+    // A search is for messages.
+    await page.fill('.search-field input', tag); await page.keyboard.press('Enter');
+    await page.waitForSelector('.list-head h1:has-text("Results")'); await rows.first().waitFor();
+    expect(!(await page.locator('.many').count()) && await rows.count() === 4, `a search finds ${await rows.count()} rows`);
+    await context.close();
+
+    for (const theme of ['light', 'dark']) {
+      const small = await open(phone, theme);
+      const there = small.page.locator(`.message-list .row:has(.many):has-text("${subject}")`);
+      await there.locator('.row-main').click(); await small.page.waitForSelector('.thread .sheet'); await settle(small.page);
+      where = `conversations phone ${theme}`;
+      await lookOver(small.page, true);
+      where = 'conversations';
+      await small.context.close();
+    }
+    await ask(own.page, 'PUT', '/api/conversations', { shown: grouped });
+    await own.page.reload(); await own.page.waitForSelector('.message-list .row');
+    await tidy(own.page, 'INBOX', (text) => text.includes(tag)); await tidy(own.page, 'Archive', (text) => text.includes(tag));
+  },
+
   async offline() {
     const { context, page } = await open(desktop);
     provoked = /ERR_INTERNET_DISCONNECTED|ERR_FAILED/;
@@ -2136,7 +2317,7 @@ const checks = {
 /** What was seeded, or left by a run that broke off, away again. */
 async function tidy(page, folder, which = () => true) {
   const { uidvalidity, messages } = await ask(page, 'GET', `/api/folders/${folder}/messages?limit=200`);
-  const uids = messages.filter((m) => /^Sample /.test(m.subject) && which(m.subject)).map((m) => m.uid);
+  const uids = messages.filter((m) => /^((Re|AW): )?Sample /.test(m.subject) && which(m.subject)).map((m) => m.uid);
   if (uids.length) await ask(page, 'POST', `/api/folders/${folder}/messages/bulk`, { action: 'delete', uids, uidvalidity });
 }
 async function withMore(check) {
@@ -2147,6 +2328,7 @@ async function withMore(check) {
 }
 where = 'preparing';
 const own = await open(desktop);
+await ask(own.page, 'PUT', '/api/conversations', { shown: grouped });
 for (const folder of ['INBOX', 'Drafts', 'Archive', 'Junk']) await tidy(own.page, folder);
 // A connection takes only so many commands.
 for (let at = 0; at < seeded.length; at += 20) await deliver(seeded.slice(at, at + 20));
@@ -2161,6 +2343,7 @@ for (const [name, check] of Object.entries(checks)) {
   console.log(`${name}: ${failures.length === before ? 'good' : `${failures.length - before} problems`}`);
 }
 where = 'tidying';
+await ask(own.page, 'PUT', '/api/conversations', { shown: true });
 for (const folder of ['INBOX', 'Drafts', 'Archive', 'Junk']) await tidy(own.page, folder);
 await browser.close();
 if (failures.length) process.exit(1);

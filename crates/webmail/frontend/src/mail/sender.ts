@@ -47,6 +47,9 @@ function look(line: string): string | null {
   return blanks(short.normalize('NFKC').replace(/。/g, '.').replace(/[\p{Pd}\u02d7\u2043\u2212]/gu, '-')).trim();
 }
 
+/** A name for comparing it with others: what looks the same, or differs only in blanks, dots and the like, is the same. */
+export const nameKey = (name: string) => (look(name) ?? '').toLowerCase().replace(/[^\p{L}\p{M}\p{N}]/gu, '');
+
 /** `ceo[at]example(dot)com` as what it stands for. */
 const spelled = (text: string) => text.replace(/[[({<][ \u200b]?(?:a\u200b?t|@)[ \u200b]?[\])}>]/gi, '@').replace(/[ \u200b]?[[({][ \u200b]?dot[ \u200b]?[\])}][ \u200b]?/gi, '.');
 /** Dots at another height. Between words they are ordinary, so they count only where one of the reader's domains is looked for. */

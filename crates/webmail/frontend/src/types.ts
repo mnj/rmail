@@ -15,8 +15,20 @@ export type Message = {
   uid: number; flags: string[]; size: number; internal_date: number;
   from: string; to: string; subject: string; snippet: string;
   has_attachments: boolean; suggestion?: Suggestion; labels?: Label[];
+  /** In a list of conversations: the one this is the newest message of. The flags are then those of all its messages here. */
+  conversation?: Conversation;
 };
-export type MessagePage = { uidvalidity: number; total: number; messages: Message[] };
+export type Conversation = {
+  id: string;
+  /** Messages that opening it shows, in all folders. */
+  count: number;
+  /** The From of who began and of those who wrote last, out of so many senders. */
+  people: string[]; senders: number;
+  /** Its messages in this folder, newest first, and which of them are unread or starred. */
+  uids: number[]; unseen: number[]; flagged: number[];
+};
+/** `total` counts what is listed: messages or conversations. `sorting`: older messages are still being put into conversations. */
+export type MessagePage = { uidvalidity: number; total: number; messages: Message[]; sorting?: boolean };
 /** What a bulk archive, delete, junk or move did; `moved_to` (its UIDs in the order of `done`) is null when it cannot be undone. */
 export type BulkMoved = { done: number[]; moved_to: { folder: string; uidvalidity: number; uids: number[] } | null };
 export type Attachment = { index: number; filename: string; content_type: string; size: number; inline: boolean };
@@ -225,19 +237,36 @@ export function formatSize(bytes: number): string {
   return `${bytes} B`;
 }
 
+/** Making a formatter takes many times as long as using it: each is kept, until the clock is in another zone. */
+const formats = new Map<Intl.DateTimeFormatOptions, Intl.DateTimeFormat>();
+let zone: number | undefined;
+function formatted(date: Date, options: Intl.DateTimeFormatOptions): string {
+  // A formatter throws at a date out of range, which a message may have.
+  if (Number.isNaN(date.getTime())) return String(date);
+  const here = new Date().getTimezoneOffset();
+  if (here !== zone) formats.clear();
+  zone = here;
+  let format = formats.get(options);
+  if (!format) formats.set(options, format = new Intl.DateTimeFormat(undefined, options));
+  return format.format(date);
+}
+const TIME: Intl.DateTimeFormatOptions = { hour: '2-digit', minute: '2-digit' };
+const WEEKDAY: Intl.DateTimeFormatOptions = { weekday: 'short' };
+const DAY: Intl.DateTimeFormatOptions = { day: 'numeric', month: 'short' };
+const DAY_AND_YEAR: Intl.DateTimeFormatOptions = { ...DAY, year: 'numeric' };
+const FULL: Intl.DateTimeFormatOptions = { dateStyle: 'medium', timeStyle: 'short' };
+
 /** Time today, weekday this week, otherwise a date. */
 export function formatListDate(epochSeconds: number): string {
   const date = new Date(epochSeconds * 1000);
   const now = new Date();
-  if (date.toDateString() === now.toDateString()) return date.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
+  if (date.toDateString() === now.toDateString()) return formatted(date, TIME);
   const days = (now.getTime() - date.getTime()) / 86400000;
-  if (days < 6) return date.toLocaleDateString(undefined, { weekday: 'short' });
-  return date.toLocaleDateString(undefined, date.getFullYear() === now.getFullYear() ? { day: 'numeric', month: 'short' } : { day: 'numeric', month: 'short', year: 'numeric' });
+  if (days < 6) return formatted(date, WEEKDAY);
+  return formatted(date, date.getFullYear() === now.getFullYear() ? DAY : DAY_AND_YEAR);
 }
 
-export function formatFullDate(epochSeconds: number): string {
-  return new Date(epochSeconds * 1000).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
-}
+export const formatFullDate = (epochSeconds: number) => formatted(new Date(epochSeconds * 1000), FULL);
 
 const specialOrder: Record<string, number> = { '\\Drafts': 1, '\\Sent': 2, '\\Archive': 3, '\\Junk': 4, '\\Trash': 5 };
 
