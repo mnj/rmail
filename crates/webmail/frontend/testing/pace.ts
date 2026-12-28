@@ -1,18 +1,24 @@
 // How long work takes, on a machine that can have much else to do: the time
 // the processor spent on it and not that of the clock, and the least of
-// several tries, as others can only make it longer. The time limits of the
-// tests themselves are for what hangs.
+// several tries, as others can only make it longer. Only that of the thread
+// that does it: those that tidy the memory beside it take as much again, or
+// four times that, as it happens. The time limits of the tests themselves are
+// for what hangs.
 
 /** Less than this nobody notices, and it is too little to compare. */
 const NOTHING = 20;
 const TRIES = 6;
 
-/** The processor's milliseconds for some work. */
-async function cost(work: () => unknown): Promise<number> {
-  const before = process.cpuUsage();
-  await work();
-  const { user, system } = process.cpuUsage(before);
+/** The processor's milliseconds for this thread so far. */
+function spent(): number {
+  const { user, system } = process.threadCpuUsage();
   return (user + system) / 1000;
+}
+
+async function cost(work: () => unknown): Promise<number> {
+  const before = spent();
+  await work();
+  return spent() - before;
 }
 
 /**
@@ -22,8 +28,9 @@ async function cost(work: () => unknown): Promise<number> {
  * which shows at a small size already, before it takes minutes.
  *
  * Work can also become slower once, where a pattern needs more room than its
- * compiled form has. From there on it goes by the size again, so what is
- * steep has to be so for twice as much as well.
+ * compiled form has, or where memory has to be tidied for the first time. From
+ * there on it goes by the size again, so what is steep has to be so for twice
+ * as much as well, and for twice that.
  */
 export async function growsWithSize(size: number, work: (size: number) => unknown, what = 'this'): Promise<void> {
   let before = 0;
@@ -31,7 +38,8 @@ export async function growsWithSize(size: number, work: (size: number) => unknow
     const now = Math.ceil(size / part);
     const steep = before ? await compare(work, before, now, 8) : null;
     const still = steep && await compare(work, now, 2 * now, 3);
-    if (still) throw new Error(`${what} takes ${steep}, and ${still}`);
+    const further = still && await compare(work, 2 * now, 4 * now, 3);
+    if (further) throw new Error(`${what} takes ${steep}, ${still}, and ${further}`);
     before = now;
   }
 }
@@ -53,10 +61,9 @@ async function compare(work: (size: number) => unknown, less: number, more: numb
 export function soon<T>(most: number, work: () => T, what: () => string): T {
   let least = Infinity;
   for (let tried = 1; ; tried += 1) {
-    const before = process.cpuUsage();
+    const before = spent();
     const result = work();
-    const { user, system } = process.cpuUsage(before);
-    least = Math.min(least, (user + system) / 1000);
+    least = Math.min(least, spent() - before);
     if (least <= most) return result;
     if (tried === TRIES) throw new Error(`${Math.round(least)} ms: ${what()}`);
   }
