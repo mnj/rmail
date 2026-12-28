@@ -319,7 +319,11 @@ fn known_value(dav: &Dav, resource: &Resource<'_>, name: &Name) -> Option<String
                     Some("<cs:can-be-shared/>".to_string())
                 }
                 (DAV, "sync-token") => Some(xml::escape(&collection.sync_token())),
-                (CALSERVER, "getctag") => Some(collection.sync_seq.to_string()),
+                // With the id, or a collection made anew at the same URL could
+                // come to the number that a program knows of the last one.
+                (CALSERVER, "getctag") => {
+                    Some(format!("{}-{}", collection.id, collection.sync_seq))
+                }
                 (DAV, "supported-report-set") => Some(supported_reports(if calendar {
                     &[
                         "d:sync-collection",

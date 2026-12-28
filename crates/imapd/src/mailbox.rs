@@ -305,6 +305,13 @@ pub(crate) async fn refresh_selected_mailbox(
     .await?;
     let address = format!("{}@{}", selected.local, selected.domain);
     let mut refreshed = load_selected_mailbox(mail_root, &address, &selected.mailbox).await?;
+    if refreshed.uidvalidity != selected.uidvalidity {
+        // Another folder has the name now, or the account came back out of a
+        // backup. The client goes on naming messages by the UIDs it knows, and
+        // there is no way to tell it that they mean others: it has to select
+        // the folder again, so the session ends as with one that is gone.
+        return Err(rmail_common::imap_state::FolderReplaced.into());
+    }
     refreshed.read_only = selected.read_only;
     refreshed.name = selected.name.clone();
     refreshed.rights = selected.rights;

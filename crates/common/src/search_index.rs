@@ -25,7 +25,7 @@ pub const MIN_NEEDLE_CHARS: usize = 3;
 /// FTS5 opens an iterator for each trigram of a phrase, and keeps them all:
 /// gigabytes for a text of some 100 kB. A scan does not mind the length.
 const MAX_NEEDLE_CHARS: usize = 256;
-const INDEX_FILENAME: &str = "search-index.db";
+pub(crate) const INDEX_FILENAME: &str = "search-index.db";
 /// Raw body text indexed per message; larger messages are left to the scan.
 const MAX_BODY_BYTES: usize = 256 * 1024;
 const MAX_HEADER_BYTES: usize = 64 * 1024;

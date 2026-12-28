@@ -75,7 +75,7 @@ const MAX_CONTROL_BYTES: u64 = 256 * 1024;
 /// This one is for the memory it takes; the time is limited as well.
 const MAX_ENTRIES: usize = 100_000;
 /// Where the packaged backup timer puts its archives.
-const PACKAGED_BACKUPS: &str = "/var/backups/rmail";
+pub const PACKAGED_BACKUPS: &str = "/var/backups/rmail";
 /// Where systemd notes that the timer is enabled.
 const NIGHTLY_TIMER: &str = "/etc/systemd/system/timers.target.wants/rmail_backup.timer";
 
@@ -1599,10 +1599,23 @@ fn backups(conn: &Connection, deadline: &Deadline) -> Fact<Backups> {
             newest_backup(Path::new(PACKAGED_BACKUPS), deadline)?.map(|at| backup_state::Outcome {
                 place: PACKAGED_BACKUPS.to_string(),
                 last_success: Some(at),
-                last_failure: None,
+                ..Default::default()
             });
     }
     Ok(found)
+}
+
+/// The same for the console's page about them.
+pub fn known_backups(db: &Path) -> Result<Backups> {
+    let conn = crate::sqlite_pool::connection(db)?;
+    backups(&conn, &Deadline::after(DATABASE_TIME, Arc::default())).map_err(anyhow::Error::msg)
+}
+
+/// How many bytes the services may still write on the disk of `path`.
+pub fn free_space(path: &Path) -> Result<u64> {
+    disk(path, "")
+        .map(|disk| disk.free)
+        .map_err(anyhow::Error::msg)
 }
 
 pub(super) fn newest_backup(dir: &Path, deadline: &Deadline) -> Fact<Option<i64>> {

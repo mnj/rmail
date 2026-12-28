@@ -486,7 +486,8 @@ enum BackupAction {
         #[arg(long)]
         account: Option<String>,
     },
-    /// A dated backup in DIR, keeping the newest KEEP (for a nightly timer)
+    /// A dated backup in DIR, keeping the newest of each of the last KEEP days
+    /// that have one (0 keeps all; for a nightly timer)
     Rotate {
         dir: String,
         #[arg(long, default_value_t = 7)]
@@ -501,10 +502,13 @@ enum BackupAction {
     /// Download backup NAME from the off-site target to FILE
     Fetch { name: String, file: String },
     /// Restore a backup. A full one needs the services stopped; --force
-    /// moves existing data aside first. An account backup can go to
-    /// another address with --as.
+    /// moves existing data aside first. --account takes one account out of a
+    /// full backup, with the services running; one account can go to another
+    /// address with --as.
     Restore {
         file: String,
+        #[arg(long)]
+        account: Option<String>,
         #[arg(long)]
         force: bool,
         #[arg(long = "as")]
@@ -667,6 +671,21 @@ struct ServiceCommandOptions {
     /// Print systemctl commands without running them
     #[arg(long)]
     dry_run: bool,
+}
+
+/// How long a backup waits for another one, or for a restore, to end.
+const PATIENCE: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
+
+/// What there is to note about the backup at `path`.
+fn made(path: &Path, contents: u64) -> rmail_common::backup_state::Made<'_> {
+    rmail_common::backup_state::Made {
+        name: path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(""),
+        bytes: std::fs::metadata(path).map_or(0, |meta| meta.len()),
+        contents,
+    }
 }
 
 /// The off-site backup target, or an error saying it is not set up.
@@ -1481,46 +1500,87 @@ async fn run(command: Commands, import: Option<String>) -> Result<u8> {
             let size = |bytes: u64| format!("{:.1} MB", bytes as f64 / 1_000_000.0);
             // For the setup check. The backup is what matters, so failing to
             // note how it went does not fail it.
-            let note = |kind, place: &str, worked| {
-                let noted = rmail_common::backup_state::record(
-                    &sources.db,
-                    kind,
-                    place,
-                    worked,
-                    now_secs(),
-                );
+            let note = |kind, place: &str, went: Result<Made<'_>, Reason>| {
+                let noted =
+                    rmail_common::backup_state::record(&sources.db, kind, place, went, now_secs());
                 if let Err(error) = noted {
                     eprintln!("Could not note the outcome of the backup: {error:#}");
                 }
             };
-            use rmail_common::backup_state::Kind;
+            use rmail_common::backup::Phase;
+            use rmail_common::backup_state::{Kind, Made, Reason};
+            let turn = |phase| {
+                rmail_common::backup_turn::Turn::take(&sources.mail_root, phase, PATIENCE, || {
+                    eprintln!("Another backup or restore is running; waiting for it to end.");
+                })
+            };
+            // About as much as last time, for whoever looks at the progress.
+            let last_contents = || {
+                let conn = rmail_common::settings::open(&cfg.global.db_path).ok()?;
+                let last = rmail_common::backup_state::load(&conn, Kind::Local).ok()??;
+                last.contents
+            };
             match action {
                 BackupAction::Create { file, account } => {
                     let out = std::path::Path::new(&file);
+                    let mut turn = turn(Phase::Copying)?;
                     let summary = match &account {
                         Some(address) => {
                             let address = account_in_backup(&sources.db, address);
                             rmail_common::backup::create_account(&sources.mail_root, &address, out)?
                         }
-                        None => rmail_common::backup::create_full(&sources, out)?,
+                        None => {
+                            turn.expect(last_contents());
+                            rmail_common::backup::create_full_watched(
+                                &sources,
+                                out,
+                                &mut |phase, done| {
+                                    turn.step(phase, done);
+                                    Ok(())
+                                },
+                            )?
+                        }
                     };
-                    println!("{file}: {} files, {}", summary.files, size(summary.bytes));
+                    println!(
+                        "{file}: {} files, {}, read back and in order",
+                        summary.files,
+                        size(summary.bytes)
+                    );
                     if account.is_none() {
                         let dir = out.parent().filter(|dir| !dir.as_os_str().is_empty());
                         let dir = dir.unwrap_or(Path::new(".")).display().to_string();
-                        note(Kind::Local, &dir, true);
+                        note(Kind::Local, &dir, Ok(made(out, summary.bytes)));
                     }
                 }
                 BackupAction::Rotate { dir, keep } => {
-                    let made = rmail_common::backup::create_in_dir(
+                    let mut turn = match turn(Phase::Copying) {
+                        Ok(turn) => turn,
+                        Err(error) => {
+                            note(Kind::Local, &dir, Err(Reason::of(&error)));
+                            return Err(error);
+                        }
+                    };
+                    turn.expect(last_contents());
+                    let made_one = rmail_common::backup::create_in_dir(
                         &sources,
                         std::path::Path::new(&dir),
                         keep,
+                        &mut |phase, done| {
+                            turn.step(phase, done);
+                            Ok(())
+                        },
                     );
-                    note(Kind::Local, &dir, made.is_ok());
-                    let (out, summary) = made?;
+                    let (out, summary) = match made_one {
+                        Ok(it) => it,
+                        Err(error) => {
+                            note(Kind::Local, &dir, Err(Reason::of(&error)));
+                            return Err(error);
+                        }
+                    };
+                    let made = made(&out, summary.bytes);
+                    note(Kind::Local, &dir, Ok(made));
                     println!(
-                        "{}: {} files, {}",
+                        "{}: {} files, {}, read back and in order",
                         out.display(),
                         summary.files,
                         size(summary.bytes)
@@ -1530,8 +1590,10 @@ async fn run(command: Commands, import: Option<String>) -> Result<u8> {
                     if let Some(target) =
                         rmail_common::offsite::target(&cfg.backup_upload, &sources.mail_root)?
                     {
+                        turn.upload();
                         let uploaded = target.upload_and_prune(&out, cfg.backup_upload.keep).await;
-                        note(Kind::Offsite, &target.describe(), uploaded.is_ok());
+                        let went = uploaded.as_ref().map(|_| made).map_err(Reason::of);
+                        note(Kind::Offsite, &target.describe(), went);
                         let pruned = uploaded
                             .with_context(|| format!("uploading to {}", target.describe()))?;
                         println!("uploaded to {}", target.describe());
@@ -1542,8 +1604,9 @@ async fn run(command: Commands, import: Option<String>) -> Result<u8> {
                 }
                 BackupAction::Upload { file } => {
                     let target = offsite_target(&cfg, &sources)?;
-                    let name = target.upload(std::path::Path::new(&file)).await?;
-                    note(Kind::Offsite, &target.describe(), true);
+                    let path = std::path::Path::new(&file);
+                    let name = target.upload(path).await?;
+                    note(Kind::Offsite, &target.describe(), Ok(made(path, 0)));
                     println!("uploaded {name} to {}", target.describe());
                 }
                 BackupAction::Remote => {
@@ -1575,10 +1638,27 @@ async fn run(command: Commands, import: Option<String>) -> Result<u8> {
                     file,
                     force,
                     as_address,
+                    account,
                 } => {
                     let path = std::path::Path::new(&file);
                     let manifest = rmail_common::backup::read_manifest(path)?;
-                    let summary = if manifest.kind == "account" {
+                    let summary = if let Some(account) = account {
+                        let mut turn = turn(Phase::Restoring)?;
+                        let account = account_in_backup(&sources.db, &account);
+                        let to = as_address.map(|to| account_in_backup(&sources.db, &to));
+                        rmail_common::backup::restore_account_from(
+                            path,
+                            &sources.mail_root,
+                            &account,
+                            to.as_deref().unwrap_or(&account),
+                            force,
+                            &mut |phase, done| {
+                                turn.step(phase, done);
+                                Ok(())
+                            },
+                        )?
+                    } else if manifest.kind == "account" {
+                        let _turn = turn(Phase::Restoring)?;
                         let address = as_address
                             .or(manifest.account)
                             .map(|address| account_in_backup(&sources.db, &address));
@@ -1590,7 +1670,7 @@ async fn run(command: Commands, import: Option<String>) -> Result<u8> {
                         )?
                     } else {
                         if as_address.is_some() {
-                            anyhow::bail!("--as is for account backups");
+                            anyhow::bail!("--as is for one account; say which with --account");
                         }
                         rmail_common::backup::restore_full(path, &sources, force)?
                     };
@@ -1598,7 +1678,7 @@ async fn run(command: Commands, import: Option<String>) -> Result<u8> {
                     if !summary.moved_aside.is_empty() {
                         println!(
                             "The previous data was moved aside. Mail that arrived after the backup \
-                             was made is only there:"
+                             was made is only there, and backups leave it out:"
                         );
                         for path in &summary.moved_aside {
                             println!("  {}", path.display());
@@ -2419,23 +2499,47 @@ fn normalize_unit_name(name: &str) -> Result<&'static str> {
 }
 
 /// Consume an admin-console request and return its units in restart order, the
-/// web console last so its own restart cannot cut the others short. The file
+/// web console last so its own restart cannot cut the others short, and whether
+/// a backup is wanted. The file
 /// is removed first so a failing unit cannot make the path unit re-trigger.
-fn take_restart_request(file: &str) -> Result<Vec<&'static str>> {
+fn take_restart_request(file: &str) -> Result<(Vec<&'static str>, bool)> {
+    use rmail_common::restart::BACKUP;
     let path = std::path::Path::new(file);
     let services = rmail_common::restart::read_request(path);
     std::fs::remove_file(path).ok();
-    let mut units = services?
+    let services = services?;
+    let backup = services.iter().any(|name| name == BACKUP);
+    let mut units = services
         .iter()
+        .filter(|name| *name != BACKUP)
         .map(|name| normalize_unit_name(name))
         .collect::<Result<Vec<_>>>()?;
     units.sort_by_key(|unit| *unit == "rmail_web.service");
-    Ok(units)
+    Ok((units, backup))
 }
 
 fn apply_restart_request(file: &str) -> Result<()> {
-    let units = take_restart_request(file)?;
-    run_together("restart", &units)
+    let (units, backup) = take_restart_request(file)?;
+    start_requested(&units, backup, &mut systemctl, &mut std::thread::sleep)
+}
+
+fn start_requested(
+    units: &[&str],
+    backup: bool,
+    systemctl: &mut dyn FnMut(&[&str]) -> std::result::Result<String, String>,
+    pause: &mut dyn FnMut(Duration),
+) -> Result<()> {
+    // The backup of the night, now, before the services, which can take
+    // minutes. It can take hours itself: nobody waits for it.
+    let started = match backup {
+        true => systemctl(&["--no-block", "start", "rmail_backup.service"]),
+        false => Ok(String::new()),
+    };
+    let restarted = act_together("restart", units, systemctl, pause);
+    if let Err(reason) = started {
+        eprintln!("rmail_backup.service was not started: {reason}");
+    }
+    restarted
 }
 
 /// A certificate in a new place needs one restart of the TLS services; offer it
@@ -2780,7 +2884,8 @@ fn run_two_factor(
 #[cfg(test)]
 mod tests {
     use super::{
-        Cli, ServiceCommandOptions, normalize_unit_name, selected_units, take_restart_request,
+        Cli, ServiceCommandOptions, normalize_unit_name, selected_units, start_requested,
+        take_restart_request,
     };
 
     #[test]
@@ -2813,7 +2918,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("restart-request");
         std::fs::write(&file, "web\nsmtpd\nwebmail\n").unwrap();
-        let units = take_restart_request(file.to_str().unwrap()).unwrap();
+        let (units, backup) = take_restart_request(file.to_str().unwrap()).unwrap();
+        assert!(!backup);
         assert_eq!(
             units,
             [
@@ -2824,10 +2930,53 @@ mod tests {
         );
         assert!(!file.exists());
 
+        rmail_common::restart::request_backup(dir.path()).unwrap();
+        assert_eq!(
+            take_restart_request(file.to_str().unwrap()).unwrap(),
+            (Vec::new(), true)
+        );
+        assert!(!file.exists());
+
         // An invalid request is removed too, so it cannot re-trigger the path unit.
         std::fs::write(&file, "sshd\n").unwrap();
         assert!(take_restart_request(file.to_str().unwrap()).is_err());
         assert!(!file.exists());
+    }
+
+    #[test]
+    fn a_requested_backup_starts_its_unit_and_no_other() {
+        // Also when systemd refuses it, the services are restarted.
+        for refused in [false, true] {
+            for units in [
+                &[] as &[&str],
+                &["rmail_smtpd.service", "rmail_web.service"],
+            ] {
+                let mut asked = Vec::new();
+                let mut systemctl = |arguments: &[&str]| {
+                    if !["show", "is-active"].contains(&arguments[0]) {
+                        asked.push(arguments.join(" "));
+                    }
+                    match refused && arguments.contains(&"rmail_backup.service") {
+                        true => Err("Unit rmail_backup.service is masked.".to_string()),
+                        false => Ok(String::new()),
+                    }
+                };
+                start_requested(units, true, &mut systemctl, &mut |_| ()).unwrap();
+                let restarts = units
+                    .iter()
+                    .map(|unit| format!("--no-block restart {unit}"));
+                let backup = "--no-block start rmail_backup.service".to_string();
+                assert_eq!(
+                    asked,
+                    std::iter::once(backup).chain(restarts).collect::<Vec<_>>()
+                );
+            }
+        }
+        let mut systemctl = |arguments: &[&str]| -> std::result::Result<String, String> {
+            assert!(!arguments.contains(&"rmail_backup.service"));
+            Ok(String::new())
+        };
+        start_requested(&["rmail_web.service"], false, &mut systemctl, &mut |_| ()).unwrap();
     }
 
     #[test]

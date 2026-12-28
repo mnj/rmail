@@ -221,6 +221,8 @@ sudo systemctl start rmail_backup.service      # make one now
 sudo ls -l /var/backups/rmail
 ```
 
+The console's **Backups** page shows how the last one went and makes further ones.
+
 These are on the same disk as the mail. Set up a copy elsewhere under **Backup upload** in the
 console's settings; see [Backup and restore](#backup-and-restore).
 
@@ -1367,6 +1369,38 @@ delivery.
 
 ## Backup and restore
 
+The console's **Backups** page shows when the last backup worked, how large it is, where it is, whether
+the nightly one is on and how the copy elsewhere went, and why one failed. From there:
+
+- **Back up now** starts the same backup as the timer, with the same folder and number of days to
+  keep. Further ones on the same day replace only each other. The
+  console cannot write to that folder: it asks through `<mail_root>/restart-request`, as it does for
+  restarts, and `rmail_restart.path` starts `rmail_backup.service`, which runs as `rmail`. Without
+  these units the page shows the command.
+- **Restore one mailbox** takes a mailbox out of any backup in the folder of the last backup or in
+  `/var/backups/rmail`. The console first reads the backup and says when it was made, how many messages it
+  has, how many are there now and when the newest of each arrived, and changes nothing until you confirm. It then does what `rmail_ctl
+  backup restore --account … --force` does (see *Restoring* below). The mailbox has to exist, there
+  has to be room for both, and a mailbox on legal hold is refused, since the mark itself would be
+  exchanged. If the console is restarted meanwhile, the mailbox is as it was, or restored in full;
+  look into the backup again to see which.
+- **Moved aside by restores** lists the folders with what restores have replaced, for as long as they
+  are there. The log has the path as well (`account_restored`, `aside`).
+- The whole server is only restored at the command line; the page shows the commands.
+
+The console offers no backup for download and shows none of the credentials for the copy elsewhere.
+
+One backup or restore of an account runs at a time, whoever started it. One that is started at the command line
+or by the timer waits up to six hours for its turn. While a backup is only being uploaded, a mailbox
+can be restored already. A restore of the whole server is not part of
+this: stop the services, and the timer if it is about to run.
+
+Each backup is read back in full before it gets its name: every file has to be there, the
+checksum has to match and the database has to be whole. Only then are older ones deleted. One that cannot be read
+back is deleted and counts as failed, so what has the name of a backup was in order when it was made. (It
+does not show that the disk is in order later on: `rmail_ctl backup restore` finds that out, and
+changes nothing then.)
+
 `rmail_ctl backup` makes and restores zstd-compressed tar archives of the server's data, while the
 services keep running:
 
@@ -1378,15 +1412,30 @@ services keep running:
 - `rmail_ctl backup create /path/ann.tar.zst --account ann@example.com` backs up one account.
 - `rmail_ctl backup show <file>` says what a backup holds.
 - Nightly backups: `systemctl enable --now rmail_backup.timer` runs `rmail_ctl backup rotate
-  /var/backups/rmail --keep 7` at about 03:15, keeping the newest seven
-  (`rmail-YYYYMMDD-HHMMSS.tar.zst`). Change the directory and count with `RMAIL_BACKUP_DIR` and
-  `RMAIL_BACKUP_KEEP` (`systemctl edit rmail_backup.service`). Copy the files off the machine too:
-  a backup on the same disk does not survive the disk.
+  /var/backups/rmail --keep 7` at about 03:15 (`rmail-YYYYMMDD-HHMMSS.tar.zst`). Change the directory
+  and the number of days with `RMAIL_BACKUP_DIR` and `RMAIL_BACKUP_KEEP` (`systemctl edit
+  rmail_backup.service`). Copy the files off the machine too: a backup on the same disk does not
+  survive the disk.
+
+`--keep N` counts days: the newest backup of each of the last N days that have one is kept. Days without
+one do not count, so nothing goes just because the server was off for a while. As long as there are fewer
+than N days, the newest others are kept too, up to N in all. Backups with a date after the one
+just made come from a clock that was wrong: they are counted by themselves and push out no others.
+With `--keep 0` all are kept, and a file with another name than `rmail-YYYYMMDD-HHMMSS.tar.zst`, such as one
+you made with `backup create`, is never deleted. If you run `rotate` several times a day with a timer of your own,
+you have one backup from each earlier day, not one from each run; to keep every run, use `--keep 0` and
+delete old ones yourself.
 
 Off-site copies (optional): pick a target under **Backup upload** in the console's settings and the
-nightly backup is copied there after it is made, keeping the newest `backup_upload.keep` (0 keeps
-all). A failed upload leaves the local backup in place and fails the timer's run, so it shows in
+nightly backup is copied there after it is made, keeping those of the last `backup_upload.keep` days by
+the same rule (0 keeps all). A failed upload leaves the local backup in place and fails the timer's run, so it shows in
 `systemctl status rmail_backup` and the journal.
+
+**Each server needs its own prefix, container or folder there.** The names of backups do not say which
+server they are from, and one is kept of each day: two servers that copy to the same place delete each
+other's backups, and one of them can end up with none. The same goes for two servers whose
+`RMAIL_BACKUP_DIR` is the same folder on a shared disk. If yours share a place now, give each its own
+before the next night.
 
 - **S3-compatible**: AWS S3, Google Cloud Storage (`https://storage.googleapis.com` with an HMAC key
   from *Cloud Storage → Settings → Interoperability*), Cloudflare R2, Backblaze B2, Wasabi, and
@@ -1422,11 +1471,18 @@ Restoring:
 - **A whole server**: `sudo rmail_ctl service stop`, then `sudo rmail_ctl backup restore <file>`. It
   refuses to write over an existing database or mail root; `--force` moves them aside first rather
   than deleting them, and is needed as soon as the services have been started once.
-- **One account**: `sudo rmail_ctl backup restore <file>` restores it under its own address, or
+- **One account**: `sudo rmail_ctl backup restore <file> --account ann@example.com` takes it out of a
+  backup of the server. From a backup of that account alone, `sudo rmail_ctl backup restore <file>` restores it under its own address, or
   `--as other@example.com` under another (the mailbox must exist to sign in). With `--force` the
   account's current data is moved aside. The services can keep running: the new data is swapped with
   the old in one step, so the account is complete at every moment. A command that is running just then
-  may fail once. Mail apps see the restored folders as they were in the backup and resynchronise.
+  may fail once. An account on legal hold is refused; take it off hold first.
+- The restored folders are as they were in the backup, but everything that programs remember
+  them by is new (UIDVALIDITY in IMAP, states in JMAP, sync tokens of calendars and contacts, sync keys and
+  folder numbers of ActiveSync). Otherwise a program could take a new message for one it already knows. So mail
+  programs and phones load the account again, which can take a while, IMAP sessions that have a folder open
+  are ended, and `URLAUTH` addresses made before stop working. A whole server is restored in the same way, and
+  accounts that were on legal hold still are.
 - Either way the backup is unpacked in full and written to disk before anything in place is touched,
   so there has to be room for both. A restore that fails says why and leaves the data as it was; it
   can simply be run again.
@@ -1437,8 +1493,8 @@ Restoring:
 The command prints where the previous data is: `<database>.before-restore-<time>` and
 `.before-restore-<time>` inside the mail root for a server, `Maildir.before-restore-<time>` beside the
 new `Maildir` for an account. **Mail that arrived after the backup was made is only there.** Delete it
-once you are sure that you need nothing from it. (Backups of the server leave out the first two, but not
-those beside an account.)
+once you are sure that you need nothing from it. No backup contains it: otherwise each restore would make
+every later backup larger by as much.
 
 ### After a restore that was killed
 
@@ -1446,7 +1502,9 @@ A restore that was killed, or cut short by a power failure, can leave more. The 
 beside the database, the configuration and the certificates, in the mail root (where they start with
 the dot) and beside an account's `Maildir`:
 
-- `….restoring-…` is an unpacked part of the backup. Nothing uses it, and it can be deleted.
+- `….restoring-…` is an unpacked part of the backup. Nothing uses it, and it can be deleted. In the mail
+  root and beside an account, the next backup or restore of an account does so, once it is ten minutes old. The
+  same goes for what a killed backup leaves in its folder: `rmail-….tar.partial` and `.rmail-backup-…`.
 - `….before-restore-<time>` is previous data whose replacement is complete, as above.
 - `….swapping…` means that the restore stopped during the exchange. Delete nothing with such a name
   before you have the data you want in its place:
@@ -1828,7 +1886,8 @@ The configuration file only bootstraps `mail_root` and `db_path`. Every other se
   `rmail_ctl service restart --unit smtpd`) and which changed keys each one is waiting for.
 - The Settings page's **Restart** button queues `<mail_root>/restart-request`; the root-owned
   `rmail_restart.path` unit (enabled by the package) runs `rmail_ctl service apply-request`, which
-  restarts only the services waiting on saved changes. The packaged units watch `/opt/rmail/mail`;
+  restarts only the services waiting on saved changes. **Back up now** on the Backups page uses the
+  same file to start `rmail_backup.service`; nothing else can be asked for there. The packaged units watch `/opt/rmail/mail`;
   edit `rmail_restart.path` and `rmail_restart.service` if `mail_root` differs (see
   [Where the services may write](#where-the-services-may-write)). Without the unit the
   page shows the `rmail_ctl service restart` command instead.

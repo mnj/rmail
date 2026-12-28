@@ -52,6 +52,15 @@ pub(crate) fn is_unfinished(name: &str) -> bool {
         .is_some_and(|rest| rest.starts_with(UNFINISHED))
 }
 
+/// What the name of an account that a restore replaced goes on with.
+pub(crate) const ASIDE: &str = ".before-restore-";
+
+/// Whether `name` is an account that a restore moved aside.
+pub(crate) fn is_aside(name: &str) -> bool {
+    name.strip_prefix("Maildir")
+        .is_some_and(|rest| rest.starts_with(ASIDE))
+}
+
 /// A directory to be filled and then put in the place of another. Dropped
 /// before [`Replacement::finish`] succeeded, it leaves nothing behind.
 pub(crate) struct Replacement {
@@ -60,6 +69,8 @@ pub(crate) struct Replacement {
     /// Parent directories that did not exist, innermost first.
     created: Vec<PathBuf>,
     finished: bool,
+    /// Says that this is not left over from one that was killed.
+    _claim: Option<File>,
 }
 
 impl Replacement {
@@ -70,7 +81,7 @@ impl Replacement {
             .take_while(|dir| !dir.as_os_str().is_empty() && !dir.exists())
             .map(Path::to_path_buf)
             .collect();
-        let replacement = Self {
+        let mut replacement = Self {
             target: target.to_path_buf(),
             path: suffixed(
                 target,
@@ -78,6 +89,7 @@ impl Replacement {
             ),
             created,
             finished: false,
+            _claim: None,
         };
         step()
             .and_then(|()| fs::create_dir_all(parent))
@@ -85,6 +97,7 @@ impl Replacement {
         step()
             .and_then(|()| fs::create_dir(&replacement.path))
             .with_context(|| format!("creating {}", replacement.path.display()))?;
+        replacement._claim = crate::leftovers::claim(&replacement.path);
         Ok(replacement)
     }
 
@@ -96,12 +109,20 @@ impl Replacement {
     /// `<target><aside>`; without `aside`, anything there is an error. Returns
     /// where that is (several when sessions created the directory again
     /// meanwhile, the original first). After an error, the target is as it was.
-    pub(crate) fn finish(mut self, aside: Option<&str>) -> Result<Vec<PathBuf>> {
+    ///
+    /// `check` gets what is about to be replaced, once nobody can change it any
+    /// more; an error from it leaves that in its place. It is not called when
+    /// there is nothing.
+    pub(crate) fn finish(
+        mut self,
+        aside: Option<&str>,
+        check: &mut dyn FnMut(&Path) -> Result<()>,
+    ) -> Result<Vec<PathBuf>> {
         // On disk before it replaces something that is.
         sync_tree(&self.path)?;
         let mut state = Attempt::default();
         for _ in 0..ATTEMPTS {
-            match self.attempt(aside, &mut state) {
+            match self.attempt(aside, &mut state, check) {
                 Ok(true) => {
                     self.finished = true;
                     if let Some(parent) = self.target.parent() {
@@ -130,7 +151,12 @@ impl Replacement {
     }
 
     /// One attempt; `false` when something got in between.
-    fn attempt(&mut self, aside: Option<&str>, state: &mut Attempt) -> Result<bool> {
+    fn attempt(
+        &mut self,
+        aside: Option<&str>,
+        state: &mut Attempt,
+        check: &mut dyn FnMut(&Path) -> Result<()>,
+    ) -> Result<bool> {
         let target = self.target.clone();
         // Works when there is no such directory, or an empty one.
         match step().and_then(|()| fs::rename(&self.path, &target)) {
@@ -144,6 +170,7 @@ impl Replacement {
             bail!("{} has data in it", target.display());
         };
         hold_writers(&target, &mut state.held)?;
+        check(&target)?;
         // The old directory gets the name of the new one for a moment. A
         // process killed then must not leave it under a name that says it can
         // be deleted, nor the new one under a name for old data.

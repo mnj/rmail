@@ -19,7 +19,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use serde_json::json;
 
@@ -171,8 +171,20 @@ fn again_after(attempts: i64) -> i64 {
         ..=1 => 5 * 60,
         2 => 15 * 60,
         3 => 60 * 60,
-        _ => 4 * 60 * 60,
+        _ => LONGEST_WAIT,
     }
+}
+
+const LONGEST_WAIT: i64 = 4 * 60 * 60;
+
+/// What waits by a clock that was ahead does not wait for that day.
+pub(super) fn not_after(conn: &Connection, now: i64) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE alert_messages SET made_at = MIN(made_at, ?1), next_attempt = MIN(next_attempt, ?1)
+         WHERE next_attempt IS NOT NULL AND (made_at > ?1 OR next_attempt > ?1 + ?2)",
+        params![now, LONGEST_WAIT],
+    )?;
+    Ok(())
 }
 
 fn settle(db: &Path, claimed: &Claimed, outcome: Result<Option<String>>, now: i64) -> Result<()> {

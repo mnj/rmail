@@ -3794,6 +3794,20 @@ pub(crate) mod tests {
                 .len(),
             2
         );
+        // Nor is a file sent along that was seen in a folder replaced since.
+        let (inbox, _) = imap_state::load_folder(&root, d, l, "INBOX").unwrap();
+        for (validity, gone) in [(1, "message is gone"), (0, "attachment is gone")] {
+            let forward = serde_json::json!({
+                "text": "draft", "stored_attachments": [{
+                    "folder": "INBOX", "uid": original, "index": 0,
+                    "uidvalidity": inbox.uidvalidity + validity,
+                }],
+            });
+            let refused = call("POST", "/api/drafts", forward.to_string().into_bytes()).await;
+            assert_ne!(refused.status, 200);
+            let body = String::from_utf8_lossy(&refused.body).into_owned();
+            assert!(body.contains(gone), "{body}");
+        }
         let again = serde_json::json!({
             "text": "draft", "draft_uid": second["uid"], "draft_uidvalidity": folder.uidvalidity,
         });

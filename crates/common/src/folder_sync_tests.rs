@@ -1647,6 +1647,7 @@ fn an_account_in_use_is_restored_whole() {
     };
     let before = (view("INBOX"), view("Archive"));
     assert_eq!(before.0.2.len(), MESSAGES as usize);
+    let mut last = (before.0.0, before.1.0);
     crate::backup::create_account(&mail, "user@example.test", &backup).unwrap();
 
     let children = (0..4)
@@ -1658,14 +1659,21 @@ fn an_account_in_use_is_restored_whole() {
             // Every other time as on a file system that cannot swap.
             crate::replace_dir::tests::NO_EXCHANGE.with(|cell| cell.set(round % 2 == 1));
             crate::backup::restore_account(&backup, &mail, None, true).unwrap();
-            assert_eq!((view("INBOX"), view("Archive")), before, "round {round}");
+            // All as it was, except for the UIDVALIDITY.
+            let now = (view("INBOX"), view("Archive"));
+            assert!(now.0.0 > last.0 && now.1.0 > last.1, "round {round}");
+            last = (now.0.0, now.1.0);
+            assert_eq!((&now.0.1, &now.0.2), (&before.0.1, &before.0.2));
+            assert_eq!((&now.1.1, &now.1.2), (&before.1.1, &before.1.2));
         }
     }
     children.into_iter().for_each(assert_finished);
     hooks::advance_clock_ms(RECHECK_MS);
     load_all(&mail);
     assert_consistent(&mail);
-    assert_eq!((view("INBOX"), view("Archive")), before);
+    let now = (view("INBOX"), view("Archive"));
+    assert_eq!((now.0.0, now.1.0), last);
+    assert_eq!((now.0.2, now.1.2), (before.0.2, before.1.2));
 
     // What was delivered is in the account or in one that was moved aside.
     let mut found = BTreeSet::new();
