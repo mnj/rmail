@@ -2156,9 +2156,11 @@ logged as `held_entry_damaged` and left in place.
 A copy of each sent message (including Bcc) is saved to Sent; replies mark the original
 `\Answered` and forwards `$Forwarded`. Drafts are saved to Drafts and can be reopened and sent.
 A draft stays from the address it was saved with. When that is not one of the user's any more (an
-alias was removed, say), webmail says so and sends nothing until they have chosen another one. When
-no answer comes to a message that is being sent, webmail says that it may have been sent: look in
-Sent before sending it again.
+alias was removed, say), webmail says so and sends nothing until they have chosen another one. A
+sender field that cannot be kept becomes `unknown@sender.invalid`; the submission service refuses
+mail from that address, whatever `security.submission_require_from_alignment` says. When no answer
+comes to a message that is being sent, webmail offers to stop waiting after 30 seconds and says that
+the message may have been sent: look in Sent before sending it again.
 
 ### Writing suggestions (AI)
 

@@ -31,10 +31,10 @@ const MAX_RECIPIENTS: usize = 100;
 const MAX_SIGNATURE_BYTES: usize = 256 * 1024;
 /// Longest From header taken over from a draft that is not the user's own.
 const MAX_FROM_BYTES: usize = 1000;
-/// Whom a draft is from whose From header is longer, or cannot be read: a name
-/// that never exists (RFC 2606), and how much of the header goes with it.
-const LOST_ADDRESS: &str = "unknown@sender.invalid";
-const MAX_LOST_CHARS: usize = 60;
+/// Longest one that is looked at, and how much of a name, or of a header that
+/// cannot be read, is left of one that does not fit.
+const MAX_FROM_READ: usize = 64 * 1024;
+const MAX_LEFT_CHARS: usize = 60;
 /// Address suggestions returned for one query.
 const MAX_SUGGESTIONS: usize = 8;
 /// Sent messages searched for the copy of a scheduled message on cancel.
@@ -310,16 +310,31 @@ fn foreign_sender(
     Ok(Some(whole_from(from).unwrap_or_else(|| lost_from(from))))
 }
 
-/// All of the From field `from`, if it reads the same once it is written.
+/// All of the From field `from`, if it reads the same once it is written. Of a
+/// single address that has a long name the name is shortened.
 fn whole_from(from: &str) -> Option<String> {
     use rmail_common::jmap::address;
-    if from.len() > MAX_FROM_BYTES {
+    if from.len() > MAX_FROM_READ {
         return None;
     }
     let from: String = from.chars().filter(|c| !c.is_control()).collect();
-    let all = address::parse(&from);
-    let written = all.iter().map(address::format).collect::<Vec<_>>();
-    let written = written.join(", ");
+    let mut all = address::parse(&from);
+    let write = |all: &[address::EmailAddress]| {
+        let written = all.iter().map(address::format).collect::<Vec<_>>();
+        written.join(", ")
+    };
+    let mut written = write(&all);
+    if written.len() > MAX_FROM_BYTES
+        && let [
+            address::EmailAddress {
+                name: Some(name), ..
+            },
+        ] = all.as_mut_slice()
+    {
+        let start: String = name.chars().take(MAX_LEFT_CHARS).collect();
+        *name = format!("{}\u{2026}", start.trim_end());
+        written = write(&all);
+    }
     let whole = !all.is_empty()
         && all.iter().all(|one| {
             let parts = one.email.rsplit_once('@');
@@ -338,11 +353,11 @@ fn lost_from(from: &str) -> String {
     let start: String = from
         .chars()
         .filter(|c| !c.is_control() && !"<>\"\\".contains(*c))
-        .take(MAX_LOST_CHARS)
+        .take(MAX_LEFT_CHARS)
         .collect();
     rmail_common::jmap::address::format(&rmail_common::jmap::address::EmailAddress {
         name: Some(start.trim().to_string()),
-        email: LOST_ADDRESS.to_string(),
+        email: compose::UNKNOWN_SENDER.to_string(),
     })
 }
 
@@ -457,6 +472,15 @@ async fn send(app: State<Shared>, headers: HeaderMap, body: Body) -> Response {
         Ok(body) => body,
         Err(response) => return *response,
     };
+    // To its end, also when the page does not wait for it any longer: what is
+    // out has to be in Sent, where whoever stopped waiting looks for it.
+    match tokio::spawn(send_whole(state, session, body)).await {
+        Ok(response) => response,
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+async fn send_whole(state: Shared, session: Session, body: message_body::MessageBody) -> Response {
     let Ok(input) = serde_json::from_slice::<ComposeRequest>(&body.bytes) else {
         return rejected(StatusCode::BAD_REQUEST, "invalid json");
     };

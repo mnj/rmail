@@ -14,7 +14,7 @@ import {
 import { Stored, Upload, filesAfterSave } from './draftfiles';
 import { Sender, resolveSender, senderNote, senderOf, senderProblem, shortSender, usualIdentity } from './identity';
 import { answerTo } from './mail/sender';
-import { leftBehind, notSent } from './sent';
+import { UNANSWERED, leftBehind, notSent } from './sent';
 import { FORWARDED, aroundSignature, changeSignature, signatureText, withSignature } from './signature';
 import { useBack } from './ui';
 
@@ -22,6 +22,8 @@ import { useBack } from './ui';
 const DEFAULT_MAX_BYTES = 10 * 1024 * 1024;
 /** Seconds between automatic draft saves while there are unsaved changes. */
 const AUTOSAVE_SECONDS = 20;
+/** Seconds after which one need not wait any longer for a message to be sent. */
+const PATIENCE_SECONDS = 30;
 /** Longest selection a rewrite takes (rmail_common::compose_ai::MAX_SELECTION_CHARS). */
 const MAX_REWRITE_CHARS = 4000;
 
@@ -72,6 +74,8 @@ export type Typed = {
   sender: Sender; security: Chosen; technology: Technology | null; assumed: boolean;
   uploads: Upload[]; stored: Stored[]; links: Linked[];
   draft: { uid?: number; uidvalidity?: number; folder?: string }; drafts: Set<string>;
+  /** The server had it, to be sent, and has not said what became of it. */
+  unanswered: boolean;
 };
 
 /** A message being written whose window goes with the session, and whose it is. */
@@ -382,12 +386,24 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
   const [busy, setBusy] = useState<'send' | 'draft' | null>(null);
   /** On its way: what is changed now would not go with it, so nothing can be. */
   const sending = busy === 'send';
+  /** The message on its way: what ends the waiting for it, and whether the server has been given it. */
+  const way = useRef<{ stop: AbortController; asked: boolean } | null>(null);
+  /** That takes long. Nothing ends it but the user, as large files need their time. */
+  const [slow, setSlow] = useState(false);
+  useEffect(() => {
+    if (!sending) return;
+    const timer = window.setTimeout(() => setSlow(true), PATIENCE_SECONDS * 1000);
+    return () => { window.clearTimeout(timer); setSlow(false); };
+  }, [sending]);
   /** How many times files are being read, to be attached or for the text. */
   const reading = useRef(0);
   const fromNoteId = useId();
   const noteId = useId();
   const draftNoteId = useId();
-  const [error, setError] = useState('');
+  const [error, setError] = useState(typed?.unanswered ? UNANSWERED : '');
+  /** As of the last render. */
+  const said = useRef(error);
+  said.current = error;
   const [savedAt, setSavedAt] = useState<Date | null>(null);
   const [laterOpen, setLaterOpen] = useState(false);
   const [laterValue, setLaterValue] = useState(() => localInput(laterChoices()[0][1]));
@@ -635,14 +651,21 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
     setBusy('send');
     setError('');
     setLaterOpen(false);
-    let asked = false;
+    const mine = { stop: new AbortController(), asked: false };
+    way.current = mine;
+    const { signal } = mine.stop;
+    const stopped = new Promise<never>((_, reject) => signal.addEventListener('abort', () => reject(signal.reason)));
+    // Nobody may be waiting for it.
+    stopped.catch(() => undefined);
     try {
       const timing = sendAt ? { send_at: Math.floor(sendAt.getTime() / 1000) } : prefs.undo_seconds > 0 ? { delay: prefs.undo_seconds } : {};
       // Once: what is protected and what is sent are the same.
       const message = payload();
-      const entity = security === 'none' ? undefined : await protect(crypto, message, security, technology, seenKeys);
-      asked = true;
-      const result = await api<SendResult>('/api/send', { method: 'POST', body: JSON.stringify({ ...message, ...timing, ...(entity ? { entity } : {}) }) });
+      // Once stopped it goes no further, so that it asks nothing any more.
+      const mayStop = crypto && { ...crypto, api: ((url, options) => api(url, { ...options, signal })) as Api, latest: () => Promise.race([crypto.latest(), stopped]) };
+      const entity = security === 'none' ? undefined : await Promise.race([protect(mayStop, message, security, technology, seenKeys), stopped]);
+      mine.asked = true;
+      const result = await api<SendResult>('/api/send', { method: 'POST', signal, body: JSON.stringify({ ...message, ...timing, ...(entity ? { entity } : {}) }) });
       savedRevision.current = revision.current;
       const problem = leftBehind(result, encrypts(security));
       onSent(result, draftUid, problem);
@@ -651,10 +674,11 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
       const theirs = err instanceof ApiError && err.status === 409 ? err.more?.draft_protection : undefined;
       if (theirs) takeOver(protectionOf({ draft_protection: theirs as MessageDetail['draft_protection'] }));
       const cancelled = (err as Error).message === 'cancelled';
-      setError(cancelled ? '' : asked ? notSent(err) : (err as Error).message);
+      setError(cancelled ? '' : mine.asked ? notSent(err) : signal.aborted ? 'Nothing was sent, as you stopped waiting.' : (err as Error).message);
       // Whoever put it aside has to know.
       onMinimize(false);
     } finally {
+      way.current = null;
       setBusy(null);
     }
   }
@@ -731,7 +755,7 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
 
   useBack(full && !minimized ? () => onMinimize(true) : undefined);
   /** Also what the drawing that fails was about: the last letter is in it. */
-  const fields = useRef<Omit<Typed, 'html'>>(null!);
+  const fields = useRef<Omit<Typed, 'html' | 'unanswered'>>(null!);
   fields.current = { to, cc, bcc, subject, format, text, sender, security, technology, assumed, uploads, stored, links, draft, drafts };
   /** Why the window cannot go now: what is on its way would be lost, or nobody told how it ended. */
   const holds = () => (busyRef.current === 'send' ? ON_ITS_WAY : latest.current.linking ? UPLOADING : reading.current ? READING : '');
@@ -757,7 +781,7 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
       // The editor may be what failed: then its text as it began, or was last saved.
       let html = initialHtml.current;
       try { html = editorRef.current?.getHTML() ?? html; } catch { /* that */ }
-      return { ...fields.current, html };
+      return { ...fields.current, html, unanswered: Boolean(way.current?.asked) || said.current === UNANSWERED };
     },
     writes: (folder, uid) => drafts.has(`${uid}/${folder}`),
     focus,
@@ -959,6 +983,12 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
       </div>
       {dragging && <div className="drop-hint" aria-hidden="true"><Paperclip size={18} />Drop files to attach (images dropped in the text are placed inline)</div>}
       <span className="sr-only" role="status">{sending ? 'Sending the message…' : ''}</span>
+      {slow && (
+        <div className="link-offer" role="status">
+          <span>This takes long. Large files need their time. If you stop waiting, the message may still go out.</span>
+          <button type="button" className="secondary small-button" onClick={() => way.current?.stop.abort()}>Stop waiting</button>
+        </div>
+      )}
       {error && <p className="error compose-error" role="alert">{error}</p>}
       {(changed || encrypts(security)) && <p className="draft-note" id={draftNoteId} role={changed !== seed.changed ? 'status' : undefined}>{changed} {encrypts(security) && 'The draft is kept unencrypted until you send.'}</p>}
       <footer>

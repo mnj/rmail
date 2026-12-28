@@ -41,6 +41,10 @@ pub struct Outgoing {
     pub entity: Option<String>,
 }
 
+/// Whom a draft is from whose From field cannot be kept: nobody that there can
+/// be (RFC 2606), so that its author is asked. Nothing is sent from there.
+pub const UNKNOWN_SENDER: &str = "unknown@sender.invalid";
+
 /// The longest body entity accepted from a client.
 pub const MAX_ENTITY_BYTES: usize = 40 * 1024 * 1024;
 

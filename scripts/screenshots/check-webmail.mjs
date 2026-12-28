@@ -1155,6 +1155,24 @@ const checks = {
     await page.waitForSelector('.compose .editor-root');
     expect(await page.inputValue('.compose label:has-text("Subject") input') === 'Sample session' && (await page.textContent('.compose .editor-root')).includes('Half a sentence'), 'what was typed is lost');
     await page.click('.compose button[aria-label=Discard]'); await page.waitForSelector('.compose', { state: 'detached' });
+    // While it is being sent nobody knows whether it went out, unless that is what was refused.
+    for (const refused of [false, true]) {
+      await page.keyboard.press('c'); await page.waitForSelector('.compose .editor-root');
+      await page.fill('.compose [aria-label=To]', 'bob@example.com'); await page.fill('.compose label:has-text("Subject") input', 'Sample session');
+      let late;
+      // Not by the cookie: something else could be refused first.
+      if (refused) await page.route('**/api/send', (route) => route.fulfill({ status: 401 }), { times: 1 }); else late = await slow(page, '**/api/send');
+      const asked = page.waitForRequest('**/api/send');
+      await page.click('.compose .send-group button >> nth=0'); await asked;
+      if (!refused) { await page.waitForTimeout(1500); await context.clearCookies(); await page.evaluate(() => document.querySelector('button[aria-label=Refresh]').click()); }
+      await page.waitForSelector('.login-panel >> text=The message you were writing is kept in this page');
+      await signIn('alice@example.com'); await page.waitForSelector('.compose .editor-root');
+      const said = await page.locator('.compose-error').allTextContents();
+      expect(refused ? !said.length : said.join().includes('may have been sent. Look in Sent'), `the session ended ${refused ? 'before' : 'while'} it was sent, and it says ${JSON.stringify(said)}`);
+      late?.(); await settle(page);
+      expect(await page.isVisible('.compose .editor-root'), 'the late answer closes the window');
+      await page.click('.compose button[aria-label=Discard]'); await page.waitForSelector('.compose', { state: 'detached' });
+    }
     await begin(); await signIn('bob@example.com');
     expect(!(await page.isVisible('.compose')), 'somebody else gets the message');
     await context.close();
@@ -1877,6 +1895,47 @@ const checks = {
     await page.click('.compose .send-group button >> nth=0');
     expect(!(await without).postDataJSON().html.includes('large.bin'), 'a message goes out with the link to a file that is being removed');
     removed(); await page.waitForSelector('.compose', { state: 'detached' });
+    // One that is never answered holds nobody for ever: after a while one need not wait any longer.
+    await ask(page, 'PUT', '/api/crypto', { storage: 'server' }); await ask(page, 'PUT', '/api/crypto/keys/OWN', { kind: 'pgp', label: 'Alice', data: alices.privateKey });
+    await page.clock.install(); await page.reload(); await page.waitForSelector('.message-list .row');
+    const stop = '.compose button:has-text("Stop waiting")'; const own = '.compose .editor-root';
+    const unanswered = async (path, subject, security) => {
+      await page.keyboard.press('c'); await page.waitForSelector(own);
+      await page.fill('.compose [aria-label=To]', 'bob@example.com'); await page.fill('.compose label:has-text("Subject") input', subject);
+      await page.click(own); await page.keyboard.type('Half');
+      if (security) await page.selectOption('.compose [aria-label="Sign or encrypt"]', security);
+      const late = await slow(page, path); const asked = page.waitForRequest(path);
+      await page.keyboard.press('Control+Enter'); await asked;
+      expect(!(await page.isVisible(stop)), 'waiting can be ended at once');
+      await page.clock.fastForward(31000); await page.waitForSelector(stop);
+      return late;
+    };
+    const inFolder = async (folder, subject) => (await ask(page, 'GET', `/api/folders/${folder}/messages?limit=100`)).messages.filter((m) => m.subject === subject).length;
+    let late = await unanswered('**/api/send', 'Sample unanswered');
+    for (const [name, options] of [['wide', desktop], ['phone', phone]]) {
+      await page.setViewportSize(options.viewport); await lookOver(page, false);
+      const over = await page.locator('.compose').evaluate((window) => window.scrollWidth - window.clientWidth);
+      expect(over <= 0, `${name}: while it takes long the window is ${over}px too narrow`);
+      if (process.env.SHOTS) await page.screenshot({ path: `${process.env.SHOTS}/unanswered-${name}.png` });
+    }
+    await page.setViewportSize(desktop.viewport);
+    await page.click(stop); await page.waitForSelector('.compose-error:has-text("may have been sent. Look in Sent")');
+    expect(!(await page.isVisible(stop)), 'one can stop waiting twice');
+    await page.click(own); await page.keyboard.press('Control+End'); await page.keyboard.type(' a word');
+    // It is saved by itself again, and an answer that comes after all changes nothing.
+    const kept = page.waitForResponse((response) => response.url().endsWith('/api/drafts')); await page.clock.fastForward(21000); await kept;
+    late(); await settle(page, 500);
+    expect((await page.textContent(own)).includes('Half a word'), `after the late answer the text is ${await page.textContent(own)}`);
+    expect(await inFolder('Drafts', 'Sample unanswered') === 1 && await inFolder('Sent', 'Sample unanswered') === 1, 'it is not once in Drafts and once in Sent');
+    await page.click('.compose button[aria-label^=Close]'); await page.waitForSelector('.compose', { state: 'detached' });
+    // Before it is signed the server has not been asked to send anything.
+    const sends = []; page.on('request', (request) => { if (request.url().endsWith('/api/send')) sends.push(request); });
+    late = await unanswered('**/api/compose/entity', 'Sample unsigned', 'sign');
+    await page.click(stop); await page.waitForSelector('.compose-error:has-text("Nothing was sent, as you stopped waiting")');
+    late(); await settle(page, 500);
+    expect(!sends.length && !(await page.isVisible('.dialog')), 'it goes on after one stopped waiting');
+    await page.click('.compose button[aria-label=Discard]'); await page.waitForSelector('.compose', { state: 'detached' });
+    await ask(page, 'DELETE', '/api/crypto/keys/OWN');
     await tidy(page, 'Sent'); await tidy(page, 'Drafts');
     await context.close();
   },
@@ -1929,13 +1988,14 @@ const checks = {
     expect(chosen?.from.includes(usual.email), `it goes out from ${chosen?.from}`);
     // Whatever else a From field can be is asked for as well, also once it was saved from here.
     const long = `${'Very long name '.repeat(20)} <${'jo.'.repeat(18)}holm@${'a-long-name.'.repeat(8)}test>`;
-    for (const [n, from] of ['Alice <alice@example.com>, Jo <jo@x.test>', '"jo holm"@x.test', 'Jo <jo@[192.0.2.1]>', long, `Alice <alice@example.com>, ${long.repeat(3)}`].entries()) {
+    for (const [n, from] of ['Alice <alice@example.com>, Jo <jo@x.test>', '"jo holm"@x.test', 'Jo <jo@[192.0.2.1]>', long, `Alice <alice@example.com>, ${long.repeat(3)}`, `${'x '.repeat(600)}<jo@x.test>`, `${'øæå'.repeat(200)} <jo@x.test>`].entries()) {
       await ask(page, 'POST', '/api/drafts', { to: ['bob@example.com'], cc: [], bcc: [], subject: `Sample odd ${n}`, text: 'Hello', draft_from: from });
       await edit(`Sample odd ${n}`);
       const shown = await page.textContent('.compose-from + .to-note');
       await page.fill('.compose textarea.compose-body', 'Hello again'); await saved(); await close();
       await edit(`Sample odd ${n}`);
       expect(await page.locator('.compose-from + .to-note').count() && await page.textContent('.compose-from + .to-note') === shown && await page.inputValue(field) === '', `once it is saved nothing asks about ${from.slice(0, 60)}`);
+      expect(!from.endsWith('<jo@x.test>') || shown.includes('jo@x.test'), `the address is lost: ${shown}`);
       if (from === long) for (const [name, options] of [['wide', desktop], ['phone', phone]]) {
         await page.setViewportSize(options.viewport); await page.click('.compose .send-group button >> nth=0'); await page.waitForSelector('.compose-error'); await settle(page, 300);
         const [over, high] = await page.locator('.compose').evaluate((window) => [window.scrollWidth - window.clientWidth, window.querySelector('.to-note').getBoundingClientRect().height]);

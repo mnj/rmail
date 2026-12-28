@@ -2,6 +2,9 @@
 // did not follow.
 import { ApiError, SendResult } from './types';
 
+/** Nobody knows whether it went out. */
+export const UNANSWERED = 'No answer came from the server, so the message may have been sent. Look in Sent before you send it again.';
+
 /**
  * Why `/api/send` failed. Without an answer, or with one that only a proxy
  * gave, the message may be out: whoever sends it again must know.
@@ -11,7 +14,7 @@ export function notSent(err: unknown): string {
   // The server gives a reason of its own; a proxy a page, or just the name of the status.
   const page = /^\s*(?:<|$)|^(?:bad gateway|service (?:temporarily )?unavailable|gateway time-?out)$/i.test(text);
   const answered = err instanceof ApiError && err.status !== 0 && err.status !== 504 && !(page && err.status >= 502);
-  return answered ? text : 'No answer came from the server, so the message may have been sent. Look in Sent before you send it again.';
+  return answered ? text : UNANSWERED;
 }
 
 /** What is not as it should be in Sent and Drafts, if anything. The message itself is out, or waits to be sent. */

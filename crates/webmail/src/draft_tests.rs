@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use rmail_common::{draft_protection, imap_state, maildir};
 use serde_json::{Value, json};
-use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::{Notify, mpsc::UnboundedReceiver};
 
 use crate::api::AppState;
 use crate::api::tests::{TestResponse, route};
@@ -1340,6 +1340,54 @@ impl Mailbox {
 
 /// Who a draft is from stays, also when that is not the user any more: they
 /// are asked, and nothing is sent until they have chosen.
+/// Whoever stops waiting looks in Sent, so it has to be there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_nobody_waits_for_any_longer_is_still_in_sent() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let mut mailbox = Mailbox::new();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    Arc::get_mut(&mut mailbox.state).unwrap().submission = Some(listener.local_addr().unwrap());
+    let (arrived, answer) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let (has_arrived, may_answer) = (arrived.clone(), answer.clone());
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let (read, mut write) = stream.split();
+        write.write_all(b"220 test\r\n").await.unwrap();
+        let mut lines = BufReader::new(read).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let reply = match line.split(' ').next().unwrap() {
+                "." => {
+                    has_arrived.notify_one();
+                    may_answer.notified().await;
+                    "250 queued"
+                }
+                "DATA" => "354 go",
+                "AUTH" => "235 ok",
+                "EHLO" | "MAIL" | "RCPT" => "250 ok",
+                _ => continue,
+            };
+            if write
+                .write_all(format!("{reply}\r\n").as_bytes())
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+    let draft = mailbox
+        .save("Boats", json!({ "security": "none" }), None)
+        .await;
+    let message = to_bob(json!({ "protection": { "security": "none" }, "draft_uid": draft }));
+    tokio::select! {
+        early = mailbox.ask("POST", "/api/send", message) => panic!("answered: {}", early.status),
+        () = arrived.notified() => {}
+    }
+    assert!(mailbox.all("Sent").is_empty());
+    answer.notify_one();
+    mailbox.until(0, 1).await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_draft_stays_from_whom_it_was_written() {
     let (mailbox, _received) = sending().await;
@@ -1399,10 +1447,21 @@ async fn a_draft_stays_from_whom_it_was_written() {
         assert_eq!(save(json!({ "draft_from": from })).await, kept);
         assert_eq!(save(json!({ "draft_from": kept })).await, kept);
     }
+    // Of one address with a long name the address stays.
+    for name in ["x".repeat(2000), "x ".repeat(1000), "\u{f8}".repeat(400)] {
+        let kept = save(json!({ "draft_from": format!("{name} <jo@x.test>") })).await;
+        assert!(
+            kept.contains('\u{2026}') && kept.ends_with(" <jo@x.test>"),
+            "{kept}"
+        );
+        assert!(kept.chars().count() < 80, "{kept}");
+        assert_eq!(save(json!({ "draft_from": kept })).await, kept);
+    }
+    let address = format!("Jo <{}@x.test>", "x".repeat(2000));
     // What cannot be kept is from nobody that there is, and never from the user.
     let long = format!("User <user@example.test>, {} <a@b.test>", "x".repeat(2000));
     let many = "user@example.test, ".repeat(200_000);
-    for from in ["<@>", "a(b)@", "@", "\"<@", ",@,", &long, &many] {
+    for from in ["<@>", "a(b)@", "@", "\"<@", ",@,", &long, &many, &address] {
         let lost = save(json!({ "draft_from": from })).await;
         assert!(
             lost.ends_with("<unknown@sender.invalid>"),

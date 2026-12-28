@@ -20,7 +20,7 @@ test('what did not follow a message that went out is said', () => {
 
 test('without an answer of the server the message may be out', () => {
   const page = '<html><head><title>502 Bad Gateway</title></head></html>';
-  for (const err of [new ApiError('The server can\u2019t be reached.', 0), new ApiError(page, 502), new ApiError('Bad Gateway', 502), new ApiError('', 503), new ApiError('stream timeout', 504), new TypeError('network error'), new SyntaxError('JSON')]) {
+  for (const err of [new ApiError('The server can\u2019t be reached.', 0), new ApiError(page, 502), new ApiError('Bad Gateway', 502), new ApiError('', 503), new ApiError('stream timeout', 504), new TypeError('network error'), new DOMException('aborted', 'AbortError'), new SyntaxError('JSON')]) {
     expect(notSent(err)).toContain('may have been sent. Look in Sent before');
   }
   for (const err of [new ApiError('The mailbox is busy. Try again in a moment.', 503), new ApiError('message refused: 554 no', 422), new ApiError('connection refused', 502), new ApiError('', 500)]) {

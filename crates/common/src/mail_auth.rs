@@ -210,6 +210,14 @@ pub fn submission_from_matches(data: &[u8], allowed: &[String]) -> bool {
         })
 }
 
+/// Whether a message says it is from [`crate::compose::UNKNOWN_SENDER`]: a draft
+/// whose author has not chosen yet who it is from.
+pub fn names_unknown_sender(data: &[u8]) -> bool {
+    let Authors { all, .. } = Authors::of(AuthenticatedMessage::parse(data).as_ref(), data);
+    all.iter()
+        .any(|author| author.eq_ignore_ascii_case(crate::compose::UNKNOWN_SENDER))
+}
+
 /// Who a message says it is from.
 ///
 /// Parsers differ on malformed headers: on where the header ends, on what is
@@ -1350,6 +1358,22 @@ GMot/L2x0IYyMLAz6oLWh2hm7zwtb0CgOrPo1ke44hFYnfc=
         assert!(submission_from_matches(
             b"From: user@example.test, sales@example.test\r\n\r\nbody",
             &with_alias
+        ));
+    }
+
+    #[test]
+    fn the_unknown_sender_is_found_beside_others() {
+        let unknown = |from: &str| {
+            names_unknown_sender(format!("{from}\r\nSubject: test\r\n\r\nbody").as_bytes())
+        };
+        assert!(unknown("From: Jo <Unknown@Sender.invalid>"));
+        assert!(unknown("From: user@example.test, unknown@sender.invalid"));
+        assert!(unknown(
+            "From: user@example.test\r\nFrom: unknown@sender.invalid"
+        ));
+        assert!(!unknown("From: user@example.test"));
+        assert!(!unknown(
+            "From: user@example.test\r\nTo: unknown@sender.invalid"
         ));
     }
 
