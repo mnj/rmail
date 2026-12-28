@@ -1,9 +1,12 @@
 //! One backup or restore at a time, whoever asks for it (the timer, the
 //! console or somebody at the command line), and how far it has come.
 //!
-//! The lock is a file in `<mail_root>/run/` that the kernel lets go when the
-//! process ends, however it ends. The progress beside it is for people to look
-//! at: nothing depends on it.
+//! The locks are files in `<mail_root>/run/` that the kernel lets go when the
+//! process ends, however it ends. There are two: one for the mail, which is
+//! not to be exchanged while it is copied, and one for the making of backups,
+//! until the copy elsewhere is made as well. That can take hours, and whoever
+//! has to restore a mailbox does not wait for it. The progress beside them is
+//! for people to look at: nothing depends on it.
 
 use std::fs::File;
 use std::os::fd::AsRawFd;
@@ -16,7 +19,8 @@ use serde::{Deserialize, Serialize};
 use crate::backup::Phase;
 use crate::checkup::kept;
 
-const PROGRESS: &str = "backup-progress";
+/// The progress of a backup, and of a restore: they can overlap.
+const PROGRESS: [&str; 2] = ["backup-progress", "restore-progress"];
 /// How often the progress is written down.
 const EVERY: Duration = Duration::from_millis(500);
 /// Whoever only asks holds the lock for a moment as well, and that is no
@@ -33,8 +37,17 @@ pub struct Progress {
     pub total: Option<u64>,
 }
 
+fn progress(phase: Phase) -> &'static str {
+    PROGRESS[usize::from(phase == Phase::Restoring)]
+}
+
 fn lock_path(mail_root: &Path) -> PathBuf {
     mail_root.join("run").join("backup.lock")
+}
+
+/// Held by whoever makes a backup, taken before the other one.
+fn making_path(mail_root: &Path) -> PathBuf {
+    mail_root.join("run").join("backup-making.lock")
 }
 
 /// The lock as `kind`, or `None` while somebody else has it.
@@ -54,7 +67,9 @@ fn try_lock(path: &Path, kind: libc::c_int) -> Result<Option<File>> {
 
 /// The right to make or restore a backup. It ends when this is dropped.
 pub struct Turn {
-    _lock: File,
+    /// `None` once the mail may be exchanged again.
+    mail: Option<File>,
+    _making: Option<File>,
     mail_root: PathBuf,
     progress: Progress,
     written: Option<Instant>,
@@ -74,9 +89,9 @@ impl Turn {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
         let began = Instant::now();
         let mut waiting = Some(waiting);
-        let lock = loop {
-            if let Some(lock) = try_lock(&path, libc::LOCK_EX)? {
-                break lock;
+        let mut lock = |path: &Path| loop {
+            if let Some(lock) = try_lock(path, libc::LOCK_EX)? {
+                break anyhow::Ok(lock);
             }
             let waited = began.elapsed();
             if waited >= patience.max(ASKED) {
@@ -89,8 +104,15 @@ impl Turn {
             }
             std::thread::sleep(Duration::from_millis(50));
         };
+        let making = match phase {
+            Phase::Restoring => None,
+            _ => Some(lock(&making_path(mail_root))?),
+        };
+        let mail = lock(&path)?;
+        crate::leftovers::sweep_mail_root(mail_root);
         let mut turn = Self {
-            _lock: lock,
+            mail: Some(mail),
+            _making: making,
             mail_root: mail_root.to_path_buf(),
             progress: Progress {
                 phase,
@@ -109,6 +131,13 @@ impl Turn {
         self.progress.total = total;
     }
 
+    /// The backup is complete, and what is left to do is to copy it elsewhere.
+    /// Mailboxes can be restored from now on.
+    pub fn upload(&mut self) {
+        self.mail = None;
+        self.step(Phase::Uploading, 0);
+    }
+
     pub fn step(&mut self, phase: Phase, done: u64) {
         if self.progress.phase != phase {
             // What was copied is what is checked.
@@ -124,18 +153,27 @@ impl Turn {
 
     fn write(&mut self) {
         // Nobody can look at it then, and the work goes on.
-        let _ = kept::save(&self.mail_root, PROGRESS, &self.progress);
+        let _ = kept::save(
+            &self.mail_root,
+            progress(self.progress.phase),
+            &self.progress,
+        );
         self.written = Some(Instant::now());
     }
 }
 
-/// What is running now, if anything is.
+/// What is running now, if anything is; a backup rather than a restore.
 pub fn running(mail_root: &Path) -> Option<Progress> {
-    let path = lock_path(mail_root);
-    if !path.exists() || !matches!(try_lock(&path, libc::LOCK_SH), Ok(None)) {
+    let is_held =
+        |path: PathBuf| path.exists() && matches!(try_lock(&path, libc::LOCK_SH), Ok(None));
+    let name = if is_held(making_path(mail_root)) {
+        progress(Phase::Copying)
+    } else if is_held(lock_path(mail_root)) {
+        progress(Phase::Restoring)
+    } else {
         return None;
-    }
-    kept::load(mail_root, PROGRESS)
+    };
+    kept::load(mail_root, name)
 }
 
 #[cfg(test)]
@@ -164,6 +202,28 @@ mod tests {
         drop(turn);
         assert_eq!(running(mail), None);
         assert!(take(Duration::ZERO).is_ok());
+    }
+
+    #[test]
+    fn a_mailbox_can_be_restored_during_the_upload() {
+        let dir = tempfile::tempdir().unwrap();
+        let mail = dir.path();
+        let take = |phase| Turn::take(mail, phase, Duration::ZERO, || ());
+        let mut backup = take(Phase::Copying).unwrap();
+        backup.step(Phase::Checking, 5);
+        assert!(take(Phase::Restoring).is_err());
+        backup.upload();
+        let restore = take(Phase::Restoring).unwrap();
+        // The backup is what others are told of, and it is still one at a time.
+        assert_eq!(running(mail).unwrap().phase, Phase::Uploading);
+        assert!(take(Phase::Restoring).is_err());
+        assert!(take(Phase::Copying).is_err());
+        drop(backup);
+        assert_eq!(running(mail).unwrap().phase, Phase::Restoring);
+        assert!(take(Phase::Copying).is_err());
+        drop(restore);
+        assert_eq!(running(mail), None);
+        assert!(take(Phase::Copying).is_ok());
     }
 
     #[test]

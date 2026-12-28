@@ -174,7 +174,8 @@ export type AlertsSent = { recipient: string; error: string | null; tracking_id:
 /** What is running now; the total is that of the last backup, or not known. */
 export type BackupProgress = { phase: 'copying' | 'checking' | 'uploading' | 'restoring'; started_at: number; done: number; total: number | null };
 export type BackupOutcome = { place: string; last_success: number | null; last_failure: number | null; reason: string | null; name: string | null; bytes: number | null };
-type Held = { messages: number; files: number; bytes: number };
+/** What there is of a mailbox, and when its newest message arrived. */
+export type Held = { messages: number; newest: number | null; files: number; bytes: number };
 /** One mailbox on its way back out of a backup, from the first look to the end. */
 export type RestoreJob = { id: string; backup: string; address: string } & (
   | { state: 'looking' | 'restoring'; done: number; total: number | null }
@@ -193,6 +194,8 @@ export type Backups = {
   running: BackupProgress | null;
   backups: { name: string; made_at: number; bytes: number }[];
   restore: RestoreJob | null;
+  /** What restores have moved aside and is still there; `account` is null for the whole server. */
+  moved_aside: { account: string | null; path: string; at: number }[];
   full_restore: string[] | null;
 };
 export type CheckResult = 'problem' | 'warning' | 'advice' | 'not_checked' | 'ok';

@@ -199,6 +199,10 @@ fn view(state: &Shared, db: &str) -> anyhow::Result<Value> {
             .map(|(_, name, at, bytes)| json!({"name": name, "made_at": at, "bytes": bytes}))
             .collect::<Vec<_>>(),
         "restore": *state.restore.get(),
+        "moved_aside": backup::moved_aside(&state.mail_root)
+            .into_iter()
+            .take(MAX_LISTED)
+            .collect::<Vec<_>>(),
         "full_restore": restore.map(|restore| {
             ["sudo rmail_ctl service stop", &restore, "sudo rmail_ctl service start"]
                 .map(String::from)
@@ -248,8 +252,8 @@ fn may_restore(state: &Shared, db: &str, address: &str) -> anyhow::Result<String
     let (local, domain) = stored.split_once('@').context("invalid address")?;
     if imap_state::legal_hold(&state.mail_root, domain, local)? {
         // The mark is in what would be exchanged, and an older backup may not
-        // have it.
-        bail!("{stored} is on legal hold, so its mail is not exchanged here");
+        // have it. This is looked at once more just before the exchange.
+        return Err(backup::OnHold(stored).into());
     }
     Ok(stored)
 }
@@ -310,6 +314,10 @@ fn start_look(state: &Shared, db: &str, input: LookRequest) -> anyhow::Result<Jo
     Ok(job)
 }
 
+fn is_enough(in_backup: &Held, free: u64) -> bool {
+    in_backup.bytes.saturating_add(SPARE) <= free
+}
+
 fn find_out(state: &Shared, path: &Path, job: &Job, total: Option<u64>) -> anyhow::Result<Found> {
     let (manifest, in_backup) = backup::look_for_account(path, &job.address, &mut |_, done| {
         state
@@ -324,7 +332,7 @@ fn find_out(state: &Shared, path: &Path, job: &Job, total: Option<u64>) -> anyho
         made_at: manifest.created,
         now: backup::account_in_place(&state.mail_root, &job.address)?,
         free,
-        enough: in_backup.bytes.saturating_add(SPARE) <= free,
+        enough: is_enough(&in_backup, free),
         in_backup,
     })
 }
@@ -376,6 +384,8 @@ fn start_restore(state: Shared, db: String, input: JobRequest, peer: Peer) -> an
         web_log!("info", "account_restore_started", { "restore": event });
         let stage = match put_back(&state, &db, &wanted, &found, turn) {
             Ok(aside) => {
+                let mut event = event;
+                event["aside"] = json!(aside);
                 web_log!("info", "account_restored", { "restore": event });
                 Stage::Done {
                     messages: found.in_backup.messages,
@@ -404,6 +414,10 @@ fn put_back(
     let address = may_restore(state, db, &job.address)?;
     let known = known_backups(Path::new(db))?;
     let path = find(&folders(known.local.as_ref()), &job.backup)?;
+    let free = free_space(&state.mail_root)?;
+    if !is_enough(&found.in_backup, free) {
+        bail!("there is not enough room on the disk any more");
+    }
     let total = Some(found.in_backup.bytes);
     turn.expect(total);
     let restored = backup::restore_account_from(
@@ -565,7 +579,10 @@ mod tests {
             (&job["in_backup"]["messages"], &job["now"]["messages"]),
             (&json!(1), &json!(2))
         );
+        assert!(job["in_backup"]["newest"].as_i64().unwrap() > 1_700_000_000);
+        assert!(job["now"]["newest"].as_i64() >= job["in_backup"]["newest"].as_i64());
         assert_eq!(server.messages(), 2);
+        assert_eq!(server.view().await["moved_aside"], json!([]));
 
         // Only what was looked at, and once.
         let (status, _) = server.restore(&json!("another")).await;
@@ -577,6 +594,13 @@ mod tests {
         assert_eq!(server.messages(), 1);
         let aside = Path::new(done["aside"][0].as_str().unwrap());
         assert!(aside.is_dir() && aside.starts_with(&server.state.mail_root));
+        // It is found again later, also by a console that was restarted.
+        let there = server.view().await["moved_aside"].clone();
+        assert_eq!(there.as_array().unwrap().len(), 1, "{there}");
+        assert_eq!(
+            (&there[0]["account"], &there[0]["path"]),
+            (&json!(ANN), &done["aside"][0])
+        );
         let (status, _) = server.restore(&job["id"]).await;
         assert_eq!(status, StatusCode::CONFLICT);
 
@@ -654,6 +678,19 @@ mod tests {
         let (status, answer) = server.restore(&job["id"]).await;
         assert_eq!(status, StatusCode::CONFLICT);
         assert!(answer["error"].as_str().unwrap().contains("room"));
+        assert_eq!(server.messages(), 2);
+        // And if it is used up after the look.
+        if let Some(Job {
+            stage: Stage::Ready(found),
+            ..
+        }) = server.state.restore.get().as_mut()
+        {
+            found.enough = true;
+            found.in_backup.bytes = u64::MAX;
+        }
+        server.restore(&job["id"]).await;
+        let job = server.settled().await;
+        assert!(job["error"].as_str().unwrap().contains("room"), "{job}");
         assert_eq!(server.messages(), 2);
     }
 

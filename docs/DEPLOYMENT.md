@@ -1324,17 +1324,20 @@ the nightly one is on and how the copy elsewhere went, and why one failed. From 
   these units the page shows the command.
 - **Restore one mailbox** takes a mailbox out of any backup in the folder of the last backup or in
   `/var/backups/rmail`. The console first reads the backup and says when it was made, how many messages it
-  has and how many are there now, and changes nothing until you confirm. It then does what `rmail_ctl
+  has, how many are there now and when the newest of each arrived, and changes nothing until you confirm. It then does what `rmail_ctl
   backup restore --account … --force` does (see *Restoring* below). The mailbox has to exist, there
   has to be room for both, and a mailbox on legal hold is refused, since the mark itself would be
   exchanged. If the console is restarted meanwhile, the mailbox is as it was, or restored in full;
   look into the backup again to see which.
+- **Moved aside by restores** lists the folders with what restores have replaced, for as long as they
+  are there. The log has the path as well (`account_restored`, `aside`).
 - The whole server is only restored at the command line; the page shows the commands.
 
 The console offers no backup for download and shows none of the credentials for the copy elsewhere.
 
 One backup or restore of an account runs at a time, whoever started it. One that is started at the command line
-or by the timer waits up to six hours for its turn. A restore of the whole server is not part of
+or by the timer waits up to six hours for its turn. While a backup is only being uploaded, a mailbox
+can be restored already. A restore of the whole server is not part of
 this: stop the services, and the timer if it is about to run.
 
 Each backup is read back in full before it gets its name: every file has to be there, the
@@ -1438,7 +1441,9 @@ A restore that was killed, or cut short by a power failure, can leave more. The 
 beside the database, the configuration and the certificates, in the mail root (where they start with
 the dot) and beside an account's `Maildir`:
 
-- `….restoring-…` is an unpacked part of the backup. Nothing uses it, and it can be deleted.
+- `….restoring-…` is an unpacked part of the backup. Nothing uses it, and it can be deleted. In the mail
+  root and beside an account, the next backup or restore of an account does so, once it is ten minutes old. The
+  same goes for what a killed backup leaves in its folder: `rmail-….tar.partial` and `.rmail-backup-…`.
 - `….before-restore-<time>` is previous data whose replacement is complete, as above.
 - `….swapping…` means that the restore stopped during the exchange. Delete nothing with such a name
   before you have the data you want in its place:
