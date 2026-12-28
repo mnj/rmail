@@ -52,6 +52,12 @@ type Props = {
   onSubmit?: () => void;
   /** Files dropped on the editor that are not images (attachments). */
   onFiles?: (files: File[]) => void;
+  /**
+   * Images are about to be read for the text, which takes a while. Returns
+   * what to call once they are in it, or could not be read; null when nothing
+   * can be put into the text now.
+   */
+  onReading?: () => ((failure?: unknown) => void) | null;
   plugins?: EditorPlugin[];
   /** A smaller editor without image and quote buttons (signatures). */
   compact?: boolean;
@@ -136,7 +142,7 @@ const isImage = (file: File) => ['image/png', 'image/jpeg', 'image/gif', 'image/
 const SIZES: [string, string][] = [['', 'Normal'], ['12px', 'Small'], ['18px', 'Large'], ['24px', 'Huge']];
 
 export const RichEditor = forwardRef<EditorHandle, Props>(function RichEditor(
-  { initialHtml, lang, label, onChange, onSubmit, onFiles, plugins, compact, className },
+  { initialHtml, lang, label, onChange, onSubmit, onFiles, onReading, plugins, compact, className },
   ref,
 ) {
   const rootRef = useRef<HTMLDivElement>(null);
@@ -146,16 +152,27 @@ export const RichEditor = forwardRef<EditorHandle, Props>(function RichEditor(
   const [undo, setUndo] = useState({ canUndo: false, canRedo: false });
   const [linking, setLinking] = useState<string | null>(null);
   // Callbacks change on every render; the editor's listeners read the latest.
-  const latest = useRef({ onChange, onSubmit, onFiles });
-  latest.current = { onChange, onSubmit, onFiles };
+  const latest = useRef({ onChange, onSubmit, onFiles, onReading });
+  latest.current = { onChange, onSubmit, onFiles, onReading };
 
   async function insertImages(files: File[]) {
     const editor = editorRef.current;
-    if (!editor) return;
-    for (const file of files.filter(isImage)) {
-      editor.insertImage(await imageDataUrl(file), { alt: file.name.replace(/\.[^.]+$/, '') });
+    const images = files.filter(isImage);
+    if (!editor || !images.length) return;
+    const done = latest.current.onReading ? latest.current.onReading() : () => undefined;
+    if (!done) return;
+    try {
+      for (const file of images) {
+        const url = await imageDataUrl(file);
+        // The editor is gone meanwhile.
+        if (editorRef.current !== editor) break;
+        editor.insertImage(url, { alt: file.name.replace(/\.[^.]+$/, '') });
+      }
+      latest.current.onChange?.();
+      done();
+    } catch (err) {
+      done(err);
     }
-    latest.current.onChange?.();
   }
 
   useEffect(() => {

@@ -108,6 +108,8 @@ export function Shell({ api, address, canSend, files, onLogout, resume, leaving 
     const active = document.activeElement;
     try {
       const ready = await seed;
+      // Asked for twice: what is typed in the window by now is newer.
+      if (ready.draft_uid !== undefined && ready.draft_folder && alreadyWriting(ready.draft_folder, ready.draft_uid)) return;
       const before = writing.current;
       if (before) {
         // Shown again either way: what keeps it from being put away is said in it.
@@ -255,7 +257,7 @@ export function Shell({ api, address, canSend, files, onLogout, resume, leaving 
           minimized={minimized}
           full={phone}
           onMinimize={setMinimized}
-          onClose={(note) => { setCompose(null); if (note) { flash(note); mail.mailWritten(); } }}
+          onClose={(note) => { setCompose((now) => (now?.id === compose.id ? null : now)); if (note) { flash(note); mail.mailWritten(); } }}
           onSent={sent}
           crypto={crypto}
         />}</Guard>

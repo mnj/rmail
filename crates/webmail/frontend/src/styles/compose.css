@@ -1,5 +1,6 @@
 /* Writing: the compose window and the editor (also used for signatures). */
 .compose { position: fixed; right: 24px; bottom: 0; z-index: 40; display: flex; flex-direction: column; width: min(660px, calc(100vw - 32px)); height: min(640px, calc(100vh - 40px)); border: 1px solid var(--line); border-bottom: 0; border-radius: var(--radius-large) var(--radius-large) 0 0; background: var(--surface); box-shadow: var(--shadow-dialog); }
+.compose:focus { outline: none; }
 .compose > header { display: flex; align-items: center; gap: 2px; min-height: 44px; padding: 0 6px 0 16px; border-bottom: 1px solid var(--line); border-radius: inherit; background: var(--sunken); }
 .compose > header h2 { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--type-body); }
 /* Only there to be switched off as a whole. */
@@ -23,7 +24,7 @@ footer > .compose-part[inert] > * { opacity: .5; }
 .address-row .address-field { flex: 1; min-width: 0; min-height: 0; border-bottom: 0; }
 .address-field { position: relative; }
 .address-field textarea { max-height: 7.5em; line-height: 1.5; resize: none; field-sizing: content; overflow-wrap: anywhere; }
-.to-note { padding: 6px 16px 8px 80px; border-bottom: 1px solid var(--line); color: var(--warn-ink); font-size: var(--type-label); }
+.to-note { overflow-wrap: anywhere; padding: 6px 16px 8px 80px; border-bottom: 1px solid var(--line); color: var(--warn-ink); font-size: var(--type-label); }
 .suggestions { position: absolute; top: calc(100% - 2px); right: 16px; left: 72px; z-index: 30; max-height: 280px; overflow-y: auto; padding: 4px; border: 1px solid var(--line); border-radius: var(--radius-large); background: var(--raised); box-shadow: var(--shadow-menu); list-style: none; }
 .suggestions li { display: flex; align-items: center; gap: var(--s2); min-width: 0; min-height: var(--control); padding: 4px 10px; border-radius: var(--radius); cursor: pointer; }
 .suggestions li strong, .suggestions li small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -38,7 +39,7 @@ footer > .compose-part[inert] > * { opacity: .5; }
 .file-chip.link { color: inherit; font-weight: inherit; text-decoration: none; }
 .file-chip button { display: grid; place-items: center; min-width: 24px; min-height: 24px; padding: 0; border: 0; border-radius: var(--radius-small); background: none; color: var(--text-3); }
 .file-chip button:hover { background: var(--hover); color: var(--text); }
-.compose-error { padding: 0 16px 8px; }
+.compose-error { overflow-wrap: anywhere; padding: 0 16px 8px; }
 .compose > footer { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 4px; padding: 10px 12px; border-top: 1px solid var(--line); }
 .drop-hint { display: flex; align-items: center; gap: var(--s2); margin: 0 16px 8px; padding: 10px 12px; border-radius: var(--radius); background: var(--accent-tint); color: var(--accent-ink); font-size: var(--type-label); }
 .send-group { gap: 1px; margin-right: 4px; }

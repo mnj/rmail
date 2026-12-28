@@ -15,6 +15,9 @@ pub struct Outgoing {
     /// The sender's own address or one of their identities (never taken
     /// from user input unchecked).
     pub from: String,
+    /// The From field of a draft that is from somebody else, as it goes into
+    /// the header. Only for what stays in the mailbox: nothing is sent so.
+    pub draft_from: Option<String>,
     pub to: Vec<String>,
     pub cc: Vec<String>,
     pub bcc: Vec<String>,
@@ -157,7 +160,11 @@ pub fn build(message: &Outgoing, include_bcc: bool, message_id: Option<&str>) ->
 
     let mut out = String::new();
     header(&mut out, "Date", &chrono::Utc::now().to_rfc2822());
-    header(&mut out, "From", &encode_address(&message.from));
+    match &message.draft_from {
+        Some(from) if from.contains(char::is_control) => bail!("not a From field"),
+        Some(from) => header(&mut out, "From", from),
+        None => header(&mut out, "From", &encode_address(&message.from)),
+    }
     if !message.to.is_empty() {
         header(&mut out, "To", &encode_address_list(&message.to));
     }

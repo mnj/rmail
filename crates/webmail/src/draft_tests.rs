@@ -1377,11 +1377,39 @@ async fn a_draft_stays_from_whom_it_was_written() {
     assert!(why.contains("not yours any more"), "{why}");
     assert!(mailbox.all("Sent").is_empty());
 
-    // What is no address says nothing.
-    let long = format!("{} <a@b.test>", "x".repeat(2000));
-    for from in ["", "Sales", "<@>", "a(b)@", &long] {
+    // Nobody is named: it is from the user.
+    for from in ["", "Sales"] {
         let from = save(json!({ "draft_from": from })).await;
         assert_eq!(from, "user@example.test");
+    }
+    // All of the field stays, with whatever is in it, however often it is saved.
+    for (from, kept) in [
+        ("User <user@example.test>, Jo <jo@x.test>", ""),
+        ("Jo <jo@x.test>, User <user@example.test>", ""),
+        ("\"jo holm\"@x.test", ""),
+        ("Jo <\"jo, holm\"@x.test>", ""),
+        ("Jo <jo@[192.0.2.1]>", ""),
+        ("\"S\u{f8}r, Jo\" <jo@x.test>, a@b.test", ""),
+        (
+            "Us: jo@x.test, user@example.test;",
+            "jo@x.test, user@example.test",
+        ),
+    ] {
+        let kept = if kept.is_empty() { from } else { kept };
+        assert_eq!(save(json!({ "draft_from": from })).await, kept);
+        assert_eq!(save(json!({ "draft_from": kept })).await, kept);
+    }
+    // What cannot be kept is from nobody that there is, and never from the user.
+    let long = format!("User <user@example.test>, {} <a@b.test>", "x".repeat(2000));
+    let many = "user@example.test, ".repeat(200_000);
+    for from in ["<@>", "a(b)@", "@", "\"<@", ",@,", &long, &many] {
+        let lost = save(json!({ "draft_from": from })).await;
+        assert!(
+            lost.ends_with("<unknown@sender.invalid>"),
+            "{from:.50} is {lost}"
+        );
+        assert!(lost.len() < 100, "{lost}");
+        assert_eq!(save(json!({ "draft_from": lost })).await, lost);
     }
     let from = save(json!({ "draft_from": "Eve\r\nBcc: a@b.test\r\n <eve@b.test>" })).await;
     assert!(from.ends_with("<eve@b.test>"), "{from}");

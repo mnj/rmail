@@ -31,6 +31,10 @@ const MAX_RECIPIENTS: usize = 100;
 const MAX_SIGNATURE_BYTES: usize = 256 * 1024;
 /// Longest From header taken over from a draft that is not the user's own.
 const MAX_FROM_BYTES: usize = 1000;
+/// Whom a draft is from whose From header is longer, or cannot be read: a name
+/// that never exists (RFC 2606), and how much of the header goes with it.
+const LOST_ADDRESS: &str = "unknown@sender.invalid";
+const MAX_LOST_CHARS: usize = 60;
 /// Address suggestions returned for one query.
 const MAX_SUGGESTIONS: usize = 8;
 /// Sent messages searched for the copy of a scheduled message on cancel.
@@ -282,14 +286,18 @@ fn sender(
     })
 }
 
-/// The From header of a draft that is from none of the user's addresses, as it
-/// was before. `None` when it is from one, or from nobody.
+/// The From field of a draft that is from none of the user's addresses, or not
+/// from one alone, as it was before. `None` when it is from one, or from nobody.
 fn foreign_sender(
     state: &Shared,
     session: &Session,
     input: &ComposeRequest,
 ) -> anyhow::Result<Option<String>> {
-    let Some(from) = &input.draft_from else {
+    let Some(from) = input
+        .draft_from
+        .as_deref()
+        .filter(|from| from.contains('@'))
+    else {
         return Ok(None);
     };
     if let Some(id) = &input.identity_id
@@ -299,10 +307,43 @@ fn foreign_sender(
     {
         return Ok(None);
     }
-    let first = rmail_common::jmap::address::parse(from).into_iter().next();
-    Ok(first
-        .map(|address| mailbox(address.name.as_deref().unwrap_or_default(), &address.email))
-        .filter(|from| from.len() <= MAX_FROM_BYTES && compose::bare_address(from).is_ok()))
+    Ok(Some(whole_from(from).unwrap_or_else(|| lost_from(from))))
+}
+
+/// All of the From field `from`, if it reads the same once it is written.
+fn whole_from(from: &str) -> Option<String> {
+    use rmail_common::jmap::address;
+    if from.len() > MAX_FROM_BYTES {
+        return None;
+    }
+    let from: String = from.chars().filter(|c| !c.is_control()).collect();
+    let all = address::parse(&from);
+    let written = all.iter().map(address::format).collect::<Vec<_>>();
+    let written = written.join(", ");
+    let whole = !all.is_empty()
+        && all.iter().all(|one| {
+            let parts = one.email.rsplit_once('@');
+            parts.is_some_and(|(local, domain)| {
+                !local.is_empty() && !domain.is_empty() && !domain.contains(['"', '<', '>'])
+            })
+        })
+        && written.len() <= MAX_FROM_BYTES
+        && address::parse(&written) == all;
+    whole.then_some(written)
+}
+
+/// What stands for a From field that cannot be kept: an address that is
+/// nobody's, so that the window asks again, with the beginning of the old one.
+fn lost_from(from: &str) -> String {
+    let start: String = from
+        .chars()
+        .filter(|c| !c.is_control() && !"<>\"\\".contains(*c))
+        .take(MAX_LOST_CHARS)
+        .collect();
+    rmail_common::jmap::address::format(&rmail_common::jmap::address::EmailAddress {
+        name: Some(start.trim().to_string()),
+        email: LOST_ADDRESS.to_string(),
+    })
 }
 
 /// Turn the request into a message from the signed-in user; also returns
@@ -655,9 +696,7 @@ async fn save_draft(app: State<Shared>, headers: HeaderMap, body: Body) -> Respo
             input.identity_id = None;
         }
         let (mut message, _, _, previous) = outgoing(&state, &session, input)?;
-        if let Some(from) = foreign {
-            message.from = from;
-        }
+        message.draft_from = foreign;
         message.entity = None;
         let mut draft = compose::build(&message, true, None)?.bytes;
         let (mut chosen, mut missed) = (wanted.chosen, None);

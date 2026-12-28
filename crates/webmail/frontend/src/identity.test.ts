@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { resolveSender, senderOf, senderProblem } from './identity';
+import { resolveSender, senderNote, senderOf, senderProblem, shortSender } from './identity';
 import type { Identity } from './types';
 
 const one = (id: string, name: string, email: string): Identity => ({ id, name, email, text_signature: '', html_signature: '' });
@@ -26,9 +26,10 @@ test('a draft is from the address that it was saved with', () => {
 });
 
 test('an address that is not one of the user is never replaced', () => {
-  for (const from of ['Old <old@x.test>', 'old@x.test', 'ann@x.test, sales@x.test', 'Ann <ann@y.test>', '"ann@x.test" <old@x.test>']) {
+  for (const from of ['Old <old@x.test>', 'old@x.test', 'ann@x.test, sales@x.test', 'Ann <ann@x.test>, Jo <jo@x.test>', 'Ann <ann@y.test>', '"ann@x.test" <old@x.test>', '"ann x"@x.test', 'Ann <ann@[192.0.2.1]>', '"Ann <ann@x.test>" <unknown@sender.invalid>']) {
     expect(of(from)).toEqual({ stranger: from });
-    expect(senderProblem(of(from), all, own)).toContain('not one of your addresses');
+    expect(senderProblem(of(from), all, own)).toContain('choose one of your addresses');
+    expect(senderNote(of(from).stranger)).toContain(`from ${from}, which is not one of your addresses`);
     expect(of(from, 'gone')).toEqual({ stranger: from });
   }
   // As a header has them, and read back they are the same.
@@ -49,4 +50,13 @@ test('what was chosen counts, and is still known when the identity is gone', () 
   expect(resolveSender({ ...chosen, from: 'Old <old@x.test>' }, all, own).identity).toBe(shopToo);
   expect(resolveSender(chosen, [ann, shop], own).identity).toBe(shop);
   expect(resolveSender(chosen, [ann], own)).toEqual({ stranger: chosen.from });
+});
+
+test('a long one is shortened, and its address is still seen', () => {
+  expect(shortSender('')).toBe('');
+  const long = shortSender(`${'Very long name '.repeat(20)} <jo@x.test>`);
+  expect(long).toMatch(/^Very long .*… <jo@x\.test>$/);
+  expect(long.length).toBeLessThan(60);
+  expect(shortSender(`Jo <${'a'.repeat(300)}@x.test>`).length).toBeLessThan(90);
+  expect(shortSender(`jo@x.test, ${'Al <al@y.test>, '.repeat(50)}`).length).toBeLessThan(130);
 });

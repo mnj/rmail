@@ -37,11 +37,15 @@ export function protectionOf(draft: Draft, signedInside = false): Protection {
  * not known, and then it is not left open without a word. All else is up to
  * the user, as there is no setting for it.
  */
-export function protectionOfAnswer({ protection }: Pick<MessageDetail, 'protection'>, have: Technology[] | null): Protection {
+export function protectionOfAnswer({ protection }: Pick<MessageDetail, 'protection'>, have: Technology[] | null): Protection & { assumed?: boolean } {
   const technology: Technology | null = protection === 'smime-encrypted' ? 'smime' : protection === 'pgp-encrypted' || protection === 'pgp-inline' ? 'pgp' : null;
   const answers = technology !== null && (have === null || have.includes(technology));
-  return answers ? { security: 'sign-encrypt', technology } : { security: 'none', technology: null };
+  return answers ? { security: 'sign-encrypt', technology, ...(have === null && { assumed: true }) } : { security: 'none', technology: null };
 }
+
+/** What is left of an `assumed` one when the user's keys are known. */
+export const onceKnown = (assumed: Protection, have: Technology[]): Protection =>
+  (assumed.technology && have.includes(assumed.technology) ? assumed : { security: 'none', technology: null });
 
 const words: Record<Chosen, string> = { none: 'not to be signed', sign: 'to be signed', encrypt: 'to be encrypted', 'sign-encrypt': 'to be signed and encrypted', ask: '' };
 

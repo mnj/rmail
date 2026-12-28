@@ -1326,6 +1326,41 @@ const checks = {
       return is;
     };
     expect(await starts('Sample sealed', 'r') === 'without a choice', 'without a key an answer is to be encrypted');
+    // As long as nobody knows whether there is one it is not left open; then it is as if that had been known, unless it was chosen or sent.
+    for (const chosen of [false, true, 'closed', 'failed']) {
+      const hold = { on: true, waiting: [] };
+      if (chosen === 'failed') provoked = /500/;
+      await page.route('**/api/crypto', async (route) => { if (chosen === 'failed') { await route.fulfill({ status: 500, body: 'no' }); return; } if (hold.on) await new Promise((resolve) => { hold.waiting.push(resolve); }); await route.continue(); });
+      await page.reload(); await page.waitForSelector('.message-list .row');
+      await page.click('.message-list .row-main:has-text("Sample sealed")'); await page.waitForSelector('.letter-head h1:has-text("Sample sealed")'); await page.waitForSelector('.reader-actions .reply:not(:disabled)');
+      await page.keyboard.press('r'); await page.waitForSelector('.compose .editor-root');
+      const security = page.locator('.compose [aria-label="Sign or encrypt"]');
+      expect(await security.inputValue() === 'sign-encrypt', `without the keys an answer starts as ${await security.inputValue()}`);
+      if (chosen === 'closed') {
+        // Nobody chose it, so whoever goes on with the draft is asked.
+        await page.fill('.compose label:has-text("Subject") input', 'Sample not known'); await page.click('.compose button[aria-label^=Close]'); await page.waitForSelector('.compose', { state: 'detached' });
+        hold.on = false; for (const go of hold.waiting) go();
+        await go(page, '#/mail/Drafts', '.list-head h1:has-text("Drafts")'); await openRow(page, 'Sample not known');
+        await page.click('.reader-actions button:has-text("Edit draft")'); await security.waitFor();
+        expect(await security.inputValue() === 'ask', `closed before the keys are known, an answer is ${await security.inputValue()}`);
+        await page.click('.compose .send-group button >> nth=0'); await page.waitForSelector('.compose-error:has-text("Nothing was sent")');
+        await security.selectOption('none'); await page.click('.compose button[aria-label^=Close]'); await page.waitForSelector('.compose', { state: 'detached' });
+        await page.unroute('**/api/crypto'); await tidy(page, 'Drafts'); await go(page, '#/mail/INBOX', '.message-list .row');
+        continue;
+      }
+      if (chosen === 'failed') {
+        await settle(page, 1500);
+        expect(await security.inputValue() === 'sign-encrypt', `when the keys cannot be loaded an answer becomes ${await security.inputValue()}`);
+        await page.click('.compose .send-group button >> nth=0'); await page.waitForSelector('.compose-error');
+        expect(await security.inputValue() === 'sign-encrypt' && !(await ask(page, 'GET', '/api/folders/Sent/messages?limit=100')).messages.some((m) => /Sample sealed/.test(m.subject)), 'without the keys an answer goes out open');
+      }
+      if (chosen === true) await security.selectOption('encrypt');
+      hold.on = false; for (const go of hold.waiting) go();
+      if (chosen === true) { await settle(page, 1500); expect(await security.inputValue() === 'encrypt', 'what was chosen is changed when the keys are there'); }
+      else if (!chosen) await security.waitFor({ state: 'detached' });
+      await page.click('.compose button[aria-label=Discard]'); await page.waitForSelector('.compose', { state: 'detached' });
+      await page.unroute('**/api/crypto'); provoked = null;
+    }
     await ask(page, 'PUT', '/api/crypto', { storage: 'server' });
     await ask(page, 'PUT', '/api/crypto/keys/OWN', { kind: 'pgp', label: 'Alice', data: alices.privateKey });
     await page.reload(); await page.waitForSelector('.message-list .row');
@@ -1643,6 +1678,19 @@ const checks = {
     const kept = await inDrafts('Sample twice');
     expect(kept.length === 1 && kept[0].snippet.includes('Newer text.'), `there are ${kept.length} drafts`);
     await gone('Sample twice');
+    // Asked for twice, as it takes long to open: what is typed in the first window counts.
+    const { uid } = await ask(page, 'POST', '/api/drafts', { to: [], cc: [], bcc: [], subject: 'Sample opened twice', html: '<p>First.</p>', text: '' });
+    await go(page, '#/mail/INBOX', '.message-list .row'); await go(page, '#/mail/Drafts', '.list-head h1:has-text("Drafts")'); await openRow(page, 'Sample opened twice');
+    const late = await slow(page, `**/api/folders/Drafts/messages/${uid}/compose**`);
+    const editDraft = () => page.click('.reader-actions button:has-text("Edit draft")');
+    await editDraft(); await settle(page); await editDraft(); await page.waitForSelector('.compose .editor-root');
+    await page.click('.compose .editor-root'); await page.keyboard.press('Control+End'); await page.keyboard.type(' Typed.');
+    late(); await settle(page, 1500);
+    expect((await page.textContent('.compose .editor-root')).includes('Typed.'), 'a draft that is opened twice loses what was typed');
+    await page.click('.compose button[aria-label^=Close]'); await page.waitForSelector('.compose', { state: 'detached' });
+    const once = await inDrafts('Sample opened twice');
+    expect(once.length === 1 && once[0].snippet.includes('Typed.'), `opened twice, it is ${once.length} drafts`);
+    await gone('Sample opened twice');
     // Notices keep off Send, and the focus comes back.
     await go(page, '#/mail/INBOX', '.message-list .row');
     for (const size of [desktop.viewport, laptop.viewport, { width: 900, height: 700 }, { width: 390, height: 844 }]) {
@@ -1768,6 +1816,14 @@ const checks = {
     expect(text.includes('As sent.') && !/later|there/.test(text), `while it is sent the text becomes ${JSON.stringify(text)}`);
     await page.locator('.compose').evaluate((window) => { const data = new DataTransfer(); data.items.add(new File(['x'], 'late.txt')); window.dispatchEvent(new DragEvent('drop', { dataTransfer: data, bubbles: true, cancelable: true })); });
     await page.waitForSelector('.compose-error:has-text("nothing can be added")');
+    expect(await page.locator('.compose [role=status]').allTextContents().then((all) => all.includes('Sending the message…')), 'nothing says that it is sent');
+    expect(await page.evaluate(() => document.activeElement.matches('.compose')), `while it is sent the focus is at ${await focused(page)}`);
+    // Nor can the window go: nobody would be told how it ended.
+    for (const leave of [() => page.click('.compose button[aria-label^=Close]'), () => page.keyboard.press('Escape')]) {
+      await leave(); await page.waitForSelector('.compose-error:has-text("Wait until the message has been sent")');
+    }
+    await page.click('.compose button[aria-label=Minimize]'); await page.click('.compose-bar button[aria-label^=Close]');
+    await page.waitForSelector('.compose:visible .compose-error:has-text("Wait until the message has been sent")');
     if (process.env.SHOTS) for (const [name, width, height] of [['wide', 1440, 900], ['phone', 390, 844]]) { await page.setViewportSize({ width, height }); await settle(page, 300); await page.screenshot({ path: `${process.env.SHOTS}/sending-${name}.png` }); }
     await page.setViewportSize(desktop.viewport);
     answered(); await page.waitForSelector('.compose', { state: 'detached' });
@@ -1778,9 +1834,50 @@ const checks = {
     await page.keyboard.press('Control+Enter'); await page.waitForSelector('.compose-error');
     await until(page, () => document.activeElement.matches('.compose .editor-root')); await page.keyboard.type(' a word');
     expect((await page.textContent('.compose .editor-root')).includes('Half a word'), `after a failure the text is ${await page.textContent('.compose .editor-root')}`);
+    await page.unroute('**/api/send');
+    // Whoever put it aside is told as well. Without an answer nobody knows whether it went out.
+    let lose; const lost = new Promise((resolve) => { lose = resolve; });
+    await page.route('**/api/send', async (route) => { await lost; await route.fulfill({ status: 502, contentType: 'text/html', body: '<html>Bad Gateway</html>' }); }); provoked = /502/;
+    await page.keyboard.press('Control+Enter'); await page.waitForSelector('.compose button:has-text("Sending…")');
+    await page.click('.compose button[aria-label=Minimize]'); lose();
+    await page.waitForSelector('.compose:visible .compose-error:has-text("may have been sent. Look in Sent")');
     await page.unroute('**/api/send'); provoked = null;
     await page.click('.compose button[aria-label=Discard]'); await page.waitForSelector('.compose', { state: 'detached' });
-    await tidy(page, 'Sent');
+    // What is still being read is waited for, in the text and beside it, and goes with the message.
+    await page.evaluate(() => { const read = FileReader.prototype.readAsDataURL; window.held = []; FileReader.prototype.readAsDataURL = function (file) { window.held.push(() => read.call(this, file)); }; });
+    const release = () => page.evaluate(() => { for (const go of window.held.splice(0)) go(); });
+    const boat = { name: 'boat.png', mimeType: 'image/png', buffer: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64') };
+    await page.keyboard.press('c'); await page.waitForSelector('.compose .editor-root');
+    await page.fill('.compose [aria-label=To]', 'bob@example.com'); await page.fill('.compose label:has-text("Subject") input', 'Sample with a boat');
+    await page.click('.compose .editor-root'); await page.keyboard.type('See:');
+    for (const [input, there] of [['.editor-toolbar input[type=file]', '.compose .editor-root img'], ['.compose footer input[type=file]', '.compose .file-chip:has-text("boat.png")']]) {
+      await page.setInputFiles(input, boat);
+      for (const button of ['Send', 'Close', 'plain']) {
+        await page.click(button === 'Send' ? '.compose .send-group button >> nth=0' : button === 'Close' ? '.compose button[aria-label^=Close]' : '.compose button[aria-label="Switch to plain text"]');
+        await page.waitForSelector('.compose-error:has-text("Wait until the files have been attached")');
+        expect(!(await page.locator(there).count()), `${button} does not wait for ${there}`);
+      }
+      await release(); await page.waitForSelector(there); await page.waitForSelector('.compose-error', { state: 'detached' });
+    }
+    const request = page.waitForRequest('**/api/send');
+    await page.click('.compose .send-group button >> nth=0');
+    const body = (await request).postDataJSON();
+    expect(body.html.includes('<img') && body.attachments.length === 1, 'a picture or a file is left out');
+    await page.waitForSelector('.compose', { state: 'detached' });
+    // The link to a file that is being removed goes with no message.
+    // The slow reading of before ends here.
+    await page.reload(); await page.waitForSelector('.message-list .row');
+    await page.keyboard.press('c'); await page.waitForSelector('.compose .editor-root');
+    await page.fill('.compose [aria-label=To]', 'bob@example.com'); await page.fill('.compose label:has-text("Subject") input', 'Sample without a link');
+    await page.setInputFiles('.compose footer input[type=file]', { name: 'large.bin', mimeType: 'application/octet-stream', buffer: Buffer.alloc(40 << 20) });
+    await page.click('.link-offer button:has-text("Send as link")'); await page.waitForSelector('.compose .file-chip.link');
+    const removed = await slow(page, '**/api/files/*');
+    await page.click('.compose button[aria-label="Remove large.bin"]');
+    const without = page.waitForRequest('**/api/send');
+    await page.click('.compose .send-group button >> nth=0');
+    expect(!(await without).postDataJSON().html.includes('large.bin'), 'a message goes out with the link to a file that is being removed');
+    removed(); await page.waitForSelector('.compose', { state: 'detached' });
+    await tidy(page, 'Sent'); await tidy(page, 'Drafts');
     await context.close();
   },
 
@@ -1815,7 +1912,7 @@ const checks = {
     await page.fill('.compose textarea.compose-body', 'Hello again'); await saved();
     const [kept] = await inFolder('Drafts', 'Sample stranger');
     expect(kept.from.includes('old@example.com') && await page.isVisible(note), `saving makes the draft one from ${kept.from}`);
-    await page.click('.compose button:has-text("Send")'); await page.waitForSelector('.compose-error:has-text("old@example.com> is not one of your addresses")');
+    await page.click('.compose button:has-text("Send")'); await page.waitForSelector('.compose-error:has-text("choose one of your addresses")');
     expect(await focused(page) === 'SELECT From', `the focus is at ${await focused(page)}`);
     expect(!(await inFolder('Sent', 'Sample stranger')).length, 'it is sent from somebody else');
     for (const [name, options] of [['wide', desktop], ['phone', phone]]) {
@@ -1830,6 +1927,23 @@ const checks = {
     await page.click('.compose button:has-text("Send")'); await page.waitForSelector('.compose', { state: 'detached' });
     const [chosen] = await inFolder('Sent', 'Sample stranger');
     expect(chosen?.from.includes(usual.email), `it goes out from ${chosen?.from}`);
+    // Whatever else a From field can be is asked for as well, also once it was saved from here.
+    const long = `${'Very long name '.repeat(20)} <${'jo.'.repeat(18)}holm@${'a-long-name.'.repeat(8)}test>`;
+    for (const [n, from] of ['Alice <alice@example.com>, Jo <jo@x.test>', '"jo holm"@x.test', 'Jo <jo@[192.0.2.1]>', long, `Alice <alice@example.com>, ${long.repeat(3)}`].entries()) {
+      await ask(page, 'POST', '/api/drafts', { to: ['bob@example.com'], cc: [], bcc: [], subject: `Sample odd ${n}`, text: 'Hello', draft_from: from });
+      await edit(`Sample odd ${n}`);
+      const shown = await page.textContent('.compose-from + .to-note');
+      await page.fill('.compose textarea.compose-body', 'Hello again'); await saved(); await close();
+      await edit(`Sample odd ${n}`);
+      expect(await page.locator('.compose-from + .to-note').count() && await page.textContent('.compose-from + .to-note') === shown && await page.inputValue(field) === '', `once it is saved nothing asks about ${from.slice(0, 60)}`);
+      if (from === long) for (const [name, options] of [['wide', desktop], ['phone', phone]]) {
+        await page.setViewportSize(options.viewport); await page.click('.compose .send-group button >> nth=0'); await page.waitForSelector('.compose-error'); await settle(page, 300);
+        const [over, high] = await page.locator('.compose').evaluate((window) => [window.scrollWidth - window.clientWidth, window.querySelector('.to-note').getBoundingClientRect().height]);
+        expect(over <= 0 && high < 130, `${name}: with a long sender the window is ${over}px too narrow, and the note ${high}px high`);
+        if (process.env.SHOTS) await page.screenshot({ path: `${process.env.SHOTS}/long-sender-${name}.png` });
+      }
+      await page.setViewportSize(desktop.viewport); await close();
+    }
     await tidy(page, 'Sent'); await tidy(page, 'Drafts');
     await context.close();
   },

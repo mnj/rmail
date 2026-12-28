@@ -5,16 +5,16 @@ import { FileListing, Linked, uploadAsLink } from './filelinks';
 import { Crypto } from './crypto/hook';
 import { Chosen, Technology, encrypts, protect, technologies } from './crypto/compose';
 import { cleanHtml, fetchRaw } from './crypto/content';
-import { Protection, changedInWindow, changedNote, isSealed, openDraft, protectionOf, protectionOfAnswer, uploadsOf } from './crypto/draft';
+import { Protection, changedInWindow, changedNote, isSealed, onceKnown, openDraft, protectionOf, protectionOfAnswer, uploadsOf } from './crypto/draft';
 import { REWRITE_STYLES, RewriteStyle, assist, attachTextareaGhost, ghostTextPlugin, insertIntoTextarea } from './assist';
 import { EditorHandle, EditorPlugin, RichEditor, escapeHtml, textToHtml } from './editor';
 import {
   Api, ApiError, Attachment, ComposePrefs, Contact, Identity, MessageDetail, SendResult, addressList, addressParts, entriesBefore, formatAddress, formatFullDate, formatSize, otherRecipients, splitAddress, trimLines,
 } from './types';
 import { Stored, Upload, filesAfterSave } from './draftfiles';
-import { Sender, resolveSender, senderOf, senderProblem, usualIdentity } from './identity';
+import { Sender, resolveSender, senderNote, senderOf, senderProblem, shortSender, usualIdentity } from './identity';
 import { answerTo } from './mail/sender';
-import { leftBehind } from './sent';
+import { leftBehind, notSent } from './sent';
 import { FORWARDED, aroundSignature, changeSignature, signatureText, withSignature } from './signature';
 import { useBack } from './ui';
 
@@ -24,6 +24,11 @@ const DEFAULT_MAX_BYTES = 10 * 1024 * 1024;
 const AUTOSAVE_SECONDS = 20;
 /** Longest selection a rewrite takes (rmail_common::compose_ai::MAX_SELECTION_CHARS). */
 const MAX_REWRITE_CHARS = 4000;
+
+/** What to wait for. Said until it is over. */
+const READING = 'Wait until the files have been attached.';
+const UPLOADING = 'Wait until the file has been uploaded, or remove it.';
+const ON_ITS_WAY = 'Wait until the message has been sent.';
 
 type Format = 'html' | 'text';
 /** Selected text, and how to replace exactly it later (false when it has changed since). */
@@ -53,6 +58,8 @@ export type ComposeSeed = {
   note?: string;
   /** How a draft is to be protected, and what to say about that. */
   security?: Chosen; technology?: Technology | null;
+  /** That is only so because it was not known which keys the user has. */
+  assumed?: boolean;
   changed?: string;
 };
 
@@ -62,7 +69,7 @@ export type ComposeSeed = {
  */
 export type Typed = {
   to: string; cc: string; bcc: string; subject: string; format: Format; text: string; html: string;
-  sender: Sender; security: Chosen; technology: Technology | null;
+  sender: Sender; security: Chosen; technology: Technology | null; assumed: boolean;
   uploads: Upload[]; stored: Stored[]; links: Linked[];
   draft: { uid?: number; uidvalidity?: number; folder?: string }; drafts: Set<string>;
 };
@@ -317,6 +324,18 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
   const [security, setSecurity] = useState<Chosen>(typed?.security ?? seed.security ?? 'none');
   /** The kind of key it was chosen with; another one is only used when the user says so. */
   const [technology, setTechnology] = useState<Technology | null>(typed ? typed.technology : seed.technology ?? null);
+  /** Nobody chose that yet: it goes when it turns out that there is no key for it. Not when that cannot be known. */
+  const [assumed, setAssumed] = useState(typed?.assumed ?? Boolean(seed.assumed));
+  useEffect(() => {
+    if (!assumed || !crypto?.state) return;
+    const known = onceKnown({ security, technology }, technologies(crypto));
+    setAssumed(false);
+    setSecurity(known.security);
+    setTechnology(known.technology);
+    // A copy that is saved already says that it is to be asked.
+    if (draft.folder || busyRef.current === 'draft') touch();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [assumed, crypto?.state]);
   /** What there is to say about a draft that was changed elsewhere. */
   const [changed, setChanged] = useState(seed.changed);
   /** What was chosen elsewhere, once the user is told. */
@@ -324,6 +343,7 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
   /** Another window has saved the draft since, to be protected more than here: that counts until the user says otherwise. */
   function takeOver(theirs: Protection) {
     seen.current = theirs;
+    setAssumed(false);
     setSecurity(theirs.security);
     setTechnology(theirs.technology);
     setChanged(changedInWindow(theirs));
@@ -362,7 +382,7 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
   const [busy, setBusy] = useState<'send' | 'draft' | null>(null);
   /** On its way: what is changed now would not go with it, so nothing can be. */
   const sending = busy === 'send';
-  /** Files that are being read, to be attached. */
+  /** How many times files are being read, to be attached or for the text. */
   const reading = useRef(0);
   const fromNoteId = useId();
   const noteId = useId();
@@ -498,26 +518,41 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
   const maxBytes = prefs.max_attachment_bytes ?? DEFAULT_MAX_BYTES;
   const maxSize = `${Math.floor(maxBytes / (1024 * 1024))} MB`;
 
-  async function addFiles(files: File[]) {
-    if (!files.length) return;
+  /** Something that is waited for is over: that is not to be said any longer. */
+  const over = (what: string) => setError((now) => (now === what ? '' : now));
+
+  /** Files are read from now on, until what this returns is called; null when nothing can be added. */
+  function beginReading(): ((failure?: unknown) => void) | null {
     if (busyRef.current === 'send') {
       setError('The message is being sent, and nothing can be added to it now.');
-      return;
+      return null;
     }
+    reading.current += 1;
+    return (failure) => {
+      reading.current -= 1;
+      if (!reading.current) over(READING);
+      if (failure) setError(`Nothing was attached, as a file could not be read: ${(failure as Error).message}`);
+    };
+  }
+
+  async function addFiles(files: File[]) {
+    if (!files.length) return;
+    const done = beginReading();
+    if (!done) return;
     if (total + files.reduce((sum, f) => sum + f.size, 0) > maxBytes) {
       if (linkSettings?.enabled) setOffer(files);
       else setError(`Attachments can be at most ${maxSize} in total.`);
+      done();
       return;
     }
-    reading.current += 1;
     try {
       const added = await Promise.all(files.map(readFile));
       touch();
-      setUploads((list) => [...list, ...added]);
+      // At once: nobody waits for them any longer.
+      flushSync(() => setUploads((list) => [...list, ...added]));
+      done();
     } catch (err) {
-      setError(`Nothing was attached, as a file could not be read: ${(err as Error).message}`);
-    } finally {
-      reading.current -= 1;
+      done(err);
     }
   }
 
@@ -540,33 +575,43 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
       }
     }
     setLinking(null);
+    over(UPLOADING);
   }
 
   async function removeLink(link: Linked) {
+    // At once: a message that is sent meanwhile must not name a file that is gone.
+    touch();
+    setLinks((list) => list.filter((l) => l.id !== link.id));
     try {
       await api(`/api/files/${link.id}`, { method: 'DELETE' });
-      touch();
-      setLinks((list) => list.filter((l) => l.id !== link.id));
     } catch (err) {
+      touch();
+      setLinks((list) => [...list, link]);
       setError(`${link.name} could not be removed: ${(err as Error).message}`);
     }
   }
 
   // The button is off while this is sent, and a question on the way has nowhere to give the focus back to.
+  // Meanwhile it is in the window: keys must not go to what is behind it.
   const pressed = useRef<Element | null>(null);
+  const windowRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const active = document.activeElement;
+    if (sending && !minimized && (active === document.body || windowRef.current?.contains(active))) windowRef.current?.focus({ preventScroll: true });
+  }, [sending, minimized]);
   useEffect(() => {
     if (busy || !pressed.current) return;
     const button = pressed.current;
     pressed.current = null;
-    if (document.activeElement === document.body && !minimized) (document.contains(button) ? button as HTMLElement : sendButton.current)?.focus();
+    if ((document.activeElement === document.body || document.activeElement === windowRef.current) && !minimized) (document.contains(button) ? button as HTMLElement : sendButton.current)?.focus();
   }, [busy, minimized]);
   const sendButton = useRef<HTMLButtonElement>(null);
   const fromRef = useRef<HTMLSelectElement>(null);
 
   async function send(sendAt?: Date) {
-    if (busyRef.current) return;
+    if (busyRef.current || closing.current) return;
     if (linking) {
-      setError('Wait until the file has been uploaded.');
+      setError(UPLOADING);
       return;
     }
     if (!addressList(to).length && !addressList(cc).length && !addressList(bcc).length) {
@@ -574,7 +619,7 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
       return;
     }
     if (reading.current) {
-      setError('Wait until the files have been attached.');
+      setError(READING);
       return;
     }
     const problem = senderProblem(resolved, identities, from);
@@ -583,16 +628,20 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
       fromRef.current?.focus();
       return;
     }
+    // It is what the user saw when they sent it.
+    setAssumed(false);
     busyRef.current = 'send';
     pressed.current = document.activeElement;
     setBusy('send');
     setError('');
     setLaterOpen(false);
+    let asked = false;
     try {
       const timing = sendAt ? { send_at: Math.floor(sendAt.getTime() / 1000) } : prefs.undo_seconds > 0 ? { delay: prefs.undo_seconds } : {};
       // Once: what is protected and what is sent are the same.
       const message = payload();
       const entity = security === 'none' ? undefined : await protect(crypto, message, security, technology, seenKeys);
+      asked = true;
       const result = await api<SendResult>('/api/send', { method: 'POST', body: JSON.stringify({ ...message, ...timing, ...(entity ? { entity } : {}) }) });
       savedRevision.current = revision.current;
       const problem = leftBehind(result, encrypts(security));
@@ -601,7 +650,10 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
     } catch (err) {
       const theirs = err instanceof ApiError && err.status === 409 ? err.more?.draft_protection : undefined;
       if (theirs) takeOver(protectionOf({ draft_protection: theirs as MessageDetail['draft_protection'] }));
-      if ((err as Error).message !== 'cancelled') setError((err as Error).message);
+      const cancelled = (err as Error).message === 'cancelled';
+      setError(cancelled ? '' : asked ? notSent(err) : (err as Error).message);
+      // Whoever put it aside has to know.
+      onMinimize(false);
     } finally {
       setBusy(null);
     }
@@ -634,7 +686,10 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
   async function storeDraft(away: boolean) {
     const at = revision.current;
     const sent = { stored, uploads };
-    const saved = await api<{ folder: string; uid: number; changed_elsewhere?: MessageDetail['draft_protection'] | null }>('/api/drafts', { method: 'POST', body: JSON.stringify(payload()) });
+    const message = payload();
+    // Nobody has chosen that: whoever opens the draft again is asked.
+    if (assumed) message.protection = { security: 'ask', technology: null };
+    const saved = await api<{ folder: string; uid: number; changed_elsewhere?: MessageDetail['draft_protection'] | null }>('/api/drafts', { method: 'POST', body: JSON.stringify(message) });
     drafts.add(`${saved.uid}/${saved.folder}`);
     if (saved.changed_elsewhere) takeOver(protectionOf({ draft_protection: saved.changed_elsewhere }));
     onSent(undefined, draftUid);
@@ -656,8 +711,8 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
   }
 
   /** As of the last render, for what goes on after a response or from a timer. */
-  const latest = useRef({ store: storeDraft, save: saveDraft, hasContent, files: { stored, uploads }, draft });
-  latest.current = { store: storeDraft, save: saveDraft, hasContent, files: { stored, uploads }, draft };
+  const latest = useRef({ store: storeDraft, save: saveDraft, hasContent, files: { stored, uploads }, draft, linking });
+  latest.current = { store: storeDraft, save: saveDraft, hasContent, files: { stored, uploads }, draft, linking };
 
   // Autosave: a draft is written while there are unsaved changes.
   useEffect(() => {
@@ -677,17 +732,27 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
   useBack(full && !minimized ? () => onMinimize(true) : undefined);
   /** Also what the drawing that fails was about: the last letter is in it. */
   const fields = useRef<Omit<Typed, 'html'>>(null!);
-  fields.current = { to, cc, bcc, subject, format, text, sender, security, technology, uploads, stored, links, draft, drafts };
-  useImperativeHandle(handle, () => ({
-    putAway: async () => {
+  fields.current = { to, cc, bcc, subject, format, text, sender, security, technology, assumed, uploads, stored, links, draft, drafts };
+  /** Why the window cannot go now: what is on its way would be lost, or nobody told how it ended. */
+  const holds = () => (busyRef.current === 'send' ? ON_ITS_WAY : latest.current.linking ? UPLOADING : reading.current ? READING : '');
+  /** Save what is unsaved, as the window goes after it. */
+  async function putAway(): Promise<'saved' | 'nothing' | 'stuck'> {
+    let put: 'saved' | 'nothing' = 'nothing';
+    for (;;) {
       if (busyRef.current === 'draft') await saving.current;
-      if (busyRef.current || linking) {
-        setError(linking ? 'Wait until the file has been uploaded, or remove it.' : 'Wait until the message has been sent.');
+      const why = holds();
+      if (why) {
+        setError(why);
         return 'stuck';
       }
-      if (!unsaved() || !latest.current.hasContent()) return 'nothing';
-      return (await latest.current.save(true)) ? 'saved' : 'stuck';
-    },
+      if (!unsaved() || !latest.current.hasContent()) return put;
+      if (!(await latest.current.save(true))) return 'stuck';
+      // A file may have been added since.
+      put = 'saved';
+    }
+  }
+  useImperativeHandle(handle, () => ({
+    putAway,
     typed: () => {
       // The editor may be what failed: then its text as it began, or was last saved.
       let html = initialHtml.current;
@@ -709,24 +774,22 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
 
   const closing = useRef(false);
   async function close() {
-    // Closing mid-upload would lose the file (or leave it shared with no message).
-    if (linking) {
-      setError('Wait until the file has been uploaded, or remove it.');
-      return;
-    }
     if (closing.current) return;
     closing.current = true;
-    if (busyRef.current === 'draft') await saving.current;
-    const saves = unsaved() && latest.current.hasContent();
-    if (!saves || await latest.current.save(true)) onClose(saves || latest.current.draft.folder ? 'Draft saved' : undefined);
+    const put = await putAway();
     closing.current = false;
+    // Why is in the window.
+    if (put === 'stuck') onMinimize(false);
+    else onClose(put === 'saved' || latest.current.draft.folder ? 'Draft saved' : undefined);
   }
 
   async function discard() {
-    if (linking) {
-      setError('Wait until the file has been uploaded, or remove it.');
+    if (closing.current) return;
+    if (busyRef.current === 'send' || linking) {
+      setError(linking ? UPLOADING : ON_ITS_WAY);
       return;
     }
+    closing.current = true;
     // A save under way would leave a draft behind.
     if (busyRef.current === 'draft') await saving.current;
     // Shared files of a discarded message are not left behind.
@@ -742,6 +805,11 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
 
   function switchFormat(next: Format) {
     if (next === format) return;
+    // An image on its way into the text would have nowhere to go.
+    if (reading.current) {
+      setError(READING);
+      return;
+    }
     // A pending rewrite belongs to the editor that is going away.
     closeRewrite();
     if (next === 'text') {
@@ -784,6 +852,8 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
       </div>
     )}
     <div
+      ref={windowRef}
+      tabIndex={-1}
       hidden={minimized}
       className={`compose ${dragging ? 'dragging' : ''}`}
       role="dialog"
@@ -814,12 +884,12 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
             <span>From</span>
             {all.length > 1 || (all.length && stranger) ? (
               <select ref={fromRef} aria-label="From" value={identity?.id ?? ''} aria-describedby={stranger ? fromNoteId : undefined} onChange={(e) => changeIdentity(e.target.value)}>
-                {stranger && <option value="" disabled>{stranger}</option>}
+                {stranger && <option value="" disabled>{shortSender(stranger)}</option>}
                 {all.map((i) => <option key={i.id} value={i.id}>{formatAddress(i.name, i.email)}</option>)}
               </select>
-            ) : <span className="from-value">{identity ? formatAddress(identity.name, identity.email) : stranger || from}</span>}
+            ) : <span className="from-value">{identity ? formatAddress(identity.name, identity.email) : shortSender(stranger) || from}</span>}
           </div>
-          {stranger && identities && <p className="to-note" id={fromNoteId}>This draft is from {stranger}, which is not one of your addresses. Choose who it is from before you send it.</p>}
+          {stranger && identities && <p className="to-note" id={fromNoteId}>{senderNote(stranger)}</p>}
           <div className="address-row">
             <AddressInput api={api} label="To" value={to} onChange={(v) => { setTo(v); touch(); }} autoFocus={!seed.to} describedBy={seed.note && !to.includes('@') ? noteId : undefined} />
             {!showCopies && <button type="button" className="link" onClick={() => setShowCopies(true)}>Cc/Bcc</button>}
@@ -839,6 +909,7 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
             onChange={touch}
             onSubmit={() => send()}
             onFiles={addFiles}
+            onReading={beginReading}
             plugins={plugins.current}
           />
         ) : (
@@ -887,6 +958,7 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
         )}
       </div>
       {dragging && <div className="drop-hint" aria-hidden="true"><Paperclip size={18} />Drop files to attach (images dropped in the text are placed inline)</div>}
+      <span className="sr-only" role="status">{sending ? 'Sending the message…' : ''}</span>
       {error && <p className="error compose-error" role="alert">{error}</p>}
       {(changed || encrypts(security)) && <p className="draft-note" id={draftNoteId} role={changed !== seed.changed ? 'status' : undefined}>{changed} {encrypts(security) && 'The draft is kept unencrypted until you send.'}</p>}
       <footer>
@@ -923,6 +995,7 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
             <span className={`compose-security ${security !== 'none' ? 'on' : ''}`}>
               <Lock size={14} aria-hidden="true" />
               <select aria-label="Sign or encrypt" value={security} aria-describedby={changed || encrypts(security) ? draftNoteId : undefined} onChange={(e) => {
+                setAssumed(false);
                 setSecurity(e.target.value as Chosen);
                 setTechnology(technology ?? kinds[0] ?? null);
                 touch();
@@ -934,7 +1007,7 @@ export function ComposeWindow({ api, from, seed, prefs, identities, onClose, onS
                 <option value="sign-encrypt">Sign and encrypt</option>
               </select>
               {(kinds.length > 1 || gone) && security !== 'none' && security !== 'ask' && (
-                <select aria-label="With" value={technology ?? ''} onChange={(e) => { setTechnology(e.target.value as Technology); touch(); }}>
+                <select aria-label="With" value={technology ?? ''} onChange={(e) => { setAssumed(false); setTechnology(e.target.value as Technology); touch(); }}>
                   {!technology && <option value="" disabled>Choose…</option>}
                   {([['pgp', 'OpenPGP'], ['smime', 'S/MIME']] as const).filter(([kind]) => kinds.includes(kind) || kind === technology).map(([kind, name]) => (
                     <option key={kind} value={kind} disabled={!kinds.includes(kind)}>{name}{kinds.includes(kind) ? '' : ' (no key)'}</option>
