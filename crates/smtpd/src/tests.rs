@@ -4468,6 +4468,35 @@ async fn burl_content_from_another_sender_fails_from_alignment() {
     assert!(inbox_messages(&mail_root).is_empty());
 }
 
+/// A draft whose From field could not be kept is not sent, also where any
+/// address may stand in From.
+#[tokio::test]
+async fn a_draft_from_nobody_is_not_sent() {
+    let (td, mail_root, db_path) = setup_drafts();
+    let from = rmail_common::compose::UNKNOWN_SENDER;
+    let transaction = |from: &str| {
+        format!(
+            "MAIL FROM:<postmaster@example.test>\r\nRCPT TO:<user@example.test>\r\nDATA\r\nFrom: Jo <{from}>\r\nSubject: test\r\n\r\nbody\r\n.\r\n"
+        )
+    };
+    // As postmaster: the other tests share how many messages the user may send in a minute.
+    let auth = "AUTH PLAIN AHBvc3RtYXN0ZXJAZXhhbXBsZS50ZXN0AHBhc3N3b3Jk\r\n";
+    let input = format!(
+        "EHLO c\r\n{auth}{}{}QUIT\r\n",
+        transaction(from),
+        transaction("jo@x.test")
+    );
+    let security = SecurityConfig::default();
+    assert!(!security.submission_require_from_alignment);
+    let (responses, _td) = submit(input, security, td, mail_root.clone(), db_path).await;
+    let refused = |line: &&String| line.starts_with("553 5.7.1 The draft does not say who");
+    assert_eq!(responses.iter().filter(refused).count(), 1, "{responses:?}");
+    // The session goes on, and only the other one is there.
+    let inbox = inbox_messages(&mail_root);
+    assert_eq!(inbox.len(), 1, "{responses:?}");
+    assert!(!String::from_utf8_lossy(&inbox[0]).contains(from));
+}
+
 #[tokio::test]
 async fn burl_and_bdat_chunks_combine_into_one_message() {
     let (td, mail_root, db_path) = setup_drafts();

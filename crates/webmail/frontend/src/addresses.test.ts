@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { addressList, addressParts, blockOf, brief, formatAddress, otherRecipients, splitAddress, trimLines } from './types';
+import { addressList, addressParts, blockOf, brief, entriesBefore, formatAddress, otherRecipients, splitAddress, trimLines } from './types';
 import { growsWithSize } from '../testing/pace';
 
 test('a separator in a quoted name does not end the address', () => {
@@ -12,6 +12,18 @@ test('a separator in a quoted name does not end the address', () => {
 test('a quote that is still open quotes nothing', () => {
   expect(addressParts('al@x.test, "Doe, J')).toEqual(['al@x.test', ' "Doe', ' J']);
   expect(addressParts('"Doe, Jo" <jo@x.test>, "B, c\\')).toEqual(['"Doe, Jo" <jo@x.test>', ' "B', ' c\\']);
+});
+
+test('a name whose quote is open is one entry with what is typed after a separator in it', () => {
+  for (const [value, before] of [
+    ['"Doe, Jo', []], ['"Doe', []], ['"Doe,', []], ['"Doe; Jo, the', []], ['"D\\"oe, Jo', []], ['Jo', []], ['', []],
+    ['al@x.test, "Doe, Jo', ['al@x.test']], ['al@x.test, Jo', ['al@x.test']], ['"Doe, Al" <al@x.test>, "Doe, Jo', ['"Doe, Al" <al@x.test>']],
+    // What was finished stays, whatever its quotes are like.
+    ['"Al <al@x.test>, jo', ['"Al <al@x.test>']], ['"Al, <al@x.test>, jo', ['"Al', '<al@x.test>']], ['"Al, al@x.test, "Doe, Jo', ['"Al', 'al@x.test']],
+    ['"Al" <al@x.test>, jo', ['"Al" <al@x.test>']], ['5" pipe <al@x.test>, jo', ['5" pipe <al@x.test>']],
+  ] as [string, string[]][]) {
+    expect([value, entriesBefore(value)]).toEqual([value, before]);
+  }
 });
 
 test('stray quotes never make one recipient out of two', () => {
@@ -56,6 +68,7 @@ test('long and hostile fields are split in proportion to their length', async ()
     await growsWithSize(200_000, (size) => {
       const field = piece.repeat(size);
       addressList(field);
+      entriesBefore(field);
       splitAddress(field);
       splitAddress(`${field}<jo@x.test>`);
     }, JSON.stringify(piece));

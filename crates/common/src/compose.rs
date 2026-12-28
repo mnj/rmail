@@ -15,6 +15,9 @@ pub struct Outgoing {
     /// The sender's own address or one of their identities (never taken
     /// from user input unchecked).
     pub from: String,
+    /// The From field of a draft that is from somebody else, as it goes into
+    /// the header. Only for what stays in the mailbox: nothing is sent so.
+    pub draft_from: Option<String>,
     pub to: Vec<String>,
     pub cc: Vec<String>,
     pub bcc: Vec<String>,
@@ -37,6 +40,10 @@ pub struct Outgoing {
     /// result.
     pub entity: Option<String>,
 }
+
+/// Whom a draft is from whose From field cannot be kept: nobody that there can
+/// be (RFC 2606), so that its author is asked. Nothing is sent from there.
+pub const UNKNOWN_SENDER: &str = "unknown@sender.invalid";
 
 /// The longest body entity accepted from a client.
 pub const MAX_ENTITY_BYTES: usize = 40 * 1024 * 1024;
@@ -157,7 +164,11 @@ pub fn build(message: &Outgoing, include_bcc: bool, message_id: Option<&str>) ->
 
     let mut out = String::new();
     header(&mut out, "Date", &chrono::Utc::now().to_rfc2822());
-    header(&mut out, "From", &encode_address(&message.from));
+    match &message.draft_from {
+        Some(from) if from.contains(char::is_control) => bail!("not a From field"),
+        Some(from) => header(&mut out, "From", from),
+        None => header(&mut out, "From", &encode_address(&message.from)),
+    }
     if !message.to.is_empty() {
         header(&mut out, "To", &encode_address_list(&message.to));
     }

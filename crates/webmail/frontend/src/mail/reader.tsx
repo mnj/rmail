@@ -145,7 +145,7 @@ export function Reader({ api, mail, address, own: addresses, canSend, crypto, or
         {open && <>
           <IconButton label="Back" className="only-narrow" onClick={mail.closeMessage}><ChevronLeft size={20} /></IconButton>
           {canSend && (draft
-            ? <button className="primary" disabled={!selected} onClick={onEditDraft}><Pencil size={15} />Edit draft</button>
+            ? <button className="primary reply" disabled={!selected} aria-label="Edit draft" title="Edit draft" onClick={onEditDraft}><Pencil size={15} /><span>Edit<span className="rest"> draft</span></span></button>
             : <>
               <button className="secondary reply" disabled={!selected} aria-label="Reply" title={label('Reply', 'r')} onClick={() => onAnswer('reply')}><Reply size={16} /><span>Reply</span></button>
               {!narrow && <>

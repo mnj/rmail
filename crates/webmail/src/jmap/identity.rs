@@ -4,6 +4,8 @@
 //! creates one for the account's address; more may be added for aliases
 //! that deliver to the account.
 
+use std::path::Path;
+
 use rmail_common::db;
 use rmail_common::jmap::store;
 use rusqlite::{OptionalExtension, params};
@@ -115,6 +117,22 @@ pub(crate) fn list(conn: &rusqlite::Connection, address: &str) -> anyhow::Result
     Ok(rows)
 }
 
+/// Those of `identities` that the user may still send as: one stays when the
+/// administrator takes its alias away.
+pub(crate) fn still_theirs(
+    db_path: &Path,
+    address: &str,
+    identities: Vec<Identity>,
+) -> anyhow::Result<Vec<Identity>> {
+    let mut theirs = Vec::new();
+    for identity in identities {
+        if may_send_as(db_path, address, &identity.email)? {
+            theirs.push(identity);
+        }
+    }
+    Ok(theirs)
+}
+
 /// Change an identity's display name and signatures (webmail settings);
 /// false when there is no such identity.
 pub(crate) fn update_signature(
@@ -172,17 +190,16 @@ pub(crate) fn changes(ctx: &mut Ctx, args: Map<String, Value>) -> MethodResult {
 
 /// Whether the user may send as `email`: their own address, or an alias
 /// that delivers to them.
-fn may_send_as(ctx: &Ctx, email: &str) -> anyhow::Result<bool> {
+fn may_send_as(db_path: &Path, address: &str, email: &str) -> anyhow::Result<bool> {
     let Ok(email) = rmail_common::domain::canonicalize_mailbox_address(email) else {
         return Ok(false);
     };
-    let own = std::slice::from_ref(&ctx.user.address);
-    let is_theirs =
-        |address: &str| busy::optional(db::is_own_address(&ctx.app.db_path, own, address));
+    let own = [address.to_string()];
+    let is_theirs = |address: &str| busy::optional(db::is_own_address(db_path, &own, address));
     if is_theirs(&email)?.unwrap_or(false) {
         return Ok(true);
     }
-    let targets = db::get_alias_targets(&ctx.app.db_path, &email);
+    let targets = db::get_alias_targets(db_path, &email);
     for target in busy::optional(targets)?.flatten().unwrap_or_default() {
         if is_theirs(&target)?.unwrap_or(false) {
             return Ok(true);
@@ -260,7 +277,7 @@ pub(crate) fn set(ctx: &mut Ctx, args: Map<String, Value>) -> MethodResult {
             let email = object.get("email").and_then(Value::as_str).ok_or_else(|| {
                 set_error_properties("invalidProperties", "email is required", &["email"])
             })?;
-            if !may_send_as(ctx, email)? {
+            if !may_send_as(&ctx.app.db_path, &ctx.user.address, email)? {
                 return Err(
                     set_error("forbiddenFrom", "you may not send as this address").into(),
                 );

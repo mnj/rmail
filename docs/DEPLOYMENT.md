@@ -1046,6 +1046,28 @@ policy applies to mail from other servers on port 25, not to signed-in users or 
   the header is malformed. If they are in several domains, each domain is evaluated and the
   strictest result counts. A `From` with an address that cannot be read goes to Junk.
 
+A signature counts when it is written as RFC 6376 has it, covers the whole body and the `From`
+header, and has a key that is meant for mail and strong enough (RSA from 1024 bits, or Ed25519).
+A signature that does not count is no fault of the message: it is treated as if it were not there,
+and one good signature is enough.
+
+**Signatures with `rsa-sha1` do not count any more** (RFC 8301 forbids them since 2018). Mail from a
+sender that signs with nothing else is mail without a signature. When SPF does not pass for the
+sender's domain either and its DMARC policy is `p=reject`, such mail is refused, or goes to Junk with
+`global.enforce_dmarc` off. The result in `Authentication-Results` is `dkim=permerror`. Only the
+sender can change this, by signing with `rsa-sha256`.
+
+So that nobody can keep the server busy with one message, there are limits:
+
+- of the DKIM signatures of a message, 10 are checked, those of the author's domain first. The
+  others have the result `neutral`. Ordinary mail has one to four;
+- a signature may name 256 header fields. One with more has the result `permerror`;
+- an ARC chain may have 50 sets (RFC 8617). A longer one has the result `fail`.
+
+A message that reaches one of them is delivered as its other results allow, and the log of
+`rmail_smtpd` has a line `signature_limit_reached` that says which limit it was. When a key cannot
+be looked up for now, the result is `temperror`, for that signature alone.
+
 A header of more than 500 KiB or 5,000 fields is refused with `552 5.3.4`, as Gmail does: filters
 could not read it in full. Over LMTP such a message goes to Junk.
 
@@ -1070,7 +1092,13 @@ rmail_ctl dkim list
 Every key of a sender domain signs its mail, so RSA and Ed25519 signatures go out side by side;
 keep an RSA key, since many verifiers still ignore Ed25519. Signatures cover From, To, Subject,
 Date, Message-ID, MIME-Version and Content-Type, and when the message has them Reply-To, Cc,
-In-Reply-To, References, List-Unsubscribe and List-Unsubscribe-Post. Bounces and TLS reports that
+Content-Transfer-Encoding, In-Reply-To, References, List-Unsubscribe and List-Unsubscribe-Post. All
+but the last four and MIME-Version are named once more than the message has them (RFC 6376 section
+8.15), so a second one added on the way breaks the signature. A blank between the name of a header
+and its colon is taken out before signing. Mail that already has a signature, and mail that is
+forwarded, stays as it is: a header written like that is left out of the signature, and there is none
+when it is the From header. Headers that servers and mailing lists add to a message,
+such as Received or List-Id, change nothing. Bounces and TLS reports that
 `rmail_outbound` writes are signed with the key of the server's host name, or of a domain above it
 (`example.com` for `mail.example.com`). A domain without keys is sent unsigned; a key that
 fails to sign stops the message from entering the queue.
@@ -2009,11 +2037,14 @@ under **Encryption** in webmail. Nothing needs enabling.
 - When a draft is open in two windows and one chooses more protection, or sends it so, the other sends
   nothing before its user has been told. A page that was loaded before an update that brought this
   cannot send a draft that is to be signed or encrypted; it asks to be loaded again.
+- An answer to an encrypted message starts as "Sign and encrypt", with the same kind of key, when the
+  user has one. Every other message starts as "Not signed"; there is no setting for that.
 - A draft is stored unencrypted until the message is sent, also that of a message to be encrypted;
   webmail says so beside the choice. The draft goes away when the message is sent. While the mailbox
   is busy that is tried again for about half an hour, as is keeping the copy in Sent, and the user is
   told what is still open. What the classifier does in the background (search by meaning,
-  learning folders, labels) leaves out a draft that is to be encrypted, in whichever folder it is.
+  learning folders, labels) leaves out a draft that is to be encrypted, in whichever folder it is,
+  and the **Assist** menu (summary, labels, dates) does nothing with one, whichever model is used.
   When another program has saved drafts while webmail knows of one to be encrypted, it cannot be
   told for sure which one that became, and all of those are left out, until 30 days after that one
   was missed. One that was changed elsewhere is read like other mail when nobody opened it in webmail
@@ -2152,6 +2183,12 @@ logged as `held_entry_damaged` and left in place.
 
 A copy of each sent message (including Bcc) is saved to Sent; replies mark the original
 `\Answered` and forwards `$Forwarded`. Drafts are saved to Drafts and can be reopened and sent.
+A draft stays from the address it was saved with. When that is not one of the user's any more (an
+alias was removed, say), webmail says so and sends nothing until they have chosen another one. A
+sender field that cannot be kept becomes `unknown@sender.invalid`; the submission service refuses
+mail from that address, whatever `security.submission_require_from_alignment` says. When no answer
+comes to a message that is being sent, webmail offers to stop waiting after 30 seconds and says that
+the message may have been sent: look in Sent before sending it again.
 
 ### Writing suggestions (AI)
 

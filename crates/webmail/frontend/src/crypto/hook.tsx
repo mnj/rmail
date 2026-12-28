@@ -7,6 +7,7 @@ import { retryDelay, useBusyTurn, useOffline } from '../connection';
 import { Api } from '../types';
 import { Modal } from '../ui';
 import * as keys from './keys';
+import { Loads, Renewal } from './loads';
 
 export type Crypto = {
   state: keys.CryptoState | null;
@@ -16,7 +17,7 @@ export type Crypto = {
   /** Look again when that was a while ago or did not work, without anybody waiting for it: they can change in another browser. */
   renew: () => void;
   /** Whether that is going on, or did not work; `at` is when they were loaded last. */
-  renewal: { is: 'done' | 'loading' | 'failed'; at: number };
+  renewal: Renewal;
   ask: keys.AskPassphrase;
   address: string;
   api: Api;
@@ -74,39 +75,34 @@ export function useCrypto(api: Api, address: string): [Crypto, React.ReactNode] 
   const [state, setState] = useState<keys.CryptoState | null>(null);
   const [asking, setAsking] = useState<{ key: keys.OwnKey; resolve: (ok: boolean) => void } | null>(null);
   const queue = useRef(Promise.resolve(true));
-  const loads = useRef({ asked: 0, got: 0, at: 0, pending: 0, failed: false });
-  const [renewal, setRenewal] = useState<Crypto['renewal']>({ is: 'done', at: 0 });
+  const [loads] = useState(() => new Loads());
+  const [renewal, setRenewal] = useState<Renewal>({ is: 'done', at: 0 });
   /** How often in a row they could not be loaded. */
   const [failed, setFailed] = useState(0);
   const latest = useCallback(async () => {
-    const mine = (loads.current.asked += 1);
+    const mine = loads.ask();
     const at = Date.now();
-    loads.current.pending += 1;
-    const next = await keys.load(patient(api), address).catch((err) => {
+    try {
+      const next = await keys.load(patient(api), address);
+      setFailed(0);
+      // An answer that was overtaken says less than what is there; the same again changes nothing.
+      if (loads.answered(mine, at)) setState((before) => (JSON.stringify(before) === JSON.stringify(next) ? before : next));
+      return next;
+    } catch (err) {
       setFailed((n) => n + 1);
-      if (mine === loads.current.asked) {
-        loads.current.failed = true;
-        setRenewal({ is: 'failed', at: loads.current.at });
-      }
+      loads.failed(mine);
       throw err;
-    }).finally(() => { loads.current.pending -= 1; });
-    setFailed(0);
-    // An answer that was overtaken says less than what is there; the same again changes nothing.
-    if (mine > loads.current.got) {
-      Object.assign(loads.current, { got: mine, at, failed: false });
-      setRenewal({ is: 'done', at });
-      setState((before) => (JSON.stringify(before) === JSON.stringify(next) ? before : next));
+    } finally {
+      setRenewal((before) => loads.now(before));
     }
-    return next;
-  }, [api, address]);
+  }, [api, address, loads]);
   // Without an answer the ones that are there stay, and `renewal` says how old they are.
   const reload = useCallback(async () => { await latest().catch(() => undefined); }, [latest]);
   const renew = useCallback(() => {
-    const { at, pending } = loads.current;
-    if (!loads.current.failed && Date.now() - at <= FRESH) return;
-    setRenewal({ is: 'loading', at });
-    if (!pending) reload();
-  }, [reload]);
+    if (loads.isFresh(Date.now(), FRESH)) return;
+    setRenewal({ is: 'loading', at: loads.at });
+    if (!loads.waits) reload();
+  }, [reload, loads]);
   useEffect(() => { reload(); }, [reload]);
   // The mailbox may have been too busy to say which keys there are.
   const turn = useBusyTurn();

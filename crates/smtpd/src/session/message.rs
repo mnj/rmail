@@ -162,6 +162,15 @@ impl Session {
         if self.submitting() {
             self.read_aliases().await;
         }
+        // Whatever the settings allow, nobody can answer to that.
+        if self.submitting() && rmail_common::mail_auth::names_unknown_sender(&data) {
+            return self
+                .fail_message(
+                    reader,
+                    "553 5.7.1 The draft does not say who it is from: choose a From address first",
+                )
+                .await;
+        }
         if self.submitting()
             && self.security.submission_require_from_alignment
             && !(self.authenticated_user.is_some()
@@ -682,6 +691,9 @@ impl Session {
                 AuthenticationResults::default()
             }
         };
+        for limit in &auth.signature_limits {
+            session_log!(self, "info", "signature_limit_reached", { "message_id": self.message_id, "reason": limit });
+        }
         match auth.arc.as_deref() {
             Some("pass") => metrics::inc_arc_pass(),
             Some("none") => {}

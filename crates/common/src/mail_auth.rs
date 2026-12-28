@@ -9,6 +9,8 @@ use std::net::IpAddr;
 
 mod signatures;
 
+use signatures::Signatures;
+
 static AUTHENTICATOR: OnceCell<MessageAuthenticator> = OnceCell::new();
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -29,6 +31,9 @@ pub struct AuthenticationResults {
     pub dmarc_from: Option<String>,
     /// The DMARC policy domain, when it asks for reports (rua or ruf).
     pub dmarc_domain: Option<String>,
+    /// What was not checked because the message has too much of it, in words
+    /// for the log.
+    pub signature_limits: Vec<String>,
     /// Set when the policy's `fo` tag asks for a failure report (RFC 6591).
     pub failure_report: Option<FailureReportRequest>,
 }
@@ -210,6 +215,14 @@ pub fn submission_from_matches(data: &[u8], allowed: &[String]) -> bool {
         })
 }
 
+/// Whether a message says it is from [`crate::compose::UNKNOWN_SENDER`]: a draft
+/// whose author has not chosen yet who it is from.
+pub fn names_unknown_sender(data: &[u8]) -> bool {
+    let Authors { all, .. } = Authors::of(AuthenticatedMessage::parse(data).as_ref(), data);
+    all.iter()
+        .any(|author| author.eq_ignore_ascii_case(crate::compose::UNKNOWN_SENDER))
+}
+
 /// Who a message says it is from.
 ///
 /// Parsers differ on malformed headers: on where the header ends, on what is
@@ -367,13 +380,13 @@ async fn analyze_with(
     let message = signatures::parse(data)
         .ok_or_else(|| anyhow!("message does not contain valid RFC 5322 headers"))?;
 
-    let keys = OnceCell::new();
+    let authors = Authors::of(Some(&message), data);
+    let domains = authors.domains(MAX_AUTHOR_DOMAINS + 1);
     let started = std::time::Instant::now();
-    let dkim_output = signatures::verify_dkim(resolver, data, &message, &keys).await;
+    let signatures = Signatures::read(resolver, data, message, &domains).await;
     crate::metrics::observe_dns_duration(started.elapsed());
-    let started = std::time::Instant::now();
-    let arc_output = resolver.verify_arc(&message).await;
-    crate::metrics::observe_dns_duration(started.elapsed());
+    let dkim_output = signatures.dkim(resolver).await;
+    let arc_output = signatures.arc(resolver).await;
     let dkim = aggregate_dkim(&dkim_output);
     let arc = dkim_result_name(arc_output.result());
 
@@ -410,8 +423,6 @@ async fn analyze_with(
     // DMARC is about one author domain. A From field may name several, and
     // the reader sees all of them as the author, so each one is evaluated
     // and the message gets the strictest result (RFC 9989 section 11.5).
-    let authors = Authors::of(Some(&message), data);
-    let domains = authors.domains(MAX_AUTHOR_DOMAINS + 1);
     let mut strictest: Option<((&'static str, bool), mail_auth::DmarcOutput)> = None;
     // One domain (or none) is what the message itself is evaluated for.
     let evaluated = domains.len().clamp(1, MAX_AUTHOR_DOMAINS);
@@ -514,6 +525,7 @@ async fn analyze_with(
         arc,
         header_from: authors.shown,
         dkim_signatures,
+        signature_limits: signatures.limits.clone(),
         dmarc_policy,
         dmarc_undecided,
         dmarc_from,
@@ -740,16 +752,14 @@ type NoResolverCache = mail_auth::common::cache::NoCache<Box<str>, mail_auth::Tx
 /// the domain, the message is left unsigned; a failing key stops it from
 /// entering the queue.
 pub fn sign_outbound<'a>(data: &'a [u8], envelope_from: Option<&str>) -> Result<Cow<'a, [u8]>> {
-    let Some(sender_domain) = envelope_from
-        .and_then(|sender| sender.rsplit_once('@'))
-        .map(|(_, domain)| domain)
+    let Some((local, sender_domain)) = envelope_from.and_then(|sender| sender.rsplit_once('@'))
     else {
         return Ok(Cow::Borrowed(data));
     };
     let Some(db_path) = crate::dkim::database() else {
         return Ok(Cow::Borrowed(data));
     };
-    sign_with_keys(&db_path, data, sender_domain)
+    sign_mail(&db_path, data, sender_domain, crate::srs::is_srs(local))
 }
 
 /// Sign a message this server wrote itself and sends with a null envelope
@@ -841,16 +851,44 @@ fn sign_with_keys<'a>(
     data: &'a [u8],
     sender_domain: &str,
 ) -> Result<Cow<'a, [u8]>> {
-    let mut headers = String::new();
-    for key in crate::dkim::keys_for_domain(db_path, sender_domain)? {
-        headers.push_str(&dkim_signature(&key, data)?);
-    }
-    if headers.is_empty() {
+    sign_mail(db_path, data, sender_domain, false)
+}
+
+/// `forwarded` is mail by somebody else, which goes on as it came.
+fn sign_mail<'a>(
+    db_path: &std::path::Path,
+    data: &'a [u8],
+    sender_domain: &str,
+    forwarded: bool,
+) -> Result<Cow<'a, [u8]>> {
+    let keys = crate::dkim::keys_for_domain(db_path, sender_domain)?;
+    if keys.is_empty() {
         return Ok(Cow::Borrowed(data));
+    }
+    let is_signed = [
+        "DKIM-Signature",
+        "ARC-Seal",
+        "ARC-Message-Signature",
+        "ARC-Authentication-Results",
+    ]
+    .iter()
+    .any(|name| crate::trace_headers::has_header(data, name));
+    let usual = match forwarded || is_signed {
+        true => Cow::Borrowed(data),
+        false => crate::relay_form::with_usual_names(data),
+    };
+    // Without the author a signature is worth nothing (RFC 6376 section 5.4).
+    if crate::dkim::has_blank_after_name(&usual, "From") {
+        return Ok(Cow::Borrowed(data));
+    }
+    let data = usual;
+    let mut headers = String::new();
+    for key in keys {
+        headers.push_str(&dkim_signature(&key, &data)?);
     }
     let mut signed = Vec::with_capacity(headers.len() + data.len());
     signed.extend_from_slice(headers.as_bytes());
-    signed.extend_from_slice(data);
+    signed.extend_from_slice(&data);
     Ok(Cow::Owned(signed))
 }
 
@@ -859,7 +897,7 @@ fn dkim_signature(key: &crate::dkim::DkimKey, data: &[u8]) -> Result<String> {
     use crate::dkim::SigningKey;
     use mail_auth::common::headers::HeaderWriter;
     use mail_auth::dkim::DkimSigner;
-    let headers = crate::dkim::headers_to_sign(crate::dkim::SIGNED_HEADERS, data);
+    let headers = crate::dkim::headers_to_name(data);
     let signed = signatures::part_to_sign(data);
     let signature = match crate::dkim::parse_key(&key.private_key)? {
         SigningKey::Rsa(signing) => DkimSigner::from_key(signing)
@@ -906,14 +944,15 @@ pub async fn seal_forwarded<'a>(
     let message = signatures::parse(data)
         .ok_or_else(|| anyhow!("message does not contain valid RFC 5322 headers"))?;
     let resolver = authenticator()?;
-    let arc_output = resolver.verify_arc(&message).await;
+    let domains = Authors::of(Some(&message), data).domains(MAX_AUTHOR_DOMAINS + 1);
+    let signatures = Signatures::read(resolver, data, message, &domains).await;
+    let arc_output = signatures.arc(resolver).await;
     if !arc_output.can_be_sealed()
         || (contains_arc_header(data) && arc_output.result() != &DkimResult::Pass)
     {
         return Ok(Cow::Borrowed(outgoing));
     }
-    let keys = OnceCell::new();
-    let dkim_output = signatures::verify_dkim(resolver, data, &message, &keys).await;
+    let dkim_output = signatures.dkim(resolver).await;
     let sender = mail_from.filter(|value| !value.is_empty()).unwrap_or("");
     let spf_output = resolver
         .verify_spf(SpfParameters::verify_mail_from(
@@ -928,7 +967,7 @@ pub async fn seal_forwarded<'a>(
         .map_or(helo_domain, |(_, domain)| domain);
     let dmarc_output = resolver
         .verify_dmarc(DmarcParameters {
-            message: &message,
+            message: signatures.message(),
             dkim_output: &dkim_output,
             dkim2_output: None,
             rfc5321_mail_from_domain: envelope_domain,
@@ -936,27 +975,29 @@ pub async fn seal_forwarded<'a>(
         })
         .await;
 
-    let header_from = message.from.first().map(String::as_str).unwrap_or("");
+    let from = &signatures.message().from;
+    let header_from = from.first().map(String::as_str).unwrap_or("");
     let auth_results = mail_auth::AuthenticationResults::new(&arc_key.domain)
         .with_dkim_results(&dkim_output, header_from)
         .with_spf_mailfrom_result(&spf_output, peer_ip, sender, helo_domain)
         .with_dmarc_result(&dmarc_output)
         .with_arc_result(&arc_output, peer_ip);
-    let headers = arc_set(&arc_key, outgoing, &auth_results, &arc_output)?;
-    let mut sealed = Vec::with_capacity(headers.len() + outgoing.len());
-    sealed.extend_from_slice(headers.as_bytes());
-    sealed.extend_from_slice(outgoing);
+    // As for a DKIM signature. What is forwarded stays as it is.
+    if crate::dkim::has_blank_after_name(outgoing, "From") {
+        return Ok(Cow::Borrowed(outgoing));
+    }
+    let sealed = with_arc_set(&arc_key, outgoing, &auth_results, &arc_output)?;
     crate::metrics::inc_arc_sealed();
     Ok(Cow::Owned(sealed))
 }
 
-/// The ARC headers `arc_key` adds to `outgoing`, after those in `chain`.
-fn arc_set(
+/// `outgoing` with an ARC set of `arc_key`, after those in `chain`.
+fn with_arc_set(
     arc_key: &crate::dkim::DkimKey,
     outgoing: &[u8],
     results: &mail_auth::AuthenticationResults<'_>,
     chain: &mail_auth::ArcOutput<'_>,
-) -> Result<String> {
+) -> Result<Vec<u8>> {
     use mail_auth::arc::ArcSealer;
     use mail_auth::common::headers::HeaderWriter;
     // ARC verifiers expect rsa-sha256 (RFC 8617 section 4.1.3).
@@ -974,7 +1015,7 @@ fn arc_set(
         ))
         .seal(&message, results, chain)
         .context("sealing forwarded message")?;
-    Ok(set.to_header())
+    Ok([set.to_header().as_bytes(), outgoing].concat())
 }
 
 fn contains_arc_header(data: &[u8]) -> bool {
@@ -1121,6 +1162,7 @@ mod tests {
         .unwrap();
         let newsletter = b"From: a@example.test\r\nTo: b@example.net\r\ncc: c@example.net\r\n\
             Reply-To: r@example.test\r\nIn-Reply-To: <1@x>\r\nReferences: <0@x>\r\n <1@x>\r\n\
+            Content-Transfer-Encoding: 7bit\r\n\
             List-Unsubscribe: <https://example.test/u>\r\n\
             List-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n\r\nbody\r\n";
         let names = signed_names(&sign_with_keys(&db, newsletter, "example.test").unwrap());
@@ -1147,6 +1189,70 @@ mod tests {
             crate::dkim::headers_to_sign(crate::dkim::ARC_SIGNED_HEADERS, newsletter).len(),
             crate::dkim::ARC_SIGNED_HEADERS.len() + crate::dkim::SIGNED_IF_PRESENT.len()
         );
+    }
+
+    /// A blank before the colon is an old way to write a field. Verifiers
+    /// differ on whether they find it, so it is not sent.
+    #[test]
+    fn mail_is_sent_and_signed_with_usual_field_names() {
+        let (_dir, db) = key_db();
+        let message = b"From : a@example.test\r\nSubject\t: a : b\r\nTo: c :d\r\n\r\nX : y\r\n";
+        // Without a key nothing is changed.
+        let unsigned = sign_with_keys(&db, message, "example.test").unwrap();
+        assert!(matches!(unsigned, Cow::Borrowed(_)));
+        let algorithm = crate::dkim::Algorithm::Ed25519;
+        crate::dkim::add_key(&db, "example.test", "s1", algorithm, None).unwrap();
+        let signed = sign_with_keys(&db, message, "example.test").unwrap();
+        assert!(
+            signed.ends_with(
+                b"\r\nFrom: a@example.test\r\nSubject: a : b\r\nTo: c :d\r\n\r\nX : y\r\n"
+            )
+        );
+        let names = signed_names(&signed);
+        for name in ["from", "subject", "to"] {
+            assert_eq!(names.iter().filter(|it| *it == name).count(), 2, "{name}");
+        }
+    }
+
+    /// Another signature may be of the blanks, and mail by somebody else is
+    /// not ours to change. A field written like that is not signed then, and
+    /// without the author there is no signature.
+    #[test]
+    fn mail_by_others_is_sent_as_it_came() {
+        let (_dir, db) = key_db();
+        let algorithm = crate::dkim::Algorithm::Ed25519;
+        crate::dkim::add_key(&db, "example.test", "s1", algorithm, None).unwrap();
+        let plain = "Subject : a\r\nsubject: b\r\nCc : c@x.test\r\nTo: d@x.test\r\nTo\r\n : e@x.test\r\n\
+                     Date: today\r\n\r\nbody\r\n";
+        for (before, forwarded) in [
+            ("", true),
+            ("DKIM-Signature: v=1\r\n", false),
+            ("dkim-signature : v=1\r\n", false),
+            ("ARC-Seal: i=1\r\n", false),
+            ("ARC-Message-Signature: i=1\r\n", true),
+        ] {
+            let message = format!("{before}From: a@example.test\r\n{plain}");
+            let signed = sign_mail(&db, message.as_bytes(), "example.test", forwarded).unwrap();
+            assert!(signed.len() > message.len(), "{before}");
+            assert!(signed.ends_with(message.as_bytes()), "{before}");
+            let names = signed_names(&signed);
+            for name in ["subject", "cc", "to"] {
+                assert!(!names.contains(&name.to_string()), "{name} {before}");
+            }
+            for name in ["from", "date"] {
+                assert_eq!(names.iter().filter(|it| *it == name).count(), 2, "{name}");
+            }
+
+            for from in [
+                "From : a@example.test",
+                "From\t: a@example.test",
+                "From\r\n : a@example.test",
+            ] {
+                let message = format!("{before}{from}\r\n{plain}");
+                let sent = sign_mail(&db, message.as_bytes(), "example.test", forwarded).unwrap();
+                assert!(matches!(sent, Cow::Borrowed(it) if it == message.as_bytes()));
+            }
+        }
     }
 
     /// Answers every key lookup with one DKIM record, so nothing is looked up.
@@ -1353,6 +1459,22 @@ GMot/L2x0IYyMLAz6oLWh2hm7zwtb0CgOrPo1ke44hFYnfc=
         ));
     }
 
+    #[test]
+    fn the_unknown_sender_is_found_beside_others() {
+        let unknown = |from: &str| {
+            names_unknown_sender(format!("{from}\r\nSubject: test\r\n\r\nbody").as_bytes())
+        };
+        assert!(unknown("From: Jo <Unknown@Sender.invalid>"));
+        assert!(unknown("From: user@example.test, unknown@sender.invalid"));
+        assert!(unknown(
+            "From: user@example.test\r\nFrom: unknown@sender.invalid"
+        ));
+        assert!(!unknown("From: user@example.test"));
+        assert!(!unknown(
+            "From: user@example.test\r\nTo: unknown@sender.invalid"
+        ));
+    }
+
     #[tokio::test]
     async fn forwarded_message_gets_complete_arc_set() {
         let (_dir, db) = configure_arc();
@@ -1498,8 +1620,10 @@ mod result_tests {
     };
 
     pub(super) const NOERROR: u8 = 0;
-    const SERVFAIL: u8 = 2;
+    pub(super) const SERVFAIL: u8 = 2;
     pub(super) const NXDOMAIN: u8 = 3;
+    /// No code: the server does not answer.
+    pub(super) const SILENT: u8 = 255;
 
     /// A loopback DNS server: `answer` maps a lower-case name (no final dot)
     /// to a response code and TXT record. Other record types come back empty.
@@ -1522,6 +1646,9 @@ mod result_tests {
                 let question = &query[12..at + 5];
                 let is_txt = query[at + 1..at + 3] == [0, 16];
                 let (code, text) = answer(&labels.join("."));
+                if code == SILENT {
+                    continue;
+                }
                 let answers = u8::from(is_txt && code == NOERROR && !text.is_empty());
                 let mut reply = vec![query[0], query[1], 0x81, 0x80 | code];
                 reply.extend([0, 1, 0, answers, 0, 0, 0, 0]);

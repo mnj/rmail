@@ -3,7 +3,7 @@ import { useCallback } from 'react';
 import { busy, isBusy, isGatewayError, reached, suspect, unreachable } from './connection';
 import { Api, ApiError } from './types';
 
-export function useApi(onUnauthorized: () => void, onSetupRequired?: () => void): Api {
+export function useApi(onUnauthorized: (url: string) => void, onSetupRequired?: (url: string) => void): Api {
   return useCallback(async <T,>(url: string, options?: RequestInit): Promise<T> => {
     // X-Rmail-Webmail marks the request as same-origin (CSRF protection).
     let res: Response;
@@ -18,7 +18,7 @@ export function useApi(onUnauthorized: () => void, onSetupRequired?: () => void)
     else reached();
     // What was to be changed is for the user to try again.
     if (isBusy(res) && (options?.method ?? 'GET') === 'GET') busy();
-    if (res.status === 401 && !url.startsWith('/api/login') && !url.startsWith('/api/session')) onUnauthorized();
+    if (res.status === 401 && !url.startsWith('/api/login') && !url.startsWith('/api/session')) onUnauthorized(url);
     if (!res.ok) {
       const text = await res.text();
       // Errors meant for the user come as {"error": "..."}; show just that.
@@ -29,7 +29,7 @@ export function useApi(onUnauthorized: () => void, onSetupRequired?: () => void)
         if (parsed && typeof parsed.error === 'string') { message = parsed.error; more = parsed; }
         else if (parsed && parsed.two_factor === true) message = 'two_factor';
         // The domain started requiring 2FA while the app was open.
-        if (res.status === 403 && parsed && parsed.two_factor_setup === true) onSetupRequired?.();
+        if (res.status === 403 && parsed && parsed.two_factor_setup === true) onSetupRequired?.(url);
       } catch { /* plain text */ }
       throw new ApiError(message, res.status, more);
     }

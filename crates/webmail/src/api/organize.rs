@@ -15,6 +15,7 @@ use rmail_common::sqlite_pool::is_busy;
 use rmail_common::{folder_view, imap_state};
 use serde::{Deserialize, Serialize};
 
+use super::draft_choices::{self, Drafts};
 use super::{Session, Shared, blocking, internal_error};
 use crate::busy;
 
@@ -647,9 +648,14 @@ fn message_day(parsed: &rmail_common::mime::ParsedMessage, arrived: i64) -> Stri
     date.format("%A %Y-%m-%d").to_string()
 }
 
+/// Why nothing is done with a draft that is to be encrypted.
+const KEPT_FROM_AI: &str =
+    "This draft is, or may be, to be encrypted, so nothing of it goes to an AI model";
+
 /// Run an AI action on one message on demand: preview which labels apply,
 /// or summarize it. Uses the server's fallback model, and a cloud model
-/// only for users who agreed to that provider.
+/// only for users who agreed to that provider. Not on a draft that is to be
+/// encrypted, whichever model it is.
 pub(crate) async fn ai_action(
     app: State<Shared>,
     headers: HeaderMap,
@@ -700,11 +706,20 @@ pub(crate) async fn ai_action(
             return Ok(Err((StatusCode::FORBIDDEN, format!("consent:{provider}"))));
         }
         let folder = super::stored_folder(root, domain, local, &folder)?;
-        let (_, message) = folder_view::message_by_uid(root, domain, local, &folder, uid)?;
+        let (info, message) = folder_view::message_by_uid(root, domain, local, &folder, uid)?;
         let Some(message) = message else {
             return Ok(Err((StatusCode::NOT_FOUND, "no such message".to_string())));
         };
         let bytes = rmail_common::maildir::read_message_file(&message.path)?;
+        let drafts = Drafts {
+            root,
+            domain,
+            local,
+            folder: &folder,
+        };
+        if draft_choices::is_kept_from_ai(drafts, &info, &message, &bytes)? {
+            return Ok(Err((StatusCode::CONFLICT, KEPT_FROM_AI.to_string())));
+        }
         let parsed =
             rmail_common::mime::parse_message(&rmail_common::signed::unseal(&bytes).message);
         let max_input = setting(&state.db_path, "classifier.max_input_bytes")?
